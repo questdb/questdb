@@ -44,6 +44,8 @@ import io.questdb.griffin.batch.PlanAnalysis;
 import io.questdb.griffin.batch.PlanAnalysis.Metric;
 import io.questdb.griffin.batch.SegmentInput;
 import io.questdb.mp.WorkerPoolMode;
+import io.questdb.std.Decimals;
+import io.questdb.std.datetime.microtime.MicrosFormatUtils;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.mp.TestWorkerPool;
@@ -51,6 +53,10 @@ import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.TreeMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -72,12 +78,14 @@ import java.util.concurrent.atomic.AtomicReference;
  */
 public class BatchLimitEarlyStopTest extends AbstractCairoTest {
 
+    private static final long BASE_2024_TS = 1_704_067_200_000_000L;
+
     @Test(timeout = 120_000)
     public void testModeLeadingDefaultSmallLimitDoesNotHang() throws Exception {
         setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "mmap");
         final TestWorkerPool pool = new TestWorkerPool("q24-leading", 4, Metrics.DISABLED, WorkerPoolMode.FIBER_HOST);
         assertMemoryLeak(() -> TestUtils.execute(pool, (db, compiler, ctx) -> {
-            ctx.setQueryEngine(QueryEngine.LEGACY);
+            ctx.setQueryEngine(QueryEngine.BATCH);
             db.execute("""
                     CREATE TABLE lead_wide AS (
                         SELECT
@@ -95,15 +103,15 @@ public class BatchLimitEarlyStopTest extends AbstractCairoTest {
             // Default smallDataShared=false enters Mode.LEADING on DriverSegment (launchedDriverCount==0, taskCount==0);
             // completing empty leading morsels must never spin in maybeRampUpSmallLimitDrivers() and must transition
             // cleanly to progressive Mode.PARALLEL when lead ends.
-            final String[] queries = {
-                    "SELECT * FROM lead_wide WHERE id > 170_000 AND url LIKE '%google%' ORDER BY ts LIMIT 10",
-                    "SELECT * FROM lead_wide WHERE id > 170_000 ORDER BY ts LIMIT 10",
-                    "SELECT * FROM lead_wide WHERE id = -1 ORDER BY ts LIMIT 10",
-                    "SELECT * FROM lead_wide WHERE url LIKE '%google%' ORDER BY ts LIMIT 10"
+            final String[][] queryCases = {
+                    {"SELECT * FROM lead_wide WHERE id > 170_000 AND url LIKE '%google%' ORDER BY ts LIMIT 10", expectedLeadWide(170_040, 120, 10)},
+                    {"SELECT * FROM lead_wide WHERE id > 170_000 ORDER BY ts LIMIT 10", expectedLeadWide(170_001, 1, 10)},
+                    {"SELECT * FROM lead_wide WHERE id = -1 ORDER BY ts LIMIT 10", expectedLeadWide(0, 1, 0)},
+                    {"SELECT * FROM lead_wide WHERE url LIKE '%google%' ORDER BY ts LIMIT 10", expectedLeadWide(120, 120, 10)}
             };
-            for (String sql : queries) {
-                final String expected = rows(compiler, ctx, QueryEngine.LEGACY, sql);
-                ctx.setQueryEngine(QueryEngine.BATCH);
+            for (String[] qc : queryCases) {
+                final String sql = qc[0];
+                final String expected = qc[1];
                 try (RecordCursorFactory factory = compiler.compile(sql, ctx).getRecordCursorFactory()) {
                     final BatchRecordCursorFactory bf = (BatchRecordCursorFactory) factory.getBaseFactory();
                     final StringSink actual = new StringSink();
@@ -129,7 +137,7 @@ public class BatchLimitEarlyStopTest extends AbstractCairoTest {
         setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "mmap");
         final TestWorkerPool pool = new TestWorkerPool("q24-early-stop", 4, Metrics.DISABLED, WorkerPoolMode.FIBER_HOST);
         assertMemoryLeak(() -> TestUtils.execute(pool, (db, compiler, ctx) -> {
-            ctx.setQueryEngine(QueryEngine.LEGACY);
+            ctx.setQueryEngine(QueryEngine.BATCH);
             // 400_000 rows with 1% matches (4_000 matching rows) so bind-variable tests cross BATCH_ROW_COUNT (2048).
             db.execute("""
                     CREATE TABLE stop_t AS (
@@ -163,7 +171,7 @@ public class BatchLimitEarlyStopTest extends AbstractCairoTest {
             final String slowRegexSql = "SELECT id, rewritten, s0, ts "
                     + "FROM (SELECT id, regexp_replace(url, 'x', 'y') rewritten, s0, ts FROM stop_slow) "
                     + "WHERE rewritten ~ 'google.*match' ORDER BY ts LIMIT 10";
-            final String expectedSlow = rows(compiler, ctx, QueryEngine.LEGACY, slowRegexSql);
+            final String expectedSlow = expectedStopSlow();
 
             final AtomicInteger nativeSteps = new AtomicInteger();
             final AtomicBoolean isPeerHeld = new AtomicBoolean();
@@ -252,9 +260,7 @@ public class BatchLimitEarlyStopTest extends AbstractCairoTest {
             final int[] limits = {10, 2_500, 5, 3_000, 1};
             final String[] expectedByLimit = new String[limits.length];
             for (int i = 0; i < limits.length; i++) {
-                ctx.getBindVariableService().clear();
-                ctx.getBindVariableService().setInt(0, limits[i]);
-                expectedByLimit[i] = rows(compiler, ctx, QueryEngine.LEGACY, bindSql);
+                expectedByLimit[i] = expectedStopT(limits[i]);
             }
             ctx.setQueryEngine(QueryEngine.BATCH);
             ctx.getBindVariableService().clear();
@@ -317,7 +323,7 @@ public class BatchLimitEarlyStopTest extends AbstractCairoTest {
     public void testSmallLimitEdgeCasesAndDeferredRowErrors() throws Exception {
         final TestWorkerPool pool = new TestWorkerPool("q24-edges", 4, Metrics.DISABLED, WorkerPoolMode.FIBER_HOST);
         assertMemoryLeak(() -> TestUtils.execute(pool, (db, compiler, ctx) -> {
-            ctx.setQueryEngine(QueryEngine.LEGACY);
+            ctx.setQueryEngine(QueryEngine.BATCH);
             // 120_000 rows * 100_000 us = 12_000 s = 3h20m -> 4 hourly partitions (00:00, 01:00, 02:00, 03:00).
             db.execute("""
                     CREATE TABLE edge_t AS (
@@ -342,28 +348,36 @@ public class BatchLimitEarlyStopTest extends AbstractCairoTest {
             db.execute("ALTER TABLE edge_t CONVERT PARTITION TO PARQUET WHERE ts < '2024-01-01T02:00:00'", ctx);
             assertHasMixedNativeAndParquetPartitions(compiler, ctx, "edge_t");
 
+            final int edgeMatches = 120_000 / 97; // 1237 rows: x = 97 * k, k = 1..1237
+            final String expectedEdge10 = expectedEdgeRows(1, 10, false, false);
+            final String expectedEdgeAll = expectedEdgeRows(1, edgeMatches, false, false);
+            final String expectedEdgeLast10 = expectedEdgeRows(edgeMatches - 9, edgeMatches, false, false);
+            final String expectedEdgeDesc10 = expectedEdgeRows(edgeMatches - 9, edgeMatches, true, false);
+            final String expectedEdgeDeferred10 = expectedEdgeRows(1, 10, false, true);
+            final String expectedEdgeIdUrl5 = expectedEdgeIdUrl(5);
+
             for (String readMode : new String[]{"mmap", "io"}) {
                 setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, readMode);
-                final String[] queries = {
-                        "SELECT id, url, sym, v, ts FROM edge_t WHERE url LIKE '%google%' ORDER BY ts LIMIT 0",
-                        "SELECT id, url, sym, v, ts FROM edge_t WHERE url LIKE '%google%' ORDER BY ts LIMIT 1",
-                        "SELECT id, url, sym, v, ts FROM edge_t WHERE url LIKE '%google%' ORDER BY ts LIMIT 10",
-                        "SELECT id, url, sym, v, ts FROM edge_t WHERE url LIKE '%google%' ORDER BY ts LIMIT 10, 20",
-                        "SELECT id, url, sym, v, ts FROM edge_t WHERE url LIKE '%google%' ORDER BY ts LIMIT 2048",
-                        "SELECT id, url, sym, v, ts FROM edge_t WHERE url LIKE '%google%' ORDER BY ts LIMIT 2049",
-                        "SELECT id, url, sym, v, ts FROM edge_t WHERE url LIKE '%google%' ORDER BY ts LIMIT -10",
-                        "SELECT id, url, sym, v, ts FROM edge_t WHERE url LIKE '%google%' ORDER BY ts LIMIT -20, -10",
-                        "SELECT id, url, sym, v, ts FROM edge_t WHERE url LIKE '%google%' ORDER BY ts DESC LIMIT 10",
-                        "SELECT id, url, sym, v, ts FROM edge_t WHERE url LIKE '%google%' ORDER BY ts DESC LIMIT 10, 20",
-                        "SELECT id, url, sym, v, ts FROM edge_t WHERE url LIKE '%nonexistent_needle%' ORDER BY ts LIMIT 10",
-                        "SELECT id, url, sym, v, ts FROM edge_t WHERE url LIKE '%google%' AND id <= 300 ORDER BY ts LIMIT 10",
-                        "SELECT id, url, sym, ts FROM empty_t WHERE url LIKE '%google%' ORDER BY ts LIMIT 10",
+                final String[][] queryCases = {
+                        {"SELECT id, url, sym, v, ts FROM edge_t WHERE url LIKE '%google%' ORDER BY ts LIMIT 0", expectedEdgeRows(1, 0, false, false)},
+                        {"SELECT id, url, sym, v, ts FROM edge_t WHERE url LIKE '%google%' ORDER BY ts LIMIT 1", expectedEdgeRows(1, 1, false, false)},
+                        {"SELECT id, url, sym, v, ts FROM edge_t WHERE url LIKE '%google%' ORDER BY ts LIMIT 10", expectedEdge10},
+                        {"SELECT id, url, sym, v, ts FROM edge_t WHERE url LIKE '%google%' ORDER BY ts LIMIT 10, 20", expectedEdgeRows(11, 20, false, false)},
+                        {"SELECT id, url, sym, v, ts FROM edge_t WHERE url LIKE '%google%' ORDER BY ts LIMIT 2048", expectedEdgeAll},
+                        {"SELECT id, url, sym, v, ts FROM edge_t WHERE url LIKE '%google%' ORDER BY ts LIMIT 2049", expectedEdgeAll},
+                        {"SELECT id, url, sym, v, ts FROM edge_t WHERE url LIKE '%google%' ORDER BY ts LIMIT -10", expectedEdgeLast10},
+                        {"SELECT id, url, sym, v, ts FROM edge_t WHERE url LIKE '%google%' ORDER BY ts LIMIT -20, -10", expectedEdgeRows(edgeMatches - 19, edgeMatches - 10, false, false)},
+                        {"SELECT id, url, sym, v, ts FROM edge_t WHERE url LIKE '%google%' ORDER BY ts DESC LIMIT 10", expectedEdgeDesc10},
+                        {"SELECT id, url, sym, v, ts FROM edge_t WHERE url LIKE '%google%' ORDER BY ts DESC LIMIT 10, 20", expectedEdgeRows(edgeMatches - 19, edgeMatches - 10, true, false)},
+                        {"SELECT id, url, sym, v, ts FROM edge_t WHERE url LIKE '%nonexistent_needle%' ORDER BY ts LIMIT 10", expectedEdgeRows(1, 0, false, false)},
+                        {"SELECT id, url, sym, v, ts FROM edge_t WHERE url LIKE '%google%' AND id <= 300 ORDER BY ts LIMIT 10", expectedEdgeRows(1, 3, false, false)},
+                        {"SELECT id, url, sym, ts FROM empty_t WHERE url LIKE '%google%' ORDER BY ts LIMIT 10", "id\turl\tsym\tts\n"},
                         // Deferred row error in a discarded non-head morsel (x = 80_000 is in native partition 2).
-                        "SELECT id, 10::DECIMAL(4, 0) / denom_late q, url, sym, ts FROM edge_t WHERE url LIKE '%google%' ORDER BY ts LIMIT 10",
-                        "SELECT id, 10::DECIMAL(4, 0) / denom_late q, url, sym, ts FROM edge_t WHERE url ~ 'google' ORDER BY ts LIMIT 10"
+                        {"SELECT id, 10::DECIMAL(4, 0) / denom_late q, url, sym, ts FROM edge_t WHERE url LIKE '%google%' ORDER BY ts LIMIT 10", expectedEdgeDeferred10},
+                        {"SELECT id, 10::DECIMAL(4, 0) / denom_late q, url, sym, ts FROM edge_t WHERE url ~ 'google' ORDER BY ts LIMIT 10", expectedEdgeDeferred10}
                 };
-                for (String sql : queries) {
-                    assertMatchesLegacy(compiler, ctx, sql, readMode);
+                for (String[] qc : queryCases) {
+                    assertBatchResult(compiler, ctx, qc[0], qc[1], readMode);
                 }
 
                 // Error within the first 10 matching rows (x = 97 * 5 = 485) must raise division-by-zero,
@@ -373,25 +387,21 @@ public class BatchLimitEarlyStopTest extends AbstractCairoTest {
                 try (RecordCursorFactory factory = compiler.compile(failingSql, ctx).getRecordCursorFactory()) {
                     Assert.assertThrows(CairoException.class, () -> rows(factory, ctx));
                 }
-                assertMatchesLegacy(compiler, ctx, "SELECT id, url FROM edge_t WHERE url LIKE '%google%' ORDER BY ts LIMIT 5", readMode);
+                assertBatchResult(compiler, ctx, "SELECT id, url FROM edge_t WHERE url LIKE '%google%' ORDER BY ts LIMIT 5", expectedEdgeIdUrl5, readMode);
 
                 // Tight memory limit (6 MiB, below OrderedGather's 16 MiB default slot limit while fitting
                 // Parquet row-group decode across the 5 projected columns) for BATCH under small, large, and
                 // negative LIMIT across mixed Parquet + native partitions.
-                final String[] tightQueries = {
-                        "SELECT id, url, sym, v, ts FROM edge_t WHERE url ~ 'google' ORDER BY ts LIMIT 10",
-                        "SELECT id, url, sym, v, ts FROM edge_t WHERE url LIKE '%google%' ORDER BY ts LIMIT 2049",
-                        "SELECT id, url, sym, v, ts FROM edge_t WHERE url LIKE '%google%' ORDER BY ts LIMIT -10"
+                final String[][] tightCases = {
+                        {"SELECT id, url, sym, v, ts FROM edge_t WHERE url ~ 'google' ORDER BY ts LIMIT 10", expectedEdge10},
+                        {"SELECT id, url, sym, v, ts FROM edge_t WHERE url LIKE '%google%' ORDER BY ts LIMIT 2049", expectedEdgeAll},
+                        {"SELECT id, url, sym, v, ts FROM edge_t WHERE url LIKE '%google%' ORDER BY ts LIMIT -10", expectedEdgeLast10}
                 };
-                final String[] expectedTight = new String[tightQueries.length];
-                for (int i = 0; i < tightQueries.length; i++) {
-                    expectedTight[i] = rows(compiler, ctx, QueryEngine.LEGACY, tightQueries[i]);
-                }
                 setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 6L << 20);
                 try {
-                    for (int i = 0; i < tightQueries.length; i++) {
-                        final String actual = rows(compiler, ctx, QueryEngine.BATCH, tightQueries[i]);
-                        TestUtils.assertEquals("tight 6MiB [" + readMode + "] " + tightQueries[i], expectedTight[i], actual);
+                    for (String[] tc : tightCases) {
+                        final String actual = rows(compiler, ctx, QueryEngine.BATCH, tc[0]);
+                        TestUtils.assertEquals("tight 6MiB [" + readMode + "] " + tc[0], tc[1], actual);
                     }
                 } finally {
                     setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
@@ -401,8 +411,8 @@ public class BatchLimitEarlyStopTest extends AbstractCairoTest {
             // Single-threaded execution parity as well.
             setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "mmap");
             try (SqlExecutionContextImpl oneThread = new SqlExecutionContextImpl(db, 0).with(ctx.getSecurityContext())) {
-                assertMatchesLegacy(compiler, oneThread, "SELECT id, url, sym, v, ts FROM edge_t WHERE url LIKE '%google%' ORDER BY ts LIMIT 10", "1T");
-                assertMatchesLegacy(compiler, oneThread, "SELECT id, url, sym, v, ts FROM edge_t WHERE url LIKE '%google%' ORDER BY ts DESC LIMIT 10", "1T");
+                assertBatchResult(compiler, oneThread, "SELECT id, url, sym, v, ts FROM edge_t WHERE url LIKE '%google%' ORDER BY ts LIMIT 10", expectedEdge10, "1T");
+                assertBatchResult(compiler, oneThread, "SELECT id, url, sym, v, ts FROM edge_t WHERE url LIKE '%google%' ORDER BY ts DESC LIMIT 10", expectedEdgeDesc10, "1T");
             }
         }, configuration, LOG));
     }
@@ -412,7 +422,7 @@ public class BatchLimitEarlyStopTest extends AbstractCairoTest {
         setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "mmap");
         final TestWorkerPool pool = new TestWorkerPool("q24-symbols", 4, Metrics.DISABLED, WorkerPoolMode.FIBER_HOST);
         assertMemoryLeak(() -> TestUtils.execute(pool, (db, compiler, ctx) -> {
-            ctx.setQueryEngine(QueryEngine.LEGACY);
+            ctx.setQueryEngine(QueryEngine.BATCH);
             // 80_000 rows * 200_000 us = 16_000 s = 4h26m -> 5 hourly partitions.
             db.execute("""
                     CREATE TABLE sym_wide AS (
@@ -437,23 +447,24 @@ public class BatchLimitEarlyStopTest extends AbstractCairoTest {
             db.execute("ALTER TABLE sym_wide CONVERT PARTITION TO PARQUET WHERE ts < '2024-01-01T02:00:00'", ctx);
             assertHasMixedNativeAndParquetPartitions(compiler, ctx, "sym_wide");
 
-            final String[] queries = {
+            final String[][] queryCases = {
                     // All 10 SYMBOL columns are passthrough (none read by filter) across Parquet (ASC) and native (DESC) partitions.
-                    "SELECT * FROM sym_wide WHERE url LIKE '%google%' ORDER BY ts LIMIT 10",
-                    "SELECT * FROM sym_wide WHERE url LIKE '%google%' ORDER BY ts DESC LIMIT 10",
-                    "SELECT * FROM sym_wide WHERE url ~ 'google' ORDER BY ts LIMIT 10",
+                    {"SELECT * FROM sym_wide WHERE url LIKE '%google%' ORDER BY ts LIMIT 10", expectedSymWideSelect(false, false, false, 10)},
+                    {"SELECT * FROM sym_wide WHERE url LIKE '%google%' ORDER BY ts DESC LIMIT 10", expectedSymWideSelect(true, false, false, 10)},
+                    {"SELECT * FROM sym_wide WHERE url ~ 'google' ORDER BY ts LIMIT 10", expectedSymWideSelect(false, false, false, 10)},
                     // One SYMBOL column read by filter, 9 SYMBOL columns passthrough.
-                    "SELECT * FROM sym_wide WHERE s0 = 's0_3' AND url LIKE '%google%' ORDER BY ts LIMIT 10",
-                    "SELECT * FROM sym_wide WHERE s2 IS NOT NULL AND url LIKE '%google%' ORDER BY ts DESC LIMIT 15",
+                    {"SELECT * FROM sym_wide WHERE s0 = 's0_3' AND url LIKE '%google%' ORDER BY ts LIMIT 10", expectedSymWideSelect(false, true, false, 10)},
+                    {"SELECT * FROM sym_wide WHERE s2 IS NOT NULL AND url LIKE '%google%' ORDER BY ts DESC LIMIT 15", expectedSymWideSelect(true, false, true, 15)},
                     // Fused GroupPush reading SYMBOL key without dictionary text access (isDictionaryNeeded = false) over mixed partitions.
-                    "SELECT s0, count() c FROM sym_wide WHERE url LIKE '%google%' GROUP BY s0 ORDER BY s0",
+                    {"SELECT s0, count() c FROM sym_wide WHERE url LIKE '%google%' GROUP BY s0 ORDER BY s0", expectedSymWideGroup(false)},
                     // Fused GroupPush reading SYMBOL with dictionary text access (min/max on SYMBOL) over mixed partitions.
-                    "SELECT s0, min(s1) m1, max(s2) m2 FROM sym_wide WHERE url LIKE '%google%' GROUP BY s0 ORDER BY s0"
+                    {"SELECT s0, min(s1) m1, max(s2) m2 FROM sym_wide WHERE url LIKE '%google%' GROUP BY s0 ORDER BY s0", expectedSymWideGroup(true)}
             };
             // Compile each query once and reuse the factory across multiple getCursor() + toTop() executions.
-            for (String sql : queries) {
-                final String expected = rows(compiler, ctx, QueryEngine.LEGACY, sql);
-                ctx.setQueryEngine(QueryEngine.BATCH);
+            ctx.setQueryEngine(QueryEngine.BATCH);
+            for (String[] qc : queryCases) {
+                final String sql = qc[0];
+                final String expected = qc[1];
                 try (RecordCursorFactory factory = compiler.compile(sql, ctx).getRecordCursorFactory()) {
                     for (int iter = 0; iter < 2; iter++) {
                         try (RecordCursor cursor = factory.getCursor(ctx)) {
@@ -477,7 +488,7 @@ public class BatchLimitEarlyStopTest extends AbstractCairoTest {
         setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "mmap");
         final TestWorkerPool pool = new TestWorkerPool("q24-wide", 4, Metrics.DISABLED, WorkerPoolMode.FIBER_HOST);
         assertMemoryLeak(() -> TestUtils.execute(pool, (db, compiler, ctx) -> {
-            ctx.setQueryEngine(QueryEngine.LEGACY);
+            ctx.setQueryEngine(QueryEngine.BATCH);
             final StringBuilder ddl = new StringBuilder();
             ddl.append("CREATE TABLE hits_wide AS (SELECT x id, ");
             ddl.append("CASE WHEN x % 120 = 0 THEN ('https://www.google.com/search?q=' || x)::VARCHAR ");
@@ -510,9 +521,9 @@ public class BatchLimitEarlyStopTest extends AbstractCairoTest {
             // 1. Wide SELECT * WHERE url ~ 'google' ORDER BY ts LIMIT 10 (regex forces immediate Mode.PARALLEL + OrderedGather).
             final String q24Regex = "SELECT * FROM hits_wide WHERE url ~ 'google' ORDER BY ts LIMIT 10";
             final String q24Like = "SELECT * FROM hits_wide WHERE url LIKE '%google%' ORDER BY ts LIMIT 10";
-            final String expectedRegex = rows(compiler, ctx, QueryEngine.LEGACY, q24Regex);
-            final String expectedLike = rows(compiler, ctx, QueryEngine.LEGACY, q24Like);
-            Assert.assertEquals(expectedRegex, expectedLike);
+            final String expectedTop10 = expectedHitsWideFull(120, 10);
+            final String expectedRegex = expectedTop10;
+            final String expectedLike = expectedTop10;
 
             // 1a. Default production mode (smallDataShared = false):
             // Regex filter (`hasCostlyRows = true`) enters Mode.PARALLEL immediately with progressive slow-start
@@ -570,7 +581,7 @@ public class BatchLimitEarlyStopTest extends AbstractCairoTest {
 
             // Verify progressive concurrency ramps up past initial 2 drivers when matches only appear deep in the table.
             final String lateMatchSql = "SELECT * FROM hits_wide WHERE id > 170_000 AND url ~ 'google' ORDER BY ts LIMIT 10";
-            final String expectedLate = rows(compiler, ctx, QueryEngine.LEGACY, lateMatchSql);
+            final String expectedLate = expectedHitsWideFull(170_040, 10);
             ctx.setQueryEngine(QueryEngine.BATCH);
             try (RecordCursorFactory factory = compiler.compile(lateMatchSql, ctx).getRecordCursorFactory()) {
                 final BatchRecordCursorFactory bf = (BatchRecordCursorFactory) factory.getBaseFactory();
@@ -665,14 +676,14 @@ public class BatchLimitEarlyStopTest extends AbstractCairoTest {
                 db.getBatchTestHooks().setSmallDataShared(false);
             }
 
-            // 2. Default path (without smallDataShared) also matches LEGACY and skips densification.
-            assertMatchesLegacy(compiler, ctx, q24Like, "mmap-default");
-            assertMatchesLegacy(compiler, ctx, q24Regex, "mmap-default-regex");
+            // 2. Default path (without smallDataShared) also matches expected output and skips densification.
+            assertBatchResult(compiler, ctx, q24Like, expectedLike, "mmap-default");
+            assertBatchResult(compiler, ctx, q24Regex, expectedRegex, "mmap-default-regex");
 
             // 3. Large LIMIT (> BATCH_ROW_COUNT) keeps full OrderedGather lookahead and still densifies sparse narrow scans.
             final String largeLimitSql = "SELECT id, url, sym0, l0, d0, ts FROM hits_wide WHERE url LIKE '%google%' ORDER BY ts LIMIT "
                     + (BatchRuntime.BATCH_ROW_COUNT + 500);
-            final String expectedLarge = rows(compiler, ctx, QueryEngine.LEGACY, largeLimitSql);
+            final String expectedLarge = expectedHitsWideNarrow(BatchRuntime.BATCH_ROW_COUNT + 500);
             ctx.setQueryEngine(QueryEngine.BATCH);
             try (RecordCursorFactory factory = compiler.compile(largeLimitSql, ctx).getRecordCursorFactory()) {
                 final BatchRecordCursorFactory bf = (BatchRecordCursorFactory) factory.getBaseFactory();
@@ -743,16 +754,269 @@ public class BatchLimitEarlyStopTest extends AbstractCairoTest {
         final String out = rows(
                 compiler,
                 ctx,
-                QueryEngine.LEGACY,
+                QueryEngine.BATCH,
                 "SELECT isParquet, count() c FROM table_partitions('" + tableName + "') GROUP BY isParquet ORDER BY isParquet"
         );
         Assert.assertTrue("expected both native and Parquet partitions for " + tableName + ":\n" + out, out.contains("false\t") && out.contains("true\t"));
     }
 
-    private static void assertMatchesLegacy(SqlCompiler compiler, SqlExecutionContext ctx, String sql, String tag) throws SqlException {
-        final String expected = rows(compiler, ctx, QueryEngine.LEGACY, sql);
+    private static void assertBatchResult(SqlCompiler compiler, SqlExecutionContext ctx, String sql, String expected, String tag) throws SqlException {
         final String actual = rows(compiler, ctx, QueryEngine.BATCH, sql);
         TestUtils.assertEquals(tag + ": " + sql, expected, actual);
+    }
+
+    private static String expectedEdgeIdUrl(int limit) {
+        final StringSink sink = new StringSink();
+        sink.put("id\turl\n");
+        for (int k = 1; k <= limit; k++) {
+            final long x = 97L * k;
+            sink.put(x).put("\thttps://www.google.com/item/").put(x).put('\n');
+        }
+        return sink.toString();
+    }
+
+    private static String expectedEdgeRows(int kLo, int kHi, boolean isDesc, boolean hasQuotient) {
+        final StringSink sink = new StringSink();
+        sink.put(hasQuotient ? "id\tq\turl\tsym\tts\n" : "id\turl\tsym\tv\tts\n");
+        if (kLo <= kHi) {
+            final int start = isDesc ? kHi : kLo;
+            final int step = isDesc ? -1 : 1;
+            for (int k = start; isDesc ? k >= kLo : k <= kHi; k += step) {
+                final long x = 97L * k;
+                sink.put(x).put('\t');
+                if (hasQuotient) {
+                    sink.put("10\t");
+                }
+                sink.put("https://www.google.com/item/").put(x).put('\t');
+                if (x % 11 != 0) {
+                    sink.put("sym_").put(x % 23);
+                }
+                sink.put('\t');
+                if (!hasQuotient) {
+                    sink.put(x * 2L).put('\t');
+                }
+                MicrosFormatUtils.appendDateTimeUSec(sink, BASE_2024_TS + (x - 1) * 100_000L);
+                sink.put('\n');
+            }
+        }
+        return sink.toString();
+    }
+
+    private static String expectedHitsWideFull(int firstX, int limit) {
+        final StringSink sink = new StringSink();
+        sink.put("id\turl");
+        for (int i = 0; i < 6; i++) {
+            sink.put("\tsym").put(i);
+        }
+        for (int i = 0; i < 8; i++) {
+            sink.put("\tvc").put(i);
+        }
+        for (int i = 0; i < 4; i++) {
+            sink.put("\tstr").put(i);
+        }
+        for (int i = 0; i < 12; i++) {
+            sink.put("\tl").put(i);
+        }
+        for (int i = 0; i < 8; i++) {
+            sink.put("\td").put(i);
+        }
+        sink.put("\tflag\tcode\tdec_col\tarr_col\tts\tlate_top\n");
+        for (int r = 0; r < limit; r++) {
+            final long x = firstX + r * 120L;
+            sink.put(x).put("\thttps://www.google.com/search?q=").put(x);
+            for (int i = 0; i < 6; i++) {
+                sink.put('\t');
+                if (x % (11 + i) != 0) {
+                    sink.put("sym").put(i).put('_').put(x % (13 + i * 2));
+                }
+            }
+            for (int i = 0; i < 8; i++) {
+                sink.put("\tvc").put(i).put("_payload_").put(x % 4096);
+            }
+            for (int i = 0; i < 4; i++) {
+                sink.put("\tstr").put(i).put('_').put(x % 1024);
+            }
+            for (int i = 0; i < 12; i++) {
+                sink.put('\t').put(x * (i + 1));
+            }
+            for (int i = 0; i < 8; i++) {
+                sink.put('\t').put(x / (i + 2.0));
+            }
+            sink.put('\t').put(x % 2 == 0);
+            sink.put('\t').put((int) (x % 100));
+            sink.put('\t');
+            Decimals.append(x, 18, 2, sink);
+            sink.put("\t[").put((double) x).put(',').put((double) (x + 1)).put("]\t");
+            MicrosFormatUtils.appendDateTimeUSec(sink, BASE_2024_TS + (x - 1) * 100_000L);
+            sink.put("\tnull\n");
+        }
+        return sink.toString();
+    }
+
+    private static String expectedHitsWideNarrow(int limit) {
+        final StringSink sink = new StringSink();
+        sink.put("id\turl\tsym0\tl0\td0\tts\n");
+        final int maxMatches = 200_000 / 120;
+        final int count = Math.min(limit, maxMatches);
+        for (int r = 1; r <= count; r++) {
+            final long x = r * 120L;
+            sink.put(x).put("\thttps://www.google.com/search?q=").put(x).put('\t');
+            if (x % 11 != 0) {
+                sink.put("sym0_").put(x % 13);
+            }
+            sink.put('\t').put(x).put('\t').put(x / 2.0).put('\t');
+            MicrosFormatUtils.appendDateTimeUSec(sink, BASE_2024_TS + (x - 1) * 100_000L);
+            sink.put('\n');
+        }
+        return sink.toString();
+    }
+
+    private static String expectedLeadWide(int firstX, int step, int count) {
+        final StringSink sink = new StringSink();
+        sink.put("id\turl\tsym0\tvc0\tl0\td0\tts\n");
+        for (int i = 0; i < count; i++) {
+            final long x = firstX + (long) i * step;
+            sink.put(x).put('\t')
+                    .put(x % 120 == 0 ? "https://www.google.com/search?q=" : "https://example.org/item/").put(x)
+                    .put("\tsym_").put(x % 19)
+                    .put("\tvc_").put(x % 2048)
+                    .put('\t').put(x * 3L)
+                    .put('\t').put(x / 7.0)
+                    .put('\t');
+            MicrosFormatUtils.appendDateTimeUSec(sink, BASE_2024_TS + (x - 1) * 100_000L);
+            sink.put('\n');
+        }
+        return sink.toString();
+    }
+
+    private static String expectedStopSlow() {
+        final StringSink sink = new StringSink();
+        sink.put("id\trewritten\ts0\tts\n");
+        for (long x = 1; x <= 10; x++) {
+            sink.put(x).put("\thttps://www.google.com/match/").put(x)
+                    .put("\tsym_").put(x % 17).put('\t');
+            MicrosFormatUtils.appendDateTimeUSec(sink, BASE_2024_TS + (x - 1) * 100_000L);
+            sink.put('\n');
+        }
+        return sink.toString();
+    }
+
+    private static String expectedStopT(int limit) {
+        final StringSink sink = new StringSink();
+        sink.put("id\turl\ts0\ts1\tmetric\tts\n");
+        for (int k = 1; k <= limit; k++) {
+            final long x = k * 100L;
+            sink.put(x).put("\thttps://www.google.com/search?q=").put(x)
+                    .put("\tsym_").put(x % 17)
+                    .put("\tcat_").put(x % 29)
+                    .put('\t').put(x * 1.5).put('\t');
+            MicrosFormatUtils.appendDateTimeUSec(sink, BASE_2024_TS + (x - 1) * 100_000L);
+            sink.put('\n');
+        }
+        return sink.toString();
+    }
+
+    private static String expectedSymWideGroup(boolean isMinMax) {
+        long nullCount = 0;
+        String nullMin1 = null;
+        String nullMax2 = null;
+        final TreeMap<String, long[]> counts = new TreeMap<>();
+        final TreeMap<String, String[]> minMax = new TreeMap<>();
+        for (long x = 50; x <= 80_000; x += 50) {
+            final String s0 = x % 7 == 0 ? null : "s0_" + (x % 13);
+            final String s1 = x % 9 == 0 ? null : "s1_☃_" + (x % 17);
+            final String s2 = x % 11 == 0 ? null : "s2_😀_" + (x % 19);
+            if (s0 == null) {
+                nullCount++;
+                if (s1 != null && (nullMin1 == null || s1.compareTo(nullMin1) < 0)) {
+                    nullMin1 = s1;
+                }
+                if (s2 != null && (nullMax2 == null || s2.compareTo(nullMax2) > 0)) {
+                    nullMax2 = s2;
+                }
+            } else {
+                counts.computeIfAbsent(s0, _ -> new long[1])[0]++;
+                final String[] mm = minMax.computeIfAbsent(s0, _ -> new String[2]);
+                if (s1 != null && (mm[0] == null || s1.compareTo(mm[0]) < 0)) {
+                    mm[0] = s1;
+                }
+                if (s2 != null && (mm[1] == null || s2.compareTo(mm[1]) > 0)) {
+                    mm[1] = s2;
+                }
+            }
+        }
+        final StringSink sink = new StringSink();
+        if (isMinMax) {
+            sink.put("s0\tm1\tm2\n");
+            if (nullCount > 0) {
+                sink.put('\t').put(nullMin1).put('\t').put(nullMax2).put('\n');
+            }
+            for (Map.Entry<String, String[]> e : minMax.entrySet()) {
+                sink.put(e.getKey()).put('\t').put(e.getValue()[0]).put('\t').put(e.getValue()[1]).put('\n');
+            }
+        } else {
+            sink.put("s0\tc\n");
+            if (nullCount > 0) {
+                sink.put('\t').put(nullCount).put('\n');
+            }
+            for (Map.Entry<String, long[]> e : counts.entrySet()) {
+                sink.put(e.getKey()).put('\t').put(e.getValue()[0]).put('\n');
+            }
+        }
+        return sink.toString();
+    }
+
+    private static String expectedSymWideSelect(boolean isDesc, boolean onlyS0_3, boolean requireS2NotNull, int limit) {
+        final List<Long> matched = new ArrayList<>(limit);
+        if (isDesc) {
+            for (long x = 80_000; x >= 50 && matched.size() < limit; x -= 50) {
+                if (onlyS0_3 && (x % 7 == 0 || x % 13 != 3)) {
+                    continue;
+                }
+                if (requireS2NotNull && x % 11 == 0) {
+                    continue;
+                }
+                matched.add(x);
+            }
+        } else {
+            for (long x = 50; x <= 80_000 && matched.size() < limit; x += 50) {
+                if (onlyS0_3 && (x % 7 == 0 || x % 13 != 3)) {
+                    continue;
+                }
+                if (requireS2NotNull && x % 11 == 0) {
+                    continue;
+                }
+                matched.add(x);
+            }
+        }
+        final StringSink sink = new StringSink();
+        sink.put("id\turl\ts0\ts1\ts2\ts3\ts4\ts5\ts6\ts7\ts8\ts9\tts\n");
+        for (long x : matched) {
+            sink.put(x).put("\thttps://google.com/r/").put(x);
+            sink.put('\t');
+            if (x % 7 != 0) {
+                sink.put("s0_").put(x % 13);
+            }
+            sink.put('\t');
+            if (x % 9 != 0) {
+                sink.put("s1_☃_").put(x % 17);
+            }
+            sink.put('\t');
+            if (x % 11 != 0) {
+                sink.put("s2_😀_").put(x % 19);
+            }
+            sink.put("\ts3_").put(x % 23)
+                    .put("\ts4_").put(x % 29)
+                    .put("\ts5_").put(x % 31)
+                    .put("\ts6_").put(x % 37)
+                    .put("\ts7_").put(x % 41)
+                    .put("\ts8_").put(x % 43)
+                    .put("\ts9_").put(x % 47)
+                    .put('\t');
+            MicrosFormatUtils.appendDateTimeUSec(sink, BASE_2024_TS + (x - 1) * 200_000L);
+            sink.put('\n');
+        }
+        return sink.toString();
     }
 
     private static String rows(SqlCompiler compiler, SqlExecutionContext ctx, QueryEngine mode, String sql) throws SqlException {

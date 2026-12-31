@@ -114,6 +114,7 @@ public final class CsvNativeDecoder {
             boolean isStatisticsEnabled,
             boolean isRawArrayEncoding,
             long rowGroupSize,
+            long rowGroupMaxBytes,
             long dataPageSize,
             int version,
             double bloomFilterFpp,
@@ -186,6 +187,7 @@ public final class CsvNativeDecoder {
             long spillDirPtr,
             int spillDirLen,
             long spillBudgetBytes,
+            long ramSpillBudgetBytes,
             long cancelFlagAddr
     ) throws CairoException;
 

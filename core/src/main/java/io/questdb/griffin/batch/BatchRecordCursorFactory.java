@@ -206,7 +206,7 @@ public final class BatchRecordCursorFactory extends AbstractRecordCursorFactory 
             final MorselScan scan;
             if (factory instanceof BatchScanProvider provider) {
                 final CairoConfiguration configuration = context.getCairoEngine().getConfiguration();
-                if (configuration.resolveBatchReadMode().isExplicit() && provider.supportsExplicitIo()) {
+                if (configuration.getBatchReadMode().isExplicit() && provider.supportsExplicitIo()) {
                     final ReadPathPolicy policy = new ReadPathPolicy(configuration, false, false, null);
                     final ReadPathPolicy.ReadPath readPath = policy.ofFunctionScan(true, null, null, call.getName());
                     scan = provider.newExplicitScan(readPath, configuration, metadata, null);

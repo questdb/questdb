@@ -240,6 +240,23 @@ public class ParquetColumnResolver implements QuietCloseable {
     }
 
     /**
+     * Returns the sum of compressed bytes of {@code columnIndexes} (or every projected column when null) in
+     * {@code rowGroup} of {@code frameDecoder} without performing I/O, or {@code -1} when unavailable.
+     */
+    public long compressedColumnBytes(ParquetDecoder frameDecoder, @Nullable IntHashSet columnIndexes, int rowGroup) {
+        openParquet(frameDecoder, columnIndexes);
+        if (activeDecoder == null) {
+            return -1L;
+        }
+        try {
+            return activeDecoder.getRowGroupColumnsCompressedBytes(rowGroup, parquetColumns);
+        } catch (Throwable th) {
+            classifyReadFailure(th);
+            throw th;
+        }
+    }
+
+    /**
      * Adds to {@code target} the columns of the file of {@code frameDecoder}, by their indexes there, that the query columns
      * {@code columnIndexes} read, or every query column when null.
      */

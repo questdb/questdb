@@ -38,29 +38,55 @@ import org.jetbrains.annotations.Nullable;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * Native memory that an execution keeps for the next execution of a cached plan so small queries avoid rebuilding
- * native handles (groups, sorts, expression states, runs, outputs, and descriptors). The query and its sub-queries
- * share a single {@link #MAX_IDLE_BYTES} budget. At execution end, non-block objects renew in one pass (shrinking if
- * over budget); if total memory fits within budget all objects stay warm, otherwise all kept objects are destroyed.
+ * The native memory that an execution leaves to the next one, which spares a query of few rows the making of its native
+ * objects: the groups, the order, the states of expressions, the runs and the outputs, and what Java describes to them.
+ * They are those of the whole execution, and of the consumer and the first driver of each segment, which run such a query
+ * alone, see {@link ExecutionScope#getMemory} and {@link ExecutionScope#getDriverMemory}. The other drivers free theirs, as
+ * only a query of many rows has them. An owner without this memory, such as a stage of a live view, has null for it, and
+ * the tracker of the query pays for what it takes.
  * <p>
- * A reader may pin an output past the end of its execution, see {@link BufferOwner#pin}: pinned objects detach onto a
- * {@link PinnedMemory} while the next execution starts with fresh memory.
+ * The objects of a query, its sub-queries included, keep at most {@link #MAX_IDLE_BYTES} together. An object
+ * {@link #add adds} itself as it takes memory, and {@link #remove removes} itself as it has none any more, which may happen
+ * while no execution runs. As an execution ends, its objects free what is more than the other executions of the query leave
+ * to it: first what saves the next execution the least for its bytes, see {@link #end}. One that failed leaves nothing, as
+ * an object may have stopped half way, and neither does one that no other follows. No execution pays for what it finds, see
+ * {@link KeptMemory}.
+ * <p>
+ * A reader may pin the outputs of an execution for longer than it runs, see {@link BufferOwner#pin}. They keep the memory
+ * that it has then, and the next execution begins with none.
  */
 public final class ExecutionMemory implements QuietCloseable {
+    // with the allocators, which none counts, 64 KiB at most: every operator over one row fits, and most over 1,000 rows. An
+    // operator that does not fit takes its lists again in each execution, which costs a small query more than its rows do
     public static final int MAX_IDLE_BYTES = 63 * 1024;
+    // a sub-query ends before the query, which has objects too
     private static final int MAX_SUBQUERY_IDLE_BYTES = MAX_IDLE_BYTES / 4;
+    // a limit of this many times what the objects keep, 4 MiB at most, leaves them room to grow another way
     private static final int MIN_LIMIT_FACTOR = 64;
-    private final ObjList<Kept> kept = new ObjList<>();
+    // memory that its next user writes anew, see Kept#isBlock: an execution that keeps all of it does not look at it
+    private final ObjList<Kept> blocks = new ObjList<>();
+    // the operators, whose tag is one of their own
+    private final ObjList<Kept> operators = new ObjList<>();
+    // the outputs, the states of expressions and the fetches
+    private final ObjList<Kept> others = new ObjList<>();
+    // that of the query whose sub-query the execution belongs to, or this one
     private final ExecutionMemory root;
+    // the tag of the operators that free what is more than the objects may keep, or that of all objects
+    private int excessTag = MemoryTag.NATIVE_DEFAULT;
+    // of the root: whether other executions follow
     private boolean hasNext;
+    // of the root: whether any subquery ExecutionMemory shares this root (elides synchronized(root) on flat queries)
     private volatile boolean hasSubqueries;
+    // what the objects keep while no execution runs, of the room below
     private long idleBytes;
+    // of the root: what the idle executions of the query leave of the most that it keeps
     private long idleRoom = MAX_IDLE_BYTES;
+    // what the objects may keep as the execution ends, or MAX_VALUE while all of them fit
     private long maxBytes = Long.MAX_VALUE;
     private volatile KeptMemory memory = newMemory();
 
     /**
-     * {@code outer}: the memory of the query that this execution is a sub-query of, or null.
+     * {@code outer}: the memory of the query that the execution is a sub-query of, or null.
      */
     public ExecutionMemory(@Nullable ExecutionMemory outer) {
         if (outer != null) {
@@ -72,17 +98,29 @@ public final class ExecutionMemory implements QuietCloseable {
     }
 
     /**
-     * The allocator for native objects of {@code memoryTag} in {@code memory}, or in {@code tracker} when null.
+     * The allocator of native objects of {@code memoryTag} that take their memory from {@code memory}, or without it, from {@code tracker}.
      */
     public static long allocator(@Nullable ExecutionMemory memory, int memoryTag, @Nullable MemoryTracker tracker) {
         return memory != null ? memory.memory.getAllocator(memoryTag) : Unsafe.getNativeAllocator(memoryTag, tracker);
     }
 
     /**
-     * The memory of the execution under {@code context}, or null when native objects end with the execution.
+     * The memory of the execution under {@code context}, or null for one whose native objects end with it, such as that of
+     * a live view. The buffer pools of all drivers have it, as their outputs come and go with the batches.
      */
     public static @Nullable ExecutionMemory of(SqlExecutionContext context) {
         return context instanceof CursorContext cursor ? cursor.getExecutionMemory() : null;
+    }
+
+    private static void destroy(ObjList<Kept> list, int i) {
+        final Kept object = list.getQuick(i);
+        try {
+            object.destroy();
+        } finally {
+            if (i < list.size() && list.getQuick(i) == object) {
+                list.remove(i);
+            }
+        }
     }
 
     private static KeptMemory newMemory() {
@@ -97,23 +135,38 @@ public final class ExecutionMemory implements QuietCloseable {
         );
     }
 
-    public synchronized void add(Kept object) {
-        kept.add(object);
+    private static int operatorBit(int tag) {
+        return switch (tag) {
+            case MemoryTag.NATIVE_CIRCULAR_BUFFER -> 1;
+            case MemoryTag.NATIVE_GROUP_BY_FUNCTION -> 2;
+            case MemoryTag.NATIVE_JOIN_MAP -> 4;
+            case MemoryTag.NATIVE_LATEST_BY_LONG_LIST -> 8;
+            case MemoryTag.NATIVE_SAMPLE_BY_LONG_LIST -> 16;
+            case MemoryTag.NATIVE_TREE_CHAIN -> 32;
+            default -> 0;
+        };
     }
 
     /**
-     * Begins an execution, charged to {@code tracker} if any.
+     * Several drivers may add objects at once.
+     */
+    public synchronized void add(Kept object) {
+        listOf(object).add(object);
+    }
+
+    /**
+     * Begins an execution, which {@code tracker} pays for, if any.
      */
     public synchronized void begin(@Nullable MemoryTracker tracker) {
-        final long retained = idleBytes;
-        if (retained != 0) {
-            returnRoomToRoot(retained);
+        final long kept = idleBytes;
+        if (kept != 0) {
+            returnRoomToRoot(kept);
             idleBytes = 0;
         }
-        // Operator allocations grow in geometric steps from their retained size, which can exceed the first
-        // execution's peak near a tight memory limit; drop retained state so the run starts clean.
-        if (tracker != null && tracker.hasLimit() && retained > tracker.getAvailableBytes() / MIN_LIMIT_FACTOR && hasOperators()) {
-            CairoException.rethrowCleanupFailure(destroyAll(null));
+        // the lists of an operator grow in steps from the size that they are found with, which may end higher than the steps
+        // of the first execution. Near the limit that counts, so the execution begins as the first one did
+        if (tracker != null && tracker.hasLimit() && kept > tracker.getAvailableBytes() / MIN_LIMIT_FACTOR && operators.size() > 0) {
+            CairoException.rethrowCleanupFailure(destroyAll());
         }
         memory.begin(tracker);
     }
@@ -125,13 +178,16 @@ public final class ExecutionMemory implements QuietCloseable {
         return memory.calloc(bytes);
     }
 
+    /**
+     * The owners of the objects have closed them, but for the buffer pools, which have no end of their own.
+     */
     @Override
     public synchronized void close() {
         if (idleBytes != 0) {
             returnRoomToRoot(idleBytes);
             idleBytes = 0;
         }
-        CairoException.rethrowCleanupFailure(Misc.freeBestEffort(destroyAll(null), memory));
+        CairoException.rethrowCleanupFailure(Misc.freeBestEffort(destroyAll(), memory));
     }
 
     /**
@@ -142,44 +198,83 @@ public final class ExecutionMemory implements QuietCloseable {
     }
 
     /**
-     * Ends the execution: renews non-block objects in one pass, keeping all when at or below budget and destroying
-     * all when failed, unpooled, or still above budget.
+     * Ends the execution, whose objects no one uses any more. {@code isFailed}: whether they go. Returns {@code failure}
+     * with a failure of its own.
+     * <p>
+     * What takes few allocations to make again for its bytes goes first. The pools have dropped the outputs that a driver
+     * alone does not need, see {@link BufferPool#release}. An operator that takes more than the room by itself shrinks or
+     * goes, as nothing else could make place for it. Then the objects free their lists, then the outputs, descriptions and
+     * states go, and last the operators.
      */
     public synchronized @Nullable Throwable end(boolean isFailed, @Nullable Throwable failure) {
         if (idleBytes != 0) {
             returnRoomToRoot(idleBytes);
             idleBytes = 0;
         }
-        for (int i = kept.size() - 1; i >= 0; i--) {
-            final Kept object = kept.getQuick(i);
-            if (!object.isBlock() && object.isPinned()) {
+        for (int i = others.size() - 1; i >= 0; i--) {
+            if (others.getQuick(i).isPinned()) {
                 return leavePinned(failure);
             }
         }
         final boolean isSubquery = this != root;
         final long blockBytes = isSubquery ? memory.getBlockSize() : 0;
         final long room = isFailed ? 0 : takeRoomFromRoot(isSubquery ? MAX_SUBQUERY_IDLE_BYTES : MAX_IDLE_BYTES);
-        final long limit = room > blockBytes ? room - blockBytes : 0;
-        maxBytes = limit > 0 && memory.getBytes() <= limit ? Long.MAX_VALUE : limit;
+        maxBytes = room > blockBytes ? room - blockBytes : 0;
+        if (maxBytes > 0 && memory.getBytes() <= maxBytes) {
+            // nothing goes, and no object looks for what it has to free
+            maxBytes = Long.MAX_VALUE;
+        }
         try {
-            if (limit > 0) {
+            if (maxBytes > 0) {
                 try {
-                    for (int i = kept.size() - 1; i >= 0; i = Math.min(i, kept.size()) - 1) {
-                        final Kept object = kept.getQuick(i);
-                        if (!object.isBlock()) {
+                    final int overflowTags = maxBytes < Long.MAX_VALUE ? overflowTags() : 0;
+                    if (overflowTags != 0) {
+                        // Phase 1: shrink operators of each tag that alone exceeds the room, once each.
+                        for (int i = operators.size() - 1; i >= 0; i = Math.min(i, operators.size()) - 1) {
+                            final Kept object = operators.getQuick(i);
+                            final int tag = object.getMemoryTag();
+                            if ((overflowTags & operatorBit(tag)) != 0) {
+                                excessTag = tag;
+                                object.renew();
+                            }
+                        }
+                        // Phase 2: destroy any operator whose kind alone still exceeds the room after all of its kind shrank.
+                        for (int i = operators.size() - 1; i >= 0; i = Math.min(i, operators.size()) - 1) {
+                            final int tag = operators.getQuick(i).getMemoryTag();
+                            if ((overflowTags & operatorBit(tag)) != 0) {
+                                excessTag = tag;
+                                if (getExcessBytes() > 0) {
+                                    destroy(operators, i);
+                                }
+                            }
+                        }
+                    }
+                    excessTag = MemoryTag.NATIVE_DEFAULT;
+                    // Phase 3: renew non-operators first (from the last on, as an output may hold batches of its run)
+                    // so outputs, states and fetches shrink before non-overflowing operators.
+                    for (int i = others.size() - 1; i >= 0; i = Math.min(i, others.size()) - 1) {
+                        others.getQuick(i).renew();
+                    }
+                    // Phase 4: renew remaining operators once each so state always resets, and re-shrink any
+                    // previously overflowing operator that survived Phase 2 if total kept memory still exceeds the room.
+                    for (int i = operators.size() - 1; i >= 0; i = Math.min(i, operators.size()) - 1) {
+                        final Kept object = operators.getQuick(i);
+                        if (overflowTags == 0 || (overflowTags & operatorBit(object.getMemoryTag())) == 0 || getExcessBytes() > 0) {
                             object.renew();
                         }
                     }
                 } catch (Throwable th) {
                     failure = Misc.foldCleanupFailure(failure, th);
+                    excessTag = MemoryTag.NATIVE_DEFAULT;
                     maxBytes = 0;
                 }
             }
-            if (maxBytes == 0 || (maxBytes < Long.MAX_VALUE && memory.getBytes() > maxBytes)) {
-                failure = destroyAll(failure);
-                assert kept.size() == 0 : "a native object stays in the list";
-            }
+            failure = destroyExcess(blocks, failure);
+            failure = destroyExcess(others, failure);
+            failure = destroyExcess(operators, failure);
+            assert maxBytes > 0 || isEmpty() : "a native object stays in the list";
         } finally {
+            excessTag = MemoryTag.NATIVE_DEFAULT;
             maxBytes = Long.MAX_VALUE;
             final long keptBytes = memory.getBytes();
             try {
@@ -187,7 +282,7 @@ public final class ExecutionMemory implements QuietCloseable {
             } catch (Throwable th) {
                 failure = Misc.foldCleanupFailure(failure, th);
             }
-            if ((isFailed || isSubquery) && keptBytes == 0 && kept.size() == 0) {
+            if ((isFailed || isSubquery) && keptBytes == 0 && isEmpty()) {
                 try {
                     memory.close();
                 } catch (Throwable th) {
@@ -220,10 +315,13 @@ public final class ExecutionMemory implements QuietCloseable {
     }
 
     /**
-     * Bytes above the idle budget during {@link #end}, or 0 when everything fits.
+     * What the objects have to free as the execution ends, 0 before.
      */
     public long getExcessBytes() {
-        return maxBytes == Long.MAX_VALUE ? 0 : Math.max(memory.getBytes() - maxBytes, 0);
+        if (maxBytes == Long.MAX_VALUE) {
+            return 0;
+        }
+        return Math.max((excessTag == MemoryTag.NATIVE_DEFAULT ? memory.getBytes() : memory.getBytes(excessTag)) - maxBytes, 0);
     }
 
     /**
@@ -234,38 +332,32 @@ public final class ExecutionMemory implements QuietCloseable {
     }
 
     public synchronized void remove(Kept object) {
-        int i = kept.size() - 1;
-        while (i >= 0 && kept.getQuick(i) != object) {
+        final ObjList<Kept> list = listOf(object);
+        int i = list.size() - 1;
+        while (i >= 0 && list.getQuick(i) != object) {
             i--;
         }
         if (i >= 0) {
-            kept.remove(i);
+            list.remove(i);
         }
     }
 
     /**
-     * Marks this root memory as pooled so executions may retain idle state for subsequent runs.
+     * Tells that other executions follow each one of the query, which has no outer one.
      */
     public void setNext() {
         assert this == root;
         hasNext = true;
     }
 
-    private void destroy(int i) {
-        final Kept object = kept.getQuick(i);
-        try {
-            object.destroy();
-        } finally {
-            if (i < kept.size() && kept.getQuick(i) == object) {
-                kept.remove(i);
-            }
-        }
+    private @Nullable Throwable destroyAll() {
+        return destroyAll(blocks, destroyAll(others, destroyAll(operators, null)));
     }
 
-    private @Nullable Throwable destroyAll(@Nullable Throwable failure) {
-        for (int i = kept.size() - 1; i >= 0; i = Math.min(i, kept.size()) - 1) {
+    private @Nullable Throwable destroyAll(ObjList<Kept> list, @Nullable Throwable failure) {
+        for (int i = list.size() - 1; i >= 0; i = Math.min(i, list.size()) - 1) {
             try {
-                destroy(i);
+                destroy(list, i);
             } catch (Throwable th) {
                 failure = Misc.foldCleanupFailure(failure, th);
             }
@@ -273,35 +365,43 @@ public final class ExecutionMemory implements QuietCloseable {
         return failure;
     }
 
-    private boolean hasOperators() {
-        for (int i = kept.size() - 1; i >= 0; i--) {
-            if (kept.getQuick(i).getMemoryTag() != MemoryTag.NATIVE_DEFAULT) {
-                return true;
+    private @Nullable Throwable destroyExcess(ObjList<Kept> list, @Nullable Throwable failure) {
+        for (int i = list.size() - 1; i >= 0 && (maxBytes == 0 || getExcessBytes() > 0); i = Math.min(i, list.size()) - 1) {
+            try {
+                destroy(list, i);
+            } catch (Throwable th) {
+                failure = Misc.foldCleanupFailure(failure, th);
             }
         }
-        return false;
+        return failure;
+    }
+
+    private boolean isEmpty() {
+        return blocks.size() == 0 && operators.size() == 0 && others.size() == 0;
     }
 
     private @Nullable Throwable leavePinned(@Nullable Throwable failure) {
+        // the execution goes on paying for them, also for those that it found
         memory.payForFound();
         final PinnedMemory pinned = new PinnedMemory(memory);
         try {
-            for (int i = kept.size() - 1; i >= 0; i = Math.min(i, kept.size()) - 1) {
-                final Kept object = kept.getQuick(i);
+            for (int i = others.size() - 1; i >= 0; i = Math.min(i, others.size()) - 1) {
+                final Kept object = others.getQuick(i);
                 try {
-                    if (!object.isBlock() && object.leave(pinned)) {
-                        kept.remove(i);
+                    if (object.leave(pinned)) {
+                        others.remove(i);
                     } else {
-                        destroy(i);
+                        destroy(others, i);
                     }
                 } catch (Throwable th) {
                     failure = Misc.foldCleanupFailure(failure, th);
-                    // close() must not destroy an object that failed to leave
-                    if (i < kept.size() && kept.getQuick(i) == object) {
-                        kept.remove(i);
+                    // close() must not destroy one that failed to leave
+                    if (i < others.size() && others.getQuick(i) == object) {
+                        others.remove(i);
                     }
                 }
             }
+            failure = destroyAll(blocks, destroyAll(operators, failure));
         } finally {
             memory = newMemory();
             try {
@@ -311,6 +411,23 @@ public final class ExecutionMemory implements QuietCloseable {
             }
         }
         return failure;
+    }
+
+    private ObjList<Kept> listOf(Kept object) {
+        return object.getMemoryTag() != MemoryTag.NATIVE_DEFAULT ? operators : object.isBlock() ? blocks : others;
+    }
+
+    private int overflowTags() {
+        int tags = 0;
+        for (int i = operators.size() - 1; i >= 0; i--) {
+            final int tag = operators.getQuick(i).getMemoryTag();
+            final int bit = operatorBit(tag);
+            assert bit != 0;
+            if ((tags & bit) == 0 && memory.getBytes(tag) > maxBytes) {
+                tags |= bit;
+            }
+        }
+        return tags;
     }
 
     private synchronized void returnRoom(long bytes) {
@@ -350,14 +467,15 @@ public final class ExecutionMemory implements QuietCloseable {
         void destroy();
 
         /**
-         * The tag of the memory, which is one of their own for operators that hold rows or groups.
+         * The tag of the memory, which is one of their own for the operators that hold rows or groups.
          */
         default int getMemoryTag() {
             return MemoryTag.NATIVE_DEFAULT;
         }
 
         /**
-         * Whether the memory is a block that its next user overwrites, so {@link #renew} and {@link #isPinned} are skipped.
+         * Whether the memory is a block that its next user writes anew, so {@link #renew} leaves it as it is and no reader
+         * pins it.
          */
         default boolean isBlock() {
             return false;
@@ -371,14 +489,16 @@ public final class ExecutionMemory implements QuietCloseable {
         }
 
         /**
-         * Transfers ownership to {@code memory} (retaining it) and returns true, or false if no longer pinned.
+         * Goes on with {@code memory}, which the object {@link PinnedMemory#retain retains}, and returns true, or false where
+         * no reader pins it any more.
          */
         default boolean leave(PinnedMemory memory) {
             return false;
         }
 
         /**
-         * Resets the native objects and frees excess memory when {@link #getExcessBytes()} is positive.
+         * Has the native objects forget the execution, and free lists while there are {@link #getExcessBytes() bytes} that all
+         * of them have to free.
          */
         void renew();
     }
@@ -388,6 +508,7 @@ public final class ExecutionMemory implements QuietCloseable {
      */
     public static final class PinnedMemory {
         private final KeptMemory memory;
+        // the outputs, and the execution until it has ended
         private final AtomicInteger owners = new AtomicInteger(1);
 
         private PinnedMemory(KeptMemory memory) {

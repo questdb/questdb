@@ -41,6 +41,7 @@ import io.questdb.griffin.engine.functions.test.TestLatchedCounterFunctionFactor
 import io.questdb.mp.WorkerPoolMode;
 import io.questdb.std.Chars;
 import io.questdb.std.FilesFacade;
+import io.questdb.std.ObjList;
 import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8Sequence;
@@ -125,27 +126,28 @@ public class BatchAuxOnlyExplicitIoTest extends AbstractCairoTest {
                     context
             );
 
-            final String[] auxOnlyQueries = {
-                    "SELECT sum(length_bytes(url)), count() FROM aux_ops",
-                    "SELECT counter_id, avg(length_bytes(url)), count() FROM aux_ops WHERE url <> '' GROUP BY counter_id ORDER BY counter_id",
-                    "SELECT count(url), count() FROM aux_ops",
-                    "SELECT counter_id, count(url) FROM aux_ops GROUP BY counter_id ORDER BY counter_id",
-                    "SELECT count() FROM aux_ops WHERE url IS NULL",
-                    "SELECT count() FROM aux_ops WHERE url IS NOT NULL",
-                    "SELECT count() FROM aux_ops WHERE url = ''",
-                    "SELECT count() FROM aux_ops WHERE url = 'abc'",
-                    "SELECT count() FROM aux_ops WHERE url = '123456789'",
-                    "SELECT count() FROM aux_ops WHERE url = 'ééé'",
-                    "SELECT count() FROM aux_ops WHERE url = '😀😀'",
-                    "SELECT count() FROM aux_ops WHERE url IN ('', 'abc', '123456789', NULL)",
-                    "SELECT count() FROM aux_ops WHERE counter_id = 7 AND url IS NOT NULL",
-                    "SELECT counter_id, length_bytes(url) AS len FROM aux_ops WHERE url <> '' ORDER BY ts DESC LIMIT 20"
+            final String[][] auxOnlyQueries = {
+                    {"SELECT sum(length_bytes(url)), count() FROM aux_ops", "723750\t9000\n"},
+                    {"SELECT counter_id, avg(length_bytes(url)), count() FROM aux_ops WHERE url <> '' GROUP BY counter_id ORDER BY counter_id", null},
+                    {"SELECT count(url), count() FROM aux_ops", "8250\t9000\n"},
+                    {"SELECT counter_id, count(url) FROM aux_ops GROUP BY counter_id ORDER BY counter_id", null},
+                    {"SELECT count() FROM aux_ops WHERE url IS NULL", "750\n"},
+                    {"SELECT count() FROM aux_ops WHERE url IS NOT NULL", "8250\n"},
+                    {"SELECT count() FROM aux_ops WHERE url = ''", "750\n"},
+                    {"SELECT count() FROM aux_ops WHERE url = 'abc'", "750\n"},
+                    {"SELECT count() FROM aux_ops WHERE url = '123456789'", "750\n"},
+                    {"SELECT count() FROM aux_ops WHERE url = 'ééé'", "750\n"},
+                    {"SELECT count() FROM aux_ops WHERE url = '😀😀'", "750\n"},
+                    {"SELECT count() FROM aux_ops WHERE url IN ('', 'abc', '123456789', NULL)", "3000\n"},
+                    {"SELECT count() FROM aux_ops WHERE counter_id = 7 AND url IS NOT NULL", "90\n"},
+                    {"SELECT counter_id, length_bytes(url) AS len FROM aux_ops WHERE url <> '' ORDER BY ts DESC LIMIT 20", null}
             };
 
-            for (String sql : auxOnlyQueries) {
+            for (String[] tc : auxOnlyQueries) {
+                final String sql = tc[0];
                 urlDataOpens.set(0);
                 urlAuxOpens.set(0);
-                assertMatchesLegacy(engine, compiler, context, sql, isTracking);
+                assertMatchesMmapBaseline(engine, compiler, context, sql, tc[1], isTracking);
                 Assert.assertEquals("expected url.d never opened for aux-only query: " + sql, 0, urlDataOpens.get());
                 Assert.assertTrue("expected url.i opened for aux-only query: " + sql, urlAuxOpens.get() > 0);
             }
@@ -155,11 +157,12 @@ public class BatchAuxOnlyExplicitIoTest extends AbstractCairoTest {
             try {
                 urlDataOpens.set(0);
                 urlAuxOpens.set(0);
-                assertMatchesLegacy(
+                assertMatchesMmapBaseline(
                         engine,
                         compiler,
                         context,
                         "SELECT counter_id, avg(length_bytes(url)), count() FROM aux_ops WHERE url <> '' GROUP BY counter_id ORDER BY counter_id",
+                        null,
                         isTracking
                 );
                 Assert.assertEquals(0, urlDataOpens.get());
@@ -223,9 +226,21 @@ public class BatchAuxOnlyExplicitIoTest extends AbstractCairoTest {
                     LIMIT 10
                     """;
 
+            final String expectedQ28 = """
+                    0\t512.0\t500
+                    2\t512.0\t600
+                    3\t512.0\t600
+                    4\t512.0\t600
+                    5\t512.0\t500
+                    7\t512.0\t600
+                    8\t512.0\t600
+                    9\t512.0\t600
+                    10\t512.0\t500
+                    12\t512.0\t600
+                    """;
             urlDataOpens.set(0);
             urlAuxOpens.set(0);
-            final PlanAnalysis evidence = assertMatchesLegacy(engine, compiler, context, q28, isTracking);
+            final PlanAnalysis evidence = assertMatchesMmapBaseline(engine, compiler, context, q28, expectedQ28, isTracking);
             Assert.assertEquals("Q28 must never open url.d", 0, urlDataOpens.get());
             Assert.assertTrue("Q28 must open url.i", urlAuxOpens.get() > 0);
             // 12_000 rows x ~512 B = ~6 MB in url.d; aux-only reads only counter_id (48 KB) + url.i (192 KB) = ~240 KB.
@@ -288,7 +303,7 @@ public class BatchAuxOnlyExplicitIoTest extends AbstractCairoTest {
                     LIMIT 10
                     """;
 
-            final PlanAnalysis ev37 = assertMatchesLegacy(engine, compiler, context, q37, isTracking);
+            final PlanAnalysis ev37 = assertMatchesMmapBaseline(engine, compiler, context, q37, null, isTracking);
             Assert.assertTrue("expected two-phase late windows on Q37", ev37.getMetric(PlanAnalysis.Metric.LATE_WINDOWS) > 0);
             final long readBytes37 = ev37.getMetric(PlanAnalysis.Metric.READ_BYTES);
             // Full scan would read >10.5 MB (url.d alone is ~10.2 MB); split late filter skips >75% of url.d.
@@ -310,11 +325,11 @@ public class BatchAuxOnlyExplicitIoTest extends AbstractCairoTest {
                     LIMIT 10
                     """;
 
-            final PlanAnalysis evRev = assertMatchesLegacy(engine, compiler, context, q37Reversed, isTracking);
+            final PlanAnalysis evRev = assertMatchesMmapBaseline(engine, compiler, context, q37Reversed, null, isTracking);
             Assert.assertTrue("expected two-phase late windows on reversed Q37", evRev.getMetric(PlanAnalysis.Metric.LATE_WINDOWS) > 0);
             Assert.assertTrue("expected reversed Q37 READ_BYTES << 10 MB", evRev.getMetric(PlanAnalysis.Metric.READ_BYTES) < 3_000_000L);
 
-            // Fixed-width + LIKE conjunction also benefits from late split.
+            // Fixed-width + LIKE conjunction also benefits from late split (rows with x % 200 = 0 and x % 1000 != 0 match /p/0/).
             final String qLike = """
                     SELECT url, count() AS c
                     FROM hits_q37
@@ -322,7 +337,19 @@ public class BatchAuxOnlyExplicitIoTest extends AbstractCairoTest {
                     GROUP BY url
                     ORDER BY c DESC, url ASC
                     """;
-            final PlanAnalysis evLike = assertMatchesLegacy(engine, compiler, context, qLike, isTracking);
+            final ObjList<String> expectedLikeUrls = new ObjList<>();
+            for (int x = 200; x <= 20_000; x += 200) {
+                if (x % 1_000 != 0) {
+                    final String xs = Integer.toString(x);
+                    expectedLikeUrls.add("https://site.test/p/0/" + "a".repeat(500 - xs.length()) + xs);
+                }
+            }
+            expectedLikeUrls.sort(String::compareTo);
+            final StringSink expectedLike = new StringSink();
+            for (int i = 0, n = expectedLikeUrls.size(); i < n; i++) {
+                expectedLike.put(expectedLikeUrls.getQuick(i)).put("\t1\n");
+            }
+            final PlanAnalysis evLike = assertMatchesMmapBaseline(engine, compiler, context, qLike, expectedLike.toString(), isTracking);
             Assert.assertTrue("expected two-phase late windows on fixed + LIKE", evLike.getMetric(PlanAnalysis.Metric.LATE_WINDOWS) > 0);
             Assert.assertTrue("expected fixed + LIKE READ_BYTES << 10 MB", evLike.getMetric(PlanAnalysis.Metric.READ_BYTES) < 3_000_000L);
         }, configuration, LOG));
@@ -352,7 +379,7 @@ public class BatchAuxOnlyExplicitIoTest extends AbstractCairoTest {
             );
             final String sql = "SELECT v FROM fallible_t WHERE v IS NOT NULL AND (1 / x) > 0";
             final AtomicBoolean ignored = new AtomicBoolean();
-            assertMatchesLegacy(engine, compiler, context, sql, ignored);
+            assertMatchesMmapBaseline(engine, compiler, context, sql, "hello_world_long_value\n", ignored);
         }, configuration, LOG));
     }
 
@@ -393,29 +420,30 @@ public class BatchAuxOnlyExplicitIoTest extends AbstractCairoTest {
                     context
             );
 
-            final String[] dataNeededQueries = {
+            final String[][] dataNeededQueries = {
                     // 10-byte constant (exceeds 9-byte VARCHAR inline limit)
-                    "SELECT count() FROM non_aux WHERE url = '1234567890'",
+                    {"SELECT count() FROM non_aux WHERE url = '1234567890'", "357\n"},
                     // 10 UTF-8 bytes multi-byte constant (5 chars, 10 bytes > 9)
-                    "SELECT count() FROM non_aux WHERE url = 'ééééé'",
+                    {"SELECT count() FROM non_aux WHERE url = 'ééééé'", "357\n"},
                     // 5-element IN list (exceeds Rust TextSet MAX_FEW = 4)
-                    "SELECT count() FROM non_aux WHERE url IN ('a', 'b', 'c', 'd', 'e')",
+                    {"SELECT count() FROM non_aux WHERE url IN ('a', 'b', 'c', 'd', 'e')", "357\n"},
                     // UTF-8 char length (non-ASCII rows need .d)
-                    "SELECT sum(length(url)) FROM non_aux",
+                    {"SELECT sum(length(url)) FROM non_aux", null},
                     // Escapes segment as output column
-                    "SELECT url FROM non_aux WHERE url <> '' LIMIT 10",
+                    {"SELECT url FROM non_aux WHERE url <> '' LIMIT 10", null},
                     // Aggregate needing data bytes
-                    "SELECT min(url), count(DISTINCT url) FROM non_aux",
+                    {"SELECT min(url), count(DISTINCT url) FROM non_aux", null},
                     // GROUP BY VARCHAR key
-                    "SELECT url, count() FROM non_aux GROUP BY url ORDER BY 2 DESC, 1 ASC LIMIT 5",
+                    {"SELECT url, count() FROM non_aux GROUP BY url ORDER BY 2 DESC, 1 ASC LIMIT 5", null},
                     // LIKE filter
-                    "SELECT count() FROM non_aux WHERE url LIKE '%example%'"
+                    {"SELECT count() FROM non_aux WHERE url LIKE '%example%'", "357\n"}
             };
 
-            for (String sql : dataNeededQueries) {
+            for (String[] tc : dataNeededQueries) {
+                final String sql = tc[0];
                 urlDataOpens.set(0);
                 urlAuxOpens.set(0);
-                assertMatchesLegacy(engine, compiler, context, sql, isTracking);
+                assertMatchesMmapBaseline(engine, compiler, context, sql, tc[1], isTracking);
                 Assert.assertTrue("expected url.d opened for query: " + sql, urlDataOpens.get() > 0);
             }
 
@@ -423,7 +451,7 @@ public class BatchAuxOnlyExplicitIoTest extends AbstractCairoTest {
             urlDataOpens.set(0);
             context.getBindVariableService().clear();
             context.getBindVariableService().setVarchar(0, new Utf8String("1234567890"));
-            assertMatchesLegacy(engine, compiler, context, "SELECT count() FROM non_aux WHERE url = $1", isTracking);
+            assertMatchesMmapBaseline(engine, compiler, context, "SELECT count() FROM non_aux WHERE url = $1", "357\n", isTracking);
             Assert.assertTrue("expected url.d opened for bind variable equality", urlDataOpens.get() > 0);
         }, configuration, LOG));
     }
@@ -475,7 +503,7 @@ public class BatchAuxOnlyExplicitIoTest extends AbstractCairoTest {
                     """;
             urlDataOpens.set(0);
             urlAuxOpens.set(0);
-            final PlanAnalysis evAgg = assertMatchesLegacy(engine, compiler, context, sparseAggSql, isTracking);
+            final PlanAnalysis evAgg = assertMatchesMmapBaseline(engine, compiler, context, sparseAggSql, "52605000\t128000\t27500\t500\n", isTracking);
             Assert.assertEquals("sparse late filter must never open url.d", 0, urlDataOpens.get());
             Assert.assertTrue("sparse late filter must open url.i", urlAuxOpens.get() > 0);
             Assert.assertTrue("expected two-phase late windows", evAgg.getMetric(PlanAnalysis.Metric.LATE_WINDOWS) > 0);
@@ -489,9 +517,16 @@ public class BatchAuxOnlyExplicitIoTest extends AbstractCairoTest {
                     ORDER BY ts DESC
                     LIMIT 30
                     """;
+            final StringSink expectedDesc = new StringSink();
+            for (int x = 10_000, taken = 0; taken < 30; x -= 20, taken++) {
+                expectedDesc.put(x % 20).put('\t')
+                        .put(x * 3L).put('\t')
+                        .put(x * 7L).put('\t')
+                        .put(x * 11L).put("\t55\n");
+            }
             urlDataOpens.set(0);
             urlAuxOpens.set(0);
-            assertMatchesLegacy(engine, compiler, context, sparseDescSql, isTracking);
+            assertMatchesMmapBaseline(engine, compiler, context, sparseDescSql, expectedDesc.toString(), isTracking);
             Assert.assertEquals("backward sparse late filter must never open url.d", 0, urlDataOpens.get());
             Assert.assertTrue("backward sparse late filter must open url.i", urlAuxOpens.get() > 0);
         }, configuration, LOG));
@@ -529,19 +564,19 @@ public class BatchAuxOnlyExplicitIoTest extends AbstractCairoTest {
                             );
 
                             final AtomicBoolean ignored = new AtomicBoolean();
-                            final String[] queries = {
-                                    "SELECT count(url), sum(length_bytes(url)) FROM " + tbl,
-                                    "SELECT count(url), sum(length_bytes(url)) FROM " + tbl + " WHERE counter_id = 7",
-                                    "SELECT ksum(d), count(url), sum(length_bytes(url)) FROM " + tbl,
-                                    "SELECT ksum(d), count(url), sum(length_bytes(url)) FROM " + tbl + " WHERE counter_id = 7",
-                                    "SELECT ts, count(url), sum(length_bytes(url)) FROM " + tbl + " SAMPLE BY 1h ORDER BY ts",
-                                    "SELECT ts, count(url), sum(length_bytes(url)) FROM " + tbl + " WHERE counter_id = 7 SAMPLE BY 1h FILL(0) ORDER BY ts",
-                                    "SELECT length_bytes(url) AS lb FROM " + tbl + " GROUP BY length_bytes(url) ORDER BY lb LIMIT 5",
-                                    "SELECT lb FROM (SELECT length_bytes(url) AS lb FROM " + tbl + " GROUP BY length_bytes(url) LIMIT 10) ORDER BY lb",
-                                    "SELECT lb FROM (SELECT DISTINCT length_bytes(url) AS lb FROM " + tbl + " LIMIT 10) ORDER BY lb"
+                            final String[][] queries = {
+                                    {"SELECT count(url), sum(length_bytes(url)) FROM " + tbl, "4500\t303000\n"},
+                                    {"SELECT count(url), sum(length_bytes(url)) FROM " + tbl + " WHERE counter_id = 7", null},
+                                    {"SELECT ksum(d), count(url), sum(length_bytes(url)) FROM " + tbl, null},
+                                    {"SELECT ksum(d), count(url), sum(length_bytes(url)) FROM " + tbl + " WHERE counter_id = 7", null},
+                                    {"SELECT ts, count(url), sum(length_bytes(url)) FROM " + tbl + " SAMPLE BY 1h ORDER BY ts", null},
+                                    {"SELECT ts, count(url), sum(length_bytes(url)) FROM " + tbl + " WHERE counter_id = 7 SAMPLE BY 1h FILL(0) ORDER BY ts", null},
+                                    {"SELECT length_bytes(url) AS lb FROM " + tbl + " GROUP BY length_bytes(url) ORDER BY lb LIMIT 5", "-1\n0\n3\n200\n"},
+                                    {"SELECT lb FROM (SELECT length_bytes(url) AS lb FROM " + tbl + " GROUP BY length_bytes(url) LIMIT 10) ORDER BY lb", "-1\n0\n3\n200\n"},
+                                    {"SELECT lb FROM (SELECT DISTINCT length_bytes(url) AS lb FROM " + tbl + " LIMIT 10) ORDER BY lb", "-1\n0\n3\n200\n"}
                             };
-                            for (String sql : queries) {
-                                assertMatchesLegacy(engine, compiler, context, sql, ignored);
+                            for (String[] tc : queries) {
+                                assertMatchesMmapBaseline(engine, compiler, context, tc[0], tc[1], ignored);
                             }
                         },
                         configuration,
@@ -595,25 +630,27 @@ public class BatchAuxOnlyExplicitIoTest extends AbstractCairoTest {
             TestLatchedCounterFunctionFactory.reset(new TestLatchedCounterFunctionFactory.Callback() {
             });
             try {
-                final String[] observedNeedsData = {
-                        "SELECT sum(CASE WHEN test_latched_counter() THEN 1 ELSE 0 END), sum(length_bytes(url)), count(url) FROM aux_h1m1",
-                        "SELECT counter_id, sum(CASE WHEN test_latched_counter() THEN 1 ELSE 0 END), sum(length_bytes(url)) FROM aux_h1m1 GROUP BY counter_id ORDER BY counter_id",
-                        "SELECT sum(length_bytes(url)) FILTER (WHERE test_latched_counter()), count(url) FROM aux_h1m1"
+                final String[][] observedNeedsData = {
+                        {"SELECT sum(CASE WHEN test_latched_counter() THEN 1 ELSE 0 END), sum(length_bytes(url)), count(url) FROM aux_h1m1", "1500\t77400\t1200\n"},
+                        {"SELECT counter_id, sum(CASE WHEN test_latched_counter() THEN 1 ELSE 0 END), sum(length_bytes(url)) FROM aux_h1m1 GROUP BY counter_id ORDER BY counter_id", null},
+                        {"SELECT sum(length_bytes(url)) FILTER (WHERE test_latched_counter()), count(url) FROM aux_h1m1", "77400\t1200\n"}
                 };
-                for (String sql : observedNeedsData) {
+                for (String[] tc : observedNeedsData) {
+                    final String sql = tc[0];
                     urlDataOpens.set(0);
-                    assertMatchesLegacy(engine, compiler, context, sql, isTracking);
+                    assertMatchesMmapBaseline(engine, compiler, context, sql, tc[1], isTracking);
                     Assert.assertTrue("observed sibling must open url.d for computed VARCHAR arg: " + sql, urlDataOpens.get() > 0);
                 }
 
                 // Bare COUNT(url) bypasses InputProjection and stays aux-only even with an observed sibling.
                 urlDataOpens.set(0);
                 urlAuxOpens.set(0);
-                assertMatchesLegacy(
+                assertMatchesMmapBaseline(
                         engine,
                         compiler,
                         context,
                         "SELECT sum(CASE WHEN test_latched_counter() THEN 1 ELSE 0 END), count(url) FROM aux_h1m1",
+                        "1500\t1200\n",
                         isTracking
                 );
                 Assert.assertEquals("bare count(url) with observed sibling must skip url.d", 0, urlDataOpens.get());
@@ -624,21 +661,22 @@ public class BatchAuxOnlyExplicitIoTest extends AbstractCairoTest {
 
             // M1: Casting ColumnExpressions over VARCHAR must never be treated as aux-only pass-throughs.
             // Specifically, COUNT(url::INT) on non-numeric VARCHAR evaluates to 0 (not 1200 non-null aux entries) and opens url.d.
-            final String[] castQueries = {
-                    "SELECT count(url::INT) FROM aux_h1m1",
-                    "SELECT count() FROM aux_h1m1 WHERE url::STRING = 'abc'",
-                    "SELECT sum(length_bytes(url::STRING)) FROM aux_h1m1",
-                    "SELECT u FROM (SELECT url::STRING AS u FROM aux_h1m1) WHERE u IS NOT NULL ORDER BY u LIMIT 10"
+            final String[][] castQueries = {
+                    {"SELECT count(url::INT) FROM aux_h1m1", "0\n"},
+                    {"SELECT count() FROM aux_h1m1 WHERE url::STRING = 'abc'", "300\n"},
+                    {"SELECT sum(length_bytes(url::STRING)) FROM aux_h1m1", "77400\n"},
+                    {"SELECT u FROM (SELECT url::STRING AS u FROM aux_h1m1) WHERE u IS NOT NULL ORDER BY u LIMIT 10", null}
             };
-            for (String sql : castQueries) {
+            for (String[] tc : castQueries) {
+                final String sql = tc[0];
                 urlDataOpens.set(0);
-                assertMatchesLegacy(engine, compiler, context, sql, isTracking);
+                assertMatchesMmapBaseline(engine, compiler, context, sql, tc[1], isTracking);
                 Assert.assertTrue("casting VARCHAR ColumnExpression must open url.d: " + sql, urlDataOpens.get() > 0);
             }
 
-            // Valid cast COUNT(num_str::INT) must match LEGACY.
+            // Valid cast COUNT(num_str::INT) must return 1500.
             final AtomicBoolean ignored = new AtomicBoolean();
-            assertMatchesLegacy(engine, compiler, context, "SELECT count(num_str::INT) FROM aux_h1m1", ignored);
+            assertMatchesMmapBaseline(engine, compiler, context, "SELECT count(num_str::INT) FROM aux_h1m1", "1500\n", ignored);
         }, configuration, LOG));
     }
 
@@ -776,7 +814,7 @@ public class BatchAuxOnlyExplicitIoTest extends AbstractCairoTest {
                         "SELECT url, count() AS c FROM normal_mixed_varchar GROUP BY url ORDER BY url"
                 };
                 for (String sql : queries) {
-                    assertMatchesLegacy(engine, compiler, context, sql, ignored);
+                    assertMatchesMmapBaseline(engine, compiler, context, sql, null, ignored);
                 }
             }, configuration, LOG);
         });
@@ -837,7 +875,7 @@ public class BatchAuxOnlyExplicitIoTest extends AbstractCairoTest {
                     ORDER BY page_views DESC, url_hash ASC, ts ASC
                     LIMIT 10
                     """;
-            final PlanAnalysis ev40 = assertMatchesLegacy(engine, compiler, context, q40, ignored);
+            final PlanAnalysis ev40 = assertMatchesMmapBaseline(engine, compiler, context, q40, null, ignored);
             Assert.assertTrue("Q40 must use two-phase late windows", ev40.getMetric(PlanAnalysis.Metric.LATE_WINDOWS) > 0);
             final long read40 = ev40.getMetric(PlanAnalysis.Metric.READ_BYTES);
             final long needed40 = ev40.getMetric(PlanAnalysis.Metric.NEEDED_READ_BYTES);
@@ -857,7 +895,7 @@ public class BatchAuxOnlyExplicitIoTest extends AbstractCairoTest {
                     ORDER BY page_views DESC, url_hash ASC, ts ASC
                     LIMIT 10
                     """;
-            final PlanAnalysis ev40Rev = assertMatchesLegacy(engine, compiler, context, q40Reversed, ignored);
+            final PlanAnalysis ev40Rev = assertMatchesMmapBaseline(engine, compiler, context, q40Reversed, null, ignored);
             Assert.assertTrue("reversed Q40 must use late windows", ev40Rev.getMetric(PlanAnalysis.Metric.LATE_WINDOWS) > 0);
             Assert.assertTrue("reversed Q40 READ_BYTES must cut >45%", ev40Rev.getMetric(PlanAnalysis.Metric.READ_BYTES) < 3_600_000L);
 
@@ -874,7 +912,7 @@ public class BatchAuxOnlyExplicitIoTest extends AbstractCairoTest {
                     ORDER BY page_views DESC, win_w ASC, win_h ASC
                     LIMIT 10
                     """;
-            final PlanAnalysis ev41 = assertMatchesLegacy(engine, compiler, context, q41, ignored);
+            final PlanAnalysis ev41 = assertMatchesMmapBaseline(engine, compiler, context, q41, null, ignored);
             Assert.assertTrue("Q41 must use two-phase late windows", ev41.getMetric(PlanAnalysis.Metric.LATE_WINDOWS) > 0);
             final long read41 = ev41.getMetric(PlanAnalysis.Metric.READ_BYTES);
             final long needed41 = ev41.getMetric(PlanAnalysis.Metric.NEEDED_READ_BYTES);
@@ -893,7 +931,7 @@ public class BatchAuxOnlyExplicitIoTest extends AbstractCairoTest {
                     ORDER BY c DESC, win_w ASC, win_h ASC
                     LIMIT 10
                     """;
-            assertMatchesLegacy(engine, compiler, context, denseFixed, ignored);
+            assertMatchesMmapBaseline(engine, compiler, context, denseFixed, null, ignored);
         }, configuration, LOG));
     }
 
@@ -969,7 +1007,7 @@ public class BatchAuxOnlyExplicitIoTest extends AbstractCairoTest {
                     ORDER BY c DESC, search_phrase ASC
                     LIMIT 10
                     """;
-            final PlanAnalysis ev22 = assertMatchesLegacy(engine, compiler, context, q22, isTracking);
+            final PlanAnalysis ev22 = assertMatchesMmapBaseline(engine, compiler, context, q22, null, isTracking);
             Assert.assertTrue("Q22 must use two-phase late windows", ev22.getMetric(PlanAnalysis.Metric.LATE_WINDOWS) > 0);
             final long read22 = ev22.getMetric(PlanAnalysis.Metric.READ_BYTES);
             // Full scan reads >26 MB (url.d alone is ~23.4 MB); Phase 1 reads only title (~3.6 MB) + search_phrase.i (0.7 MB).
@@ -986,7 +1024,7 @@ public class BatchAuxOnlyExplicitIoTest extends AbstractCairoTest {
                     ORDER BY c DESC, search_phrase ASC
                     LIMIT 10
                     """;
-            final PlanAnalysis ev22Rev = assertMatchesLegacy(engine, compiler, context, q22Rev, isTracking);
+            final PlanAnalysis ev22Rev = assertMatchesMmapBaseline(engine, compiler, context, q22Rev, null, isTracking);
             Assert.assertTrue("reversed Q22 must use late windows", ev22Rev.getMetric(PlanAnalysis.Metric.LATE_WINDOWS) > 0);
             Assert.assertTrue("reversed Q22 READ_BYTES must skip url.d", ev22Rev.getMetric(PlanAnalysis.Metric.READ_BYTES) < 10_000_000L);
 
@@ -1001,7 +1039,7 @@ public class BatchAuxOnlyExplicitIoTest extends AbstractCairoTest {
                     ORDER BY c DESC, search_phrase ASC
                     LIMIT 10
                     """;
-            final PlanAnalysis ev21Group = assertMatchesLegacy(engine, compiler, context, q21Group, isTracking);
+            final PlanAnalysis ev21Group = assertMatchesMmapBaseline(engine, compiler, context, q21Group, null, isTracking);
             Assert.assertTrue("Q21 GROUP BY must use late windows on sparse partitions", ev21Group.getMetric(PlanAnalysis.Metric.LATE_WINDOWS) > 0);
             // 35K of 45K rows have ~0% non-null search_phrase, saving >15 MB of url.d vs ~24 MB full scan.
             Assert.assertTrue("Q21 GROUP BY READ_BYTES (" + ev21Group.getMetric(PlanAnalysis.Metric.READ_BYTES) + ") must cut >50%",
@@ -1016,7 +1054,7 @@ public class BatchAuxOnlyExplicitIoTest extends AbstractCairoTest {
                     WHERE url LIKE '%google%'
                       AND search_phrase IS NOT NULL
                     """;
-            final PlanAnalysis ev21Count = assertMatchesLegacy(engine, compiler, context, q21Count, isTracking);
+            final PlanAnalysis ev21Count = assertMatchesMmapBaseline(engine, compiler, context, q21Count, "15\n", isTracking);
             Assert.assertEquals("Q21 COUNT(*) must never open search_phrase.d", 0, spDataOpens.get());
             Assert.assertTrue("Q21 COUNT(*) must open search_phrase.i", spAuxOpens.get() > 0);
             Assert.assertTrue("Q21 COUNT(*) must use late windows", ev21Count.getMetric(PlanAnalysis.Metric.LATE_WINDOWS) > 0);
@@ -1027,8 +1065,8 @@ public class BatchAuxOnlyExplicitIoTest extends AbstractCairoTest {
             //    with Phase-1 aux-only override (and verifies zero memory leak).
             setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 4L << 20);
             try {
-                assertMatchesLegacy(engine, compiler, context, q21Group, isTracking);
-                assertMatchesLegacy(engine, compiler, context, q22, isTracking);
+                assertMatchesMmapBaseline(engine, compiler, context, q21Group, null, isTracking);
+                assertMatchesMmapBaseline(engine, compiler, context, q22, null, isTracking);
                 // Backward scan over Phase-1 aux-only late split.
                 final String q21Backward = """
                         SELECT ts, search_phrase, url
@@ -1038,7 +1076,7 @@ public class BatchAuxOnlyExplicitIoTest extends AbstractCairoTest {
                         ORDER BY ts DESC
                         LIMIT 20
                         """;
-                assertMatchesLegacy(engine, compiler, context, q21Backward, isTracking);
+                assertMatchesMmapBaseline(engine, compiler, context, q21Backward, null, isTracking);
             } finally {
                 setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
             }
@@ -1075,32 +1113,35 @@ public class BatchAuxOnlyExplicitIoTest extends AbstractCairoTest {
 
             // Case 2 guard: `url NOT LIKE '%.google.%'` drops row 0 (`title = ''`), so
             // `(1::DECIMAL(5,0) / length_bytes(title)::DECIMAL(5,0)) > 0` must NOT be reordered ahead of `url NOT LIKE`.
-            assertMatchesLegacy(
+            assertMatchesMmapBaseline(
                     engine,
                     compiler,
                     context,
                     "SELECT url, title FROM guard_t WHERE url NOT LIKE '%.google.%' AND (1::DECIMAL(5,0) / length_bytes(title)::DECIMAL(5,0)) > 0",
+                    "",
                     ignored
             );
 
             // Case 3 guard: `url LIKE '%example%'` drops row 0 (`title = ''`, `search_phrase = NULL`), and fallible
             // division must not reorder across `search_phrase IS NOT NULL`.
-            assertMatchesLegacy(
+            assertMatchesMmapBaseline(
                     engine,
                     compiler,
                     context,
                     "SELECT url, search_phrase FROM guard_t WHERE url LIKE '%example%' AND (1::DECIMAL(5,0) / length_bytes(title)::DECIMAL(5,0)) > 0 AND search_phrase IS NOT NULL",
+                    "",
                     ignored
             );
 
             // Case 4 guard (all fixed-width scan): `a <> 0` drops rows 0 & 1 (`a = 0`) before decimal division by zero;
             // and leading `(1::DECIMAL(5,0) / a::DECIMAL(5,0)) > 0 AND counter_id = 62` MUST fail on row 0 (`a = 0, counter_id = 1`)
             // rather than reordering `counter_id = 62` ahead and masking the error!
-            assertMatchesLegacy(
+            assertMatchesMmapBaseline(
                     engine,
                     compiler,
                     context,
                     "SELECT payload, counter_id FROM guard_t WHERE a <> 0 AND (1::DECIMAL(5,0) / a::DECIMAL(5,0)) > 0 AND counter_id = 62",
+                    "",
                     ignored
             );
             final QueryEngine prev = context.getQueryEngine();
@@ -1123,11 +1164,12 @@ public class BatchAuxOnlyExplicitIoTest extends AbstractCairoTest {
             }
 
             // Volatile conjunct in Case 4 must not be reordered.
-            assertMatchesLegacy(
+            assertMatchesMmapBaseline(
                     engine,
                     compiler,
                     context,
                     "SELECT payload FROM guard_t WHERE rnd_int(0, 1, 0) >= 0 AND counter_id = 62",
+                    "200\n300\n",
                     ignored
             );
 
@@ -1199,23 +1241,25 @@ public class BatchAuxOnlyExplicitIoTest extends AbstractCairoTest {
 
             // 1. Server function call (`txid_current()`) routes the filter predicate to ServerColumns:
             //    both Phase-1 late-filter (`SELECT title, url`) and whole-scan (`SELECT count()`)
-            //    must open title.d and match Legacy exactly.
+            //    must open title.d and match mmap baseline exactly.
             titleDataOpens.set(0);
-            assertMatchesLegacy(
+            assertMatchesMmapBaseline(
                     engine,
                     compiler,
                     context,
                     "SELECT title, url FROM server_aux WHERE title = 'abc' AND txid_current() >= 0 ORDER BY url LIMIT 20",
+                    null,
                     isTracking
             );
             Assert.assertTrue("expected title.d opened when predicate calls txid_current()", titleDataOpens.get() > 0);
 
             titleDataOpens.set(0);
-            assertMatchesLegacy(
+            assertMatchesMmapBaseline(
                     engine,
                     compiler,
                     context,
                     "SELECT count() FROM server_aux WHERE title = 'abc' AND txid_current() >= 0",
+                    "666\n",
                     isTracking
             );
             Assert.assertTrue("expected title.d opened for whole-scan txid_current() predicate", titleDataOpens.get() > 0);
@@ -1228,31 +1272,34 @@ public class BatchAuxOnlyExplicitIoTest extends AbstractCairoTest {
                 Assert.assertFalse("expected custom MicrosecondClock in test context", context.isSystemClock());
 
                 titleDataOpens.set(0);
-                assertMatchesLegacy(
+                assertMatchesMmapBaseline(
                         engine,
                         compiler,
                         context,
                         "SELECT title, url FROM server_aux WHERE title = 'abc' AND systimestamp() > 0 ORDER BY url LIMIT 20",
+                        null,
                         isTracking
                 );
                 Assert.assertTrue("expected title.d opened when predicate calls systimestamp()", titleDataOpens.get() > 0);
 
                 titleDataOpens.set(0);
-                assertMatchesLegacy(
+                assertMatchesMmapBaseline(
                         engine,
                         compiler,
                         context,
                         "SELECT count() FROM server_aux WHERE title = 'abc' AND systimestamp() > 0",
+                        "666\n",
                         isTracking
                 );
                 Assert.assertTrue("expected title.d opened for whole-scan systimestamp() predicate", titleDataOpens.get() > 0);
 
                 titleDataOpens.set(0);
-                assertMatchesLegacy(
+                assertMatchesMmapBaseline(
                         engine,
                         compiler,
                         context,
                         "SELECT title, url FROM server_aux WHERE title = 'abc' AND sysdate() > 0 ORDER BY url LIMIT 20",
+                        null,
                         isTracking
                 );
                 Assert.assertTrue("expected title.d opened when predicate calls sysdate()", titleDataOpens.get() > 0);
@@ -1262,24 +1309,33 @@ public class BatchAuxOnlyExplicitIoTest extends AbstractCairoTest {
         }, configuration, LOG));
     }
 
-    private static PlanAnalysis assertMatchesLegacy(
+    private PlanAnalysis assertMatchesMmapBaseline(
             CairoEngine engine,
             SqlCompiler compiler,
             SqlExecutionContext context,
             String sql,
+            String explicitExpected,
             AtomicBoolean isTracking
     ) throws Exception {
-        final StringSink expected = new StringSink();
+        final StringSink baseline = new StringSink();
         final StringSink actual = new StringSink();
         final QueryEngine prev = context.getQueryEngine();
+        final String prevMode = configuration.getBatchReadMode().getName();
+        final boolean prevLateMat = configuration.isBatchReadLateMaterializationEnabled();
         try {
-            context.setQueryEngine(QueryEngine.LEGACY);
+            context.setQueryEngine(QueryEngine.BATCH);
+            setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "mmap");
+            setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_LATE_MATERIALIZATION_ENABLED, "false");
             try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory();
                  RecordCursor cursor = factory.getCursor(context)) {
-                CursorPrinter.println(cursor, factory.getMetadata(), expected, false, false);
+                CursorPrinter.println(cursor, factory.getMetadata(), baseline, false, false);
+            }
+            if (explicitExpected != null) {
+                TestUtils.assertEquals("mmap baseline mismatch for " + sql, explicitExpected, baseline);
             }
 
-            context.setQueryEngine(QueryEngine.BATCH);
+            setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, prevMode);
+            setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_LATE_MATERIALIZATION_ENABLED, String.valueOf(prevLateMat));
             isTracking.set(true);
             try (BatchMetrics batchMetrics = BatchMetrics.open()) {
                 try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory();
@@ -1288,10 +1344,13 @@ public class BatchAuxOnlyExplicitIoTest extends AbstractCairoTest {
                 } finally {
                     isTracking.set(false);
                 }
-                TestUtils.assertEquals(sql, expected, actual);
+                TestUtils.assertEquals(sql, baseline, actual);
                 return batchMetrics.metrics();
             }
         } finally {
+            isTracking.set(false);
+            setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, prevMode);
+            setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_LATE_MATERIALIZATION_ENABLED, String.valueOf(prevLateMat));
             context.setQueryEngine(prev);
         }
     }

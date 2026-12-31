@@ -8,13 +8,13 @@ use crate::parquet_write::file::WriteOptions;
 use crate::parquet_write::schema::{column_type_to_parquet_type, Column};
 use crate::parquet_write::tests::make_column_with_top;
 use crate::parquet_write::util::transmute_slice;
+use parquet2::bloom_filter::BloomFilterBuilder;
 use parquet2::compression::CompressionOptions;
 use parquet2::page::{DataPageHeader, Page};
 use parquet2::schema::types::{ParquetType, PrimitiveType};
 use parquet2::statistics::{BinaryStatistics, FixedLenStatistics, PrimitiveStatistics};
 use parquet2::write::Version;
 use qdb_core::col_type::{ColumnType, ColumnTypeTag};
-use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 fn write_options() -> WriteOptions {
@@ -345,7 +345,7 @@ fn dict_bloom_hashes_from_all_partitions() {
         .map(|d| make_column_with_top("col", ColumnTypeTag::Int, d, 0, 0))
         .collect();
     let pt = primitive_type_for(ColumnTypeTag::Int);
-    let bloom = Arc::new(Mutex::new(HashSet::new()));
+    let bloom = Arc::new(Mutex::new(BloomFilterBuilder::new()));
     let _ = encode_simd::<i32, false>(&columns, 0, 2, &pt, write_options(), Some(bloom.clone()))
         .expect("encode");
 
@@ -1417,7 +1417,7 @@ fn bloom_normalizes_negative_zero_for_f32_and_f64_in_dict_and_multi_view_plain()
     let f32_neg_zero = vec![-0.0f32, -0.0f32, 1.5f32];
     let col_f32 = make_column_with_top("f32_col", ColumnTypeTag::Float, &f32_neg_zero, 0, 0);
     let pt_f32 = primitive_type_for(ColumnTypeTag::Float);
-    let bloom_f32 = Arc::new(Mutex::new(HashSet::new()));
+    let bloom_f32 = Arc::new(Mutex::new(BloomFilterBuilder::new()));
     encode_simd::<f32, false>(
         &[col_f32],
         0,
@@ -1438,7 +1438,7 @@ fn bloom_normalizes_negative_zero_for_f32_and_f64_in_dict_and_multi_view_plain()
     let f64_neg_zero = vec![-0.0f64, 2.25f64, -0.0f64];
     let col_f64 = make_column_with_top("f64_col", ColumnTypeTag::Double, &f64_neg_zero, 0, 0);
     let pt_f64 = primitive_type_for(ColumnTypeTag::Double);
-    let bloom_f64 = Arc::new(Mutex::new(HashSet::new()));
+    let bloom_f64 = Arc::new(Mutex::new(BloomFilterBuilder::new()));
     encode_simd::<f64, false>(
         &[col_f64],
         0,
@@ -1460,7 +1460,7 @@ fn bloom_normalizes_negative_zero_for_f32_and_f64_in_dict_and_multi_view_plain()
     let p2 = vec![3.5f64];
     let c1 = make_column_with_top("f64_col", ColumnTypeTag::Double, &p1, 0, 0);
     let c2 = make_column_with_top("f64_col", ColumnTypeTag::Double, &p2, 0, 0);
-    let bloom_plain = Arc::new(Mutex::new(HashSet::new()));
+    let bloom_plain = Arc::new(Mutex::new(BloomFilterBuilder::new()));
     plain::encode_simd::<f64>(
         &[c1, c2],
         0,

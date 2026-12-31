@@ -200,7 +200,8 @@ class BatchFilter implements BatchOperator, LiveViewWalInput.ScratchRetaining {
         final int totalRows = input.getRowCount();
         final int from = rowLo;
         final int remaining = totalRows - from;
-        final int sliceRows = isDirectSymbolScan() && (lateRows == null || !lateRows.isKept()) && remaining > BatchRuntime.BATCH_ROW_COUNT
+        final int sliceRows = directSymbolTargetKey >= 0 && !predicate.readsLongBatches()
+                && (lateRows == null || !lateRows.isKept()) && remaining > BatchRuntime.BATCH_ROW_COUNT
                 ? BatchRuntime.BATCH_ROW_COUNT : remaining;
         final BatchMapping selection = output.getIntList(0, sliceRows);
         if (!isResuming) {

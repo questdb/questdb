@@ -65,6 +65,12 @@ final class RangeSelection extends RowSelection {
     // Secondary Stage-1 dictionary filters cannot stay active in range mode when Stage 0 drops rows; listing up to this
     // percentage preserves Stage-1 proof and avoids decoding discarded Stage-1 columns and dropped Stage-0 rows.
     private static final int MAX_SECONDARY_LISTED_PERCENT = 50;
+    // Minimum compressed chunk size before a late-split Stage-1 pre-scan is deferred behind Stage-0 late filtering;
+    // compact dictionary chunks at or below this floor fit in a couple of OS pages even when Stage-0 compresses tightly.
+    private static final long LATE_SPLIT_SECONDARY_MIN_DEFER_BYTES = 8L << 10;
+    // Defer a late-split Stage-1 pre-scan behind Stage-0 late filtering when Stage-1's compressed chunks in the row
+    // group exceed this multiple of Stage-0's compressed chunks (above LATE_SPLIT_SECONDARY_MIN_DEFER_BYTES).
+    private static final long LATE_SPLIT_SECONDARY_COST_RATIO = 2L;
     // And when they form at most one run in so many rows: a decode of listed rows starts over at each run, in the time that
     // a decode of all rows takes for so many. Measured from scattered rows, one in 16, to half of the rows, in runs of 8.
     private static final int ROWS_PER_LISTED_RUN = 16;
@@ -349,8 +355,17 @@ final class RangeSelection extends RowSelection {
         }
         final MorselSource source = this.source;
         final DictionaryConjuncts primary = source.dictionaries;
-        final DictionaryConjuncts secondary = source.secondaryDictionaries;
-        if ((primary == null && secondary == null) || !source.isWindowedMorsel()) {
+        final DictionaryConjuncts rawSecondary = source.secondaryDictionaries;
+        if ((primary == null && rawSecondary == null) || !source.isWindowedMorsel()
+                || (!isPrimaryTested && canUseTopKPrefilter())) {
+            return 0;
+        }
+        final DictionaryConjuncts secondary = rawSecondary != null
+                && (!isPrimaryTested || primary == null || !primary.isApplied())
+                && isLateSplitSecondaryExpensive(rawSecondary)
+                ? null
+                : rawSecondary;
+        if (primary == null && secondary == null) {
             return 0;
         }
         final int lo = source.claimedRowLo;
@@ -1792,6 +1807,24 @@ final class RangeSelection extends RowSelection {
     }
 
     /**
+     * Whether deferring a late-split Stage-1 pre-scan behind Stage-0 late filtering saves I/O and page
+     * decompression on the claimed row group, based on O(1) compressed chunk sizes in Parquet metadata.
+     */
+    private boolean isLateSplitSecondaryExpensive(DictionaryConjuncts secondary) {
+        if (!secondary.isLateSplit() || source.lateFilter == null) {
+            return false;
+        }
+        final long stage1Bytes = windows.compressedColumnBytes(secondary.getFilterColumns());
+        if (stage1Bytes <= LATE_SPLIT_SECONDARY_MIN_DEFER_BYTES) {
+            return false;
+        }
+        final long stage0Bytes = windows.compressedColumnBytes(source.lateFilter.columns);
+        return stage0Bytes >= 0
+                && stage0Bytes <= Long.MAX_VALUE / LATE_SPLIT_SECONDARY_COST_RATIO
+                && stage1Bytes > stage0Bytes * LATE_SPLIT_SECONDARY_COST_RATIO;
+    }
+
+    /**
      * Whether the late filter collects the rows it keeps of the window that the source reads.
      */
     private boolean isCollecting() {
@@ -1873,7 +1906,13 @@ final class RangeSelection extends RowSelection {
         final MorselSource source = this.source;
         final DictionaryConjuncts primary = source.dictionaries;
         final DictionaryConjuncts secondary = source.secondaryDictionaries;
-        if ((primary == null && secondary == null) || !source.isWindowedMorsel()) {
+        if ((primary == null && secondary == null)
+                || !source.isWindowedMorsel()
+                || (!isPrimaryTested && canUseTopKPrefilter())) {
+            isTested = true;
+            return;
+        }
+        if (primary == null && isLateSplitSecondaryExpensive(secondary)) {
             isTested = true;
             return;
         }
@@ -1913,7 +1952,11 @@ final class RangeSelection extends RowSelection {
         }
 
         boolean isSecondaryApplied = false;
-        if (secondary != null) {
+        // When a two-phase late-split filter deferred Stage 1 behind a cheaper Stage 0 predicate,
+        // skip pre-scanning Stage 1's columns if Stage 0 did not narrow rows via dictionary filtering
+        // and Stage 1's compressed chunks are materially wider than Stage 0's (e.g., DLBA/PLAIN URL vs INT).
+        // Compact RLE_DICTIONARY Stage-1 chunks still run here so dictionary pruning eliminates rows early.
+        if (secondary != null && (isPrimaryApplied || !isLateSplitSecondaryExpensive(secondary))) {
             final boolean isPrimaryDecided = primary != null && primary.isDecided();
             final @Nullable IntHashSet secConsumed = isPrimaryDecided
                     ? decidedConsumedColumns(secondary)

@@ -62,8 +62,7 @@ import org.jetbrains.annotations.Nullable;
 /**
  * The routing table of the aggregate families: the kernel a bound aggregate call binds and how the partial states of
  * its family merge, each an exhaustive switch over {@link AggregateLowering.Family}. An extension may supply its own
- * kernel. An aggregation uses kernels when every call has one, see
- * {@link #isRouted}.
+ * kernel. An aggregation uses kernels when every call has one, see {@code isRouted}.
  */
 public final class BatchAggregateCompiler {
     // the most digits of the values of a DECIMAL256 sum that fewer than 2^63 rows add up within 256 bits: a value has

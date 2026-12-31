@@ -52,6 +52,7 @@ public class PartitionFrameEncoder {
             boolean statisticsEnabled,
             boolean rawArrayEncoding,
             long rowGroupSize,
+            long rowGroupMaxBytes,
             long dataPageSize,
             int version,
             long bloomFilterColumnIndexesPtr,

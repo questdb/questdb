@@ -33,7 +33,6 @@ import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.std.Chars;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
-import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -68,9 +67,7 @@ public class ProjectionPruningTest extends AbstractCairoTest {
             for (String[] c : cases) {
                 final String sql = c[0] + " ORDER BY id, bid";
                 final String rows = "id\tbid\n" + c[2];
-                final StringSink legacyRows = new StringSink();
-                printSql(sql, legacyRows);
-                TestUtils.assertEquals(sql, rows, legacyRows);
+                assertRowsOnly(sql, rows);
                 final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
                 sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
                 try {
@@ -85,19 +82,21 @@ public class ProjectionPruningTest extends AbstractCairoTest {
             assertQuery("SELECT a.id, b.id bid FROM a JOIN b ON a.k = b.k WHERE b.x > 4")
                     .noLeakCheck()
                     .withBatchPlan("""
-                            -------------------------------------------
-                            | Id | Operation        | Table | Workers |
-                            -------------------------------------------
-                            |  0 | Projection       |       |       1 |
-                            |* 1 | └─Hash Join      |       |       1 |
-                            |  2 |   ├─Table Scan   | a     |       1 |
-                            |  3 |   └─Hash Build   |       |       1 |
-                            |* 4 |     └─Table Scan | b     |       1 |
-                            -------------------------------------------
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |* 1 | └─Hash Join    |       |       1 |
+                            |  2 |   ├─Table Scan | a     |       1 |
+                            |* 3 |   └─Table Scan | b     |       1 |
+                            -----------------------------------------
                             
                               0 - columns: [a.id, b.id AS bid]
                               1 - condition: a.k = b.k
-                              4 - filter: b.x > 4
+                              3 - filter: b.x > 4
+                            
+                            Note
+                              - operation 1 builds the input that reports fewer rows when it executes and probes the other
                             """)
                     .assertsPlan("""
                             SelectedRecord

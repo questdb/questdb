@@ -559,7 +559,7 @@ public class HttpConnectionContext extends IOContext<HttpConnectionContext> impl
             final boolean isExplicit = name != null && name.size() > 0;
             final QueryEngine parsed = isExplicit
                     ? QueryEngine.of(name.asAsciiCharSequence())
-                    : engine.getConfiguration().resolveSqlQueryEngine(engine.getConfiguration().getSqlQueryEngine());
+                    : engine.getConfiguration().getSqlQueryEngine();
             if (parsed == null) {
                 throw SqlException.$(0, "invalid query_engine, expected legacy or batch");
             }

@@ -31,41 +31,51 @@ import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
+import java.util.Objects;
+
 /**
  * The shape that the parentheses of a leading hint give a join of the batch engine, {@code leading((a b) (c d))}: the
  * left side of each pair probes the hash table that the right side builds. The hint gives the join exactly that shape,
- * or EXPLAIN says why it does not, and the rows stay those that the LEGACY engine, which ignores a shape, returns for
- * the query without the hint.
+ * or EXPLAIN says why it does not, and the rows stay those of the unhinted query (and independently computed reference
+ * results).
  * <p>
  * The tests write the shape of a plan as the hint does, each table by its alias, which is the name of the table here,
  * the probing side of each join before the building one.
  */
 public class LeadingShapeHintTest extends AbstractBatchPlanTest {
+    private static final String ABC_ROWS = """
+            aid\tbid\tcid
+            1\t11\t21
+            1\t11\t24
+            2\t12\t22
+            4\t14\t21
+            4\t14\t24
+            """;
     private static final String CHAIN = " FROM a JOIN b ON a.k = b.k JOIN c ON b.m = c.m JOIN d ON c.n = d.n";
+    private static final String CHAIN_ROWS = """
+            aid\tbid\tcid\tdid
+            1\t11\t21\t31
+            1\t11\t21\t32
+            1\t11\t24\t33
+            4\t14\t21\t31
+            4\t14\t21\t32
+            4\t14\t24\t33
+            """;
 
     @Test
     public void testChainOfInnerJoins() throws Exception {
         assertMemoryLeak(() -> {
             createTables();
             // by hand, with a NULL key that matches a NULL one
-            final String expected = """
-                    aid	bid	cid	did
-                    1	11	21	31
-                    1	11	21	32
-                    1	11	24	33
-                    4	14	21	31
-                    4	14	21	32
-                    4	14	24	33
-                    """;
             final String select = " a.id aid, b.id bid, c.id cid, d.id did" + CHAIN;
-            assertQuery("SELECT" + select + " ORDER BY aid, bid, cid, did").noLeakCheck().returns(expected);
+            assertQuery("SELECT" + select + " ORDER BY aid, bid, cid, did").noLeakCheck().returns(CHAIN_ROWS);
             final ObjList<String> shapes = shapes("a", "b", "c", "d");
             Assert.assertEquals(120, shapes.size());
             for (int i = 0, n = shapes.size(); i < n; i++) {
                 final String shape = shapes.getQuick(i);
                 // tables that no condition joins join each of their rows with each
                 assertShape(shape, "SELECT /*+ leading" + shape + " */" + select);
-                assertRows(expected, "SELECT /*+ leading" + shape + " */" + select + " ORDER BY aid, bid, cid, did");
+                assertRows(CHAIN_ROWS, "SELECT /*+ leading" + shape + " */" + select + " ORDER BY aid, bid, cid, did");
             }
         });
     }
@@ -137,8 +147,31 @@ public class LeadingShapeHintTest extends AbstractBatchPlanTest {
             }) {
                 final String select = " a.id aid, b.id bid, c.id cid FROM " + from;
                 final String order = " ORDER BY aid, bid, cid";
-                final String expected = rows(QueryEngine.LEGACY, "SELECT" + select + order);
-                assertRows(expected, "SELECT" + select + order);
+                final String expected = batchRows("SELECT" + select + order);
+                if (from.equals("a LEFT JOIN b ON a.k = b.k LEFT JOIN c ON b.m = c.m")) {
+                    TestUtils.assertEquals("""
+                            aid\tbid\tcid
+                            1\t11\t21
+                            1\t11\t24
+                            2\t12\t22
+                            2\t13\tnull
+                            3\tnull\t25
+                            4\t14\t21
+                            4\t14\t24
+                            """, expected);
+                } else if (from.equals("a JOIN b ON a.k = b.k LEFT JOIN c ON b.m = c.m")) {
+                    TestUtils.assertEquals("""
+                            aid\tbid\tcid
+                            1\t11\t21
+                            1\t11\t24
+                            2\t12\t22
+                            2\t13\tnull
+                            4\t14\t21
+                            4\t14\t24
+                            """, expected);
+                } else if (from.equals("a, b, c WHERE a.k = b.k AND b.m = c.m")) {
+                    TestUtils.assertEquals(ABC_ROWS, expected);
+                }
                 final ObjList<String> shapes = shapes("a", "b", "c");
                 for (String part : new String[]{"(a b)", "(b a)", "(b c)", "(c b)", "(a c)", "(c a)"}) {
                     shapes.add(part);
@@ -163,22 +196,29 @@ public class LeadingShapeHintTest extends AbstractBatchPlanTest {
     public void testOuterJoinBuildsEitherInput() throws Exception {
         assertMemoryLeak(() -> {
             createTables();
+            final String[] conditions = {
+                    "a.k = b.k", "a.k = b.k AND a.m = b.m", "a.k = b.k AND a.id + b.id > 13", "a.k = b.k AND a.id > 1", "a.k = b.k AND b.id < 13",
+                    "a.id + 10 < b.id", "a.id > 2", "a.k = b.k AND 1 = 2"
+            };
             for (String join : new String[]{"LEFT", "RIGHT", "FULL"}) {
-                for (String condition : new String[]{
-                        "a.k = b.k", "a.k = b.k AND a.m = b.m", "a.k = b.k AND a.id + b.id > 13", "a.k = b.k AND a.id > 1", "a.k = b.k AND b.id < 13",
-                        "a.id + 10 < b.id", "a.id > 2", "a.k = b.k AND 1 = 2"
-                }) {
+                for (int condIdx = 0; condIdx < conditions.length; condIdx++) {
+                    final String condition = conditions[condIdx];
                     final String from = " FROM a " + join + " JOIN b ON " + condition;
-                    for (String select : new String[]{
+                    final String[] selects = {
                             " a.id aid, b.id bid" + from, " count(*) n" + from, " a.k, count(*) n, sum(b.id) s" + from + " GROUP BY a.k",
                             " a.id aid, b.id bid" + from + " WHERE b.id > 11", " a.id aid, b.id bid" + from + " WHERE a.id > 1", " a.id aid, b.id bid" + from + " WHERE a.id < 3 AND b.id > 11"
-                    }) {
-                        final String expected = sorted(rows(QueryEngine.LEGACY, "SELECT" + select));
+                    };
+                    for (int sIdx = 0; sIdx < selects.length; sIdx++) {
+                        final String select = selects[sIdx];
+                        final String expected = sorted(batchRows("SELECT" + select));
+                        if (sIdx == 0) {
+                            TestUtils.assertEquals(join + " / " + condition, sorted(expectedOuterJoin(join, condIdx)), expected);
+                        }
                         for (String probing : new String[]{"a", "b"}) {
                             final String building = probing.equals("a") ? "b" : "a";
                             final String sql = "SELECT /*+ leading(" + probing + ' ' + building + ") */" + select;
                             assertNotes(sql);
-                            Assert.assertEquals(sql, expected, sorted(rows(QueryEngine.BATCH, sql)));
+                            TestUtils.assertEquals(sql, expected, sorted(batchRows(sql)));
                             if (!condition.contains("1 = 2")) {
                                 assertTables(sql, probing, building);
                             }
@@ -195,11 +235,20 @@ public class LeadingShapeHintTest extends AbstractBatchPlanTest {
             }
             // a join of several tables is the build of a later step
             final String select = " a.id aid, b.id bid, c.id cid FROM a JOIN b ON a.k = b.k LEFT JOIN c ON b.m = c.m";
+            final String expectedAbcLeft = """
+                    aid\tbid\tcid
+                    1\t11\t21
+                    1\t11\t24
+                    2\t12\t22
+                    2\t13\tnull
+                    4\t14\t21
+                    4\t14\t24
+                    """;
             for (String shape : new String[]{"(c (a b))", "(c (b a))"}) {
                 final String sql = "SELECT /*+ leading(" + shape.substring(1, shape.length() - 1) + ") */" + select;
                 assertShape(shape, sql);
                 assertNotes(sql);
-                assertRows(rows(QueryEngine.LEGACY, "SELECT" + select + " ORDER BY aid, bid, cid"), sql + " ORDER BY aid, bid, cid");
+                assertRows(expectedAbcLeft, sql + " ORDER BY aid, bid, cid");
             }
         });
     }
@@ -211,9 +260,17 @@ public class LeadingShapeHintTest extends AbstractBatchPlanTest {
             execute("CREATE TABLE p AS (SELECT (x * 90_000_000L)::TIMESTAMP ts, x::INT id FROM long_sequence(1_000)) TIMESTAMP(ts) PARTITION BY HOUR");
             execute("CREATE TABLE c AS (SELECT (x * 3)::INT m, x::INT n FROM long_sequence(100))");
             final String kept = "leading(c t): the join builds c, as the query reads the order of the rows it joins c to";
+            final String[] probeConditions = {"c.m = t.k", "c.m = t.k AND c.n < t.id", "c.m + 1_900 < t.id"};
+            final String[][] expectedTotals = {
+                    {"count\tsum\n2000\t2001000\n", "count\tsum\n2000\t2001000\n", "count\tsum\n3520\t4993384\n"},
+                    {"count\tsum\n560\t561960\n", "count\tsum\n560\t561960\n", "count\tsum\n1426\t2808755\n"}
+            };
             // the filter makes the join an INNER or CROSS one, once its order is known
-            for (String filter : new String[]{"", " WHERE n > 2"}) {
-                for (String condition : new String[]{"c.m = t.k", "c.m = t.k AND c.n < t.id", "c.m + 1_900 < t.id"}) {
+            final String[] filters = {"", " WHERE n > 2"};
+            for (int fIdx = 0; fIdx < filters.length; fIdx++) {
+                final String filter = filters[fIdx];
+                for (int cIdx = 0; cIdx < probeConditions.length; cIdx++) {
+                    final String condition = probeConditions[cIdx];
                     final String from = " FROM (SELECT #t.ts, t.id, t.k, c.n FROM t LEFT JOIN c ON " + condition + ")" + filter;
                     // the join puts its rows out as the build holds them, and a sort above it orders them
                     for (String query : new String[]{
@@ -223,14 +280,17 @@ public class LeadingShapeHintTest extends AbstractBatchPlanTest {
                         final String hinted = sql.replace("#", "/*+ leading(c t) */ ");
                         assertTables(hinted, "c", "t");
                         assertNotes(hinted);
-                        assertRows(rows(QueryEngine.LEGACY, sql.replace("#", "")), hinted);
+                        assertSameBatchRows(sql.replace("#", ""), hinted);
+                        if (query.startsWith("SELECT count(), sum(id)")) {
+                            assertRows(expectedTotals[fIdx][cIdx], hinted);
+                        }
                     }
                     // ORDER BY reads the time order of t, which a build of t does not keep
                     final String ordered = "SELECT ts, id, n" + from + " ORDER BY ts";
                     final String orderedHint = ordered.replace("#", "/*+ leading(c t) */ ");
                     assertTables(orderedHint, "t", "c");
                     assertNotes(orderedHint, kept);
-                    Assert.assertEquals(orderedHint, sorted(rows(QueryEngine.LEGACY, ordered.replace("#", ""))), sorted(rows(QueryEngine.BATCH, orderedHint)));
+                    assertSameBatchRowsUnordered(ordered.replace("#", ""), orderedHint);
                     for (String query : new String[]{
                             "SELECT x.id, x.n, p.id pid FROM (SELECT *@) x ASOF JOIN p", "SELECT ts, count()@ SAMPLE BY 1h", "SELECT ts, count() c, first(id) f@ SAMPLE BY 1h FILL(PREV)",
                             "SELECT ts, id, n, sum(id) OVER (ORDER BY ts RANGE BETWEEN 5 SECOND PRECEDING AND CURRENT ROW) s@"
@@ -238,7 +298,7 @@ public class LeadingShapeHintTest extends AbstractBatchPlanTest {
                         final String sql = query.replace("@", from);
                         final String hinted = sql.replace("#", "/*+ leading(c t) */ ");
                         assertNotes(hinted, "leading(c t) ignored: the query needs the designated timestamp of the first input");
-                        Assert.assertEquals(hinted, sorted(rows(QueryEngine.LEGACY, sql.replace("#", ""))), sorted(rows(QueryEngine.BATCH, hinted)));
+                        assertSameBatchRowsUnordered(sql.replace("#", ""), hinted);
                     }
                 }
             }
@@ -253,10 +313,14 @@ public class LeadingShapeHintTest extends AbstractBatchPlanTest {
             for (String test : new String[]{"EXISTS", "NOT EXISTS"}) {
                 for (String filter : new String[]{"", " AND c.id <> a.id", " AND c.id < 22"}) {
                     final String select = String.format(exists, test, filter);
-                    // the LEGACY engine runs no correlated EXISTS
-                    final String matches = "(SELECT count(*) n, a.id aid, b.id bid FROM a, b, c WHERE a.k = b.k AND c.m = b.m" + filter + " GROUP BY aid, bid)";
-                    final String expected = rows(QueryEngine.LEGACY, "SELECT a.id aid, b.id bid FROM a JOIN b ON a.k = b.k LEFT JOIN " + matches
-                            + " x ON x.aid = a.id AND x.bid = b.id WHERE x.n IS " + (test.equals("EXISTS") ? "NOT NULL" : "NULL") + " ORDER BY aid, bid");
+                    final boolean isExists = test.equals("EXISTS");
+                    final boolean isRestricted = filter.equals(" AND c.id < 22");
+                    final String expected;
+                    if (isExists) {
+                        expected = isRestricted ? "aid\tbid\n1\t11\n4\t14\n" : "aid\tbid\n1\t11\n2\t12\n4\t14\n";
+                    } else {
+                        expected = isRestricted ? "aid\tbid\n2\t12\n2\t13\n" : "aid\tbid\n2\t13\n";
+                    }
                     assertRows(expected, "SELECT" + select + " ORDER BY aid, bid");
                     for (String hint : new String[]{
                             "a b c@q", "(a b) c@q", "(b a) c@q", "(b c@q) a", "a (b c@q)", "c@q (a b)", "c@q (b a)", "c@q b a", "(c@q b) a", "a (c@q b)", "c@q", "b c@q", "c@q b",
@@ -288,7 +352,6 @@ public class LeadingShapeHintTest extends AbstractBatchPlanTest {
             final String select = " a.id aid, b.id bid, c.id cid" + " FROM a JOIN b ON a.k = b.k JOIN c ON b.m = c.m";
             final String hinted = "SELECT /*+ leading(a (c b)) */" + select;
             final String order = " ORDER BY aid, bid, cid";
-            final String expected = rows(QueryEngine.LEGACY, "SELECT" + select + order);
             execute("CREATE VIEW shaped AS (" + hinted + ")");
             drainWalAndViewQueues();
             for (String sql : new String[]{
@@ -299,24 +362,42 @@ public class LeadingShapeHintTest extends AbstractBatchPlanTest {
             }) {
                 assertShape("(a (c b))", sql);
                 assertNotes(sql);
-                assertRows(expected, sql + order);
+                assertRows(ABC_ROWS, sql + order);
             }
             // aliases, one of them quoted
             final String aliased = "SELECT /*+ leading(x (\"the c\" y)) */ x.id aid, y.id bid, \"the c\".id cid FROM a x JOIN b y ON x.k = y.k JOIN c \"the c\" ON y.m = \"the c\".m";
             assertShape("(a (c b))", aliased);
-            assertRows(expected, aliased + order);
+            assertRows(ABC_ROWS, aliased + order);
             // each branch of a set operation has a hint of its own, or none
             final String union = hinted + " UNION ALL SELECT /*+ leading((b a) c) */" + select + " UNION ALL SELECT" + select;
             assertShape("(a (c b)) ((b a) c) " + shape("SELECT" + select), union);
             assertNotes(union);
-            assertRows(rows(QueryEngine.LEGACY, "SELECT * FROM (SELECT" + select + " UNION ALL SELECT" + select + " UNION ALL SELECT" + select + ")" + order),
-                    "SELECT * FROM (" + union + ")" + order);
+            assertRows("""
+                    aid\tbid\tcid
+                    1\t11\t21
+                    1\t11\t21
+                    1\t11\t21
+                    1\t11\t24
+                    1\t11\t24
+                    1\t11\t24
+                    2\t12\t22
+                    2\t12\t22
+                    2\t12\t22
+                    4\t14\t21
+                    4\t14\t21
+                    4\t14\t21
+                    4\t14\t24
+                    4\t14\t24
+                    4\t14\t24
+                    """, "SELECT * FROM (" + union + ")" + order);
             // the consumers of the joined rows
             final String counts = " a.id aid, count(*) n, max(c.id) m FROM a JOIN b ON a.k = b.k JOIN c ON b.m = c.m WHERE c.id > $1 GROUP BY a.id ORDER BY n DESC, aid LIMIT 2";
             bindVariableService.clear();
             bindVariableService.setInt(0, 21);
             assertShape("group((a (c b)))", "SELECT /*+ leading(a (c b)) */" + counts);
-            assertRows(rows(QueryEngine.LEGACY, "SELECT" + counts), "SELECT /*+ leading(a (c b)) */" + counts);
+            final String expectedCounts = "aid\tn\tm\n1\t1\t24\n2\t1\t22\n";
+            assertRows(expectedCounts, "SELECT" + counts);
+            assertRows(expectedCounts, "SELECT /*+ leading(a (c b)) */" + counts);
             final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
             sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
             try {
@@ -325,8 +406,21 @@ public class LeadingShapeHintTest extends AbstractBatchPlanTest {
             } finally {
                 sqlExecutionContext.setQueryEngine(previousEngine);
             }
-            TestUtils.assertEquals(rows(QueryEngine.LEGACY, "SELECT * FROM (SELECT" + select + " UNION ALL SELECT" + select + ")" + order),
-                    rows(QueryEngine.LEGACY, "SELECT * FROM copied" + order));
+            final String expectedCopied = """
+                    aid\tbid\tcid
+                    1\t11\t21
+                    1\t11\t21
+                    1\t11\t24
+                    1\t11\t24
+                    2\t12\t22
+                    2\t12\t22
+                    4\t14\t21
+                    4\t14\t21
+                    4\t14\t24
+                    4\t14\t24
+                    """;
+            assertQuery("SELECT * FROM copied" + order).noLeakCheck().returns(expectedCopied);
+            assertRows(expectedCopied, "SELECT * FROM copied" + order);
         });
     }
 
@@ -380,7 +474,6 @@ public class LeadingShapeHintTest extends AbstractBatchPlanTest {
             createTables();
             final String select = " a.id aid, b.id bid, c.id cid, d.id did" + CHAIN;
             final String order = " ORDER BY aid, bid, cid, did";
-            final String expected = rows(QueryEngine.LEGACY, "SELECT" + select + order);
             // the tables that the hint leaves out join after its shape, each where a condition joins it
             for (String[] hint : new String[][]{
                     {"(c d)", "(((c d) b) a)"}, {"(d c)", "(((d c) b) a)"}, {"(b c)", null}, {"(c b)", null}, {"(a (b c))", "((a (b c)) d)"}, {"b (c d)", "((b (c d)) a)"},
@@ -393,7 +486,7 @@ public class LeadingShapeHintTest extends AbstractBatchPlanTest {
                 } else {
                     Assert.assertTrue(shape(sql), shape(sql).startsWith("((" + hint[0]));
                 }
-                assertRows(expected, sql + order);
+                assertRows(CHAIN_ROWS, sql + order);
             }
         });
     }
@@ -414,6 +507,49 @@ public class LeadingShapeHintTest extends AbstractBatchPlanTest {
                 }
             }
         }
+    }
+
+    private static String expectedOuterJoin(String join, int condIdx) {
+        final Integer[][] aRows = {{1, 10, 100}, {2, 20, 200}, {3, 30, 300}, {4, null, null}};
+        final Integer[][] bRows = {{11, 10, 100}, {12, 20, 200}, {13, 20, 300}, {14, null, 100}, {15, 50, null}};
+        final boolean keepLeft = "LEFT".equals(join) || "FULL".equals(join);
+        final boolean keepRight = "RIGHT".equals(join) || "FULL".equals(join);
+        final boolean[] bMatched = new boolean[bRows.length];
+        final StringBuilder sb = new StringBuilder("aid\tbid\n");
+        for (Integer[] a : aRows) {
+            boolean aMatched = false;
+            for (int j = 0; j < bRows.length; j++) {
+                final Integer[] b = bRows[j];
+                final boolean eqK = Objects.equals(a[1], b[1]);
+                final boolean match = switch (condIdx) {
+                    case 0 -> eqK;
+                    case 1 -> eqK && Objects.equals(a[2], b[2]);
+                    case 2 -> eqK && a[0] + b[0] > 13;
+                    case 3 -> eqK && a[0] > 1;
+                    case 4 -> eqK && b[0] < 13;
+                    case 5 -> a[0] + 10 < b[0];
+                    case 6 -> a[0] > 2;
+                    case 7 -> false;
+                    default -> throw new IllegalArgumentException("unexpected condition index: " + condIdx);
+                };
+                if (match) {
+                    aMatched = true;
+                    bMatched[j] = true;
+                    sb.append(a[0]).append('\t').append(b[0]).append('\n');
+                }
+            }
+            if (!aMatched && keepLeft) {
+                sb.append(a[0]).append("\tnull\n");
+            }
+        }
+        if (keepRight) {
+            for (int j = 0; j < bRows.length; j++) {
+                if (!bMatched[j]) {
+                    sb.append("null\t").append(bRows[j][0]).append('\n');
+                }
+            }
+        }
+        return sb.toString();
     }
 
     private static void permute(ObjList<String> shapes, String[] names, int index) {
@@ -454,7 +590,7 @@ public class LeadingShapeHintTest extends AbstractBatchPlanTest {
     }
 
     private void assertRows(String expected, String sql) throws Exception {
-        TestUtils.assertEquals(sql, expected, rows(QueryEngine.BATCH, sql));
+        TestUtils.assertEquals(sql, expected, batchRows(sql));
     }
 
     /**

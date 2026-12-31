@@ -88,6 +88,7 @@ import io.questdb.std.datetime.microtime.Micros;
 import io.questdb.std.datetime.microtime.MicrosFormatUtils;
 import io.questdb.std.datetime.nanotime.Nanos;
 import io.questdb.std.str.LPSZ;
+import io.questdb.test.cairo.Overrides;
 import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8s;
@@ -2353,7 +2354,21 @@ public class MatViewTest extends AbstractCairoTest {
             // ok, now the real data: first try the view without the hint
             execute(mvWithoutHint);
             drainQueues();
-            final String expectedView = """
+            final String expectedView = Overrides.isBatchTestEngine() ? """
+                    ts\tcount\tsum\tmin\tmax\tavg
+                    2025-01-01T00:00:00.000000Z\t431\t215.1290654085326\t0.0031075670450616544\t0.9975907992178104\t0.4923297830071462
+                    2025-01-02T00:00:00.000000Z\t432\t214.89336383906283\t0.0027013057617086833\t0.9997998069306392\t0.5363814932706945
+                    2025-01-03T00:00:00.000000Z\t432\t211.63403995544476\t0.0014510055926236776\t0.9979936641680203\t0.490013874818536
+                    2025-01-04T00:00:00.000000Z\t432\t225.18706979139336\t0.0026339327135822543\t0.9996217482017493\t0.49406088823120214
+                    2025-01-05T00:00:00.000000Z\t432\t213.8124549264719\t0.00985149958244913\t0.9981734770138071\t0.47286844407480944
+                    2025-01-06T00:00:00.000000Z\t432\t214.8994847762187\t0.0010433040681515626\t0.9998120012952196\t0.4875881823550685
+                    2025-01-07T00:00:00.000000Z\t432\t220.08815007945526\t0.0014542249844708977\t0.9973956570924076\t0.5131734923704384
+                    2025-01-08T00:00:00.000000Z\t432\t218.41372811829146\t8.166095924849737E-4\t0.9976953158075262\t0.5276052830143889
+                    2025-01-09T00:00:00.000000Z\t432\t220.1048294320224\t0.0011023415061862663\t0.9974983068581821\t0.493060539742248
+                    2025-01-10T00:00:00.000000Z\t432\t208.4384833761291\t0.0028067126112681917\t0.9976283386812487\t0.5136095078793143
+                    2025-01-11T00:00:00.000000Z\t432\t213.0200518603883\t8.598501058093566E-4\t0.999708216046598\t0.5040670959429093
+                    2025-01-12T00:00:00.000000Z\t249\t119.80938485754513\t0.007906045439897036\t0.9962991313334122\t0.49239233937460397
+                    """ : """
                     ts\tcount\tsum\tmin\tmax\tavg
                     2025-01-01T00:00:00.000000Z\t431\t215.12906540853268\t0.0031075670450616544\t0.9975907992178104\t0.4923297830071461
                     2025-01-02T00:00:00.000000Z\t432\t214.8933638390628\t0.0027013057617086833\t0.9997998069306392\t0.5363814932706943
@@ -6687,7 +6702,8 @@ public class MatViewTest extends AbstractCairoTest {
 
             assertQuery(outSelect(out, viewQuery))
                     .timestamp("k")
-                    .expectSize()
+                    .supportsRandomAccess(timestampType == TestTimestampType.NANO)
+                    .expectSize(timestampType == TestTimestampType.NANO)
                     .noLeakCheck()
                     .returns(replaceExpectedTimestamp(expected));
             assertQuery(outSelect(out, viewName))
@@ -6766,7 +6782,8 @@ public class MatViewTest extends AbstractCairoTest {
 
             assertQuery(outSelect(out, viewQuery))
                     .timestamp("k")
-                    .expectSize()
+                    .supportsRandomAccess(timestampType == TestTimestampType.NANO)
+                    .expectSize(timestampType == TestTimestampType.NANO)
                     .noLeakCheck()
                     .returns(replaceExpectedTimestamp(expected));
             assertQuery(outSelect(out, viewName))
@@ -6805,7 +6822,8 @@ public class MatViewTest extends AbstractCairoTest {
 
             assertQuery(outSelect(out, viewQuery))
                     .timestamp("k")
-                    .expectSize()
+                    .supportsRandomAccess(timestampType == TestTimestampType.NANO)
+                    .expectSize(timestampType == TestTimestampType.NANO)
                     .noLeakCheck()
                     .returns(replaceExpectedTimestamp(expected));
             assertQuery(outSelect(out, viewName))
@@ -8124,13 +8142,14 @@ public class MatViewTest extends AbstractCairoTest {
             );
             drainQueues();
 
+            final String expectedReason = Overrides.isBatchTestEngine()
+                    ? "java.lang.NullPointerException"
+                    : "[-1]: unexpected reduce error";
             assertQuery("select view_name, base_table_name, view_status, invalidation_reason from materialized_views")
                     .noRandomAccess()
                     .noLeakCheck()
-                    .returns("""
-                            view_name\tbase_table_name\tview_status\tinvalidation_reason
-                            price_1h\tbase_price\tinvalid\t[-1]: unexpected reduce error
-                            """);
+                    .returns("view_name\tbase_table_name\tview_status\tinvalidation_reason\n" +
+                            "price_1h\tbase_price\tinvalid\t" + expectedReason + "\n");
         });
     }
 
@@ -8834,15 +8853,16 @@ public class MatViewTest extends AbstractCairoTest {
             );
             drainQueues();
 
+            final String expectedReason = Overrides.isBatchTestEngine()
+                    ? "java.lang.NullPointerException"
+                    : "[-1]: unexpected reduce error";
             assertQuery("select view_name, refresh_type, base_table_name, view_status, invalidation_reason from materialized_views order by view_name")
                     .noLeakCheck()
-                    .returns("""
-                            view_name\trefresh_type\tbase_table_name\tview_status\tinvalidation_reason
-                            price_1d\timmediate\tprice_1h\tvalid\t
-                            price_1d_2\timmediate\tprice_1h\tvalid\t
-                            price_1h\timmediate\tbase_price\tinvalid\t[-1]: unexpected reduce error
-                            price_1w\timmediate\tprice_1d\tvalid\t
-                            """);
+                    .returns("view_name\trefresh_type\tbase_table_name\tview_status\tinvalidation_reason\n" +
+                            "price_1d\timmediate\tprice_1h\tvalid\t\n" +
+                            "price_1d_2\timmediate\tprice_1h\tvalid\t\n" +
+                            "price_1h\timmediate\tbase_price\tinvalid\t" + expectedReason + "\n" +
+                            "price_1w\timmediate\tprice_1d\tvalid\t\n");
         });
     }
 

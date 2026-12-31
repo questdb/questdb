@@ -919,6 +919,9 @@ public class ExportQueryProcessor implements HttpRequestProcessor, HttpRequestHa
                         state.getExportModel().getBloomFilterFpp(),
                         sqlExecutionContext.getBindVariableService()
                 );
+                state.task.setRowGroupMaxBytes(
+                        sqlExecutionContext.getCairoEngine().getConfiguration().getPartitionEncoderParquetRowGroupMaxBytes()
+                );
                 state.task.setMemoryTracker(sqlExecutionContext.getMemoryTracker());
                 exporter.of(state.task);
                 exporter.setExportMode(exportMode);

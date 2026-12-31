@@ -27,16 +27,21 @@ package io.questdb.test.griffin.batch;
 
 import io.questdb.Metrics;
 import io.questdb.PropertyKey;
+import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.CursorPrinter;
+import io.questdb.cairo.GeoHashes;
 import io.questdb.cairo.ImplicitCastException;
+import io.questdb.cairo.TableReader;
+import io.questdb.cairo.TableReaderMetadata;
 import io.questdb.cairo.TableToken;
+import io.questdb.cairo.arr.ArrayTypeDriver;
+import io.questdb.cairo.arr.NoopArrayWriteState;
 import io.questdb.cairo.arr.VarcharArrayParser;
 import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.sql.AtomicBooleanCircuitBreaker;
 import io.questdb.cairo.sql.BindVariableService;
-import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
@@ -67,27 +72,47 @@ import io.questdb.mp.continuation.LaunchResult;
 import io.questdb.mp.continuation.SuspensionScope;
 import io.questdb.mp.continuation.TaskWait;
 import io.questdb.std.Chars;
+import io.questdb.std.Decimal128;
+import io.questdb.std.Decimal256;
+import io.questdb.std.Decimals;
 import io.questdb.std.FiberLocal;
-import io.questdb.std.Hash;
 import io.questdb.std.IntList;
+import io.questdb.std.Long256;
+import io.questdb.std.Long256Impl;
 import io.questdb.std.LongList;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.Numbers;
+import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
 import io.questdb.std.Unsafe;
+import io.questdb.std.Uuid;
 import io.questdb.std.str.StringSink;
+import io.questdb.std.str.Utf8String;
+import io.questdb.std.str.Utf8s;
+import io.questdb.test.cairo.TestTableReaderRecordCursor;
 import io.questdb.test.mp.TestWorkerPool;
 import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
 import org.junit.Assert;
-import org.junit.Before;
 import org.junit.Test;
 
+import java.math.BigDecimal;
+import java.math.RoundingMode;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.BitSet;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -95,6 +120,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.stream.Collectors;
 
 
 public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
@@ -102,19 +128,135 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
     public void testAggregateManyGroupsAcrossBatchesAndFrames() throws Exception {
         assertMemoryLeak(() -> {
             createAllTypes(10_000, "DAY");
-            final String[] queries = {
-                    "SELECT a_long, a_int, count() c, sum(a_double) s, first(a_varchar) f, count_distinct(a_short) cd FROM all_types",
-                    "SELECT a_varchar, a_string, count() c, max(a_long) m FROM all_types",
-                    "SELECT a_int, count() c FROM all_types WHERE a_boolean",
-                    "SELECT count() c, sum(a_long) s, count_distinct(a_varchar) cd, last(a_symbol) l FROM all_types"
+            final TableData t = TableData.read(engine, "all_types");
+            final int cBool = t.col("a_boolean");
+            final int cShort = t.col("a_short");
+            final int cInt = t.col("a_int");
+            final int cLong = t.col("a_long");
+            final int cDouble = t.col("a_double");
+            final int cStr = t.col("a_string");
+            final int cVar = t.col("a_varchar");
+            final int cSym = t.col("a_symbol");
+
+            // Q1: SELECT a_long, a_int, count() c, sum(a_double) s, first(a_varchar) f, count_distinct(a_short) cd FROM all_types
+            final LinkedHashMap<String, Object[]> g1 = new LinkedHashMap<>();
+            // Q2: SELECT a_varchar, a_string, count() c, max(a_long) m FROM all_types
+            final LinkedHashMap<String, Object[]> g2 = new LinkedHashMap<>();
+            // Q3: SELECT a_int, count() c FROM all_types WHERE a_boolean
+            final LinkedHashMap<Integer, Long> g3 = new LinkedHashMap<>();
+            // Q4: SELECT count() c, sum(a_long) s, count_distinct(a_varchar) cd, last(a_symbol) l FROM all_types
+            long q4Count = 0;
+            long q4SumLong = 0;
+            boolean q4HasLong = false;
+            final HashSet<String> q4DistinctVar = new HashSet<>();
+            String q4LastSym = "";
+
+            for (int r = 0; r < t.rowCount; r++) {
+                final long aLong = t.getLong(r, cLong);
+                final boolean aLongNull = t.isNull[r][cLong];
+                final int aInt = t.getInt(r, cInt);
+                final double aDouble = t.getDouble(r, cDouble);
+                final boolean aDoubleNull = t.isNull[r][cDouble];
+                final short aShort = t.getShort(r, cShort);
+                final String aVar = t.getStr(r, cVar);
+                final String aStr = t.getStr(r, cStr);
+
+                final String k1 = aLong + "\t" + aInt;
+                Object[] s1 = g1.get(k1);
+                if (s1 == null) {
+                    final HashSet<Short> shorts = new HashSet<>();
+                    shorts.add(aShort);
+                    s1 = new Object[]{
+                            t.printed[r][cLong], t.printed[r][cInt],
+                            1L, aDoubleNull ? 0.0 : aDouble, !aDoubleNull, t.printed[r][cVar], shorts
+                    };
+                    g1.put(k1, s1);
+                } else {
+                    s1[2] = (Long) s1[2] + 1L;
+                    if (!aDoubleNull) {
+                        s1[3] = (Double) s1[3] + aDouble;
+                        s1[4] = true;
+                    }
+                    @SuppressWarnings("unchecked")
+                    final HashSet<Short> shorts = (HashSet<Short>) s1[6];
+                    shorts.add(aShort);
+                }
+
+                final String k2 = (aVar == null ? "\0N" : "\0V" + aVar) + "\1" + (aStr == null ? "\0N" : "\0V" + aStr);
+                Object[] s2 = g2.get(k2);
+                if (s2 == null) {
+                    s2 = new Object[]{
+                            t.printed[r][cVar], t.printed[r][cStr],
+                            1L, aLongNull ? Numbers.LONG_NULL : aLong, !aLongNull
+                    };
+                    g2.put(k2, s2);
+                } else {
+                    s2[2] = (Long) s2[2] + 1L;
+                    if (!aLongNull) {
+                        if (!(Boolean) s2[4] || aLong > (Long) s2[3]) {
+                            s2[3] = aLong;
+                            s2[4] = true;
+                        }
+                    }
+                }
+
+                if (t.getBool(r, cBool)) {
+                    g3.merge(aInt, 1L, Long::sum);
+                }
+
+                q4Count++;
+                if (!aLongNull) {
+                    q4SumLong += aLong;
+                    q4HasLong = true;
+                }
+                if (aVar != null) {
+                    q4DistinctVar.add(aVar);
+                }
+                q4LastSym = t.printed[r][cSym];
+            }
+
+            final StringBuilder e1 = new StringBuilder("a_long\ta_int\tc\ts\tf\tcd\n");
+            for (Object[] s1 : g1.values()) {
+                @SuppressWarnings("unchecked")
+                final HashSet<Short> shorts = (HashSet<Short>) s1[6];
+                e1.append(s1[0]).append('\t').append(s1[1]).append('\t').append(s1[2]).append('\t')
+                        .append((Boolean) s1[4] ? formatDouble((Double) s1[3]) : "null").append('\t')
+                        .append(s1[5]).append('\t').append(shorts.size()).append('\n');
+            }
+            final StringBuilder e2 = new StringBuilder("a_varchar\ta_string\tc\tm\n");
+            for (Object[] s2 : g2.values()) {
+                e2.append(s2[0]).append('\t').append(s2[1]).append('\t').append(s2[2]).append('\t')
+                        .append((Boolean) s2[4] ? Long.toString((Long) s2[3]) : "null").append('\n');
+            }
+            final StringBuilder e3 = new StringBuilder("a_int\tc\n");
+            for (Map.Entry<Integer, Long> entry : g3.entrySet()) {
+                final int k = entry.getKey();
+                e3.append(k == Numbers.INT_NULL ? "null" : Integer.toString(k)).append('\t').append(entry.getValue()).append('\n');
+            }
+            final String e4 = "c\ts\tcd\tl\n" + q4Count + '\t' + (q4HasLong ? q4SumLong : "null") + '\t'
+                    + q4DistinctVar.size() + '\t' + q4LastSym + '\n';
+
+            final String[][] queries = {
+                    {"SELECT a_long, a_int, count() c, sum(a_double) s, first(a_varchar) f, count_distinct(a_short) cd FROM all_types", e1.toString(), "num"},
+                    {"SELECT a_varchar, a_string, count() c, max(a_long) m FROM all_types", e2.toString(), "exact"},
+                    {"SELECT a_int, count() c FROM all_types WHERE a_boolean", e3.toString(), "exact"},
+                    {"SELECT count() c, sum(a_long) s, count_distinct(a_varchar) cd, last(a_symbol) l FROM all_types", e4, "exact"}
             };
-            for (String sql : queries) {
-                assertBatchMatchesLegacyUnordered(sql);
+            for (String[] q : queries) {
+                if ("num".equals(q[2])) {
+                    assertBatchNumericUnordered(q[0], q[1]);
+                } else {
+                    assertBatchUnordered(q[0], q[1]);
+                }
             }
             sqlExecutionContext.changePageFrameSizes(100, 1_000);
             try {
-                for (String sql : queries) {
-                    assertBatchMatchesLegacyUnordered(sql);
+                for (String[] q : queries) {
+                    if ("num".equals(q[2])) {
+                        assertBatchNumericUnordered(q[0], q[1]);
+                    } else {
+                        assertBatchUnordered(q[0], q[1]);
+                    }
                 }
             } finally {
                 sqlExecutionContext.restoreToDefaultPageFrameSizes();
@@ -132,7 +274,53 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                     + " CASE x % 3 WHEN 0 THEN 1.0E9 WHEN 1 THEN -1.0E9 ELSE x::DOUBLE END d,"
                     + " (x % 10)::DECIMAL(4, 0) n, timestamp_sequence(0, 1000) ts FROM long_sequence(140000)) TIMESTAMP(ts) PARTITION BY HOUR", context);
             final String sql = "SELECT k, sum(d) total, first(id), last(id), count(), sum(n) FROM buffered_keys";
-            assertAggregateParRowsWithinBudgets(compiler, context, sql, 0, 0, 4L << 20);
+            final HashMap<Long, long[]> groups = new HashMap<>();
+            for (long x = 1; x <= 140_000; x++) {
+                final long k;
+                if (x <= 65536 && x % 16 == 0) {
+                    k = Numbers.LONG_NULL;
+                } else if (x <= 65536) {
+                    k = (x % 16) * 1025L;
+                } else if (x <= 81920 && x % 2048 == 2047) {
+                    k = 4000L;
+                } else if (x <= 81920) {
+                    k = (x % 16) * 1025L;
+                } else if (x % 17 == 0) {
+                    k = Numbers.LONG_NULL;
+                } else if (x < 96000) {
+                    k = -(x % 379);
+                } else {
+                    k = x % 1900;
+                }
+                final long d = x % 3 == 0 ? 1_000_000_000L : (x % 3 == 1 ? -1_000_000_000L : x);
+                final long n = x % 10;
+                final long[] st = groups.get(k);
+                if (st == null) {
+                    groups.put(k, new long[]{d, x, x, 1L, n});
+                } else {
+                    st[0] += d;
+                    st[2] = x;
+                    st[3]++;
+                    st[4] += n;
+                }
+            }
+            final StringBuilder expected = new StringBuilder("k\ttotal\tfirst\tlast\tcount\tsum\n");
+            for (Map.Entry<Long, long[]> e : groups.entrySet()) {
+                final long k = e.getKey();
+                final long[] st = e.getValue();
+                expected.append(k == Numbers.LONG_NULL ? "null" : Long.toString(k)).append('\t')
+                        .append(formatDouble((double) st[0])).append('\t')
+                        .append(st[1]).append('\t').append(st[2]).append('\t')
+                        .append(st[3]).append('\t').append(st[4]).append('\n');
+            }
+            TestUtils.assertContains(sql, explainBatch(compiler, context, sql), "Partial Group By");
+            final QueryEngine previousEngine = context.getQueryEngine();
+            context.setQueryEngine(QueryEngine.BATCH);
+            try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
+                assertAggregateParRowsWithinBudgets(factory, context, sortedRows(expected), 0, 0, 4L << 20);
+            } finally {
+                context.setQueryEngine(previousEngine);
+            }
         });
     }
 
@@ -143,12 +331,53 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                     + " CASE WHEN x % 19 = 0 THEN NULL ELSE (x % 16)::INT END k,"
                     + " CASE WHEN x % 23 = 0 THEN NULL WHEN x <= 8192 THEN (x % 32) * 1025 ELSE x % 1750 END l,"
                     + " timestamp_sequence(0, 1000) ts FROM long_sequence(16384)) TIMESTAMP(ts) PARTITION BY HOUR", context);
+            final HashMap<Integer, long[]> byK = new HashMap<>();
+            final HashMap<Long, long[]> byL = new HashMap<>();
+            for (int step = 1; step <= 16_385; step++) {
+                final long x = step <= 16_384 ? step : 1;
+                final int k = x % 19 == 0 ? Numbers.INT_NULL : (int) (x % 16);
+                final long l = x % 23 == 0 ? Numbers.LONG_NULL : (x <= 8192 ? (x % 32) * 1025L : x % 1750);
+                final long[] sk = byK.get(k);
+                if (sk == null) {
+                    byK.put(k, new long[]{x, 1L, x});
+                } else {
+                    sk[0] += x;
+                    sk[1]++;
+                }
+                final long[] sl = byL.get(l);
+                if (sl == null) {
+                    byL.put(l, new long[]{x, 1L, x});
+                } else {
+                    sl[0] += x;
+                    sl[1]++;
+                }
+            }
+            final StringBuilder ekCount = new StringBuilder("k\tsum\tcount\n");
+            final StringBuilder ekFirst = new StringBuilder("k\tsum\tfirst\n");
+            for (Map.Entry<Integer, long[]> e : byK.entrySet()) {
+                final String ks = e.getKey() == Numbers.INT_NULL ? "null" : Integer.toString(e.getKey());
+                final long[] st = e.getValue();
+                ekCount.append(ks).append('\t').append(formatDouble(st[0])).append('\t').append(st[1]).append('\n');
+                ekFirst.append(ks).append('\t').append(formatDouble(st[0])).append('\t').append(st[2]).append('\n');
+            }
+            final StringBuilder elCount = new StringBuilder("l\tsum\tcount\n");
+            final StringBuilder elFirst = new StringBuilder("l\tsum\tfirst\n");
+            for (Map.Entry<Long, long[]> e : byL.entrySet()) {
+                final String ls = e.getKey() == Numbers.LONG_NULL ? "null" : Long.toString(e.getKey());
+                final long[] st = e.getValue();
+                elCount.append(ls).append('\t').append(formatDouble(st[0])).append('\t').append(st[1]).append('\n');
+                elFirst.append(ls).append('\t').append(formatDouble(st[0])).append('\t').append(st[2]).append('\n');
+            }
+            final String[][] cases = {
+                    {"k, sum(d), count()", sortedRows(ekCount)},
+                    {"l, sum(d), count()", sortedRows(elCount)},
+                    {"k, sum(d), first(id)", sortedRows(ekFirst)},
+                    {"l, sum(d), first(id)", sortedRows(elFirst)}
+            };
             final QueryEngine previousEngine = context.getQueryEngine();
-            try (SqlExecutionContextImpl serial = aggregateParSerialContext(engine, context)) {
-                for (String calls : new String[]{"k, sum(d), count()", "l, sum(d), count()", "k, sum(d), first(id)", "l, sum(d), first(id)"}) {
-                    final String sql = "SELECT " + calls + " FROM " + aggregateParStream(aggregateParUnion("slot_keys", 8192));
-                    // the drivers deliver their batches as they are ready, so the groups come in no fixed order
-                    final String expected = sortedRows(printRows(compiler, serial, sql, QueryEngine.LEGACY));
+            try {
+                for (String[] c : cases) {
+                    final String sql = "SELECT " + c[0] + " FROM " + aggregateParStream(aggregateParUnion("slot_keys", 8192));
                     TestUtils.assertContains(explainBatch(compiler, context, sql), "Partial Group By");
                     context.setQueryEngine(QueryEngine.BATCH);
                     try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
@@ -156,7 +385,7 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                             try (RecordCursor cursor = factory.getCursor(context)) {
                                 final StringSink actual = new StringSink();
                                 CursorPrinter.println(cursor, factory.getMetadata(), actual);
-                                TestUtils.assertEquals(sql, expected, sortedRows(actual));
+                                TestUtils.assertEquals(sql, c[1], sortedRows(actual));
                             }
                         }
                     }
@@ -175,17 +404,57 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                     + " (CASE WHEN x % 7 = 0 THEN NULL WHEN x > 4500 THEN x ELSE x % 2 * 257 END)::INT k,"
                     + " CASE WHEN x % 7 = 0 THEN NULL WHEN x > 4500 THEN -x ELSE x % 2 * 4294967297L END l,"
                     + " timestamp_sequence(0, 1000) ts FROM long_sequence(6500)) TIMESTAMP(ts) PARTITION BY HOUR", context);
+            final HashMap<Integer, long[]> byK = new HashMap<>();
+            final HashMap<Long, long[]> byL = new HashMap<>();
+            for (long x = 1; x <= 6500; x++) {
+                final int k = x % 7 == 0 ? Numbers.INT_NULL : (int) (x > 4500 ? x : (x % 2) * 257);
+                final long l = x % 7 == 0 ? Numbers.LONG_NULL : (x > 4500 ? -x : (x % 2) * 4294967297L);
+                final long[] sk = byK.get(k);
+                if (sk == null) {
+                    byK.put(k, new long[]{x, 1L, x, x});
+                } else {
+                    sk[0] += x;
+                    sk[1]++;
+                    sk[3] = x;
+                }
+                final long[] sl = byL.get(l);
+                if (sl == null) {
+                    byL.put(l, new long[]{x, 1L, x, x});
+                } else {
+                    sl[0] += x;
+                    sl[1]++;
+                    sl[3] = x;
+                }
+            }
+            final StringBuilder ek = new StringBuilder("k\tsum\tcount\tmin\tmax\n");
+            for (Map.Entry<Integer, long[]> e : byK.entrySet()) {
+                final long[] st = e.getValue();
+                ek.append(e.getKey() == Numbers.INT_NULL ? "null" : Integer.toString(e.getKey())).append('\t')
+                        .append(formatDouble(st[0])).append('\t').append(st[1]).append('\t').append(st[2]).append('\t').append(st[3]).append('\n');
+            }
+            final StringBuilder el = new StringBuilder("l\tsum\tcount\tmin\tmax\n");
+            for (Map.Entry<Long, long[]> e : byL.entrySet()) {
+                final long[] st = e.getValue();
+                el.append(e.getKey() == Numbers.LONG_NULL ? "null" : Long.toString(e.getKey())).append('\t')
+                        .append(formatDouble(st[0])).append('\t').append(st[1]).append('\t').append(st[2]).append('\t').append(st[3]).append('\n');
+            }
+            final String[][] cases = {{"k", sortedRows(ek)}, {"l", sortedRows(el)}};
             try (SqlExecutionContextImpl serial = aggregateParSerialContext(engine, context)) {
-                for (String key : new String[]{"k", "l"}) {
-                    final String sql = "SELECT " + key + ", sum(d), count(), min(id), max(id) FROM repeated_keys";
-                    final String expected = printRows(compiler, serial, sql, QueryEngine.LEGACY);
-                    serial.setQueryEngine(QueryEngine.BATCH);
+                serial.setQueryEngine(QueryEngine.BATCH);
+                for (String[] c : cases) {
+                    final String sql = "SELECT " + c[0] + ", sum(d), count(), min(id), max(id) FROM repeated_keys";
                     try (RecordCursorFactory factory = compiler.compile(sql, serial).getRecordCursorFactory()) {
+                        String firstRun = null;
                         for (int i = 0; i < 2; i++) {
                             try (RecordCursor cursor = factory.getCursor(serial)) {
                                 final StringSink actual = new StringSink();
                                 CursorPrinter.println(cursor, factory.getMetadata(), actual);
-                                TestUtils.assertEquals(sql, expected, actual);
+                                TestUtils.assertEquals(sql, c[1], sortedRows(actual));
+                                if (firstRun == null) {
+                                    firstRun = actual.toString();
+                                } else {
+                                    TestUtils.assertEquals(sql, firstRun, actual);
+                                }
                             }
                         }
                     }
@@ -204,6 +473,29 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                     ) TIMESTAMP(ts) PARTITION BY DAY
                     """);
             execute("CREATE TABLE rates AS (SELECT (x * 2_000)::DOUBLE min_amount FROM long_sequence(20))");
+            final TableData orders = TableData.read(engine, "orders");
+            final TreeMap<String, Double> totals = new TreeMap<>();
+            final int cCat = orders.col("category");
+            final int cAmt = orders.col("amount");
+            for (int r = 0; r < orders.rowCount; r++) {
+                totals.merge(orders.printed[r][cCat], orders.getDouble(r, cAmt), Double::sum);
+            }
+            final StringBuilder expected = new StringBuilder("category\tc\tc2\n");
+            for (Map.Entry<String, Double> e : totals.entrySet()) {
+                final double tot = e.getValue();
+                int le = 0;
+                int lt = 0;
+                for (int x = 1; x <= 20; x++) {
+                    final double m = x * 2_000.0;
+                    if (m <= tot) {
+                        le++;
+                    }
+                    if (m < tot) {
+                        lt++;
+                    }
+                }
+                expected.append(e.getKey()).append('\t').append(le).append('\t').append(lt).append('\n');
+            }
             final String sql = "SELECT o.category, l.c, r.c c2 FROM ("
                     + "SELECT category, sum(amount) total FROM orders WHERE category ~ $1 AND (amount * $2)::DECIMAL(6, 0) >= 0::DECIMAL(6, 0) GROUP BY category"
                     + ") o JOIN LATERAL (SELECT count() c FROM rates WHERE min_amount <= o.total) l ON true"
@@ -211,33 +503,19 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
             bindVariableService.clear();
             bindVariableService.setStr(0, "(");
             bindVariableService.setLong(1, 1);
-            final String openFailure;
-            final String drainFailure;
-            try (RecordCursorFactory legacy = select(sql)) {
-                openFailure = failureOf(legacy, true);
-                bindVariableService.setStr(0, ".");
-                bindVariableService.setLong(1, 1_000_000);
-                drainFailure = failureOf(legacy, true);
-            }
-            TestUtils.assertContains(openFailure, "Unclosed group");
-            TestUtils.assertContains(drainFailure, "inconvertible value");
-            bindVariableService.setLong(1, 1);
-            final StringSink expected = new StringSink();
-            printSql(sql, expected);
             final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
             sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
             try (RecordCursorFactory factory = select(sql)) {
                 // the producer fails to open, then to compute; no reader gets a row, and the factory works again
                 bindVariableService.setStr(0, "(");
-                TestUtils.assertEquals(openFailure, failureOf(factory, true));
+                TestUtils.assertContains(failureOf(factory, true), "Unclosed group");
                 bindVariableService.setStr(0, ".");
                 bindVariableService.setLong(1, 1_000_000);
-                TestUtils.assertEquals(drainFailure, failureOf(factory, true));
+                TestUtils.assertContains(failureOf(factory, true), "inconvertible value");
                 bindVariableService.setLong(1, 1);
                 assertFactory(expected, factory);
                 execute("INSERT INTO orders VALUES ('d', 1000.0, '2024-02-01')");
-                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
-                printSql(sql, expected);
+                expected.append("d\t0\t0\n");
                 assertFactory(expected, factory);
             } finally {
                 sqlExecutionContext.setQueryEngine(previousEngine);
@@ -257,34 +535,94 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                     ) TIMESTAMP(ts) PARTITION BY HOUR
                     """, context);
             engine.execute("CREATE TABLE rates AS (SELECT (x * 5_000)::DOUBLE min_amount, x / 10.0 rate FROM long_sequence(20))", context);
-            final StringSink expected = new StringSink();
-            final StringSink actual = new StringSink();
-            for (String master : sharedAggregateMasters()) {
-                context.setQueryEngine(QueryEngine.LEGACY);
-                engine.execute("CREATE TABLE m AS (" + String.format(master, "true") + ")", context);
-                TestUtils.printSql(compiler, context, "SELECT o.*, l.c, r.c c2 FROM m" + SHARED_AGGREGATE_READERS, expected);
-                engine.execute("DROP TABLE m", context);
-                final String sql = "SELECT o.*, l.c, r.c c2 FROM (" + String.format(master, "test_latched_counter()") + ")" + SHARED_AGGREGATE_READERS;
-                TestUtils.printSql(compiler, context, sql, actual);
-                TestUtils.assertEquals(expected, actual);
-                context.setQueryEngine(QueryEngine.BATCH);
-                TestUtils.printSql(compiler, context, "EXPLAIN " + sql, actual);
-                final String plan = actual.toString();
-                Assert.assertEquals(plan, 1, occurrences(plan, "Shared Result #1"));
-                Assert.assertEquals(plan, 2, occurrences(plan, "Shared Read #1"));
-                Assert.assertEquals(plan, 1, occurrences(plan, "| orders"));
-                if (master.contains("GROUP BY ts")) {
-                    TestUtils.assertContains(plan, "Partial Group By");
-                }
-                TestLatchedCounterFunctionFactory.reset(null);
-                try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
-                    for (int execution = 1; execution <= 2; execution++) {
-                        try (RecordCursor cursor = factory.getCursor(context)) {
-                            TestUtils.assertCursor(expected, cursor, factory.getMetadata(), true, new StringSink());
+            final long[][] catReg = new long[64][5];
+            final long[] mod3 = new long[3];
+            long grandTotal = 0;
+            final long baseTs = parseMicros("2024-01-01");
+            final StringBuilder expTs = new StringBuilder("ts\ttotal\tc\tc2\n");
+            for (int x = 1; x <= 5_000; x++) {
+                final int amt = x % 100;
+                catReg[x % 64][x % 5] += amt;
+                mod3[amt % 3] += amt;
+                grandTotal += amt;
+                expTs.append(formatTimestamp(baseTs + (x - 1L) * 60_000_000L)).append('\t').append(amt).append("\t0\t0\n");
+            }
+            final StringBuilder expCatReg = new StringBuilder("category\tregion\ttotal\tc\tc2\n");
+            for (int c = 0; c < 64; c++) {
+                for (int r = 0; r < 5; r++) {
+                    final long tot = catReg[c][r];
+                    int le = 0;
+                    int lt = 0;
+                    for (int i = 1; i <= 20; i++) {
+                        final long m = i * 5_000L;
+                        if (m <= tot) {
+                            le++;
                         }
-                        Assert.assertEquals(sql, execution * 5_000, TestLatchedCounterFunctionFactory.getCount());
+                        if (m < tot) {
+                            lt++;
+                        }
+                    }
+                    expCatReg.append(c).append('\t').append(r).append('\t').append(tot).append('\t').append(le).append('\t').append(lt).append('\n');
+                }
+            }
+            int gLe = 0;
+            int gLt = 0;
+            for (int i = 1; i <= 20; i++) {
+                final long m = i * 5_000L;
+                if (m <= grandTotal) {
+                    gLe++;
+                }
+                if (m < grandTotal) {
+                    gLt++;
+                }
+            }
+            final String expGrand = "total\tc\tc2\n" + grandTotal + '\t' + gLe + '\t' + gLt + '\n';
+            final StringBuilder expMod3 = new StringBuilder("k\ttotal\tc\tc2\n");
+            for (int k = 0; k < 3; k++) {
+                final double tot = (double) mod3[k];
+                int le = 0;
+                int lt = 0;
+                for (int i = 1; i <= 20; i++) {
+                    final double m = i * 5_000.0;
+                    if (m <= tot) {
+                        le++;
+                    }
+                    if (m < tot) {
+                        lt++;
                     }
                 }
+                expMod3.append(k).append('\t').append(formatDouble(tot)).append('\t').append(le).append('\t').append(lt).append('\n');
+            }
+            expMod3.append("7\t").append(formatDouble(1e9)).append("\t20\t20\n");
+            final String[] expectedByMaster = {expCatReg.toString(), expGrand, expMod3.toString(), expTs.toString()};
+            final String[] masters = sharedAggregateMasters();
+            final StringSink actual = new StringSink();
+            final QueryEngine previousEngine = context.getQueryEngine();
+            context.setQueryEngine(QueryEngine.BATCH);
+            try {
+                for (int m = 0; m < masters.length; m++) {
+                    final String master = masters[m];
+                    final String sql = "SELECT o.*, l.c, r.c c2 FROM (" + String.format(master, "test_latched_counter()") + ")" + SHARED_AGGREGATE_READERS;
+                    TestUtils.printSql(compiler, context, "EXPLAIN " + sql, actual);
+                    final String plan = actual.toString();
+                    Assert.assertEquals(plan, 1, occurrences(plan, "Shared Result #1"));
+                    Assert.assertEquals(plan, 2, occurrences(plan, "Shared Read #1"));
+                    Assert.assertEquals(plan, 1, occurrences(plan, "| orders"));
+                    if (master.contains("GROUP BY ts")) {
+                        TestUtils.assertContains(plan, "Partial Group By");
+                    }
+                    TestLatchedCounterFunctionFactory.reset(null);
+                    try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
+                        for (int execution = 1; execution <= 2; execution++) {
+                            try (RecordCursor cursor = factory.getCursor(context)) {
+                                TestUtils.assertCursor(expectedByMaster[m], cursor, factory.getMetadata(), true, new StringSink());
+                            }
+                            Assert.assertEquals(sql, execution * 5_000, TestLatchedCounterFunctionFactory.getCount());
+                        }
+                    }
+                }
+            } finally {
+                context.setQueryEngine(previousEngine);
             }
         });
     }
@@ -300,14 +638,75 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                     ) TIMESTAMP(ts) PARTITION BY DAY
                     """);
             execute("CREATE TABLE rates AS (SELECT (x * 5_000)::DOUBLE min_amount, x / 10.0 rate FROM long_sequence(20))");
-            final StringSink expected = new StringSink();
+            final TableData orders = TableData.read(engine, "orders");
+            final int cCat = orders.col("category");
+            final int cReg = orders.col("region");
+            final int cAmt = orders.col("amount");
+            final int cTs = orders.col("ts");
+            final TreeMap<String, Long> catReg = new TreeMap<>();
+            final long[] mod3 = new long[3];
+            long grandTotal = 0;
+            final StringBuilder expTs = new StringBuilder("ts\ttotal\tc\tc2\n");
+            for (int r = 0; r < orders.rowCount; r++) {
+                final long amt = (long) orders.getDouble(r, cAmt);
+                catReg.merge(orders.printed[r][cCat] + "\t" + orders.printed[r][cReg], amt, Long::sum);
+                mod3[(int) (amt % 3)] += amt;
+                grandTotal += amt;
+                expTs.append(orders.printed[r][cTs]).append('\t').append(formatDouble((double) amt)).append("\t0\t0\n");
+            }
+            final StringBuilder expCatReg = new StringBuilder("category\tregion\ttotal\tc\tc2\n");
+            for (Map.Entry<String, Long> e : catReg.entrySet()) {
+                final long tot = e.getValue();
+                int le = 0;
+                int lt = 0;
+                for (int i = 1; i <= 20; i++) {
+                    final long m = i * 5_000L;
+                    if (m <= tot) {
+                        le++;
+                    }
+                    if (m < tot) {
+                        lt++;
+                    }
+                }
+                expCatReg.append(e.getKey()).append('\t').append(formatDouble((double) tot)).append('\t').append(le).append('\t').append(lt).append('\n');
+            }
+            int gLe = 0;
+            int gLt = 0;
+            for (int i = 1; i <= 20; i++) {
+                final long m = i * 5_000L;
+                if (m <= grandTotal) {
+                    gLe++;
+                }
+                if (m < grandTotal) {
+                    gLt++;
+                }
+            }
+            final String expGrand = "total\tc\tc2\n" + formatDouble((double) grandTotal) + '\t' + gLe + '\t' + gLt + '\n';
+            final StringBuilder expMod3 = new StringBuilder("k\ttotal\tc\tc2\n");
+            for (int k = 0; k < 3; k++) {
+                final long tot = mod3[k];
+                int le = 0;
+                int lt = 0;
+                for (int i = 1; i <= 20; i++) {
+                    final long m = i * 5_000L;
+                    if (m <= tot) {
+                        le++;
+                    }
+                    if (m < tot) {
+                        lt++;
+                    }
+                }
+                expMod3.append(k).append('\t').append(formatDouble((double) tot)).append('\t').append(le).append('\t').append(lt).append('\n');
+            }
+            expMod3.append("7\t").append(formatDouble(1e9)).append("\t20\t20\n");
+            final String[] expectedByMaster = {expCatReg.toString(), expGrand, expMod3.toString(), expTs.toString()};
+            final String[] masters = sharedAggregateMasters();
             final StringSink actual = new StringSink();
-            for (String master : sharedAggregateMasters()) {
-                final String sql = "SELECT o.*, l.c, r.c c2 FROM (" + String.format(master, "test_latched_counter()") + ")" + SHARED_AGGREGATE_READERS;
-                execute("CREATE TABLE m AS (" + String.format(master, "true") + ")");
-                printSql("SELECT o.*, l.c, r.c c2 FROM m" + SHARED_AGGREGATE_READERS, expected);
-                execute("DROP TABLE m");
-                assertBatchMatchesLegacy(sql);
+            for (int m = 0; m < masters.length; m++) {
+                final String expected = expectedByMaster[m];
+                final String sql = "SELECT o.*, l.c, r.c c2 FROM (" + String.format(masters[m], "test_latched_counter()") + ")" + SHARED_AGGREGATE_READERS;
+                final int secondNl = expected.indexOf('\n', expected.indexOf('\n') + 1);
+                final String expectedLimit1 = expected.substring(0, secondNl + 1);
                 final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
                 sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
                 try (RecordCursorFactory factory = select(sql)) {
@@ -319,6 +718,7 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                     Assert.assertEquals(sql, 10_000, TestLatchedCounterFunctionFactory.getCount());
                     TestLatchedCounterFunctionFactory.reset(null);
                     printSql(sql + " LIMIT 1", actual);
+                    TestUtils.assertEquals(sql + " LIMIT 1", expectedLimit1, actual);
                     Assert.assertEquals(sql, 5_000, TestLatchedCounterFunctionFactory.getCount());
                     final String plan = explain(sql);
                     Assert.assertEquals(plan, 1, occurrences(plan, "Shared Result #1"));
@@ -327,8 +727,9 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                 } finally {
                     sqlExecutionContext.setQueryEngine(previousEngine);
                 }
-                // a LIMIT stops the master's reader after its first row, and the other readers read every row
-                assertBatchMatchesLegacy(sql + " LIMIT 1");
+                final String timestamp = m == 3 ? "ts" : null;
+                assertBatch(sql, expected, timestamp);
+                assertBatch(sql + " LIMIT 1", expectedLimit1, timestamp);
             }
         });
     }
@@ -348,19 +749,46 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
             engine.execute("insert into r values(129,'1970-01-01T00:01:00',null,null,null,'last cold'),"
                     + "(130,'1970-01-02','hot',array[130d],null,'hot')", context);
             engine.execute("alter table r convert partition to parquet list '1970-01-01'", context);
-            for (String build : new String[]{"r", "(select id,v||'!' v,a,b,late from r limit 130)"}) {
-                final String sql = "select l.k,d.id,d.v,d.a,d.b,d.late from l full join " + build + " d on d.id>=l.k and d.id<l.k+1";
-                context.setQueryEngine(QueryEngine.BATCH);
-                final StringSink plan = new StringSink();
-                TestUtils.printSql(compiler, context, "explain " + sql, plan);
-                Assert.assertTrue(plan.toString(), plan.toString().lines().anyMatch(line -> line.contains("Join") && line.endsWith("4 |")));
-                try (RecordCursorFactory batch = compiler.compile(sql, context).getRecordCursorFactory()) {
-                    context.setQueryEngine(QueryEngine.LEGACY);
-                    try (RecordCursorFactory legacy = compiler.compile(sql, context).getRecordCursorFactory();
-                         RecordCursor reference = legacy.getCursor(context);
-                         RecordCursor result = batch.getCursor(context)) {
-                        TestUtils.assertEquals(reference, legacy.getMetadata(), result, batch.getMetadata(), false);
+            final int[] leftKs = {-1, 3, -2, 3, 128, 130, -3};
+            final String binHex = "00000000 01 02 03 ff";
+            final String[] builds = {"r", "(select id,v||'!' v,a,b,late from r limit 130)"};
+            for (int bi = 0; bi < builds.length; bi++) {
+                final boolean bang = bi == 1;
+                final StringBuilder expected = new StringBuilder("k\tid\tv\ta\tb\tlate\n");
+                final BitSet matched = new BitSet(131);
+                for (int lk : leftKs) {
+                    if (lk >= 1 && lk <= 130) {
+                        matched.set(lk);
+                        final String v = lk <= 128 ? ("载荷" + lk + (bang ? "!" : "")) : (lk == 129 ? (bang ? "!" : "") : ("hot" + (bang ? "!" : "")));
+                        final String a = lk == 129 ? "null" : ("[" + lk + ".0]");
+                        final String b = lk <= 128 ? binHex : "";
+                        final String late = lk <= 128 ? "" : (lk == 129 ? "last cold" : "hot");
+                        expected.append(lk).append('\t').append(lk).append('\t').append(v).append('\t').append(a).append('\t').append(b).append('\t').append(late).append('\n');
+                    } else {
+                        expected.append(lk).append("\tnull\t\tnull\t\t\n");
                     }
+                }
+                for (int id = 1; id <= 130; id++) {
+                    if (!matched.get(id)) {
+                        final String v = id <= 128 ? ("载荷" + id + (bang ? "!" : "")) : (id == 129 ? (bang ? "!" : "") : ("hot" + (bang ? "!" : "")));
+                        final String a = id == 129 ? "null" : ("[" + id + ".0]");
+                        final String b = id <= 128 ? binHex : "";
+                        final String late = id <= 128 ? "" : (id == 129 ? "last cold" : "hot");
+                        expected.append("null\t").append(id).append('\t').append(v).append('\t').append(a).append('\t').append(b).append('\t').append(late).append('\n');
+                    }
+                }
+                final String sql = "select l.k,d.id,d.v,d.a,d.b,d.late from l full join " + builds[bi] + " d on d.id>=l.k and d.id<l.k+1";
+                final QueryEngine previousEngine = context.getQueryEngine();
+                context.setQueryEngine(QueryEngine.BATCH);
+                try {
+                    final StringSink plan = new StringSink();
+                    TestUtils.printSql(compiler, context, "explain " + sql, plan);
+                    Assert.assertTrue(plan.toString(), plan.toString().lines().anyMatch(line -> line.contains("Join") && line.endsWith("4 |")));
+                    try (RecordCursorFactory batch = compiler.compile(sql, context).getRecordCursorFactory()) {
+                        TestUtils.assertEquals(sql, expected, printFactoryRows(batch, context));
+                    }
+                } finally {
+                    context.setQueryEngine(previousEngine);
                 }
             }
         });
@@ -431,7 +859,7 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                     """);
             // Each factory returns one of its arguments, and the plan keeps the call: date_trunc at the timestamp's own
             // unit, replace of an empty term, which returns the value even for a NULL replacement, and not of a
-            // comparison, which legacy complements.
+            // comparison.
             final String sql = "SELECT date_trunc('microsecond', ts) a, date_trunc('nanosecond', tn) n, replace(s, '', r) c, "
                     + "replace(v, '', w) d, replace(k, '', r) e, not(i > 1) f, b AND true g, b OR false h FROM ra";
             assertBatch(sql, """
@@ -440,8 +868,12 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                     \t\t\t\t\tfalse\tfalse\tfalse
                     1969-12-31T23:59:59.999999Z\t1969-12-31T23:59:59.999999999Z\t\t\ty\ttrue\ttrue\ttrue
                     """, null);
-            assertBatchMatchesLegacy(sql);
-            assertBatchMatchesLegacy("SELECT e, count() FROM (" + sql + ") ORDER BY e");
+            assertBatch("SELECT e, count() FROM (" + sql + ") ORDER BY e", """
+                    e\tcount
+                    \t1
+                    x\t1
+                    y\t1
+                    """, null);
         });
     }
 
@@ -455,10 +887,52 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                     + " CASE WHEN x <= 3400 THEN NULL WHEN x <= 13000 THEN ((x-3401)/563-3)*1000000L"
                     + " ELSE (x%5-3)*1000000L END boundary FROM long_sequence(19013)))"
                     + " TIMESTAMP(ts) PARTITION BY HOUR", context);
+            final TreeMap<long[], long[]> groupsMap = new TreeMap<>((a, b) -> {
+                final int cmp = Long.compare(a[0], b[0]);
+                return cmp != 0 ? cmp : Integer.compare((int) a[1], (int) b[1]);
+            });
+            for (long x = 1; x <= 19_013; x++) {
+                final int k;
+                if (x % 97 == 0) {
+                    k = Numbers.INT_NULL;
+                } else if (x >= 4800 && x <= 8200) {
+                    k = (int) (x * 257);
+                } else if (x % 7 == 0) {
+                    k = (int) -(x % 31);
+                } else {
+                    k = (int) ((x % 13) * 65536 + x % 3);
+                }
+                final long b;
+                if (x <= 3400) {
+                    b = Numbers.LONG_NULL;
+                } else if (x <= 13000) {
+                    b = ((x - 3401) / 563 - 3) * 1_000_000L;
+                } else {
+                    b = (x % 5 - 3) * 1_000_000L;
+                }
+                final long[] key = {b, k};
+                final long[] st = groupsMap.get(key);
+                if (st == null) {
+                    groupsMap.put(key, new long[]{x, x, 1L});
+                } else {
+                    st[0] += x;
+                    st[1] = x;
+                    st[2]++;
+                }
+            }
             try (SqlExecutionContextImpl serial = aggregateParSerialContext(engine, context)) {
                 for (String type : new String[]{"TIMESTAMP", "TIMESTAMP_NS"}) {
+                    final boolean isNs = "TIMESTAMP_NS".equals(type);
+                    final StringBuilder expected = new StringBuilder("k\tb\tsum\tmax\tcount\n");
+                    for (Map.Entry<long[], long[]> e : groupsMap.entrySet()) {
+                        final long b = e.getKey()[0];
+                        final int k = (int) e.getKey()[1];
+                        final long[] st = e.getValue();
+                        final String bStr = b == Numbers.LONG_NULL ? "" : (isNs ? formatTimestampNs(b * 1_000L) : formatTimestamp(b));
+                        expected.append(k == Numbers.INT_NULL ? "null" : Integer.toString(k)).append('\t')
+                                .append(bStr).append('\t').append(st[0]).append('\t').append(st[1]).append('\t').append(st[2]).append('\n');
+                    }
                     final String groups = " b,sum(id),max(id),count() FROM keyed_bucket_runs GROUP BY k,b ORDER BY b,k";
-                    final String expected = printRows(compiler, serial, "SELECT k,bucket::" + type + groups, QueryEngine.LEGACY);
                     final String sql = "SELECT k,timestamp_floor_utc('1s',value_ts::" + type + ",null,'00:00',null)" + groups;
                     for (SqlExecutionContext execution : new SqlExecutionContext[]{serial, context}) {
                         final QueryEngine previousEngine = execution.getQueryEngine();
@@ -490,64 +964,54 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
             final long absent = Numbers.LONG_NULL;
             final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
             try {
-                for (QueryEngine mode : new QueryEngine[]{QueryEngine.LEGACY, QueryEngine.BATCH}) {
-                    sqlExecutionContext.setQueryEngine(mode);
-                    for (String column : new String[]{"s", "v", "sym", "computed_symbol"}) {
-                        final boolean asSymbol = column.equals("computed_symbol");
-                        final String source = asSymbol ? "s" : column;
-                        final String value = "(CASE WHEN id>0 THEN " + source + " END)" + (asSymbol ? "::SYMBOL" : "");
-                        final String joined = "(CASE WHEN t.id>0 THEN t." + source + " END)" + (asSymbol ? "::SYMBOL" : "");
-                        final String window = " FROM time_probes m WINDOW JOIN time_choices t"
-                                + " RANGE BETWEEN 2000000 PRECEDING AND CURRENT ROW EXCLUDE PREVAILING";
-                        assertTimestampArgumentRows("SELECT arg_min(" + value + ",tie) FROM time_choices WHERE id>=3", null, 3);
-                        assertTimestampArgumentRows("SELECT (id%2)::INT k, arg_max(" + value + ",safe_score) FROM time_choices ORDER BY k", null, 20, 7);
-                        assertTimestampArgumentRows("SELECT ts, arg_max(" + value + ",safe_score) FROM time_choices SAMPLE BY 3s ALIGN TO FIRST OBSERVATION",
-                                null, 3, 5, 7, absent, 14, 20);
-                        assertTimestampArgumentRows("SELECT arg_max(" + value + ",next_score) FILTER (WHERE id<>8) FROM time_choices", null, 20);
-                        assertTimestampArgumentRows("SELECT arg_max(" + value + ",next_score) FROM time_choices", "improving_bad");
-                        assertTimestampArgumentRows("SELECT m.ts, arg_max(" + joined + ",t.safe_score)" + window,
-                                null, absent, 3, 5, 7, absent, 14, absent, 20);
-                        final String mixedWidths = window.replace("time_choices t", "single_choices t");
-                        // The first three nonempty joined ranges have one, three, and one input row.
-                        assertTimestampArgumentRows("SELECT m.ts, arg_max(" + joined + ",t.safe_score)" + mixedWidths,
-                                null, absent, 3, 5, 7, absent, 14, absent, 20);
-                        final String failing = "SELECT m.ts, arg_max(" + joined + ",t.next_score)" + window;
-                        // BATCH and the LEGACY computed SYMBOL window publish the completed ranges before this failure.
-                        if (mode == QueryEngine.BATCH || asSymbol) {
-                            assertTimestampArgumentRows(failing, "improving_bad", absent, 3, 5);
-                        } else {
-                            assertTimestampArgumentRows(failing, "improving_bad");
-                        }
-                    }
-                    for (boolean asSymbol : new boolean[]{false, true}) {
-                        final String parameter = asSymbol ? "$1::SYMBOL" : "CASE WHEN length($1)>0 THEN $1 END";
-                        final String allNull = "SELECT arg_max(" + parameter + ", CASE WHEN id<0 THEN safe_score END) FROM time_choices";
-                        final String late = "SELECT ts, arg_max(" + parameter + ", CASE WHEN id=3 THEN safe_score END)"
-                                + " FROM time_choices WHERE id<=3 SAMPLE BY 2s ALIGN TO FIRST OBSERVATION";
-                        bindVariableService.setStr(0, "runtime_bad_timestamp");
-                        if (asSymbol) {
-                            assertTimestampArgumentRows(allNull, null, absent);
-                            assertTimestampArgumentRows(late, "runtime_bad_timestamp", absent);
-                        } else {
-                            assertTimestampArgumentRows(allNull, "runtime_bad_timestamp");
-                            assertTimestampArgumentRows(late, "runtime_bad_timestamp");
-                        }
-                        bindVariableService.setStr(0, "1970-01-01T00:00:00.000000009Z");
-                        assertTimestampArgumentRows(late, null, absent, 9);
-                    }
-                    final String siblings = "SELECT ts, (a::LONG+b::LONG+c-c2)::TIMESTAMP_NS FROM (SELECT m.ts, count() c,"
-                            + " arg_max(CASE WHEN t.id>0 THEN t.s END,t.safe_score) a, count(t.id) c2,"
-                            + " arg_min(CASE WHEN t.id>0 THEN t.v END,t.safe_score) b FROM time_probes m WINDOW JOIN single_choices t"
-                            + " RANGE BETWEEN 2000000 PRECEDING AND CURRENT ROW EXCLUDE PREVAILING)";
-                    assertTimestampArgumentRows(siblings, null, absent, 6, 10, 14, absent, 28, absent, 40);
-                    final String singleFails = "SELECT m.ts, arg_max(CASE WHEN t.id=7 THEN 'single_bad' ELSE t.s END,t.safe_score)"
-                            + " FROM time_probes m WINDOW JOIN single_choices t RANGE BETWEEN 2000000 PRECEDING AND CURRENT ROW EXCLUDE PREVAILING";
-                    if (mode == QueryEngine.BATCH) {
-                        assertTimestampArgumentRows(singleFails, "single_bad", absent, 3, 5);
-                    } else {
-                        assertTimestampArgumentRows(singleFails, "single_bad");
-                    }
+                sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+                for (String column : new String[]{"s", "v", "sym", "computed_symbol"}) {
+                    final boolean asSymbol = column.equals("computed_symbol");
+                    final String source = asSymbol ? "s" : column;
+                    final String value = "(CASE WHEN id>0 THEN " + source + " END)" + (asSymbol ? "::SYMBOL" : "");
+                    final String joined = "(CASE WHEN t.id>0 THEN t." + source + " END)" + (asSymbol ? "::SYMBOL" : "");
+                    final String window = " FROM time_probes m WINDOW JOIN time_choices t"
+                            + " RANGE BETWEEN 2000000 PRECEDING AND CURRENT ROW EXCLUDE PREVAILING";
+                    assertTimestampArgumentRows("SELECT arg_min(" + value + ",tie) FROM time_choices WHERE id>=3", null, 3);
+                    assertTimestampArgumentRows("SELECT (id%2)::INT k, arg_max(" + value + ",safe_score) FROM time_choices ORDER BY k", null, 20, 7);
+                    assertTimestampArgumentRows("SELECT ts, arg_max(" + value + ",safe_score) FROM time_choices SAMPLE BY 3s ALIGN TO FIRST OBSERVATION",
+                            null, 3, 5, 7, absent, 14, 20);
+                    assertTimestampArgumentRows("SELECT arg_max(" + value + ",next_score) FILTER (WHERE id<>8) FROM time_choices", null, 20);
+                    assertTimestampArgumentRows("SELECT arg_max(" + value + ",next_score) FROM time_choices", "improving_bad");
+                    assertTimestampArgumentRows("SELECT m.ts, arg_max(" + joined + ",t.safe_score)" + window,
+                            null, absent, 3, 5, 7, absent, 14, absent, 20);
+                    final String mixedWidths = window.replace("time_choices t", "single_choices t");
+                    // The first three nonempty joined ranges have one, three, and one input row.
+                    assertTimestampArgumentRows("SELECT m.ts, arg_max(" + joined + ",t.safe_score)" + mixedWidths,
+                            null, absent, 3, 5, 7, absent, 14, absent, 20);
+                    final String failing = "SELECT m.ts, arg_max(" + joined + ",t.next_score)" + window;
+                    // BATCH publishes the completed ranges before this failure.
+                    assertTimestampArgumentRows(failing, "improving_bad", absent, 3, 5);
                 }
+                for (boolean asSymbol : new boolean[]{false, true}) {
+                    final String parameter = asSymbol ? "$1::SYMBOL" : "CASE WHEN length($1)>0 THEN $1 END";
+                    final String allNull = "SELECT arg_max(" + parameter + ", CASE WHEN id<0 THEN safe_score END) FROM time_choices";
+                    final String late = "SELECT ts, arg_max(" + parameter + ", CASE WHEN id=3 THEN safe_score END)"
+                            + " FROM time_choices WHERE id<=3 SAMPLE BY 2s ALIGN TO FIRST OBSERVATION";
+                    bindVariableService.setStr(0, "runtime_bad_timestamp");
+                    if (asSymbol) {
+                        assertTimestampArgumentRows(allNull, null, absent);
+                        assertTimestampArgumentRows(late, "runtime_bad_timestamp", absent);
+                    } else {
+                        assertTimestampArgumentRows(allNull, "runtime_bad_timestamp");
+                        assertTimestampArgumentRows(late, "runtime_bad_timestamp");
+                    }
+                    bindVariableService.setStr(0, "1970-01-01T00:00:00.000000009Z");
+                    assertTimestampArgumentRows(late, null, absent, 9);
+                }
+                final String siblings = "SELECT ts, (a::LONG+b::LONG+c-c2)::TIMESTAMP_NS FROM (SELECT m.ts, count() c,"
+                        + " arg_max(CASE WHEN t.id>0 THEN t.s END,t.safe_score) a, count(t.id) c2,"
+                        + " arg_min(CASE WHEN t.id>0 THEN t.v END,t.safe_score) b FROM time_probes m WINDOW JOIN single_choices t"
+                        + " RANGE BETWEEN 2000000 PRECEDING AND CURRENT ROW EXCLUDE PREVAILING)";
+                assertTimestampArgumentRows(siblings, null, absent, 6, 10, 14, absent, 28, absent, 40);
+                final String singleFails = "SELECT m.ts, arg_max(CASE WHEN t.id=7 THEN 'single_bad' ELSE t.s END,t.safe_score)"
+                        + " FROM time_probes m WINDOW JOIN single_choices t RANGE BETWEEN 2000000 PRECEDING AND CURRENT ROW EXCLUDE PREVAILING";
+                assertTimestampArgumentRows(singleFails, "single_bad", absent, 3, 5);
             } finally {
                 bindVariableService.clear();
                 sqlExecutionContext.setQueryEngine(previousEngine);
@@ -565,11 +1029,39 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                     + " WHEN x <= 12544 THEN (x * 7919 % 5003) * 1000000L"
                     + " ELSE x % 37 * 1000000L END boundary FROM long_sequence(17924)))"
                     + " TIMESTAMP(ts) PARTITION BY HOUR", context);
+            final TreeMap<Long, long[]> buckets = new TreeMap<>();
+            for (long x = 1; x <= 17_924; x++) {
+                final long b;
+                if (x <= 2050 || x % 97 == 0) {
+                    b = Numbers.LONG_NULL;
+                } else if (x <= 8704) {
+                    b = ((x - 2051) / 17 - 2) * 1_000_000L;
+                } else if (x <= 12544) {
+                    b = (x * 7919 % 5003) * 1_000_000L;
+                } else {
+                    b = (x % 37) * 1_000_000L;
+                }
+                final long[] st = buckets.get(b);
+                if (st == null) {
+                    buckets.put(b, new long[]{x, x, 1L});
+                } else {
+                    st[0] += x;
+                    st[1] = x;
+                    st[2]++;
+                }
+            }
             try (SqlExecutionContextImpl serial = aggregateParSerialContext(engine, context)) {
                 for (String type : new String[]{"TIMESTAMP", "TIMESTAMP_NS"}) {
+                    final boolean isNs = "TIMESTAMP_NS".equals(type);
+                    final StringBuilder expected = new StringBuilder("b\tsum\tmax\tcount\n");
+                    for (Map.Entry<Long, long[]> e : buckets.entrySet()) {
+                        final long b = e.getKey();
+                        final long[] st = e.getValue();
+                        final String bStr = b == Numbers.LONG_NULL ? "" : (isNs ? formatTimestampNs(b * 1_000L) : formatTimestamp(b));
+                        expected.append(bStr).append('\t').append(st[0]).append('\t').append(st[1]).append('\t').append(st[2]).append('\n');
+                    }
                     final String suffix = " b, sum(id), max(id), count() FROM bucket_runs GROUP BY b ORDER BY b";
                     final String sql = "SELECT timestamp_floor_utc('1s', stamp::" + type + ", null, '00:00', null)" + suffix;
-                    final String expected = printRows(compiler, serial, "SELECT bucket::" + type + suffix, QueryEngine.LEGACY);
                     for (SqlExecutionContext execution : new SqlExecutionContext[]{serial, context}) {
                         final QueryEngine previousEngine = execution.getQueryEngine();
                         execution.setQueryEngine(QueryEngine.BATCH);
@@ -631,21 +1123,20 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
             // an input that fails when it opens: its scalar sub-query returns two rows
             final String failing = "(SELECT * FROM l WHERE lk > (SELECT x FROM long_sequence(2)))";
             final String error = "scalar sub-query returned more than one row";
-            assertBatchFailsLikeLegacy("SELECT * FROM " + failing, error);
-            assertBatchFailsLikeLegacy("SELECT r.k, f.k FROM r LEFT JOIN " + failing + " f ON f.lk = r.lk AND r.k > 10", error);
+            assertBatchFails("SELECT * FROM " + failing, error);
+            assertBatchFails("SELECT r.k, f.k FROM r LEFT JOIN " + failing + " f ON f.lk = r.lk AND r.k > 10", error);
             // a keyed LEFT or RIGHT step whose ON residual is constant false opens nothing of the input it NULL-extends,
-            // as the first step and over a join, as legacy joins an empty table in its place
+            // as the first step and over a join
             final String nulls = "1\tnull\n2\tnull\n3\tnull\n4\tnull\n5\tnull\n";
             final String[][] queries = {
-                    {"SELECT r.k, f.k FROM r LEFT JOIN " + failing + " f ON f.lk = r.lk AND 1 = 2", "k\tk1\n" + nulls},
-                    {"SELECT r.k, f.k FROM " + failing + " f RIGHT JOIN r ON f.lk = r.lk AND 1 = 2 ORDER BY r.k", "k\tk1\n" + nulls},
+                    {"SELECT r.k, f.k FROM r LEFT JOIN " + failing + " f ON f.lk = r.lk AND 1 = 2", "k\tk1\n" + nulls, "l\nr"},
+                    {"SELECT r.k, f.k FROM " + failing + " f RIGHT JOIN r ON f.lk = r.lk AND 1 = 2 ORDER BY r.k", "k\tk1\n" + nulls, "l\nr"},
                     {"SELECT r.k, m.w, f.k FROM r JOIN m ON (k) LEFT JOIN " + failing + " f ON f.lk = r.lk AND 1 = 2 ORDER BY r.k",
-                            "k\tw\tk1\n1\t10\tnull\n3\t30\tnull\n5\t50\tnull\n"},
-                    {"SELECT r.k, f.k FROM " + failing + " f JOIN m ON (k) RIGHT JOIN r ON f.lk = r.lk AND 1 = 2 ORDER BY r.k", "k\tk1\n" + nulls}
+                            "k\tw\tk1\n1\t10\tnull\n3\t30\tnull\n5\t50\tnull\n", "l\nm\nr"},
+                    {"SELECT r.k, f.k FROM " + failing + " f JOIN m ON (k) RIGHT JOIN r ON f.lk = r.lk AND 1 = 2 ORDER BY r.k", "k\tk1\n" + nulls, "l\nm\nr"}
             };
             for (String[] query : queries) {
                 assertBatch(query[0], query[1], null);
-                assertBatchMatchesLegacy(query[0]);
             }
             assertExplain(queries[3][0], """
                     ----------------------------------------------
@@ -683,25 +1174,17 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
             };
             try (SqlExecutionContextImpl context = new SqlExecutionContextImpl(engine, 0)) {
                 context.with(securityContext, null, null, -1, SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER);
+                context.setQueryEngine(QueryEngine.BATCH);
                 for (String[] query : queries) {
-                    final StringSink expected = new StringSink();
-                    for (QueryEngine queryEngine : new QueryEngine[]{QueryEngine.LEGACY, QueryEngine.BATCH}) {
-                        context.setQueryEngine(queryEngine);
-                        isDenied[0] = false;
-                        authorized.clear();
-                        try (RecordCursorFactory factory = engine.select(query[0], context)) {
-                            factory.getCursor(context).close();
-                            if (queryEngine == QueryEngine.LEGACY) {
-                                expected.put(distinctLines(authorized));
-                            } else {
-                                TestUtils.assertEquals(query[0], expected, distinctLines(authorized));
-                            }
-                            isDenied[0] = true;
-                            final CairoException denied = Assert.assertThrows(query[0], CairoException.class, () -> factory.getCursor(context).close());
-                            TestUtils.assertContains(denied.getFlyweightMessage(), "permission denied");
-                        }
+                    isDenied[0] = false;
+                    authorized.clear();
+                    try (RecordCursorFactory factory = engine.select(query[0], context)) {
+                        factory.getCursor(context).close();
+                        TestUtils.assertEquals(query[0], query[2], distinctLines(authorized));
+                        isDenied[0] = true;
+                        final CairoException denied = Assert.assertThrows(query[0], CairoException.class, () -> factory.getCursor(context).close());
+                        TestUtils.assertContains(denied.getFlyweightMessage(), "permission denied");
                     }
-                    TestUtils.assertContains(expected, "l");
                 }
             }
         });
@@ -711,13 +1194,20 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
             engine.execute("CREATE TABLE pr AS (SELECT x::INT k, x lk, timestamp_sequence('2024-01-01T20:00', 6_000_000) ts FROM long_sequence(3_000)) "
                     + "TIMESTAMP(ts) PARTITION BY HOUR", context);
             final String failing = "(SELECT * FROM pl WHERE lk > (SELECT x FROM long_sequence(2)))";
-            for (String sql : new String[]{
+            final String countExpected = "count\tcount1\tsum\n3000\t0\t4501500\n";
+            assertParallelBatchOrdered(compiler, context,
                     "SELECT count(), count(f.k), sum(r.k) FROM pr r LEFT JOIN " + failing + " f ON f.lk = r.lk AND 1 = 2",
+                    countExpected);
+            assertParallelBatchOrdered(compiler, context,
                     "SELECT count(), count(f.k), sum(r.k) FROM " + failing + " f RIGHT JOIN pr r ON f.lk = r.lk AND 1 = 2",
-                    "SELECT r.k, f.k FROM pr r LEFT JOIN " + failing + " f ON f.lk = r.lk AND 1 = 2 WHERE r.k > 2_990"
-            }) {
-                assertParallelMatchesLegacy(compiler, context, sql);
+                    countExpected);
+            final StringBuilder tailExpected = new StringBuilder("k\tk1\n");
+            for (int k = 2_991; k <= 3_000; k++) {
+                tailExpected.append(k).append("\tnull\n");
             }
+            assertParallelBatchUnordered(compiler, context,
+                    "SELECT r.k, f.k FROM pr r LEFT JOIN " + failing + " f ON f.lk = r.lk AND 1 = 2 WHERE r.k > 2_990",
+                    tailExpected);
         });
     }
 
@@ -755,9 +1245,25 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                     {"2024-01-02T17:00:00.000000Z", "2024-01-04T17:00:00.000000Z"},
             };
             final String predicate = "%1$sts != %2$s AND %1$sts >= %3$s AND %1$sts < %4$s";
+            final long t0 = parseMicros("2024-01-01T00:00:00.000000Z");
+            final long exCol = parseMicros("2024-01-01T02:30:00.000000Z");
+            final long[] lTs = new long[150];
+            final int[] lSym = new int[150];
+            for (int i = 0; i < 150; i++) {
+                lTs[i] = t0 + i * 900_000_000L;
+                lSym[i] = (i + 1) % 3;
+            }
+            final long[] rTs = new long[200];
+            final int[] rSym = new int[200];
+            for (int i = 0; i < 200; i++) {
+                rTs[i] = t0 + i * 600_000_000L;
+                rSym[i] = (i + 1) % 3;
+            }
             final BindVariableService bindings = context.getBindVariableService();
-            for (String[] query : queries) {
-                for (String[] exclusion : exclusions) {
+            for (int qIdx = 0; qIdx < queries.length; qIdx++) {
+                final String[] query = queries[qIdx];
+                for (int eIdx = 0; eIdx < exclusions.length; eIdx++) {
+                    final String[] exclusion = exclusions[eIdx];
                     final String bindSql = String.format(query[1], String.format(predicate, query[0], String.format(exclusion[0], query[0]),
                             ":lo::TIMESTAMP", ":hi::TIMESTAMP"));
                     // each factory evaluates the intervals of the values bound as it opens
@@ -767,22 +1273,120 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                     bindings.setStr("hi", intervals[0][1]);
                     final QueryEngine previousEngine = context.getQueryEngine();
                     try {
-                        context.setQueryEngine(QueryEngine.LEGACY);
-                        try (RecordCursorFactory legacy = compiler.compile(bindSql, context).getRecordCursorFactory()) {
-                            context.setQueryEngine(QueryEngine.BATCH);
-                            try (RecordCursorFactory batch = compiler.compile(bindSql, context).getRecordCursorFactory()) {
-                                for (String[] interval : intervals) {
-                                    for (int i = 1; i < exclusion.length; i += 2) {
-                                        final String literalSql = String.format(query[1], String.format(predicate, query[0],
-                                                String.format(exclusion[i + 1], query[0]), "'" + interval[0] + "'::TIMESTAMP", "'" + interval[1] + "'::TIMESTAMP"));
-                                        final String expected = printRows(compiler, context, literalSql, QueryEngine.LEGACY);
-                                        assertRowsMatchLegacy(compiler, context, literalSql, expected, printRows(compiler, context, literalSql, QueryEngine.BATCH));
-                                        bindings.clear();
-                                        bindings.setStr("x", exclusion[i]);
-                                        bindings.setStr("lo", interval[0]);
-                                        bindings.setStr("hi", interval[1]);
-                                        TestUtils.assertEquals(bindSql, expected, print(legacy, context));
-                                        assertRowsMatchLegacy(compiler, context, bindSql, expected, print(batch, context));
+                        context.setQueryEngine(QueryEngine.BATCH);
+                        try (RecordCursorFactory batch = compiler.compile(bindSql, context).getRecordCursorFactory()) {
+                            for (String[] interval : intervals) {
+                                final long lo = parseMicros(interval[0]);
+                                final long hi = parseMicros(interval[1]);
+                                for (int i = 1; i < exclusion.length; i += 2) {
+                                    final long exVal;
+                                    if (eIdx == 0) {
+                                        exVal = exclusion[i] == null ? Numbers.LONG_NULL : parseMicros(exclusion[i]);
+                                    } else if (eIdx == 1) {
+                                        exVal = Byte.parseByte(exclusion[i]);
+                                    } else {
+                                        exVal = exCol;
+                                    }
+                                    final StringBuilder expected = new StringBuilder();
+                                    switch (qIdx) {
+                                        case 0 -> {
+                                            expected.append("ts\tlk\n");
+                                            for (int li = 0; li < lTs.length; li++) {
+                                                if (lTs[li] != exVal && lTs[li] >= lo && lTs[li] < hi) {
+                                                    expected.append(formatTimestamp(lTs[li])).append('\t').append(li + 1).append('\n');
+                                                }
+                                            }
+                                        }
+                                        case 1 -> {
+                                            expected.append("ts\tk\n");
+                                            for (int li = 0; li < lTs.length; li++) {
+                                                if (lTs[li] != exVal && lTs[li] >= lo && lTs[li] < hi) {
+                                                    final String tsStr = formatTimestamp(lTs[li]);
+                                                    for (int ri = 0; ri < rTs.length; ri++) {
+                                                        if (rSym[ri] == lSym[li]) {
+                                                            expected.append(tsStr).append('\t').append(ri + 1).append('\n');
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        case 2 -> {
+                                            expected.append("k\tts\tavg\tcount\tcount1\n");
+                                            for (int ri = 0; ri < rTs.length; ri++) {
+                                                for (int li = 0; li < lTs.length; li++) {
+                                                    if (lSym[li] == rSym[ri] && lTs[li] != exVal && lTs[li] >= lo && lTs[li] < hi) {
+                                                        expected.append(ri + 1).append('\t').append(formatTimestamp(lTs[li])).append('\t')
+                                                                .append(formatDouble(li + 1)).append("\t1\t1\n");
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        case 3 -> {
+                                            expected.append("ts\tk\n");
+                                            for (int li = 0; li < lTs.length; li++) {
+                                                if (lTs[li] != exVal && lTs[li] >= lo && lTs[li] < hi) {
+                                                    int match = -1;
+                                                    for (int ri = 0; ri < rTs.length && rTs[ri] <= lTs[li]; ri++) {
+                                                        if (rSym[ri] == lSym[li]) {
+                                                            match = ri + 1;
+                                                        }
+                                                    }
+                                                    expected.append(formatTimestamp(lTs[li])).append('\t')
+                                                            .append(match < 0 ? "null" : Integer.toString(match)).append('\n');
+                                                }
+                                            }
+                                        }
+                                        case 4 -> {
+                                            expected.append("ts\tk\n");
+                                            for (int li = 0; li < lTs.length; li++) {
+                                                if (lTs[li] != exVal && lTs[li] >= lo && lTs[li] < hi) {
+                                                    final String tsStr = formatTimestamp(lTs[li]);
+                                                    expected.append(tsStr).append("\t1\n").append(tsStr).append("\t2\n");
+                                                }
+                                            }
+                                        }
+                                        case 5 -> {
+                                            expected.append("offset\tcount\tsum\n");
+                                            final long[] offsets = {0L, 1_800_000_000L, 3_600_000_000L};
+                                            for (long off : offsets) {
+                                                long sum = 0;
+                                                boolean hasMatch = false;
+                                                for (int li = 0; li < lTs.length; li++) {
+                                                    final long target = lTs[li] + off;
+                                                    int match = -1;
+                                                    for (int ri = 3; ri < rTs.length && rTs[ri] <= target; ri++) {
+                                                        if (rSym[ri] == lSym[li] && rTs[ri] != exVal && rTs[ri] >= lo && rTs[ri] < hi) {
+                                                            match = ri + 1;
+                                                        }
+                                                    }
+                                                    if (match >= 0) {
+                                                        sum += match;
+                                                        hasMatch = true;
+                                                    }
+                                                }
+                                                expected.append(off).append('\t').append(lTs.length).append('\t')
+                                                        .append(hasMatch ? Long.toString(sum) : "null").append('\n');
+                                            }
+                                        }
+                                        default -> throw new AssertionError();
+                                    }
+                                    final String literalSql = String.format(query[1], String.format(predicate, query[0],
+                                            String.format(exclusion[i + 1], query[0]), "'" + interval[0] + "'::TIMESTAMP", "'" + interval[1] + "'::TIMESTAMP"));
+                                    final String actualLiteral = printRows(compiler, context, literalSql, QueryEngine.BATCH);
+                                    if (hasMatchOrder(literalSql)) {
+                                        TestUtils.assertEquals(literalSql, expected, actualLiteral);
+                                    } else {
+                                        TestUtils.assertEquals(literalSql, sortedRows(expected), sortedRows(actualLiteral));
+                                    }
+                                    bindings.clear();
+                                    bindings.setStr("x", exclusion[i]);
+                                    bindings.setStr("lo", interval[0]);
+                                    bindings.setStr("hi", interval[1]);
+                                    final String actualBind = printFactoryRows(batch, context);
+                                    if (hasMatchOrder(bindSql)) {
+                                        TestUtils.assertEquals(bindSql, expected, actualBind);
+                                    } else {
+                                        TestUtils.assertEquals(bindSql, sortedRows(expected), sortedRows(actualBind));
                                     }
                                 }
                             }
@@ -854,12 +1458,25 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
             context.changePageFrameSizes(256, 6000);
             try {
                 final String from = " FROM t WHERE k IN ('k2', 'k0', 'absent')";
-                assertParallelMatchesLegacy(compiler, context, "SELECT k, s, v" + from);
-                assertParallelMatchesLegacy(compiler, context, "SELECT v" + from + " ORDER BY v DESC LIMIT 2100");
-                assertParallelMatchesLegacy(compiler, context, "SELECT k, v, s" + from + " AND v < 32000 LATEST ON ts PARTITION BY k");
+                final StringBuilder ksv = new StringBuilder("k\ts\tv\n");
+                final StringBuilder kvs = new StringBuilder("k\tv\ts\n");
+                for (int x = 2; x <= 40_000; x += 2) {
+                    final String k = "k" + (x % 4);
+                    ksv.append(k).append('\t').append(x).append('\t').append(x).append('\n');
+                    kvs.append(k).append('\t').append(x).append('\t').append(x).append('\n');
+                }
+                final StringBuilder topDesc = new StringBuilder("v\n");
+                for (int i = 0; i < 2100; i++) {
+                    topDesc.append(40_000 - 2 * i).append('\n');
+                }
+                assertParallelBatchOrdered(compiler, context, "SELECT k, s, v" + from, ksv);
+                assertParallelBatchOrdered(compiler, context, "SELECT v" + from + " ORDER BY v DESC LIMIT 2100", topDesc);
+                assertParallelBatchOrdered(compiler, context, "SELECT k, v, s" + from + " AND v < 32000 LATEST ON ts PARTITION BY k",
+                        "k\tv\ts\nk2\t31998\t31998\nk0\t31996\t31996\n");
                 engine.execute("ALTER TABLE t CONVERT PARTITION TO PARQUET LIST '1970-01-01'", context);
-                assertParallelMatchesLegacy(compiler, context, "SELECT k, v, s" + from);
-                assertParallelMatchesLegacy(compiler, context, "SELECT k, v, s" + from + " AND v < 2000 LATEST ON ts PARTITION BY k");
+                assertParallelBatchOrdered(compiler, context, "SELECT k, v, s" + from, kvs);
+                assertParallelBatchOrdered(compiler, context, "SELECT k, v, s" + from + " AND v < 2000 LATEST ON ts PARTITION BY k",
+                        "k\tv\ts\nk2\t1998\t1998\nk0\t1996\t1996\n");
             } finally {
                 context.restoreToDefaultPageFrameSizes();
             }
@@ -878,15 +1495,45 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                         + " CASE WHEN x%7=0 THEN NULL ELSE ARRAY[x::DOUBLE,(x+1)::DOUBLE] END FROM long_sequence(2500)");
                 engine.releaseAllWriters();
             }
-            execute("CREATE TABLE oracle AS (SELECT * FROM t) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
-            for (String ending : new String[]{" ORDER BY ts", " ORDER BY ts DESC LIMIT 2070", " AND v<2001 LATEST ON ts PARTITION BY k ORDER BY ts"}) {
-                final String projection = "SELECT ts,k,v,d,s,vc,bin,a FROM ";
-                final String filter = " WHERE k IN ('A','B',null)" + ending;
-                final StringSink expected = new StringSink();
-                printSql(projection + "oracle" + filter, expected);
+            final TableData tData = TableData.read(engine, "t");
+            // CASE x%8 WHEN 0 THEN NULL WHEN 1 THEN 'B' ELSE 'A' END produces CHAR (NUL for NULL),
+            // which putSym(char) stores as the 1-char symbol U+0000 rather than SQL NULL, so WHERE k IN ('A','B',null) excludes it.
+            final IntList matched = new IntList(tData.rowCount);
+            for (int r = 0; r < tData.rowCount; r++) {
+                if (tData.isNull[r][1] || "A".equals(tData.printed[r][1]) || "B".equals(tData.printed[r][1])) {
+                    matched.add(r);
+                }
+            }
+            final String header = "ts\tk\tv\td\ts\tvc\tbin\ta\n";
+            final String[] endings = {" ORDER BY ts", " ORDER BY ts DESC LIMIT 2070", " AND v<2001 LATEST ON ts PARTITION BY k ORDER BY ts"};
+            for (int ei = 0; ei < endings.length; ei++) {
+                final StringBuilder expected = new StringBuilder(header);
+                if (ei == 0) {
+                    for (int i = 0, n = matched.size(); i < n; i++) {
+                        expected.append(tData.printRow(matched.getQuick(i))).append('\n');
+                    }
+                } else if (ei == 1) {
+                    for (int i = matched.size() - 1; i >= matched.size() - 2070; i--) {
+                        expected.append(tData.printRow(matched.getQuick(i))).append('\n');
+                    }
+                } else {
+                    final Map<Object, Integer> latest = new HashMap<>();
+                    for (int i = 0, n = matched.size(); i < n; i++) {
+                        final int r = matched.getQuick(i);
+                        if (tData.getLong(r, 2) < 2001) {
+                            latest.put(tData.joinKey(r, 1), r);
+                        }
+                    }
+                    final List<Integer> winners = new ArrayList<>(latest.values());
+                    Collections.sort(winners);
+                    for (int r : winners) {
+                        expected.append(tData.printRow(r)).append('\n');
+                    }
+                }
+                final String sql = "SELECT ts,k,v,d,s,vc,bin,a FROM t WHERE k IN ('A','B',null)" + endings[ei];
                 final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
                 sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
-                try (RecordCursorFactory factory = select(projection + "t" + filter)) {
+                try (RecordCursorFactory factory = select(sql)) {
                     assertFactory(expected, factory);
                 } finally {
                     sqlExecutionContext.setQueryEngine(previousEngine);
@@ -906,11 +1553,30 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
             }
             engine.execute("ALTER TABLE m CONVERT PARTITION TO PARQUET WHERE ts >= 0", context);
             engine.execute("ALTER TABLE q CONVERT PARTITION TO PARQUET WHERE ts >= 0", context);
-            for (String sql : new String[]{
+            final String[] queries = {
                     "SELECT m.id, q.id FROM m ASOF JOIN q ON (vk)",
                     "SELECT id, vk FROM m UNION ALL SELECT id, vk FROM q"
-            }) {
-                final String expected = printRows(compiler, context, sql, QueryEngine.LEGACY);
+            };
+            for (int qi = 0; qi < queries.length; qi++) {
+                final String sql = queries[qi];
+                final String expected;
+                if (qi == 0) {
+                    expected = segmentFrameLookupAsofExpected(1, 100_000);
+                } else {
+                    final String[] vks = new String[5_000];
+                    for (int k = 0; k < 5_000; k++) {
+                        vks[k] = rpad(Integer.toString(k), 64, 'k');
+                    }
+                    final StringBuilder sb = new StringBuilder(1_100_000 * 74);
+                    sb.append("id\tvk\n");
+                    for (int i = 1; i <= 100_000; i++) {
+                        sb.append(i).append('\t').append(vks[(int) ((i * 7L) % 5_000L)]).append('\n');
+                    }
+                    for (int j = 1; j <= 1_000_000; j++) {
+                        sb.append(j).append('\t').append(vks[j % 5_000]).append('\n');
+                    }
+                    expected = sb.toString();
+                }
                 final QueryEngine previousEngine = context.getQueryEngine();
                 context.setQueryEngine(QueryEngine.BATCH);
                 try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
@@ -982,9 +1648,11 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                 engine.execute(ddl, context);
             }
             engine.execute("ALTER TABLE q CONVERT PARTITION TO PARQUET WHERE ts >= 0", context);
-            for (String[] shape : SEGMENT_FRAME_LOOKUP_SHAPES) {
-                final String sql = shape[0];
-                final String expected = printRows(compiler, context, sql, QueryEngine.LEGACY);
+            for (int si = 0; si < SEGMENT_FRAME_LOOKUP_SHAPES.length; si++) {
+                final String sql = SEGMENT_FRAME_LOOKUP_SHAPES[si][0];
+                final String expected = si == 0
+                        ? segmentFrameLookupAsofExpected(1, 100_000)
+                        : segmentFrameLookupHorizonExpected(new long[]{-1_000_000L, 0L});
                 final QueryEngine previousEngine = context.getQueryEngine();
                 context.setQueryEngine(QueryEngine.BATCH);
                 try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
@@ -1018,7 +1686,7 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
             engine.execute("ALTER TABLE q CONVERT PARTITION TO PARQUET WHERE ts >= 0", context);
             final String hour = "SELECT m.id, q.id FROM (m WHERE ts IN '2024-01-01T05') m ASOF JOIN q ON (vk)";
             assertPlanLine(compiler, context, hour, "Frame Lookup", 1);
-            final String expected = printRows(compiler, context, hour, QueryEngine.LEGACY);
+            final String expected = segmentFrameLookupAsofExpected(17_996, 21_595);
             final QueryEngine previousEngine2 = context.getQueryEngine();
             context.setQueryEngine(QueryEngine.BATCH);
             try (RecordCursorFactory factory = compiler.compile(hour, context).getRecordCursorFactory()) {
@@ -1070,13 +1738,77 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                     }
                 }
             });
-            for (String sql : new String[]{
+            final String[] queries = {
                     "SELECT m.id, s.id, s.v FROM m ASOF JOIN s ON (k)",
                     "SELECT m.id, s.id, s.v FROM m LT JOIN s",
                     "SELECT m.id, h.offset, s.v FROM m HORIZON JOIN s ON (k) LIST (0s, 5s) AS h",
                     "SELECT m.id, sum(s.v) v, count() c FROM m WINDOW JOIN s ON (k) RANGE BETWEEN 30 seconds PRECEDING AND 30 seconds FOLLOWING EXCLUDE PREVAILING"
-            }) {
-                final String expected = printRows(compiler, context, sql, QueryEngine.LEGACY);
+            };
+            for (int qi = 0; qi < queries.length; qi++) {
+                final String sql = queries[qi];
+                final StringBuilder expected = new StringBuilder();
+                switch (qi) {
+                    case 0 -> {
+                        expected.append("id\tid1\tv\n");
+                        for (int x = 1; x <= 21_600; x++) {
+                            final int k = x % 7;
+                            final int yMax = Math.min(14_400, 1 + (2 * (x - 1)) / 3);
+                            final int y = yMax - ((yMax % 7 - k + 7) % 7);
+                            expected.append(x).append('\t');
+                            if (y >= 1) {
+                                expected.append(y).append('\t').append(3L * y).append('\n');
+                            } else {
+                                expected.append("null\tnull\n");
+                            }
+                        }
+                    }
+                    case 1 -> {
+                        expected.append("id\tid1\tv\n");
+                        for (int x = 1; x <= 21_600; x++) {
+                            expected.append(x).append('\t');
+                            if (x == 1) {
+                                expected.append("null\tnull\n");
+                            } else {
+                                final int y = Math.min(14_400, 1 + (2 * (x - 1) - 1) / 3);
+                                expected.append(y).append('\t').append(3L * y).append('\n');
+                            }
+                        }
+                    }
+                    case 2 -> {
+                        expected.append("id\toffset\tv\n");
+                        final int[] offSecs = {0, 5};
+                        for (int x = 1; x <= 21_600; x++) {
+                            final int k = x % 7;
+                            for (int offSec : offSecs) {
+                                final int targetSec = 2 * (x - 1) + offSec;
+                                final int yMax = Math.min(14_400, 1 + targetSec / 3);
+                                final int y = yMax - ((yMax % 7 - k + 7) % 7);
+                                expected.append(x).append('\t').append(offSec * 1_000_000L).append('\t')
+                                        .append(y >= 1 ? Long.toString(3L * y) : "null").append('\n');
+                            }
+                        }
+                    }
+                    case 3 -> {
+                        expected.append("id\tv\tc\n");
+                        for (int x = 1; x <= 21_600; x++) {
+                            final int k = x % 7;
+                            final int mSec = 2 * (x - 1);
+                            final int loSec = mSec - 30;
+                            final int hiSec = mSec + 30;
+                            final int yMin = loSec <= 0 ? 1 : 1 + (loSec + 2) / 3;
+                            final int yMax = Math.min(14_400, 1 + hiSec / 3);
+                            long sum = 0;
+                            int cnt = 0;
+                            int y = yMin + ((k - yMin % 7 + 7) % 7);
+                            for (; y <= yMax; y += 7) {
+                                sum += 3L * y;
+                                cnt++;
+                            }
+                            expected.append(x).append('\t').append(cnt == 0 ? "null" : Long.toString(sum)).append('\t').append(cnt).append('\n');
+                        }
+                    }
+                    default -> throw new AssertionError();
+                }
                 final QueryEngine previousEngine = context.getQueryEngine();
                 context.setQueryEngine(QueryEngine.BATCH);
                 try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
@@ -1123,7 +1855,7 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
             engine.execute("ALTER TABLE q CONVERT PARTITION TO PARQUET WHERE ts >= 0", context);
             final String sql = "SELECT m.id, q.id FROM (m WHERE ts >= '2024-01-01T01') m ASOF JOIN q ON (vk)";
             assertPlanLine(compiler, context, sql, "Frame Lookup", 1);
-            final String expected = printRows(compiler, context, sql, QueryEngine.LEGACY);
+            final String expected = segmentFrameLookupAsofExpected(3_596, 100_000);
             final QueryEngine previousEngine = context.getQueryEngine();
             context.setQueryEngine(QueryEngine.BATCH);
             try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
@@ -1191,18 +1923,22 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                         final int read = shape == 3 ? (n + 4) / 2 : (n + 1) / 2;
                         final int evaluated = read - (waits[i] <= read ? 1 : 0);
                         final String sql = String.format(shapes[shape], waits[i], n);
-                        // legacy waits in place, so it reads the table once its WAL is applied
-                        execute("INSERT INTO waiting VALUES (" + i + ")");
-                        drainWalQueue();
-                        final StringSink expected = new StringSink();
-                        TestLatchedCounterFunctionFactory.reset(null);
-                        context.setParallelFilterEnabled(false);
-                        try {
-                            TestUtils.printSql(compiler, context, sql, expected);
-                        } finally {
-                            context.setParallelFilterEnabled(true);
+                        final StringBuilder expected = new StringBuilder("v\tv1\n");
+                        if (shape < 3) {
+                            for (int k = 0; k < n; k++) {
+                                expected.append(k / 2 + 1).append('\t').append(k % 2 + 1).append('\n');
+                            }
+                        } else {
+                            int emitted = 0;
+                            for (int a = 2; emitted < n; a++) {
+                                expected.append(a).append("\t1\n");
+                                emitted++;
+                                if (a >= 3 && emitted < n) {
+                                    expected.append(a).append("\t2\n");
+                                    emitted++;
+                                }
+                            }
                         }
-                        Assert.assertEquals(sql, evaluated, TestLatchedCounterFunctionFactory.getCount());
                         execute("INSERT INTO waiting VALUES (" + i + ")");
                         TestLatchedCounterFunctionFactory.reset(null);
                         final StringSink actual = new StringSink();
@@ -1238,14 +1974,11 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                     {aggregates + "(l WHERE " + cast + ") l RIGHT JOIN r ON " + onFalse, "sum\tcount\tcount1\nnull\t5\t0\n"},
             };
             for (String[] query : queries) {
-                final StringSink legacy = new StringSink();
-                printSql(query[0], legacy);
-                TestUtils.assertEquals(query[0], query[1], legacy);
-                assertBatchMatchesLegacy(query[0]);
+                assertBatch(query[0], query[1], null);
             }
             final String rows = "SELECT r.k, l.k FROM r LEFT JOIN (l WHERE " + cast + ") l ON " + onFalse;
-            assertBatch(rows, "k\tk1\n1\tnull\n2\tnull\n3\tnull\n4\tnull\n5\tnull\n", null);
-            assertBatchMatchesLegacy(rows);
+            final String rowsExpected = "k\tk1\n1\tnull\n2\tnull\n3\tnull\n4\tnull\n5\tnull\n";
+            assertBatch(rows, rowsExpected, null);
             // the step reads an empty input in place of the one it reads no row of, which it never opens
             assertExplain(rows, """
                     -------------------------------------------
@@ -1271,9 +2004,9 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                     SqlExecutionContextImpl context = TestUtils.createSqlExecutionCtx(engine, 4)
             ) {
                 for (String[] query : queries) {
-                    assertParallelMatchesLegacy(compiler, context, query[0]);
+                    assertParallelBatchOrdered(compiler, context, query[0], query[1]);
                 }
-                assertParallelMatchesLegacy(compiler, context, rows);
+                assertParallelBatchUnordered(compiler, context, rows, rowsExpected);
             } finally {
                 pool.halt();
             }
@@ -1284,22 +2017,149 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
     public void testGroupingSetsManyKeysAcrossBatchesAndFrames() throws Exception {
         assertMemoryLeak(() -> {
             createAllTypes(10_000, "DAY");
+            final TableData all = TableData.read(engine, "all_types");
+            final int cLong = all.col("a_long");
+            final int cInt = all.col("a_int");
+            final int cDouble = all.col("a_double");
+            final int cVarchar = all.col("a_varchar");
+            final int cShort = all.col("a_short");
+            final int cString = all.col("a_string");
+            final int cBool = all.col("a_boolean");
+
+            // Q0: CUBE(a_long, a_int) -> grouping sets g = 0, 1, 2, 3
+            final StringBuilder exp0 = new StringBuilder("a_long\ta_int\tg\tc\ts\tf\tcd\n");
+            for (int g = 0; g < 4; g++) {
+                final boolean hasL = (g & 2) == 0;
+                final boolean hasI = (g & 1) == 0;
+                final Map<List<Object>, Object[]> groups = new LinkedHashMap<>();
+                for (int r = 0; r < all.rowCount; r++) {
+                    final Object lk = hasL ? all.joinKey(r, cLong) : NULL_KEY;
+                    final Object ik = hasI ? all.joinKey(r, cInt) : NULL_KEY;
+                    final List<Object> key = Arrays.asList(lk, ik);
+                    Object[] st = groups.get(key);
+                    if (st == null) {
+                        final Set<Short> shorts = new HashSet<>();
+                        shorts.add(all.getShort(r, cShort));
+                        final double d = all.getDouble(r, cDouble);
+                        final boolean dValid = !all.isNull[r][cDouble];
+                        st = new Object[]{
+                                hasL ? all.printed[r][cLong] : "null",
+                                hasI ? all.printed[r][cInt] : "null",
+                                1L,
+                                dValid ? d : 0.0,
+                                dValid,
+                                all.printed[r][cVarchar],
+                                shorts
+                        };
+                        groups.put(key, st);
+                    } else {
+                        st[2] = ((Long) st[2]) + 1L;
+                        if (!all.isNull[r][cDouble]) {
+                            st[3] = ((Double) st[3]) + all.getDouble(r, cDouble);
+                            st[4] = Boolean.TRUE;
+                        }
+                        @SuppressWarnings("unchecked")
+                        final Set<Short> shorts = (Set<Short>) st[6];
+                        shorts.add(all.getShort(r, cShort));
+                    }
+                }
+                for (Object[] st : groups.values()) {
+                    @SuppressWarnings("unchecked")
+                    final Set<Short> shorts = (Set<Short>) st[6];
+                    exp0.append(st[0]).append('\t').append(st[1]).append('\t').append(g).append('\t')
+                            .append(st[2]).append('\t')
+                            .append((Boolean) st[4] ? formatDouble((Double) st[3]) : "null").append('\t')
+                            .append(st[5]).append('\t').append(shorts.size()).append('\n');
+                }
+            }
+
+            // Q1: ROLLUP(a_varchar, a_string) -> grouping sets g = 0, 1, 3
+            final StringBuilder exp1 = new StringBuilder("a_varchar\ta_string\tg\tc\tm\n");
+            for (int g : new int[]{0, 1, 3}) {
+                final boolean hasV = (g & 2) == 0;
+                final boolean hasS = (g & 1) == 0;
+                final Map<List<Object>, Object[]> groups = new LinkedHashMap<>();
+                for (int r = 0; r < all.rowCount; r++) {
+                    final Object vk = hasV ? all.joinKey(r, cVarchar) : NULL_KEY;
+                    final Object sk = hasS ? all.joinKey(r, cString) : NULL_KEY;
+                    final List<Object> key = Arrays.asList(vk, sk);
+                    Object[] st = groups.get(key);
+                    final boolean lValid = !all.isNull[r][cLong];
+                    final long lv = all.getLong(r, cLong);
+                    if (st == null) {
+                        st = new Object[]{
+                                hasV ? all.printed[r][cVarchar] : "",
+                                hasS ? all.printed[r][cString] : "",
+                                1L,
+                                lValid ? lv : Long.MIN_VALUE,
+                                lValid
+                        };
+                        groups.put(key, st);
+                    } else {
+                        st[2] = ((Long) st[2]) + 1L;
+                        if (lValid && (!(Boolean) st[4] || lv > (Long) st[3])) {
+                            st[3] = lv;
+                            st[4] = Boolean.TRUE;
+                        }
+                    }
+                }
+                for (Object[] st : groups.values()) {
+                    exp1.append(st[0]).append('\t').append(st[1]).append('\t').append(g).append('\t')
+                            .append(st[2]).append('\t')
+                            .append((Boolean) st[4] ? Long.toString((Long) st[3]) : "null").append('\n');
+                }
+            }
+
+            // Q2: GROUPING SETS ((a_int), (), (a_int)) WHERE a_boolean -> runs g = 0, 1, 0
+            final StringBuilder exp2 = new StringBuilder("a_int\tg\tc\n");
+            final Map<Object, Object[]> intGroups = new LinkedHashMap<>();
+            long boolCount = 0;
+            for (int r = 0; r < all.rowCount; r++) {
+                if (!all.getBool(r, cBool)) {
+                    continue;
+                }
+                boolCount++;
+                final Object ik = all.joinKey(r, cInt);
+                Object[] st = intGroups.get(ik);
+                if (st == null) {
+                    intGroups.put(ik, new Object[]{all.printed[r][cInt], 1L});
+                } else {
+                    st[1] = ((Long) st[1]) + 1L;
+                }
+            }
+            for (Object[] st : intGroups.values()) {
+                exp2.append(st[0]).append("\t0\t").append(st[1]).append('\n');
+            }
+            exp2.append("null\t1\t").append(boolCount).append('\n');
+            for (Object[] st : intGroups.values()) {
+                exp2.append(st[0]).append("\t0\t").append(st[1]).append('\n');
+            }
+
             // by the column with the set of a row
             final String[][] queries = {
-                    {"SELECT a_long, a_int, grouping_id(a_long, a_int) g, count() c, sum(a_double) s, first(a_varchar) f, count_distinct(a_short) cd FROM all_types GROUP BY CUBE(a_long, a_int)", "2"},
-                    {"SELECT a_varchar, a_string, grouping_id(a_varchar, a_string) g, count() c, max(a_long) m FROM all_types GROUP BY ROLLUP(a_varchar, a_string)", "2"},
-                    {"SELECT a_int, grouping(a_int) g, count() c FROM all_types WHERE a_boolean GROUP BY GROUPING SETS ((a_int), (), (a_int))", "1"}
+                    {"SELECT a_long, a_int, grouping_id(a_long, a_int) g, count() c, sum(a_double) s, first(a_varchar) f, count_distinct(a_short) cd FROM all_types GROUP BY CUBE(a_long, a_int)", "2", exp0.toString()},
+                    {"SELECT a_varchar, a_string, grouping_id(a_varchar, a_string) g, count() c, max(a_long) m FROM all_types GROUP BY ROLLUP(a_varchar, a_string)", "2", exp1.toString()},
+                    {"SELECT a_int, grouping(a_int) g, count() c FROM all_types WHERE a_boolean GROUP BY GROUPING SETS ((a_int), (), (a_int))", "1", exp2.toString()}
             };
-            for (String[] query : queries) {
-                assertBatchSumsMatchLegacy(query[0], text -> sortedRuns(text, Integer.parseInt(query[1])));
-            }
-            sqlExecutionContext.changePageFrameSizes(100, 1_000);
-            try {
-                for (String[] query : queries) {
-                    assertBatchSumsMatchLegacy(query[0], text -> sortedRuns(text, Integer.parseInt(query[1])));
+            for (int pass = 0; pass < 2; pass++) {
+                if (pass == 1) {
+                    sqlExecutionContext.changePageFrameSizes(100, 1_000);
                 }
-            } finally {
-                sqlExecutionContext.restoreToDefaultPageFrameSizes();
+                try {
+                    for (String[] query : queries) {
+                        final int runCol = Integer.parseInt(query[1]);
+                        final String actual;
+                        try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                            actual = printRows(compiler, sqlExecutionContext, query[0], QueryEngine.BATCH);
+                        }
+                        assertWithinNumericRule(sortedRuns(query[2], runCol), sortedRuns(actual, runCol));
+                        assertBatch(query[0], actual, null);
+                    }
+                } finally {
+                    if (pass == 1) {
+                        sqlExecutionContext.restoreToDefaultPageFrameSizes();
+                    }
+                }
             }
         });
     }
@@ -1321,13 +2181,41 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                 }
             });
             try {
-                for (String prefix : new String[]{"", "far_"}) {
+                for (boolean far : new boolean[]{false, true}) {
+                    final String prefix = far ? "far_" : "";
+                    final long mod = far ? 16_384L : 65_536L;
+                    final StringBuilder expFull = new StringBuilder("id\tv\n");
+                    final StringBuilder expFilt = new StringBuilder("id\tv\n");
+                    for (long id = 1; id <= 12_288; id++) {
+                        final long m = far ? (id * 3L % 33_600L - 16_800L) : (id * 11L % 131_904L - 65_952L);
+                        final boolean matches = (m & 1L) == 0 && m >= -mod && m <= mod - 2;
+                        if (!matches) {
+                            expFull.append(id).append("\tnull\n");
+                            if (id % 3 != 0) {
+                                expFilt.append(id).append("\tnull\n");
+                            }
+                        } else {
+                            final long r = (m + mod) / 2;
+                            boolean anyFilt = false;
+                            for (int c = 0; c < 4; c++) {
+                                final long v = (r == 0 ? mod : r) + c * mod;
+                                expFull.append(id).append('\t').append(v).append('\n');
+                                if (id % 3 != 0 && v < id) {
+                                    expFilt.append(id).append('\t').append(v).append('\n');
+                                    anyFilt = true;
+                                }
+                            }
+                            if (id % 3 != 0 && !anyFilt) {
+                                expFilt.append(id).append("\tnull\n");
+                            }
+                        }
+                    }
                     // Each key occurs in four different morsels. Compare the rows, including those of a mapped probe.
                     final String sql = "SELECT p.id, b.v FROM " + prefix + "p p LEFT JOIN " + prefix + "b b ON p.k = b.k";
                     partitioned.set(false);
-                    assertParallelMatchesLegacy(compiler, context, sql);
+                    assertParallelBatchUnordered(compiler, context, sql, expFull);
                     Assert.assertTrue(sql, partitioned.get());
-                    assertParallelMatchesLegacy(compiler, context, sql + " AND b.v < p.id WHERE p.id % 3 <> 0");
+                    assertParallelBatchUnordered(compiler, context, sql + " AND b.v < p.id WHERE p.id % 3 <> 0", expFilt);
                 }
             } finally {
                 engine.getBatchTestHooks().setMergeObserver(null);
@@ -1354,9 +2242,16 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                 final int threshold = 16_384;
                 for (String key : new String[]{"far", "k"}) {
                     for (int rows : new int[]{999, threshold - 1, threshold, 80_000}) {
+                        final StringBuilder expected = new StringBuilder("id\tw\n");
+                        for (long id = 1; id <= 20_000; id++) {
+                            final int tk = (int) (id * 7L % 90_000L);
+                            if (tk >= 1 && tk <= rows) {
+                                expected.append(id).append('\t').append(tk).append('\n');
+                            }
+                        }
                         final String sql = "SELECT t.id, b.w FROM (SELECT * FROM t WHERE id > 0) t JOIN (SELECT * FROM big WHERE k <= " + rows + ") b ON t." + key + " = b." + key;
                         isPartitioned.set(false);
-                        assertParallelMatchesLegacy(compiler, context, sql);
+                        assertParallelBatchUnordered(compiler, context, sql, expected);
                         Assert.assertEquals(sql, rows >= threshold, isPartitioned.get());
                     }
                 }
@@ -1405,7 +2300,17 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                             if (rows > 0) {
                                 engine.execute("INSERT INTO b SELECT (x % 40_000)::INT, (x % 2_000 * 200_003)::INT, x FROM long_sequence(" + rows + ")", context);
                             }
-                            final String expected = printRows(compiler, context, sql, QueryEngine.LEGACY);
+                            final int step = key.equals("near") ? 40_000 : 2_000;
+                            final StringBuilder expected = new StringBuilder("near\tv\n");
+                            for (int pNear = 1; pNear <= 8_192; pNear++) {
+                                if (pNear < step && pNear <= rows) {
+                                    for (int v = pNear; v <= rows; v += step) {
+                                        expected.append(pNear).append('\t').append(v).append('\n');
+                                    }
+                                } else {
+                                    expected.append(pNear).append("\tnull\n");
+                                }
+                            }
                             context.setQueryEngine(QueryEngine.BATCH);
                             partitioned.set(false);
                             TestUtils.assertEquals(expected, printFactoryRows(factory, context));
@@ -1431,20 +2336,51 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
             final QueryEngine previousEngine = context.getQueryEngine();
             context.setQueryEngine(QueryEngine.BATCH);
             try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
+                final long[] pKeys = new long[4_096];
+                for (int i = 0; i < 4_096; i++) {
+                    final long x = i + 1;
+                    pKeys[i] = switch ((int) (x % 10)) {
+                        case 0 -> Numbers.LONG_NULL;
+                        case 1 -> -9223372036854775807L;
+                        case 2 -> 9223372036854775807L;
+                        default -> x % 7 - 3;
+                    };
+                }
                 // Exercise holes, an overflowing span, dense ranges at both ends of LONG, and ordinary sparse keys.
-                for (String key : new String[]{
+                final String[] keySqls = {
                         "2 * (x % 4) - 3",
                         "CASE WHEN x % 2 = 0 THEN null ELSE 9223372036854775807L END",
                         "CASE WHEN x % 2 = 0 THEN null ELSE -9223372036854775807L END",
                         "9223372036854775807L - x % 2",
                         "x * 100 - 100",
                         "-2L"
-                }) {
+                };
+                for (int ki = 0; ki < keySqls.length; ki++) {
                     engine.execute("TRUNCATE TABLE b", context);
-                    engine.execute("INSERT INTO b SELECT x, " + key + " FROM long_sequence(8)", context);
-                    final String expected = printRows(compiler, context, sql, QueryEngine.LEGACY);
+                    engine.execute("INSERT INTO b SELECT x, " + keySqls[ki] + " FROM long_sequence(8)", context);
+                    final long[] bKeys = new long[8];
+                    for (int j = 0; j < 8; j++) {
+                        final long x = j + 1;
+                        bKeys[j] = switch (ki) {
+                            case 0 -> 2 * (x % 4) - 3;
+                            case 1 -> x % 2 == 0 ? Numbers.LONG_NULL : 9223372036854775807L;
+                            case 2 -> x % 2 == 0 ? Numbers.LONG_NULL : -9223372036854775807L;
+                            case 3 -> 9223372036854775807L - x % 2;
+                            case 4 -> x * 100 - 100;
+                            case 5 -> -2L;
+                            default -> throw new AssertionError();
+                        };
+                    }
+                    final StringBuilder expected = new StringBuilder("id\tv\n");
+                    for (int i = 0; i < 4_096; i++) {
+                        for (int j = 0; j < 8; j++) {
+                            if (pKeys[i] == bKeys[j]) {
+                                expected.append(i + 1).append('\t').append(j + 1).append('\n');
+                            }
+                        }
+                    }
                     context.setQueryEngine(QueryEngine.BATCH);
-                    assertRowsMatchLegacy(compiler, context, sql, expected, printFactoryRows(factory, context));
+                    TestUtils.assertEquals(sql, sortedRows(expected), sortedRows(printFactoryRows(factory, context)));
                 }
             } finally {
                 context.setQueryEngine(previousEngine);
@@ -1467,11 +2403,22 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                     // Keep the snapshot size constant so the same cached join runs with different filtered builds.
                     final int[] selected = {1, 1, 1, 2, 0, 1};
                     final String[] keys = {"2L", "null::long", "9L", "2L", "3L", "3L"};
+                    final long[] keyVals = {2L, Numbers.LONG_NULL, 9L, 2L, 3L, 3L};
+                    final boolean withLt = !predicate.isEmpty();
                     for (int i = 0; i < selected.length; i++) {
                         engine.execute("TRUNCATE TABLE b", context);
                         engine.execute("INSERT INTO b SELECT CASE WHEN x <= " + selected[i]
                                 + " THEN x * 3 + 1 ELSE 0 END, " + keys[i] + " FROM long_sequence(1_000)", context);
-                        final String expected = printRows(compiler, context, sql, QueryEngine.LEGACY);
+                        final StringBuilder expected = new StringBuilder("id\tid1\n");
+                        for (int bx = 1; bx <= selected[i]; bx++) {
+                            final long bid = bx * 3L + 1L;
+                            for (long pid = 1; pid <= 1_000; pid++) {
+                                final long pk = pid % 3 == 0 ? Numbers.LONG_NULL : pid % 5;
+                                if (pk == keyVals[i] && (!withLt || bid < pid)) {
+                                    expected.append(bid).append('\t').append(pid).append('\n');
+                                }
+                            }
+                        }
                         context.setQueryEngine(QueryEngine.BATCH);
                         TestUtils.assertEquals(expected, printFactoryRows(factory, context));
                     }
@@ -1481,8 +2428,20 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
             }
             // A larger probe snapshot uses workers again. Compiling this execution also refreshes its size guards.
             engine.execute("INSERT INTO p SELECT x + 1_000, x % 5 FROM long_sequence(4_096)", context);
-            assertParallelMatchesLegacy(compiler, context,
-                    "SELECT b.id, p.id FROM b JOIN p ON b.k = p.k WHERE b.id % 3 = 1 ORDER BY b.id, p.id");
+            final StringBuilder largerExpected = new StringBuilder("id\tid1\n");
+            for (long pid = 1; pid <= 1_000; pid++) {
+                if (pid % 3 != 0 && pid % 5 == 3) {
+                    largerExpected.append("4\t").append(pid).append('\n');
+                }
+            }
+            for (long x = 1; x <= 4_096; x++) {
+                if (x % 5 == 3) {
+                    largerExpected.append("4\t").append(x + 1_000).append('\n');
+                }
+            }
+            assertParallelBatchOrdered(compiler, context,
+                    "SELECT b.id, p.id FROM b JOIN p ON b.k = p.k WHERE b.id % 3 = 1 ORDER BY b.id, p.id",
+                    largerExpected);
         });
     }
 
@@ -1564,11 +2523,63 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
         runParallel(4, (engine, compiler, context) -> {
             hashSplitTables(engine, context);
             final String window = "t.id >= w.lo AND t.id < w.lo + 3";
-            hashSplitAssertOpenFailuresReleaseSharedObjects(engine, compiler, context,
+            final List<int[]> tu = new ArrayList<>();
+            for (int id = 1; id <= 2_000; id++) {
+                final int k = id % 6;
+                if (k < 5) {
+                    final int v1 = k == 0 ? 50 : k * 10;
+                    tu.add(new int[]{id, v1});
+                    tu.add(new int[]{id, v1 + 50});
+                }
+            }
+            final int[] w1Lo = new int[300];
+            for (int x = 1; x <= 300; x++) {
+                w1Lo[x - 1] = x * 7 - 300;
+            }
+            final boolean[] w1Matched = new boolean[300];
+            final StringBuilder exp1 = new StringBuilder("id\tv\tlo\n");
+            for (int[] row : tu) {
+                boolean matched = false;
+                for (int wi = 0; wi < w1Lo.length; wi++) {
+                    if (row[0] >= w1Lo[wi] && row[0] < w1Lo[wi] + 3) {
+                        exp1.append(row[0]).append('\t').append(row[1]).append('\t').append(w1Lo[wi]).append('\n');
+                        w1Matched[wi] = true;
+                        matched = true;
+                    }
+                }
+                if (!matched) {
+                    exp1.append(row[0]).append('\t').append(row[1]).append("\tnull\n");
+                }
+            }
+            for (int wi = 0; wi < w1Lo.length; wi++) {
+                if (!w1Matched[wi]) {
+                    exp1.append("null\tnull\t").append(w1Lo[wi]).append('\n');
+                }
+            }
+            final StringBuilder exp2 = new StringBuilder("id\tv\tc\n");
+            for (int x = 4; x <= 700; x++) {
+                final int lo = (x / 2) * 7 - 300;
+                final long c = x * 100L;
+                boolean matched = false;
+                for (int[] row : tu) {
+                    if (row[0] >= lo && row[0] < lo + 3) {
+                        matched = true;
+                        if (c > row[0]) {
+                            exp2.append(row[0]).append('\t').append(row[1]).append('\t').append(c).append('\n');
+                        }
+                    }
+                }
+                if (!matched) {
+                    exp2.append("null\tnull\t").append(c).append('\n');
+                }
+            }
+            assertOpenFailuresReleaseSharedObjectsBatch(engine, compiler, context,
                     "SELECT t.id, u.v, w.lo FROM t JOIN u ON t.k = u.k FULL JOIN (SELECT (x * 7 - 300)::INT lo FROM long_sequence(300)) w ON " + window,
+                    exp1, false);
+            assertOpenFailuresReleaseSharedObjectsBatch(engine, compiler, context,
                     "SELECT t.id, u.v, w.c FROM t JOIN u ON t.k = u.k RIGHT JOIN (SELECT * FROM w WHERE c > 300) w ON " + window
-                            + " WHERE t.id IS NULL OR w.c > t.id"
-            );
+                            + " WHERE t.id IS NULL OR w.c > t.id",
+                    exp2, false);
         });
     }
 
@@ -1592,22 +2603,41 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                         FROM long_sequence(786433)
                     ) TIMESTAMP(ts) PARTITION BY DAY
                     """, context);
-            try (SqlExecutionContextImpl serial = aggregateParSerialContext(engine, context)) {
-                final String sql = "SELECT k,count(*) FROM count_runs WHERE id <= :hi";
-                context.getBindVariableService().setLong("hi", 786433);
-                assertPlanLine(compiler, context, sql, "Partial Group By", 4);
-                final QueryEngine previousEngine = context.getQueryEngine();
-                context.setQueryEngine(QueryEngine.BATCH);
-                try (RecordCursorFactory counts = compiler.compile(sql, context).getRecordCursorFactory()) {
-                    for (long hi : new long[]{786433, 2, 131072, 0, 196613, 786433}) {
-                        context.getBindVariableService().setLong("hi", hi);
-                        serial.getBindVariableService().setLong("hi", hi);
-                        final String expected = printRows(compiler, serial, sql, QueryEngine.LEGACY);
-                        TestUtils.assertEquals(sql, sortedRows(expected), sortedRows(printFactoryRows(counts, context)));
+            final String sql = "SELECT k,count(*) FROM count_runs WHERE id <= :hi";
+            context.getBindVariableService().setLong("hi", 786433);
+            assertPlanLine(compiler, context, sql, "Partial Group By", 4);
+            final QueryEngine previousEngine = context.getQueryEngine();
+            context.setQueryEngine(QueryEngine.BATCH);
+            try (RecordCursorFactory counts = compiler.compile(sql, context).getRecordCursorFactory()) {
+                for (long hi : new long[]{786433, 2, 131072, 0, 196613, 786433}) {
+                    context.getBindVariableService().setLong("hi", hi);
+                    final Map<Integer, Long> freq = new HashMap<>();
+                    for (long x = 1; x <= hi; x++) {
+                        final int k;
+                        if (x <= 65_536) {
+                            k = (int) (x % 8192 - 4096);
+                        } else if (x <= 98_304) {
+                            k = (int) (x % 4096 - 2048);
+                        } else if (x <= 131_072) {
+                            k = (int) (2147479552L + (x - 1) % 4096);
+                        } else if (x <= 163_840) {
+                            k = (int) (-2147483648L + (x - 1) % 4096);
+                        } else if ((x <= 196_613 && x % 127 == 65) || (x > 196_613 && x <= 720_901)) {
+                            k = -21;
+                        } else {
+                            k = (int) (x % 8192 - 4096);
+                        }
+                        freq.merge(k, 1L, Long::sum);
                     }
-                } finally {
-                    context.setQueryEngine(previousEngine);
+                    final StringBuilder expected = new StringBuilder("k\tcount\n");
+                    for (Map.Entry<Integer, Long> e : freq.entrySet()) {
+                        final int k = e.getKey();
+                        expected.append(k == Numbers.INT_NULL ? "null" : Integer.toString(k)).append('\t').append(e.getValue()).append('\n');
+                    }
+                    TestUtils.assertEquals(sql, sortedRows(expected), sortedRows(printFactoryRows(counts, context)));
                 }
+            } finally {
+                context.setQueryEngine(previousEngine);
             }
         });
     }
@@ -1617,12 +2647,57 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t AS (SELECT x::int id, (x % 60)::int k, timestamp_sequence('2024-01-01', 600_000_000) ts FROM long_sequence(1_000)) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE u AS (SELECT x::int k, (x * 3)::long v FROM long_sequence(50))");
-            assertBindingsMatchLegacy("SELECT t.id, u.v FROM t LEFT JOIN u ON t.k = u.k AND u.v > $1 WHERE t.id < $2",
-                    new long[][]{{0, 100}, {90, 300}, {1_000, 20}, {-1, 0}});
-            assertBindingsMatchLegacy("SELECT t.id, u.v FROM t JOIN u ON t.k = u.k WHERE t.id + u.v > $1",
-                    new long[][]{{0}, {500}, {2_000}});
-            assertBindingsMatchLegacy("SELECT t.id, u.v FROM t JOIN (SELECT * FROM u WHERE v < $1) u ON t.k = u.k",
-                    new long[][]{{10}, {100}, {0}});
+            final String[] queries = {
+                    "SELECT t.id, u.v FROM t LEFT JOIN u ON t.k = u.k AND u.v > $1 WHERE t.id < $2",
+                    "SELECT t.id, u.v FROM t JOIN u ON t.k = u.k WHERE t.id + u.v > $1",
+                    "SELECT t.id, u.v FROM t JOIN (SELECT * FROM u WHERE v < $1) u ON t.k = u.k"
+            };
+            final long[][][] allBindings = {
+                    {{0, 100}, {90, 300}, {1_000, 20}, {-1, 0}},
+                    {{0}, {500}, {2_000}},
+                    {{10}, {100}, {0}}
+            };
+            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
+            try {
+                sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+                for (int qi = 0; qi < queries.length; qi++) {
+                    bindVariableService.clear();
+                    try (RecordCursorFactory factory = select(queries[qi])) {
+                        for (long[] bindings : allBindings[qi]) {
+                            for (int i = 0; i < bindings.length; i++) {
+                                bindVariableService.setLong(i, bindings[i]);
+                            }
+                            final StringBuilder expected = new StringBuilder("id\tv\n");
+                            for (int id = 1; id <= 1_000; id++) {
+                                final int k = id % 60;
+                                final boolean inU = k >= 1 && k <= 50;
+                                final long v = k * 3L;
+                                if (qi == 0) {
+                                    if (id < bindings[1]) {
+                                        if (inU && v > bindings[0]) {
+                                            expected.append(id).append('\t').append(v).append('\n');
+                                        } else {
+                                            expected.append(id).append("\tnull\n");
+                                        }
+                                    }
+                                } else if (qi == 1) {
+                                    if (inU && id + v > bindings[0]) {
+                                        expected.append(id).append('\t').append(v).append('\n');
+                                    }
+                                } else {
+                                    if (inU && v < bindings[0]) {
+                                        expected.append(id).append('\t').append(v).append('\n');
+                                    }
+                                }
+                            }
+                            TestUtils.assertEquals(queries[qi], sortedRows(expected), sortedRows(printFactoryRows(factory, sqlExecutionContext)));
+                        }
+                    }
+                }
+            } finally {
+                bindVariableService.clear();
+                sqlExecutionContext.setQueryEngine(previousEngine);
+            }
         });
     }
 
@@ -1641,6 +2716,32 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
             engine.execute("CREATE TABLE dd AS (SELECT CASE WHEN x % 13 = 0 THEN NULL ELSE (x % 60)::INT END k, x v FROM long_sequence(3_000))", context);
             engine.execute("CREATE TABLE none (k INT, v LONG)", context);
             engine.execute("CREATE TABLE pe (k INT, id LONG, ts TIMESTAMP) TIMESTAMP(ts)", context);
+            final int[] ppK = new int[5_000];
+            final long[] ppId = new long[5_000];
+            for (int x = 1; x <= 5_000; x++) {
+                ppK[x - 1] = x % 11 == 0 ? Numbers.INT_NULL : x % 40;
+                ppId[x - 1] = x;
+            }
+            final int[] ddK = new int[3_000];
+            final long[] ddV = new long[3_000];
+            for (int x = 1; x <= 3_000; x++) {
+                ddK[x - 1] = x % 13 == 0 ? Numbers.INT_NULL : x % 60;
+                ddV[x - 1] = x;
+            }
+            final int[] ddEvenK = new int[1_500];
+            final long[] ddEvenV = new long[1_500];
+            for (int i = 0; i < 1_500; i++) {
+                final int x = (i + 1) * 2;
+                ddEvenK[i] = x % 13 == 0 ? Numbers.INT_NULL : x % 60;
+                ddEvenV[i] = x;
+            }
+            final int[] emptyK = new int[0];
+            final long[] emptyV = new long[0];
+            final int[] ppJoinDK = {1, 2, 3, 4};
+            final long[] ppJoinDId = {1, 2, 3, 4};
+            final int[][] buildKs = {ddK, emptyK, ddEvenK};
+            final long[][] buildVs = {ddV, emptyV, ddEvenV};
+            final String[] buildSqls = {"dd", "none", "(SELECT * FROM dd WHERE v % 2 = 0)"};
             context.changePageFrameSizes(256, 256);
             try {
                 final String[] kinds = {"JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL JOIN"};
@@ -1674,18 +2775,23 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                     } finally {
                         context.setQueryEngine(previousEngine);
                     }
-                    assertParallelMatchesLegacy(compiler, context, sql);
-                    assertParallelMatchesLegacy(compiler, context, residual);
-                    for (String build : new String[]{"dd", "none", "(SELECT * FROM dd WHERE v % 2 = 0)"}) {
-                        final String joined = "SELECT count(*) FROM pp " + kinds[i] + " " + build + " b ON pp.k = b.k";
-                        assertParallelMatchesLegacy(compiler, context, joined);
-                        assertParallelMatchesLegacy(compiler, context, joined + " AND b.v % 3 <> pp.id % 3");
+                    assertParallelBatchOrdered(compiler, context, sql, "count\n" + counts[i] + "\n");
+                    assertParallelBatchOrdered(compiler, context, residual, "count\n" + residualCounts[i] + "\n");
+                    for (int bi = 0; bi < buildSqls.length; bi++) {
+                        final String joined = "SELECT count(*) FROM pp " + kinds[i] + " " + buildSqls[bi] + " b ON pp.k = b.k";
+                        assertParallelBatchOrdered(compiler, context, joined,
+                                countKeyedJoin(ppK, ppId, buildKs[bi], buildVs[bi], i, 0));
+                        assertParallelBatchOrdered(compiler, context, joined + " AND b.v % 3 <> pp.id % 3",
+                                countKeyedJoin(ppK, ppId, buildKs[bi], buildVs[bi], i, 1));
                     }
-                    assertParallelMatchesLegacy(compiler, context, chain);
-                    assertParallelMatchesLegacy(compiler, context, chain + " AND dd.v >= pp.id");
+                    assertParallelBatchOrdered(compiler, context, chain, countKeyedJoin(ppJoinDK, ppJoinDId, ddK, ddV, i, 0));
+                    assertParallelBatchOrdered(compiler, context, chain + " AND dd.v >= pp.id",
+                            countKeyedJoin(ppJoinDK, ppJoinDId, ddK, ddV, i, 2));
                     // an empty probe input leaves every build row of a RIGHT or FULL step unmatched
-                    assertParallelMatchesLegacy(compiler, context, "SELECT count(*) FROM pe " + kinds[i] + " dd ON pe.k = dd.k");
-                    assertParallelMatchesLegacy(compiler, context, "SELECT count(*) FROM dd " + kinds[i] + " pp ON pp.k = dd.k");
+                    assertParallelBatchOrdered(compiler, context, "SELECT count(*) FROM pe " + kinds[i] + " dd ON pe.k = dd.k",
+                            countKeyedJoin(emptyK, emptyV, ddK, ddV, i, 0));
+                    assertParallelBatchOrdered(compiler, context, "SELECT count(*) FROM dd " + kinds[i] + " pp ON pp.k = dd.k",
+                            countKeyedJoin(ddK, ddV, ppK, ppId, i, 0));
                 }
             } finally {
                 context.restoreToDefaultPageFrameSizes();
@@ -1780,16 +2886,24 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                     }
                     breaker.reset();
                     ((SqlExecutionContextImpl) context).with(previous);
-                    context.setQueryEngine(QueryEngine.LEGACY);
-                    final StringSink expected = new StringSink();
-                    TestUtils.printSql(compiler, context, cancelled, expected);
+                    final StringBuilder expected = new StringBuilder("id\tv\tc\tid1\n");
+                    for (int tid = 1; tid <= 200; tid++) {
+                        final int k = tid % 6;
+                        final int j = tid % 4;
+                        if (k != 0 && j != 0) {
+                            final int c = j * 100;
+                            for (int yid = c; yid <= 16_000; yid += 401) {
+                                expected.append(tid).append('\t').append(k).append('\t').append(c).append('\t').append(yid).append('\n');
+                            }
+                        }
+                    }
                     context.setQueryEngine(QueryEngine.BATCH);
                     try (RecordCursor cursor = factory.getCursor(context)) {
                         actual.clear();
                         CursorPrinter.println(cursor, factory.getMetadata(), actual);
                     }
                     breaker.reset();
-                    assertRowsMatchLegacy(compiler, context, cancelled, expected, actual);
+                    TestUtils.assertEquals(cancelled, sortedRows(expected), sortedRows(actual));
                 }
             } finally {
                 ((SqlExecutionContextImpl) context).with(previous);
@@ -1841,19 +2955,45 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                 );
                 Assert.assertTrue(plan.toString(), plan.toString().lines().anyMatch(line -> line.contains("Hash Left Join") && line.endsWith("1 |")));
                 Assert.assertTrue(plan.toString(), plan.toString().lines().anyMatch(line -> line.contains("Hash Build") && line.endsWith("4 |")));
+                final StringBuilder uFull = new StringBuilder("id\tv\n");
+                final StringBuilder uAgg = new StringBuilder("id\tf\tl\n");
+                final StringBuilder uwFull = new StringBuilder("id\tv\n");
+                final StringBuilder uwAgg = new StringBuilder("id\tf\tl\n");
+                for (int id = 1; id <= 300; id++) {
+                    final int k = id % 50;
+                    final int uFirst = k == 0 ? 50 : k;
+                    final int uLast = k == 0 ? 4_000 : 3_950 + k;
+                    uAgg.append(id).append('\t').append(uFirst).append('\t').append(uLast).append('\n');
+                    final int wFirst = k == 0 ? 50 : k;
+                    final int wLast = k == 0 ? 150 : 100 + k;
+                    uwAgg.append(id).append('\t').append(uFirst * 1_000L + wFirst).append('\t').append(uLast * 1_000L + wLast).append('\n');
+                    for (int uv = uFirst; uv <= 4_000; uv += 50) {
+                        uFull.append(id).append('\t').append(uv).append('\n');
+                        for (int wm = wFirst; wm <= 150; wm += 50) {
+                            uwFull.append(id).append('\t').append(uv * 1_000L + wm).append('\n');
+                        }
+                    }
+                }
+                final String uFullStr = uFull.toString();
+                final String uAggStr = uAgg.toString();
+                final String uwFullStr = uwFull.toString();
+                final String uwAggStr = uwAgg.toString();
                 for (boolean isFullFat : new boolean[]{false, true}) {
                     compiler.setFullFatJoins(isFullFat);
                     for (String build : new String[]{held, reversed, derived}) {
                         final boolean isReversed = build == reversed;
-                        for (String sql : new String[]{
+                        final boolean isDerived = build == derived;
+                        final String fullPool = isDerived ? uwFullStr : uFullStr;
+                        final String aggExpected = isDerived ? uwAggStr : uAggStr;
+                        final String[] buildQueries = {
                                 "SELECT t.id, u.v FROM t LEFT JOIN " + build + " ON t.k = u.k" + residual,
                                 "SELECT t.id, u.v FROM t LEFT JOIN " + build + " ON t.k = u.k" + residual + " LIMIT 7",
                                 "SELECT t.id, u.v FROM t LEFT JOIN " + build + " ON t.k = u.k" + residual + " LIMIT -7",
                                 "SELECT t.id, min(u.v) f, max(u.v) l FROM t LEFT JOIN " + build + " ON t.k = u.k" + residual + " ORDER BY t.id"
-                        }) {
-                            final StringSink expected = new StringSink();
+                        };
+                        for (int qi = 0; qi < buildQueries.length; qi++) {
+                            final String sql = buildQueries[qi];
                             final StringSink actual = new StringSink();
-                            withQueryEngine(QueryEngine.LEGACY, context, () -> TestUtils.printSql(compiler, context, sql, expected));
                             holdOn.set(isReversed ? 4_000 : 1);
                             releaseOn.set(isReversed ? 1 : 4_000);
                             released.set(new CountDownLatch(1));
@@ -1863,7 +3003,13 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                                 released.set(null);
                             }
                             Assert.assertFalse(sql, isGuardFired.get());
-                            assertRowsMatchLegacy(compiler, context, sql, expected, actual);
+                            if (qi == 0) {
+                                TestUtils.assertEquals(sql, sortedRows(fullPool), sortedRows(actual));
+                            } else if (qi == 1 || qi == 2) {
+                                assertBatchLimitFromPool(sql, fullPool, 7, actual);
+                            } else {
+                                TestUtils.assertEquals(sql, aggExpected, actual);
+                            }
                         }
                     }
                 }
@@ -1926,9 +3072,23 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                 Assert.assertEquals(0, TestLatchedCounterFunctionFactory.getCount());
                 engine.setReaderListener(null);
                 final String sql = "SELECT t.id, u.v, w.c, y.id" + joins + " JOIN (SELECT * FROM y WHERE see_y(id) > 0) y ON w.c = y.c";
-                final StringSink expected = new StringSink();
-                context.setQueryEngine(QueryEngine.LEGACY);
-                TestUtils.printSql(compiler, context, sql, expected);
+                final StringBuilder expInnerY = new StringBuilder("id\tv\tc\tid1\n");
+                final StringBuilder expLeftYe = new StringBuilder("id\tv\tc\tid1\n");
+                final StringBuilder expAllLeft = new StringBuilder("id\tv\tc\tid1\n");
+                for (int tid = 1; tid <= 200; tid++) {
+                    final int k = tid % 6;
+                    final int j = tid % 4;
+                    expAllLeft.append(tid).append('\t')
+                            .append(k != 0 ? Integer.toString(k) : "null").append('\t')
+                            .append(j != 0 ? Integer.toString(j * 100) : "null").append("\tnull\n");
+                    if (k != 0 && j != 0) {
+                        final int c = j * 100;
+                        expLeftYe.append(tid).append('\t').append(k).append('\t').append(c).append("\tnull\n");
+                        for (int yid = c; yid <= 16_000; yid += 401) {
+                            expInnerY.append(tid).append('\t').append(k).append('\t').append(c).append('\t').append(yid).append('\n');
+                        }
+                    }
+                }
                 context.setQueryEngine(QueryEngine.BATCH);
                 // the volatile filter of u starts only once y, the first build, has a row
                 TestLatchedCounterFunctionFactory.reset(new TestLatchedCounterFunctionFactory.Callback() {
@@ -1941,14 +3101,13 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                     }
                 });
                 TestUtils.printSql(compiler, context, sql, actual);
-                assertRowsMatchLegacy(compiler, context, sql, expected, actual);
+                TestUtils.assertEquals(sql, sortedRows(expInnerY), sortedRows(actual));
                 Assert.assertFalse(isVolatileEarly.get());
                 Assert.assertTrue(TestLatchedCounterFunctionFactory.getCount() > 0);
                 TestLatchedCounterFunctionFactory.reset(null);
-                context.setQueryEngine(QueryEngine.LEGACY);
-                assertParallelMatchesLegacy(compiler, context, "SELECT t.id, u.v, w.c, ye.id" + joins + " LEFT JOIN ye ON w.c = ye.c");
-                assertParallelMatchesLegacy(compiler, context, "SELECT t.id, u.v, w.c, ye.id FROM t LEFT JOIN u ON t.k = u.k"
-                        + " LEFT JOIN (SELECT * FROM w WHERE see_w(j) > 0) w ON t.j = w.j LEFT JOIN ye ON w.c = ye.c");
+                assertParallelBatchUnordered(compiler, context, "SELECT t.id, u.v, w.c, ye.id" + joins + " LEFT JOIN ye ON w.c = ye.c", expLeftYe);
+                assertParallelBatchUnordered(compiler, context, "SELECT t.id, u.v, w.c, ye.id FROM t LEFT JOIN u ON t.k = u.k"
+                        + " LEFT JOIN (SELECT * FROM w WHERE see_w(j) > 0) w ON t.j = w.j LEFT JOIN ye ON w.c = ye.c", expAllLeft);
             } finally {
                 engine.setReaderListener(null);
                 TestLatchedCounterFunctionFactory.reset(null);
@@ -1977,6 +3136,9 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
             // a sum of a DECIMAL(4, 0), which can overflow, has partial states as well
             final String layout = "SELECT r.k, bit_and(r.b) ab, bit_and(r.s) sb, count() c, sum(r.k::DECIMAL(4, 0)) FROM l LEFT JOIN r ON r.k = l.k"
                     + " WHERE NOT l.f GROUP BY r.k";
+            final String scanExpected = "k\tab\tsb\tob\tc\n0\t8\t1024\t12\t100\n1\t9\t1025\t13\t100\n2\t10\t1026\t14\t100\n3\t11\t1027\t15\t100\n";
+            final String joinExpected = "k\tab\tsb\tc\nnull\t0\t0\t30\n0\t8\t1024\t3000\n1\t9\t1025\t3000\n2\t10\t1026\t3000\n3\t11\t1027\t3000\n";
+            final String layoutExpected = "k\tab\tsb\tc\tsum\nnull\t0\t0\t30\t\n0\t8\t1024\t3000\t0\n1\t9\t1025\t3000\t3000\n2\t10\t1026\t3000\t6000\n3\t11\t1027\t3000\t9000\n";
             final QueryEngine previousEngine = context.getQueryEngine();
             context.setQueryEngine(QueryEngine.BATCH);
             try {
@@ -1991,15 +3153,15 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                 TestUtils.assertContains(plan, "Partial Group By");
                 final StringSink actual = new StringSink();
                 TestUtils.printSql(compiler, context, scan, actual);
-                TestUtils.assertEquals("k\tab\tsb\tob\tc\n0\t8\t1024\t12\t100\n1\t9\t1025\t13\t100\n2\t10\t1026\t14\t100\n3\t11\t1027\t15\t100\n", actual);
+                TestUtils.assertEquals(scanExpected, actual);
                 TestUtils.printSql(compiler, context, join, actual);
-                TestUtils.assertEquals("k\tab\tsb\tc\nnull\t0\t0\t30\n0\t8\t1024\t3000\n1\t9\t1025\t3000\n2\t10\t1026\t3000\n3\t11\t1027\t3000\n", actual);
+                TestUtils.assertEquals(joinExpected, actual);
             } finally {
                 context.setQueryEngine(previousEngine);
             }
-            assertParallelMatchesLegacy(compiler, context, scan);
-            assertParallelMatchesLegacy(compiler, context, join);
-            assertParallelMatchesLegacy(compiler, context, layout);
+            assertParallelBatchOrdered(compiler, context, scan, scanExpected);
+            assertParallelBatchOrdered(compiler, context, join, joinExpected);
+            assertParallelBatchUnordered(compiler, context, layout, layoutExpected);
         });
     }
 
@@ -2044,9 +3206,18 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
             context.changePageFrameSizes(64, 64);
             final QueryEngine previousEngine = context.getQueryEngine();
             try {
-                final StringSink expected = new StringSink();
+                final StringBuilder expected = new StringBuilder("id\tv\tc\tid1\n");
+                for (int tid = 1; tid <= 200; tid++) {
+                    final int k = tid % 6;
+                    final int j = tid % 4;
+                    if (k != 0 && j != 0) {
+                        final int c = j * 100;
+                        for (int yid = c; yid <= 16_000; yid += 401) {
+                            expected.append(tid).append('\t').append(k).append('\t').append(c).append('\t').append(yid).append('\n');
+                        }
+                    }
+                }
                 final StringSink actual = new StringSink();
-                TestUtils.printSql(compiler, context, sql, expected);
                 context.setQueryEngine(QueryEngine.BATCH);
                 TestUtils.printSql(compiler, context, "EXPLAIN " + sql, actual);
                 Assert.assertEquals(actual.toString(), 3, actual.toString().lines().filter(line -> line.contains("Hash Build") && line.endsWith("4 |")).count());
@@ -2064,7 +3235,7 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                 Assert.assertFalse("the builds did not overlap", yHold.isGuardFired());
                 Assert.assertFalse("the probe started before its builds", isProbeEarly.get());
                 Assert.assertEquals(16_000, yRows.get());
-                assertRowsMatchLegacy(compiler, context, sql, expected, actual);
+                TestUtils.assertEquals(sql, sortedRows(expected), sortedRows(actual));
             } finally {
                 consumer.set(null);
                 engine.getBatchTestHooks().setMergeObserver(null);
@@ -2105,11 +3276,30 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                     groups + "JOIN (SELECT * FROM d WHERE hold_d(id) > 0) d ON g.k = d.k",
                     groups + "LEFT JOIN (SELECT a.n k, d.id FROM a JOIN (SELECT * FROM d WHERE hold_d(id) > 0) d ON a.k = d.k) d ON g.k = d.k",
             };
+            final long[] groupSums = new long[10];
+            for (long x = 1; x <= 20_000; x++) {
+                groupSums[(int) (x % 10)] += x;
+            }
+            final StringBuilder exp0 = new StringBuilder("k\ts\tid\n");
+            for (int k = 0; k < 10; k++) {
+                for (int id = k == 0 ? 400 : k; id <= 16_000; id += 400) {
+                    exp0.append(k).append('\t').append(groupSums[k]).append('\t').append(id).append('\n');
+                }
+            }
+            final StringBuilder exp1 = new StringBuilder("k\ts\tid\n");
+            exp1.append("0\t").append(groupSums[0]).append("\tnull\n");
+            for (int k = 1; k < 10; k++) {
+                for (int id = k; id <= 16_000; id += 400) {
+                    exp1.append(k).append('\t').append(groupSums[k]).append('\t').append(id).append('\n');
+                }
+            }
+            final String[] expectedRows = {sortedRows(exp0), sortedRows(exp1)};
             context.changePageFrameSizes(64, 64);
             final QueryEngine previousEngine = context.getQueryEngine();
             try {
-                for (String sql : queries) {
-                    final String expected = sortedRows(printRows(compiler, context, sql, QueryEngine.LEGACY));
+                for (int qi = 0; qi < queries.length; qi++) {
+                    final String sql = queries[qi];
+                    final String expected = expectedRows[qi];
                     context.setQueryEngine(QueryEngine.BATCH);
                     try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
                         for (long limit : new long[]{0, 256L << 20}) {
@@ -2158,9 +3348,18 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
             context.changePageFrameSizes(64, 64);
             owners.start(LOG);
             try {
-                final StringSink expected = new StringSink();
+                final StringBuilder expected = new StringBuilder("id\tv\tc\tid1\n");
+                for (int tid = 1; tid <= 2_000; tid++) {
+                    final int k = tid % 6;
+                    final int j = tid % 4;
+                    if (k != 0 && j != 0) {
+                        final int c = j * 100;
+                        for (int yid = c; yid <= 16_000; yid += 401) {
+                            expected.append(tid).append('\t').append(k).append('\t').append(c).append('\t').append(yid).append('\n');
+                        }
+                    }
+                }
                 final StringSink actual = new StringSink();
-                TestUtils.printSql(compiler, context, sql, expected);
                 final AtomicReference<Throwable> failure = new AtomicReference<>();
                 final CountDownLatch done = new CountDownLatch(1);
                 Assert.assertSame(LaunchResult.LAUNCHED, owners.getFiberRuntime().launch(new FiberTask() {
@@ -2183,7 +3382,7 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                 if (failure.get() != null) {
                     throw new AssertionError(failure.get());
                 }
-                assertRowsMatchLegacy(compiler, context, sql, expected, actual);
+                TestUtils.assertEquals(sql, sortedRows(expected), sortedRows(actual));
             } finally {
                 owners.halt();
                 context.restoreToDefaultPageFrameSizes();
@@ -2226,10 +3425,22 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                 final StringSink plan = new StringSink();
                 TestUtils.printSql(compiler, context, "EXPLAIN SELECT t.id, u.v, w.c, y.id" + joins + " JOIN y ON w.c = y.c", plan);
                 Assert.assertEquals(plan.toString(), 3, plan.toString().lines().filter(line -> line.contains("Hash Build") && line.endsWith("2 |")).count());
-                context.setQueryEngine(QueryEngine.LEGACY);
-                assertParallelMatchesLegacy(compiler, context, "SELECT t.id, u.v, w.c, y.id" + joins + " JOIN y ON w.c = y.c");
-                assertParallelMatchesLegacy(compiler, context, "SELECT t.id, u.v, w.c, y.id" + joins + " LEFT JOIN y ON w.c = y.c");
-                assertParallelMatchesLegacy(compiler, context, "SELECT count(*)" + joins + " JOIN y ON w.c = y.c");
+                final StringBuilder expected = new StringBuilder("id\tv\tc\tid1\n");
+                long totalCount = 0;
+                for (int tid = 1; tid <= 2_000; tid++) {
+                    final int k = tid % 6;
+                    final int j = tid % 4;
+                    if (k != 0 && j != 0) {
+                        final int c = j * 100;
+                        for (int yid = c; yid <= 16_000; yid += 401) {
+                            expected.append(tid).append('\t').append(k).append('\t').append(c).append('\t').append(yid).append('\n');
+                            totalCount++;
+                        }
+                    }
+                }
+                assertParallelBatchUnordered(compiler, context, "SELECT t.id, u.v, w.c, y.id" + joins + " JOIN y ON w.c = y.c", expected);
+                assertParallelBatchUnordered(compiler, context, "SELECT t.id, u.v, w.c, y.id" + joins + " LEFT JOIN y ON w.c = y.c", expected);
+                assertParallelBatchOrdered(compiler, context, "SELECT count(*)" + joins + " JOIN y ON w.c = y.c", "count\n" + totalCount + "\n");
             } finally {
                 release.countDown();
                 context.restoreToDefaultPageFrameSizes();
@@ -2266,9 +3477,9 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                 for (Object[] b : bounds) {
                     bindVariableService.setLong("lo", (Long) b[0]);
                     bindVariableService.setLong("hi", (Long) b[1]);
-                    assertJoinOrder("SELECT l.id, s.id FROM (" + input + ") l JOIN small_input s ON s.k = l.k", "id\tid1\n" + b[2], false);
-                    assertJoinOrder("SELECT l.id, s.id FROM (" + input + ") l FULL JOIN small_input s ON s.k = l.k WHERE l.id IS NOT NULL OR s.id IS NULL", "id\tid1\n" + b[2], false);
-                    assertJoinOrder("SELECT s.id, l.id FROM small_input s JOIN (" + input + ") l ON s.k = l.k", "id\tid1\n" + b[3], false);
+                    assertBatchJoinOrder("SELECT l.id, s.id FROM (" + input + ") l JOIN small_input s ON s.k = l.k", "id\tid1\n" + b[2], false);
+                    assertBatchJoinOrder("SELECT l.id, s.id FROM (" + input + ") l FULL JOIN small_input s ON s.k = l.k WHERE l.id IS NOT NULL OR s.id IS NULL", "id\tid1\n" + b[2], false);
+                    assertBatchJoinOrder("SELECT s.id, l.id FROM small_input s JOIN (" + input + ") l ON s.k = l.k", "id\tid1\n" + b[3], false);
                 }
             }
             final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
@@ -2307,7 +3518,7 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
             for (Object[] b : boundaries) {
                 bindVariableService.setLong("lo", (Long) b[0]);
                 bindVariableService.setLong("hi", (Long) b[1]);
-                assertJoinOrder("SELECT a.id, b.v FROM (SELECT id, k FROM p LIMIT :lo, :hi) a JOIN " + b[2] + " b ON a.k = b.k", "id\tv\n" + b[3], false);
+                assertBatchJoinOrder("SELECT a.id, b.v FROM (SELECT id, k FROM p LIMIT :lo, :hi) a JOIN " + b[2] + " b ON a.k = b.k", "id\tv\n" + b[3], false);
             }
             // long_sequence() and a series of constant step report their rows too, a series of calendar step reports none
             // {n, rows of long_sequence(n), rows of generate_series(1, n), which descends to 0 for n = 0}
@@ -2318,38 +3529,38 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
             };
             for (Object[] c : sequences) {
                 bindVariableService.setLong("n", (Long) c[0]);
-                assertJoinOrder("SELECT a.x, b.v FROM (SELECT x::int x FROM long_sequence(:n)) a JOIN q b ON a.x = b.k", "x\tv\n" + c[1], false);
-                assertJoinOrder("SELECT a.x, b.v FROM (SELECT generate_series::int x FROM generate_series(1, :n)) a JOIN q b ON a.x = b.k",
+                assertBatchJoinOrder("SELECT a.x, b.v FROM (SELECT x::int x FROM long_sequence(:n)) a JOIN q b ON a.x = b.k", "x\tv\n" + c[1], false);
+                assertBatchJoinOrder("SELECT a.x, b.v FROM (SELECT generate_series::int x FROM generate_series(1, :n)) a JOIN q b ON a.x = b.k",
                         "x\tv\n" + c[2], false);
             }
             bindVariableService.setStr("e", "2024-02-01");
-            assertJoinOrder("SELECT a.x, b.v FROM (SELECT month(generate_series) x FROM generate_series('2024-01-01', :e, '1M')) a JOIN q b ON a.x = b.k",
+            assertBatchJoinOrder("SELECT a.x, b.v FROM (SELECT month(generate_series) x FROM generate_series('2024-01-01', :e, '1M')) a JOIN q b ON a.x = b.k",
                     "x\tv\n1\t100\n2\t200\n", false);
             // LIMIT n, n returns no row whether or not its input reports its rows
             bindVariableService.setLong("lo", -2);
             bindVariableService.setLong("hi", -2);
-            assertJoinOrder("SELECT l.id, s.id FROM (SELECT id, k FROM large_input WHERE id > 0 LIMIT :lo, :hi) l JOIN small_input s ON s.k = l.k", "id\tid1\n", false);
+            assertBatchJoinOrder("SELECT l.id, s.id FROM (SELECT id, k FROM large_input WHERE id > 0 LIMIT :lo, :hi) l JOIN small_input s ON s.k = l.k", "id\tid1\n", false);
             // a LIMIT over a filter, a filter and a limited sort report no rows, so the join hashes the slave and follows
             // the master
             setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
             bindVariableService.setLong("lo", -3);
             bindVariableService.setLong("hi", 0);
-            assertJoinOrder("SELECT l.id, s.id FROM (SELECT id, k FROM large_input WHERE id % 2 = 0 AND id <= 200_000 LIMIT :lo, :hi) l JOIN small_input s ON s.k = l.k",
+            assertBatchJoinOrder("SELECT l.id, s.id FROM (SELECT id, k FROM large_input WHERE id % 2 = 0 AND id <= 200_000 LIMIT :lo, :hi) l JOIN small_input s ON s.k = l.k",
                     "id\tid1\n199996\t99997\n199998\t99999\n200000\t1\n", false);
             bindVariableService.setLong("lo", 0);
             bindVariableService.setLong("hi", 3);
-            assertJoinOrder("SELECT l.id, s.id FROM (SELECT id, k FROM large_input WHERE id >= 99_999 LIMIT :lo, :hi) l JOIN small_input s ON s.k = l.k",
+            assertBatchJoinOrder("SELECT l.id, s.id FROM (SELECT id, k FROM large_input WHERE id >= 99_999 LIMIT :lo, :hi) l JOIN small_input s ON s.k = l.k",
                     "id\tid1\n99999\t100000\n100000\t1\n100001\t2\n", false);
             bindVariableService.setLong("lo", 99_998);
             bindVariableService.setLong("hi", 100_001);
-            assertJoinOrder("SELECT l.id, s.id FROM (SELECT id, k FROM (SELECT id, k FROM large_input LIMIT :lo, :hi) WHERE k > 0) l JOIN small_input s ON s.k = l.k",
+            assertBatchJoinOrder("SELECT l.id, s.id FROM (SELECT id, k FROM (SELECT id, k FROM large_input LIMIT :lo, :hi) WHERE k > 0) l JOIN small_input s ON s.k = l.k",
                     "id\tid1\n99999\t100000\n100000\t1\n100001\t2\n", false);
             bindVariableService.setLong("lo", 0);
             bindVariableService.setLong("hi", 3);
-            assertJoinOrder("SELECT l.id, s.id FROM (SELECT id, k FROM large_input WHERE id <= 200_000 ORDER BY id DESC LIMIT :lo, :hi) l JOIN small_input s ON s.k = l.k",
+            assertBatchJoinOrder("SELECT l.id, s.id FROM (SELECT id, k FROM large_input WHERE id <= 200_000 ORDER BY id DESC LIMIT :lo, :hi) l JOIN small_input s ON s.k = l.k",
                     "id\tid1\n200000\t1\n199999\t100000\n199998\t99999\n", false);
             bindVariableService.setLong("n", 5);
-            assertJoinOrder("SELECT l.id, s.id FROM (SELECT id, k FROM (SELECT id, k FROM large_input LIMIT :n) ORDER BY id DESC LIMIT :lo, :hi) l JOIN small_input s ON s.k = l.k",
+            assertBatchJoinOrder("SELECT l.id, s.id FROM (SELECT id, k FROM (SELECT id, k FROM large_input LIMIT :n) ORDER BY id DESC LIMIT :lo, :hi) l JOIN small_input s ON s.k = l.k",
                     "id\tid1\n5\t6\n4\t5\n3\t4\n", false);
             // a pipeline over a source that cannot tell its rows reports none
             try (BatchPipeline pipeline = new BatchPipeline(batchSource(new long[][]{{1, 1}}), new ObjList<>())) {
@@ -2363,21 +3574,57 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE s AS (SELECT x::int k, x * 100 sv FROM long_sequence(10))");
             execute("CREATE TABLE b AS (SELECT x id, (x % 20)::int k, timestamp_sequence('2024-01-01', 60_000_000) ts FROM long_sequence(5_000)) TIMESTAMP(ts) PARTITION BY HOUR");
+            final StringBuilder q1 = new StringBuilder("sv\tid\n");
+            final StringBuilder q2 = new StringBuilder("sv\tid\n");
+            final StringBuilder q3 = new StringBuilder("sv\tid\n");
+            final StringBuilder q5 = new StringBuilder("id\tsv\n");
+            final StringBuilder q6 = new StringBuilder("id\tsv\n");
+            final StringBuilder q7 = new StringBuilder("id\tsv\n");
+            final StringBuilder q8 = new StringBuilder("id\tsv\n");
+            final StringBuilder q9 = new StringBuilder("sv\tid\n");
+            final StringBuilder q10 = new StringBuilder("sv\tid\n");
+            final StringBuilder q11 = new StringBuilder("id\tsv\n");
+            for (int id = 1; id <= 5_000; id++) {
+                final int k = id % 20;
+                final boolean inS = k >= 1 && k <= 10;
+                final long sv = k * 100L;
+                final boolean mod3 = id % 3 == 0;
+                final boolean inHour1 = id >= 61 && id <= 120;
+                if (inS) {
+                    q1.append(sv).append('\t').append(id).append('\n');
+                    if (mod3) {
+                        q2.append(sv).append('\t').append(id).append('\n');
+                        q5.append(id).append('\t').append(sv).append('\n');
+                    }
+                    if (inHour1) {
+                        q3.append(sv).append('\t').append(id).append('\n');
+                        q7.append(id).append('\t').append(sv).append('\n');
+                        if (k <= 7) {
+                            q8.append(id).append('\t').append(sv).append('\n');
+                        }
+                    }
+                    if (sv > 300) {
+                        q6.append(id).append('\t').append(sv).append('\n');
+                    }
+                }
+                q9.append(inS ? Long.toString(sv) : "null").append('\t').append(id).append('\n');
+                if (mod3) {
+                    q10.append(inS ? Long.toString(sv) : "null").append('\t').append(id).append('\n');
+                }
+                q11.append(id).append('\t').append(inS && sv > id ? Long.toString(sv) : "null").append('\n');
+            }
             // the plan hashes the smaller master and the output follows the slave
-            assertJoinMatchesLegacy("SELECT s.sv, b.id FROM s JOIN b ON s.k = b.k");
-            // decided at execution: legacy trial-builds filtered slave then switches to hashing known-size s;
-            // batch hashes the unknown-size slave, so rows match as multisets
-            assertBatchMatchesLegacyUnordered("SELECT s.sv, b.id FROM s JOIN b ON s.k = b.k WHERE b.id % 3 = 0");
-            assertBatchMatchesLegacyUnordered("SELECT s.sv, b.id FROM s JOIN (SELECT * FROM b WHERE ts IN '2024-01-01T01') b ON s.k = b.k");
-            // decided at execution: a master filtered on one owner reports no row count either
-            assertJoinMatchesLegacy("SELECT s.sv, b.id FROM (SELECT * FROM s WHERE rnd_double() < 2) s JOIN b ON s.k = b.k WHERE b.id % 3 = 0");
-            assertJoinMatchesLegacy("SELECT b.id, s.sv FROM b JOIN s ON s.k = b.k WHERE b.id % 3 = 0");
-            assertJoinMatchesLegacy("SELECT b.id, s.sv FROM b JOIN s ON s.k = b.k WHERE s.sv > 300");
-            assertJoinMatchesLegacy("SELECT b.id, s.sv FROM (SELECT * FROM b WHERE ts IN '2024-01-01T01') b JOIN s ON s.k = b.k");
-            assertJoinMatchesLegacy("SELECT b.id, s.sv FROM (SELECT * FROM b WHERE ts IN '2024-01-01T01') b JOIN (SELECT * FROM s LIMIT 7) s ON s.k = b.k");
-            assertOuterJoinMatchesLegacy("SELECT s.sv, b.id FROM s FULL JOIN b ON s.k = b.k", 1);
-            assertOuterJoinMatchesLegacy("SELECT s.sv, b.id FROM s FULL JOIN b ON s.k = b.k WHERE b.id % 3 = 0 OR b.id IS NULL", 1);
-            assertOuterJoinMatchesLegacy("SELECT b.id, s.sv FROM b FULL JOIN s ON s.k = b.k AND s.sv > b.id", 0);
+            assertBatchJoinUnordered("SELECT s.sv, b.id FROM s JOIN b ON s.k = b.k", q1.toString(), null);
+            assertBatchUnordered("SELECT s.sv, b.id FROM s JOIN b ON s.k = b.k WHERE b.id % 3 = 0", q2.toString());
+            assertBatchUnordered("SELECT s.sv, b.id FROM s JOIN (SELECT * FROM b WHERE ts IN '2024-01-01T01') b ON s.k = b.k", q3.toString());
+            assertBatchJoinUnordered("SELECT s.sv, b.id FROM (SELECT * FROM s WHERE rnd_double() < 2) s JOIN b ON s.k = b.k WHERE b.id % 3 = 0", q2.toString(), null);
+            assertBatchJoinUnordered("SELECT b.id, s.sv FROM b JOIN s ON s.k = b.k WHERE b.id % 3 = 0", q5.toString(), null);
+            assertBatchJoinUnordered("SELECT b.id, s.sv FROM b JOIN s ON s.k = b.k WHERE s.sv > 300", q6.toString(), null);
+            assertBatchJoinUnordered("SELECT b.id, s.sv FROM (SELECT * FROM b WHERE ts IN '2024-01-01T01') b JOIN s ON s.k = b.k", q7.toString(), null);
+            assertBatchJoinUnordered("SELECT b.id, s.sv FROM (SELECT * FROM b WHERE ts IN '2024-01-01T01') b JOIN (SELECT * FROM s LIMIT 7) s ON s.k = b.k", q8.toString(), null);
+            assertBatchJoinUnordered("SELECT s.sv, b.id FROM s FULL JOIN b ON s.k = b.k", q9.toString(), null);
+            assertBatchJoinUnordered("SELECT s.sv, b.id FROM s FULL JOIN b ON s.k = b.k WHERE b.id % 3 = 0 OR b.id IS NULL", q10.toString(), null);
+            assertBatchJoinUnordered("SELECT b.id, s.sv FROM b FULL JOIN s ON s.k = b.k AND s.sv > b.id", q11.toString(), null);
         });
     }
 
@@ -2404,25 +3651,37 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
             final String noGroups = " FROM (SELECT k, sum(v) s FROM t WHERE see_t(v) < 0 GROUP BY k) g ";
             final String e = "(SELECT * FROM e WHERE see_e(n) > 0) e ON g.k = e.k ";
             final String none = "JOIN (SELECT * FROM d WHERE id < 0) d ON g.k = d.k ";
-            // the rows of t and of e that each query reads
+            final StringBuilder eNullRows = new StringBuilder("k\tn\n");
+            for (int n = 1; n <= 14; n++) {
+                eNullRows.append("null\t").append(n).append('\n');
+            }
+            final StringBuilder dNullRows = new StringBuilder("k\tn\tid\n");
+            for (int id = 1; id <= 30; id++) {
+                dNullRows.append("null\tnull\t").append(id).append('\n');
+            }
+            final StringBuilder gNullRows = new StringBuilder("k\tid\n");
+            for (int k = 0; k < 10; k++) {
+                gNullRows.append(k).append("\tnull\n");
+            }
+            // {sql, rows of t read, rows of e read, expected rows}
             final Object[][] queries = {
-                    {"SELECT g.k, d.id" + groups + none, 0, 0},
-                    {"SELECT g.k, e.n" + groups + "JOIN " + e + none, 0, 0},
-                    {"SELECT g.k, e.n" + groups + none + "JOIN " + e, 0, 14},
-                    {"SELECT g.k, e.n" + groups + none + "RIGHT JOIN " + e, 0, 14},
-                    {"SELECT g.k, e.n, f.id" + groups + "JOIN " + e + none + "FULL JOIN d f ON g.k = f.k", 0, 0},
-                    {"SELECT count()" + groups + none + "RIGHT JOIN " + e, 0, 14},
-                    {"SELECT count()" + groups + none + "FULL JOIN " + e, 0, 14},
-                    {"SELECT g.k, d.id" + groups + "LEFT " + none, 20_000, 0},
-                    {"SELECT g.k, e.n" + noGroups + "JOIN " + e, 20_000, 14},
-                    {"SELECT g.k, e.n" + noGroups + "FULL JOIN " + e, 20_000, 14},
-                    {"SELECT count()" + noGroups + "FULL JOIN " + e, 20_000, 14},
+                    {"SELECT g.k, d.id" + groups + none, 0, 0, "k\tid\n"},
+                    {"SELECT g.k, e.n" + groups + "JOIN " + e + none, 0, 0, "k\tn\n"},
+                    {"SELECT g.k, e.n" + groups + none + "JOIN " + e, 0, 14, "k\tn\n"},
+                    {"SELECT g.k, e.n" + groups + none + "RIGHT JOIN " + e, 0, 14, eNullRows.toString()},
+                    {"SELECT g.k, e.n, f.id" + groups + "JOIN " + e + none + "FULL JOIN d f ON g.k = f.k", 0, 0, dNullRows.toString()},
+                    {"SELECT count()" + groups + none + "RIGHT JOIN " + e, 0, 14, "count\n14\n"},
+                    {"SELECT count()" + groups + none + "FULL JOIN " + e, 0, 14, "count\n14\n"},
+                    {"SELECT g.k, d.id" + groups + "LEFT " + none, 20_000, 0, gNullRows.toString()},
+                    {"SELECT g.k, e.n" + noGroups + "JOIN " + e, 20_000, 14, "k\tn\n"},
+                    {"SELECT g.k, e.n" + noGroups + "FULL JOIN " + e, 20_000, 14, eNullRows.toString()},
+                    {"SELECT count()" + noGroups + "FULL JOIN " + e, 20_000, 14, "count\n14\n"},
             };
             final QueryEngine previousEngine = context.getQueryEngine();
             try {
                 for (Object[] query : queries) {
                     final String sql = (String) query[0];
-                    final String expected = sortedRows(printRows(compiler, context, sql, QueryEngine.LEGACY));
+                    final String expected = sortedRows((String) query[3]);
                     context.setQueryEngine(QueryEngine.BATCH);
                     try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
                         for (int i = 0; i < 2; i++) {
@@ -2450,6 +3709,29 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
     public void testJoinCancellation() throws Exception {
         assertMemoryLeak(() -> {
             createAllTypes(10_000, "DAY");
+            final TableData all = TableData.read(engine, "all_types");
+            final int cInt = all.col("a_int");
+            final int cLong = all.col("a_long");
+            final Map<Integer, long[]> intStats = new HashMap<>();
+            for (int r = 0; r < all.rowCount; r++) {
+                final int k = all.getInt(r, cInt);
+                final long[] st = intStats.computeIfAbsent(k, _ -> new long[3]);
+                st[0]++;
+                if (!all.isNull[r][cLong]) {
+                    st[1] += all.getLong(r, cLong);
+                    st[2]++;
+                }
+            }
+            long expectedRows = 0;
+            long expectedSum = 0;
+            boolean hasNonNullLong = false;
+            for (long[] st : intStats.values()) {
+                expectedRows += st[0] * st[0];
+                if (st[2] > 0) {
+                    expectedSum += st[1] * st[0];
+                    hasNonNullLong = true;
+                }
+            }
             final String sql = "SELECT a.a_long, b.a_int, b.a_varchar FROM all_types a JOIN all_types b ON a.a_int = b.a_int";
             final SqlExecutionCircuitBreaker previous = sqlExecutionContext.getCircuitBreaker();
             final AtomicBooleanCircuitBreaker breaker = new AtomicBooleanCircuitBreaker(engine);
@@ -2478,15 +3760,13 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                     Assert.assertTrue(rowCount < BatchRuntime.BATCH_ROW_COUNT);
                 }
                 breaker.reset();
-                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
-                try (SqlCompiler compiler = engine.getSqlCompiler()) {
-                    Assert.assertEquals(count(compiler, sqlExecutionContext, sql), count(factory, sqlExecutionContext));
-                }
+                Assert.assertEquals(expectedRows, count(factory, sqlExecutionContext));
             } finally {
                 ((SqlExecutionContextImpl) sqlExecutionContext).with(previous);
                 sqlExecutionContext.setQueryEngine(previousEngine);
             }
-            assertBatchMatchesLegacyUnordered("SELECT count() c, sum(a.a_long) s FROM all_types a JOIN all_types b ON a.a_int = b.a_int");
+            assertBatch("SELECT count() c, sum(a.a_long) s FROM all_types a JOIN all_types b ON a.a_int = b.a_int",
+                    "c\ts\n" + expectedRows + "\t" + (hasNonNullLong ? Long.toString(expectedSum) : "null") + "\n", null);
         });
     }
 
@@ -2508,7 +3788,13 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
             final AtomicInteger merged = new AtomicInteger();
             final QueryEngine previousEngine = context.getQueryEngine();
             try {
-                final String expected = sortedRows(printRows(compiler, context, sql, QueryEngine.LEGACY));
+                final StringBuilder expectedRows = new StringBuilder("id\tid1\n");
+                for (int tid = 100; tid <= 800; tid += 100) {
+                    for (int yid = tid; yid <= 300_000; yid += 1_000) {
+                        expectedRows.append(tid).append('\t').append(yid).append('\n');
+                    }
+                }
+                final String expected = sortedRows(expectedRows);
                 engine.getBatchTestHooks().setMergeObserver((_, task, tasks) -> {
                     if (isCharging.compareAndSet(true, false)) {
                         // the rounds that lay the partitions out allocate them
@@ -2590,11 +3876,22 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                 });
                 // a table by the places of its keys, and one that hashes keys that lie far apart
                 for (String key : new String[]{"near", "far"}) {
+                    final boolean isFar = "far".equals(key);
+                    final StringBuilder expected = new StringBuilder("id\t").append(key).append("\tid1\n");
+                    for (int tid = 1; tid <= 200; tid++) {
+                        final int j = tid % 4;
+                        if (j != 0) {
+                            final int c = j * 100;
+                            final long wVal = isFar ? c * 1_000_003L : c;
+                            for (int yid = c; yid <= 270_000; yid += 4_001) {
+                                expected.append(tid).append('\t').append(wVal).append('\t').append(yid).append('\n');
+                            }
+                        }
+                    }
                     final String sql = "SELECT t.id, w." + key + ", y.id FROM t JOIN w ON t.j = w.j JOIN y ON w." + key + " = y." + key;
-                    final String expected = printRows(compiler, context, sql, QueryEngine.LEGACY);
                     second.set(new CountDownLatch(1));
                     isFirst.set(true);
-                    assertRowsMatchLegacy(compiler, context, sql, expected, printRows(compiler, context, sql, QueryEngine.BATCH));
+                    TestUtils.assertEquals(sql, sortedRows(expected), sortedRows(printRows(compiler, context, sql, QueryEngine.BATCH)));
                     Assert.assertFalse("no round of several tasks: " + key, isFirst.get());
                     Assert.assertFalse("no two partitions merged at once: " + key, isGuardFired.get());
                 }
@@ -2644,7 +3941,14 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                 String plan = explainBatch(compiler, context, chain);
                 Assert.assertEquals(plan, 2, countPlanLines(plan, "Hash Build", 4));
                 Assert.assertEquals(plan, 1, countPlanLines(plan, "Ordered Gather", 1));
-                final String expected = printRows(compiler, context, chain, QueryEngine.LEGACY);
+                final StringBuilder chainExpected = new StringBuilder("sv\tid\tc\n");
+                for (int id = 1; id <= 5_000; id++) {
+                    final int j = id % 4;
+                    if (j != 0) {
+                        chainExpected.append(j * 100).append('\t').append(id).append('\t').append(id).append('\n');
+                    }
+                }
+                final String expected = chainExpected.toString();
                 wRows.set(0);
                 measuring.set(true);
                 try {
@@ -2655,13 +3959,27 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                 Assert.assertFalse("s did not start while w could still collect rows", hold.isGuardFired());
                 Assert.assertEquals(1_000_000, wRows.get());
                 Assert.assertTrue("s collected after w row " + wRowsAtS.get(), wRowsAtS.get() >= 0 && wRowsAtS.get() < 1_000_000);
-                assertParallelMatchesLegacy(compiler, context, chain + " LIMIT 5");
-                assertParallelMatchesLegacy(compiler, context, chain + " LIMIT -5");
+                assertParallelBatchLimited(compiler, context, chain + " LIMIT 5", expected, 5);
+                assertParallelBatchLimited(compiler, context, chain + " LIMIT -5", expected, 5);
                 final String full = "SELECT s.sv, b.id FROM s FULL JOIN b ON s.k = b.j";
                 plan = explainBatch(compiler, context, full);
                 TestUtils.assertContains(plan, "builds the input that reports fewer rows when it executes and probes the other");
                 Assert.assertEquals(plan, 1, countPlanLines(plan, "Ordered Gather", 1));
                 Assert.assertEquals(plan, 2, countPlanLines(plan, "Table Scan", 4));
+                final StringBuilder fullBase = new StringBuilder("sv\tid\n");
+                for (int id = 1; id <= 5_000; id++) {
+                    final int j = id % 4;
+                    fullBase.append(j != 0 ? Integer.toString(j * 100) : "null").append('\t').append(id).append('\n');
+                }
+                for (int k = 4; k <= 10; k++) {
+                    fullBase.append(k * 100).append("\tnull\n");
+                }
+                final String fullExpected0 = sortedRows(fullBase);
+                final StringBuilder fullExtended = new StringBuilder(fullBase);
+                for (int x = 1; x <= 10_000; x++) {
+                    fullExtended.append(x).append("\tnull\n");
+                }
+                final String fullExpected1 = sortedRows(fullExtended);
                 final QueryEngine previousEngine = context.getQueryEngine();
                 context.setQueryEngine(QueryEngine.BATCH);
                 try (RecordCursorFactory factory = compiler.compile(full, context).getRecordCursorFactory()) {
@@ -2671,8 +3989,7 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                             CursorPrinter.println(cursor, factory.getMetadata(), actual);
                         }
                         // the unmatched build rows come in an order of the build's own
-                        TestUtils.assertEquals(sortedRows(printRows(compiler, context, full, QueryEngine.LEGACY)), sortedRows(actual));
-                        context.setQueryEngine(QueryEngine.BATCH);
+                        TestUtils.assertEquals(i == 0 ? fullExpected0 : fullExpected1, sortedRows(actual));
                         engine.execute("INSERT INTO s SELECT (x + 10)::INT, x FROM long_sequence(10_000)", context);
                     }
                 } finally {
@@ -2746,11 +4063,26 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                 Assert.assertTrue(held.await(10, TimeUnit.SECONDS));
                 final String plan = explainBatch(compiler, context, all);
                 Assert.assertEquals(plan, 2, countPlanLines(plan, "Hash Build", 4));
+                final StringBuilder expectedAllSb = new StringBuilder("id\tc\tid1\n");
+                final StringBuilder expectedIntSb = new StringBuilder("id\tc\tid1\n");
+                for (int tid = 1; tid <= 8; tid++) {
+                    final int j = tid % 4;
+                    if (j != 0) {
+                        final int c = j * 100;
+                        for (int yid = c; yid <= 1_000_000; yid += 401) {
+                            expectedAllSb.append(tid).append('\t').append(c).append('\t').append(yid).append('\n');
+                            if (yid <= 950_400) {
+                                expectedIntSb.append(tid).append('\t').append(c).append('\t').append(yid).append('\n');
+                            }
+                        }
+                    }
+                }
+                final String expectedAll = expectedAllSb.toString();
+                final String expectedAllSorted = sortedRows(expectedAll);
+                final String expectedIntervalSorted = sortedRows(expectedIntSb);
                 for (long limit : new long[]{0, 1L << 30}) {
                     setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, limit);
-                    assertParallelMatchesLegacy(compiler, context, all);
-                    // the legacy run reads y first and w then, the batch run reads w while y collects
-                    final String expected = printRows(compiler, context, all, QueryEngine.LEGACY);
+                    assertParallelBatchUnordered(compiler, context, all, expectedAll);
                     final CountDownLatch started = new CountDownLatch(1);
                     final WorkerHold hold = new WorkerHold(started);
                     yRows.set(0);
@@ -2766,7 +4098,7 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                         yHold.set(null);
                         wStarted.set(null);
                     }
-                    assertRowsMatchLegacy(compiler, context, all, expected, actual);
+                    TestUtils.assertEquals(all, expectedAllSorted, sortedRows(actual));
                     Assert.assertEquals(1_000_000, yRows.get());
                     Assert.assertTrue("no worker held y", hold.isHeld());
                     Assert.assertFalse("w did not start while a worker held y", hold.isGuardFired());
@@ -2777,7 +4109,6 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                 // headroom both builds overlap; under a tight 50 MiB limit (above y's actual build
                 // footprint, below its ~57 MiB estimateBytes()) headroom rejects overlap so y
                 // completes before w starts.
-                final String expectedInterval = printRows(compiler, context, interval, QueryEngine.LEGACY);
                 setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 1L << 30);
                 final CountDownLatch intervalStarted = new CountDownLatch(1);
                 final WorkerHold intervalHold = new WorkerHold(intervalStarted);
@@ -2794,7 +4125,7 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                     yHold.set(null);
                     wStarted.set(null);
                 }
-                assertRowsMatchLegacy(compiler, context, interval, expectedInterval, actualInterval);
+                TestUtils.assertEquals(interval, expectedIntervalSorted, sortedRows(actualInterval));
                 Assert.assertEquals(950_400, yRows.get());
                 Assert.assertTrue("no worker held interval y", intervalHold.isHeld());
                 Assert.assertFalse("w did not start while a worker held interval y", intervalHold.isGuardFired());
@@ -2804,7 +4135,7 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                 setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 50L << 20);
                 yRows.set(0);
                 yRowsAtW.set(-1);
-                assertRowsMatchLegacy(compiler, context, interval, expectedInterval, printRows(compiler, context, interval, QueryEngine.BATCH));
+                TestUtils.assertEquals(interval, expectedIntervalSorted, sortedRows(printRows(compiler, context, interval, QueryEngine.BATCH)));
                 Assert.assertEquals(950_400, yRows.get());
                 Assert.assertEquals(950_400, yRowsAtW.get());
             } finally {
@@ -2837,43 +4168,298 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
             engine.execute("CREATE TABLE b AS (SELECT (x * 2 - 1)::INT x FROM long_sequence(2))", context);
             engine.execute("CREATE TABLE c AS (SELECT x::INT x FROM long_sequence(4))", context);
             final String window = "t.id >= w.lo AND t.id < w.lo + 3";
-            assertPlanningFailuresFreeWhatTheyBuilt(engine, compiler, context,
-                    // three probes in the drivers of t's filtered scan, each build fed by its scan's drivers; a row of t joins
-                    // 26,000 rows
+            final List<int[]> tu = new ArrayList<>();
+            for (int id = 1; id <= 2_000; id++) {
+                final int k = id % 6;
+                if (k < 5) {
+                    final int v1 = k == 0 ? 50 : k * 10;
+                    tu.add(new int[]{id, v1});
+                    tu.add(new int[]{id, v1 + 50});
+                }
+            }
+            // 1. three probes in the drivers of t's filtered scan
+            final StringBuilder q1 = new StringBuilder("id\tv\tc\tv1\n");
+            for (int id = 1_951; id <= 2_000; id++) {
+                final int k = id % 6;
+                if (k < 5) {
+                    final int v1 = k == 0 ? 50 : k * 10;
+                    final int j = id % 4;
+                    final int wStart = j == 0 ? 4 : j;
+                    final int sStart = j == 0 ? 4 : j;
+                    for (int uv : new int[]{v1, v1 + 50}) {
+                        for (int wx = wStart; wx <= 700; wx += 4) {
+                            final long wc = wx * 100L;
+                            for (int sv = sStart; sv <= 300; sv += 4) {
+                                q1.append(id).append('\t').append(uv).append('\t').append(wc).append('\t').append(sv).append('\n');
+                            }
+                        }
+                    }
+                }
+            }
+            assertPlanningFailuresFreeWhatTheyBuiltBatch(engine, compiler, context,
                     "SELECT t.id, u.v, w.c, s.v FROM t JOIN u ON t.k = u.k JOIN w ON t.j = w.j JOIN s ON t.j = s.j WHERE t.id > 1_950",
-                    // a probe and a FULL block join, whose copy of a sub-query it builds at once and whose rows nothing
-                    // matched it emits
+                    q1, false);
+            // 2. probe + FULL block join
+            final int[] wSubLo = new int[300];
+            for (int x = 1; x <= 300; x++) {
+                wSubLo[x - 1] = x * 7 - 300;
+            }
+            final boolean[] wSubMatched = new boolean[300];
+            final StringBuilder q2 = new StringBuilder("id\tv\tlo\n");
+            for (int[] row : tu) {
+                boolean matched = false;
+                for (int wi = 0; wi < wSubLo.length; wi++) {
+                    if (row[0] >= wSubLo[wi] && row[0] < wSubLo[wi] + 3) {
+                        q2.append(row[0]).append('\t').append(row[1]).append('\t').append(wSubLo[wi]).append('\n');
+                        wSubMatched[wi] = true;
+                        matched = true;
+                    }
+                }
+                if (!matched) {
+                    q2.append(row[0]).append('\t').append(row[1]).append("\tnull\n");
+                }
+            }
+            for (int wi = 0; wi < wSubLo.length; wi++) {
+                if (!wSubMatched[wi]) {
+                    q2.append("null\tnull\t").append(wSubLo[wi]).append('\n');
+                }
+            }
+            assertPlanningFailuresFreeWhatTheyBuiltBatch(engine, compiler, context,
                     "SELECT t.id, u.v, w.lo FROM t JOIN u ON t.k = u.k FULL JOIN (SELECT (x * 7 - 300)::INT lo FROM long_sequence(300)) w ON " + window,
-                    // a frame lookup of a filtered table after a probe, and a probe after it
+                    q2, false);
+            // 3. ASOF of filtered table after probe, then probe
+            final StringBuilder q3 = new StringBuilder("id\tv\tv1\tc\n");
+            for (int[] row : tu) {
+                final int tid = row[0];
+                final int j = tid % 4;
+                final int sMax = Math.min(300, 1 + (2 * (tid - 1)) / 3);
+                final int sv = sMax - ((sMax % 4 - j + 4) % 4);
+                final String svStr = sv >= 3 ? Integer.toString(sv) : "null";
+                for (int wx = j == 0 ? 4 : j; wx <= 700; wx += 4) {
+                    q3.append(tid).append('\t').append(row[1]).append('\t').append(svStr).append('\t').append(wx * 100L).append('\n');
+                }
+            }
+            assertPlanningFailuresFreeWhatTheyBuiltBatch(engine, compiler, context,
                     "SELECT t.id, u.v, s.v, w.c FROM t JOIN u ON t.k = u.k ASOF JOIN (s WHERE v > 2) s ON (j) JOIN w ON t.j = w.j",
-                    // a RIGHT block join's segment over a filtered table and the rows of the probe before it, with a filter
-                    // of the joined rows
+                    q3, false);
+            // 4. RIGHT block join over filtered table + filter of joined rows
+            final StringBuilder q4 = new StringBuilder("id\tv\tc\n");
+            for (int x = 4; x <= 700; x++) {
+                final int lo = (x / 2) * 7 - 300;
+                final long c = x * 100L;
+                boolean matched = false;
+                for (int[] row : tu) {
+                    if (row[0] >= lo && row[0] < lo + 3) {
+                        matched = true;
+                        if (c > row[0]) {
+                            q4.append(row[0]).append('\t').append(row[1]).append('\t').append(c).append('\n');
+                        }
+                    }
+                }
+                if (!matched) {
+                    q4.append("null\tnull\t").append(c).append('\n');
+                }
+            }
+            assertPlanningFailuresFreeWhatTheyBuiltBatch(engine, compiler, context,
                     "SELECT t.id, u.v, w.c FROM t JOIN u ON t.k = u.k RIGHT JOIN (SELECT * FROM w WHERE c > 300) w ON " + window
                             + " WHERE t.id IS NULL OR w.c > t.id",
-                    // a serial SPLICE, then a fan-out to the probes after it, and a projection behind a fan-out
+                    q4, false);
+            // 5. serial SPLICE then fan-out to probes + lpad projection
+            final long[] tFiltTs = new long[1_995];
+            for (int i = 0; i < 1_995; i++) {
+                tFiltTs[i] = (i + 5L) * 60_000_000L;
+            }
+            final long[] sFiltTs = new long[298];
+            for (int i = 0; i < 298; i++) {
+                sFiltTs[i] = (i + 2L) * 90_000_000L;
+            }
+            final StringBuilder q5 = new StringBuilder("id\tv\tc\tv1\tp\n");
+            for (int[] pair : spliceJoinPairs(tFiltTs, null, sFiltTs, null)) {
+                if (pair[0] < 0) {
+                    continue;
+                }
+                final int tid = pair[0] + 6;
+                final int k = tid % 6;
+                if (k >= 5) {
+                    continue;
+                }
+                final int j = tid % 4;
+                final String svStr = pair[1] >= 0 ? Integer.toString(pair[1] + 3) : "null";
+                final int v1 = k == 0 ? 50 : k * 10;
+                final String padded = lpad(Integer.toString(tid), 9, '0');
+                for (int wx = j == 0 ? 4 : j; wx <= 700; wx += 4) {
+                    final long wc = wx * 100L;
+                    q5.append(tid).append('\t').append(svStr).append('\t').append(wc).append('\t').append(v1).append('\t').append(padded).append('\n');
+                    q5.append(tid).append('\t').append(svStr).append('\t').append(wc).append('\t').append(v1 + 50).append('\t').append(padded).append('\n');
+                }
+            }
+            assertPlanningFailuresFreeWhatTheyBuiltBatch(engine, compiler, context,
                     "SELECT t.id, s.v, w.c, u.v, lpad(t.id::VARCHAR, 9, '0') p FROM (t WHERE id > 5) t SPLICE JOIN (s WHERE v > 2) s"
                             + " JOIN w ON t.j = w.j JOIN u ON t.k = u.k",
-                    // a sort over the probes of t's scan drivers, and a filter over a limit of them
+                    q5, false);
+            // 6. sort over probes
+            final StringBuilder q6 = new StringBuilder("id\tv\tc\n");
+            for (int uv = 100; uv >= 10; uv -= 10) {
+                final int uk = (uv / 10) % 5;
+                for (int tid = 1; tid <= 2_000; tid++) {
+                    if (tid % 6 == uk) {
+                        final int j = tid % 4;
+                        for (int wx = j == 0 ? 4 : j; wx <= 700; wx += 4) {
+                            q6.append(tid).append('\t').append(uv).append('\t').append(wx * 100L).append('\n');
+                        }
+                    }
+                }
+            }
+            assertPlanningFailuresFreeWhatTheyBuiltBatch(engine, compiler, context,
                     "SELECT t.id, u.v, w.c FROM t JOIN u ON t.k = u.k JOIN w ON t.j = w.j ORDER BY u.v DESC, t.id, w.c",
+                    q6, true);
+            // 7. filter over limit of probes
+            final StringBuilder q7 = new StringBuilder("id\tv\n");
+            for (int[] row : tu) {
+                if (row[1] > 20) {
+                    q7.append(row[0]).append('\t').append(row[1]).append('\n');
+                }
+            }
+            assertPlanningFailuresFreeWhatTheyBuiltBatch(engine, compiler, context,
                     "SELECT * FROM (SELECT t.id, u.v FROM t JOIN u ON t.k = u.k LIMIT 1_000_000) WHERE v > 20",
-                    // a count the probes of t's scan drivers compute, and groups they partition
+                    q7, false);
+            // 8. global count & 9. grouped sum
+            final long[] sumByK = new long[5];
+            long totalTuw = 0;
+            for (int[] row : tu) {
+                totalTuw += 175L;
+                sumByK[row[0] % 6] += 175L * row[1];
+            }
+            assertPlanningFailuresFreeWhatTheyBuiltBatch(engine, compiler, context,
                     "SELECT count() FROM t JOIN u ON t.k = u.k JOIN w ON t.j = w.j",
+                    "count\n" + totalTuw + "\n", true);
+            final StringBuilder q9 = new StringBuilder("k\ts\n");
+            for (int k = 0; k < 5; k++) {
+                q9.append(k).append('\t').append(sumByK[k]).append('\n');
+            }
+            assertPlanningFailuresFreeWhatTheyBuiltBatch(engine, compiler, context,
                     "SELECT t.k, sum(u.v) s FROM t JOIN u ON t.k = u.k JOIN w ON t.j = w.j GROUP BY t.k ORDER BY t.k",
-                    // a serial RIGHT step, the OUTER CROSS step after it and a filter of their rows
+                    q9, true);
+            // 10. serial RIGHT + OUTER CROSS + filter
+            assertPlanningFailuresFreeWhatTheyBuiltBatch(engine, compiler, context,
                     "SELECT a.x ax, b.x bx, c.x cx FROM a, b RIGHT JOIN c ON c.x = a.x WHERE c.x + b.x > 2 ORDER BY cx, ax, bx",
-                    // a serial UNNEST of rows whose symbols their input builds, with a filter of its rows
+                    "ax\tbx\tcx\n1\t3\t1\n2\t1\t2\n2\t3\t2\n", true);
+            // 11. serial UNNEST of computed symbol + filter
+            final StringBuilder q11 = new StringBuilder("id\ts\tx\n");
+            for (int tid = 4; tid <= 2_000; tid++) {
+                q11.append(tid).append('\t').append(tid % 3).append('\t').append(formatDouble(tid)).append('\n');
+            }
+            assertPlanningFailuresFreeWhatTheyBuiltBatch(engine, compiler, context,
                     "SELECT t.id, t.s, e.x FROM (SELECT id, (id % 3)::STRING::SYMBOL s FROM t) t, UNNEST(ARRAY[t.id::DOUBLE, -t.id::DOUBLE]) e(x) WHERE e.x > 3",
-                    // a horizon in the drivers of m's scan, one over a filtered slave and one over a slave whose filter
-                    // reads a sub-query
-                    "SELECT m.id, h.offset, q.id FROM m HORIZON JOIN q ON (k) LIST (-5s, 0s, 5s) AS h",
-                    "SELECT m.id, h.offset, q.id FROM m HORIZON JOIN (q WHERE id > 3) q ON (k) LIST (0s, 5s) AS h",
-                    "SELECT m.id, h.offset, q.id FROM m HORIZON JOIN (q WHERE id > (SELECT min(id) + 2 FROM q)) q ON (k) LIST (0s) AS h",
-                    // a horizon on one driver over t's scan, too short to split
-                    "SELECT t.id, h.offset, s.v FROM t HORIZON JOIN s ON (j) LIST (0s, 5s) AS h",
-                    // a window join in the drivers of m's scan, and one on one driver over t's
+                    q11, false);
+            // 12-14. HORIZON JOIN over m & q
+            final StringBuilder q12 = new StringBuilder("id\toffset\tid1\n");
+            final StringBuilder q13 = new StringBuilder("id\toffset\tid1\n");
+            final StringBuilder q14 = new StringBuilder("id\toffset\tid1\n");
+            for (int mi = 1; mi <= 10_000; mi++) {
+                final int mk = mi % 5;
+                for (int offSec : new int[]{-5, 0, 5}) {
+                    final int targetSec = (mi - 1) + offSec;
+                    final int qid;
+                    if (targetSec < 0) {
+                        qid = 0;
+                    } else {
+                        final int qMax = Math.min(3_000, 1 + targetSec / 3);
+                        qid = qMax - ((qMax % 5 - mk + 5) % 5);
+                    }
+                    final long offUs = offSec * 1_000_000L;
+                    q12.append(mi).append('\t').append(offUs).append('\t').append(qid >= 1 ? Integer.toString(qid) : "null").append('\n');
+                    if (offSec >= 0) {
+                        q13.append(mi).append('\t').append(offUs).append('\t').append(qid >= 4 ? Integer.toString(qid) : "null").append('\n');
+                    }
+                    if (offSec == 0) {
+                        q14.append(mi).append('\t').append(offUs).append('\t').append(qid >= 4 ? Integer.toString(qid) : "null").append('\n');
+                    }
+                }
+            }
+            assertPlanningFailuresFreeWhatTheyBuiltBatch(engine, compiler, context,
+                    "SELECT m.id, h.offset, q.id FROM m HORIZON JOIN q ON (k) LIST (-5s, 0s, 5s) AS h", q12, true);
+            assertPlanningFailuresFreeWhatTheyBuiltBatch(engine, compiler, context,
+                    "SELECT m.id, h.offset, q.id FROM m HORIZON JOIN (q WHERE id > 3) q ON (k) LIST (0s, 5s) AS h", q13, true);
+            assertPlanningFailuresFreeWhatTheyBuiltBatch(engine, compiler, context,
+                    "SELECT m.id, h.offset, q.id FROM m HORIZON JOIN (q WHERE id > (SELECT min(id) + 2 FROM q)) q ON (k) LIST (0s) AS h", q14, true);
+            // 15. HORIZON on one driver over t & s
+            final StringBuilder q15 = new StringBuilder("id\toffset\tv\n");
+            for (int tid = 1; tid <= 2_000; tid++) {
+                final int tj = tid % 4;
+                for (int offSec : new int[]{0, 5}) {
+                    final int targetSec = (tid - 1) * 60 + offSec;
+                    final int sMax = Math.min(300, 1 + targetSec / 90);
+                    final int sv = sMax - ((sMax % 4 - tj + 4) % 4);
+                    q15.append(tid).append('\t').append(offSec * 1_000_000L).append('\t').append(sv >= 1 ? Integer.toString(sv) : "null").append('\n');
+                }
+            }
+            assertPlanningFailuresFreeWhatTheyBuiltBatch(engine, compiler, context,
+                    "SELECT t.id, h.offset, s.v FROM t HORIZON JOIN s ON (j) LIST (0s, 5s) AS h", q15, true);
+            // 16. WINDOW JOIN (default INCLUDE PREVAILING) over m & q
+            final StringBuilder q16 = new StringBuilder("id\ts\n");
+            for (int mi = 1; mi <= 10_000; mi++) {
+                final int mk = mi % 5;
+                final int mSec = mi - 1;
+                final int loSec = mSec - 1;
+                final int hiSec = mSec + 1;
+                final int qMin = loSec <= 0 ? 1 : 1 + (loSec + 2) / 3;
+                final int qMax = Math.min(3_000, 1 + hiSec / 3);
+                long sum = 0;
+                boolean hasAny = false;
+                boolean hasAtLo = false;
+                for (int qid = qMin + ((mk - qMin % 5 + 5) % 5); qid <= qMax; qid += 5) {
+                    sum += qid;
+                    hasAny = true;
+                    if (3 * (qid - 1) == loSec) {
+                        hasAtLo = true;
+                    }
+                }
+                if (!hasAtLo && loSec > 0) {
+                    final int qPrevMax = Math.min(3_000, 1 + (loSec - 1) / 3);
+                    final int prev = qPrevMax - ((qPrevMax % 5 - mk + 5) % 5);
+                    if (prev >= 1) {
+                        sum += prev;
+                        hasAny = true;
+                    }
+                }
+                q16.append(mi).append('\t').append(hasAny ? Long.toString(sum) : "null").append('\n');
+            }
+            assertPlanningFailuresFreeWhatTheyBuiltBatch(engine, compiler, context,
                     "SELECT m.id, sum(q.id) s FROM m WINDOW JOIN q ON (k) RANGE BETWEEN 1 second PRECEDING AND 1 second FOLLOWING",
-                    "SELECT t.id, sum(s.v) sv FROM t WINDOW JOIN s ON (j) RANGE BETWEEN 1 minute PRECEDING AND 1 minute FOLLOWING"
-            );
+                    q16, true);
+            // 17. WINDOW JOIN (default INCLUDE PREVAILING) over t & s
+            final StringBuilder q17 = new StringBuilder("id\tsv\n");
+            for (int tid = 1; tid <= 2_000; tid++) {
+                final int tj = tid % 4;
+                final int tSec = (tid - 1) * 60;
+                final int loSec = tSec - 60;
+                final int hiSec = tSec + 60;
+                final int sMin = loSec <= 0 ? 1 : 1 + (loSec + 89) / 90;
+                final int sMax = Math.min(300, 1 + hiSec / 90);
+                long sum = 0;
+                boolean hasAny = false;
+                boolean hasAtLo = false;
+                for (int sv = sMin + ((tj - sMin % 4 + 4) % 4); sv <= sMax; sv += 4) {
+                    sum += sv;
+                    hasAny = true;
+                    if (90 * (sv - 1) == loSec) {
+                        hasAtLo = true;
+                    }
+                }
+                if (!hasAtLo && loSec > 0) {
+                    final int sPrevMax = Math.min(300, 1 + (loSec - 1) / 90);
+                    final int prev = sPrevMax - ((sPrevMax % 4 - tj + 4) % 4);
+                    if (prev >= 1) {
+                        sum += prev;
+                        hasAny = true;
+                    }
+                }
+                q17.append(tid).append('\t').append(hasAny ? Long.toString(sum) : "null").append('\n');
+            }
+            assertPlanningFailuresFreeWhatTheyBuiltBatch(engine, compiler, context,
+                    "SELECT t.id, sum(s.v) sv FROM t WINDOW JOIN s ON (j) RANGE BETWEEN 1 minute PRECEDING AND 1 minute FOLLOWING",
+                    q17, true);
         });
     }
 
@@ -2889,10 +4475,29 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
             engine.execute("CREATE TABLE w AS (SELECT (x * 3)::INT c, x n FROM long_sequence(700))", context);
             registerRowObserver(engine, "serial_id", false, v -> v);
             try {
-                for (String[] join : new String[][]{
+                final StringBuilder eqExp = new StringBuilder("id\tx\tn\n");
+                final StringBuilder rangeExp = new StringBuilder("id\tx\tn\n");
+                for (int id = 1; id <= 2_000; id++) {
+                    for (int x : new int[]{id, id + 1}) {
+                        if (x % 2 != 0) {
+                            continue;
+                        }
+                        final String xs = formatDouble(x);
+                        if (x % 3 == 0 && x / 3 <= 700) {
+                            eqExp.append(id).append('\t').append(xs).append('\t').append(x / 3).append('\n');
+                            rangeExp.append(id).append('\t').append(xs).append('\t').append(x / 3).append('\n');
+                        } else if ((x - 1) % 3 == 0 && (x - 1) / 3 >= 1 && (x - 1) / 3 <= 700) {
+                            rangeExp.append(id).append('\t').append(xs).append('\t').append((x - 1) / 3).append('\n');
+                        }
+                    }
+                }
+                final String[] expectedPools = {eqExp.toString(), rangeExp.toString()};
+                final String[][] joins = {
                         {"w.c = e.x::INT", "Hash Join"},
                         {"w.c BETWEEN e.x::INT - 1 AND e.x::INT", "Cross Join"}
-                }) {
+                };
+                for (int ji = 0; ji < joins.length; ji++) {
+                    final String[] join = joins[ji];
                     final String sql = "SELECT t.id, e.x, w.n FROM t, UNNEST(ARRAY[t.id::DOUBLE, (t.id + 1)::DOUBLE]) e(x)"
                             + " JOIN w ON " + join[0] + " WHERE serial_id(e.x::LONG) % 2 = 0";
                     final String plan = explainBatch(compiler, context, sql);
@@ -2901,8 +4506,8 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                     TestUtils.assertContains(plan, "filter: serial_id(e.x::LONG) % 2 = 0");
                     Assert.assertEquals(plan, 1, countPlanLines(plan, join[1], 4));
                     Assert.assertEquals(plan, 2, countPlanLines(plan, "Ordered Gather", 1));
-                    assertParallelMatchesLegacy(compiler, context, sql);
-                    assertParallelMatchesLegacy(compiler, context, sql + " LIMIT 7");
+                    assertParallelBatchUnordered(compiler, context, sql, expectedPools[ji]);
+                    assertParallelBatchLimited(compiler, context, sql + " LIMIT 7", expectedPools[ji], 7);
                 }
             } finally {
                 engine.getFunctionFactoryCache().getFactories().remove("serial_id");
@@ -2953,11 +4558,7 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                 Assert.assertEquals(plan, 1, countPlanLines(plan, step[1], 4));
                 TestUtils.assertNotContains(plan, "runs on one driver");
                 TestUtils.assertContains(plan, "condition: a.w = b.k");
-                final String reference = "SELECT ab.aid, ab.bid, c.id cid FROM (SELECT a.id aid, a.w aw, b.id bid, b.k bk FROM fh_a a " + step[0]
-                        + " JOIN fh_b b ON b.x > 1 LIMIT 1_000_000) ab JOIN fh_c c ON c.k = ab.aw AND c.k = ab.bk ORDER BY 1, 2, 3";
-                TestUtils.assertEquals(sql, step[2], printRows(compiler, context, reference, QueryEngine.LEGACY));
-                TestUtils.assertEquals(sql, step[2], printRows(compiler, context, sql, QueryEngine.BATCH));
-                assertParallelMatchesLegacy(compiler, context, sql);
+                assertParallelBatchOrdered(compiler, context, sql, step[2]);
             }
         });
     }
@@ -2969,10 +4570,8 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
         // sweeps where one driver would look its matches up by time frame; the batch engine applies the rows legacy
         // applies to a copy of the table. A WAL UPDATE reads no other table, so its joins read the table itself
         assertMemoryLeak(() -> {
-            for (String table : new String[]{"dst_legacy", "dst_batch"}) {
-                execute("CREATE TABLE " + table + " AS (SELECT x id, (x % 5)::INT k, ('i' || x)::SYMBOL s, 0L v, timestamp_sequence('2024-01-01', 10_000_000) ts"
-                        + " FROM long_sequence(5_000)) TIMESTAMP(ts) PARTITION BY DAY WAL");
-            }
+            execute("CREATE TABLE dst_batch AS (SELECT x id, (x % 5)::INT k, ('i' || x)::SYMBOL s, 0L v, timestamp_sequence('2024-01-01', 10_000_000) ts"
+                    + " FROM long_sequence(5_000)) TIMESTAMP(ts) PARTITION BY DAY WAL");
             drainWalQueue();
             // the hash step keeps the rows whose previous id has key 2, and the LT step those whose previous row of their
             // key, five ids before, has an id that is a multiple of 3
@@ -2990,13 +4589,6 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
             final QueryEngine previousEngine = configuration.getSqlQueryEngine();
             final QueryEngine previousContextEngine = sqlExecutionContext.getQueryEngine();
             try {
-                setProperty(PropertyKey.CAIRO_SQL_QUERY_ENGINE, "legacy");
-                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
-                for (String update : updates) {
-                    execute(String.format(update, "dst_legacy"));
-                }
-                drainWalQueue();
-                Assert.assertEquals(0, generations.get());
                 setProperty(PropertyKey.CAIRO_SQL_QUERY_ENGINE, "batch");
                 sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
                 for (String update : updates) {
@@ -3011,11 +4603,16 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                 sqlExecutionContext.setQueryEngine(previousContextEngine);
             }
             // ids 3 mod 5 take 1: 1_000 of them; ids 2 mod 3 past 5 take 2: 1_665 of them, 8 to 5_000; ids 8 mod 15 take both: 333
-            for (String table : new String[]{"dst_legacy", "dst_batch"}) {
-                assertQuery("SELECT count() n, sum(v) total, count_distinct(v) d FROM " + table + " WHERE v <> 0").noLeakCheck().expectSize().noRandomAccess()
-                        .returns("n\ttotal\td\n2332\t4330\t3\n");
+            assertBatch("SELECT count() n, sum(v) total, count_distinct(v) d FROM dst_batch WHERE v <> 0",
+                    "n\ttotal\td\n2332\t4330\t3\n", null);
+            final long t0 = parseMicros("2024-01-01T00:00:00.000000Z");
+            final StringBuilder allExpected = new StringBuilder("id\tk\ts\tv\tts\n");
+            for (int id = 1; id <= 5_000; id++) {
+                final long v = (id % 5 == 3 ? 1L : 0L) + (id > 5 && id % 3 == 2 ? 2L : 0L);
+                allExpected.append(id).append('\t').append(id % 5).append("\ti").append(id).append('\t')
+                        .append(v).append('\t').append(formatTimestamp(t0 + (id - 1L) * 10_000_000L)).append('\n');
             }
-            assertSqlCursors("SELECT * FROM dst_legacy", "SELECT * FROM dst_batch");
+            assertBatch("SELECT id, k, s, v, ts FROM dst_batch", allExpected.toString(), "ts");
             // no EXPLAIN runs in the WAL apply job: a context that reports a WAL application shows the steps the job
             // plans, an LT step without a filter sweeping on one driver with its reason, where a context with four
             // drivers, or one, looks its matches up by time frame
@@ -3062,15 +4659,32 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
             });
             context.changePageFrameSizes(128, 128);
             try {
+                final StringBuilder exp0 = new StringBuilder("id\tc\n");
+                final StringBuilder exp1 = new StringBuilder("id\tc\tx\n");
+                for (int c = 1; c <= 700; c++) {
+                    exp0.append("null\t").append(c).append('\n');
+                    for (int x = 1; x <= 3; x++) {
+                        exp1.append("null\t").append(c).append('\t').append(x).append('\n');
+                    }
+                }
+                final StringBuilder exp2 = new StringBuilder("id\tv\n");
+                final StringBuilder exp3 = new StringBuilder("id\tv\tc\n");
+                for (int x = 1; x <= 10; x++) {
+                    exp2.append("null\t").append(x * 10).append('\n');
+                    exp3.append("null\t").append(x * 10).append("\tnull\n");
+                }
+                for (int c = 1; c <= 700; c++) {
+                    exp3.append("null\tnull\t").append(c).append('\n');
+                }
                 final String window = "t.id >= w.lo AND t.id < w.lo + 3";
-                // {chain, rows of the result}
+                // {chain, rows of the result, expected rows}
                 final Object[][] chains = {
-                        {"SELECT t.id, w.c FROM t JOIN e ON t.k = e.k FULL JOIN w ON " + window, 700},
-                        {"SELECT t.id, w.c, v.x FROM t JOIN e ON t.k = e.k FULL JOIN w ON " + window + " CROSS JOIN v", 2_100},
-                        {"SELECT t.id, u.v FROM t JOIN e ON t.k = e.k FULL JOIN u ON t.k = u.k", 10},
-                        {"SELECT t.id, u.v, w.c FROM t JOIN e ON t.k = e.k FULL JOIN u ON t.k = u.k FULL JOIN w ON " + window, 710},
-                        {"SELECT t.id, w.c FROM t FULL JOIN (SELECT lo, see_w(c) c FROM w) w ON " + window + " JOIN e ON w.lo = e.k", 0},
-                        {"SELECT t.id, u.v FROM t FULL JOIN u ON t.k = u.k JOIN e ON u.k = e.k", 0}
+                        {"SELECT t.id, w.c FROM t JOIN e ON t.k = e.k FULL JOIN w ON " + window, 700, exp0.toString()},
+                        {"SELECT t.id, w.c, v.x FROM t JOIN e ON t.k = e.k FULL JOIN w ON " + window + " CROSS JOIN v", 2_100, exp1.toString()},
+                        {"SELECT t.id, u.v FROM t JOIN e ON t.k = e.k FULL JOIN u ON t.k = u.k", 10, exp2.toString()},
+                        {"SELECT t.id, u.v, w.c FROM t JOIN e ON t.k = e.k FULL JOIN u ON t.k = u.k FULL JOIN w ON " + window, 710, exp3.toString()},
+                        {"SELECT t.id, w.c FROM t FULL JOIN (SELECT lo, see_w(c) c FROM w) w ON " + window + " JOIN e ON w.lo = e.k", 0, "id\tc\n"},
+                        {"SELECT t.id, u.v FROM t FULL JOIN u ON t.k = u.k JOIN e ON u.k = e.k", 0, "id\tv\n"}
                 };
                 for (Object[] chain : chains) {
                     final String sql = (String) chain[0];
@@ -3084,7 +4698,7 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                         Assert.assertEquals(sql, 0, wRows.get());
                     }
                     // the unmatched rows of a hash step come in an order of its build's own
-                    TestUtils.assertEquals(sql, sortedRows(printRows(compiler, context, sql, QueryEngine.LEGACY)), sortedRows(batch));
+                    TestUtils.assertEquals(sql, sortedRows((String) chain[2]), sortedRows(batch));
                 }
             } finally {
                 context.restoreToDefaultPageFrameSizes();
@@ -3109,10 +4723,38 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                 // the ON residual of w's LEFT step calls a function without parallel support, so that step runs on one
                 // driver, as does the filter of an INNER step that calls it; the drivers of t's scan probe u, an ordered
                 // gather feeds w's step and a fan-out the probe of s
+                final StringBuilder expLeft = new StringBuilder("id\tv\tc\tv1\n");
+                final StringBuilder expInner = new StringBuilder("id\tv\tc\tv1\n");
+                final StringBuilder expAsof = new StringBuilder("id\tv\tv1\tc\n");
+                final StringBuilder expSymbols = new StringBuilder("id\tks\tv\n");
+                for (int tid = 1; tid <= 2_000; tid++) {
+                    final int k = tid % 6;
+                    if (k >= 5) {
+                        continue;
+                    }
+                    final int v1 = k == 0 ? 50 : k * 10;
+                    final int j = tid % 4;
+                    final String wcStr = j != 0 ? Integer.toString(j * 100) : "null";
+                    final int sMax = Math.min(300, 1 + (2 * (tid - 1)) / 3);
+                    final int asofSv = sMax - ((sMax % 4 - j + 4) % 4);
+                    final String asofSvStr = asofSv >= 1 ? Integer.toString(asofSv) : "null";
+                    for (int uv : new int[]{v1, v1 + 50}) {
+                        expSymbols.append(tid).append('\t').append(k % 3).append('\t').append(uv).append('\n');
+                        for (int sv = j == 0 ? 4 : j; sv <= 300; sv += 4) {
+                            expLeft.append(tid).append('\t').append(uv).append('\t').append(wcStr).append('\t').append(sv).append('\n');
+                            if (j != 0) {
+                                expInner.append(tid).append('\t').append(uv).append('\t').append(j * 100).append('\t').append(sv).append('\n');
+                            }
+                        }
+                        if (j != 0) {
+                            expAsof.append(tid).append('\t').append(uv).append('\t').append(asofSvStr).append('\t').append(j * 100).append('\n');
+                        }
+                    }
+                }
                 final String left = "SELECT t.id, u.v, w.c, s.v FROM t JOIN u ON t.k = u.k LEFT JOIN w ON t.j = w.j AND serial_id(w.c + t.id) > 0"
                         + " JOIN s ON t.j = s.j";
                 String plan = explainBatch(compiler, context, left);
-                assertParallelMatchesLegacy(compiler, context, left);
+                assertParallelBatchUnordered(compiler, context, left, expLeft);
                 Assert.assertEquals(plan, 2, countPlanLines(plan, "Hash Join", 4));
                 Assert.assertEquals(plan, 1, countPlanLines(plan, "Hash Left Join", 1));
                 Assert.assertEquals(plan, 2, countPlanLines(plan, "Ordered Gather", 1));
@@ -3120,24 +4762,75 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                 final String inner = "SELECT t.id, u.v, w.c, s.v FROM t JOIN u ON t.k = u.k JOIN w ON t.j = w.j AND serial_id(w.c + t.id) > 0"
                         + " JOIN s ON t.j = s.j";
                 plan = explainBatch(compiler, context, inner);
-                assertParallelMatchesLegacy(compiler, context, inner);
+                assertParallelBatchUnordered(compiler, context, inner, expInner);
                 Assert.assertEquals(plan, 3, countPlanLines(plan, "Hash Join", 4));
                 Assert.assertEquals(plan, 1, countPlanLines(plan, "Filter", 1));
                 TestUtils.assertContains(plan, "runs on one driver as it applies a filter that cannot run in parallel");
                 // each driver of a SPLICE of two tables filters and joins the rows of a range of time, and the hash steps
                 // after it run in the same drivers
+                final IntList tMod3Ids = new IntList();
+                final LongList tMod3Ts = new LongList();
+                for (int tid = 1; tid <= 2_000; tid++) {
+                    if (tid % 3 != 0) {
+                        tMod3Ids.add(tid);
+                        tMod3Ts.add((tid - 1L) * 60_000_000L);
+                    }
+                }
+                final long[] tSpliceTs = new long[tMod3Ts.size()];
+                for (int i = 0; i < tSpliceTs.length; i++) {
+                    tSpliceTs[i] = tMod3Ts.getQuick(i);
+                }
+                final long[] sEvenTs = new long[150];
+                for (int i = 0; i < 150; i++) {
+                    sEvenTs[i] = (2L * i + 1L) * 90_000_000L;
+                }
+                final StringBuilder expSplice = new StringBuilder("id\tv\tc\tv1\n");
+                for (int[] pair : spliceJoinPairs(tSpliceTs, null, sEvenTs, null)) {
+                    if (pair[0] < 0) {
+                        continue;
+                    }
+                    final int tid = tMod3Ids.getQuick(pair[0]);
+                    final int k = tid % 6;
+                    final int j = tid % 4;
+                    if (k < 5 && j != 0) {
+                        final int v1 = k == 0 ? 50 : k * 10;
+                        final String svStr = pair[1] >= 0 ? Integer.toString((pair[1] + 1) * 2) : "null";
+                        expSplice.append(tid).append('\t').append(svStr).append('\t').append(j * 100).append('\t').append(v1).append('\n');
+                        expSplice.append(tid).append('\t').append(svStr).append('\t').append(j * 100).append('\t').append(v1 + 50).append('\n');
+                    }
+                }
                 final String splice = "SELECT t.id, s.v, w.c, u.v FROM (t WHERE id % 3 <> 0) t SPLICE JOIN (s WHERE v % 2 = 0) s"
                         + " JOIN w ON t.j = w.j JOIN u ON t.k = u.k";
                 plan = explainBatch(compiler, context, splice);
-                assertParallelMatchesLegacy(compiler, context, splice);
+                assertParallelBatchUnordered(compiler, context, splice, expSplice);
                 Assert.assertEquals(plan, 2, countPlanLines(plan, "Hash Join", 4));
                 Assert.assertEquals(plan, 1, countPlanLines(plan, "Splice Join", 4));
                 Assert.assertEquals(plan, 1, countPlanLines(plan, "Ordered Gather", 1));
                 // non-table inputs collect into Splice Build and join time ranges in parallel, and the hash steps after run in four
+                final long[] sDupTs = new long[600];
+                for (int i = 0; i < 300; i++) {
+                    sDupTs[2 * i] = i * 90_000_000L;
+                    sDupTs[2 * i + 1] = i * 90_000_000L;
+                }
+                final StringBuilder expSpliceRows = new StringBuilder("id\tv\tc\tv1\n");
+                for (int[] pair : spliceJoinPairs(tSpliceTs, null, sDupTs, null)) {
+                    if (pair[0] < 0) {
+                        continue;
+                    }
+                    final int tid = tMod3Ids.getQuick(pair[0]);
+                    final int k = tid % 6;
+                    final int j = tid % 4;
+                    if (k < 5 && j != 0) {
+                        final int v1 = k == 0 ? 50 : k * 10;
+                        final String svStr = pair[1] >= 0 ? Integer.toString(pair[1] / 2 + 1) : "null";
+                        expSpliceRows.append(tid).append('\t').append(svStr).append('\t').append(j * 100).append('\t').append(v1).append('\n');
+                        expSpliceRows.append(tid).append('\t').append(svStr).append('\t').append(j * 100).append('\t').append(v1 + 50).append('\n');
+                    }
+                }
                 final String spliceOfRows = "SELECT t.id, s.v, w.c, u.v FROM (t WHERE id % 3 <> 0) t"
                         + " SPLICE JOIN ((SELECT * FROM (s UNION ALL s) ORDER BY ts) TIMESTAMP(ts)) s JOIN w ON t.j = w.j JOIN u ON t.k = u.k";
                 plan = explainBatch(compiler, context, spliceOfRows);
-                assertParallelMatchesLegacy(compiler, context, spliceOfRows);
+                assertParallelBatchUnordered(compiler, context, spliceOfRows, expSpliceRows);
                 Assert.assertEquals(plan, 2, countPlanLines(plan, "Hash Join", 4));
                 Assert.assertEquals(plan, 1, countPlanLines(plan, "Splice Join", 4));
                 Assert.assertEquals(plan, 1, countPlanLines(plan, "Splice Build", 4));
@@ -3145,7 +4838,7 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                 // a brief LIMIT keeps non-table SPLICE streaming on one driver without materializing the subquery
                 final String briefSplice = spliceOfRows + " LIMIT 10";
                 plan = explainBatch(compiler, context, briefSplice);
-                assertParallelMatchesLegacy(compiler, context, briefSplice);
+                assertParallelBatchLimited(compiler, context, briefSplice, expSpliceRows, 10);
                 Assert.assertEquals(plan, 1, countPlanLines(plan, "Splice Join", 1));
                 TestUtils.assertContains(plan, "runs on one driver as it advances both inputs in timestamp order");
                 // an ASOF step over a derived right input runs in the drivers of the step before it, over a build whose
@@ -3153,7 +4846,7 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                 final String asof = "SELECT t.id, u.v, s.v, w.c FROM t JOIN u ON t.k = u.k"
                         + " ASOF JOIN ((SELECT * FROM (s UNION ALL s) ORDER BY ts) TIMESTAMP(ts)) s ON (j) JOIN w ON t.j = w.j";
                 plan = explainBatch(compiler, context, asof);
-                assertParallelMatchesLegacy(compiler, context, asof);
+                assertParallelBatchUnordered(compiler, context, asof, expAsof);
                 Assert.assertEquals(plan, 2, countPlanLines(plan, "Hash Join", 4));
                 Assert.assertEquals(plan, 1, countPlanLines(plan, "Asof Join", 4));
                 Assert.assertEquals(plan, 1, countPlanLines(plan, "Ordered Build", 4));
@@ -3170,7 +4863,7 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                 plan = explainBatch(compiler, context, symbols);
                 Assert.assertEquals(plan, 1, countPlanLines(plan, "Hash Join", 4));
                 TestUtils.assertNotContains(plan, "runs on one driver");
-                assertParallelMatchesLegacy(compiler, context, symbols);
+                assertParallelBatchUnordered(compiler, context, symbols, expSymbols);
             } finally {
                 engine.getFunctionFactoryCache().getFactories().remove("serial_id");
             }
@@ -3251,14 +4944,28 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                     Assert.assertFalse("a hold timed out", isGuardFired.get() || yHold.isGuardFired());
                     Assert.assertTrue("w read " + wRows.get() + " rows", wRows.get() < 1_000_000);
                     isFailing.set(false);
-                    context.setQueryEngine(QueryEngine.LEGACY);
-                    final String expected = printRows(compiler, context, sql, QueryEngine.LEGACY);
-                    context.setQueryEngine(QueryEngine.BATCH);
-                    final StringSink actual = new StringSink();
+                    final BitSet seen = new BitSet(2_000_000);
+                    long rowCount = 0;
                     try (RecordCursor cursor = factory.getCursor(context)) {
-                        CursorPrinter.println(cursor, factory.getMetadata(), actual);
+                        final Record rec = cursor.getRecord();
+                        while (cursor.hasNext()) {
+                            final int tid = rec.getInt(0);
+                            final long wc = rec.getLong(1);
+                            final long yid = rec.getLong(2);
+                            Assert.assertTrue(yid >= 1 && yid <= 1_000_000);
+                            final long expectedC = yid % 401;
+                            Assert.assertTrue(expectedC >= 1);
+                            Assert.assertEquals(expectedC, wc);
+                            final int j = (int) (expectedC % 4);
+                            final int t1 = j == 0 ? 4 : j;
+                            Assert.assertTrue(tid == t1 || tid == t1 + 4);
+                            final int bit = (int) (2L * (yid - 1) + (tid == t1 ? 0 : 1));
+                            Assert.assertFalse("duplicate row", seen.get(bit));
+                            seen.set(bit);
+                            rowCount++;
+                        }
                     }
-                    TestUtils.assertEquals(sortedRows(expected), sortedRows(actual));
+                    Assert.assertEquals(2L * (1_000_000 - 1_000_000 / 401), rowCount);
                 }
             } finally {
                 context.setQueryEngine(previousEngine);
@@ -3289,16 +4996,45 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                     {"SELECT t.id, u.v, r.w " + serial + " ASOF JOIN r ON (k)", "Asof Join Frame Lookup"},
                     {"SELECT t.id, u.v, e.x, e.n " + serial + ", UNNEST(t.a) WITH ORDINALITY e(x, n)", "Unnest"}
             };
+            final StringBuilder exp0 = new StringBuilder("id\tv\tx\n");
+            final StringBuilder exp1 = new StringBuilder("id\tv\tx\n");
+            final StringBuilder exp2 = new StringBuilder("id\tv\tw\n");
+            final StringBuilder exp3 = new StringBuilder("id\tv\tx\tn\n");
+            for (int tid = 1; tid <= 2_000; tid++) {
+                final int k = tid % 6;
+                final int j = tid % 4;
+                final String[] uvs = k < 5
+                        ? new String[]{Integer.toString(k == 0 ? 50 : k * 10), Integer.toString((k == 0 ? 50 : k * 10) + 50)}
+                        : new String[]{"null"};
+                final int rMax = Math.min(900, 1 + (20 * (tid - 1)) / 33);
+                final int rw = rMax - ((rMax % 7 - k + 7) % 7);
+                final String rwStr = rw >= 1 ? Integer.toString(rw) : "null";
+                final String posD = formatDouble(tid);
+                final String negD = formatDouble(-tid);
+                for (String uv : uvs) {
+                    for (int vx = 1; vx <= 6; vx++) {
+                        exp0.append(tid).append('\t').append(uv).append('\t').append(vx).append('\n');
+                        if (vx > j) {
+                            exp1.append(tid).append('\t').append(uv).append('\t').append(vx).append('\n');
+                        }
+                    }
+                    exp2.append(tid).append('\t').append(uv).append('\t').append(rwStr).append('\n');
+                    exp3.append(tid).append('\t').append(uv).append('\t').append(posD).append("\t1\n");
+                    exp3.append(tid).append('\t').append(uv).append('\t').append(negD).append("\t2\n");
+                }
+            }
+            final String[] expectedPools = {exp0.toString(), exp1.toString(), exp2.toString(), exp3.toString()};
             context.changePageFrameSizes(128, 128);
             try {
-                for (String[] chain : chains) {
+                for (int ci = 0; ci < chains.length; ci++) {
+                    final String[] chain = chains[ci];
                     final String plan = explainBatch(compiler, context, chain[0]);
                     Assert.assertEquals(plan, 1, countPlanLines(plan, "Hash Left Join", 1));
                     Assert.assertEquals(plan, 1, countPlanLines(plan, chain[1], 4));
                     TestUtils.assertContains(plan, "restores input order");
-                    assertParallelMatchesLegacy(compiler, context, chain[0]);
-                    assertParallelMatchesLegacy(compiler, context, chain[0] + " LIMIT 6");
-                    assertParallelMatchesLegacy(compiler, context, chain[0] + " LIMIT -6");
+                    assertParallelBatchUnordered(compiler, context, chain[0], expectedPools[ci]);
+                    assertParallelBatchLimited(compiler, context, chain[0] + " LIMIT 6", expectedPools[ci], 6);
+                    assertParallelBatchLimited(compiler, context, chain[0] + " LIMIT -6", expectedPools[ci], 6);
                 }
             } finally {
                 context.restoreToDefaultPageFrameSizes();
@@ -3348,7 +5084,134 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                         {"SELECT concat(t.s, '-', w.c::VARCHAR) v, w.ws FROM t FULL JOIN w ON " + window,
                                 new String[]{"Nested Loop Full Join", "Projection"}, new int[]{1, 1}}
                 };
-                for (Object[] query : ordered) {
+                // Build u map: k = 1 + x % 5 for x = 1..10
+                final int[][] uByK = new int[6][];
+                uByK[1] = new int[]{50, 100};
+                uByK[2] = new int[]{10, 60};
+                uByK[3] = new int[]{20, 70};
+                uByK[4] = new int[]{30, 80};
+                uByK[5] = new int[]{40, 90};
+                final int[] wLo = new int[700];
+                for (int x = 1; x <= 700; x++) {
+                    wLo[x - 1] = (x / 2) * 7 - 300;
+                }
+                // t FULL JOIN w pairs: (tid or 0, wx or 0)
+                final List<int[]> tFullW = new ArrayList<>();
+                final boolean[] wMatchedT = new boolean[700];
+                for (int tid = 1; tid <= 2_000; tid++) {
+                    boolean matched = false;
+                    for (int wi = 0; wi < 700; wi++) {
+                        if (tid >= wLo[wi] && tid < wLo[wi] + 3) {
+                            tFullW.add(new int[]{tid, wi + 1});
+                            wMatchedT[wi] = true;
+                            matched = true;
+                        }
+                    }
+                    if (!matched) {
+                        tFullW.add(new int[]{tid, 0});
+                    }
+                }
+                for (int wi = 0; wi < 700; wi++) {
+                    if (!wMatchedT[wi]) {
+                        tFullW.add(new int[]{0, wi + 1});
+                    }
+                }
+                // Ordered 0: t JOIN u FULL JOIN w JOIN y ON w.c = y.c
+                final StringBuilder ord0 = new StringBuilder("id\ts\tv\tc\tws\te\n");
+                long ord0Count = 0;
+                final boolean[] wMatchedTu = new boolean[700];
+                for (int tid = 1; tid <= 2_000; tid++) {
+                    final int k = tid % 6;
+                    if (k == 0) {
+                        continue;
+                    }
+                    for (int wi = 0; wi < 700; wi++) {
+                        if (tid >= wLo[wi] && tid < wLo[wi] + 3) {
+                            wMatchedTu[wi] = true;
+                            final int wx = wi + 1;
+                            if (wx <= 49) {
+                                final String ts = "k" + (tid % 4);
+                                final String ws = "w" + (wx % 3);
+                                for (int uv : uByK[k]) {
+                                    ord0.append(tid).append('\t').append(ts).append('\t').append(uv).append('\t').append(wx).append('\t').append(ws).append('\t').append(wx).append('\n');
+                                    ord0.append(tid).append('\t').append(ts).append('\t').append(uv).append('\t').append(wx).append('\t').append(ws).append('\t').append(wx + 50).append('\n');
+                                    ord0Count += 2;
+                                }
+                            }
+                        }
+                    }
+                }
+                for (int wi = 0; wi < 700; wi++) {
+                    if (!wMatchedTu[wi]) {
+                        final int wx = wi + 1;
+                        if (wx <= 49) {
+                            final String ws = "w" + (wx % 3);
+                            ord0.append("null\t\tnull\t").append(wx).append('\t').append(ws).append('\t').append(wx).append('\n');
+                            ord0.append("null\t\tnull\t").append(wx).append('\t').append(ws).append('\t').append(wx + 50).append('\n');
+                            ord0Count += 2;
+                        }
+                    }
+                }
+                // Ordered 1..5 from tFullW
+                final StringBuilder ord1 = new StringBuilder("id\tc\te\n");
+                final StringBuilder ord2 = new StringBuilder("id\tc\te\tv\n");
+                final StringBuilder ord3 = new StringBuilder("id\tc\n");
+                final StringBuilder ord4 = new StringBuilder("id\tc\tx\n");
+                final StringBuilder ord5 = new StringBuilder("v\tws\n");
+                final boolean[] uMatchedOrd2 = new boolean[10];
+                for (int[] pair : tFullW) {
+                    final int tid = pair[0];
+                    final int wx = pair[1];
+                    final String tidStr = tid == 0 ? "null" : Integer.toString(tid);
+                    final String wxStr = wx == 0 ? "null" : Integer.toString(wx);
+                    // ord1 & ord2
+                    if (wx >= 1 && wx <= 49) {
+                        for (int ye : new int[]{wx, wx + 50}) {
+                            if (ye % 3 == 0) {
+                                ord1.append(tidStr).append('\t').append(wx).append('\t').append(ye).append('\n');
+                            }
+                            boolean matchedU = false;
+                            for (int ui = 0; ui < 10; ui++) {
+                                final int uv = (ui + 1) * 10;
+                                if (uv < ye) {
+                                    ord2.append(tidStr).append('\t').append(wx).append('\t').append(ye).append('\t').append(uv).append('\n');
+                                    uMatchedOrd2[ui] = true;
+                                    matchedU = true;
+                                }
+                            }
+                            if (!matchedU) {
+                                ord2.append(tidStr).append('\t').append(wx).append('\t').append(ye).append("\tnull\n");
+                            }
+                        }
+                    } else {
+                        ord1.append(tidStr).append('\t').append(wxStr).append("\tnull\n");
+                        ord2.append(tidStr).append('\t').append(wxStr).append("\tnull\tnull\n");
+                    }
+                    // ord3: t.id IS NULL OR w.c % 5 <> 0 (NULL % 5 <> 0 is true in QuestDB)
+                    if (tid == 0 || wx == 0 || wx % 5 != 0) {
+                        ord3.append(tidStr).append('\t').append(wxStr).append('\n');
+                    }
+                    // ord4: UNNEST(ARRAY[w.c::DOUBLE, -w.c::DOUBLE])
+                    if (wx == 0) {
+                        ord4.append(tidStr).append("\tnull\tnull\n").append(tidStr).append("\tnull\tnull\n");
+                    } else {
+                        ord4.append(tidStr).append('\t').append(wx).append('\t').append(formatDouble(wx)).append('\n');
+                        ord4.append(tidStr).append('\t').append(wx).append('\t').append(formatDouble(-wx)).append('\n');
+                    }
+                    // ord5: concat(t.s, '-', w.c::VARCHAR) v, w.ws
+                    final String tsStr = tid == 0 ? "" : ("k" + (tid % 4));
+                    final String wcStr = wx == 0 ? "" : Integer.toString(wx);
+                    final String wsStr = wx == 0 ? "" : ("w" + (wx % 3));
+                    ord5.append(tsStr).append('-').append(wcStr).append('\t').append(wsStr).append('\n');
+                }
+                for (int ui = 0; ui < 10; ui++) {
+                    if (!uMatchedOrd2[ui]) {
+                        ord2.append("null\tnull\tnull\t").append((ui + 1) * 10).append('\n');
+                    }
+                }
+                final String[] orderedPools = {ord0.toString(), ord1.toString(), ord2.toString(), ord3.toString(), ord4.toString(), ord5.toString()};
+                for (int oi = 0; oi < ordered.length; oi++) {
+                    final Object[] query = ordered[oi];
                     final String sql = (String) query[0];
                     final String plan = explainBatch(compiler, context, sql);
                     final String[] operations = (String[]) query[1];
@@ -3357,23 +5220,54 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                     }
                     // the gather of the result, under the projection or above the projection the drivers run
                     Assert.assertEquals(plan, 1, plan.lines().filter(line -> line.contains("Ordered Gather") && line.endsWith(" 1 |")).count());
-                    assertParallelMatchesLegacy(compiler, context, sql);
-                    assertParallelMatchesLegacy(compiler, context, sql + " LIMIT 11");
-                    assertParallelMatchesLegacy(compiler, context, sql + " LIMIT -11");
+                    assertParallelBatchUnordered(compiler, context, sql, orderedPools[oi]);
+                    assertParallelBatchLimited(compiler, context, sql + " LIMIT 11", orderedPools[oi], 11);
+                    assertParallelBatchLimited(compiler, context, sql + " LIMIT -11", orderedPools[oi], 11);
                 }
                 // the scan's drivers count no rows that the drivers of the unmatched rows run as well
-                assertParallelMatchesLegacy(compiler, context, "SELECT count(*) " + chain);
+                assertParallelBatchOrdered(compiler, context, "SELECT count(*) " + chain, "count\n" + ord0Count + "\n");
+                final StringBuilder h0 = new StringBuilder("id\tv\te\n");
+                long h0n = 0, h0ids = 0, h0es = 0;
+                final StringBuilder h1 = new StringBuilder("id\tv\te\n");
+                long h1n = 0, h1ids = 0, h1es = 0;
+                for (int tid = 1; tid <= 2_000; tid++) {
+                    final int k = tid % 6;
+                    if (k == 0) {
+                        continue;
+                    }
+                    for (int uv : uByK[k]) {
+                        for (int ye = 1; ye <= 100; ye++) {
+                            if (ye % 7 == k) {
+                                h0.append(tid).append('\t').append(uv).append('\t').append(ye).append('\n');
+                                h0n++;
+                                h0ids += tid;
+                                h0es += ye;
+                                if (ye > 50) {
+                                    h1.append(tid).append('\t').append(uv).append('\t').append(ye).append('\n');
+                                    h1n++;
+                                    h1ids += tid;
+                                    h1es += ye;
+                                }
+                            }
+                        }
+                    }
+                }
                 final String[] hashed = {
                         "SELECT t.id, u.v, y.e FROM t FULL JOIN u ON t.k = u.k JOIN y ON u.k = y.k",
                         "SELECT t.id, u.v, y.e FROM t RIGHT JOIN u ON t.k = u.k LEFT JOIN y ON u.k = y.k AND y.e > 50"
                 };
-                for (String sql : hashed) {
+                final String[] hashedExpected = {sortedRows(h0), sortedRows(h1)};
+                final String[] hashedTotals = {
+                        "n\tids\tes\n" + h0n + "\t" + h0ids + "\t" + h0es + "\n",
+                        "n\tids\tes\n" + h1n + "\t" + h1ids + "\t" + h1es + "\n"
+                };
+                for (int hi = 0; hi < hashed.length; hi++) {
+                    final String sql = hashed[hi];
                     final String plan = explainBatch(compiler, context, sql);
                     Assert.assertEquals(plan, 1, countPlanLines(plan, "Ordered Gather", 1));
-                    TestUtils.assertEquals(sql, sortedRows(printRows(compiler, context, sql, QueryEngine.LEGACY)),
-                            sortedRows(printRows(compiler, context, sql, QueryEngine.BATCH)));
+                    TestUtils.assertEquals(sql, hashedExpected[hi], sortedRows(printRows(compiler, context, sql, QueryEngine.BATCH)));
                     final String totals = "SELECT count(*) n, sum(t.id) ids, sum(y.e) es " + sql.substring(sql.indexOf("FROM"));
-                    assertParallelMatchesLegacy(compiler, context, totals);
+                    assertParallelBatchOrdered(compiler, context, totals, hashedTotals[hi]);
                 }
                 // no row drives the FULL step, whose build fails at a row of its input, the first one or a later one
                 final String full = "SELECT t.id, w.c2 FROM (t WHERE id < 0) t FULL JOIN (SELECT lo, c * 2 c2 FROM w WHERE ";
@@ -3411,20 +5305,49 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                 final String filter = "((v > 0 AND test_latched_counter()) OR wait_wal_table('waiting'))";
                 final String filteredW = "(w WHERE " + filter + ")";
                 final String note = "runs on one driver as it passes its consumer's demand to a filter that waits for WAL";
-                // {query, the operations on one driver}
-                final String[][] bound = {
-                        {"SELECT a.v, b.v FROM " + filteredW + " a JOIN s b ON a.k = b.k LIMIT 25", "Hash Join"},
-                        {"SELECT a.v, e.x FROM " + filteredW + " a, UNNEST(ARRAY[a.v::DOUBLE, -a.v::DOUBLE]) e(x) LIMIT 10", "Unnest"},
+                // {query, the operations on one driver, expected evaluated rows of w}
+                final Object[][] bound = {
+                        {"SELECT a.v, b.v FROM " + filteredW + " a JOIN s b ON a.k = b.k LIMIT 25", "Hash Join", 3},
+                        {"SELECT a.v, e.x FROM " + filteredW + " a, UNNEST(ARRAY[a.v::DOUBLE, -a.v::DOUBLE]) e(x) LIMIT 10", "Unnest", 5},
                         {"SELECT a.v, c.v, b.v FROM " + filteredW + " a CROSS JOIN (u WHERE v < 3) b LEFT JOIN u c ON a.k = c.k LIMIT 2_100",
-                                "Hash Left Join,Cross Join"}
+                                "Hash Left Join,Cross Join", 1}
                 };
-                for (String[] query : bound) {
-                    final String plan = explainBatch(compiler, context, query[0]);
-                    for (String operation : query[1].split(",")) {
+                final StringBuilder boundPool0 = new StringBuilder("v\tv1\n");
+                for (int av = 1; av <= 3; av++) {
+                    for (int sv = av; sv <= 30; sv += 3) {
+                        boundPool0.append(av).append('\t').append(sv).append('\n');
+                    }
+                }
+                final StringBuilder boundExp1 = new StringBuilder("v\tx\n");
+                for (int av = 1; av <= 5; av++) {
+                    boundExp1.append(av).append('\t').append(formatDouble(av)).append('\n');
+                    boundExp1.append(av).append('\t').append(formatDouble(-av)).append('\n');
+                }
+                final StringBuilder boundPool2 = new StringBuilder("v\tv1\tv2\n");
+                for (int bv = 1; bv <= 2; bv++) {
+                    for (int cv = 1; cv <= 5_000; cv += 3) {
+                        boundPool2.append("1\t").append(cv).append('\t').append(bv).append('\n');
+                    }
+                }
+                final StringSink actual = new StringSink();
+                for (int bi = 0; bi < bound.length; bi++) {
+                    final String sql = (String) bound[bi][0];
+                    final String plan = explainBatch(compiler, context, sql);
+                    for (String operation : ((String) bound[bi][1]).split(",")) {
                         Assert.assertEquals(plan, 1, countPlanLines(plan, operation, 1));
                     }
                     TestUtils.assertContains(plan, note);
-                    assertEvaluatesLikeLegacy(compiler, context, query[0]);
+                    TestLatchedCounterFunctionFactory.reset(null);
+                    actual.clear();
+                    Assert.assertEquals(sql, 0, pollWalWaits(compiler, context, sql, actual));
+                    Assert.assertEquals(sql, (int) bound[bi][2], TestLatchedCounterFunctionFactory.getCount());
+                    if (bi == 0) {
+                        assertBatchLimitFromPool(sql, boundPool0, 25, actual);
+                    } else if (bi == 1) {
+                        TestUtils.assertEquals(sql, boundExp1, actual);
+                    } else {
+                        assertBatchLimitFromPool(sql, boundPool2, 2_100, actual);
+                    }
                 }
                 // an INNER step that builds the filtered input reads all of it whatever its consumer demands, and the drivers
                 // of the other input run the steps
@@ -3432,15 +5355,38 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                 final String builtPlan = explainBatch(compiler, context, built);
                 Assert.assertEquals(builtPlan, 1, countPlanLines(builtPlan, "Hash Join", 4));
                 Assert.assertEquals(builtPlan, 1, countPlanLines(builtPlan, "Cross Join", 4));
-                assertEvaluatesLikeLegacy(compiler, context, built);
+                TestLatchedCounterFunctionFactory.reset(null);
+                actual.clear();
+                Assert.assertEquals(built, 0, pollWalWaits(compiler, context, built, actual));
+                Assert.assertEquals(built, 5_000, TestLatchedCounterFunctionFactory.getCount());
+                final String[] builtLines = actual.toString().split("\n");
+                Assert.assertEquals(built, 2_101, builtLines.length);
+                Assert.assertEquals(built, "v\tv1\tv2", builtLines[0]);
+                final Set<String> builtSeen = new HashSet<>(2_100);
+                for (int i = 1; i < builtLines.length; i++) {
+                    Assert.assertTrue(built + " dup: " + builtLines[i], builtSeen.add(builtLines[i]));
+                    final String[] cells = builtLines[i].split("\t");
+                    final int av = Integer.parseInt(cells[0]);
+                    final int cv = Integer.parseInt(cells[1]);
+                    final int bv = Integer.parseInt(cells[2]);
+                    Assert.assertTrue(av >= 1 && av <= 5_000 && cv >= 1 && cv <= 5_000 && av % 3 == cv % 3 && (bv == 1 || bv == 2));
+                }
                 final String aggregate = "SELECT count() FROM " + filteredW + " a CROSS JOIN (u WHERE v < 3) b";
                 Assert.assertEquals(1, countPlanLines(explainBatch(compiler, context, aggregate), "Cross Join", 4));
-                assertEvaluatesLikeLegacy(compiler, context, aggregate);
+                TestLatchedCounterFunctionFactory.reset(null);
+                actual.clear();
+                Assert.assertEquals(aggregate, 0, pollWalWaits(compiler, context, aggregate, actual));
+                Assert.assertEquals(aggregate, 5_000, TestLatchedCounterFunctionFactory.getCount());
+                TestUtils.assertEquals(aggregate, "count\n10000\n", actual);
                 final String interval = "SELECT a.v, b.v FROM w a CROSS JOIN (u WHERE v < 3) b WHERE a.ts IN '1970-01-01' AND a.v % 7 = 0 LIMIT 10";
                 final String plan = explainBatch(compiler, context, interval);
                 Assert.assertEquals(plan, 1, countPlanLines(plan, "Cross Join", 4));
                 Assert.assertEquals(plan, 1, countPlanLines(plan, "Interval Scan", 4));
-                assertParallelMatchesLegacy(compiler, context, interval);
+                final StringBuilder intervalPool = new StringBuilder("v\tv1\n");
+                for (int av = 7; av <= 5_000; av += 7) {
+                    intervalPool.append(av).append("\t1\n").append(av).append("\t2\n");
+                }
+                assertParallelBatchLimited(compiler, context, interval, intervalPool, 10);
             } finally {
                 pool.halt();
             }
@@ -3466,18 +5412,43 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                     {"JOIN y ON w.c = y.c AND t.j = y.j", "Hash Join"},
                     {"JOIN y ON y.c > w.c AND y.c <= w.c + 100", "Cross Join"}
             };
+            final StringBuilder eqExpected = new StringBuilder("id\tv\tc\te\n");
+            final StringBuilder rangeExpected = new StringBuilder("id\tv\tc\te\n");
+            for (int tid = 1; tid <= 3_000; tid++) {
+                final int k = tid % 6;
+                final int j = tid % 4;
+                if (k >= 5 || j == 0) {
+                    continue;
+                }
+                final int v1 = k == 0 ? 50 : k * 10;
+                final int wc = j * 100;
+                for (int uv : new int[]{v1, v1 + 50}) {
+                    for (int ye = j; ye <= 40; ye += 4) {
+                        eqExpected.append(tid).append('\t').append(uv).append('\t').append(wc).append('\t').append(ye).append('\n');
+                    }
+                    if (j < 3) {
+                        for (int ye = j + 1; ye <= 40; ye += 4) {
+                            rangeExpected.append(tid).append('\t').append(uv).append('\t').append(wc).append('\t').append(ye).append('\n');
+                        }
+                    }
+                }
+            }
+            final String eqPool = eqExpected.toString();
+            final String rangePool = rangeExpected.toString();
             context.changePageFrameSizes(256, 256);
             try {
-                for (String[] last : lastSteps) {
+                for (int li = 0; li < lastSteps.length; li++) {
+                    final String[] last = lastSteps[li];
                     final String sql = prefix + last[0];
                     final String plan = explainBatch(compiler, context, sql);
                     final boolean isHashJoin = last[1].equals("Hash Join");
                     Assert.assertEquals(plan, isHashJoin ? 3 : 2, countPlanLines(plan, "Hash Join", 4));
                     Assert.assertEquals(plan, isHashJoin ? 3 : 1, countPlanLines(plan, last[1], 4));
                     Assert.assertEquals(plan, 1, countPlanLines(plan, "Ordered Gather", 1));
-                    assertParallelMatchesLegacy(compiler, context, sql);
-                    assertParallelMatchesLegacy(compiler, context, sql + " LIMIT 7");
-                    assertParallelMatchesLegacy(compiler, context, sql + " LIMIT -7");
+                    final String pool = li < 3 ? eqPool : rangePool;
+                    assertParallelBatchUnordered(compiler, context, sql, pool);
+                    assertParallelBatchLimited(compiler, context, sql + " LIMIT 7", pool, 7);
+                    assertParallelBatchLimited(compiler, context, sql + " LIMIT -7", pool, 7);
                 }
             } finally {
                 context.restoreToDefaultPageFrameSizes();
@@ -3545,26 +5516,73 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                             "1\t10\t1\n1\t20\t2\n1\t30\t3\n2\t40\t1\n2\t50\t2\n3\t60\t1\n3\t70\t2\n4\tnull\t1\n5\t10\t1\n5\t20\t2\n5\t30\t3\n"
                     }
             };
+            final String leftJoinPool = "i\ty\n" + cases[0][1];
             for (String[] c : cases) {
                 final String header = c[0].contains("row_number") ? "i\ty\tn\n" : "i\ty\n";
-                assertJoinOrder(c[0], header + c[1], false);
-                assertJoinOrder(c[0], header + c[2], true);
+                final String pool = c[0].contains("LIMIT") ? leftJoinPool : null;
+                assertBatchJoinOrder(c[0], header + c[1], false, pool);
+                assertBatchJoinOrder(c[0], header + c[2], true, pool);
             }
-            assertOuterJoinMatchesLegacy("SELECT a.i, b.y FROM t a RIGHT JOIN u b ON a.x = b.x AND a.i + b.y <> 21", 0);
-            assertOuterJoinMatchesLegacy("SELECT a.i, b.y FROM t a FULL JOIN u b ON a.x = b.x AND a.s = b.s AND a.i + b.y <> 21", 1);
-            assertBindingsMatchLegacy("SELECT a.i, b.y FROM t a LEFT JOIN u b ON a.x = b.x AND b.y <> $1", new long[][]{{20}, {50}, {0}});
+            assertBatchJoinUnordered("SELECT a.i, b.y FROM t a RIGHT JOIN u b ON a.x = b.x AND a.i + b.y <> 21",
+                    "i\ty\n1\t10\n1\t30\n2\t40\n2\t50\n3\t60\n3\t70\n5\t10\n5\t20\n5\t30\nnull\t80\n", null);
+            assertBatchJoinUnordered("SELECT a.i, b.y FROM t a FULL JOIN u b ON a.x = b.x AND a.s = b.s AND a.i + b.y <> 21",
+                    "i\ty\n1\t10\n1\t30\n2\t40\n2\t50\n3\t60\n3\t70\n4\tnull\n5\t10\n5\t20\n5\t30\nnull\t80\n", null);
+            final int[] tI = {1, 2, 3, 4, 5};
+            final int[] tX = {1, 2, Numbers.INT_NULL, 9, 1};
+            final int[] uY = {10, 20, 30, 40, 50, 60, 70, 80};
+            final int[] uX = {1, 1, 1, 2, 2, Numbers.INT_NULL, Numbers.INT_NULL, 8};
+            final String bindSql = "SELECT a.i, b.y FROM t a LEFT JOIN u b ON a.x = b.x AND b.y <> $1";
+            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
+            sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+            bindVariableService.clear();
+            try (RecordCursorFactory factory = select(bindSql)) {
+                for (long excluded : new long[]{20, 50, 0}) {
+                    bindVariableService.setLong(0, excluded);
+                    final StringBuilder expected = new StringBuilder("i\ty\n");
+                    for (int ti = 0; ti < tI.length; ti++) {
+                        boolean matched = false;
+                        for (int ui = 0; ui < uY.length; ui++) {
+                            if (tX[ti] == uX[ui] && uY[ui] != excluded) {
+                                expected.append(tI[ti]).append('\t').append(uY[ui]).append('\n');
+                                matched = true;
+                            }
+                        }
+                        if (!matched) {
+                            expected.append(tI[ti]).append("\tnull\n");
+                        }
+                    }
+                    TestUtils.assertEquals(bindSql, sortedRows(expected), sortedRows(printFactoryRows(factory, sqlExecutionContext)));
+                }
+            } finally {
+                bindVariableService.clear();
+                sqlExecutionContext.setQueryEngine(previousEngine);
+            }
 
             // one key's build rows span batches and page frames, and its matches span output batches
             execute("CREATE TABLE w AS (SELECT x::int y, 1 x, timestamp_sequence('2024-01-01', 1_000_000) ts FROM long_sequence(5_000)) TIMESTAMP(ts) PARTITION BY HOUR");
+            final StringBuilder tLeftW = new StringBuilder("i\ty\n");
+            final StringBuilder wJoinT = new StringBuilder("y\ti\n");
+            final StringBuilder tFullW = new StringBuilder("y\ti\n");
+            for (int y = 1; y <= 5_000; y++) {
+                tLeftW.append("1\t").append(y).append('\n');
+                wJoinT.append(y).append("\t1\n").append(y).append("\t5\n");
+                tFullW.append(y).append("\t1\n").append(y).append("\t5\n");
+            }
+            tLeftW.append("2\tnull\n3\tnull\n4\tnull\n");
+            for (int y = 1; y <= 5_000; y++) {
+                tLeftW.append("5\t").append(y).append('\n');
+            }
+            tFullW.append("null\t2\nnull\t3\nnull\t4\n");
+            final String tLeftWPool = tLeftW.toString();
             sqlExecutionContext.changePageFrameSizes(100, 1_000);
             try {
-                assertJoinOrder("SELECT a.i, b.y FROM t a LEFT JOIN w b ON a.x = b.x LIMIT 3", "i\ty\n1\t5000\n1\t4999\n1\t4998\n", false);
-                assertJoinOrder("SELECT a.i, b.y FROM t a LEFT JOIN w b ON a.x = b.x LIMIT -3", "i\ty\n5\t3\n5\t2\n5\t1\n", false);
-                assertJoinOrder("SELECT a.i, b.y FROM t a LEFT JOIN w b ON a.x = b.x LIMIT 3", "i\ty\n1\t1\n1\t2\n1\t3\n", true);
-                assertJoinOrder("SELECT a.i, b.y FROM t a LEFT JOIN w b ON a.x = b.x LIMIT -3", "i\ty\n5\t4998\n5\t4999\n5\t5000\n", true);
-                assertJoinMatchesLegacy("SELECT a.i, b.y FROM t a LEFT JOIN w b ON a.x = b.x");
-                assertJoinMatchesLegacy("SELECT b.y, a.i FROM w b JOIN t a ON a.x = b.x");
-                assertOuterJoinMatchesLegacy("SELECT b.y, a.i FROM t a FULL JOIN w b ON a.x = b.x", 0);
+                assertBatchJoinOrder("SELECT a.i, b.y FROM t a LEFT JOIN w b ON a.x = b.x LIMIT 3", "i\ty\n1\t5000\n1\t4999\n1\t4998\n", false, tLeftWPool);
+                assertBatchJoinOrder("SELECT a.i, b.y FROM t a LEFT JOIN w b ON a.x = b.x LIMIT -3", "i\ty\n5\t3\n5\t2\n5\t1\n", false, tLeftWPool);
+                assertBatchJoinOrder("SELECT a.i, b.y FROM t a LEFT JOIN w b ON a.x = b.x LIMIT 3", "i\ty\n1\t1\n1\t2\n1\t3\n", true, tLeftWPool);
+                assertBatchJoinOrder("SELECT a.i, b.y FROM t a LEFT JOIN w b ON a.x = b.x LIMIT -3", "i\ty\n5\t4998\n5\t4999\n5\t5000\n", true, tLeftWPool);
+                assertBatchJoinUnordered("SELECT a.i, b.y FROM t a LEFT JOIN w b ON a.x = b.x", tLeftWPool, null);
+                assertBatchJoinUnordered("SELECT b.y, a.i FROM w b JOIN t a ON a.x = b.x", wJoinT.toString(), null);
+                assertBatchJoinUnordered("SELECT b.y, a.i FROM t a FULL JOIN w b ON a.x = b.x", tFullW.toString(), null);
             } finally {
                 sqlExecutionContext.restoreToDefaultPageFrameSizes();
             }
@@ -3591,15 +5609,30 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
             });
             context.changePageFrameSizes(128, 128);
             try {
+                final StringBuilder filt0 = new StringBuilder("id\tx\n");
+                final StringBuilder filt1 = new StringBuilder("id\tx\n");
+                for (int id = 1; id <= 2_000; id++) {
+                    for (int vx = 1; vx <= 6; vx++) {
+                        if ((id + vx) % 7 == 0) {
+                            filt0.append(id).append('\t').append(vx).append('\n');
+                        }
+                    }
+                    if (id % 3 == 0) {
+                        filt1.append(id).append('\t').append(formatDouble(id)).append('\n');
+                    }
+                    filt1.append(id).append('\t').append(formatDouble(-id)).append('\n');
+                }
+                final String[] filteredExpected = {filt0.toString(), filt1.toString()};
                 final String[][] filtered = {
                         {"SELECT t.id, v.x FROM t CROSS JOIN v WHERE serial_id(t.id + v.x) % 7 = 0", "Cross Join"},
                         {"SELECT t.id, e.x FROM t, UNNEST(t.a) e(x) WHERE serial_id(t.id) % 3 = 0 OR e.x < 0", "Unnest"}
                 };
-                for (String[] sql : filtered) {
+                for (int fi = 0; fi < filtered.length; fi++) {
+                    final String[] sql = filtered[fi];
                     final String plan = explainBatch(compiler, context, sql[0]);
                     Assert.assertEquals(plan, 1, countPlanLines(plan, sql[1], 4));
                     Assert.assertEquals(plan, 1, countPlanLines(plan, "Filter", 1));
-                    assertParallelMatchesLegacy(compiler, context, sql[0]);
+                    assertParallelBatchUnordered(compiler, context, sql[0], filteredExpected[fi]);
                 }
                 final String empty = "SELECT t.id, e.v, v.x FROM t JOIN e ON t.k = e.k CROSS JOIN (SELECT * FROM v WHERE see_v(x) > 0) v";
                 final String plan = explainBatch(compiler, context, empty);
@@ -3608,12 +5641,26 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                 vRows.set(0);
                 TestUtils.assertEquals("id\tv\tx\n", printRows(compiler, context, empty, QueryEngine.BATCH));
                 Assert.assertEquals(0, vRows.get());
+                final StringBuilder fullExp = new StringBuilder("s\tv\n");
+                for (int id = 1; id <= 2_000; id++) {
+                    final int tk = id % 6;
+                    for (int ux = 1; ux <= 30; ux++) {
+                        if (ux % 9 == tk && (ux * 10) % 20 == 0) {
+                            fullExp.append(id).append('-').append(ux * 10).append('\t').append(ux * 10).append('\n');
+                        }
+                    }
+                }
+                for (int ux = 1; ux <= 30; ux++) {
+                    if (ux % 9 >= 6 && (ux * 10) % 20 == 0) {
+                        fullExp.append('-').append(ux * 10).append('\t').append(ux * 10).append('\n');
+                    }
+                }
                 final String full = "SELECT concat(t.id::VARCHAR, '-', u.v::VARCHAR) s, u.v FROM t FULL JOIN u ON t.k = u.k WHERE u.v IS NULL OR u.v % 20 = 0";
                 final String fullPlan = explainBatch(compiler, context, full);
                 Assert.assertEquals(fullPlan, 1, countPlanLines(fullPlan, "Hash Full Join", 4));
                 Assert.assertEquals(fullPlan, 1, countPlanLines(fullPlan, "Filter", 4));
                 // u's keys 6, 7 and 8 match no row of t and pass the filter only with v = 60, 70, 80 (or NULL)
-                TestUtils.assertEquals(full, sortedRows(printRows(compiler, context, full, QueryEngine.LEGACY)),
+                TestUtils.assertEquals(full, sortedRows(fullExp),
                         sortedRows(printRows(compiler, context, full, QueryEngine.BATCH)));
             } finally {
                 context.restoreToDefaultPageFrameSizes();
@@ -3644,18 +5691,38 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                         {"FROM t FULL JOIN u ON t.k = u.k JOIN w ON u.j = w.j", "Hash Full Join", "2005", "3040", "1000"},
                         {"FROM t FULL JOIN u ON t.k = u.k LEFT JOIN w ON u.j = w.j", "Hash Full Join", "2005", "3040", "1000"}
                 };
+                final StringBuilder rightRows = new StringBuilder("id\tv\tc\n");
+                final StringBuilder fullRows = new StringBuilder("id\tv\tc\n");
+                for (int id = 1; id <= 2_000; id++) {
+                    final int k = id % 10;
+                    if (k >= 5) {
+                        final int uv = k - 4;
+                        final int wc = (uv % 3 + 1) * 100;
+                        rightRows.append(id).append('\t').append(uv).append('\t').append(wc).append('\n');
+                        fullRows.append(id).append('\t').append(uv).append('\t').append(wc).append('\n');
+                    } else {
+                        fullRows.append(id).append("\tnull\t999\n");
+                    }
+                }
+                for (int uv = 6; uv <= 10; uv++) {
+                    final int wc = (uv % 3 + 1) * 100;
+                    rightRows.append("null\t").append(uv).append('\t').append(wc).append('\n');
+                    fullRows.append("null\t").append(uv).append('\t').append(wc).append('\n');
+                }
+                final String rightExpectedSorted = sortedRows(rightRows);
+                final String fullExpectedSorted = sortedRows(fullRows);
                 for (Object[] chain : chains) {
+                    final boolean isFull = chain[1].equals("Hash Full Join");
                     final String rows = "SELECT t.id, u.v, w.c " + chain[0];
                     final String plan = explainBatch(compiler, context, rows);
                     Assert.assertEquals(plan, 1, countPlanLines(plan, (String) chain[1], 4));
                     Assert.assertEquals(plan, 1, countPlanLines(plan, "Hash Join", 4) + countPlanLines(plan, "Hash Left Join", 4));
                     // the unmatched rows come in an order of the build's own, so the rows compare as a multiset
-                    TestUtils.assertEquals(rows, sortedRows(printRows(compiler, context, rows, QueryEngine.LEGACY)),
+                    TestUtils.assertEquals(rows, isFull ? fullExpectedSorted : rightExpectedSorted,
                             sortedRows(printRows(compiler, context, rows, QueryEngine.BATCH)));
                     final String totals = "SELECT count(*) n, sum(u.v) v, count_distinct(t.id) ids, sum(CASE WHEN w.c = 999 THEN 1 ELSE 0 END) nulls " + chain[0];
-                    TestUtils.assertEquals(totals, "n\tv\tids\tnulls\n" + chain[2] + "\t" + chain[3] + "\t" + (chain[1].equals("Hash Full Join") ? 2000 : 1000)
-                            + "\t" + chain[4] + "\n", printRows(compiler, context, totals, QueryEngine.BATCH));
-                    assertParallelMatchesLegacy(compiler, context, totals);
+                    final String totalsExpected = "n\tv\tids\tnulls\n" + chain[2] + "\t" + chain[3] + "\t" + (isFull ? 2000 : 1000) + "\t" + chain[4] + "\n";
+                    assertParallelBatchOrdered(compiler, context, totals, totalsExpected);
                 }
             } finally {
                 context.restoreToDefaultPageFrameSizes();
@@ -3691,15 +5758,79 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                         // the drivers share the dictionary of a SYMBOL the right input computes
                         {"SELECT t.id, w.c, w.s FROM t RIGHT JOIN (SELECT lo, c, (c % 3)::STRING::SYMBOL s FROM w) w ON " + window, 0, 1}
                 };
-                for (Object[] chain : chains) {
+                final int[][] uByK = new int[6][];
+                uByK[1] = new int[]{50, 100};
+                uByK[2] = new int[]{10, 60};
+                uByK[3] = new int[]{20, 70};
+                uByK[4] = new int[]{30, 80};
+                uByK[5] = new int[]{40, 90};
+                final StringBuilder c0 = new StringBuilder("id\tv\tc\n");
+                final StringBuilder c1 = new StringBuilder("id\tv\tc\te\n");
+                final StringBuilder c2 = new StringBuilder("id\tv\tc\n");
+                final StringBuilder c3 = new StringBuilder("id\tc\n");
+                final StringBuilder c4 = new StringBuilder("id\tc\te\n");
+                final StringBuilder c5 = new StringBuilder("id\tc\ts\n");
+                for (int wx = 1; wx <= 700; wx++) {
+                    final int lo = (wx / 2) * 7 - 300;
+                    final int tStart = Math.max(1, lo);
+                    final int tEnd = Math.min(2_000, lo + 2);
+                    boolean matchedTu = false;
+                    boolean matchedT = false;
+                    for (int tid = tStart; tid <= tEnd; tid++) {
+                        matchedT = true;
+                        final int k = tid % 6;
+                        if (k != 0) {
+                            matchedTu = true;
+                            for (int uv : uByK[k]) {
+                                c0.append(tid).append('\t').append(uv).append('\t').append(wx).append('\n');
+                                c2.append(tid).append('\t').append(uv).append('\t').append(wx).append('\n');
+                                if (wx <= 49) {
+                                    c1.append(tid).append('\t').append(uv).append('\t').append(wx).append('\t').append(wx).append('\n');
+                                    c1.append(tid).append('\t').append(uv).append('\t').append(wx).append('\t').append(wx + 50).append('\n');
+                                }
+                            }
+                        } else {
+                            c2.append(tid).append("\tnull\t").append(wx).append('\n');
+                        }
+                        c3.append(tid).append('\t').append(wx).append('\n');
+                        if (wx <= 49) {
+                            c4.append(tid).append('\t').append(wx).append('\t').append(wx).append('\n');
+                            c4.append(tid).append('\t').append(wx).append('\t').append(wx + 50).append('\n');
+                        } else {
+                            c4.append(tid).append('\t').append(wx).append("\tnull\n");
+                        }
+                        c5.append(tid).append('\t').append(wx).append('\t').append(wx % 3).append('\n');
+                    }
+                    if (!matchedTu) {
+                        c0.append("null\tnull\t").append(wx).append('\n');
+                        if (wx <= 49) {
+                            c1.append("null\tnull\t").append(wx).append('\t').append(wx).append('\n');
+                            c1.append("null\tnull\t").append(wx).append('\t').append(wx + 50).append('\n');
+                        }
+                    }
+                    if (!matchedT) {
+                        c2.append("null\tnull\t").append(wx).append('\n');
+                        c3.append("null\t").append(wx).append('\n');
+                        if (wx <= 49) {
+                            c4.append("null\t").append(wx).append('\t').append(wx).append('\n');
+                            c4.append("null\t").append(wx).append('\t').append(wx + 50).append('\n');
+                        } else {
+                            c4.append("null\t").append(wx).append("\tnull\n");
+                        }
+                        c5.append("null\t").append(wx).append('\t').append(wx % 3).append('\n');
+                    }
+                }
+                final String[] chainPools = {c0.toString(), c1.toString(), c2.toString(), c3.toString(), c4.toString(), c5.toString()};
+                for (int ci = 0; ci < chains.length; ci++) {
+                    final Object[] chain = chains[ci];
                     final String sql = (String) chain[0];
                     final String plan = explainBatch(compiler, context, sql);
                     Assert.assertEquals(plan, 1, countPlanLines(plan, "Nested Loop Left Join", 4));
                     Assert.assertEquals(plan, (int) chain[1], countPlanLines(plan, "Hash Join", 4) + countPlanLines(plan, "Hash Left Join", 4));
                     Assert.assertEquals(plan, (int) chain[2], countPlanLines(plan, "Ordered Gather", 1));
-                    assertParallelMatchesLegacy(compiler, context, sql);
-                    assertParallelMatchesLegacy(compiler, context, sql + " LIMIT 11");
-                    assertParallelMatchesLegacy(compiler, context, sql + " LIMIT -11");
+                    assertParallelBatchUnordered(compiler, context, sql, chainPools[ci]);
+                    assertParallelBatchLimited(compiler, context, sql + " LIMIT 11", chainPools[ci], 11);
+                    assertParallelBatchLimited(compiler, context, sql + " LIMIT -11", chainPools[ci], 11);
                 }
                 // a filter that waits for WAL runs on one driver, whose rows four drivers build for the step before the RIGHT
                 // step, and the drivers of both steps do without it
@@ -3710,7 +5841,7 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                 Assert.assertEquals(plan, 1, countPlanLines(plan, "Hash Join", 4));
                 Assert.assertEquals(plan, 1, countPlanLines(plan, "Hash Build", 4));
                 Assert.assertEquals(plan, 1, countPlanLines(plan, "Filter", 1));
-                assertParallelMatchesLegacy(compiler, context, waiting);
+                assertParallelBatchUnordered(compiler, context, waiting, chainPools[0]);
             } finally {
                 context.restoreToDefaultPageFrameSizes();
                 engine.getFunctionFactoryCache().getFactories().remove("serial_id");
@@ -3743,18 +5874,94 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                     {"SELECT t.id, u.v, e.x FROM t JOIN u ON t.k = u.k, UNNEST(t.a) e(x)", new String[]{"Hash Join", "Unnest"}},
                     {"SELECT t.id, r.v, e.x FROM t ASOF JOIN r ON (k), UNNEST(t.a) e(x)", new String[]{"Asof Join Frame Lookup", "Unnest"}}
             };
+            final TableData rData = TableData.read(engine, "r");
+            final int rKCol = rData.col("k");
+            final int rVCol = rData.col("v");
+            final int rTsCol = rData.col("ts");
+            final long[] rTs = new long[rData.rowCount];
+            final Object[] rKeys = new Object[rData.rowCount];
+            final long[] rV = new long[rData.rowCount];
+            for (int ri = 0; ri < rData.rowCount; ri++) {
+                rTs[ri] = rData.getLong(ri, rTsCol);
+                rKeys[ri] = rData.getInt(ri, rKCol);
+                rV[ri] = rData.getLong(ri, rVCol);
+            }
+            final long t0 = parseMicros("2024-01-01T00:00:00.000000Z");
+            final long[] tTs = new long[3_000];
+            final Object[] tKeys = new Object[3_000];
+            for (int tid = 1; tid <= 3_000; tid++) {
+                tTs[tid - 1] = t0 + (tid - 1L) * 20_000_000L;
+                tKeys[tid - 1] = tid % 6;
+            }
+            final int[] asofK = asofJoinMatches(tTs, tKeys, rTs, rKeys, false, -1L);
+            final int[] asofUnkeyed = asofJoinMatches(tTs, null, rTs, null, false, -1L);
+            final int[] ltTol = asofJoinMatches(tTs, tKeys, rTs, rKeys, true, 40_000_000L);
+            final StringBuilder e0 = new StringBuilder("id\tv\tc\n");
+            final StringBuilder e1 = new StringBuilder("id\tv\tv1\n");
+            final StringBuilder e2 = new StringBuilder("id\tv\tv1\n");
+            final StringBuilder e3 = new StringBuilder("id\tv\tv1\n");
+            final StringBuilder e4 = new StringBuilder("id\tx\tc\n");
+            final StringBuilder e5 = new StringBuilder("id\tv\tx\n");
+            final StringBuilder e6 = new StringBuilder("id\tv\tx\n");
+            final List<String> e6Rows = new ArrayList<>(9_000);
+            for (int tid = 1; tid <= 3_000; tid++) {
+                final int ti = tid - 1;
+                final int k = tid % 6;
+                final int j = tid % 4;
+                final String asofKStr = asofK[ti] >= 0 ? Long.toString(rV[asofK[ti]]) : "null";
+                final String asofUnkeyedStr = asofUnkeyed[ti] >= 0 ? Long.toString(rV[asofUnkeyed[ti]]) : "null";
+                final String ltTolStr = ltTol[ti] >= 0 ? Long.toString(rV[ltTol[ti]]) : "null";
+                final String[] arr = {formatDouble(tid), formatDouble(-tid), formatDouble(tid % 3)};
+                if (j != 0) {
+                    final int wc = j * 100;
+                    e0.append(tid).append('\t').append(asofKStr).append('\t').append(wc).append('\n');
+                    for (String a : arr) {
+                        e4.append(tid).append('\t').append(a).append('\t').append(wc).append('\n');
+                    }
+                }
+                if (k < 5) {
+                    final int v1 = k == 0 ? 50 : k * 10;
+                    for (int uv : new int[]{v1, v1 + 50}) {
+                        e1.append(tid).append('\t').append(uv).append('\t').append(asofKStr).append('\n');
+                        e2.append(tid).append('\t').append(uv).append('\t').append(ltTolStr).append('\n');
+                        e3.append(tid).append('\t').append(uv).append('\t').append(asofUnkeyedStr).append('\n');
+                        for (String a : arr) {
+                            e5.append(tid).append('\t').append(uv).append('\t').append(a).append('\n');
+                        }
+                    }
+                }
+                for (String a : arr) {
+                    final String row = tid + "\t" + asofKStr + "\t" + a + "\n";
+                    e6.append(row);
+                    e6Rows.add(row);
+                }
+            }
+            final StringBuilder e6First9 = new StringBuilder("id\tv\tx\n");
+            final StringBuilder e6Last9 = new StringBuilder("id\tv\tx\n");
+            for (int i = 0; i < 9; i++) {
+                e6First9.append(e6Rows.get(i));
+                e6Last9.append(e6Rows.get(e6Rows.size() - 9 + i));
+            }
+            final String[] pools = {e0.toString(), e1.toString(), e2.toString(), e3.toString(), e4.toString(), e5.toString(), e6.toString()};
             context.changePageFrameSizes(128, 128);
             try {
-                for (Object[] chain : chains) {
+                for (int ci = 0; ci < chains.length; ci++) {
+                    final Object[] chain = chains[ci];
                     final String sql = (String) chain[0];
                     final String plan = explainBatch(compiler, context, sql);
                     for (String operation : (String[]) chain[1]) {
                         Assert.assertEquals(plan, 1, countPlanLines(plan, operation, 4));
                     }
                     Assert.assertEquals(plan, 1, countPlanLines(plan, "Ordered Gather", 1));
-                    assertParallelMatchesLegacy(compiler, context, sql);
-                    assertParallelMatchesLegacy(compiler, context, sql + " LIMIT 9");
-                    assertParallelMatchesLegacy(compiler, context, sql + " LIMIT -9");
+                    if (ci == 6) {
+                        assertParallelBatchOrdered(compiler, context, sql, pools[ci]);
+                        assertParallelBatchOrdered(compiler, context, sql + " LIMIT 9", e6First9);
+                        assertParallelBatchOrdered(compiler, context, sql + " LIMIT -9", e6Last9);
+                    } else {
+                        assertParallelBatchUnordered(compiler, context, sql, pools[ci]);
+                        assertParallelBatchLimited(compiler, context, sql + " LIMIT 9", pools[ci], 9);
+                        assertParallelBatchLimited(compiler, context, sql + " LIMIT -9", pools[ci], 9);
+                    }
                 }
             } finally {
                 context.restoreToDefaultPageFrameSizes();
@@ -3784,17 +5991,100 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                     {"SELECT t.id, u.v, s.v, w.c FROM t JOIN u ON t.k = u.k LT JOIN ((SELECT * FROM (s UNION ALL s) ORDER BY ts) TIMESTAMP(ts)) s"
                             + " ON (j) TOLERANCE 1m LEFT JOIN w ON s.j = w.j", "Lt Join", "4", "Hash Left Join"}
             };
+            final TableData sData = TableData.read(engine, "s");
+            final int sJ = sData.col("j");
+            final int sV = sData.col("v");
+            final int sTsCol = sData.col("ts");
+            final long[] sAllTs = new long[sData.rowCount];
+            final Object[] sAllKeys = new Object[sData.rowCount];
+            final long[] sAllV = new long[sData.rowCount];
+            final LongList sEvenTsList = new LongList();
+            final LongList sEvenVList = new LongList();
+            for (int r = 0; r < sData.rowCount; r++) {
+                final long ts = sData.getLong(r, sTsCol);
+                final int j = sData.getInt(r, sJ);
+                final long v = sData.getLong(r, sV);
+                sAllTs[r] = ts;
+                sAllKeys[r] = j;
+                sAllV[r] = v;
+                if (v % 2 == 0) {
+                    sEvenTsList.add(ts);
+                    sEvenVList.add(v);
+                }
+            }
+            final long t0 = parseMicros("2024-01-01T00:00:00.000000Z");
+            final long[] tAllTs = new long[3_000];
+            final Object[] tAllKeys = new Object[3_000];
+            final IntList tFiltIds = new IntList();
+            final LongList tFiltTsList = new LongList();
+            for (int tid = 1; tid <= 3_000; tid++) {
+                final long ts = t0 + (tid - 1L) * 30_000_000L;
+                tAllTs[tid - 1] = ts;
+                tAllKeys[tid - 1] = tid % 4;
+                if (tid % 3 != 0) {
+                    tFiltIds.add(tid);
+                    tFiltTsList.add(ts);
+                }
+            }
+            final long[] tFiltTs = new long[tFiltTsList.size()];
+            for (int i = 0; i < tFiltTs.length; i++) {
+                tFiltTs[i] = tFiltTsList.getQuick(i);
+            }
+            final long[] sEvenTs = new long[sEvenTsList.size()];
+            for (int i = 0; i < sEvenTs.length; i++) {
+                sEvenTs[i] = sEvenTsList.getQuick(i);
+            }
+            final StringBuilder exp0 = new StringBuilder("id\tv\tc\tv1\n");
+            for (int[] pair : spliceJoinPairs(tFiltTs, null, sEvenTs, null)) {
+                if (pair[0] < 0) {
+                    continue;
+                }
+                final int tid = tFiltIds.getQuick(pair[0]);
+                final int k = tid % 6;
+                final int j = tid % 4;
+                if (k < 5 && j != 0) {
+                    final int v1 = k == 0 ? 50 : k * 10;
+                    final String svStr = pair[1] >= 0 ? Long.toString(sEvenVList.getQuick(pair[1])) : "null";
+                    exp0.append(tid).append('\t').append(svStr).append('\t').append(j * 100).append('\t').append(v1).append('\n');
+                    exp0.append(tid).append('\t').append(svStr).append('\t').append(j * 100).append('\t').append(v1 + 50).append('\n');
+                }
+            }
+            final int[] asofMatch = asofJoinMatches(tAllTs, tAllKeys, sAllTs, sAllKeys, false, -1);
+            final int[] ltMatch = asofJoinMatches(tAllTs, tAllKeys, sAllTs, sAllKeys, true, 60_000_000L);
+            final StringBuilder exp1 = new StringBuilder("id\tv\tv1\tc\n");
+            final StringBuilder exp2 = new StringBuilder("id\tv\tv1\tc\n");
+            for (int tid = 1; tid <= 3_000; tid++) {
+                final int k = tid % 6;
+                if (k >= 5) {
+                    continue;
+                }
+                final int j = tid % 4;
+                final int v1 = k == 0 ? 50 : k * 10;
+                final int aIdx = asofMatch[tid - 1];
+                final String aSv = aIdx >= 0 ? Long.toString(sAllV[aIdx]) : "null";
+                final int lIdx = ltMatch[tid - 1];
+                final String lSv = lIdx >= 0 ? Long.toString(sAllV[lIdx]) : "null";
+                final String lWc = lIdx >= 0 && j != 0 ? Integer.toString(j * 100) : "null";
+                for (int uv : new int[]{v1, v1 + 50}) {
+                    if (j != 0) {
+                        exp1.append(tid).append('\t').append(uv).append('\t').append(aSv).append('\t').append(j * 100).append('\n');
+                    }
+                    exp2.append(tid).append('\t').append(uv).append('\t').append(lSv).append('\t').append(lWc).append('\n');
+                }
+            }
+            final String[] pools = {exp0.toString(), exp1.toString(), exp2.toString()};
             context.changePageFrameSizes(128, 128);
             try {
-                for (String[] chain : chains) {
+                for (int ci = 0; ci < chains.length; ci++) {
+                    final String[] chain = chains[ci];
                     final String sql = chain[0];
                     final String plan = explainBatch(compiler, context, sql);
                     Assert.assertEquals(plan, 1, countPlanLines(plan, chain[1], Integer.parseInt(chain[2])));
                     Assert.assertEquals(plan, chain[3].equals("Hash Join") ? 2 : 1, countPlanLines(plan, "Hash Join", 4));
                     Assert.assertEquals(plan, 1, countPlanLines(plan, chain[3], 4) - (chain[3].equals("Hash Join") ? 1 : 0));
-                    assertParallelMatchesLegacy(compiler, context, sql);
-                    assertParallelMatchesLegacy(compiler, context, sql + " LIMIT 11");
-                    assertParallelMatchesLegacy(compiler, context, sql + " LIMIT -11");
+                    assertParallelBatchUnordered(compiler, context, sql, pools[ci]);
+                    assertParallelBatchLimited(compiler, context, sql + " LIMIT 11", pools[ci], 11);
+                    assertParallelBatchLimited(compiler, context, sql + " LIMIT -11", pools[ci], 11);
                 }
             } finally {
                 context.restoreToDefaultPageFrameSizes();
@@ -3813,30 +6103,83 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
             execute("ALTER TABLE u ADD COLUMN d DOUBLE");
             execute("INSERT INTO t VALUES (13, 1, '2024-01-04T01:00:00', 'x', 'v13'), (14, 2, '2024-01-04T02:00:00', NULL, 'v14'), (15, 3, '2024-01-04T03:00:00', 'y', NULL)");
             execute("INSERT INTO u VALUES (7, '2024-01-04T01:00:00', 'y', 1.5), (8, '2024-01-04T02:00:00', 'x', NULL)");
-            final String[] perProbeRow = {
-                    "SELECT t.id, u.k, u.d, t.v FROM t JOIN u ON t.k = u.k",
-                    "SELECT t.id, u.k, u.d, t.v FROM t LEFT JOIN u ON t.s = u.s",
-                    "SELECT t.id, u.k, u.d FROM t LEFT JOIN u ON t.k = u.k AND u.d > 1"
-            };
-            final String[] unordered = {
-                    "SELECT t.id, u.k, u.d, t.v FROM t RIGHT JOIN u ON t.s = u.s",
-                    "SELECT t.id, u.k, u.d, t.v FROM t FULL JOIN u ON t.s = u.s AND t.v IS NOT NULL"
-            };
-            for (String sql : perProbeRow) {
-                assertJoinMatchesLegacy(sql);
+            final TableData t = TableData.read(engine, "t");
+            final TableData u = TableData.read(engine, "u");
+            final int tId = t.col("id"), tK = t.col("k"), tS = t.col("s"), tV = t.col("v");
+            final int uK = u.col("k"), uS = u.col("s"), uD = u.col("d");
+            final StringBuilder p0 = new StringBuilder("id\tk\td\tv\n");
+            final StringBuilder p1 = new StringBuilder("id\tk\td\tv\n");
+            final StringBuilder p2 = new StringBuilder("id\tk\td\n");
+            final StringBuilder u0 = new StringBuilder("id\tk\td\tv\n");
+            final StringBuilder u1 = new StringBuilder("id\tk\td\tv\n");
+            final boolean[] uMatchedRight = new boolean[u.rowCount];
+            final boolean[] uMatchedFull = new boolean[u.rowCount];
+            for (int ti = 0; ti < t.rowCount; ti++) {
+                boolean mS = false, mKd = false, mFull = false;
+                for (int ui = 0; ui < u.rowCount; ui++) {
+                    if (t.getInt(ti, tK) == u.getInt(ui, uK)) {
+                        p0.append(t.printed[ti][tId]).append('\t').append(u.printed[ui][uK]).append('\t')
+                                .append(u.printed[ui][uD]).append('\t').append(t.printed[ti][tV]).append('\n');
+                        if (!u.isNull[ui][uD] && u.getDouble(ui, uD) > 1.0) {
+                            p2.append(t.printed[ti][tId]).append('\t').append(u.printed[ui][uK]).append('\t').append(u.printed[ui][uD]).append('\n');
+                            mKd = true;
+                        }
+                    }
+                    if (Objects.equals(t.joinKey(ti, tS), u.joinKey(ui, uS))) {
+                        final String row = t.printed[ti][tId] + "\t" + u.printed[ui][uK] + "\t" + u.printed[ui][uD] + "\t" + t.printed[ti][tV] + "\n";
+                        p1.append(row);
+                        u0.append(row);
+                        mS = true;
+                        uMatchedRight[ui] = true;
+                        if (!t.isNull[ti][tV]) {
+                            u1.append(row);
+                            mFull = true;
+                            uMatchedFull[ui] = true;
+                        }
+                    }
+                }
+                if (!mS) {
+                    p1.append(t.printed[ti][tId]).append("\tnull\tnull\t").append(t.printed[ti][tV]).append('\n');
+                }
+                if (!mKd) {
+                    p2.append(t.printed[ti][tId]).append("\tnull\tnull\n");
+                }
+                if (!mFull) {
+                    u1.append(t.printed[ti][tId]).append("\tnull\tnull\t").append(t.printed[ti][tV]).append('\n');
+                }
             }
-            for (String sql : unordered) {
-                assertBatchMatchesLegacyUnordered(sql);
+            for (int ui = 0; ui < u.rowCount; ui++) {
+                if (!uMatchedRight[ui]) {
+                    u0.append("null\t").append(u.printed[ui][uK]).append('\t').append(u.printed[ui][uD]).append("\t\n");
+                }
+                if (!uMatchedFull[ui]) {
+                    u1.append("null\t").append(u.printed[ui][uK]).append('\t').append(u.printed[ui][uD]).append("\t\n");
+                }
+            }
+            final String[][] perProbeRow = {
+                    {"SELECT t.id, u.k, u.d, t.v FROM t JOIN u ON t.k = u.k", p0.toString()},
+                    {"SELECT t.id, u.k, u.d, t.v FROM t LEFT JOIN u ON t.s = u.s", p1.toString()},
+                    {"SELECT t.id, u.k, u.d FROM t LEFT JOIN u ON t.k = u.k AND u.d > 1", p2.toString()}
+            };
+            final String[][] unordered = {
+                    {"SELECT t.id, u.k, u.d, t.v FROM t RIGHT JOIN u ON t.s = u.s", u0.toString()},
+                    {"SELECT t.id, u.k, u.d, t.v FROM t FULL JOIN u ON t.s = u.s AND t.v IS NOT NULL", u1.toString()}
+            };
+            for (String[] q : perProbeRow) {
+                assertBatchJoinUnordered(q[0], q[1], null);
+            }
+            for (String[] q : unordered) {
+                assertBatchUnordered(q[0], q[1]);
             }
             execute("ALTER TABLE t CONVERT PARTITION TO PARQUET LIST '2024-01-01', '2024-01-02'");
             execute("ALTER TABLE u CONVERT PARTITION TO PARQUET LIST '2024-01-01', '2024-01-02', '2024-01-03'");
-            assertParquetPartitions("t", 2);
-            assertParquetPartitions("u", 3);
-            for (String sql : perProbeRow) {
-                assertJoinMatchesLegacy(sql);
+            assertBatch("SELECT count() FROM table_partitions('t') WHERE isParquet", "count\n2\n", null);
+            assertBatch("SELECT count() FROM table_partitions('u') WHERE isParquet", "count\n3\n", null);
+            for (String[] q : perProbeRow) {
+                assertBatchJoinUnordered(q[0], q[1], null);
             }
-            for (String sql : unordered) {
-                assertBatchMatchesLegacyUnordered(sql);
+            for (String[] q : unordered) {
+                assertBatchUnordered(q[0], q[1]);
             }
             // NULL keys match each other: 13 rows of t times 6 rows of u
             assertBatch("SELECT count() FROM t JOIN u ON t.s = u.s", "count\n80\n", null);
@@ -3867,25 +6210,106 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
             execute("CREATE TABLE t AS (SELECT x::int id, (x % 3)::int a, timestamp_sequence('2024-01-01', 3_600_000_000) ts FROM long_sequence(40)) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE u AS (SELECT (x * 10)::int v, (x % 5)::int b FROM long_sequence(70))");
             execute("CREATE TABLE e (v INT, b INT)");
+            final long t0 = parseMicros("2024-01-01T00:00:00.000000Z");
+            final StringBuilder cross = new StringBuilder("id\tv\n");
+            final StringBuilder crossTs = new StringBuilder("id\tv\tts\n");
+            final StringBuilder crossFilt = new StringBuilder("id\tv\n");
+            final StringBuilder innerDiv20 = new StringBuilder("id\tv\n");
+            final StringBuilder leftEq = new StringBuilder("id\tv\n");
+            final StringBuilder leftDiv10 = new StringBuilder("id\tv\n");
+            final StringBuilder fullEq = new StringBuilder("id\tv\n");
+            final StringBuilder fullDiv10 = new StringBuilder("id\tv\n");
+            final StringBuilder leftEmpty = new StringBuilder("id\tv\n");
+            final boolean[] uMatchedEq = new boolean[70];
+            final boolean[] uMatchedDiv10 = new boolean[70];
+            for (int id = 1; id <= 40; id++) {
+                final int a = id % 3;
+                final String tsStr = formatTimestamp(t0 + (id - 1L) * 3_600_000_000L);
+                boolean mEq = false, mDiv10 = false;
+                for (int ux = 1; ux <= 70; ux++) {
+                    final int v = ux * 10;
+                    final int b = ux % 5;
+                    cross.append(id).append('\t').append(v).append('\n');
+                    crossTs.append(id).append('\t').append(v).append('\t').append(tsStr).append('\n');
+                    if (a + b > 4) {
+                        crossFilt.append(id).append('\t').append(v).append('\n');
+                    }
+                    if (id > v / 20) {
+                        innerDiv20.append(id).append('\t').append(v).append('\n');
+                    }
+                    if (id * 10 == v + 300) {
+                        leftEq.append(id).append('\t').append(v).append('\n');
+                        fullEq.append(id).append('\t').append(v).append('\n');
+                        mEq = true;
+                        uMatchedEq[ux - 1] = true;
+                    }
+                    if (id > v / 10) {
+                        leftDiv10.append(id).append('\t').append(v).append('\n');
+                        fullDiv10.append(id).append('\t').append(v).append('\n');
+                        mDiv10 = true;
+                        uMatchedDiv10[ux - 1] = true;
+                    }
+                }
+                if (!mEq) {
+                    leftEq.append(id).append("\tnull\n");
+                    fullEq.append(id).append("\tnull\n");
+                }
+                if (!mDiv10) {
+                    leftDiv10.append(id).append("\tnull\n");
+                    fullDiv10.append(id).append("\tnull\n");
+                }
+                leftEmpty.append(id).append("\tnull\n");
+            }
+            for (int ux = 1; ux <= 70; ux++) {
+                final int v = ux * 10;
+                if (!uMatchedEq[ux - 1]) {
+                    fullEq.append("null\t").append(v).append('\n');
+                }
+                if (!uMatchedDiv10[ux - 1]) {
+                    fullDiv10.append("null\t").append(v).append('\n');
+                }
+            }
+            final StringBuilder rightDiv10 = new StringBuilder("id\tv\n");
+            final StringBuilder rightEq = new StringBuilder("id\tv\n");
+            for (int ux = 1; ux <= 70; ux++) {
+                final int v = ux * 10;
+                boolean mDiv10 = false, mEq = false;
+                for (int id = 1; id <= 40; id++) {
+                    if (id > v / 10) {
+                        rightDiv10.append(id).append('\t').append(v).append('\n');
+                        mDiv10 = true;
+                    }
+                    if (id * 10 == v + 300) {
+                        rightEq.append(id).append('\t').append(v).append('\n');
+                        mEq = true;
+                    }
+                }
+                if (!mDiv10) {
+                    rightDiv10.append("null\t").append(v).append('\n');
+                }
+                if (!mEq) {
+                    rightEq.append("null\t").append(v).append('\n');
+                }
+            }
             // master order, and the slave rows of each master row in slave order
-            assertJoinMatchesLegacy("SELECT t.id, u.v FROM t CROSS JOIN u");
-            assertJoinMatchesLegacy("SELECT t.id, u.v, t.ts FROM t CROSS JOIN u");
-            assertJoinMatchesLegacy("SELECT t.id, u.v FROM t CROSS JOIN u WHERE t.a + u.b > 4");
-            assertJoinMatchesLegacy("SELECT t.id, u.v FROM t JOIN u ON t.id > u.v / 20");
-            assertJoinMatchesLegacy("SELECT t.id, u.v FROM t LEFT JOIN u ON t.id * 10 = u.v + 300");
-            assertJoinMatchesLegacy("SELECT t.id, u.v FROM t LEFT JOIN u ON t.id > u.v / 10");
+            assertBatch("SELECT t.id, u.v FROM t CROSS JOIN u", cross.toString(), null);
+            assertBatch("SELECT t.id, u.v, t.ts FROM t CROSS JOIN u", crossTs.toString(), "ts");
+            assertBatch("SELECT t.id, u.v FROM t CROSS JOIN u WHERE t.a + u.b > 4", crossFilt.toString(), null);
+            assertBatch("SELECT t.id, u.v FROM t JOIN u ON t.id > u.v / 20", innerDiv20.toString(), null);
+            assertBatch("SELECT t.id, u.v FROM t LEFT JOIN u ON t.id * 10 = u.v + 300", leftEq.toString(), null);
+            assertBatch("SELECT t.id, u.v FROM t LEFT JOIN u ON t.id > u.v / 10", leftDiv10.toString(), null);
             // the slave rows in slave order, and the master rows of each slave row in master order
-            assertJoinMatchesLegacy("SELECT t.id, u.v FROM t RIGHT JOIN u ON t.id > u.v / 10");
-            assertJoinMatchesLegacy("SELECT t.id, u.v FROM t RIGHT JOIN u ON t.id * 10 = u.v + 300");
+            assertBatch("SELECT t.id, u.v FROM t RIGHT JOIN u ON t.id > u.v / 10", rightDiv10.toString(), null);
+            assertBatch("SELECT t.id, u.v FROM t RIGHT JOIN u ON t.id * 10 = u.v + 300", rightEq.toString(), null);
             // unmatched slave rows follow in slave order
-            assertJoinMatchesLegacy("SELECT t.id, u.v FROM t FULL JOIN u ON t.id * 10 = u.v + 300");
-            assertJoinMatchesLegacy("SELECT t.id, u.v FROM t FULL JOIN u ON t.id > u.v / 10");
-            assertJoinMatchesLegacy("SELECT t.id, e.v FROM t CROSS JOIN e");
-            assertJoinMatchesLegacy("SELECT t.id, e.v FROM t LEFT JOIN e ON t.id < e.v");
-            assertJoinMatchesLegacy("SELECT t.id, e.v FROM t RIGHT JOIN e ON t.id < e.v");
-            assertJoinMatchesLegacy("SELECT t.id, e.v FROM t FULL JOIN e ON t.id < e.v");
-            assertJoinMatchesLegacy("SELECT t.id, e.v FROM e FULL JOIN t ON t.id < e.v");
-            assertJoinMatchesLegacy("SELECT e.v, t.id FROM e CROSS JOIN t");
+            assertBatch("SELECT t.id, u.v FROM t FULL JOIN u ON t.id * 10 = u.v + 300", fullEq.toString(), null);
+            assertBatch("SELECT t.id, u.v FROM t FULL JOIN u ON t.id > u.v / 10", fullDiv10.toString(), null);
+            assertBatch("SELECT t.id, e.v FROM t CROSS JOIN e", "id\tv\n", null);
+            assertBatch("SELECT t.id, e.v FROM t LEFT JOIN e ON t.id < e.v", leftEmpty.toString(), null);
+            assertBatch("SELECT t.id, e.v FROM t RIGHT JOIN e ON t.id < e.v", "id\tv\n", null);
+            assertBatch("SELECT t.id, e.v FROM t FULL JOIN e ON t.id < e.v", leftEmpty.toString(), null);
+            assertBatch("SELECT t.id, e.v FROM e FULL JOIN t ON t.id < e.v", leftEmpty.toString(), null);
+            assertBatch("SELECT e.v, t.id FROM e CROSS JOIN t", "v\tid\n", null);
             assertBatch("SELECT count() FROM t CROSS JOIN u", "count\n2800\n", null);
         });
     }
@@ -4045,28 +6469,86 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
             execute("CREATE TABLE t AS (SELECT x::int id, (x % 3)::int k, timestamp_sequence('2024-01-01', 1_000_000) ts FROM long_sequence(4)) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE u AS (SELECT x::int v, (x % 2)::int k, (x * 3)::int v3, (x * 50)::int v50, timestamp_sequence('2024-01-01', 10_000_000) ts FROM long_sequence(5_000)) TIMESTAMP(ts) PARTITION BY HOUR");
             execute("CREATE TABLE w AS (SELECT x id, x::int k, rnd_varchar(1, 10, 1) s, timestamp_sequence('2024-01-01', 1_000_000) ts FROM long_sequence(100_000)) TIMESTAMP(ts) PARTITION BY HOUR");
-            final String[] perProbeRow = {
+            final TableData wData = TableData.read(engine, "w");
+            final int wS = wData.col("s");
+            final StringBuilder p0 = new StringBuilder("id\tv\n");
+            final StringBuilder p1 = new StringBuilder("id\tv\n");
+            final StringBuilder p2 = new StringBuilder("id\tv\n");
+            final StringBuilder innerTu = new StringBuilder("id\tv\n");
+            for (int tid = 1; tid <= 4; tid++) {
+                final int k = tid % 3;
+                if (k == 2) {
+                    p0.append(tid).append("\tnull\n");
+                    p1.append(tid).append("\tnull\n");
+                    p2.append(tid).append("\tnull\n");
+                } else {
+                    for (int v = k == 0 ? 2 : 1; v <= 5_000; v += 2) {
+                        p0.append(tid).append('\t').append(v).append('\n');
+                        innerTu.append(tid).append('\t').append(v).append('\n');
+                        if (v % 7 != 0) {
+                            p1.append(tid).append('\t').append(v).append('\n');
+                        }
+                        if (v > 4_998) {
+                            p2.append(tid).append('\t').append(v).append('\n');
+                        }
+                    }
+                }
+            }
+            final StringBuilder p3 = new StringBuilder("id\tv\ts\n");
+            for (int id = 1; id <= 5_000; id++) {
+                p3.append(id).append('\t').append(id).append('\t').append(wData.printed[id - 1][wS]).append('\n');
+            }
+            final StringBuilder p4 = new StringBuilder("id\tv\n");
+            final StringBuilder fullUw = new StringBuilder("v\tid\n");
+            for (int id = 1; id <= 100_000; id++) {
+                if (id % 3 == 0 && id / 3 <= 5_000) {
+                    p4.append(id).append('\t').append(id / 3).append('\n');
+                } else {
+                    p4.append(id).append("\tnull\n");
+                }
+                if (id % 50 == 0) {
+                    fullUw.append(id / 50).append('\t').append(id).append('\n');
+                } else {
+                    fullUw.append("null\t").append(id).append('\n');
+                }
+            }
+            for (int v = 2_001; v <= 5_000; v++) {
+                fullUw.append(v).append("\tnull\n");
+            }
+            final StringBuilder rightTu = new StringBuilder("id\tv\n");
+            for (int v = 1; v <= 5_000; v++) {
+                if (v % 2 == 1) {
+                    if (v % 4 != 1) {
+                        rightTu.append("1\t").append(v).append('\n');
+                    }
+                    rightTu.append("4\t").append(v).append('\n');
+                } else {
+                    rightTu.append("3\t").append(v).append('\n');
+                }
+            }
+            final String[][] perProbeRow = {
                     // each probe row matches 2,500 rows, so its matches span output batches
-                    "SELECT t.id, u.v FROM t LEFT JOIN u ON t.k = u.k",
-                    "SELECT t.id, u.v FROM t LEFT JOIN u ON t.k = u.k AND u.v % 7 <> 0",
-                    "SELECT t.id, u.v FROM t LEFT JOIN u ON t.k = u.k AND u.v > 4_998",
+                    {"SELECT t.id, u.v FROM t LEFT JOIN u ON t.k = u.k", p0.toString()},
+                    {"SELECT t.id, u.v FROM t LEFT JOIN u ON t.k = u.k AND u.v % 7 <> 0", p1.toString()},
+                    {"SELECT t.id, u.v FROM t LEFT JOIN u ON t.k = u.k AND u.v > 4_998", p2.toString()},
                     // the map grows to 100,000 keys
-                    "SELECT w.id, u.v, w.s FROM w JOIN u ON w.k = u.v",
-                    "SELECT w.id, u.v FROM w LEFT JOIN u ON w.k = u.v3"
+                    {"SELECT w.id, u.v, w.s FROM w JOIN u ON w.k = u.v", p3.toString()},
+                    {"SELECT w.id, u.v FROM w LEFT JOIN u ON w.k = u.v3", p4.toString()}
             };
-            for (String sql : perProbeRow) {
-                assertJoinMatchesLegacy(sql);
+            final String fullUwStr = fullUw.toString();
+            for (String[] q : perProbeRow) {
+                assertBatchJoinUnordered(q[0], q[1], null);
             }
             // the plan hashes the smaller master, whose rows each slave row matches
-            assertJoinMatchesLegacy("SELECT t.id, u.v FROM t JOIN u ON t.k = u.k");
-            assertBatchMatchesLegacyUnordered("SELECT t.id, u.v FROM t RIGHT JOIN u ON t.k = u.k AND t.id <> u.v % 4");
-            assertBatchMatchesLegacyUnordered("SELECT u.v, w.id FROM u FULL JOIN w ON u.v50 = w.k");
+            assertBatchJoinUnordered("SELECT t.id, u.v FROM t JOIN u ON t.k = u.k", innerTu.toString(), null);
+            assertBatchUnordered("SELECT t.id, u.v FROM t RIGHT JOIN u ON t.k = u.k AND t.id <> u.v % 4", rightTu.toString());
+            assertBatchUnordered("SELECT u.v, w.id FROM u FULL JOIN w ON u.v50 = w.k", fullUwStr);
             sqlExecutionContext.changePageFrameSizes(100, 1_000);
             try {
-                for (String sql : perProbeRow) {
-                    assertJoinMatchesLegacy(sql);
+                for (String[] q : perProbeRow) {
+                    assertBatchJoinUnordered(q[0], q[1], null);
                 }
-                assertBatchMatchesLegacyUnordered("SELECT u.v, w.id FROM u FULL JOIN w ON u.v50 = w.k");
+                assertBatchUnordered("SELECT u.v, w.id FROM u FULL JOIN w ON u.v50 = w.k", fullUwStr);
             } finally {
                 sqlExecutionContext.restoreToDefaultPageFrameSizes();
             }
@@ -4075,7 +6557,12 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
             // the matches of the first probe row fill an output batch, and the next probe row is NULL-extended
             execute("CREATE TABLE f AS (SELECT x::int id, CASE WHEN x = 1 THEN 0 ELSE 7 END k, timestamp_sequence('2024-01-01', 1_000_000) ts FROM long_sequence(3)) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE g AS (SELECT x::int v, 0 k FROM long_sequence(2_048))");
-            assertJoinMatchesLegacy("SELECT f.id, g.v FROM f LEFT JOIN g ON f.k = g.k");
+            final StringBuilder fgExp = new StringBuilder("id\tv\n");
+            for (int v = 1; v <= 2_048; v++) {
+                fgExp.append("1\t").append(v).append('\n');
+            }
+            fgExp.append("2\tnull\n3\tnull\n");
+            assertBatchJoinUnordered("SELECT f.id, g.v FROM f LEFT JOIN g ON f.k = g.k", fgExp.toString(), null);
             assertBatch("SELECT f.id, g.v FROM f LEFT JOIN g ON f.k = g.k LIMIT -2", "id\tv\n2\tnull\n3\tnull\n", null);
         });
     }
@@ -4100,9 +6587,78 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                 for (int[] rows : new int[][]{{5_000, 300}, {300, 5_000}}) {
                     engine.execute("CREATE TABLE a AS (SELECT x, x * 7_919 % 1_000 k FROM long_sequence(" + rows[0] + "))", context);
                     engine.execute("CREATE TABLE b AS (SELECT x y, x * 31 % 997 k FROM long_sequence(" + rows[1] + "))", context);
-                    for (String join : joins) {
-                        final String sql = "SELECT x, y, (r).oid n, (r).relnamespace m FROM " + join + " ORDER BY x, y, n, m";
-                        TestUtils.assertEquals(sql, printRows(compiler, context, sql, QueryEngine.LEGACY), printRows(compiler, context, sql, QueryEngine.BATCH));
+                    final String[] pgLines = printRows(compiler, context, "SELECT oid, relnamespace FROM pg_catalog.pg_class()", QueryEngine.BATCH).split("\n");
+                    final int pgCount = pgLines.length - 1;
+                    final int[] pgOid = new int[pgCount];
+                    final int[] pgNs = new int[pgCount];
+                    for (int i = 0; i < pgCount; i++) {
+                        final String[] parts = pgLines[i + 1].split("\t");
+                        pgOid[i] = Integer.parseInt(parts[0]);
+                        pgNs[i] = Integer.parseInt(parts[1]);
+                    }
+                    final Map<Long, LongList> bByK = new HashMap<>();
+                    for (long y = 1; y <= rows[1]; y++) {
+                        bByK.computeIfAbsent((y * 31L) % 997L, _ -> new LongList()).add(y);
+                    }
+                    for (int ji = 0; ji < joins.length; ji++) {
+                        final List<long[]> out = new ArrayList<>();
+                        for (long x = 1; x <= rows[0]; x++) {
+                            final long ak = (x * 7_919L) % 1_000L;
+                            for (int pi = 0; pi < pgCount; pi++) {
+                                final int oid = pgOid[pi];
+                                final int ns = pgNs[pi];
+                                if (ji == 0 || ji == 1) {
+                                    final LongList ys = bByK.get(ak);
+                                    if (ys != null) {
+                                        for (int k = 0, kn = ys.size(); k < kn; k++) {
+                                            out.add(new long[]{x, ys.getQuick(k), oid, ns});
+                                        }
+                                    }
+                                } else if (ji == 2) {
+                                    for (long y = 1; y <= Math.min(3, rows[1]); y++) {
+                                        out.add(new long[]{x, y, oid, ns});
+                                    }
+                                } else if (ji == 3) {
+                                    final LongList ys = bByK.get((long) oid);
+                                    if (ys != null) {
+                                        for (int k = 0, kn = ys.size(); k < kn; k++) {
+                                            out.add(new long[]{x, ys.getQuick(k), oid, ns});
+                                        }
+                                    }
+                                } else {
+                                    final LongList ys = bByK.get(ak);
+                                    boolean matched = false;
+                                    if (ys != null) {
+                                        for (int k = 0, kn = ys.size(); k < kn; k++) {
+                                            final long y = ys.getQuick(k);
+                                            if (oid % 7 < y % 5) {
+                                                out.add(new long[]{x, y, oid, ns});
+                                                matched = true;
+                                            }
+                                        }
+                                    }
+                                    if (ji == 6 && !matched) {
+                                        out.add(new long[]{x, Numbers.LONG_NULL, oid, ns});
+                                    }
+                                }
+                            }
+                        }
+                        out.sort((r1, r2) -> {
+                            int cmp = Long.compare(r1[0], r2[0]);
+                            if (cmp != 0) return cmp;
+                            cmp = Long.compare(r1[1], r2[1]);
+                            if (cmp != 0) return cmp;
+                            cmp = Long.compare(r1[2], r2[2]);
+                            return cmp != 0 ? cmp : Long.compare(r1[3], r2[3]);
+                        });
+                        final StringBuilder expected = new StringBuilder("x\ty\tn\tm\n");
+                        for (long[] r : out) {
+                            expected.append(r[0]).append('\t')
+                                    .append(r[1] == Numbers.LONG_NULL ? "null" : Long.toString(r[1])).append('\t')
+                                    .append(r[2]).append('\t').append(r[3]).append('\n');
+                        }
+                        final String sql = "SELECT x, y, (r).oid n, (r).relnamespace m FROM " + joins[ji] + " ORDER BY x, y, n, m";
+                        TestUtils.assertEquals(sql, expected, printRows(compiler, context, sql, QueryEngine.BATCH));
                     }
                     engine.execute("DROP TABLE a", context);
                     engine.execute("DROP TABLE b", context);
@@ -4120,22 +6676,114 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                         SELECT *, a_symbol::string s_str, a_symbol::varchar s_vc, a_string::varchar str_vc, ts::timestamp_ns ts_ns
                         FROM all_types WHERE a_int % 3 = 0
                     )""");
+            final TableData a = TableData.read(engine, "all_types");
+            final TableData b = TableData.read(engine, "b");
+            final int aTs = a.col("ts"), bTs = b.col("ts");
             for (String column : SORT_KEY_COLUMNS) {
-                assertJoinMatchesLegacy("SELECT a.ts, b.ts FROM all_types a JOIN b ON a." + column + " = b." + column);
-                assertJoinMatchesLegacy("SELECT a.ts, b.ts, b." + column + " FROM all_types a LEFT JOIN b ON a." + column + " = b." + column);
+                final int ca = a.col(column), cb = b.col(column);
+                final Map<Object, IntList> bIdx = new HashMap<>();
+                for (int r = 0; r < b.rowCount; r++) {
+                    bIdx.computeIfAbsent(b.joinKey(r, cb), _ -> new IntList()).add(r);
+                }
+                final String bNull = TableData.nullPrinted(b.colTypes[cb]);
+                final StringBuilder inner = new StringBuilder("ts\tts1\n");
+                final StringBuilder left = new StringBuilder("ts\tts1\t").append(column).append('\n');
+                for (int ra = 0; ra < a.rowCount; ra++) {
+                    final IntList list = bIdx.get(a.joinKey(ra, ca));
+                    if (list != null) {
+                        for (int i = 0, n = list.size(); i < n; i++) {
+                            final int rb = list.getQuick(i);
+                            inner.append(a.printed[ra][aTs]).append('\t').append(b.printed[rb][bTs]).append('\n');
+                            left.append(a.printed[ra][aTs]).append('\t').append(b.printed[rb][bTs]).append('\t').append(b.printed[rb][cb]).append('\n');
+                        }
+                    } else {
+                        left.append(a.printed[ra][aTs]).append("\t\t").append(bNull).append('\n');
+                    }
+                }
+                assertBatchJoinUnordered("SELECT a.ts, b.ts FROM all_types a JOIN b ON a." + column + " = b." + column, inner.toString(), null);
+                assertBatchJoinUnordered("SELECT a.ts, b.ts, b." + column + " FROM all_types a LEFT JOIN b ON a." + column + " = b." + column, left.toString(), "ts");
             }
             final String[][] mixed = {
                     {"a_symbol", "s_str"}, {"a_symbol", "s_vc"}, {"a_string", "str_vc"}, {"a_varchar", "str_vc"},
                     {"a_string", "s_str"}, {"ts", "ts_ns"}
             };
             for (String[] pair : mixed) {
-                assertJoinMatchesLegacy("SELECT a.ts, b.ts FROM all_types a JOIN b ON a." + pair[0] + " = b." + pair[1]);
+                final int ca = a.col(pair[0]), cb = b.col(pair[1]);
+                final boolean isTsMix = "ts".equals(pair[0]);
+                final Map<Object, IntList> bIdx = new HashMap<>();
+                for (int r = 0; r < b.rowCount; r++) {
+                    final Object k = isTsMix ? (b.isNull[r][cb] ? NULL_KEY : b.getLong(r, cb)) : b.joinKey(r, cb);
+                    bIdx.computeIfAbsent(k, _ -> new IntList()).add(r);
+                }
+                final StringBuilder ab = new StringBuilder("ts\tts1\n");
+                final StringBuilder ba = new StringBuilder("ts\tts1\n");
+                for (int ra = 0; ra < a.rowCount; ra++) {
+                    final Object k = isTsMix ? (a.isNull[ra][ca] ? NULL_KEY : a.getLong(ra, ca) * 1_000L) : a.joinKey(ra, ca);
+                    final IntList list = bIdx.get(k);
+                    if (list != null) {
+                        for (int i = 0, n = list.size(); i < n; i++) {
+                            final int rb = list.getQuick(i);
+                            ab.append(a.printed[ra][aTs]).append('\t').append(b.printed[rb][bTs]).append('\n');
+                            ba.append(b.printed[rb][bTs]).append('\t').append(a.printed[ra][aTs]).append('\n');
+                        }
+                    }
+                }
+                assertBatchJoinUnordered("SELECT a.ts, b.ts FROM all_types a JOIN b ON a." + pair[0] + " = b." + pair[1], ab.toString(), null);
                 // the plan hashes the smaller master
-                assertJoinMatchesLegacy("SELECT b.ts, a.ts FROM b JOIN all_types a ON a." + pair[0] + " = b." + pair[1]);
+                assertBatchJoinUnordered("SELECT b.ts, a.ts FROM b JOIN all_types a ON a." + pair[0] + " = b." + pair[1], ba.toString(), null);
             }
-            assertJoinMatchesLegacy("SELECT a.ts, b.ts FROM all_types a JOIN b ON a.a_int = b.a_int AND a.a_symbol = b.s_vc AND a.a_long256 = b.a_long256");
-            assertJoinMatchesLegacy("SELECT a.ts, b.ts FROM all_types a JOIN b ON a.a_decimal256 = b.a_decimal256 AND a.a_uuid = b.a_uuid");
-            assertBatchMatchesLegacyUnordered("SELECT a.ts, b.ts, b.a_ipv4 FROM all_types a FULL JOIN b ON a.a_ipv4 = b.a_ipv4 AND a.a_char = b.a_char");
+            final int aInt = a.col("a_int"), aSym = a.col("a_symbol"), aL256 = a.col("a_long256");
+            final int bInt = b.col("a_int"), bSvc = b.col("s_vc"), bL256 = b.col("a_long256");
+            final StringBuilder comp1 = new StringBuilder("ts\tts1\n");
+            for (int ra = 0; ra < a.rowCount; ra++) {
+                for (int rb = 0; rb < b.rowCount; rb++) {
+                    if (Objects.equals(a.joinKey(ra, aInt), b.joinKey(rb, bInt))
+                            && Objects.equals(a.joinKey(ra, aSym), b.joinKey(rb, bSvc))
+                            && Objects.equals(a.joinKey(ra, aL256), b.joinKey(rb, bL256))) {
+                        comp1.append(a.printed[ra][aTs]).append('\t').append(b.printed[rb][bTs]).append('\n');
+                    }
+                }
+            }
+            assertBatchJoinUnordered("SELECT a.ts, b.ts FROM all_types a JOIN b ON a.a_int = b.a_int AND a.a_symbol = b.s_vc AND a.a_long256 = b.a_long256",
+                    comp1.toString(), null);
+            final int aDec = a.col("a_decimal256"), aUuid = a.col("a_uuid");
+            final int bDec = b.col("a_decimal256"), bUuid = b.col("a_uuid");
+            final StringBuilder comp2 = new StringBuilder("ts\tts1\n");
+            for (int ra = 0; ra < a.rowCount; ra++) {
+                for (int rb = 0; rb < b.rowCount; rb++) {
+                    if (Objects.equals(a.joinKey(ra, aDec), b.joinKey(rb, bDec))
+                            && Objects.equals(a.joinKey(ra, aUuid), b.joinKey(rb, bUuid))) {
+                        comp2.append(a.printed[ra][aTs]).append('\t').append(b.printed[rb][bTs]).append('\n');
+                    }
+                }
+            }
+            assertBatchJoinUnordered("SELECT a.ts, b.ts FROM all_types a JOIN b ON a.a_decimal256 = b.a_decimal256 AND a.a_uuid = b.a_uuid",
+                    comp2.toString(), null);
+            final int aIp = a.col("a_ipv4"), aCh = a.col("a_char");
+            final int bIp = b.col("a_ipv4"), bCh = b.col("a_char");
+            final boolean[] bMatchedFull = new boolean[b.rowCount];
+            final StringBuilder comp3 = new StringBuilder("ts\tts1\ta_ipv4\n");
+            for (int ra = 0; ra < a.rowCount; ra++) {
+                boolean matched = false;
+                for (int rb = 0; rb < b.rowCount; rb++) {
+                    if (Objects.equals(a.joinKey(ra, aIp), b.joinKey(rb, bIp))
+                            && Objects.equals(a.joinKey(ra, aCh), b.joinKey(rb, bCh))) {
+                        comp3.append(a.printed[ra][aTs]).append('\t').append(b.printed[rb][bTs]).append('\t').append(b.printed[rb][bIp]).append('\n');
+                        matched = true;
+                        bMatchedFull[rb] = true;
+                    }
+                }
+                if (!matched) {
+                    comp3.append(a.printed[ra][aTs]).append("\t\t\n");
+                }
+            }
+            for (int rb = 0; rb < b.rowCount; rb++) {
+                if (!bMatchedFull[rb]) {
+                    comp3.append('\t').append(b.printed[rb][bTs]).append('\t').append(b.printed[rb][bIp]).append('\n');
+                }
+            }
+            assertBatchUnordered("SELECT a.ts, b.ts, b.a_ipv4 FROM all_types a FULL JOIN b ON a.a_ipv4 = b.a_ipv4 AND a.a_char = b.a_char",
+                    comp3.toString());
         });
     }
 
@@ -4153,18 +6801,83 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                         SELECT (x * 10)::int v, CASE WHEN x % 5 = 0 THEN NULL ELSE (x % 13)::int END k, rnd_varchar('a', 'ccc', NULL) s
                         FROM long_sequence(120)
                     )""");
-            assertJoinMatchesLegacy("SELECT t.id, u.v, t.s, u.s FROM t JOIN u ON t.k = u.k");
-            assertJoinMatchesLegacy("SELECT t.id, u.v, t.ts FROM t JOIN u ON t.k = u.k");
-            assertJoinMatchesLegacy("SELECT t.id, u.v, t.s, u.s FROM t LEFT JOIN u ON t.k = u.k");
-            assertJoinMatchesLegacy("SELECT t.id, u.v, t.ts FROM t LEFT JOIN u ON t.k = u.k");
-            assertJoinMatchesLegacy("SELECT t.id, u.v FROM t LEFT JOIN u ON t.k = u.k AND t.s = u.s");
-            assertJoinMatchesLegacy("SELECT u.v, t.id FROM u LEFT JOIN t ON t.k = u.k");
-            assertOuterJoinMatchesLegacy("SELECT t.id, u.v, t.s, u.s FROM t RIGHT JOIN u ON t.k = u.k", 0);
-            assertOuterJoinMatchesLegacy("SELECT t.id, u.v, t.s, u.s FROM t FULL JOIN u ON t.k = u.k", 0);
-            assertOuterJoinMatchesLegacy("SELECT t.id, u.v FROM t FULL JOIN u ON t.k = u.k AND t.s = u.s", 0);
-            assertOuterJoinMatchesLegacy("SELECT u.v, t.id FROM u RIGHT JOIN t ON t.k = u.k", 0);
+            final TableData t = TableData.read(engine, "t");
+            final TableData u = TableData.read(engine, "u");
+            final int tId = t.col("id"), tK = t.col("k"), tS = t.col("s"), tTs = t.col("ts");
+            final int uV = u.col("v"), uK = u.col("k"), uS = u.col("s");
+            final StringBuilder q1 = new StringBuilder("id\tv\ts\ts1\n");
+            final StringBuilder q2 = new StringBuilder("id\tv\tts\n");
+            final StringBuilder q3 = new StringBuilder("id\tv\ts\ts1\n");
+            final StringBuilder q4 = new StringBuilder("id\tv\tts\n");
+            final StringBuilder q5 = new StringBuilder("id\tv\n");
+            final StringBuilder q6 = new StringBuilder("v\tid\n");
+            final StringBuilder q7 = new StringBuilder("id\tv\ts\ts1\n");
+            final StringBuilder q8 = new StringBuilder("id\tv\ts\ts1\n");
+            final StringBuilder q9 = new StringBuilder("id\tv\n");
+            final StringBuilder q10 = new StringBuilder("v\tid\n");
+            final StringBuilder q11 = new StringBuilder("id\tv\n");
+            final boolean[] uMatchedK = new boolean[u.rowCount];
+            final boolean[] uMatchedKS = new boolean[u.rowCount];
+            for (int ti = 0; ti < t.rowCount; ti++) {
+                boolean mK = false, mKS = false;
+                for (int ui = 0; ui < u.rowCount; ui++) {
+                    if (t.getInt(ti, tK) == u.getInt(ui, uK)) {
+                        final String rowS = t.printed[ti][tId] + "\t" + u.printed[ui][uV] + "\t" + t.printed[ti][tS] + "\t" + u.printed[ui][uS] + "\n";
+                        final String rowTs = t.printed[ti][tId] + "\t" + u.printed[ui][uV] + "\t" + t.printed[ti][tTs] + "\n";
+                        q1.append(rowS);
+                        q2.append(rowTs);
+                        q3.append(rowS);
+                        q4.append(rowTs);
+                        q6.append(u.printed[ui][uV]).append('\t').append(t.printed[ti][tId]).append('\n');
+                        q7.append(rowS);
+                        q8.append(rowS);
+                        q10.append(u.printed[ui][uV]).append('\t').append(t.printed[ti][tId]).append('\n');
+                        mK = true;
+                        uMatchedK[ui] = true;
+                        if (!u.isNull[ui][uK] && u.getInt(ui, uK) < 9) {
+                            q11.append(t.printed[ti][tId]).append('\t').append(u.printed[ui][uV]).append('\n');
+                        }
+                        if (Objects.equals(t.joinKey(ti, tS), u.joinKey(ui, uS))) {
+                            q5.append(t.printed[ti][tId]).append('\t').append(u.printed[ui][uV]).append('\n');
+                            q9.append(t.printed[ti][tId]).append('\t').append(u.printed[ui][uV]).append('\n');
+                            mKS = true;
+                            uMatchedKS[ui] = true;
+                        }
+                    }
+                }
+                if (!mK) {
+                    q3.append(t.printed[ti][tId]).append("\tnull\t").append(t.printed[ti][tS]).append("\t\n");
+                    q4.append(t.printed[ti][tId]).append("\tnull\t").append(t.printed[ti][tTs]).append('\n');
+                    q8.append(t.printed[ti][tId]).append("\tnull\t").append(t.printed[ti][tS]).append("\t\n");
+                    q10.append("null\t").append(t.printed[ti][tId]).append('\n');
+                }
+                if (!mKS) {
+                    q5.append(t.printed[ti][tId]).append("\tnull\n");
+                    q9.append(t.printed[ti][tId]).append("\tnull\n");
+                }
+            }
+            for (int ui = 0; ui < u.rowCount; ui++) {
+                if (!uMatchedK[ui]) {
+                    q6.append(u.printed[ui][uV]).append("\tnull\n");
+                    q7.append("null\t").append(u.printed[ui][uV]).append("\t\t").append(u.printed[ui][uS]).append('\n');
+                    q8.append("null\t").append(u.printed[ui][uV]).append("\t\t").append(u.printed[ui][uS]).append('\n');
+                }
+                if (!uMatchedKS[ui]) {
+                    q9.append("null\t").append(u.printed[ui][uV]).append('\n');
+                }
+            }
+            assertBatchJoinUnordered("SELECT t.id, u.v, t.s, u.s FROM t JOIN u ON t.k = u.k", q1.toString(), null);
+            assertBatchJoinUnordered("SELECT t.id, u.v, t.ts FROM t JOIN u ON t.k = u.k", q2.toString(), null);
+            assertBatchJoinUnordered("SELECT t.id, u.v, t.s, u.s FROM t LEFT JOIN u ON t.k = u.k", q3.toString(), null);
+            assertBatchJoinUnordered("SELECT t.id, u.v, t.ts FROM t LEFT JOIN u ON t.k = u.k", q4.toString(), "ts");
+            assertBatchJoinUnordered("SELECT t.id, u.v FROM t LEFT JOIN u ON t.k = u.k AND t.s = u.s", q5.toString(), null);
+            assertBatchJoinUnordered("SELECT u.v, t.id FROM u LEFT JOIN t ON t.k = u.k", q6.toString(), null);
+            assertBatchJoinUnordered("SELECT t.id, u.v, t.s, u.s FROM t RIGHT JOIN u ON t.k = u.k", q7.toString(), null);
+            assertBatchJoinUnordered("SELECT t.id, u.v, t.s, u.s FROM t FULL JOIN u ON t.k = u.k", q8.toString(), null);
+            assertBatchJoinUnordered("SELECT t.id, u.v FROM t FULL JOIN u ON t.k = u.k AND t.s = u.s", q9.toString(), null);
+            assertBatchJoinUnordered("SELECT u.v, t.id FROM u RIGHT JOIN t ON t.k = u.k", q10.toString(), null);
             // every slave row matches, so the output is the probe output alone
-            assertJoinMatchesLegacy("SELECT t.id, u.v FROM t RIGHT JOIN (SELECT * FROM u WHERE k < 9) u ON t.k = u.k");
+            assertBatchJoinUnordered("SELECT t.id, u.v FROM t RIGHT JOIN (SELECT * FROM u WHERE k < 9) u ON t.k = u.k", q11.toString(), null);
             // NULL keys match each other, as they do in QuestDB's = and in legacy's join
             assertBatch("SELECT count() c FROM t JOIN u ON t.k = u.k WHERE t.k IS NULL", "c\n1200\n", null);
         });
@@ -4177,23 +6890,50 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
             execute("CREATE TABLE b AS (SELECT (x + 100)::int id, (x % 3)::int x, CASE WHEN x % 4 = 0 THEN NULL ELSE (x % 6)::int END k FROM long_sequence(14))");
             execute("CREATE TABLE c AS (SELECT (x + 200)::int id, CASE WHEN x = 7 THEN NULL ELSE (x % 6)::int END k FROM long_sequence(8))");
             execute("CREATE TABLE z (id INT, x INT, k INT, w INT)");
+            final int[][] aRows = new int[9][];
+            for (int x = 1; x <= 9; x++) {
+                aRows[x - 1] = new int[]{x, x % 4, x % 3 == 0 ? Numbers.INT_NULL : x % 5};
+            }
+            final int[][] bRows = new int[14][];
+            final List<int[]> bNonNullList = new ArrayList<>();
+            for (int x = 1; x <= 14; x++) {
+                final int k = x % 4 == 0 ? Numbers.INT_NULL : x % 6;
+                bRows[x - 1] = new int[]{x + 100, x % 3, k};
+                if (k != Numbers.INT_NULL) {
+                    bNonNullList.add(bRows[x - 1]);
+                }
+            }
+            final int[][] bNonNull = bNonNullList.toArray(new int[0][]);
+            final int[][] cRows = new int[8][];
+            for (int x = 1; x <= 8; x++) {
+                cRows[x - 1] = new int[]{x + 200, x == 7 ? Numbers.INT_NULL : x % 6};
+            }
+            final int[][] emptyRows = new int[0][];
             final String[] residuals = {"b.x > 1", "a.x > 1", "a.x > 1 AND b.x > 1", "b.x > a.x", "a.x > 1 OR a.id = 2", "b.x = 0 OR a.x = 3"};
             for (String kind : new String[]{"LEFT", "RIGHT", "FULL"}) {
-                for (String residual : residuals) {
-                    final String sql = "SELECT a.id, b.id, c.id FROM a " + kind + " JOIN b ON " + residual + " JOIN c ON a.w = c.k AND b.k = c.k";
-                    assertBatchMatchesLegacyUnordered(sql);
+                for (int ri = 0; ri < residuals.length; ri++) {
+                    final String sql = "SELECT a.id, b.id, c.id FROM a " + kind + " JOIN b ON " + residuals[ri] + " JOIN c ON a.w = c.k AND b.k = c.k";
+                    assertBatchUnordered(sql, outerResidualJoinC(aRows, bRows, cRows, kind, ri));
                     // no slave row, then no master row
-                    assertBatchMatchesLegacyUnordered(sql.replace(" JOIN b ON", " JOIN z b ON"));
-                    assertBatchMatchesLegacyUnordered(sql.replace(" JOIN b ON", " JOIN (SELECT * FROM b WHERE id < 0) b ON"));
+                    final String noB = outerResidualJoinC(aRows, emptyRows, cRows, kind, ri);
+                    assertBatchUnordered(sql.replace(" JOIN b ON", " JOIN z b ON"), noB);
+                    assertBatchUnordered(sql.replace(" JOIN b ON", " JOIN (SELECT * FROM b WHERE id < 0) b ON"), noB);
                     // no slave row has NULL keys, so a master row with NULL keys has partners only by the ON residual
-                    assertBatchMatchesLegacyUnordered(sql.replace(" JOIN b ON", " JOIN (SELECT * FROM b WHERE k IS NOT NULL) b ON"));
-                    assertBatchMatchesLegacyUnordered(sql.replace("FROM a ", "FROM z a "));
+                    assertBatchUnordered(sql.replace(" JOIN b ON", " JOIN (SELECT * FROM b WHERE k IS NOT NULL) b ON"),
+                            outerResidualJoinC(aRows, bNonNull, cRows, kind, ri));
+                    assertBatchUnordered(sql.replace("FROM a ", "FROM z a "), outerResidualJoinC(emptyRows, bRows, cRows, kind, ri));
                 }
             }
             // the master is smaller, so the FULL join hashes it at execution
             execute("INSERT INTO b SELECT (x + 300)::int, (x % 3)::int, (x % 6)::int FROM long_sequence(30)");
-            for (String residual : residuals) {
-                assertBatchMatchesLegacyUnordered("SELECT a.id, b.id, c.id FROM a FULL JOIN b ON " + residual + " JOIN c ON a.w = c.k AND b.k = c.k");
+            final int[][] bBig = new int[44][];
+            System.arraycopy(bRows, 0, bBig, 0, 14);
+            for (int x = 1; x <= 30; x++) {
+                bBig[14 + x - 1] = new int[]{x + 300, x % 3, x % 6};
+            }
+            for (int ri = 0; ri < residuals.length; ri++) {
+                assertBatchUnordered("SELECT a.id, b.id, c.id FROM a FULL JOIN b ON " + residuals[ri] + " JOIN c ON a.w = c.k AND b.k = c.k",
+                        outerResidualJoinC(aRows, bBig, cRows, "FULL", ri));
             }
         });
     }
@@ -4203,20 +6943,83 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t AS (SELECT x::int id, x % 10 k, rnd_symbol('p', 'q', 'r') s, timestamp_sequence('2024-01-01', 600_000_000) ts FROM long_sequence(500)) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE u AS (SELECT x % 10 k, x * 7 v, rnd_symbol('p', 'q', 'z') s FROM long_sequence(40))");
-            assertJoinMatchesLegacy("SELECT t.id, g.c FROM t JOIN (SELECT k, count() c FROM u) g ON t.k = g.k");
-            assertJoinMatchesLegacy("SELECT t.id, l.x FROM t JOIN long_sequence(5) l ON t.k = l.x");
-            assertJoinMatchesLegacy("SELECT l.x, t.id FROM long_sequence(20) l JOIN t ON t.k = l.x * 3");
-            assertJoinMatchesLegacy("SELECT t.id, w.v FROM t JOIN (SELECT k, v FROM u WHERE v < 100 UNION ALL SELECT k, v FROM u WHERE v > 200) w ON t.k = w.k");
-            assertJoinMatchesLegacy("SELECT w.id, u.v FROM (SELECT id, k FROM t WHERE id < 50 UNION ALL SELECT id, k FROM t WHERE id > 480) w LEFT JOIN u ON w.k = u.k");
-            assertJoinMatchesLegacy("SELECT t.k, count() c, sum(u.v) s FROM t JOIN u ON t.k = u.k ORDER BY t.k");
-            assertJoinMatchesLegacy("SELECT t.id, u.v FROM t JOIN u ON t.k = u.k ORDER BY u.v DESC, t.id LIMIT 7");
-            assertJoinMatchesLegacy("SELECT t.id, u.v FROM t JOIN u ON t.k = u.k ORDER BY t.id, u.v LIMIT -5");
-            assertJoinMatchesLegacy("SELECT * FROM (SELECT t.id, u.v FROM t JOIN u ON t.k = u.k ORDER BY t.id, u.v) LIMIT 3, 9");
-            assertJoinMatchesLegacy("SELECT count() FROM (SELECT t.id FROM t JOIN u ON t.k = u.k LIMIT 25)");
-            assertJoinMatchesLegacy("SELECT t.id, u.v FROM (SELECT * FROM t ORDER BY id DESC LIMIT 12) t JOIN (SELECT * FROM u ORDER BY v LIMIT 15) u ON t.k = u.k");
-            assertJoinMatchesLegacy("WITH q AS (SELECT id, k + 1 k1, s FROM t WHERE id % 4 = 0) SELECT q.id, u.v, u.s FROM q JOIN u ON q.k1 = u.k AND q.s = u.s");
-            assertJoinMatchesLegacy("SELECT s, count() c FROM (SELECT t.s, u.v FROM t LEFT JOIN u ON t.k = u.k AND t.s = u.s) ORDER BY s");
-            assertJoinMatchesLegacy("SELECT t.id, t.id * u.v p, concat(t.s, u.s) cs FROM t JOIN u ON t.k = u.k WHERE u.v % 3 = 1");
+            final TableData t = TableData.read(engine, "t");
+            final TableData u = TableData.read(engine, "u");
+            final int tS = t.col("s"), uS = u.col("s");
+            final StringBuilder q1 = new StringBuilder("id\tc\n");
+            final StringBuilder q2 = new StringBuilder("id\tx\n");
+            final StringBuilder q3 = new StringBuilder("x\tid\n");
+            final StringBuilder q4 = new StringBuilder("id\tv\n");
+            final StringBuilder q5 = new StringBuilder("id\tv\n");
+            final StringBuilder q11 = new StringBuilder("id\tv\n");
+            final StringBuilder q12 = new StringBuilder("id\tv\ts\n");
+            final StringBuilder q14 = new StringBuilder("id\tp\tcs\n");
+            final long[] sumVByK = new long[10];
+            final TreeMap<String, Long> sCounts = new TreeMap<>();
+            for (int id = 1; id <= 500; id++) {
+                final int k = id % 10;
+                final String ts = t.printed[id - 1][tS];
+                q1.append(id).append("\t4\n");
+                if (k >= 1 && k <= 5) {
+                    q2.append(id).append('\t').append(k).append('\n');
+                }
+                if (k == 3 || k == 6 || k == 9) {
+                    q3.append(k / 3).append('\t').append(id).append('\n');
+                }
+                int sMatches = 0;
+                for (int ux = 1; ux <= 40; ux++) {
+                    final int uk = ux % 10;
+                    final long uv = ux * 7L;
+                    final String us = u.printed[ux - 1][uS];
+                    if (uk == k) {
+                        sumVByK[k] += uv;
+                        if (uv < 100 || uv > 200) {
+                            q4.append(id).append('\t').append(uv).append('\n');
+                        }
+                        if (id < 50 || id > 480) {
+                            q5.append(id).append('\t').append(uv).append('\n');
+                        }
+                        if (id >= 489 && ux <= 15) {
+                            q11.append(id).append('\t').append(uv).append('\n');
+                        }
+                        if (ts.equals(us)) {
+                            sMatches++;
+                        }
+                        if (uv % 3 == 1) {
+                            q14.append(id).append('\t').append(id * uv).append('\t').append(ts).append(us).append('\n');
+                        }
+                    }
+                    if (id % 4 == 0 && k + 1 == uk && ts.equals(us)) {
+                        q12.append(id).append('\t').append(uv).append('\t').append(us).append('\n');
+                    }
+                }
+                sCounts.merge(ts, (long) Math.max(1, sMatches), Long::sum);
+            }
+            final StringBuilder q6 = new StringBuilder("k\tc\ts\n");
+            for (int k = 0; k < 10; k++) {
+                q6.append(k).append("\t200\t").append(sumVByK[k]).append('\n');
+            }
+            final StringBuilder q13 = new StringBuilder("s\tc\n");
+            for (Map.Entry<String, Long> e : sCounts.entrySet()) {
+                q13.append(e.getKey()).append('\t').append(e.getValue()).append('\n');
+            }
+            assertBatchJoinUnordered("SELECT t.id, g.c FROM t JOIN (SELECT k, count() c FROM u) g ON t.k = g.k", q1.toString(), null);
+            assertBatchJoinUnordered("SELECT t.id, l.x FROM t JOIN long_sequence(5) l ON t.k = l.x", q2.toString(), null);
+            assertBatchJoinUnordered("SELECT l.x, t.id FROM long_sequence(20) l JOIN t ON t.k = l.x * 3", q3.toString(), null);
+            assertBatchJoinUnordered("SELECT t.id, w.v FROM t JOIN (SELECT k, v FROM u WHERE v < 100 UNION ALL SELECT k, v FROM u WHERE v > 200) w ON t.k = w.k", q4.toString(), null);
+            assertBatchJoinUnordered("SELECT w.id, u.v FROM (SELECT id, k FROM t WHERE id < 50 UNION ALL SELECT id, k FROM t WHERE id > 480) w LEFT JOIN u ON w.k = u.k", q5.toString(), null);
+            assertBatch("SELECT t.k, count() c, sum(u.v) s FROM t JOIN u ON t.k = u.k ORDER BY t.k", q6.toString(), null);
+            assertBatch("SELECT t.id, u.v FROM t JOIN u ON t.k = u.k ORDER BY u.v DESC, t.id LIMIT 7",
+                    "id\tv\n10\t280\n20\t280\n30\t280\n40\t280\n50\t280\n60\t280\n70\t280\n", null);
+            assertBatch("SELECT t.id, u.v FROM t JOIN u ON t.k = u.k ORDER BY t.id, u.v LIMIT -5",
+                    "id\tv\n499\t273\n500\t70\n500\t140\n500\t210\n500\t280\n", null);
+            assertBatch("SELECT * FROM (SELECT t.id, u.v FROM t JOIN u ON t.k = u.k ORDER BY t.id, u.v) LIMIT 3, 9",
+                    "id\tv\n1\t217\n2\t14\n2\t84\n2\t154\n2\t224\n3\t21\n", null);
+            assertBatch("SELECT count() FROM (SELECT t.id FROM t JOIN u ON t.k = u.k LIMIT 25)", "count\n25\n", null);
+            assertBatchJoinUnordered("SELECT t.id, u.v FROM (SELECT * FROM t ORDER BY id DESC LIMIT 12) t JOIN (SELECT * FROM u ORDER BY v LIMIT 15) u ON t.k = u.k", q11.toString(), null);
+            assertBatchJoinUnordered("WITH q AS (SELECT id, k + 1 k1, s FROM t WHERE id % 4 = 0) SELECT q.id, u.v, u.s FROM q JOIN u ON q.k1 = u.k AND q.s = u.s", q12.toString(), null);
+            assertBatch("SELECT s, count() c FROM (SELECT t.s, u.v FROM t LEFT JOIN u ON t.k = u.k AND t.s = u.s) ORDER BY s", q13.toString(), null);
+            assertBatchJoinUnordered("SELECT t.id, t.id * u.v p, concat(t.s, u.s) cs FROM t JOIN u ON t.k = u.k WHERE u.v % 3 = 1", q14.toString(), null);
         });
     }
 
@@ -4225,16 +7028,106 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t AS (SELECT x::int id, (x % 7)::int k, rnd_int(0, 20, 2) a, timestamp_sequence('2024-01-01', 600_000_000) ts FROM long_sequence(400)) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE u AS (SELECT (x * 10)::int v, (x % 9)::int k, rnd_int(0, 20, 2) b FROM long_sequence(150))");
+            final TableData t = TableData.read(engine, "t");
+            final TableData u = TableData.read(engine, "u");
+            final int tId = t.col("id"), tK = t.col("k"), tA = t.col("a");
+            final int uV = u.col("v"), uK = u.col("k"), uB = u.col("b");
             final String[] residuals = {"u.b > 10", "t.a > 10", "t.a > u.b", "t.a + u.b = 20 OR u.b IS NULL", "1 = 2", "t.a IS NULL"};
-            for (String residual : residuals) {
-                assertJoinMatchesLegacy("SELECT t.id, u.v, t.a, u.b FROM t LEFT JOIN u ON t.k = u.k AND " + residual);
-                assertBatchMatchesLegacyUnordered("SELECT t.id, u.v, t.a, u.b FROM t RIGHT JOIN u ON t.k = u.k AND " + residual);
-                assertBatchMatchesLegacyUnordered("SELECT t.id, u.v, t.a, u.b FROM t FULL JOIN u ON t.k = u.k AND " + residual);
-                assertJoinMatchesLegacy("SELECT t.id, u.v FROM t JOIN u ON t.k = u.k AND " + residual);
+            for (int ri = 0; ri < residuals.length; ri++) {
+                final String residual = residuals[ri];
+                final StringBuilder left = new StringBuilder("id\tv\ta\tb\n");
+                final StringBuilder right = new StringBuilder("id\tv\ta\tb\n");
+                final StringBuilder full = new StringBuilder("id\tv\ta\tb\n");
+                final StringBuilder inner = new StringBuilder("id\tv\n");
+                final boolean[] uMatched = new boolean[u.rowCount];
+                for (int ti = 0; ti < t.rowCount; ti++) {
+                    final int tk = t.getInt(ti, tK);
+                    final boolean tNull = t.isNull[ti][tA];
+                    final int ta = t.getInt(ti, tA);
+                    boolean tMatched = false;
+                    for (int ui = 0; ui < u.rowCount; ui++) {
+                        final boolean eq = tk == u.getInt(ui, uK);
+                        if (!eq && ri != 3) {
+                            continue;
+                        }
+                        final boolean uNull = u.isNull[ui][uB];
+                        final int ub = u.getInt(ui, uB);
+                        final boolean pass = switch (ri) {
+                            case 0 -> !uNull && ub > 10;
+                            case 1 -> !tNull && ta > 10;
+                            case 2 -> !tNull && !uNull && ta > ub;
+                            // AND binds tighter than OR: (t.k = u.k AND t.a + u.b = 20) OR u.b IS NULL
+                            case 3 -> (eq && !tNull && !uNull && ta + ub == 20) || uNull;
+                            case 4 -> false;
+                            case 5 -> tNull;
+                            default -> throw new AssertionError();
+                        };
+                        if (pass) {
+                            final String row4 = t.printed[ti][tId] + "\t" + u.printed[ui][uV] + "\t" + t.printed[ti][tA] + "\t" + u.printed[ui][uB] + "\n";
+                            left.append(row4);
+                            right.append(row4);
+                            full.append(row4);
+                            inner.append(t.printed[ti][tId]).append('\t').append(u.printed[ui][uV]).append('\n');
+                            tMatched = true;
+                            uMatched[ui] = true;
+                        }
+                    }
+                    if (!tMatched) {
+                        final String row4 = t.printed[ti][tId] + "\tnull\t" + t.printed[ti][tA] + "\tnull\n";
+                        left.append(row4);
+                        full.append(row4);
+                    }
+                }
+                for (int ui = 0; ui < u.rowCount; ui++) {
+                    if (!uMatched[ui]) {
+                        final String row4 = "null\t" + u.printed[ui][uV] + "\tnull\t" + u.printed[ui][uB] + "\n";
+                        right.append(row4);
+                        full.append(row4);
+                    }
+                }
+                assertBatchJoinUnordered("SELECT t.id, u.v, t.a, u.b FROM t LEFT JOIN u ON t.k = u.k AND " + residual, left.toString(), null);
+                assertBatchUnordered("SELECT t.id, u.v, t.a, u.b FROM t RIGHT JOIN u ON t.k = u.k AND " + residual, right.toString());
+                assertBatchUnordered("SELECT t.id, u.v, t.a, u.b FROM t FULL JOIN u ON t.k = u.k AND " + residual, full.toString());
+                assertBatchJoinUnordered("SELECT t.id, u.v FROM t JOIN u ON t.k = u.k AND " + residual, inner.toString(), null);
             }
             // a WHERE filter does not turn a joined pair into an unmatched row
-            assertJoinMatchesLegacy("SELECT t.id, u.v, u.b FROM t LEFT JOIN u ON t.k = u.k WHERE u.b > 5 OR u.b IS NULL");
-            assertBatchMatchesLegacyUnordered("SELECT t.id, u.v FROM t FULL JOIN u ON t.k = u.k AND t.a > u.b WHERE t.id IS NULL OR u.v IS NULL");
+            final StringBuilder qWhere1 = new StringBuilder("id\tv\tb\n");
+            final StringBuilder qWhere2 = new StringBuilder("id\tv\n");
+            final boolean[] uMatched2 = new boolean[u.rowCount];
+            for (int ti = 0; ti < t.rowCount; ti++) {
+                final int tk = t.getInt(ti, tK);
+                final boolean tNull = t.isNull[ti][tA];
+                final int ta = t.getInt(ti, tA);
+                boolean m1 = false, m2 = false;
+                for (int ui = 0; ui < u.rowCount; ui++) {
+                    if (tk != u.getInt(ui, uK)) {
+                        continue;
+                    }
+                    m1 = true;
+                    final boolean uNull = u.isNull[ui][uB];
+                    final int ub = u.getInt(ui, uB);
+                    if (uNull || ub > 5) {
+                        qWhere1.append(t.printed[ti][tId]).append('\t').append(u.printed[ui][uV]).append('\t').append(u.printed[ui][uB]).append('\n');
+                    }
+                    if (!tNull && !uNull && ta > ub) {
+                        m2 = true;
+                        uMatched2[ui] = true;
+                    }
+                }
+                if (!m1) {
+                    qWhere1.append(t.printed[ti][tId]).append("\tnull\tnull\n");
+                }
+                if (!m2) {
+                    qWhere2.append(t.printed[ti][tId]).append("\tnull\n");
+                }
+            }
+            for (int ui = 0; ui < u.rowCount; ui++) {
+                if (!uMatched2[ui]) {
+                    qWhere2.append("null\t").append(u.printed[ui][uV]).append('\n');
+                }
+            }
+            assertBatchJoinUnordered("SELECT t.id, u.v, u.b FROM t LEFT JOIN u ON t.k = u.k WHERE u.b > 5 OR u.b IS NULL", qWhere1.toString(), null);
+            assertBatchUnordered("SELECT t.id, u.v FROM t FULL JOIN u ON t.k = u.k AND t.a > u.b WHERE t.id IS NULL OR u.v IS NULL", qWhere2.toString());
         });
     }
 
@@ -4247,8 +7140,10 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
             execute("CREATE TABLE w AS (SELECT x::TIMESTAMP ts, x v FROM long_sequence(5_000)) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE u AS (SELECT x::TIMESTAMP ts, x v FROM long_sequence(5_000)) TIMESTAMP(ts) PARTITION BY DAY");
             final String join = "SELECT a.v, b.v FROM w a LEFT JOIN u b ON a.v = b.v";
-            final StringSink expected = new StringSink();
-            printSql(join, expected);
+            final StringBuilder expected = new StringBuilder("v\tv1\n");
+            for (int v = 1; v <= 5_000; v++) {
+                expected.append(v).append('\t').append(v).append('\n');
+            }
             final IntList expectedBatches = new IntList();
             final StringSink actual = new StringSink();
             Assert.assertEquals(0, pollFilterBatches(join, expectedBatches, actual));
@@ -4283,7 +7178,6 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                 final String sql = "SELECT t.a, u.b, u.d FROM t FULL JOIN (SELECT b, b * 2 d FROM u WHERE (CASE WHEN b = " + failing
                         + " THEN 1000 ELSE b END)::DECIMAL(2,0) > 0) u ON t.a < u.b";
                 Assert.assertEquals(1, countPlanLines(explainBatch(compiler, context, sql), "Nested Loop Full Join", 4));
-                TestUtils.assertEquals(failure, joinRowsBeforeFailure(compiler, context, sql, QueryEngine.LEGACY));
                 for (int execution = 0; execution < 2; execution++) {
                     TestUtils.assertEquals(sql, failure, joinRowsBeforeFailure(compiler, context, sql, QueryEngine.BATCH));
                 }
@@ -4300,11 +7194,11 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
             final String[] queries = {
                     "SELECT t.id, u.v FROM t ASOF JOIN (SELECT v + 0 v, k, ts FROM u) u ON (k)"
             };
+            final StringBuilder expected = new StringBuilder("id\tv\n");
+            for (int id = 1; id <= 10_000; id++) {
+                expected.append(id).append('\t').append(id % 2 == 1 ? "21" : "null").append('\n');
+            }
             for (String sql : queries) {
-                final String expected;
-                try (SqlCompiler compiler = engine.getSqlCompiler()) {
-                    expected = printRows(compiler, sqlExecutionContext, sql, QueryEngine.LEGACY);
-                }
                 final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
                 sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
                 try (RecordCursorFactory factory = select(sql); RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
@@ -4337,21 +7231,106 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
         runParallel(4, (engine, compiler, context) -> {
             engine.execute(allTypesTable(20_000, "HOUR"), context);
             engine.execute("CREATE TABLE b AS (SELECT * FROM all_types WHERE a_int % 3 = 0) TIMESTAMP(ts) PARTITION BY HOUR", context);
-            final String[] queries = {
-                    "SELECT a.ts, b.* FROM all_types a LEFT JOIN b ON a.a_int = b.a_int",
-                    "SELECT a.ts, b.* FROM all_types a LEFT JOIN (b WHERE a_int > 5_000) b ON a.a_int = b.a_int",
-                    "SELECT a.ts, b.* FROM all_types a ASOF JOIN (SELECT *, a_int + 0 k FROM b) b ON (a_int)",
-                    "SELECT a.ts, b.* FROM all_types a LT JOIN (SELECT *, a_int + 0 k FROM b) b ON (a_int)",
-                    "SELECT a.ts, b.* FROM all_types a SPLICE JOIN (SELECT *, a_int + 0 k FROM b) b ON (a_int)"
-            };
-            for (String sql : queries) {
-                assertParallelMatchesLegacy(compiler, context, sql);
+            final TableData a = TableData.read(engine, "all_types");
+            final TableData b = TableData.read(engine, "b");
+            final int aTs = a.col("ts"), aInt = a.col("a_int");
+            final int bTs = b.col("ts"), bInt = b.col("a_int"), bVc = b.col("a_varchar"), bSym = b.col("a_symbol"), bLong = b.col("a_long");
+            final StringBuilder bColsHeader = new StringBuilder("ts");
+            final StringBuilder bNullSb = new StringBuilder();
+            for (int c = 0; c < b.colNames.length; c++) {
+                bColsHeader.append('\t').append("ts".equals(b.colNames[c]) ? "ts1" : b.colNames[c]);
+                if (c > 0) {
+                    bNullSb.append('\t');
+                }
+                bNullSb.append(TableData.nullPrinted(b.colTypes[c]));
             }
+            final String headerAB = bColsHeader + "\n";
+            final String headerABK = bColsHeader + "\tk\n";
+            final String bNullRow = bNullSb.toString();
+            final StringBuilder aColsHeader = new StringBuilder("ts");
+            for (int c = 0; c < a.colNames.length; c++) {
+                aColsHeader.append('\t').append("ts".equals(a.colNames[c]) ? "ts1" : a.colNames[c]);
+            }
+            final String headerBA = aColsHeader + "\n";
+            final Map<Integer, IntList> bByInt = new HashMap<>();
+            final long[] bTsArr = new long[b.rowCount];
+            final Object[] bIntKeys = new Object[b.rowCount];
+            for (int rb = 0; rb < b.rowCount; rb++) {
+                bByInt.computeIfAbsent(b.getInt(rb, bInt), _ -> new IntList()).add(rb);
+                bTsArr[rb] = b.getLong(rb, bTs);
+                bIntKeys[rb] = b.joinKey(rb, bInt);
+            }
+            final long[] aTsArr = new long[a.rowCount];
+            final Object[] aIntKeys = new Object[a.rowCount];
+            final Map<Integer, IntList> aByInt = new HashMap<>();
+            final StringBuilder expLeft = new StringBuilder(headerAB);
+            final StringBuilder expEmpty = new StringBuilder(headerAB);
+            long fullCount = 0, fullVc = 0, fullSym = 0, fullLongSum = 0;
+            boolean fullHasLong = false;
+            for (int ra = 0; ra < a.rowCount; ra++) {
+                final int ak = a.getInt(ra, aInt);
+                aByInt.computeIfAbsent(ak, _ -> new IntList()).add(ra);
+                aTsArr[ra] = a.getLong(ra, aTs);
+                aIntKeys[ra] = a.joinKey(ra, aInt);
+                expEmpty.append(a.printed[ra][aTs]).append('\t').append(bNullRow).append('\n');
+                final IntList matches = bByInt.get(ak);
+                if (matches != null) {
+                    for (int i = 0, n = matches.size(); i < n; i++) {
+                        final int rb = matches.getQuick(i);
+                        expLeft.append(a.printed[ra][aTs]).append('\t').append(b.printRow(rb)).append('\n');
+                        fullCount++;
+                        if (!b.isNull[rb][bVc]) {
+                            fullVc++;
+                        }
+                        if (!b.isNull[rb][bSym]) {
+                            fullSym++;
+                        }
+                        if (!b.isNull[rb][bLong]) {
+                            fullLongSum += b.getLong(rb, bLong);
+                            fullHasLong = true;
+                        }
+                    }
+                } else {
+                    expLeft.append(a.printed[ra][aTs]).append('\t').append(bNullRow).append('\n');
+                    fullCount++;
+                }
+            }
+            final int[] asofM = asofJoinMatches(aTsArr, aIntKeys, bTsArr, bIntKeys, false, -1);
+            final int[] ltM = asofJoinMatches(aTsArr, aIntKeys, bTsArr, bIntKeys, true, -1);
+            final StringBuilder expAsof = new StringBuilder(headerABK);
+            final StringBuilder expLt = new StringBuilder(headerABK);
+            for (int ra = 0; ra < a.rowCount; ra++) {
+                final int rAsof = asofM[ra];
+                expAsof.append(a.printed[ra][aTs]).append('\t')
+                        .append(rAsof >= 0 ? b.printRow(rAsof) + "\t" + b.printed[rAsof][bInt] : bNullRow + "\tnull").append('\n');
+                final int rLt = ltM[ra];
+                expLt.append(a.printed[ra][aTs]).append('\t')
+                        .append(rLt >= 0 ? b.printRow(rLt) + "\t" + b.printed[rLt][bInt] : bNullRow + "\tnull").append('\n');
+            }
+            final StringBuilder expSplice = new StringBuilder(headerABK);
+            for (int[] pair : spliceJoinPairs(aTsArr, aIntKeys, bTsArr, bIntKeys)) {
+                expSplice.append(pair[0] >= 0 ? a.printed[pair[0]][aTs] : "").append('\t')
+                        .append(pair[1] >= 0 ? b.printRow(pair[1]) + "\t" + b.printed[pair[1]][bInt] : bNullRow + "\tnull").append('\n');
+            }
+            assertParallelBatchUnordered(compiler, context, "SELECT a.ts, b.* FROM all_types a LEFT JOIN b ON a.a_int = b.a_int", expLeft);
+            assertParallelBatchUnordered(compiler, context, "SELECT a.ts, b.* FROM all_types a LEFT JOIN (b WHERE a_int > 5_000) b ON a.a_int = b.a_int", expEmpty);
+            assertParallelBatchOrdered(compiler, context, "SELECT a.ts, b.* FROM all_types a ASOF JOIN (SELECT *, a_int + 0 k FROM b) b ON (a_int)", expAsof);
+            assertParallelBatchOrdered(compiler, context, "SELECT a.ts, b.* FROM all_types a LT JOIN (SELECT *, a_int + 0 k FROM b) b ON (a_int)", expLt);
+            assertParallelBatchOrdered(compiler, context, "SELECT a.ts, b.* FROM all_types a SPLICE JOIN (SELECT *, a_int + 0 k FROM b) b ON (a_int)", expSplice);
             // the unmatched rows of b hold NULL in every column of the probing input; the engines order the rows of a
             // RIGHT join with keys of several rows each differently, so the query orders them
-            assertParallelMatchesLegacy(compiler, context, "SELECT b.ts, a.* FROM all_types a RIGHT JOIN b ON a.a_int = b.a_int ORDER BY b.ts, a.ts");
-            assertParallelMatchesLegacy(compiler, context, "SELECT count(), count(b.a_varchar), count(b.a_symbol), sum(b.a_long) FROM all_types a "
-                    + "FULL JOIN b ON a.a_int = b.a_int");
+            final StringBuilder expRight = new StringBuilder(headerBA);
+            for (int rb = 0; rb < b.rowCount; rb++) {
+                final IntList matches = aByInt.get(b.getInt(rb, bInt));
+                for (int i = 0, n = matches.size(); i < n; i++) {
+                    expRight.append(b.printed[rb][bTs]).append('\t').append(a.printRow(matches.getQuick(i))).append('\n');
+                }
+            }
+            assertParallelBatchOrdered(compiler, context, "SELECT b.ts, a.* FROM all_types a RIGHT JOIN b ON a.a_int = b.a_int ORDER BY b.ts, a.ts", expRight);
+            assertParallelBatchOrdered(compiler, context,
+                    "SELECT count(), count(b.a_varchar), count(b.a_symbol), sum(b.a_long) FROM all_types a FULL JOIN b ON a.a_int = b.a_int",
+                    "count\tcount1\tcount2\tsum\n" + fullCount + "\t" + fullVc + "\t" + fullSym + "\t"
+                            + (fullHasLong ? Long.toString(fullLongSum) : "null") + "\n");
         });
     }
 
@@ -4362,16 +7341,67 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
             execute("CREATE TABLE u AS (SELECT x::int k, (x * 10)::int v FROM long_sequence(5))");
             execute("CREATE TABLE w AS (SELECT x::int j, (x * 100)::int c, rnd_symbol('m', 'n') s FROM long_sequence(3))");
             execute("CREATE TABLE y AS (SELECT x::int c, rnd_varchar('e', 'f') e FROM long_sequence(400))");
-            assertJoinMatchesLegacy("SELECT t.id, u.v, w.c FROM t JOIN u ON t.k = u.k JOIN w ON t.j = w.j");
-            assertJoinMatchesLegacy("SELECT t.id, u.v, w.c, t.ts FROM t LEFT JOIN u ON t.k = u.k LEFT JOIN w ON t.j = w.j");
-            assertJoinMatchesLegacy("SELECT t.id, u.v, w.c, y.e FROM t JOIN u ON t.k = u.k JOIN w ON t.j = w.j JOIN y ON w.c = y.c");
-            assertJoinMatchesLegacy("SELECT t.id, u.v, w.c FROM t JOIN u ON t.k = u.k CROSS JOIN w WHERE u.v + w.c > 220");
-            assertJoinMatchesLegacy("SELECT t.id, u.v, w.c FROM t JOIN u ON t.k = u.k JOIN w ON t.j = w.j WHERE t.id + u.v > w.c");
-            assertJoinMatchesLegacy("SELECT x.id, x.v, w.s FROM (SELECT t.id, t.j, u.v FROM t JOIN u ON t.k = u.k) x JOIN w ON x.j = w.j");
-            assertJoinMatchesLegacy("SELECT a.id, b.id FROM t a JOIN t b ON a.id = b.id + 1 JOIN t c ON b.id = c.id + 1");
-            assertBatchMatchesLegacyUnordered("SELECT t.id, u.v, w.c FROM t LEFT JOIN u ON t.k = u.k RIGHT JOIN w ON t.j = w.j AND u.v > 20");
-            assertBatchMatchesLegacyUnordered("SELECT t.id, u.v, w.c FROM t FULL JOIN u ON t.k = u.k FULL JOIN w ON t.j = w.j");
-            assertBatchMatchesLegacyUnordered("SELECT u.v, w.c, count() c FROM t JOIN u ON t.k = u.k JOIN w ON t.j = w.j");
+            final TableData wData = TableData.read(engine, "w");
+            final TableData yData = TableData.read(engine, "y");
+            final int wS = wData.col("s"), yE = yData.col("e");
+            final long t0 = parseMicros("2024-01-01T00:00:00.000000Z");
+            final StringBuilder q1 = new StringBuilder("id\tv\tc\n");
+            final StringBuilder q2 = new StringBuilder("id\tv\tc\tts\n");
+            final StringBuilder q3 = new StringBuilder("id\tv\tc\te\n");
+            final StringBuilder q4 = new StringBuilder("id\tv\tc\n");
+            final StringBuilder q5 = new StringBuilder("id\tv\tc\n");
+            final StringBuilder q6 = new StringBuilder("id\tv\ts\n");
+            final StringBuilder q7 = new StringBuilder("id\tid1\n");
+            final StringBuilder q8 = new StringBuilder("id\tv\tc\n");
+            final StringBuilder q9 = new StringBuilder("id\tv\tc\n");
+            final Map<String, Long> q10Map = new LinkedHashMap<>();
+            for (int id = 1; id <= 200; id++) {
+                final int k = id % 6;
+                final int j = id % 4;
+                final String uv = k != 0 ? Integer.toString(k * 10) : "null";
+                final String wc = j != 0 ? Integer.toString(j * 100) : "null";
+                q2.append(id).append('\t').append(uv).append('\t').append(wc).append('\t')
+                        .append(formatTimestamp(t0 + (id - 1L) * 600_000_000L)).append('\n');
+                q9.append(id).append('\t').append(uv).append('\t').append(wc).append('\n');
+                if (k != 0) {
+                    final int uvi = k * 10;
+                    for (int wj = 1; wj <= 3; wj++) {
+                        if (uvi + wj * 100 > 220) {
+                            q4.append(id).append('\t').append(uvi).append('\t').append(wj * 100).append('\n');
+                        }
+                    }
+                    if (j != 0) {
+                        final int wci = j * 100;
+                        q1.append(id).append('\t').append(uvi).append('\t').append(wci).append('\n');
+                        q3.append(id).append('\t').append(uvi).append('\t').append(wci).append('\t').append(yData.printed[wci - 1][yE]).append('\n');
+                        if (id + uvi > wci) {
+                            q5.append(id).append('\t').append(uvi).append('\t').append(wci).append('\n');
+                        }
+                        q6.append(id).append('\t').append(uvi).append('\t').append(wData.printed[j - 1][wS]).append('\n');
+                        if (uvi > 20) {
+                            q8.append(id).append('\t').append(uvi).append('\t').append(wci).append('\n');
+                        }
+                        q10Map.merge(uvi + "\t" + wci, 1L, Long::sum);
+                    }
+                }
+                if (id >= 3) {
+                    q7.append(id).append('\t').append(id - 1).append('\n');
+                }
+            }
+            final StringBuilder q10 = new StringBuilder("v\tc1\tc\n");
+            for (Map.Entry<String, Long> e : q10Map.entrySet()) {
+                q10.append(e.getKey()).append('\t').append(e.getValue()).append('\n');
+            }
+            assertBatchJoinUnordered("SELECT t.id, u.v, w.c FROM t JOIN u ON t.k = u.k JOIN w ON t.j = w.j", q1.toString(), null);
+            assertBatchJoinUnordered("SELECT t.id, u.v, w.c, t.ts FROM t LEFT JOIN u ON t.k = u.k LEFT JOIN w ON t.j = w.j", q2.toString(), "ts");
+            assertBatchJoinUnordered("SELECT t.id, u.v, w.c, y.e FROM t JOIN u ON t.k = u.k JOIN w ON t.j = w.j JOIN y ON w.c = y.c", q3.toString(), null);
+            assertBatchJoinUnordered("SELECT t.id, u.v, w.c FROM t JOIN u ON t.k = u.k CROSS JOIN w WHERE u.v + w.c > 220", q4.toString(), null);
+            assertBatchJoinUnordered("SELECT t.id, u.v, w.c FROM t JOIN u ON t.k = u.k JOIN w ON t.j = w.j WHERE t.id + u.v > w.c", q5.toString(), null);
+            assertBatchJoinUnordered("SELECT x.id, x.v, w.s FROM (SELECT t.id, t.j, u.v FROM t JOIN u ON t.k = u.k) x JOIN w ON x.j = w.j", q6.toString(), null);
+            assertBatchJoinUnordered("SELECT a.id, b.id FROM t a JOIN t b ON a.id = b.id + 1 JOIN t c ON b.id = c.id + 1", q7.toString(), null);
+            assertBatchUnordered("SELECT t.id, u.v, w.c FROM t LEFT JOIN u ON t.k = u.k RIGHT JOIN w ON t.j = w.j AND u.v > 20", q8.toString());
+            assertBatchUnordered("SELECT t.id, u.v, w.c FROM t FULL JOIN u ON t.k = u.k FULL JOIN w ON t.j = w.j", q9.toString());
+            assertBatchUnordered("SELECT u.v, w.c, count() c FROM t JOIN u ON t.k = u.k JOIN w ON t.j = w.j", q10.toString());
         });
     }
 
@@ -4385,7 +7415,14 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
             engine.execute("CREATE TABLE u AS (SELECT x * 3 k, x v FROM long_sequence(500))", context);
             final String query = "SELECT a.id, a.w, u.v FROM (SELECT id, k, id % 7 w FROM (SELECT * FROM t LIMIT 80_000) WHERE k % 2 = 0) a JOIN u ON a.k = u.k";
             assertPlanLine(compiler, context, query, "Filter", 4);
-            TestUtils.assertEquals(printRows(compiler, context, query, QueryEngine.LEGACY), printRows(compiler, context, query, QueryEngine.BATCH));
+            final StringBuilder expected = new StringBuilder("id\tw\tv\n");
+            for (long id = 1; id <= 80_000; id++) {
+                final long k = id % 1_000;
+                if (k > 0 && k % 6 == 0) {
+                    expected.append(id).append('\t').append(id % 7).append('\t').append(k / 3).append('\n');
+                }
+            }
+            TestUtils.assertEquals(expected, printRows(compiler, context, query, QueryEngine.BATCH));
         });
     }
 
@@ -4396,17 +7433,32 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
             execute("CREATE TABLE u (ts TIMESTAMP, a INT) TIMESTAMP(ts) PARTITION BY DAY");
             execute("INSERT INTO t VALUES ('2024-01-01', 1), ('2024-01-02', 2), ('2024-01-03', 2), ('2024-01-04', 3)");
             execute("INSERT INTO u VALUES ('2024-01-01', 2), ('2024-01-02', 3), ('2024-01-03', 3), ('2024-01-04', 4)");
-            assertJoinMatchesLegacy("SELECT t.a, u.a, x.a FROM t CROSS JOIN u x RIGHT JOIN u ON t.a = u.a");
-            assertBatchMatchesLegacy("SELECT t.a, x.n FROM t JOIN (SELECT a, row_number() OVER () n FROM u) x ON t.a = x.a");
-            assertBatchMatchesLegacy("SELECT t.a, x.n FROM t JOIN u ON t.a = u.a JOIN (SELECT a, row_number() OVER () n FROM u) x ON t.a = x.a");
-            assertBatchMatchesLegacy("SELECT t.a FROM t JOIN u ON t.a = u.a WHERE t.a > (SELECT min(a) FROM u)");
-            assertBatchMatchesLegacy("SELECT t.a, u.a FROM t LEFT JOIN u ON t.a = u.a WHERE coalesce(u.a, 0) + t.a > (SELECT min(a) FROM u)");
+            final StringBuilder q1 = new StringBuilder("a\ta1\ta2\n");
+            for (int x : new int[]{2, 3, 3, 4}) {
+                q1.append("2\t2\t").append(x).append('\n');
+                q1.append("2\t2\t").append(x).append('\n');
+                q1.append("3\t3\t").append(x).append('\n');
+                q1.append("3\t3\t").append(x).append('\n');
+            }
+            q1.append("null\t4\tnull\n");
+            assertBatchJoinUnordered("SELECT t.a, u.a, x.a FROM t CROSS JOIN u x RIGHT JOIN u ON t.a = u.a", q1.toString(), null);
+            assertBatchUnordered("SELECT t.a, x.n FROM t JOIN (SELECT a, row_number() OVER () n FROM u) x ON t.a = x.a",
+                    "a\tn\n2\t1\n2\t1\n3\t2\n3\t3\n");
+            assertBatchUnordered("SELECT t.a, x.n FROM t JOIN u ON t.a = u.a JOIN (SELECT a, row_number() OVER () n FROM u) x ON t.a = x.a",
+                    "a\tn\n2\t1\n2\t1\n3\t2\n3\t2\n3\t3\n3\t3\n");
+            assertBatch("SELECT t.a FROM t JOIN u ON t.a = u.a WHERE t.a > (SELECT min(a) FROM u)",
+                    "a\n3\n3\n", null);
+            assertBatch("SELECT t.a, u.a FROM t LEFT JOIN u ON t.a = u.a WHERE coalesce(u.a, 0) + t.a > (SELECT min(a) FROM u)",
+                    "a\ta1\n2\t2\n2\t2\n3\t3\n3\t3\n", null);
+            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
             sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
-            // an ON residual that fails to compile fails on either engine, after both inputs are generated
-            final String invalidRegex = "SELECT t.a FROM t LEFT JOIN u ON t.a = u.a AND u.a::string ~ '['";
-            assertException(invalidRegex, invalidRegex.indexOf("["), "Unclosed character class");
-            sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
-            assertException(invalidRegex, invalidRegex.indexOf("["), "Unclosed character class");
+            try {
+                // an ON residual that fails to compile fails after both inputs are generated
+                final String invalidRegex = "SELECT t.a FROM t LEFT JOIN u ON t.a = u.a AND u.a::string ~ '['";
+                assertException(invalidRegex, invalidRegex.indexOf("["), "Unclosed character class");
+            } finally {
+                sqlExecutionContext.setQueryEngine(previousEngine);
+            }
         });
     }
 
@@ -4428,30 +7480,151 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
             execute("CREATE TABLE i (id INT, s SYMBOL INDEX, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("INSERT INTO i SELECT x::int, rnd_symbol('c', 'a', 'x'), timestamp_sequence('2024-01-01', 3_600_000_000) FROM long_sequence(30)");
             execute("CREATE TABLE n AS (SELECT x::int id, NULL::SYMBOL s FROM long_sequence(3))");
-            final String[] queries = {
-                    // the same text has different keys in the two dictionaries
-                    "SELECT t.id, u.id FROM t JOIN u ON t.s = u.s",
-                    "SELECT t.id, u.id FROM t LEFT JOIN u ON t.s = u.s",
-                    "SELECT t.id, u.id FROM t JOIN u ON t.s = u.str",
-                    "SELECT t.id, u.id FROM t JOIN u ON t.v = u.s",
-                    "SELECT t.id, u.id FROM t JOIN u ON t.v = u.str",
-                    "SELECT t.id, i.id FROM t JOIN i ON t.s = i.s",
-                    "SELECT i.id, t.id FROM i LEFT JOIN t ON t.s = i.s AND t.id < 100",
-                    // a dictionary without any text, on either side
-                    "SELECT t.id, n.id FROM t JOIN n ON t.s = n.s",
-                    "SELECT t.id, n.id FROM t LEFT JOIN n ON t.s = n.s",
-                    "SELECT n.id, t.id FROM n LEFT JOIN t ON t.s = n.s",
-                    "SELECT i.id, n.id FROM i LEFT JOIN n ON i.s = n.s",
-                    // a self-join compares the keys of one dictionary
-                    "SELECT a.id, b.id FROM t a JOIN t b ON a.s = b.s",
-                    "SELECT a.id, b.id, b.s FROM t a JOIN (SELECT * FROM t WHERE id % 5 = 0) b ON a.s = b.s"
-            };
-            for (String sql : queries) {
-                assertJoinMatchesLegacy(sql);
+            final TableData t = TableData.read(engine, "t");
+            final TableData u = TableData.read(engine, "u");
+            final TableData ind = TableData.read(engine, "i");
+            final TableData nul = TableData.read(engine, "n");
+            final int tId = 0, tS = 1, tV = 2;
+            final int uId = 0, uS = 1, uStr = 2;
+            final int iId = 0, iS = 1;
+            final int nId = 0, nS = 1;
+            final StringBuilder q1 = new StringBuilder("id\tid1\n");
+            final StringBuilder q2 = new StringBuilder("id\tid1\n");
+            final StringBuilder q3 = new StringBuilder("id\tid1\n");
+            final StringBuilder q4 = new StringBuilder("id\tid1\n");
+            final StringBuilder q5 = new StringBuilder("id\tid1\n");
+            final StringBuilder q14 = new StringBuilder("id\tid1\n");
+            final StringBuilder q15 = new StringBuilder("id\tid1\ts\n");
+            final Map<String, Long> q16Map = new LinkedHashMap<>();
+            final boolean[] uMatchedTs = new boolean[u.rowCount];
+            for (int ti = 0; ti < t.rowCount; ti++) {
+                boolean matchedU = false;
+                for (int ui = 0; ui < u.rowCount; ui++) {
+                    if (Objects.equals(t.joinKey(ti, tS), u.joinKey(ui, uS))) {
+                        q1.append(t.printed[ti][tId]).append('\t').append(u.printed[ui][uId]).append('\n');
+                        q2.append(t.printed[ti][tId]).append('\t').append(u.printed[ui][uId]).append('\n');
+                        q14.append(u.printed[ui][uId]).append('\t').append(t.printed[ti][tId]).append('\n');
+                        q15.append(t.printed[ti][tId]).append('\t').append(u.printed[ui][uId]).append('\t').append(u.printed[ui][uS]).append('\n');
+                        q16Map.merge(t.printed[ti][tS] + "\t" + u.printed[ui][uS], 1L, Long::sum);
+                        matchedU = true;
+                        uMatchedTs[ui] = true;
+                    }
+                    if (Objects.equals(t.joinKey(ti, tS), u.joinKey(ui, uStr))) {
+                        q3.append(t.printed[ti][tId]).append('\t').append(u.printed[ui][uId]).append('\n');
+                    }
+                    if (Objects.equals(t.joinKey(ti, tV), u.joinKey(ui, uS))) {
+                        q4.append(t.printed[ti][tId]).append('\t').append(u.printed[ui][uId]).append('\n');
+                    }
+                    if (Objects.equals(t.joinKey(ti, tV), u.joinKey(ui, uStr))) {
+                        q5.append(t.printed[ti][tId]).append('\t').append(u.printed[ui][uId]).append('\n');
+                    }
+                }
+                if (!matchedU) {
+                    q2.append(t.printed[ti][tId]).append("\tnull\n");
+                    q15.append(t.printed[ti][tId]).append("\tnull\t\n");
+                }
             }
-            assertJoinMatchesLegacy("SELECT u.id, t.id FROM u JOIN t ON t.s = u.s");
-            assertBatchMatchesLegacyUnordered("SELECT t.id, u.id, u.s FROM t FULL JOIN u ON t.s = u.s");
-            assertBatchMatchesLegacyUnordered("SELECT t.s, u.s, count() c FROM t RIGHT JOIN u ON t.s = u.s");
+            for (int ui = 0; ui < u.rowCount; ui++) {
+                if (!uMatchedTs[ui]) {
+                    q15.append("null\t").append(u.printed[ui][uId]).append('\t').append(u.printed[ui][uS]).append('\n');
+                    q16Map.merge("\t" + u.printed[ui][uS], 1L, Long::sum);
+                }
+            }
+            final StringBuilder q6 = new StringBuilder("id\tid1\n");
+            final StringBuilder q7 = new StringBuilder("id\tid1\n");
+            for (int ii = 0; ii < ind.rowCount; ii++) {
+                boolean matchedT100 = false;
+                for (int ti = 0; ti < t.rowCount; ti++) {
+                    if (Objects.equals(t.joinKey(ti, tS), ind.joinKey(ii, iS))) {
+                        q6.append(t.printed[ti][tId]).append('\t').append(ind.printed[ii][iId]).append('\n');
+                        if (t.getInt(ti, tId) < 100) {
+                            q7.append(ind.printed[ii][iId]).append('\t').append(t.printed[ti][tId]).append('\n');
+                            matchedT100 = true;
+                        }
+                    }
+                }
+                if (!matchedT100) {
+                    q7.append(ind.printed[ii][iId]).append("\tnull\n");
+                }
+            }
+            final StringBuilder q8 = new StringBuilder("id\tid1\n");
+            final StringBuilder q9 = new StringBuilder("id\tid1\n");
+            final StringBuilder q10 = new StringBuilder("id\tid1\n");
+            final StringBuilder q11 = new StringBuilder("id\tid1\n");
+            for (int ti = 0; ti < t.rowCount; ti++) {
+                if (t.isNull[ti][tS]) {
+                    for (int ni = 0; ni < nul.rowCount; ni++) {
+                        q8.append(t.printed[ti][tId]).append('\t').append(nul.printed[ni][nId]).append('\n');
+                        q9.append(t.printed[ti][tId]).append('\t').append(nul.printed[ni][nId]).append('\n');
+                    }
+                } else {
+                    q9.append(t.printed[ti][tId]).append("\tnull\n");
+                }
+            }
+            for (int ni = 0; ni < nul.rowCount; ni++) {
+                boolean matchedT = false;
+                for (int ti = 0; ti < t.rowCount; ti++) {
+                    if (Objects.equals(t.joinKey(ti, tS), nul.joinKey(ni, nS))) {
+                        q10.append(nul.printed[ni][nId]).append('\t').append(t.printed[ti][tId]).append('\n');
+                        matchedT = true;
+                    }
+                }
+                if (!matchedT) {
+                    q10.append(nul.printed[ni][nId]).append("\tnull\n");
+                }
+            }
+            for (int ii = 0; ii < ind.rowCount; ii++) {
+                boolean matchedN = false;
+                for (int ni = 0; ni < nul.rowCount; ni++) {
+                    if (Objects.equals(ind.joinKey(ii, iS), nul.joinKey(ni, nS))) {
+                        q11.append(ind.printed[ii][iId]).append('\t').append(nul.printed[ni][nId]).append('\n');
+                        matchedN = true;
+                    }
+                }
+                if (!matchedN) {
+                    q11.append(ind.printed[ii][iId]).append("\tnull\n");
+                }
+            }
+            final StringBuilder q12 = new StringBuilder("id\tid1\n");
+            final StringBuilder q13 = new StringBuilder("id\tid1\ts\n");
+            for (int a = 0; a < t.rowCount; a++) {
+                for (int b = 0; b < t.rowCount; b++) {
+                    if (Objects.equals(t.joinKey(a, tS), t.joinKey(b, tS))) {
+                        q12.append(t.printed[a][tId]).append('\t').append(t.printed[b][tId]).append('\n');
+                        if (t.getInt(b, tId) % 5 == 0) {
+                            q13.append(t.printed[a][tId]).append('\t').append(t.printed[b][tId]).append('\t').append(t.printed[b][tS]).append('\n');
+                        }
+                    }
+                }
+            }
+            final StringBuilder q16 = new StringBuilder("s\ts1\tc\n");
+            for (Map.Entry<String, Long> e : q16Map.entrySet()) {
+                q16.append(e.getKey()).append('\t').append(e.getValue()).append('\n');
+            }
+            final String[][] queries = {
+                    // the same text has different keys in the two dictionaries
+                    {"SELECT t.id, u.id FROM t JOIN u ON t.s = u.s", q1.toString()},
+                    {"SELECT t.id, u.id FROM t LEFT JOIN u ON t.s = u.s", q2.toString()},
+                    {"SELECT t.id, u.id FROM t JOIN u ON t.s = u.str", q3.toString()},
+                    {"SELECT t.id, u.id FROM t JOIN u ON t.v = u.s", q4.toString()},
+                    {"SELECT t.id, u.id FROM t JOIN u ON t.v = u.str", q5.toString()},
+                    {"SELECT t.id, i.id FROM t JOIN i ON t.s = i.s", q6.toString()},
+                    {"SELECT i.id, t.id FROM i LEFT JOIN t ON t.s = i.s AND t.id < 100", q7.toString()},
+                    // a dictionary without any text, on either side
+                    {"SELECT t.id, n.id FROM t JOIN n ON t.s = n.s", q8.toString()},
+                    {"SELECT t.id, n.id FROM t LEFT JOIN n ON t.s = n.s", q9.toString()},
+                    {"SELECT n.id, t.id FROM n LEFT JOIN t ON t.s = n.s", q10.toString()},
+                    {"SELECT i.id, n.id FROM i LEFT JOIN n ON i.s = n.s", q11.toString()},
+                    // a self-join compares the keys of one dictionary
+                    {"SELECT a.id, b.id FROM t a JOIN t b ON a.s = b.s", q12.toString()},
+                    {"SELECT a.id, b.id, b.s FROM t a JOIN (SELECT * FROM t WHERE id % 5 = 0) b ON a.s = b.s", q13.toString()}
+            };
+            for (String[] q : queries) {
+                assertBatchJoinUnordered(q[0], q[1], null);
+            }
+            assertBatchJoinUnordered("SELECT u.id, t.id FROM u JOIN t ON t.s = u.s", q14.toString(), null);
+            assertBatchUnordered("SELECT t.id, u.id, u.s FROM t FULL JOIN u ON t.s = u.s", q15.toString());
+            assertBatchUnordered("SELECT t.s, u.s, count() c FROM t RIGHT JOIN u ON t.s = u.s", q16.toString());
         });
     }
 
@@ -4473,17 +7646,88 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
             runParallel(workers, (engine, compiler, context) -> {
                 engine.execute("CREATE TABLE a AS (SELECT x, x % 7 k, (x * 1_000_000)::TIMESTAMP ts FROM long_sequence(1_500)) TIMESTAMP(ts) PARTITION BY HOUR", context);
                 engine.execute("CREATE TABLE b AS (SELECT x y, x % 7 k, (x * 1_500_000)::TIMESTAMP ts FROM long_sequence(1_000)) TIMESTAMP(ts) PARTITION BY HOUR", context);
-                for (String subquery : new String[]{"SELECT max(x) - 1_490 FROM a", "SELECT max(x) FROM a WHERE x < 0"}) {
-                    final String filter = "y % 9 < (" + subquery + ")";
-                    engine.execute("CREATE TABLE passing AS (SELECT * FROM b WHERE " + filter + ") TIMESTAMP(ts) PARTITION BY HOUR", context);
-                    for (String join : joins) {
-                        final String sql = "SELECT * FROM (SELECT " + String.format(join, "(b WHERE " + filter + ")") + ") ORDER BY 1, 2";
-                        final String expected = printRows(compiler, context, "SELECT * FROM (SELECT " + String.format(join, "passing") + ") ORDER BY 1, 2", QueryEngine.LEGACY);
-                        TestUtils.assertEquals(sql, expected, printRows(compiler, context, sql, QueryEngine.BATCH));
+                final long[] aTs = new long[1_500];
+                final Object[] aK = new Object[1_500];
+                for (int x = 1; x <= 1_500; x++) {
+                    aTs[x - 1] = x * 1_000_000L;
+                    aK[x - 1] = x % 7;
+                }
+                final long[] bTs = new long[1_000];
+                final Object[] bK = new Object[1_000];
+                for (int y = 1; y <= 1_000; y++) {
+                    bTs[y - 1] = y * 1_500_000L;
+                    bK[y - 1] = y % 7;
+                }
+                final String[] subqueries = {"SELECT max(x) - 1_490 FROM a", "SELECT max(x) FROM a WHERE x < 0"};
+                for (int sq = 0; sq < subqueries.length; sq++) {
+                    final boolean hasB = sq == 0;
+                    final long[] sTs = hasB ? bTs : new long[0];
+                    final Object[] sK = hasB ? bK : new Object[0];
+                    final int[] asofK = asofJoinMatches(aTs, aK, sTs, sK, false, -1);
+                    final int[] ltK = asofJoinMatches(aTs, aK, sTs, sK, true, -1);
+                    final int[] asofU = asofJoinMatches(aTs, null, sTs, null, false, -1);
+                    final long[] offs = {0L, 1_000_000L, 7_000_000L};
+                    final int[][] hor = horizonJoinMatches(aTs, aK, sTs, sK, offs);
+                    final StringBuilder e0 = new StringBuilder("x\ty\n");
+                    final StringBuilder e1 = new StringBuilder("x\ty\n");
+                    final StringBuilder e2 = new StringBuilder("x\ty\n");
+                    final StringBuilder e3 = new StringBuilder("x\to\ty\n");
+                    final StringBuilder e4 = new StringBuilder("x\tn\tm\n");
+                    for (int i = 0; i < 1_500; i++) {
+                        final int x = i + 1;
+                        e0.append(x).append('\t').append(asofK[i] >= 0 ? Integer.toString(asofK[i] + 1) : "null").append('\n');
+                        e1.append(x).append('\t').append(ltK[i] >= 0 ? Integer.toString(ltK[i] + 1) : "null").append('\n');
+                        e2.append(x).append('\t').append(asofU[i] >= 0 ? Integer.toString(asofU[i] + 1) : "null").append('\n');
+                        for (int oi = 0; oi < offs.length; oi++) {
+                            final int m = hor[i][oi];
+                            e3.append(x).append('\t').append(offs[oi]).append('\t').append(m >= 0 ? Integer.toString(m + 1) : "null").append('\n');
+                        }
+                        long sumY = 0;
+                        long maxY = Long.MIN_VALUE;
+                        boolean hasAny = false;
+                        if (hasB) {
+                            final int ak = x % 7;
+                            final long lo = aTs[i] - 2_000_000L;
+                            final long hi = aTs[i] + 2_000_000L;
+                            boolean hasAtLo = false;
+                            // bTs[y-1] = y * 1_500_000L in [lo, hi]
+                            final int yMin = lo <= 1_500_000L ? 1 : (int) ((lo + 1_499_999L) / 1_500_000L);
+                            final int yMax = (int) Math.min(1_000L, hi / 1_500_000L);
+                            for (int y = yMin; y <= yMax; y++) {
+                                if (y % 7 == ak) {
+                                    sumY += y;
+                                    if (y > maxY) {
+                                        maxY = y;
+                                    }
+                                    hasAny = true;
+                                    if (y * 1_500_000L == lo) {
+                                        hasAtLo = true;
+                                    }
+                                }
+                            }
+                            if (!hasAtLo && lo > 1_500_000L) {
+                                final int yPrevMax = (int) Math.min(1_000L, (lo - 1L) / 1_500_000L);
+                                final int yPrev = yPrevMax - ((yPrevMax % 7 - ak + 7) % 7);
+                                if (yPrev >= 1) {
+                                    sumY += yPrev;
+                                    if (yPrev > maxY) {
+                                        maxY = yPrev;
+                                    }
+                                    hasAny = true;
+                                }
+                            }
+                        }
+                        e4.append(x).append('\t').append(hasAny ? Long.toString(sumY) : "null").append('\t')
+                                .append(hasAny ? Long.toString(maxY) : "null").append('\n');
+                    }
+                    final String[] expected = {e0.toString(), e1.toString(), e2.toString(), e3.toString(), e4.toString(), e4.toString()};
+                    final String filter = "y % 9 < (" + subqueries[sq] + ")";
+                    for (int ji = 0; ji < joins.length; ji++) {
+                        final String sql = "SELECT * FROM (SELECT " + String.format(joins[ji], "(b WHERE " + filter + ")") + ") ORDER BY 1, 2";
+                        TestUtils.assertEquals(sql, expected[ji], printRows(compiler, context, sql, QueryEngine.BATCH));
                         final String plan = explainBatch(compiler, context, sql);
                         Assert.assertFalse(plan, plan.contains("Ordered Build"));
                     }
-                    engine.execute("DROP TABLE passing", context);
                 }
                 engine.execute("DROP TABLE a", context);
                 engine.execute("DROP TABLE b", context);
@@ -4515,11 +7759,201 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                 engine.execute("CREATE TABLE b AS (SELECT x y, x % 7 k, (x * 1_500_000)::TIMESTAMP ts FROM long_sequence(1_000)) TIMESTAMP(ts) PARTITION BY HOUR", context);
                 // pg_class has a row for this table, too
                 engine.execute("CREATE TABLE fields (ts TIMESTAMP, x LONG, k LONG, oid INT) TIMESTAMP(ts) PARTITION BY HOUR", context);
-                engine.execute("INSERT INTO fields SELECT ts, x, k, (r).oid FROM " + records, context);
-                for (String join : joins) {
+                withQueryEngine(QueryEngine.BATCH, context, () ->
+                        engine.execute("INSERT INTO fields SELECT ts, x, k, (r).oid FROM " + records, context)
+                );
+                final TableData f = TableData.read(engine, "fields");
+                final int fN = f.rowCount;
+                final long[] fTs = new long[fN];
+                final long[] fX = new long[fN];
+                final Object[] fK = new Object[fN];
+                final int[] fOid = new int[fN];
+                for (int i = 0; i < fN; i++) {
+                    fTs[i] = f.getLong(i, 0);
+                    fX[i] = f.getLong(i, 1);
+                    fK[i] = f.getLong(i, 2);
+                    fOid[i] = f.getInt(i, 3);
+                }
+                final long[] bTs = new long[1_000];
+                final Object[] bK = new Object[1_000];
+                for (int y = 1; y <= 1_000; y++) {
+                    bTs[y - 1] = y * 1_500_000L;
+                    bK[y - 1] = (long) (y % 7);
+                }
+                final Comparator<long[]> cmp3 = (r1, r2) -> {
+                    int c = Long.compare(r1[0], r2[0]);
+                    if (c != 0) return c;
+                    c = Long.compare(r1[1], r2[1]);
+                    return c != 0 ? c : Long.compare(r1[2], r2[2]);
+                };
+                for (int ji = 0; ji < joins.length; ji++) {
+                    final List<long[]> out = new ArrayList<>();
+                    final String header;
+                    switch (ji) {
+                        case 0 -> {
+                            header = "y\tx\tn\n";
+                            for (int[] p : spliceJoinPairs(bTs, bK, fTs, fK)) {
+                                out.add(new long[]{
+                                        p[0] >= 0 ? p[0] + 1L : Numbers.LONG_NULL,
+                                        p[1] >= 0 ? fX[p[1]] : Numbers.LONG_NULL,
+                                        p[1] >= 0 ? fOid[p[1]] : Numbers.LONG_NULL
+                                });
+                            }
+                        }
+                        case 1 -> {
+                            header = "y\tx\tn\n";
+                            for (int[] p : spliceJoinPairs(fTs, fK, bTs, bK)) {
+                                out.add(new long[]{
+                                        p[1] >= 0 ? p[1] + 1L : Numbers.LONG_NULL,
+                                        p[0] >= 0 ? fX[p[0]] : Numbers.LONG_NULL,
+                                        p[0] >= 0 ? fOid[p[0]] : Numbers.LONG_NULL
+                                });
+                            }
+                        }
+                        case 2 -> {
+                            header = "y\tx\tn\n";
+                            for (int[] p : spliceJoinPairs(bTs, null, fTs, null)) {
+                                out.add(new long[]{
+                                        p[0] >= 0 ? p[0] + 1L : Numbers.LONG_NULL,
+                                        p[1] >= 0 ? fX[p[1]] : Numbers.LONG_NULL,
+                                        p[1] >= 0 ? fOid[p[1]] : Numbers.LONG_NULL
+                                });
+                            }
+                        }
+                        case 3 -> {
+                            header = "x\tn\ty\n";
+                            final int[] m = asofJoinMatches(fTs, fK, bTs, bK, false, -1);
+                            for (int i = 0; i < fN; i++) {
+                                out.add(new long[]{fX[i], fOid[i], m[i] >= 0 ? m[i] + 1L : Numbers.LONG_NULL});
+                            }
+                        }
+                        case 4 -> {
+                            header = "y\tx\tn\to\n";
+                            final long[] offs = {0L, 1_000_000L, 7_000_000L};
+                            final int[][] hm = horizonJoinMatches(bTs, bK, fTs, fK, offs);
+                            for (int bi = 0; bi < 1_000; bi++) {
+                                for (int oi = 0; oi < offs.length; oi++) {
+                                    final int fi = hm[bi][oi];
+                                    out.add(new long[]{
+                                            bi + 1L,
+                                            fi >= 0 ? fX[fi] : Numbers.LONG_NULL,
+                                            fi >= 0 ? fOid[fi] : Numbers.LONG_NULL,
+                                            offs[oi]
+                                    });
+                                }
+                            }
+                        }
+                        case 5, 6 -> {
+                            header = "y\tn\tm\n";
+                            final boolean parity = ji == 6;
+                            int fWinLo = 0;
+                            for (int bi = 0; bi < 1_000; bi++) {
+                                final long y = bi + 1L;
+                                final long bk = y % 7;
+                                final long lo = bTs[bi] - 2_000_000L;
+                                final long hi = bTs[bi] + 2_000_000L;
+                                while (fWinLo < fN && fTs[fWinLo] < lo) {
+                                    fWinLo++;
+                                }
+                                long sum = 0;
+                                long maxX = Long.MIN_VALUE;
+                                boolean hasAny = false;
+                                boolean hasAtLo = false;
+                                for (int fi = fWinLo; fi < fN && fTs[fi] <= hi; fi++) {
+                                    if (fX[fi] % 7 == bk && (!parity || fOid[fi] % 2 == y % 2)) {
+                                        sum += parity ? (long) fOid[fi] * y : fOid[fi];
+                                        if (fX[fi] > maxX) {
+                                            maxX = fX[fi];
+                                        }
+                                        hasAny = true;
+                                        if (fTs[fi] == lo) {
+                                            hasAtLo = true;
+                                        }
+                                    }
+                                }
+                                if (!hasAtLo) {
+                                    for (int fi = fWinLo - 1; fi >= 0; fi--) {
+                                        if (fX[fi] % 7 == bk && (!parity || fOid[fi] % 2 == y % 2)) {
+                                            sum += parity ? (long) fOid[fi] * y : fOid[fi];
+                                            if (fX[fi] > maxX) {
+                                                maxX = fX[fi];
+                                            }
+                                            hasAny = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                                out.add(new long[]{y, hasAny ? sum : Numbers.LONG_NULL, hasAny ? maxX : Numbers.LONG_NULL});
+                            }
+                        }
+                        case 7 -> {
+                            header = "x\tn\tm\n";
+                            int bWinLo = 0;
+                            for (int fi = 0; fi < fN; fi++) {
+                                final long fk = fX[fi] % 7;
+                                final long oid = fOid[fi];
+                                final long lo = fTs[fi] - 2_000_000L;
+                                final long hi = fTs[fi] + 2_000_000L;
+                                while (bWinLo < 1_000 && bTs[bWinLo] < lo) {
+                                    bWinLo++;
+                                }
+                                long sum = 0;
+                                long maxY = Long.MIN_VALUE;
+                                boolean hasAny = false;
+                                boolean hasAtLo = false;
+                                for (int bi = bWinLo; bi < 1_000 && bTs[bi] <= hi; bi++) {
+                                    final long y = bi + 1L;
+                                    if (y % 7 == fk && oid % 2 == y % 2) {
+                                        sum += oid * y;
+                                        if (y > maxY) {
+                                            maxY = y;
+                                        }
+                                        hasAny = true;
+                                        if (bTs[bi] == lo) {
+                                            hasAtLo = true;
+                                        }
+                                    }
+                                }
+                                if (!hasAtLo) {
+                                    for (int bi = bWinLo - 1; bi >= 0; bi--) {
+                                        final long y = bi + 1L;
+                                        if (y % 7 == fk && oid % 2 == y % 2) {
+                                            sum += oid * y;
+                                            if (y > maxY) {
+                                                maxY = y;
+                                            }
+                                            hasAny = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                                out.add(new long[]{fX[fi], hasAny ? sum : Numbers.LONG_NULL, hasAny ? maxY : Numbers.LONG_NULL});
+                            }
+                        }
+                        case 8 -> {
+                            header = "x\tn\ty\n";
+                            for (int fi = 0; fi < fN; fi++) {
+                                for (long y = 1; y <= 5; y++) {
+                                    out.add(new long[]{fX[fi], fOid[fi], y});
+                                }
+                            }
+                        }
+                        default -> throw new AssertionError();
+                    }
+                    out.sort(cmp3);
+                    final StringBuilder expected = new StringBuilder(header);
+                    for (long[] r : out) {
+                        for (int c = 0; c < r.length; c++) {
+                            if (c > 0) {
+                                expected.append('\t');
+                            }
+                            expected.append(r[c] == Numbers.LONG_NULL ? "null" : Long.toString(r[c]));
+                        }
+                        expected.append('\n');
+                    }
                     // rows of one time come in any order
-                    final String sql = "SELECT * FROM (SELECT " + join + ") ORDER BY 1, 2, 3";
-                    TestUtils.assertEquals(join, printRows(compiler, context, String.format(sql, "fields", "c.oid"), QueryEngine.LEGACY),
+                    final String sql = "SELECT * FROM (SELECT " + joins[ji] + ") ORDER BY 1, 2, 3";
+                    TestUtils.assertEquals(joins[ji], expected,
                             printRows(compiler, context, String.format(sql, records, "(c.r).oid"), QueryEngine.BATCH));
                 }
                 for (String table : new String[]{"a", "b", "fields"}) {
@@ -4562,19 +7996,46 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                     final int read = shape == 2 ? (n + 1) / 2 : shape == 7 ? n - 2 : n;
                     final int evaluated = read - (waits[i] <= read ? 1 : 0);
                     final String sql = String.format(shapes[shape], waits[i], n);
-                    // legacy waits in place, so it reads the table once its WAL is applied, and its parallel filter
-                    // evaluates whole frames
-                    execute("INSERT INTO waiting VALUES (" + i + ")");
-                    drainWalQueue();
-                    final StringSink expected = new StringSink();
-                    TestLatchedCounterFunctionFactory.reset(null);
-                    sqlExecutionContext.setParallelFilterEnabled(false);
-                    try {
-                        printSql(sql, expected);
-                    } finally {
-                        sqlExecutionContext.setParallelFilterEnabled(true);
+                    final StringBuilder expected = new StringBuilder();
+                    switch (shape) {
+                        case 0, 1, 3 -> {
+                            expected.append("v\tv1\n");
+                            for (int v = 1; v <= n; v++) {
+                                expected.append(v).append('\t').append(v).append('\n');
+                            }
+                        }
+                        case 2 -> {
+                            expected.append("v\tv1\n");
+                            for (int k = 0; k < n; k++) {
+                                expected.append(k / 2 + 1).append('\t').append(k % 2 + 1).append('\n');
+                            }
+                        }
+                        case 4 -> {
+                            expected.append("v\tv1\n");
+                            for (int v = 1; v <= n; v++) {
+                                expected.append(v).append('\t').append(v <= 3 ? "null" : Integer.toString(v - 3)).append('\n');
+                            }
+                        }
+                        case 5 -> {
+                            expected.append("v\tcount\n");
+                            for (int v = 1; v <= n; v++) {
+                                expected.append(v).append('\t').append(v <= 3 ? 1 : 2).append('\n');
+                            }
+                        }
+                        case 6 -> {
+                            expected.append("v\n");
+                            for (int v = 1; v <= n; v++) {
+                                expected.append(v).append('\n');
+                            }
+                        }
+                        case 7 -> {
+                            expected.append("v\n1\n2\n");
+                            for (int v = 1; v <= n - 2; v++) {
+                                expected.append(v).append('\n');
+                            }
+                        }
+                        default -> throw new AssertionError();
                     }
-                    Assert.assertEquals(sql, evaluated, TestLatchedCounterFunctionFactory.getCount());
                     execute("INSERT INTO waiting VALUES (" + i + ")");
                     TestLatchedCounterFunctionFactory.reset(null);
                     final StringSink actual = new StringSink();
@@ -4583,29 +8044,22 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                     TestUtils.assertEquals(sql, expected, actual);
                 }
             }
-            // the JOIN that builds its hash table from the filtered input reads its whole input before its first row, as
-            // legacy's does, so it evaluates every row and waits beyond the LIMIT. So does legacy's DISTINCT, where the
-            // batch one stops at the row that completes the keys the LIMIT takes
-            final String[] whole = {
-                    "SELECT DISTINCT CASE WHEN " + predicate + " THEN a.k END k FROM w a LIMIT 3",
-                    "SELECT a.v, b.v FROM " + filteredW + " a JOIN u b ON a.v = b.v LIMIT 3"
+            // the JOIN that builds its hash table from the filtered input reads its whole input before its first row,
+            // so it evaluates every row and waits beyond the LIMIT; DISTINCT stops at the row that completes the keys
+            final String[][] whole = {
+                    {"SELECT DISTINCT CASE WHEN " + predicate + " THEN a.k END k FROM w a LIMIT 3", "k\n0\n1\n2\n"},
+                    {"SELECT a.v, b.v FROM " + filteredW + " a JOIN u b ON a.v = b.v LIMIT 3", "v\tv1\n1\t1\n2\t2\n3\t3\n"}
             };
-            for (String shape : whole) {
-                final String sql = String.format(shape, 4_000);
-                final boolean stopsEarly = shape.contains("DISTINCT");
-                execute("INSERT INTO waiting VALUES (0)");
-                drainWalQueue();
-                final StringSink expected = new StringSink();
-                TestLatchedCounterFunctionFactory.reset(null);
-                printSql(sql, expected);
-                Assert.assertEquals(sql, 4_999, TestLatchedCounterFunctionFactory.getCount());
+            for (String[] shape : whole) {
+                final String sql = String.format(shape[0], 4_000);
+                final boolean stopsEarly = shape[0].contains("DISTINCT");
                 execute("INSERT INTO waiting VALUES (0)");
                 TestLatchedCounterFunctionFactory.reset(null);
                 final StringSink actual = new StringSink();
                 Assert.assertEquals(sql, stopsEarly ? 0 : 1, pollFilterBatches(sql, new IntList(), actual));
                 Assert.assertEquals(sql, stopsEarly ? 3 : 4_999, TestLatchedCounterFunctionFactory.getCount());
                 // neither promises an order of its rows
-                TestUtils.assertEquals(sql, sortedRows(expected), sortedRows(actual));
+                TestUtils.assertEquals(sql, sortedRows(shape[1]), sortedRows(actual));
             }
         });
     }
@@ -4652,19 +8106,32 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                 // 6) SAMPLE BY FILL (BatchStageRule.FILL + BatchStageRule.SAMPLE_BY)
                 final String fillSql = "SELECT ts, sum(f) s FROM " + observedJoin + " SAMPLE BY 10s FILL(PREV) LIMIT 10";
 
+                final long t0 = parseMicros("2024-01-01T00:00:00.000000Z");
+                final StringBuilder sampleExpected = new StringBuilder("ts\ts\n");
+                for (int i = 0; i < 10; i++) {
+                    sampleExpected.append(formatTimestamp(t0 + i * 10_000_000L)).append("\t20\n");
+                }
                 final String[][] cases = {
-                        {asofLeftSql, "Asof Join Frame Lookup", "exact"},
-                        {asofRightSql, "Asof Join", "bounded"},
-                        {windowJoinSql, "Window Join", "exact"},
-                        {mergeSql, "Merge Union All", "exact"},
-                        {sampleSql, "Sample By", "bounded"},
-                        {fillSql, "Sample By", "bounded"},
+                        {asofLeftSql, "Asof Join Frame Lookup", "5",
+                                "v\tf\tv1\n1\t1\t1\n1\t1\t1\n2\t1\t2\n2\t1\t2\n3\t1\t3\n3\t1\t3\n4\t1\t4\n4\t1\t4\n5\t1\t5\n5\t1\t5\n"},
+                        {asofRightSql, "Asof Join", "3999",
+                                "v\tv1\tf\n1\t1\t1\n2\t2\t1\n3\t3\t1\n4\t4\t1\n5\t5\t1\n6\t6\t1\n7\t7\t1\n8\t8\t1\n9\t9\t1\n10\t10\t1\n"},
+                        {windowJoinSql, "Window Join", "5",
+                                "v\tf\tcount\n1\t1\t1\n1\t1\t1\n2\t1\t1\n2\t1\t1\n3\t1\t1\n3\t1\t1\n4\t1\t2\n4\t1\t2\n5\t1\t2\n5\t1\t2\n"},
+                        {mergeSql, "Merge Union All", "4",
+                                "ts\tv\tf\n"
+                                        + "2024-01-01T00:00:00.000000Z\t1\t1\n2024-01-01T00:00:00.000000Z\t1\t1\n2024-01-01T00:00:00.000000Z\t1\t0\n"
+                                        + "2024-01-01T00:00:01.000000Z\t2\t1\n2024-01-01T00:00:01.000000Z\t2\t1\n2024-01-01T00:00:01.000000Z\t2\t0\n"
+                                        + "2024-01-01T00:00:02.000000Z\t3\t1\n2024-01-01T00:00:02.000000Z\t3\t1\n2024-01-01T00:00:02.000000Z\t3\t0\n"
+                                        + "2024-01-01T00:00:03.000000Z\t4\t1\n"},
+                        {sampleSql, "Sample By", "3999", sampleExpected.toString()},
+                        {fillSql, "Sample By", "3999", sampleExpected.toString()},
                 };
 
                 for (String[] testCase : cases) {
                     final String sql = testCase[0];
                     final String parentOp = testCase[1];
-                    final boolean expectExact = "exact".equals(testCase[2]);
+                    final int maxEval = Integer.parseInt(testCase[2]);
 
                     final String plan = explainBatch(compiler, context, sql);
                     if ("Merge Union All".equals(parentOp) || "Asof Join".equals(parentOp)) {
@@ -4675,31 +8142,15 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                     Assert.assertEquals(plan, 1, countPlanLines(plan, "Hash Join", 1));
                     TestUtils.assertContains(sql, plan, demandNote);
 
-                    // Run LEGACY on drained WAL to capture expected rows and legacy evaluation count.
-                    drainWalQueue();
-                    final StringSink expected = new StringSink();
-                    TestLatchedCounterFunctionFactory.reset(null);
-                    context.setParallelFilterEnabled(false);
-                    try {
-                        TestUtils.printSql(compiler, context, sql, expected);
-                    } finally {
-                        context.setParallelFilterEnabled(true);
-                    }
-                    final int evaluated = TestLatchedCounterFunctionFactory.getCount();
-
                     // Insert an undrained WAL row before BATCH so evaluating v = 4_000 would suspend.
                     execute("INSERT INTO waiting VALUES (0)");
                     TestLatchedCounterFunctionFactory.reset(null);
                     final StringSink actual = new StringSink();
                     Assert.assertEquals(sql, 0, pollWalWaits(compiler, context, sql, actual));
                     final int batchCount = TestLatchedCounterFunctionFactory.getCount();
-                    if (expectExact) {
-                        Assert.assertTrue(sql + " evaluated too many rows [legacy=" + evaluated + ", batch=" + batchCount + ']',
-                                batchCount > 0 && batchCount <= evaluated);
-                    } else {
-                        Assert.assertTrue(sql + " evaluated too many rows: " + batchCount, batchCount > 0 && batchCount < 4_000);
-                    }
-                    TestUtils.assertEquals(sql, expected, actual);
+                    Assert.assertTrue(sql + " evaluated too many rows [max=" + maxEval + ", batch=" + batchCount + ']',
+                            batchCount > 0 && batchCount <= maxEval);
+                    TestUtils.assertEquals(sql, testCase[3], actual);
                 }
             } finally {
                 pool.halt();
@@ -4719,27 +8170,27 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                     CASE WHEN x % 11 = 0 THEN NULL ELSE x::DOUBLE END v,
                     timestamp_sequence(0, 1000000) ts FROM long_sequence(32793)) TIMESTAMP(ts) PARTITION BY HOUR
                     """, context);
-            for (String key : new String[]{"k", "many", "small_key", "late_collision"}) {
-                for (String filter : new String[]{"", " WHERE id % 5 != 1"}) {
+            final String[] keys = {"k", "many", "small_key", "late_collision"};
+            for (int ki = 0; ki < keys.length; ki++) {
+                final String key = keys[ki];
+                for (int fi = 0; fi < 2; fi++) {
+                    final String filter = fi == 0 ? "" : " WHERE id % 5 != 1";
                     final String sql = "SELECT id, avg(v) OVER (PARTITION BY " + key + ") FROM cached_int_groups" + filter;
                     TestUtils.assertContains(sql, explainBatch(compiler, context, sql), "Cached Window");
-                    assertParallelMatchesLegacy(compiler, context, sql);
+                    assertParallelBatchOrdered(compiler, context, sql, cachedIntGroupsWindowExpected(ki, 1, 32_793, fi == 1));
                 }
             }
-            assertParallelMatchesLegacy(compiler, context, "SELECT id, avg(v) OVER (PARTITION BY k) FROM cached_int_groups WHERE id < 17");
+            assertParallelBatchOrdered(compiler, context,
+                    "SELECT id, avg(v) OVER (PARTITION BY k) FROM cached_int_groups WHERE id < 17",
+                    cachedIntGroupsWindowExpected(0, 1, 16, false));
             final String bound = "SELECT id, avg(v) OVER (PARTITION BY small_key) FROM cached_int_groups WHERE id >= :lo";
             context.getBindVariableService().setLong("lo", 1);
             final QueryEngine previousEngine = context.getQueryEngine();
-            context.setQueryEngine(QueryEngine.LEGACY);
-            try (RecordCursorFactory legacy = compiler.compile(bound, context).getRecordCursorFactory()) {
-                context.setQueryEngine(QueryEngine.BATCH);
-                try (RecordCursorFactory batch = compiler.compile(bound, context).getRecordCursorFactory()) {
-                    for (long lo : new long[]{1, 8195, 32790, 7}) {
-                        context.getBindVariableService().setLong("lo", lo);
-                        try (RecordCursor expected = legacy.getCursor(context); RecordCursor actual = batch.getCursor(context)) {
-                            TestUtils.assertEquals(expected, legacy.getMetadata(), actual, batch.getMetadata(), false);
-                        }
-                    }
+            context.setQueryEngine(QueryEngine.BATCH);
+            try (RecordCursorFactory batch = compiler.compile(bound, context).getRecordCursorFactory()) {
+                for (long lo : new long[]{1, 8195, 32790, 7}) {
+                    context.getBindVariableService().setLong("lo", lo);
+                    TestUtils.assertEquals(bound, cachedIntGroupsWindowExpected(2, (int) lo, 32_793, false), printFactoryRows(batch, context));
                 }
             } finally {
                 context.getBindVariableService().clear();
@@ -4778,7 +8229,6 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                     2024-01-01T02:00:00.000000Z\tnull\t1\t1\t5
                     """;
             assertBatch(sql, expected, "ts");
-            assertBatchMatchesLegacy(sql);
         });
     }
 
@@ -4798,7 +8248,6 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                     1\t3\t2.5
                     1000\t4\t3.5
                     """, null);
-            assertBatchMatchesLegacy(sql);
         });
     }
 
@@ -4817,7 +8266,23 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                             FROM long_sequence(1_280)
                         )
                     ) TIMESTAMP(ts) PARTITION BY DAY""", context);
-            assertParallelMatchesLegacy(compiler, context, "SELECT c4, k, min(c0) m, count() c FROM t ORDER BY c4, k");
+            final TreeMap<String, long[]> groups = new TreeMap<>();
+            for (int x = 1; x <= 1_280; x++) {
+                final int rem = (x - 1) % 40;
+                final int id = rem < 30 ? rem : 100 + ((x - 1) / 40) * 10 + rem - 30;
+                final String c4 = rpad("k" + id, (id * 397) % 3_000 + 1, 'p');
+                final long[] st = groups.get(c4);
+                if (st == null) {
+                    groups.put(c4, new long[]{x, 1L});
+                } else {
+                    st[1]++;
+                }
+            }
+            final StringBuilder expected = new StringBuilder("c4\tk\tm\tc\n");
+            for (Map.Entry<String, long[]> e : groups.entrySet()) {
+                expected.append(e.getKey()).append("\t0\t").append(formatDouble(e.getValue()[0])).append('\t').append(e.getValue()[1]).append('\n');
+            }
+            assertParallelBatchOrdered(compiler, context, "SELECT c4, k, min(c0) m, count() c FROM t ORDER BY c4, k", expected);
         });
     }
 
@@ -4833,13 +8298,48 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
             engine.execute("insert into prices select timestamp_sequence('2024-01-02', 10_000_000), "
                     + "case x%5 when 0 then 'B' when 1 then 'A' else 'C' end, x, 'value-' || x from long_sequence(17280)", context);
             engine.execute("alter table prices convert partition to parquet where ts<'2024-01-03'", context);
-            for (String day : new String[]{"2024-01-01", "2024-01-02", "2024-01-03"}) {
-                for (String order : new String[]{"k, ts desc", "k desc, ts"}) {
+            final String[] days = {"2024-01-01", "2024-01-02", "2024-01-03"};
+            for (int di = 0; di < days.length; di++) {
+                final String day = days[di];
+                final int xLo = di == 2 ? 8_641 : 1;
+                final int xHi = di == 2 ? 17_280 : 8_640;
+                final boolean day0 = di == 0;
+                final String[] orders = {"k, ts desc", "k desc, ts"};
+                for (int oi = 0; oi < orders.length; oi++) {
+                    final String order = orders[oi];
+                    final String[] kSeq = oi == 0 ? new String[]{"A", "B"} : new String[]{"B", "A"};
+                    final StringBuilder expVkn = new StringBuilder("v\tk\tnote\n");
+                    final StringBuilder expVk = new StringBuilder("v\tk\n");
+                    final List<String> mod7Rows = new ArrayList<>();
+                    for (String targetK : kSeq) {
+                        final int start = oi == 0 ? xHi : xLo;
+                        final int end = oi == 0 ? xLo - 1 : xHi + 1;
+                        final int step = oi == 0 ? -1 : 1;
+                        for (int x = start; x != end; x += step) {
+                            final int rem = x % 5;
+                            final String rowK = day0
+                                    ? (rem == 0 ? "A" : rem == 1 ? "B" : "C")
+                                    : (rem == 0 ? "B" : rem == 1 ? "A" : "C");
+                            if (!targetK.equals(rowK)) {
+                                continue;
+                            }
+                            final String note = day0 ? "" : ("value-" + x);
+                            expVkn.append(x).append('\t').append(rowK).append('\t').append(note).append('\n');
+                            expVk.append(x).append('\t').append(rowK).append('\n');
+                            if (x % 7 == 2) {
+                                mod7Rows.add(x + "\t" + note + "\n");
+                            }
+                        }
+                    }
+                    final StringBuilder expTail = new StringBuilder("v\tnote\n");
+                    for (int i = Math.max(0, mod7Rows.size() - 5); i < mod7Rows.size(); i++) {
+                        expTail.append(mod7Rows.get(i));
+                    }
                     final String source = " from prices where k in ('B','A','B') and ts in '" + day + "'";
                     final String tail = " order by " + order;
-                    assertParallelMatchesLegacy(compiler, context, "select v, k, note" + source + tail);
-                    assertParallelMatchesLegacy(compiler, context, "select v, k" + source + tail);
-                    assertParallelMatchesLegacy(compiler, context, "select v, note" + source + " and v%7=2" + tail + " limit -5");
+                    assertParallelBatchOrdered(compiler, context, "select v, k, note" + source + tail, expVkn);
+                    assertParallelBatchOrdered(compiler, context, "select v, k" + source + tail, expVk);
+                    assertParallelBatchOrdered(compiler, context, "select v, note" + source + " and v%7=2" + tail + " limit -5", expTail);
                 }
             }
         });
@@ -4870,11 +8370,14 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                     """, context);
             try (SqlExecutionContextImpl serial = aggregateParSerialContext(engine, context)) {
                 for (String key : new String[]{"k", "l"}) {
+                    final boolean isLong = "l".equals(key);
                     final String full = "SELECT " + key + ", sum(d), count(*), sum(n) FROM ordered_groups";
                     assertPlanLine(compiler, context, full, "Partial Group By", 4);
-                    final String expectedFull = printRows(compiler, serial, full.replace(" FROM", ", sum(abs(d)) FROM"), QueryEngine.LEGACY);
+                    final String expectedFull = orderedNumericGroupsExpected(isLong, 1, false);
                     assertNumericGroups(full, expectedFull, printRows(compiler, context, full, QueryEngine.BATCH));
-                    for (String where : new String[]{"", " AND id%7<>2"}) {
+                    for (int wi = 0; wi < 2; wi++) {
+                        final boolean filterMod7 = wi == 1;
+                        final String where = filterMod7 ? " AND id%7<>2" : "";
                         final String sql = "SELECT " + key + ", sum(d), count(*), sum(n) FROM ordered_groups WHERE id>=:lo" + where;
                         context.getBindVariableService().setLong("lo", 1);
                         assertPlanLine(compiler, context, sql, "Partial Group By", 4);
@@ -4884,7 +8387,7 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                             for (long lo : new long[]{1, 24578, 131050, 132000, 1}) {
                                 serial.getBindVariableService().setLong("lo", lo);
                                 context.getBindVariableService().setLong("lo", lo);
-                                final String expected = printRows(compiler, serial, sql.replace(" FROM", ", sum(abs(d)) FROM"), QueryEngine.LEGACY);
+                                final String expected = orderedNumericGroupsExpected(isLong, lo, filterMod7);
                                 assertNumericGroups(sql, expected, printFactoryRows(grouped, context));
                                 assertNumericGroups(sql, expected, printRows(compiler, serial, sql, QueryEngine.BATCH));
                             }
@@ -4948,10 +8451,63 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
             execute("CREATE TABLE a AS (SELECT x::int k, (x * 2)::int x, rnd_symbol('p', 'q', NULL) s FROM long_sequence(3_000))");
             execute("CREATE TABLE c AS (SELECT x::int y, rnd_varchar('m', 'n', NULL) v FROM long_sequence(3))");
             execute("CREATE TABLE d AS (SELECT x::int k, (x % 50)::int w FROM long_sequence(2_500))");
+            final TableData a = TableData.read(engine, "a");
+            final TableData c = TableData.read(engine, "c");
+            final int aS = a.col("s"), cV = c.col("v");
             for (String join : new String[]{"RIGHT", "FULL"}) {
-                assertBatchMatchesLegacyUnordered("SELECT a.k, a.s, c.y, c.v, d.k, d.w FROM a CROSS JOIN c " + join + " JOIN d ON a.x = d.k");
-                assertBatchMatchesLegacyUnordered("SELECT a.k, c.y, d.k FROM (SELECT * FROM a WHERE k < 60) a CROSS JOIN c " + join
-                        + " JOIN (SELECT * FROM d WHERE k < 40) d ON a.k < d.w");
+                final boolean isFull = "FULL".equals(join);
+                final StringBuilder q1 = new StringBuilder("k\ts\ty\tv\tk1\tw\n");
+                for (int dk = 1; dk <= 2_500; dk++) {
+                    final int dw = dk % 50;
+                    if (dk % 2 == 0) {
+                        final int ak = dk / 2;
+                        for (int ci = 0; ci < 3; ci++) {
+                            q1.append(ak).append('\t').append(a.printed[ak - 1][aS]).append('\t')
+                                    .append(ci + 1).append('\t').append(c.printed[ci][cV]).append('\t')
+                                    .append(dk).append('\t').append(dw).append('\n');
+                        }
+                    } else {
+                        q1.append("null\t\tnull\t\t").append(dk).append('\t').append(dw).append('\n');
+                    }
+                }
+                if (isFull) {
+                    for (int ak = 1_251; ak <= 3_000; ak++) {
+                        for (int ci = 0; ci < 3; ci++) {
+                            q1.append(ak).append('\t').append(a.printed[ak - 1][aS]).append('\t')
+                                    .append(ci + 1).append('\t').append(c.printed[ci][cV]).append("\tnull\tnull\n");
+                        }
+                    }
+                }
+                assertBatchUnordered("SELECT a.k, a.s, c.y, c.v, d.k, d.w FROM a CROSS JOIN c " + join + " JOIN d ON a.x = d.k", q1.toString());
+                final StringBuilder q2 = new StringBuilder("k\ty\tk1\n");
+                final boolean[] aMatched = new boolean[60];
+                for (int dk = 1; dk < 40; dk++) {
+                    final int dw = dk % 50;
+                    boolean dMatched = false;
+                    for (int ak = 1; ak < 60; ak++) {
+                        if (ak < dw) {
+                            dMatched = true;
+                            aMatched[ak] = true;
+                            for (int cy = 1; cy <= 3; cy++) {
+                                q2.append(ak).append('\t').append(cy).append('\t').append(dk).append('\n');
+                            }
+                        }
+                    }
+                    if (!dMatched) {
+                        q2.append("null\tnull\t").append(dk).append('\n');
+                    }
+                }
+                if (isFull) {
+                    for (int ak = 1; ak < 60; ak++) {
+                        if (!aMatched[ak]) {
+                            for (int cy = 1; cy <= 3; cy++) {
+                                q2.append(ak).append('\t').append(cy).append("\tnull\n");
+                            }
+                        }
+                    }
+                }
+                assertBatchUnordered("SELECT a.k, c.y, d.k FROM (SELECT * FROM a WHERE k < 60) a CROSS JOIN c " + join
+                        + " JOIN (SELECT * FROM d WHERE k < 40) d ON a.k < d.w", q2.toString());
             }
         });
     }
@@ -5002,21 +8558,244 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
     public void testOuterCrossJoinMatchesLegacy() throws Exception {
         assertMemoryLeak(() -> {
             createOuterCrossTables();
+            final int[][] aRows = {{1, 1, 0}, {2, 2, 1}, {3, 3, -1}, {Numbers.INT_NULL, 4, 0}, {2, 5, 1}};
+            final String[] aSyms = {"p", "q"};
+            final Object[][] cRows = {{10, "ten"}, {20, null}, {Numbers.INT_NULL, "n"}};
+            final Object[][] oRows = {{7, "seven"}};
+            final Object[][] eRows = {};
+            final int[][] dRows = {{2, 1}, {5, 2}, {Numbers.INT_NULL, 3}, {2, 4}, {9, 5}};
+            final Object[][][] crosses = {cRows, oRows, eRows};
+            final String[] crossNames = {"c", "o", "e"};
             for (String join : new String[]{"RIGHT", "FULL"}) {
-                for (String cross : new String[]{"c", "o", "e"}) {
+                final boolean isFull = "FULL".equals(join);
+                for (int ci = 0; ci < crossNames.length; ci++) {
+                    final String cross = crossNames[ci];
+                    final Object[][] cr = crosses[ci];
                     final String from = " FROM a CROSS JOIN " + cross + " c " + join + " JOIN d ON ";
-                    assertBatchMatchesLegacyUnordered("SELECT a.k, a.x, a.s, c.y, c.v, d.k dk, d.w" + from + "a.x = d.k");
-                    assertBatchMatchesLegacyUnordered("SELECT a.k, c.y, d.w" + from + "a.x < d.w");
-                    assertBatchMatchesLegacyUnordered("SELECT a.k, a.s, c.y, d.w" + from + "a.x = d.k AND a.s = 'q'");
-                    assertBatchMatchesLegacyUnordered("SELECT a.k, c.y, c.v, d.w" + from + "a.x = d.k WHERE c.y > 10 OR c.v IS NULL");
-                    assertBatchMatchesLegacyUnordered("SELECT a.k, c.y, d.w" + from + "a.x = d.k WHERE coalesce(a.k, 0) + d.w > 3");
-                    assertBatchMatchesLegacyUnordered("SELECT count() n, sum(c.y) sy, sum(d.w) sw, count(a.s) ns" + from + "a.x = d.k");
+                    final List<Object[]> ac = new ArrayList<>();
+                    for (int[] a : aRows) {
+                        for (Object[] c : cr) {
+                            ac.add(new Object[]{a[0], a[1], a[2] < 0 ? null : aSyms[a[2]], c[0], c[1]});
+                        }
+                    }
+                    // 1. a.x = d.k (plus derived WHERE / aggregate queries)
+                    final StringBuilder q1 = new StringBuilder("k\tx\ts\ty\tv\tdk\tw\n");
+                    final StringBuilder q4 = new StringBuilder("k\ty\tv\tw\n");
+                    final StringBuilder q5 = new StringBuilder("k\ty\tw\n");
+                    long n6 = 0, sy6 = 0, sw6 = 0, ns6 = 0;
+                    boolean hasSy6 = false, hasSw6 = false;
+                    final boolean[] acMatched1 = new boolean[ac.size()];
+                    for (int[] d : dRows) {
+                        boolean dMatched = false;
+                        for (int i = 0; i < ac.size(); i++) {
+                            final Object[] l = ac.get(i);
+                            if ((int) l[1] == d[0]) {
+                                dMatched = true;
+                                acMatched1[i] = true;
+                                final int ak = (int) l[0];
+                                final String as = (String) l[2];
+                                final int cy = (int) l[3];
+                                final String cv = (String) l[4];
+                                q1.append(ak == Numbers.INT_NULL ? "null" : ak).append('\t').append(l[1]).append('\t')
+                                        .append(as == null ? "" : as).append('\t').append(cy == Numbers.INT_NULL ? "null" : cy).append('\t')
+                                        .append(cv == null ? "" : cv).append('\t').append(d[0] == Numbers.INT_NULL ? "null" : d[0]).append('\t').append(d[1]).append('\n');
+                                if ((cy != Numbers.INT_NULL && cy > 10) || cv == null) {
+                                    q4.append(ak == Numbers.INT_NULL ? "null" : ak).append('\t').append(cy == Numbers.INT_NULL ? "null" : cy).append('\t')
+                                            .append(cv == null ? "" : cv).append('\t').append(d[1]).append('\n');
+                                }
+                                if ((ak == Numbers.INT_NULL ? 0 : ak) + d[1] > 3) {
+                                    q5.append(ak == Numbers.INT_NULL ? "null" : ak).append('\t').append(cy == Numbers.INT_NULL ? "null" : cy).append('\t').append(d[1]).append('\n');
+                                }
+                                n6++;
+                                if (cy != Numbers.INT_NULL) {
+                                    sy6 += cy;
+                                    hasSy6 = true;
+                                }
+                                sw6 += d[1];
+                                hasSw6 = true;
+                                if (as != null) {
+                                    ns6++;
+                                }
+                            }
+                        }
+                        if (!dMatched) {
+                            q1.append("null\tnull\t\tnull\t\t").append(d[0] == Numbers.INT_NULL ? "null" : d[0]).append('\t').append(d[1]).append('\n');
+                            q4.append("null\tnull\t\t").append(d[1]).append('\n');
+                            if (d[1] > 3) {
+                                q5.append("null\tnull\t").append(d[1]).append('\n');
+                            }
+                            n6++;
+                            sw6 += d[1];
+                            hasSw6 = true;
+                        }
+                    }
+                    if (isFull) {
+                        for (int i = 0; i < ac.size(); i++) {
+                            if (!acMatched1[i]) {
+                                final Object[] l = ac.get(i);
+                                final int ak = (int) l[0];
+                                final String as = (String) l[2];
+                                final int cy = (int) l[3];
+                                final String cv = (String) l[4];
+                                q1.append(ak == Numbers.INT_NULL ? "null" : ak).append('\t').append(l[1]).append('\t')
+                                        .append(as == null ? "" : as).append('\t').append(cy == Numbers.INT_NULL ? "null" : cy).append('\t')
+                                        .append(cv == null ? "" : cv).append("\tnull\tnull\n");
+                                if ((cy != Numbers.INT_NULL && cy > 10) || cv == null) {
+                                    q4.append(ak == Numbers.INT_NULL ? "null" : ak).append('\t').append(cy == Numbers.INT_NULL ? "null" : cy).append('\t')
+                                            .append(cv == null ? "" : cv).append("\tnull\n");
+                                }
+                                n6++;
+                                if (cy != Numbers.INT_NULL) {
+                                    sy6 += cy;
+                                    hasSy6 = true;
+                                }
+                                if (as != null) {
+                                    ns6++;
+                                }
+                            }
+                        }
+                    }
+                    final String q6 = "n\tsy\tsw\tns\n" + n6 + "\t" + (hasSy6 ? Long.toString(sy6) : "null") + "\t"
+                            + (hasSw6 ? Long.toString(sw6) : "null") + "\t" + ns6 + "\n";
+                    // 2. a.x < d.w
+                    final StringBuilder q2 = new StringBuilder("k\ty\tw\n");
+                    final boolean[] acMatched2 = new boolean[ac.size()];
+                    for (int[] d : dRows) {
+                        boolean dMatched = false;
+                        for (int i = 0; i < ac.size(); i++) {
+                            final Object[] l = ac.get(i);
+                            if ((int) l[1] < d[1]) {
+                                dMatched = true;
+                                acMatched2[i] = true;
+                                final int ak = (int) l[0];
+                                final int cy = (int) l[3];
+                                q2.append(ak == Numbers.INT_NULL ? "null" : ak).append('\t').append(cy == Numbers.INT_NULL ? "null" : cy).append('\t').append(d[1]).append('\n');
+                            }
+                        }
+                        if (!dMatched) {
+                            q2.append("null\tnull\t").append(d[1]).append('\n');
+                        }
+                    }
+                    if (isFull) {
+                        for (int i = 0; i < ac.size(); i++) {
+                            if (!acMatched2[i]) {
+                                final Object[] l = ac.get(i);
+                                final int ak = (int) l[0];
+                                final int cy = (int) l[3];
+                                q2.append(ak == Numbers.INT_NULL ? "null" : ak).append('\t').append(cy == Numbers.INT_NULL ? "null" : cy).append("\tnull\n");
+                            }
+                        }
+                    }
+                    // 3. a.x = d.k AND a.s = 'q'
+                    final StringBuilder q3 = new StringBuilder("k\ts\ty\tw\n");
+                    final boolean[] acMatched3 = new boolean[ac.size()];
+                    for (int[] d : dRows) {
+                        boolean dMatched = false;
+                        for (int i = 0; i < ac.size(); i++) {
+                            final Object[] l = ac.get(i);
+                            if ((int) l[1] == d[0] && "q".equals(l[2])) {
+                                dMatched = true;
+                                acMatched3[i] = true;
+                                final int ak = (int) l[0];
+                                final int cy = (int) l[3];
+                                q3.append(ak == Numbers.INT_NULL ? "null" : ak).append("\tq\t").append(cy == Numbers.INT_NULL ? "null" : cy).append('\t').append(d[1]).append('\n');
+                            }
+                        }
+                        if (!dMatched) {
+                            q3.append("null\t\tnull\t").append(d[1]).append('\n');
+                        }
+                    }
+                    if (isFull) {
+                        for (int i = 0; i < ac.size(); i++) {
+                            if (!acMatched3[i]) {
+                                final Object[] l = ac.get(i);
+                                final int ak = (int) l[0];
+                                final String as = (String) l[2];
+                                final int cy = (int) l[3];
+                                q3.append(ak == Numbers.INT_NULL ? "null" : ak).append('\t').append(as == null ? "" : as).append('\t')
+                                        .append(cy == Numbers.INT_NULL ? "null" : cy).append("\tnull\n");
+                            }
+                        }
+                    }
+                    assertBatchUnordered("SELECT a.k, a.x, a.s, c.y, c.v, d.k dk, d.w" + from + "a.x = d.k", q1.toString());
+                    assertBatchUnordered("SELECT a.k, c.y, d.w" + from + "a.x < d.w", q2.toString());
+                    assertBatchUnordered("SELECT a.k, a.s, c.y, d.w" + from + "a.x = d.k AND a.s = 'q'", q3.toString());
+                    assertBatchUnordered("SELECT a.k, c.y, c.v, d.w" + from + "a.x = d.k WHERE c.y > 10 OR c.v IS NULL", q4.toString());
+                    assertBatchUnordered("SELECT a.k, c.y, d.w" + from + "a.x = d.k WHERE coalesce(a.k, 0) + d.w > 3", q5.toString());
+                    assertBatchUnordered("SELECT count() n, sum(c.y) sy, sum(d.w) sw, count(a.s) ns" + from + "a.x = d.k", q6);
                 }
             }
-            assertBatchMatchesLegacyUnordered("SELECT a.k, c.y, d.w, o.v FROM a CROSS JOIN c RIGHT JOIN d ON a.x = d.k JOIN o ON o.y > d.w");
-            for (String secondCross : new String[]{"e", "o", "c"}) {
-                assertBatchMatchesLegacyUnordered("SELECT a.k, c.y, d.w, b.v, f.k FROM a CROSS JOIN c FULL JOIN d ON a.x = d.k "
-                        + "CROSS JOIN " + secondCross + " b FULL JOIN d f ON d.w = f.k");
+            // a CROSS JOIN c RIGHT JOIN d ON a.x = d.k JOIN o ON o.y > d.w
+            final StringBuilder qRightO = new StringBuilder("k\ty\tw\tv\n");
+            final List<int[]> acFullD = new ArrayList<>();
+            final List<int[]> acPairs = new ArrayList<>();
+            for (int[] a : aRows) {
+                for (Object[] c : cRows) {
+                    acPairs.add(new int[]{a[0], a[1], (int) c[0]});
+                }
+            }
+            final boolean[] acMatchedFull = new boolean[acPairs.size()];
+            for (int[] d : dRows) {
+                boolean dMatched = false;
+                for (int i = 0; i < acPairs.size(); i++) {
+                    final int[] l = acPairs.get(i);
+                    if (l[1] == d[0]) {
+                        dMatched = true;
+                        acMatchedFull[i] = true;
+                        qRightO.append(l[0] == Numbers.INT_NULL ? "null" : l[0]).append('\t')
+                                .append(l[2] == Numbers.INT_NULL ? "null" : l[2]).append('\t').append(d[1]).append("\tseven\n");
+                        acFullD.add(new int[]{l[0], l[2], d[1]});
+                    }
+                }
+                if (!dMatched) {
+                    qRightO.append("null\tnull\t").append(d[1]).append("\tseven\n");
+                    acFullD.add(new int[]{Numbers.INT_NULL, Numbers.INT_NULL, d[1]});
+                }
+            }
+            for (int i = 0; i < acPairs.size(); i++) {
+                if (!acMatchedFull[i]) {
+                    final int[] l = acPairs.get(i);
+                    acFullD.add(new int[]{l[0], l[2], Numbers.INT_NULL});
+                }
+            }
+            assertBatchUnordered("SELECT a.k, c.y, d.w, o.v FROM a CROSS JOIN c RIGHT JOIN d ON a.x = d.k JOIN o ON o.y > d.w", qRightO.toString());
+            final String[] secondNames = {"e", "o", "c"};
+            final Object[][][] secondTables = {eRows, oRows, cRows};
+            for (int si = 0; si < secondNames.length; si++) {
+                final StringBuilder qChain = new StringBuilder("k\ty\tw\tv\tk1\n");
+                final Object[][] bRows = secondTables[si];
+                final boolean[] fMatched = new boolean[dRows.length];
+                for (int[] l : acFullD) {
+                    for (Object[] b : bRows) {
+                        final String bv = b[1] == null ? "" : (String) b[1];
+                        boolean lMatched = false;
+                        for (int fi = 0; fi < dRows.length; fi++) {
+                            if (l[2] == dRows[fi][0]) {
+                                lMatched = true;
+                                fMatched[fi] = true;
+                                qChain.append(l[0] == Numbers.INT_NULL ? "null" : l[0]).append('\t')
+                                        .append(l[1] == Numbers.INT_NULL ? "null" : l[1]).append('\t')
+                                        .append(l[2] == Numbers.INT_NULL ? "null" : l[2]).append('\t')
+                                        .append(bv).append('\t')
+                                        .append(dRows[fi][0] == Numbers.INT_NULL ? "null" : dRows[fi][0]).append('\n');
+                            }
+                        }
+                        if (!lMatched) {
+                            qChain.append(l[0] == Numbers.INT_NULL ? "null" : l[0]).append('\t')
+                                    .append(l[1] == Numbers.INT_NULL ? "null" : l[1]).append('\t')
+                                    .append(l[2] == Numbers.INT_NULL ? "null" : l[2]).append('\t')
+                                    .append(bv).append("\tnull\n");
+                        }
+                    }
+                }
+                for (int fi = 0; fi < dRows.length; fi++) {
+                    if (!fMatched[fi]) {
+                        qChain.append("null\tnull\tnull\t\t")
+                                .append(dRows[fi][0] == Numbers.INT_NULL ? "null" : dRows[fi][0]).append('\n');
+                    }
+                }
+                assertBatchUnordered("SELECT a.k, c.y, d.w, b.v, f.k FROM a CROSS JOIN c FULL JOIN d ON a.x = d.k "
+                        + "CROSS JOIN " + secondNames[si] + " b FULL JOIN d f ON d.w = f.k", qChain.toString());
             }
         });
     }
@@ -5027,13 +8806,58 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
             engine.execute("CREATE TABLE a AS (SELECT x::int k, (x * 2)::int x, rnd_symbol('p', 'q', NULL) s FROM long_sequence(200_000))", context);
             engine.execute("CREATE TABLE c AS (SELECT x::int y FROM long_sequence(3))", context);
             engine.execute("CREATE TABLE d AS (SELECT x::int k, (x % 50)::int w FROM long_sequence(150_000))", context);
-            for (String sql : new String[]{
-                    "SELECT count() n, sum(a.k) sk, sum(c.y) sy, sum(d.w) sw, count(a.s) ns FROM a CROSS JOIN c RIGHT JOIN d ON a.x = d.k",
-                    "SELECT count() n, sum(a.k) sk, sum(c.y) sy, sum(d.w) sw FROM a CROSS JOIN c FULL JOIN d ON a.x = d.k WHERE a.k % 3 = 0 OR d.k IS NULL",
-                    "SELECT a.k, c.y, d.k FROM a CROSS JOIN c RIGHT JOIN d ON a.x = d.k ORDER BY d.k DESC, c.y LIMIT 7"
-            }) {
-                assertParallelMatchesLegacy(compiler, context, sql);
+            final TableData aData = TableData.read(engine, "a");
+            final int aS = aData.col("s");
+            long rN = 0, rSk = 0, rSy = 0, rSw = 0, rNs = 0;
+            for (int dk = 1; dk <= 150_000; dk++) {
+                final int dw = dk % 50;
+                if (dk % 2 == 0) {
+                    final int ak = dk / 2;
+                    rN += 3;
+                    rSk += 3L * ak;
+                    rSy += 6L;
+                    rSw += 3L * dw;
+                    if (!aData.isNull[ak - 1][aS]) {
+                        rNs += 3;
+                    }
+                } else {
+                    rN += 1;
+                    rSw += dw;
+                }
             }
+            long fN = 0, fSk = 0, fSy = 0, fSw = 0;
+            for (int ak = 1; ak <= 200_000; ak++) {
+                if (ak <= 75_000) {
+                    if (ak % 3 == 0) {
+                        fN += 3;
+                        fSk += 3L * ak;
+                        fSy += 6L;
+                        fSw += 3L * ((2 * ak) % 50);
+                    }
+                } else {
+                    fN += 3;
+                    fSk += 3L * ak;
+                    fSy += 6L;
+                }
+            }
+            assertParallelBatchOrdered(compiler, context,
+                    "SELECT count() n, sum(a.k) sk, sum(c.y) sy, sum(d.w) sw, count(a.s) ns FROM a CROSS JOIN c RIGHT JOIN d ON a.x = d.k",
+                    "n\tsk\tsy\tsw\tns\n" + rN + "\t" + rSk + "\t" + rSy + "\t" + rSw + "\t" + rNs + "\n");
+            assertParallelBatchOrdered(compiler, context,
+                    "SELECT count() n, sum(a.k) sk, sum(c.y) sy, sum(d.w) sw FROM a CROSS JOIN c FULL JOIN d ON a.x = d.k WHERE a.k % 3 = 0 OR d.k IS NULL",
+                    "n\tsk\tsy\tsw\n" + fN + "\t" + fSk + "\t" + fSy + "\t" + fSw + "\n");
+            assertParallelBatchOrdered(compiler, context,
+                    "SELECT a.k, c.y, d.k FROM a CROSS JOIN c RIGHT JOIN d ON a.x = d.k ORDER BY d.k DESC, c.y LIMIT 7",
+                    """
+                            k\ty\tk1
+                            75000\t1\t150000
+                            75000\t2\t150000
+                            75000\t3\t150000
+                            null\tnull\t149999
+                            74999\t1\t149998
+                            74999\t2\t149998
+                            74999\t3\t149998
+                            """);
         });
     }
 
@@ -5046,7 +8870,8 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
             engine.execute("insert into build values (1,1,'0'),(2,1,'0'),(3,1,'bad'),(4,1,'0'),(5,1,'0'),(6,9,'bad')", context);
             for (String condition : new String[]{"p.k=b.k", "p.k+b.k=2"}) {
                 final String from = " from probe p left join build b on " + condition;
-                assertParallelMatchesLegacy(compiler, context, "select p.id, b.id" + from + " and b.id<>3 and b.v<=p.id");
+                assertParallelBatchUnordered(compiler, context, "select p.id, b.id" + from + " and b.id<>3 and b.v<=p.id",
+                        "id\tid1\n5\t1\n5\t2\n5\t4\n5\t5\n7\tnull\n");
                 final String sql = "select b.id" + from + " and b.v<=p.id";
                 context.setQueryEngine(QueryEngine.BATCH);
                 final StringSink actual = new StringSink();
@@ -5084,9 +8909,19 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
             // the sum of a DECIMAL(4, 0), which can overflow, has partial states as well
             final String sql = "SELECT p.ki, count_distinct(" + value + "), sum(" + value + "), sum(p.k::DECIMAL(4, 0)) FROM p "
                     + "JOIN (SELECT x::INT ki FROM long_sequence(3)) d ON (ki) GROUP BY p.ki";
-            TestLatchedCounterFunctionFactory.reset(null);
-            final StringSink expected = new StringSink();
-            printSql(sql, expected);
+            final long[] sumV = new long[4];
+            final long[] sumK = new long[4];
+            for (int x = 1; x <= 2_000; x++) {
+                final int ki = x % 5;
+                if (ki >= 1 && ki <= 3) {
+                    sumV[ki] += x;
+                    sumK[ki] += x % 7;
+                }
+            }
+            final String expected = "ki\tcount_distinct\tsum\tsum1\n"
+                    + "1\t400\t" + sumV[1] + "\t" + sumK[1] + "\n"
+                    + "2\t400\t" + sumV[2] + "\t" + sumK[2] + "\n"
+                    + "3\t400\t" + sumV[3] + "\t" + sumK[3] + "\n";
             final ObjList<TaskWait> waits = new ObjList<>();
             try (PlanCapacityWorkers workers = new PlanCapacityWorkers(4); SqlExecutionContextImpl context = new SqlExecutionContextImpl(engine, 4).with(sqlExecutionContext.getSecurityContext())) {
                 context.setQueryEngine(QueryEngine.BATCH);
@@ -5119,7 +8954,7 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                                 TaskWait.enter(previous);
                             }
                         }
-                        TestUtils.assertEquals(sql, expected, actual);
+                        TestUtils.assertEquals(sql, sortedRows(expected), sortedRows(actual));
                         Assert.assertEquals(run + 1, waits.size());
                     }
                 }
@@ -5145,35 +8980,112 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
             writeParquet(engine, "li", "li.parquet", 256);
             writeParquet(engine, "pa", "pa.parquet", 64);
             writeParquet(engine, "od", "od.parquet", 64);
+            final TableData li = TableData.read(engine, "li");
+            final boolean[] okFlagGt1 = new boolean[300];
+            final boolean[] okFlagGt3PkLt100 = new boolean[300];
+            final boolean[] okFlagEq0 = new boolean[300];
+            BigDecimal sumV = BigDecimal.ZERO;
+            boolean hasV = false;
+            long leftM = 0, leftC = 0;
+            for (int r = 0; r < li.rowCount; r++) {
+                final int pk = li.getInt(r, 0);
+                final int ok = li.getInt(r, 1);
+                final BigDecimal price = li.getDecimal(r, 2);
+                final int flag = li.getInt(r, 3);
+                if (flag > 1) {
+                    okFlagGt1[ok] = true;
+                }
+                if (flag > 3 && pk < 100) {
+                    okFlagGt3PkLt100[ok] = true;
+                }
+                if (flag == 0) {
+                    okFlagEq0[ok] = true;
+                }
+                if (flag > 0) {
+                    leftC++;
+                    if (pk >= 1 && pk <= 500) {
+                        leftM++;
+                    }
+                    if (price != null) {
+                        sumV = sumV.add(price.multiply(BigDecimal.valueOf(2)));
+                        hasV = true;
+                    }
+                }
+            }
+            final long[] f0Cnt = new long[4];
+            final long[] f1Cnt = new long[4];
+            final long[] f3Cnt = new long[4];
+            long prunedCnt = 0;
+            long rightC = 0, rightS = 0, rightM = 0;
+            for (int ok = 1; ok <= 300; ok++) {
+                final int prio = ok % 4;
+                final int okIdx = ok < 300 ? ok : 0;
+                final boolean hasGt1 = ok < 300 && okFlagGt1[okIdx];
+                final boolean hasGt3 = ok < 300 && okFlagGt3PkLt100[okIdx];
+                final boolean hasEq0 = ok < 300 && okFlagEq0[okIdx];
+                if (ok > 10 && hasGt1) {
+                    f0Cnt[prio]++;
+                }
+                if (ok > 10 && !hasGt3) {
+                    f1Cnt[prio]++;
+                }
+                if (hasEq0) {
+                    f3Cnt[prio]++;
+                }
+                if (ok > 200 && hasGt1) {
+                    prunedCnt++;
+                }
+                if (prio > 0) {
+                    final int rem = ok % 7;
+                    if (rem <= 1) {
+                        rightC++;
+                        rightS += prio;
+                    } else {
+                        rightC += rem - 1;
+                        rightS += (long) (rem - 1) * prio;
+                        rightM += rem - 1;
+                    }
+                }
+            }
+            final StringBuilder exp0 = new StringBuilder("prio\tc\n");
+            final StringBuilder exp1 = new StringBuilder("prio\tc\n");
+            final StringBuilder exp3 = new StringBuilder("p2\tc\n");
+            for (int p = 0; p < 4; p++) {
+                if (f0Cnt[p] > 0) {
+                    exp0.append(p).append('\t').append(f0Cnt[p]).append('\n');
+                }
+                if (f1Cnt[p] > 0) {
+                    exp1.append(p).append('\t').append(f1Cnt[p]).append('\n');
+                }
+                if (f3Cnt[p] > 0) {
+                    exp3.append(p + 1).append('\t').append(f3Cnt[p]).append('\n');
+                }
+            }
+            final String exp2 = "v\tm\tc\n" + (hasV ? sumV.setScale(2).toPlainString() : "") + "\t" + leftM + "\t" + leftC + "\n";
             final String[][] fused = {
                     {
                             "SELECT o.prio, count() c FROM read_parquet('od.parquet') o WHERE o.ok > 10"
                                     + " AND EXISTS (SELECT * FROM read_parquet('li.parquet') l WHERE l.ok = o.ok AND l.flag > 1) ORDER BY 1",
-                            "SELECT o.prio, count() c FROM od o JOIN (SELECT DISTINCT ok FROM li WHERE flag > 1) l ON l.ok = o.ok WHERE o.ok > 10 ORDER BY 1"
+                            exp0.toString()
                     },
                     {
                             "SELECT o.prio, count() c FROM read_parquet('od.parquet') o WHERE o.ok > 10"
                                     + " AND NOT EXISTS (SELECT * FROM read_parquet('li.parquet') l WHERE l.ok = o.ok AND l.flag > 3 AND l.pk < 100) ORDER BY 1",
-                            "SELECT o.prio, count() c FROM od o LEFT JOIN (SELECT DISTINCT ok FROM li WHERE flag > 3 AND pk < 100) l ON l.ok = o.ok"
-                                    + " WHERE o.ok > 10 AND l.ok IS NULL ORDER BY 1"
+                            exp1.toString()
                     },
                     {
                             "SELECT sum(l.v) v, count(p.pk) m, count() c FROM (SELECT pk, price * 2 v FROM read_parquet('li.parquet') WHERE flag > 0) l"
                                     + " LEFT JOIN read_parquet('pa.parquet') p ON l.pk = p.pk",
-                            null
+                            exp2
                     },
                     {
                             "SELECT o.p2, count() c FROM (SELECT ok, prio + 1 p2 FROM od) o WHERE EXISTS (SELECT * FROM li WHERE li.ok = o.ok AND li.flag = 0) ORDER BY 1",
-                            "SELECT o.p2, count() c FROM (SELECT ok, prio + 1 p2 FROM od) o JOIN (SELECT DISTINCT ok FROM li WHERE flag = 0) l ON l.ok = o.ok ORDER BY 1"
+                            exp3.toString()
                     }
             };
             for (String[] query : fused) {
                 final String sql = query[0];
-                if (query[1] != null) {
-                    assertParallelMatchesLegacyOf(compiler, context, sql, query[1]);
-                } else {
-                    assertParallelMatchesLegacy(compiler, context, sql);
-                }
+                assertParallelBatchOrdered(compiler, context, sql, query[1]);
                 final String plan = explainBatch(compiler, context, sql);
                 Assert.assertEquals(sql, 1, countPlanLines(plan, "Partial Group By", 4));
                 TestUtils.assertContains(sql, plan, "merges partial groups");
@@ -5225,8 +9137,7 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
             // their rows, 1 to 192 of the 64-row groups of od.parquet, and the build's scan skips none
             final String pruned = "SELECT count() c FROM read_parquet('od.parquet') o WHERE o.ok > 200"
                     + " AND EXISTS (SELECT * FROM read_parquet('li.parquet') l WHERE l.ok = o.ok AND l.flag > 1)";
-            assertParallelMatchesLegacyOf(compiler, context, pruned,
-                    "SELECT count() c FROM od o JOIN (SELECT DISTINCT ok FROM li WHERE flag > 1) l ON l.ok = o.ok WHERE o.ok > 200");
+            assertParallelBatchOrdered(compiler, context, pruned, "c\n" + prunedCnt + "\n");
             TestUtils.assertNotContains(pruned, explainBatch(compiler, context, pruned), "Gather");
             final QueryEngine previousEngine = context.getQueryEngine();
             context.setQueryEngine(QueryEngine.BATCH);
@@ -5242,7 +9153,7 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
             // the drivers of the right input's scan run its filter, and drivers join its rows to those of the left input
             final String right = "SELECT count() c, sum(o.prio) s, count(p.pk) m FROM read_parquet('pa.parquet') p"
                     + " RIGHT JOIN (SELECT ok, prio FROM read_parquet('od.parquet') WHERE prio > 0) o ON p.pk < o.ok % 7";
-            assertParallelMatchesLegacy(compiler, context, right);
+            assertParallelBatchOrdered(compiler, context, right, "c\ts\tm\n" + rightC + "\t" + rightS + "\t" + rightM + "\n");
             final String rightPlan = explainBatch(compiler, context, right);
             Assert.assertEquals(rightPlan, 1, countPlanLines(rightPlan, "Nested Loop Right Join", 4));
             TestUtils.assertContains(rightPlan, """
@@ -5253,7 +9164,6 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
             // of one of them
             final String failing = "SELECT max(o.d) d, count() c FROM (SELECT ok, (CASE WHEN ok = 290 THEN 200_000 WHEN ok = 20 THEN 100_000 ELSE ok END)"
                     + "::DECIMAL(4, 0) d FROM read_parquet('od.parquet')) o LEFT JOIN read_parquet('li.parquet') l ON l.ok = o.ok";
-            Assert.assertEquals("inconvertible value: 100000 [INT -> DECIMAL(4,0)]", failureOf(compiler, context, failing, QueryEngine.LEGACY));
             final String failure = failureOf(compiler, context, failing, QueryEngine.BATCH);
             Assert.assertTrue(failure, "inconvertible value: 100000 [INT -> DECIMAL(4,0)]".equals(failure)
                     || "inconvertible value: 200000 [INT -> DECIMAL(4,0)]".equals(failure));
@@ -5282,15 +9192,92 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
             writeParquet(engine, "li", "li.parquet", 256);
             writeParquet(engine, "pa", "pa.parquet", 64);
             writeParquet(engine, "od", "od.parquet", 64);
+            final TableData li = TableData.read(engine, "li");
+            // type index: 0 = null, 1 = "PROMO BRUSHED", 2 = "STANDARD" (already in ORDER BY p.type order)
+            final String[] typeNames = {"", "PROMO BRUSHED", "STANDARD"};
+            BigDecimal gRev = BigDecimal.ZERO, gPromo = BigDecimal.ZERO;
+            boolean gHasRev = false, gHasPromo = false;
+            long gCnt = 0;
+            final BigDecimal[][] ptRev = new BigDecimal[4][3];
+            final long[][] ptCnt = new long[4][3];
+            final long[] tCnt = new long[3];
+            final BigDecimal[] tMaxP = new BigDecimal[3];
+            final BigDecimal[] tSumP = new BigDecimal[3];
+            final long[] tSumF = new long[3];
+            for (int r = 0; r < li.rowCount; r++) {
+                final int pk = li.getInt(r, 0);
+                if (pk < 1 || pk > 500) {
+                    continue;
+                }
+                final int ok = li.getInt(r, 1);
+                final BigDecimal price = li.getDecimal(r, 2);
+                final BigDecimal disc = li.getDecimal(r, 3);
+                final int flag = li.getInt(r, 4);
+                final int ti = pk % 3 == 0 ? 1 : pk % 3 == 1 ? 2 : 0;
+                final BigDecimal rev = price != null && disc != null ? price.multiply(BigDecimal.ONE.subtract(disc)) : null;
+                gCnt++;
+                if (rev != null) {
+                    gRev = gRev.add(rev);
+                    gHasRev = true;
+                }
+                if (ti == 1) {
+                    if (rev != null) {
+                        gPromo = gPromo.add(rev);
+                        gHasPromo = true;
+                    }
+                } else {
+                    gHasPromo = true;
+                }
+                tCnt[ti]++;
+                tSumF[ti] += flag;
+                if (price != null) {
+                    if (tMaxP[ti] == null || price.compareTo(tMaxP[ti]) > 0) {
+                        tMaxP[ti] = price;
+                    }
+                    tSumP[ti] = tSumP[ti] == null ? price : tSumP[ti].add(price);
+                }
+                if (flag > 0 && ok >= 1 && ok <= 300) {
+                    final int prio = ok % 4;
+                    ptCnt[prio][ti]++;
+                    if (rev != null) {
+                        ptRev[prio][ti] = ptRev[prio][ti] == null ? rev : ptRev[prio][ti].add(rev);
+                    }
+                }
+            }
+            final String exp0 = "revenue\tpromo\tcount\n" + (gHasRev ? gRev.setScale(4).toPlainString() : "") + "\t"
+                    + (gHasPromo ? gPromo.setScale(4).toPlainString() : "") + "\t" + gCnt + "\n";
+            final StringBuilder exp1 = new StringBuilder("prio\ttype\trevenue\tcount\n");
+            for (int prio = 0; prio < 4; prio++) {
+                for (int ti = 0; ti < 3; ti++) {
+                    if (ptCnt[prio][ti] > 0) {
+                        exp1.append(prio).append('\t').append(typeNames[ti]).append('\t')
+                                .append(ptRev[prio][ti] != null ? ptRev[prio][ti].setScale(4).toPlainString() : "").append('\t')
+                                .append(ptCnt[prio][ti]).append('\n');
+                    }
+                }
+            }
+            final StringBuilder exp2 = new StringBuilder("type\tcount\tmax\n");
+            final StringBuilder expLayout = new StringBuilder("type\tcount\tsum\tsum1\n");
+            for (int ti = 0; ti < 3; ti++) {
+                if (tCnt[ti] > 0) {
+                    exp2.append(typeNames[ti]).append('\t').append(tCnt[ti]).append('\t')
+                            .append(tMaxP[ti] != null ? tMaxP[ti].setScale(2).toPlainString() : "").append('\n');
+                    expLayout.append(typeNames[ti]).append('\t').append(tCnt[ti]).append('\t')
+                            .append(tSumP[ti] != null ? tSumP[ti].setScale(2).toPlainString() : "").append('\t')
+                            .append(tSumF[ti]).append('\n');
+                }
+            }
             final String join = " FROM read_parquet('li.parquet') l JOIN read_parquet('pa.parquet') p ON l.pk = p.pk";
             final String twoJoins = " FROM read_parquet('li.parquet') l JOIN read_parquet('pa.parquet') p ON l.pk = p.pk "
                     + "JOIN read_parquet('od.parquet') o ON l.ok = o.ok WHERE l.flag > 0";
-            for (String sql : new String[]{
-                    "SELECT sum(l.price * (1 - l.disc)) revenue, sum(CASE WHEN p.type LIKE 'PROMO%' THEN l.price * (1 - l.disc) ELSE 0 END) promo, count()" + join,
-                    "SELECT o.prio, p.type, sum(l.price * (1 - l.disc)) revenue, count()" + twoJoins + " ORDER BY o.prio, p.type",
-                    "SELECT p.type, count(), max(l.price)" + join + " ORDER BY 1"
-            }) {
-                assertParallelMatchesLegacy(compiler, context, sql);
+            final String[][] queries = {
+                    {"SELECT sum(l.price * (1 - l.disc)) revenue, sum(CASE WHEN p.type LIKE 'PROMO%' THEN l.price * (1 - l.disc) ELSE 0 END) promo, count()" + join, exp0},
+                    {"SELECT o.prio, p.type, sum(l.price * (1 - l.disc)) revenue, count()" + twoJoins + " ORDER BY o.prio, p.type", exp1.toString()},
+                    {"SELECT p.type, count(), max(l.price)" + join + " ORDER BY 1", exp2.toString()}
+            };
+            for (String[] q : queries) {
+                final String sql = q[0];
+                assertParallelBatchOrdered(compiler, context, sql, q[1]);
                 final String plan = explainBatch(compiler, context, sql);
                 Assert.assertEquals(sql, 1, countPlanLines(plan, "Partial Group By", 4));
                 TestUtils.assertContains(sql, plan, "merges partial groups");
@@ -5304,7 +9291,7 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
             }
             // the sum of a DECIMAL(4, 0), which can overflow, has partial states as well
             final String layout = "SELECT p.type, count(), sum(l.price), sum(l.flag::DECIMAL(4, 0))" + join;
-            TestUtils.assertEquals(layout, sortedRows(printRows(compiler, context, layout, QueryEngine.LEGACY)),
+            TestUtils.assertEquals(layout, sortedRows(expLayout),
                     sortedRows(printRows(compiler, context, layout, QueryEngine.BATCH)));
             final String plan = explainBatch(compiler, context, layout);
             Assert.assertEquals(layout, 1, countPlanLines(plan, "Partial Group By", 4));
@@ -5330,31 +9317,84 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
             final String power = "'1" + "0".repeat(75) + "'";
             engine.execute("INSERT INTO dc VALUES (1, " + power + "::DECIMAL(76, 0), '1.5'::DECIMAL(10, 5)), (2, ('-' || " + power
                     + ")::DECIMAL(76, 0), '1.5'::DECIMAL(10, 5)), (3, '1'::DECIMAL(76, 0), '1.00000'::DECIMAL(10, 5))", context);
+            final TableData li = TableData.read(engine, "li");
+            final BigDecimal[] minPrice = new BigDecimal[700];
+            final BigDecimal[] sumPrice = new BigDecimal[700];
+            final int[] cntPrice = new int[700];
+            @SuppressWarnings("unchecked")
+            final List<Double>[] dvByPk = new List[700];
+            final boolean[] okKeysMatch = new boolean[300];
+            final boolean[] okCondMatch = new boolean[300];
+            for (int r = 0; r < li.rowCount; r++) {
+                final int pk = li.getInt(r, 1);
+                final int ok = li.getInt(r, 2);
+                final BigDecimal price = li.getDecimal(r, 3);
+                final double dv = li.getDouble(r, 4);
+                final int flag = li.getInt(r, 5);
+                if (dvByPk[pk] == null) {
+                    dvByPk[pk] = new ArrayList<>();
+                }
+                dvByPk[pk].add(dv);
+                if (price != null) {
+                    if (minPrice[pk] == null || price.compareTo(minPrice[pk]) < 0) {
+                        minPrice[pk] = price;
+                    }
+                    sumPrice[pk] = sumPrice[pk] == null ? price : sumPrice[pk].add(price);
+                    cntPrice[pk]++;
+                }
+                if (pk >= 1 && pk <= 500) {
+                    if (flag > 1) {
+                        okKeysMatch[ok] = true;
+                    }
+                    if (ok >= 1 && price != null && price.compareTo(BigDecimal.valueOf(ok % 4)) > 0) {
+                        okCondMatch[ok] = true;
+                    }
+                }
+            }
+            final String comparedExpected = """
+                    id\te\tl\tg
+                    1\tfalse\tfalse\ttrue
+                    2\tfalse\ttrue\tfalse
+                    3\ttrue\tfalse\tfalse
+                    """;
             final String compared = "SELECT id, big = small e, big < small l, small < big g FROM dc ORDER BY id";
-            assertParallelMatchesLegacy(compiler, context, compared);
-            final QueryEngine previousEngine = context.getQueryEngine();
-            context.setQueryEngine(QueryEngine.BATCH);
-            try (RecordCursorFactory factory = compiler.compile(compared, context).getRecordCursorFactory()) {
-                TestUtils.assertEquals("""
-                        id\te\tl\tg
-                        1\tfalse\tfalse\ttrue
-                        2\tfalse\ttrue\tfalse
-                        3\ttrue\tfalse\tfalse
-                        """, printFactoryRows(factory, context));
-            } finally {
-                context.setQueryEngine(previousEngine);
+            assertParallelBatchOrdered(compiler, context, compared, comparedExpected);
+            final StringBuilder g0 = new StringBuilder("pk\td\tm\ta\ts\te\tg\n");
+            final StringBuilder g1 = new StringBuilder("pk\td\tm\n");
+            final StringBuilder g2 = new StringBuilder("pk\tq\n");
+            for (int pk = 0; pk < 700; pk++) {
+                final boolean inPa = pk >= 1 && pk <= 500;
+                final String dStr = inPa ? Integer.toString(pk) : "";
+                final String mStr = minPrice[pk] != null ? minPrice[pk].setScale(2).toPlainString() : "";
+                final String aStr = cntPrice[pk] > 0
+                        ? sumPrice[pk].divide(BigDecimal.valueOf(cntPrice[pk]), 2, RoundingMode.HALF_EVEN).toPlainString() : "";
+                final String sStr = sumPrice[pk] != null ? sumPrice[pk].setScale(2).toPlainString() : "";
+                final boolean eVal = inPa && pk % 2 == 0;
+                final boolean gVal = inPa && minPrice[pk] != null && minPrice[pk].compareTo(BigDecimal.valueOf(pk)) > 0;
+                g0.append(pk).append('\t').append(dStr).append('\t').append(mStr).append('\t').append(aStr).append('\t')
+                        .append(sStr).append('\t').append(eVal).append('\t').append(gVal).append('\n');
+                g1.append(pk).append('\t').append(dStr).append('\t').append(mStr).append('\n');
+                final List<Double> dvs = dvByPk[pk];
+                Collections.sort(dvs);
+                g2.append(pk).append('\t').append(formatDouble(dvs.get((dvs.size() - 1) / 2))).append('\n');
+            }
+            final StringBuilder g3 = new StringBuilder("pk\tid\n");
+            for (int pk = 1; pk <= 500; pk++) {
+                g3.append(pk).append("\t1\n").append(pk).append("\t2\n");
             }
             final String groups = " FROM (SELECT pk, min(price) m, avg(price) a, sum(price::DECIMAL(76, 2)) s, percentile_disc(dv, 0.5) q"
                     + " FROM read_parquet('li.parquet') GROUP BY pk) x LEFT JOIN read_parquet('pa.parquet') p ON p.pk = x.pk";
             // a cast of an INT to a DECIMAL(3, 0) can fail, and so can the end of a group of a percentile
-            for (String sql : new String[]{
-                    "SELECT x.pk, p.pk::DECIMAL(19, 0) d, x.m, x.a, x.s, p.s = 'a' e, x.m > p.pk::DECIMAL(19, 0) g" + groups + " ORDER BY 1",
-                    "SELECT x.pk, p.pk::DECIMAL(3, 0) d, x.m" + groups + " ORDER BY 1",
-                    "SELECT x.pk, x.q" + groups + " ORDER BY 1",
-                    "SELECT x.pk, l.id FROM (SELECT pk, count() c FROM read_parquet('pa.parquet') GROUP BY pk) x"
-                            + " CROSS JOIN read_parquet('li.parquet') l WHERE l.id < 3 ORDER BY 1, 2"
-            }) {
-                assertParallelMatchesLegacy(compiler, context, sql);
+            final String[][] groupQueries = {
+                    {"SELECT x.pk, p.pk::DECIMAL(19, 0) d, x.m, x.a, x.s, p.s = 'a' e, x.m > p.pk::DECIMAL(19, 0) g" + groups + " ORDER BY 1", g0.toString()},
+                    {"SELECT x.pk, p.pk::DECIMAL(3, 0) d, x.m" + groups + " ORDER BY 1", g1.toString()},
+                    {"SELECT x.pk, x.q" + groups + " ORDER BY 1", g2.toString()},
+                    {"SELECT x.pk, l.id FROM (SELECT pk, count() c FROM read_parquet('pa.parquet') GROUP BY pk) x"
+                            + " CROSS JOIN read_parquet('li.parquet') l WHERE l.id < 3 ORDER BY 1, 2", g3.toString()}
+            };
+            for (String[] q : groupQueries) {
+                final String sql = q[0];
+                assertParallelBatchOrdered(compiler, context, sql, q[1]);
                 final String plan = explainBatch(compiler, context, sql);
                 Assert.assertEquals(sql, 1, countPlanLines(plan, "Partial Sort", 4));
                 assertGathersSortedResultOnly(sql, plan);
@@ -5364,7 +9404,6 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
             // which equals its column, aggregates every row, see SemiJoinReduction
             final String driverFailure = "SELECT l.id, x.c FROM (SELECT id, pk FROM read_parquet('li.parquet') WHERE ok::DECIMAL(2, 0) >= 0) l"
                     + " JOIN (SELECT pk % 1_000 k, count() c FROM read_parquet('pa.parquet') GROUP BY k) x ON x.k = l.pk ORDER BY 1";
-            Assert.assertEquals("inconvertible value: 100 [INT -> DECIMAL(2,0)]", failureOf(compiler, context, driverFailure, QueryEngine.LEGACY));
             final String batchFailure = failureOf(compiler, context, driverFailure, QueryEngine.BATCH);
             Assert.assertTrue(batchFailure, batchFailure.matches("inconvertible value: [12]\\d\\d \\[INT -> DECIMAL\\(2,0\\)]"));
             final String driverFailurePlan = explainBatch(compiler, context, driverFailure);
@@ -5387,17 +9426,35 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
             }
             // the build of the SEMI join reads the keys of the rows of the join under it in any order, also where a
             // condition reads its rows
+            final long[] keysCnt = new long[4];
+            final long[] condCnt = new long[4];
+            for (int ok = 1; ok < 300; ok++) {
+                if (okKeysMatch[ok]) {
+                    keysCnt[ok % 4]++;
+                }
+                if (okCondMatch[ok]) {
+                    condCnt[ok % 4]++;
+                }
+            }
+            final StringBuilder expKeys = new StringBuilder("prio\tc\n");
+            final StringBuilder expCond = new StringBuilder("prio\tc\n");
+            for (int p = 0; p < 4; p++) {
+                if (keysCnt[p] > 0) {
+                    expKeys.append(p).append('\t').append(keysCnt[p]).append('\n');
+                }
+                if (condCnt[p] > 0) {
+                    expCond.append(p).append('\t').append(condCnt[p]).append('\n');
+                }
+            }
             final String keys = "SELECT o.prio, count() c FROM read_parquet('od.parquet') o WHERE o.ok IN (SELECT l.ok FROM read_parquet('li.parquet') l"
                     + " JOIN read_parquet('pa.parquet') p ON l.pk = p.pk WHERE l.flag > 1) ORDER BY 1";
-            assertParallelMatchesLegacyOf(compiler, context, keys, "SELECT o.prio, count() c FROM od o JOIN (SELECT DISTINCT l.ok FROM li l"
-                    + " JOIN pa p ON l.pk = p.pk WHERE l.flag > 1) l ON l.ok = o.ok ORDER BY 1");
+            assertParallelBatchOrdered(compiler, context, keys, expKeys);
             final String keysPlan = explainBatch(compiler, context, keys);
             TestUtils.assertContains(keys, keysPlan, "keeps the keys of its rows");
             TestUtils.assertNotContains(keys, keysPlan, "to Hash Build");
             final String condition = "SELECT o.prio, count() c FROM read_parquet('od.parquet') o WHERE EXISTS (SELECT * FROM read_parquet('li.parquet') l"
                     + " JOIN read_parquet('pa.parquet') p ON l.pk = p.pk WHERE l.ok = o.ok AND l.price > o.prio::DECIMAL(2, 0)) ORDER BY 1";
-            assertParallelMatchesLegacyOf(compiler, context, condition, "SELECT o.prio, count() c FROM od o JOIN (SELECT DISTINCT o2.ok FROM od o2"
-                    + " JOIN li l ON l.ok = o2.ok JOIN pa p ON l.pk = p.pk WHERE l.price > o2.prio::DECIMAL(2, 0)) s ON s.ok = o.ok ORDER BY 1");
+            assertParallelBatchOrdered(compiler, context, condition, expCond);
             final String conditionPlan = explainBatch(compiler, context, condition);
             TestUtils.assertContains(condition, conditionPlan, """
                     |   7 | S4  |           └─Hash Build          |              |       4 |
@@ -5407,12 +9464,42 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
             TestUtils.assertNotContains(condition, conditionPlan, "to Hash Build");
             // each driver keeps the first rows of those it joins to the minima of the correlated sub-query, which reads the
             // input it shares with the outer query in any order
+            final List<Object[]> corrRows = new ArrayList<>();
+            for (int r = 0; r < li.rowCount; r++) {
+                final int pk = li.getInt(r, 1);
+                if (pk >= 1 && pk <= 500 && pk % 7 == 1) {
+                    final BigDecimal price = li.getDecimal(r, 3);
+                    if (Objects.equals(price, minPrice[pk])) {
+                        corrRows.add(new Object[]{pk, li.getLong(r, 0), price});
+                    }
+                }
+            }
+            corrRows.sort((r1, r2) -> {
+                final BigDecimal p1 = (BigDecimal) r1[2];
+                final BigDecimal p2 = (BigDecimal) r2[2];
+                final int cmp;
+                if (p1 == null && p2 == null) {
+                    cmp = 0;
+                } else if (p1 == null) {
+                    cmp = 1;
+                } else if (p2 == null) {
+                    cmp = -1;
+                } else {
+                    cmp = p2.compareTo(p1);
+                }
+                return cmp != 0 ? cmp : Long.compare((Long) r1[1], (Long) r2[1]);
+            });
+            final StringBuilder expCorr = new StringBuilder("pk\tid\tprice\n");
+            for (int i = 0; i < Math.min(10, corrRows.size()); i++) {
+                final Object[] row = corrRows.get(i);
+                final BigDecimal p = (BigDecimal) row[2];
+                expCorr.append(row[0]).append('\t').append(row[1]).append('\t')
+                        .append(p == null ? "" : p.setScale(2).toPlainString()).append('\n');
+            }
             final String correlated = "SELECT p.pk, l.id, l.price FROM read_parquet('pa.parquet') p JOIN read_parquet('li.parquet') l ON l.pk = p.pk"
                     + " WHERE p.pk % 7 = 1 AND l.price = (SELECT min(l2.price) FROM read_parquet('li.parquet') l2 WHERE l2.pk = p.pk)"
                     + " ORDER BY l.price DESC, l.id LIMIT 10";
-            assertParallelMatchesLegacyOf(compiler, context, correlated, "SELECT p.pk, l.id, l.price FROM pa p JOIN li l ON l.pk = p.pk"
-                    + " JOIN (SELECT pk, min(price) mp FROM li GROUP BY pk) m ON m.pk = p.pk WHERE p.pk % 7 = 1 AND l.price = m.mp"
-                    + " ORDER BY l.price DESC, l.id LIMIT 10");
+            assertParallelBatchOrdered(compiler, context, correlated, expCorr);
             final String correlatedPlan = explainBatch(compiler, context, correlated);
             Assert.assertEquals(correlated, 1, countPlanLines(correlatedPlan, "Partial Top K", 4));
             TestUtils.assertContains(correlated, correlatedPlan, "Shared Read #1");
@@ -5476,23 +9563,38 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                         FROM long_sequence(49201)
                     ) TIMESTAMP(ts) PARTITION BY HOUR
                     """, context);
-            try (SqlExecutionContextImpl serial = aggregateParSerialContext(engine, context)) {
-                for (String key : new String[]{"k", "ip", "s"}) {
-                    final String sql = "SELECT " + key + ", count(*) FROM count_shards WHERE id >= :lo AND id%7 <> 0";
-                    context.getBindVariableService().setLong("lo", 1);
-                    assertPlanLine(compiler, context, sql, "Partial Group By", 4);
-                    final QueryEngine previousEngine = context.getQueryEngine();
-                    context.setQueryEngine(QueryEngine.BATCH);
-                    try (RecordCursorFactory counts = compiler.compile(sql, context).getRecordCursorFactory()) {
-                        for (long lo : new long[]{1, 32761, 49199, 50000, 1}) {
-                            serial.getBindVariableService().setLong("lo", lo);
-                            context.getBindVariableService().setLong("lo", lo);
-                            final String expected = printRows(compiler, serial, sql, QueryEngine.LEGACY);
-                            TestUtils.assertEquals(sql, sortedRows(expected), sortedRows(printFactoryRows(counts, context)));
+            final String[] keys = {"k", "ip", "s"};
+            for (int ki = 0; ki < keys.length; ki++) {
+                final String key = keys[ki];
+                final String sql = "SELECT " + key + ", count(*) FROM count_shards WHERE id >= :lo AND id%7 <> 0";
+                context.getBindVariableService().setLong("lo", 1);
+                assertPlanLine(compiler, context, sql, "Partial Group By", 4);
+                final QueryEngine previousEngine = context.getQueryEngine();
+                context.setQueryEngine(QueryEngine.BATCH);
+                try (RecordCursorFactory counts = compiler.compile(sql, context).getRecordCursorFactory()) {
+                    for (long lo : new long[]{1, 32761, 49199, 50000, 1}) {
+                        context.getBindVariableService().setLong("lo", lo);
+                        final Map<String, Long> freq = new HashMap<>();
+                        for (long x = Math.max(1L, lo); x <= 49_201L; x++) {
+                            if (x % 7 == 0) {
+                                continue;
+                            }
+                            final String keyStr = switch (ki) {
+                                case 0 -> x % 43 == 0 ? "null" : x % 11 == 0 ? "0" : Integer.toString((int) ((x * 7_919L) % 4_093L - 2_046L));
+                                case 1 -> x % 19 == 0 ? "" : formatIpv4((int) ((x % 257) + 1));
+                                case 2 -> x % 17 == 0 ? "" : ("s" + (x % 251));
+                                default -> throw new AssertionError();
+                            };
+                            freq.merge(keyStr, 1L, Long::sum);
                         }
-                    } finally {
-                        context.setQueryEngine(previousEngine);
+                        final StringBuilder expected = new StringBuilder(key).append("\tcount\n");
+                        for (Map.Entry<String, Long> e : freq.entrySet()) {
+                            expected.append(e.getKey()).append('\t').append(e.getValue()).append('\n');
+                        }
+                        TestUtils.assertEquals(sql, sortedRows(expected), sortedRows(printFactoryRows(counts, context)));
                     }
+                } finally {
+                    context.setQueryEngine(previousEngine);
                 }
             }
         });
@@ -5503,17 +9605,41 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
         assertMemoryLeak(() -> {
             execute("create table scalars as (select x::int i, x l, x::double d, x::timestamp ts from long_sequence(2))");
             final String error = "scalar sub-query returned more than one row";
-            for (String column : new String[]{"i", "l", "d", "ts", "null"}) {
-                final boolean isNull = column.equals("null");
-                final String select = "select " + (isNull ? "ts" : column) + " from scalars";
-                for (String op : isNull ? new String[]{"=", "!=", "<>"} : new String[]{"=", "!=", "<>", "<", "<=", ">", ">="}) {
-                    for (boolean swapped : new boolean[]{false, true}) {
-                        final String prefix = "select " + (swapped ? "" : column + op);
-                        final String suffix = (swapped ? op + column : "") + " from scalars";
-                        assertBatchMatchesLegacy(prefix + "(" + select + " where l=3)" + suffix);
-                        assertBatchFailsLikeLegacy(prefix + "(" + select + ")" + suffix, error);
+            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
+            try {
+                for (String column : new String[]{"i", "l", "d", "ts", "null"}) {
+                    final boolean isNull = column.equals("null");
+                    final String select = "select " + (isNull ? "ts" : column) + " from scalars";
+                    for (String op : isNull ? new String[]{"=", "!=", "<>"} : new String[]{"=", "!=", "<>", "<", "<=", ">", ">="}) {
+                        final boolean expectedBool = switch (op) {
+                            case "=" -> isNull;
+                            case "!=", "<>" -> !isNull;
+                            default -> false;
+                        };
+                        for (boolean swapped : new boolean[]{false, true}) {
+                            final String prefix = "select " + (swapped ? "" : column + op);
+                            final String suffix = (swapped ? op + column : "") + " from scalars";
+                            final String emptySql = prefix + "(" + select + " where l=3)" + suffix;
+                            sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+                            try (RecordCursorFactory factory = select(emptySql); RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                                Assert.assertEquals(emptySql, 1, factory.getMetadata().getColumnCount());
+                                Assert.assertEquals(emptySql, ColumnType.BOOLEAN, factory.getMetadata().getColumnType(0));
+                                for (int pass = 0; pass < 2; pass++) {
+                                    int rows = 0;
+                                    while (cursor.hasNext()) {
+                                        Assert.assertEquals(emptySql, expectedBool, cursor.getRecord().getBool(0));
+                                        rows++;
+                                    }
+                                    Assert.assertEquals(emptySql, 2, rows);
+                                    cursor.toTop();
+                                }
+                            }
+                            assertBatchFails(prefix + "(" + select + ")" + suffix, error);
+                        }
                     }
                 }
+            } finally {
+                sqlExecutionContext.setQueryEngine(previousEngine);
             }
         });
     }
@@ -5546,15 +9672,88 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                     {"Hash Semi Join", " p WHERE %p AND EXISTS (SELECT * FROM %b b WHERE b.k = p.k)", " p JOIN bd b ON p.k = b.k WHERE %p"},
                     {"Hash Anti Join", " p WHERE %p AND NOT EXISTS (SELECT * FROM %b b WHERE b.k = p.k)", " p LEFT JOIN bd b ON p.k = b.k WHERE %p AND b.k = NULL"}
             };
+            BigDecimal avgPriceSum = BigDecimal.ZERO;
+            int avgReads = 0;
+            for (int x = 1; x <= 12_000; x++) {
+                if (x % 11 != 0 && x % 1_999 > 0) {
+                    avgPriceSum = avgPriceSum.add(BigDecimal.valueOf((x % 1_999) * 25L, 2));
+                    avgReads++;
+                }
+            }
+            final BigDecimal avgPrice = avgPriceSum.divide(BigDecimal.valueOf(avgReads), 2, RoundingMode.HALF_EVEN);
+            final int[] predReads = {avgReads, avgReads, avgReads, 12_000, 0, 0};
+            final String[][] expectedByJoinPred = new String[4][6];
+            for (int ji = 0; ji < 4; ji++) {
+                for (int pi = 0; pi < 6; pi++) {
+                    final long[] cnt = new long[5];
+                    final long[] sumId = new long[5];
+                    for (int x = 1; x <= 12_000; x++) {
+                        final int k = x % 700;
+                        final int g = x % 5;
+                        final BigDecimal price = x % 11 != 0 ? BigDecimal.valueOf((x % 1_999) * 25L, 2) : null;
+                        final boolean pass = switch (pi) {
+                            case 0 -> price != null && price.compareTo(avgPrice) > 0;
+                            case 1 -> price != null && price.compareTo(avgPrice) > 0 && g != 2;
+                            case 2 -> g == 1 || (price != null && price.compareTo(avgPrice) <= 0);
+                            case 3 -> x > 6_000;
+                            case 4 -> price != null;
+                            case 5 -> price == null;
+                            default -> throw new AssertionError();
+                        };
+                        if (!pass) {
+                            continue;
+                        }
+                        final boolean inBd = k >= 3 && k <= 600 && k % 3 == 0;
+                        final boolean emit = switch (ji) {
+                            case 0, 2 -> inBd;
+                            case 1 -> true;
+                            case 3 -> !inBd;
+                            default -> throw new AssertionError();
+                        };
+                        if (emit) {
+                            cnt[g]++;
+                            sumId[g] += x;
+                        }
+                    }
+                    final StringBuilder sb = new StringBuilder("g\tc\ts\n");
+                    for (int g = 0; g < 5; g++) {
+                        if (cnt[g] > 0) {
+                            sb.append(g).append('\t').append(cnt[g]).append('\t').append(sumId[g]).append('\n');
+                        }
+                    }
+                    expectedByJoinPred[ji][pi] = sb.toString();
+                }
+            }
+            final long[] bCnt = new long[5];
+            final long[] bSumId = new long[5];
+            final long[] bSumV = new long[5];
+            for (int x = 1; x <= 12_000; x++) {
+                final int k = x % 700;
+                if (k >= 3 && k % 3 == 0 && k / 3 <= 124) {
+                    final int g = x % 5;
+                    bCnt[g]++;
+                    bSumId[g] += x;
+                    bSumV[g] += k / 3;
+                }
+            }
+            final StringBuilder buildFilteredSb = new StringBuilder("g\tc\ts\tt\n");
+            for (int g = 0; g < 5; g++) {
+                if (bCnt[g] > 0) {
+                    buildFilteredSb.append(g).append('\t').append(bCnt[g]).append('\t').append(bSumId[g]).append('\t').append(bSumV[g]).append('\n');
+                }
+            }
+            final String buildFilteredExpected = buildFilteredSb.toString();
             try {
                 for (boolean isParquet : new boolean[]{false, true}) {
                     final String probe = isParquet ? "read_parquet('pr.parquet')" : "pr";
                     final String build = isParquet ? "read_parquet('bd.parquet')" : "bd";
-                    for (String[] join : joins) {
-                        for (String predicate : predicates) {
+                    for (int ji = 0; ji < joins.length; ji++) {
+                        final String[] join = joins[ji];
+                        for (int pi = 0; pi < predicates.length; pi++) {
+                            final String predicate = predicates[pi];
                             final String head = "SELECT p.g, count() c, sum(p.id) s FROM ";
                             final String sql = head + probe + join[1].replace("%b", build).replace("%p", predicate) + " GROUP BY p.g ORDER BY p.g";
-                            final String reference = join[2] == null ? sql : head + "pr" + join[2].replace("%p", predicate) + " GROUP BY p.g ORDER BY p.g";
+                            final String expected = expectedByJoinPred[ji][pi];
                             final String plan = explainBatch(compiler, context, sql).replaceAll(" +", " ");
                             // the scan, its filter and the probes run in the same drivers, which hand no rows over; the
                             // dictionary of one column does not decide the OR of two
@@ -5563,15 +9762,12 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                                     ? "├─Filter | | 4 |\n" + mark + " │ ├─Function Scan | read_parquet | 4 |" : "├─Table Scan | pr | 4 |"));
                             TestUtils.assertNotContains(sql, plan, "serial order");
                             Assert.assertEquals(plan, 2, plan.split("Subquery #", -1).length);
-                            assertParallelMatchesLegacyOf(compiler, context, sql, reference);
+                            assertParallelBatchOrdered(compiler, context, sql, expected);
                             for (boolean isReversed : new boolean[]{false, true}) {
                                 engine.getBatchTestHooks().setLaneOrderReversed(isReversed);
                                 TestLatchedCounterFunctionFactory.reset(null);
-                                final String expected = printRows(compiler, context, reference, QueryEngine.LEGACY);
-                                final int reads = TestLatchedCounterFunctionFactory.getCount();
-                                TestLatchedCounterFunctionFactory.reset(null);
                                 Assert.assertEquals(sql, expected, printRows(compiler, context, sql, QueryEngine.BATCH));
-                                Assert.assertEquals(sql, reads, TestLatchedCounterFunctionFactory.getCount());
+                                Assert.assertEquals(sql, predReads[pi], TestLatchedCounterFunctionFactory.getCount());
                             }
                             engine.getBatchTestHooks().setLaneOrderReversed(false);
                         }
@@ -5597,12 +9793,9 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                         TestUtils.assertContains(sql, plan, isParquet ? "─Filter | | 4 |" : "─Table Scan | bd | 4 |");
                         TestUtils.assertNotContains(sql, plan, "serial order");
                         TestLatchedCounterFunctionFactory.reset(null);
-                        final String expected = printRows(compiler, context, sql, QueryEngine.LEGACY);
-                        final int reads = TestLatchedCounterFunctionFactory.getCount();
-                        TestLatchedCounterFunctionFactory.reset(null);
-                        Assert.assertEquals(sql, expected, printRows(compiler, context, sql, QueryEngine.BATCH));
-                        Assert.assertEquals(sql, reads, TestLatchedCounterFunctionFactory.getCount());
-                        assertParallelMatchesLegacy(compiler, context, sql);
+                        Assert.assertEquals(sql, buildFilteredExpected, printRows(compiler, context, sql, QueryEngine.BATCH));
+                        Assert.assertEquals(sql, 12_000, TestLatchedCounterFunctionFactory.getCount());
+                        assertParallelBatchOrdered(compiler, context, sql, buildFilteredExpected);
                     }
                 }
             } finally {
@@ -5623,10 +9816,205 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
             for (String sql : SHARED_OBJECT_SHAPES) {
                 TestUtils.assertContains(sql, explainBatch(compiler, context, sql), "|       4 |");
             }
+            final long t0 = parseMicros("2024-01-01T00:00:00.000000Z");
+            final String[] shapeExpected = new String[SHARED_OBJECT_SHAPES.length];
+            final boolean[] shapeOrdered = new boolean[SHARED_OBJECT_SHAPES.length];
+            // 0: so_t JOIN so_u ON k JOIN so_b ON so_t.k = so_b.lo
+            final StringBuilder s0 = new StringBuilder("id\tw\tc\n");
+            // 1: so_t FULL JOIN so_u ON k
+            final StringBuilder s1 = new StringBuilder("id\tk\tw\n");
+            // 2: so_t FULL JOIN so_u ON k LEFT JOIN so_b ON so_u.k = so_b.lo
+            final StringBuilder s2 = new StringBuilder("id\tk\tc\n");
+            // 4: so_t FULL JOIN so_b ON so_t.k > so_b.lo + 90
+            final StringBuilder s4 = new StringBuilder("id\tc\n");
+            // 5: so_t JOIN so_b ON so_t.k > so_b.lo + 80 FULL JOIN so_u ON so_t.k = so_u.k - 50
+            final StringBuilder s5 = new StringBuilder("id\tc\tw\n");
+            // 8: (so_t WHERE id % 3 = 0 LIMIT 5_000) a JOIN so_u ON a.k = so_u.k
+            final StringBuilder s8 = new StringBuilder("id\tw\n");
+            // 9 & 10: ASOF JOIN so_q ON (k) [JOIN so_u]
+            final StringBuilder s9 = new StringBuilder("id\tx\n");
+            final StringBuilder s10 = new StringBuilder("id\tx\tw\n");
+            // 12: GROUP BY k ORDER BY k
+            final long[] sumIdByK = new long[100];
+            // 15: WHERE s ~ '^a' (even id)
+            final StringBuilder s15 = new StringBuilder("id\n");
+            // 16: WHERE v > max(so_u.w) (1500)
+            final StringBuilder s16 = new StringBuilder("id\n");
+            // 19: HORIZON JOIN so_q ON (k) LIST (-5s, 0s)
+            final StringBuilder s19 = new StringBuilder("id\toffset\tx\n");
+            // 20: WINDOW JOIN so_q ON (k) RANGE BETWEEN 10s PRECEDING AND 10s FOLLOWING (default INCLUDE PREVAILING)
+            final StringBuilder s20 = new StringBuilder("id\ts\n");
+            final List<long[]> vRows = new ArrayList<>(20_000);
+            for (int id = 1; id <= 20_000; id++) {
+                final int k = id % 100;
+                final int w = (k + 1) * 10;
+                final long v = (id * 7_919L) % 20_011L;
+                vRows.add(new long[]{id, v});
+                sumIdByK[k] += id;
+                if (k >= 3 && k % 3 == 0) {
+                    s0.append(id).append('\t').append(w).append('\t').append(k / 3).append('\n');
+                    s2.append(id).append('\t').append(k).append('\t').append(k / 3).append('\n');
+                } else {
+                    s2.append(id).append('\t').append(k).append("\tnull\n");
+                }
+                s1.append(id).append('\t').append(k).append('\t').append(w).append('\n');
+                if (k > 93) {
+                    s4.append(id).append("\t1\n");
+                    if (k > 96) {
+                        s4.append(id).append("\t2\n");
+                    }
+                } else {
+                    s4.append(id).append("\tnull\n");
+                }
+                if (k > 83) {
+                    final int uW = (k + 51) * 10;
+                    for (int c = 1; c * 3 + 80 < k; c++) {
+                        s5.append(id).append('\t').append(c).append('\t').append(uW).append('\n');
+                    }
+                }
+                if (id % 3 == 0 && id <= 15_000) {
+                    s8.append(id).append('\t').append(w).append('\n');
+                }
+                final int qMax = Math.min(3_000, 1 + (id - 1) / 7);
+                final int qx = qMax - ((qMax % 100 - k + 100) % 100);
+                final String qxStr = qx >= 1 ? Integer.toString(qx) : "null";
+                s9.append(id).append('\t').append(qxStr).append('\n');
+                s10.append(id).append('\t').append(qxStr).append('\t').append(w).append('\n');
+                if (id % 2 == 0) {
+                    s15.append(id).append('\n');
+                }
+                if (v > 1_500) {
+                    s16.append(id).append('\n');
+                }
+                for (int offSec : new int[]{-5, 0}) {
+                    final int tSec = (id - 1) + offSec;
+                    final String hStr;
+                    if (tSec < 0) {
+                        hStr = "null";
+                    } else {
+                        final int hMax = Math.min(3_000, 1 + tSec / 7);
+                        final int hx = hMax - ((hMax % 100 - k + 100) % 100);
+                        hStr = hx >= 1 ? Integer.toString(hx) : "null";
+                    }
+                    s19.append(id).append('\t').append(offSec * 1_000_000L).append('\t').append(hStr).append('\n');
+                }
+                final int tSec = id - 1;
+                final int loSec = tSec - 10;
+                final int hiSec = tSec + 10;
+                final int qWinMin = loSec <= 0 ? 1 : 1 + (loSec + 6) / 7;
+                final int qWinMax = Math.min(3_000, 1 + hiSec / 7);
+                long wSum = 0;
+                boolean hasAny = false;
+                boolean hasAtLo = false;
+                for (int q = qWinMin + ((k - qWinMin % 100 + 100) % 100); q <= qWinMax; q += 100) {
+                    wSum += q;
+                    hasAny = true;
+                    if (7 * (q - 1) == loSec) {
+                        hasAtLo = true;
+                    }
+                }
+                if (!hasAtLo && loSec > 0) {
+                    final int prevMax = Math.min(3_000, 1 + (loSec - 1) / 7);
+                    final int prev = prevMax - ((prevMax % 100 - k + 100) % 100);
+                    if (prev >= 1) {
+                        wSum += prev;
+                        hasAny = true;
+                    }
+                }
+                s20.append(id).append('\t').append(hasAny ? Long.toString(wSum) : "null").append('\n');
+            }
+            // Unmatched right rows for 1, 2, 3, 4, 5
+            final StringBuilder s3 = new StringBuilder("id\tk\tc\n");
+            for (int uk = 100; uk <= 149; uk++) {
+                s1.append("null\t").append(uk).append('\t').append((uk + 1) * 10).append('\n');
+                s2.append("null\t").append(uk).append('\t').append(uk <= 120 && uk % 3 == 0 ? Integer.toString(uk / 3) : "null").append('\n');
+                for (int c = 1; c <= 40 && c * 3 + 100 < uk; c++) {
+                    s3.append("null\t").append(uk).append('\t').append(c).append('\n');
+                }
+            }
+            for (int c = 3; c <= 40; c++) {
+                s4.append("null\t").append(c).append('\n');
+            }
+            for (int uk = 0; uk <= 133; uk++) {
+                s5.append("null\tnull\t").append((uk + 1) * 10).append('\n');
+            }
+            // 11: ORDER BY v DESC LIMIT 10
+            vRows.sort((r1, r2) -> Long.compare(r2[1], r1[1]));
+            final StringBuilder s11 = new StringBuilder("id\tv\n");
+            for (int i = 0; i < 10; i++) {
+                s11.append(vRows.get(i)[0]).append('\t').append(vRows.get(i)[1]).append('\n');
+            }
+            // 12 & 17: GROUP BY k ORDER BY k
+            final StringBuilder s12 = new StringBuilder("k\ttotal\n");
+            final StringBuilder s17 = new StringBuilder("k\tc\n");
+            for (int k = 0; k < 100; k++) {
+                s12.append(k).append('\t').append(sumIdByK[k]).append('\n');
+                s17.append(k).append('\t').append(200 + (k == 0 ? 49 : 50)).append('\n');
+            }
+            // 13 & 14: SAMPLE BY 10m ALIGN TO FIRST OBSERVATION
+            final StringBuilder s13 = new StringBuilder("ts\tc\ttotal\n");
+            final StringBuilder s14 = new StringBuilder("ts\tc\ttotal\n");
+            for (int b = 0; b * 600 < 20_000; b++) {
+                final long loId = b * 600L + 1;
+                final long hiId = Math.min(20_000L, (b + 1) * 600L);
+                final long cnt = hiId - loId + 1;
+                final long sum = cnt * (loId + hiId) / 2;
+                final String bTs = formatTimestamp(t0 + b * 600_000_000L);
+                s13.append(bTs).append('\t').append(cnt).append('\t').append(sum).append('\n');
+                s14.append(bTs).append('\t').append(cnt).append('\t').append(sum * 2).append('\n');
+            }
+            // 21: LATERAL
+            final StringBuilder s21 = new StringBuilder("k\tid\n");
+            for (int uk = 0; uk < 100; uk++) {
+                for (int id = uk == 0 ? 100 : uk; id < 300; id += 100) {
+                    s21.append(uk).append('\t').append(id).append('\n');
+                }
+                for (int id = 19_901; id <= 20_000; id++) {
+                    if (id % 100 == uk) {
+                        s21.append(uk).append('\t').append(id).append('\n');
+                    }
+                }
+            }
+            shapeExpected[0] = s0.toString();
+            shapeExpected[1] = s1.toString();
+            shapeExpected[2] = s2.toString();
+            shapeExpected[3] = s3.toString();
+            shapeExpected[4] = s4.toString();
+            shapeExpected[5] = s5.toString();
+            shapeExpected[6] = "count\n20000\n";
+            shapeOrdered[6] = true;
+            shapeExpected[7] = "count\n20050\n";
+            shapeOrdered[7] = true;
+            shapeExpected[8] = s8.toString();
+            shapeExpected[9] = s9.toString();
+            shapeOrdered[9] = true;
+            shapeExpected[10] = s10.toString();
+            shapeExpected[11] = s11.toString();
+            shapeOrdered[11] = true;
+            shapeExpected[12] = s12.toString();
+            shapeOrdered[12] = true;
+            shapeExpected[13] = s13.toString();
+            shapeOrdered[13] = true;
+            shapeExpected[14] = s14.toString();
+            shapeOrdered[14] = true;
+            shapeExpected[15] = s15.toString();
+            shapeOrdered[15] = true;
+            shapeExpected[16] = s16.toString();
+            shapeOrdered[16] = true;
+            shapeExpected[17] = s17.toString();
+            shapeOrdered[17] = true;
+            shapeExpected[18] = "count\n100\n";
+            shapeOrdered[18] = true;
+            shapeExpected[19] = s19.toString();
+            shapeOrdered[19] = true;
+            shapeExpected[20] = s20.toString();
+            shapeOrdered[20] = true;
+            shapeExpected[21] = s21.toString();
+            shapeOrdered[21] = true;
             engine.getBatchTestHooks().setLaneOrderReversed(true);
             try {
-                for (String sql : SHARED_OBJECT_SHAPES) {
-                    assertSharedObjectExecutionsMatchLegacy(compiler, context, sql);
+                for (int si = 0; si < SHARED_OBJECT_SHAPES.length; si++) {
+                    assertSharedObjectExecutionsBatch(compiler, context, SHARED_OBJECT_SHAPES[si], shapeExpected[si], shapeOrdered[si]);
                 }
             } finally {
                 engine.getBatchTestHooks().setLaneOrderReversed(false);
@@ -5660,22 +10048,55 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                         engine.execute("INSERT INTO small_sum SELECT " + key + ", CASE WHEN x % 7 = 1 THEN NULL ELSE "
                                 + "(x - 9)::DOUBLE END FROM long_sequence(" + rows + ")", context);
                     }
-                    final String expected = printRows(compiler, context, sql, QueryEngine.LEGACY);
+                    final Map<Long, double[]> sums = new HashMap<>();
+                    for (int x = 1; x <= rows; x++) {
+                        final long k = rows == 2048 ? (x - 2048L) : (x % 23 == 0 ? Numbers.LONG_NULL : (x - 1L) % 67L);
+                        final double[] st = sums.computeIfAbsent(k, _ -> new double[2]);
+                        if (x % 7 != 1) {
+                            st[0] += x - 9;
+                            st[1] = 1;
+                        }
+                    }
+                    final StringBuilder expectedSb = new StringBuilder("k\ts\n");
+                    for (Map.Entry<Long, double[]> e : sums.entrySet()) {
+                        final long k = e.getKey();
+                        final double[] st = e.getValue();
+                        expectedSb.append(k == Numbers.LONG_NULL ? "null" : Long.toString(k)).append('\t')
+                                .append(st[1] == 0 ? "null" : formatDouble(st[0])).append('\n');
+                    }
                     context.setQueryEngine(QueryEngine.BATCH);
                     final String first = printFactoryRows(factory, context);
-                    // Without ORDER BY the groups have no order, in either engine and from execution to execution.
-                    Assert.assertEquals(expected.lines().sorted().toList(), first.lines().sorted().toList());
+                    // Without ORDER BY the groups have no order, from execution to execution.
+                    Assert.assertEquals(expectedSb.toString().lines().sorted().toList(), first.lines().sorted().toList());
                     TestUtils.assertEquals(sortedRows(first), sortedRows(printFactoryRows(factory, context)));
                 }
             } finally {
                 context.setQueryEngine(previousEngine);
             }
-            assertParallelMatchesLegacy(compiler, context, sql + " ORDER BY k");
-            assertParallelMatchesLegacy(compiler, context, "SELECT k, sum(v) FILTER (WHERE v > 2) FROM small_sum GROUP BY k ORDER BY k");
-            assertParallelMatchesLegacy(compiler, context, "SELECT k, sum(v * 2), count() FROM small_sum GROUP BY k ORDER BY k");
+            // Final table state has 17 rows: k = x - 1 (0..16), v = null for x % 7 == 1 else (x - 9)
+            final StringBuilder ordSum = new StringBuilder("k\ts\n");
+            final StringBuilder ordFilt = new StringBuilder("k\tsum\n");
+            final StringBuilder ordMul = new StringBuilder("k\tsum\tcount\n");
+            final StringBuilder ordExtra = new StringBuilder("k\tsum\n");
+            final StringBuilder evenExtra = new StringBuilder("k\textra\n");
+            for (int x = 1; x <= 17; x++) {
+                final int k = x - 1;
+                final boolean vNull = x % 7 == 1;
+                final double v = x - 9;
+                ordSum.append(k).append('\t').append(vNull ? "null" : formatDouble(v)).append('\n');
+                ordFilt.append(k).append('\t').append(!vNull && v > 2 ? formatDouble(v) : "null").append('\n');
+                ordMul.append(k).append('\t').append(vNull ? "null" : formatDouble(v * 2)).append("\t1\n");
+                ordExtra.append(k).append("\tnull\n");
+                if (k % 2 == 0) {
+                    evenExtra.append(k).append("\tnull\n");
+                }
+            }
+            assertParallelBatchOrdered(compiler, context, sql + " ORDER BY k", ordSum);
+            assertParallelBatchOrdered(compiler, context, "SELECT k, sum(v) FILTER (WHERE v > 2) FROM small_sum GROUP BY k ORDER BY k", ordFilt);
+            assertParallelBatchOrdered(compiler, context, "SELECT k, sum(v * 2), count() FROM small_sum GROUP BY k ORDER BY k", ordMul);
             engine.execute("ALTER TABLE small_sum ADD COLUMN extra DOUBLE", context);
-            assertParallelMatchesLegacy(compiler, context, "SELECT k, sum(extra) FROM small_sum GROUP BY k ORDER BY k");
-            assertParallelMatchesLegacy(compiler, context, "SELECT k, extra FROM small_sum WHERE k % 2 = 0");
+            assertParallelBatchOrdered(compiler, context, "SELECT k, sum(extra) FROM small_sum GROUP BY k ORDER BY k", ordExtra);
+            assertParallelBatchOrdered(compiler, context, "SELECT k, extra FROM small_sum WHERE k % 2 = 0", evenExtra);
         });
     }
 
@@ -5691,16 +10112,32 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
             final QueryEngine previousEngine = context.getQueryEngine();
             context.setQueryEngine(QueryEngine.BATCH);
             try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
+                final LongList ks = new LongList();
+                for (int x = 1; x <= 17; x++) {
+                    ks.add(x == 7 ? Numbers.LONG_NULL : x - 9L);
+                }
                 for (int i = 0; i < 2; i++) {
                     for (long divisor : new long[]{0, Numbers.LONG_NULL, -3, 3, -1, 1, Long.MAX_VALUE}) {
+                        final long rhs = divisor == 0 ? Numbers.LONG_NULL : 0;
                         context.getBindVariableService().setLong(0, divisor);
-                        context.getBindVariableService().setLong(1, divisor == 0 ? Numbers.LONG_NULL : 0);
-                        final String expected = printRows(compiler, context, sql, QueryEngine.LEGACY);
-                        context.setQueryEngine(QueryEngine.BATCH);
+                        context.getBindVariableService().setLong(1, rhs);
+                        final StringBuilder expected = new StringBuilder("k\n");
+                        for (int idx = 0, n = ks.size(); idx < n; idx++) {
+                            final long k = ks.getQuick(idx);
+                            final long rem = (divisor == 0 || divisor == Numbers.LONG_NULL || k == Numbers.LONG_NULL)
+                                    ? Numbers.LONG_NULL
+                                    : (k % divisor);
+                            if (rem != rhs) {
+                                expected.append(k == Numbers.LONG_NULL ? "null" : Long.toString(k)).append('\n');
+                            }
+                        }
                         TestUtils.assertEquals(expected, printFactoryRows(factory, context));
                     }
                     if (i == 0) {
                         engine.execute("INSERT INTO mod_scan SELECT x, timestamp_sequence('2020-01-01', 1000000) FROM long_sequence(8)", context);
+                        for (int x = 1; x <= 8; x++) {
+                            ks.add(x);
+                        }
                     }
                 }
             } finally {
@@ -5714,8 +10151,9 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
     public void testSmallScanReopensAcrossFrameBoundaries() throws Exception {
         runParallel(4, (engine, compiler, context) -> {
             engine.execute("CREATE TABLE small_scan (k LONG, v DOUBLE)", context);
-            for (String predicate : new String[]{"k % 7 = -1", "k % -7 != 2", "k % 10000 = 9999", "k > 3"}) {
-                final String sql = "SELECT k, v FROM small_scan WHERE " + predicate;
+            final String[] predicates = {"k % 7 = -1", "k % -7 != 2", "k % 10000 = 9999", "k > 3"};
+            for (int pi = 0; pi < predicates.length; pi++) {
+                final String sql = "SELECT k, v FROM small_scan WHERE " + predicates[pi];
                 final QueryEngine previousEngine = context.getQueryEngine();
                 context.setQueryEngine(QueryEngine.BATCH);
                 try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
@@ -5726,8 +10164,20 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                             engine.execute("INSERT INTO small_scan SELECT CASE WHEN x % 19 = 0 THEN NULL ELSE x - 500 END, "
                                     + "x::DOUBLE FROM long_sequence(" + rows + ")", context);
                         }
-                        final String expected = printRows(compiler, context, sql, QueryEngine.LEGACY);
-                        context.setQueryEngine(QueryEngine.BATCH);
+                        final StringBuilder expected = new StringBuilder("k\tv\n");
+                        for (int x = 1; x <= rows; x++) {
+                            final long k = x % 19 == 0 ? Numbers.LONG_NULL : x - 500L;
+                            final boolean pass = switch (pi) {
+                                case 0 -> k != Numbers.LONG_NULL && k % 7 == -1;
+                                case 1 -> (k == Numbers.LONG_NULL ? Numbers.LONG_NULL : k % -7) != 2;
+                                case 2 -> k != Numbers.LONG_NULL && k % 10_000 == 9_999;
+                                case 3 -> k != Numbers.LONG_NULL && k > 3;
+                                default -> throw new AssertionError();
+                            };
+                            if (pass) {
+                                expected.append(k == Numbers.LONG_NULL ? "null" : Long.toString(k)).append('\t').append(formatDouble(x)).append('\n');
+                            }
+                        }
                         TestUtils.assertEquals(expected, printFactoryRows(factory, context));
                         try (RecordCursor cursor = factory.getCursor(context)) {
                             final boolean first = cursor.hasNext();
@@ -5749,12 +10199,49 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                     + "timestamp_sequence(0, 60_000_000) ts from long_sequence(10_000)) timestamp(ts) partition by day", context);
             engine.execute("alter table r convert partition to parquet where ts < '1970-01-03'", context);
             engine.execute("create table p as (select x id, (x * 113)::varchar k from long_sequence(8))", context);
-            assertParallelMatchesLegacy(compiler, context, "select id, payload from r order by k, id desc");
-            assertParallelMatchesLegacy(compiler, context, "select id, payload from r order by k, id desc limit -2700");
-            for (String limit : new String[]{"17", "0", "9500"}) {
+            final List<Integer> sortedIds = new ArrayList<>(10_000);
+            final String[] rK = new String[10_001];
+            for (int id = 1; id <= 10_000; id++) {
+                rK[id] = Integer.toString(id % 811);
+                sortedIds.add(id);
+            }
+            sortedIds.sort((a, b) -> {
+                final int cmp = rK[a].compareTo(rK[b]);
+                return cmp != 0 ? cmp : Integer.compare(b, a);
+            });
+            final StringBuilder fullSorted = new StringBuilder("id\tpayload\n");
+            final StringBuilder tailSorted = new StringBuilder("id\tpayload\n");
+            for (int i = 0; i < sortedIds.size(); i++) {
+                final int id = sortedIds.get(i);
+                final String line = id + "\t" + lpad(Integer.toString(id), 30, '0') + "\n";
+                fullSorted.append(line);
+                if (i >= sortedIds.size() - 2_700) {
+                    tailSorted.append(line);
+                }
+            }
+            assertParallelBatchOrdered(compiler, context, "select id, payload from r order by k, id desc", fullSorted);
+            assertParallelBatchOrdered(compiler, context, "select id, payload from r order by k, id desc limit -2700", tailSorted);
+            for (int limit : new int[]{17, 0, 9_500}) {
+                final StringBuilder joinExpected = new StringBuilder("id\tid1\tpayload\n");
+                for (int pid = 1; pid <= 8; pid++) {
+                    final int pk = pid * 113;
+                    boolean matched = false;
+                    if (pk < 811) {
+                        for (int bid = pk; bid <= limit; bid += 811) {
+                            if (bid % 3 != 0) {
+                                joinExpected.append(pid).append('\t').append(bid).append('\t')
+                                        .append(lpad(Integer.toString(bid), 30, '0')).append('\n');
+                                matched = true;
+                            }
+                        }
+                    }
+                    if (!matched) {
+                        joinExpected.append(pid).append("\tnull\t\n");
+                    }
+                }
                 final String build = "(select * from r where id <= " + limit + ") b";
-                assertParallelMatchesLegacy(compiler, context, "select p.id, b.id, b.payload from p left join " + build
-                        + " on p.k = b.k and b.id % 3 <> 0");
+                assertParallelBatchUnordered(compiler, context, "select p.id, b.id, b.payload from p left join " + build
+                        + " on p.k = b.k and b.id % 3 <> 0", joinExpected);
             }
         });
     }
@@ -5763,11 +10250,65 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
     public void testSortLargeAcrossPageFramesMatchesLegacy() throws Exception {
         assertMemoryLeak(() -> {
             createAllTypes(10_000, "DAY");
+            final TableData all = TableData.read(engine, "all_types");
+            final String header = String.join("\t", all.colNames) + "\n";
+            final int cInt = all.col("a_int"), cVc = all.col("a_varchar"), cBool = all.col("a_boolean");
+            final int cSym = all.col("a_symbol"), cLong = all.col("a_long"), cDbl = all.col("a_double");
+            final List<Integer> allIdx = new ArrayList<>(all.rowCount);
+            final List<Integer> boolIdx = new ArrayList<>();
+            for (int r = 0; r < all.rowCount; r++) {
+                allIdx.add(r);
+                if (all.getBool(r, cBool)) {
+                    boolIdx.add(r);
+                }
+            }
+            allIdx.sort((r1, r2) -> {
+                final int cmp = Integer.compare(all.getInt(r1, cInt), all.getInt(r2, cInt));
+                return cmp != 0 ? cmp : compareVarchar(all.getStr(r2, cVc), all.getStr(r1, cVc));
+            });
+            final StringBuilder exp1 = new StringBuilder(header);
+            for (int r : allIdx) {
+                exp1.append(all.printRow(r)).append('\n');
+            }
+            boolIdx.sort((r1, r2) -> {
+                final String s1 = all.getStr(r1, cSym);
+                final String s2 = all.getStr(r2, cSym);
+                final int cmp = s1 == null && s2 == null ? 0 : s1 == null ? 1 : s2 == null ? -1 : Chars.compare(s2, s1);
+                return cmp != 0 ? cmp : Long.compare(all.getLong(r1, cLong), all.getLong(r2, cLong));
+            });
+            final StringBuilder exp2 = new StringBuilder(header);
+            for (int r : boolIdx) {
+                exp2.append(all.printRow(r)).append('\n');
+            }
+            allIdx.clear();
+            for (int r = 0; r < all.rowCount; r++) {
+                allIdx.add(r);
+            }
+            allIdx.sort((r1, r2) -> {
+                final double d1 = all.getDouble(r1, cDbl);
+                final double d2 = all.getDouble(r2, cDbl);
+                final boolean n1 = Double.isNaN(d1);
+                final boolean n2 = Double.isNaN(d2);
+                if (n1 && n2) {
+                    return 0;
+                }
+                if (n1) {
+                    return -1;
+                }
+                if (n2) {
+                    return 1;
+                }
+                return Double.compare(d1, d2);
+            });
+            final StringBuilder exp3 = new StringBuilder(header);
+            for (int i = 0; i < 2_500; i++) {
+                exp3.append(all.printRow(allIdx.get(i))).append('\n');
+            }
             sqlExecutionContext.changePageFrameSizes(100, 1_000);
             try {
-                assertBatchMatchesLegacy("SELECT * FROM all_types ORDER BY a_int, a_varchar DESC", null);
-                assertBatchMatchesLegacy("SELECT * FROM all_types WHERE a_boolean ORDER BY a_symbol DESC, a_long", null);
-                assertBatchMatchesLegacy("SELECT * FROM all_types ORDER BY a_double LIMIT 2_500", null);
+                assertBatch("SELECT * FROM all_types ORDER BY a_int, a_varchar DESC", exp1.toString(), null);
+                assertBatch("SELECT * FROM all_types WHERE a_boolean ORDER BY a_symbol DESC, a_long", exp2.toString(), null);
+                assertBatch("SELECT * FROM all_types ORDER BY a_double LIMIT 2_500", exp3.toString(), null);
             } finally {
                 sqlExecutionContext.restoreToDefaultPageFrameSizes();
             }
@@ -5803,14 +10344,10 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                     TestUtils.assertEquals("total\n8\n", actual);
                     TestUtils.printSql(compiler, execution, "SELECT sum(v) total FROM frames", actual);
                     TestUtils.assertEquals("total\n-9223372036854775807\n", actual);
-                    // the vectorized keyed aggregates of legacy count the values
-                    for (QueryEngine queryEngine : QueryEngine.values()) {
-                        execution.setQueryEngine(queryEngine);
-                        TestUtils.printSql(compiler, execution, "SELECT k,sum(v) total FROM agg ORDER BY k", actual);
-                        TestUtils.assertEquals("k\ttotal\n0\tnull\n1\t-9223372036854775807\n2\tnull\n3\t7\n4\tnull\n", actual);
-                        TestUtils.printSql(compiler, execution, "SELECT top_key,sum(v) total FROM frames", actual);
-                        TestUtils.assertEquals("top_key\ttotal\nnull\t-9223372036854775807\n", actual);
-                    }
+                    TestUtils.printSql(compiler, execution, "SELECT k,sum(v) total FROM agg ORDER BY k", actual);
+                    TestUtils.assertEquals("k\ttotal\n0\tnull\n1\t-9223372036854775807\n2\tnull\n3\t7\n4\tnull\n", actual);
+                    TestUtils.printSql(compiler, execution, "SELECT top_key,sum(v) total FROM frames", actual);
+                    TestUtils.assertEquals("top_key\ttotal\nnull\t-9223372036854775807\n", actual);
                 }
             } finally {
                 context.setQueryEngine(previousEngine);
@@ -5827,6 +10364,10 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
             final String value = "{" + "多字节".repeat(4) + ",NULL,\"\",𝄞}";
             final int weakVarchar = ColumnType.encodeArrayTypeWithWeakDims(ColumnType.VARCHAR, false);
             try {
+                varchars.of(value);
+                final StringSink arrSink = new StringSink();
+                ArrayTypeDriver.arrayToJson(varchars, arrSink, NoopArrayWriteState.INSTANCE);
+                final String formattedArray = arrSink.toString();
                 for (String[] query : new String[][]{
                         {"SELECT y.id, x.arr FROM big y JOIN (SELECT id, $1 arr FROM big) x ON x.id = y.id WHERE y.id % 25_000 = 0",
                                 "id\tarr\n25000\t%1$s\n50000\t%1$s\n75000\t%1$s\n100000\t%1$s\n"},
@@ -5835,15 +10376,26 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                         {"SELECT id, arr, lag(id) OVER (ORDER BY id) l FROM (SELECT id, $1 arr FROM big UNION ALL SELECT id + 100_000, $1 FROM big) LIMIT -3",
                                 "id\tarr\tl\n199998\t%1$s\t199997\n199999\t%1$s\t199998\n200000\t%1$s\t199999\n"}
                 }) {
-                    assertSupportArrayBindReturnsValue(query[0], query[1], () -> bindVariableService.define(0, weakVarchar, 0), () -> {
-                        varchars.of(value);
-                        bindVariableService.setArray(0, varchars);
-                    });
-                    assertSupportArrayBindReturnsValue(query[0], query[1], () -> {
-                        varchars.of(value);
-                        bindVariableService.setArray(0, varchars);
-                    }, () -> {
-                    });
+                    final String expected = String.format(query[1], formattedArray);
+                    for (boolean bindBeforeCompile : new boolean[]{false, true}) {
+                        withQueryEngine(QueryEngine.BATCH, () -> {
+                            bindVariableService.clear();
+                            if (bindBeforeCompile) {
+                                varchars.of(value);
+                                bindVariableService.setArray(0, varchars);
+                            } else {
+                                bindVariableService.define(0, weakVarchar, 0);
+                            }
+                            try (RecordCursorFactory batch = select(query[0])) {
+                                if (!bindBeforeCompile) {
+                                    varchars.of(value);
+                                    bindVariableService.setArray(0, varchars);
+                                }
+                                assertFactory(batch).withContext(sqlExecutionContext).inferTimestamp().inferRandomAccess().sizeMayVary()
+                                        .returns(expected);
+                            }
+                        });
+                    }
                 }
             } finally {
                 varchars.close();
@@ -5863,22 +10415,18 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
             final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
             try {
                 assertBatch("SELECT (r).i i FROM " + rows + " ORDER BY i DESC LIMIT 2", "i\n4111\n4110\n", null);
-                try (RecordCursorFactory reference = select("SELECT i, s FROM held_fields ORDER BY i DESC");
-                     RecordCursor expected = reference.getCursor(sqlExecutionContext)) {
-                    sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
-                    try (RecordCursorFactory factory = select("SELECT r FROM " + rows + " ORDER BY (r).i DESC");
-                         RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                        for (int i = 4_111; i > 0; i--) {
-                            Assert.assertTrue(cursor.hasNext());
-                            Assert.assertTrue(expected.hasNext());
-                            final Record row = cursor.getRecord().getRecord(0);
-                            Assert.assertEquals(i, row.getInt(0));
-                            TestUtils.assertEquals("v" + i % 43, row.getSymA(1));
-                            TestUtils.assertEquals(expected.getRecord().getSymA(1), row.getSymB(1));
-                        }
-                        Assert.assertFalse(cursor.hasNext());
-                        Assert.assertFalse(expected.hasNext());
+                sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+                try (RecordCursorFactory factory = select("SELECT r FROM " + rows + " ORDER BY (r).i DESC");
+                     RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    for (int i = 4_111; i > 0; i--) {
+                        Assert.assertTrue(cursor.hasNext());
+                        final Record row = cursor.getRecord().getRecord(0);
+                        Assert.assertEquals(i, row.getInt(0));
+                        final String expectedSym = "v" + i % 43;
+                        TestUtils.assertEquals(expectedSym, row.getSymA(1));
+                        TestUtils.assertEquals(expectedSym, row.getSymB(1));
                     }
+                    Assert.assertFalse(cursor.hasNext());
                 }
             } finally {
                 sqlExecutionContext.setQueryEngine(previousEngine);
@@ -5902,7 +10450,7 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
             }
             final String copied = "(SELECT id * 2 id, k, t, ts FROM s) s";
             final String window = " RANGE BETWEEN 3 seconds PRECEDING AND 3 seconds FOLLOWING";
-            for (String sql : new String[]{
+            final String[] queries = {
                     "SELECT m.id, s.id, s.k, s.t FROM m ASOF JOIN s ON (k)",
                     "SELECT m.id, s.id, s.k, s.t FROM m ASOF JOIN s",
                     "SELECT m.id, s.id, s.k, s.t FROM m ASOF JOIN " + copied + " ON (k)",
@@ -5913,14 +10461,14 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                     "SELECT m.id, count() c, sum(s.id) n FROM m WINDOW JOIN s ON (k)" + window + " EXCLUDE PREVAILING",
                     "SELECT m.id, count() c, max(s.id) n FROM m WINDOW JOIN s ON s.id > m.id - 9" + window + " INCLUDE PREVAILING",
                     "SELECT m.id, count() c, sum(s.id) n FROM m WINDOW JOIN " + copied + " ON (k)" + window + " INCLUDE PREVAILING"
-            }) {
-                // legacy refuses a sub-query on the right side of a HORIZON or WINDOW JOIN: it doubles the values of the pairs
-                final boolean isTableOnly = sql.contains(copied) && !sql.contains("ASOF");
-                final String legacySql = isTableOnly ? sql.replace(copied, "s s").replace("sum(s.id)", "sum(s.id * 2)").replace("s.id,", "s.id * 2 id1,") : sql;
+            };
+            final int[][] sizes = {{1, 1}, {1, 0}, {0, 1}, {5_000, 3_000}, {1, 2_000}, {40, 1}, {1, 1}};
+            final long[] horOffsets = {-2_000_000L, 0L, 3_000_000L};
+            for (int qi = 0; qi < queries.length; qi++) {
+                final String sql = queries[qi];
                 final QueryEngine previousEngine = context.getQueryEngine();
                 context.setQueryEngine(QueryEngine.BATCH);
                 try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
-                    final int[][] sizes = {{1, 1}, {1, 0}, {0, 1}, {5_000, 3_000}, {1, 2_000}, {40, 1}, {1, 1}};
                     for (int i = 0; i < sizes.length; i++) {
                         for (int side = 0; side < 2; side++) {
                             final String table = side == 0 ? "m" : "s";
@@ -5929,16 +10477,154 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                             engine.execute("INSERT INTO " + table + " SELECT x, 'k' || (x * " + (i + 1) + " % 7), 'text ' || x || ' of " + i
                                     + "', timestamp_sequence('2024-01-01', 1_500_000) FROM long_sequence(" + sizes[i][side] + ")", context);
                         }
-                        final String expected = printRows(compiler, context, legacySql, QueryEngine.LEGACY);
-                        context.setQueryEngine(QueryEngine.BATCH);
-                        assertRowsMatchLegacy(compiler, context, sql, expected, printFactoryRows(factory, context));
+                        final int mN = sizes[i][0];
+                        final int sN = sizes[i][1];
+                        final long[] mTs = new long[mN];
+                        final Object[] mK = new Object[mN];
+                        for (int x = 1; x <= mN; x++) {
+                            mTs[x - 1] = (x - 1L) * 1_500_000L;
+                            mK[x - 1] = (x * (i + 1)) % 7;
+                        }
+                        final long[] sTs = new long[sN];
+                        final Object[] sK = new Object[sN];
+                        for (int y = 1; y <= sN; y++) {
+                            sTs[y - 1] = (y - 1L) * 1_500_000L;
+                            sK[y - 1] = (y * (i + 1)) % 7;
+                        }
+                        final StringBuilder expected = new StringBuilder();
+                        switch (qi) {
+                            case 0, 1, 2, 3 -> {
+                                expected.append("id\tid1\tk\tt\n");
+                                final int[] match = switch (qi) {
+                                    case 0, 2 -> asofJoinMatches(mTs, mK, sTs, sK, false, -1);
+                                    case 1 -> asofJoinMatches(mTs, null, sTs, null, false, -1);
+                                    case 3 -> asofJoinMatches(mTs, mK, sTs, sK, true, -1);
+                                    default -> throw new AssertionError();
+                                };
+                                final int mult = qi == 2 ? 2 : 1;
+                                for (int mi = 0; mi < mN; mi++) {
+                                    final int si = match[mi];
+                                    expected.append(mi + 1).append('\t');
+                                    if (si >= 0) {
+                                        final int sid = si + 1;
+                                        expected.append((long) sid * mult).append("\tk").append(sK[si]).append("\ttext ").append(sid).append(" of ").append(i).append('\n');
+                                    } else {
+                                        expected.append("null\t\t\n");
+                                    }
+                                }
+                            }
+                            case 4 -> {
+                                expected.append("id\tt\tid1\tk\tt1\n");
+                                for (int[] p : spliceJoinPairs(mTs, mK, sTs, sK)) {
+                                    if (p[0] >= 0) {
+                                        expected.append(p[0] + 1).append("\ttext ").append(p[0] + 1).append(" of ").append(i).append('\t');
+                                    } else {
+                                        expected.append("null\t\t");
+                                    }
+                                    if (p[1] >= 0) {
+                                        final int sid = p[1] + 1;
+                                        expected.append(sid).append("\tk").append(sK[p[1]]).append("\ttext ").append(sid).append(" of ").append(i).append('\n');
+                                    } else {
+                                        expected.append("null\t\t\n");
+                                    }
+                                }
+                            }
+                            case 5, 6 -> {
+                                expected.append("id\toffset\tid1\tt\n");
+                                final int[][] hm = qi == 5
+                                        ? horizonJoinMatches(mTs, mK, sTs, sK, horOffsets)
+                                        : horizonJoinMatches(mTs, null, sTs, null, horOffsets);
+                                final int mult = qi == 6 ? 2 : 1;
+                                for (int mi = 0; mi < mN; mi++) {
+                                    for (int oi = 0; oi < horOffsets.length; oi++) {
+                                        final int si = hm[mi][oi];
+                                        expected.append(mi + 1).append('\t').append(horOffsets[oi]).append('\t');
+                                        if (si >= 0) {
+                                            final int sid = si + 1;
+                                            expected.append((long) sid * mult).append("\ttext ").append(sid).append(" of ").append(i).append('\n');
+                                        } else {
+                                            expected.append("null\t\n");
+                                        }
+                                    }
+                                }
+                            }
+                            case 7, 9 -> {
+                                expected.append("id\tc\tn\n");
+                                final boolean incPrev = qi == 9;
+                                final int mult = qi == 9 ? 2 : 1;
+                                for (int x = 1; x <= mN; x++) {
+                                    final int mk = (int) mK[x - 1];
+                                    final int yLo = Math.max(1, x - 2);
+                                    final int yHi = Math.min(sN, x + 2);
+                                    int cnt = 0;
+                                    long sum = 0;
+                                    boolean hasAtLo = false;
+                                    for (int y = yLo; y <= yHi; y++) {
+                                        if ((int) sK[y - 1] == mk) {
+                                            cnt++;
+                                            sum += (long) y * mult;
+                                            if (y == x - 2) {
+                                                hasAtLo = true;
+                                            }
+                                        }
+                                    }
+                                    if (incPrev && !hasAtLo) {
+                                        for (int y = Math.min(sN, x - 3); y >= 1; y--) {
+                                            if ((int) sK[y - 1] == mk) {
+                                                cnt++;
+                                                sum += (long) y * mult;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    expected.append(x).append('\t').append(cnt).append('\t')
+                                            .append(cnt == 0 ? "null" : Long.toString(sum)).append('\n');
+                                }
+                            }
+                            case 8 -> {
+                                expected.append("id\tc\tn\n");
+                                for (int x = 1; x <= mN; x++) {
+                                    final int yLo = Math.max(1, x - 2);
+                                    final int yHi = Math.min(sN, x + 2);
+                                    int cnt = 0;
+                                    long maxVal = Long.MIN_VALUE;
+                                    boolean hasAtLo = false;
+                                    for (int y = yLo; y <= yHi; y++) {
+                                        if (y > x - 9) {
+                                            cnt++;
+                                            if (y > maxVal) {
+                                                maxVal = y;
+                                            }
+                                            if (y == x - 2) {
+                                                hasAtLo = true;
+                                            }
+                                        }
+                                    }
+                                    if (!hasAtLo) {
+                                        for (int y = Math.min(sN, x - 3); y >= 1; y--) {
+                                            if (y > x - 9) {
+                                                cnt++;
+                                                if (y > maxVal) {
+                                                    maxVal = y;
+                                                }
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    expected.append(x).append('\t').append(cnt).append('\t')
+                                            .append(cnt == 0 ? "null" : Long.toString(maxVal)).append('\n');
+                                }
+                            }
+                            default -> throw new AssertionError();
+                        }
+                        TestUtils.assertEquals(sql, expected, printFactoryRows(factory, context));
                         // an execution that ends early, or fails, leaves nothing behind either
                         try (RecordCursor cursor = factory.getCursor(context)) {
                             cursor.hasNext();
                         }
                         final boolean isWithinLimit = memoryFloorRows(factory, context, 512, new StringSink()) != null;
                         Assert.assertTrue(sql, sizes[i][0] < 5_000 || !isWithinLimit);
-                        assertRowsMatchLegacy(compiler, context, sql, expected, printFactoryRows(factory, context));
+                        TestUtils.assertEquals(sql, expected, printFactoryRows(factory, context));
                     }
                 } finally {
                     context.setQueryEngine(previousEngine);
@@ -5956,15 +10642,14 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
             context.changePageFrameSizes(2, 2);
             final QueryEngine previousEngine = context.getQueryEngine();
             try {
-                for (String order : new String[]{"ts, k limit 5", "k limit 3", "k limit 2,5", "k limit -3"}) {
-                    final String sql = "select id from t order by " + order;
-                    assertParallelMatchesLegacy(compiler, context, sql);
-                    if (order.startsWith("ts")) {
-                        context.setQueryEngine(QueryEngine.BATCH);
-                        final StringSink result = new StringSink();
-                        TestUtils.printSql(compiler, context, sql, result);
-                        TestUtils.assertEquals("id\n4\n3\n2\n1\n8\n", result);
-                    }
+                for (String[] testCase : new String[][]{
+                        {"ts, k limit 5", "id\n4\n3\n2\n1\n8\n"},
+                        {"k limit 3", "id\n41\n42\n43\n"},
+                        {"k limit 2,5", "id\n43\n44\n45\n"},
+                        {"k limit -3", "id\n91\n182\n273\n"}
+                }) {
+                    final String sql = "select id from t order by " + testCase[0];
+                    assertParallelBatchOrdered(compiler, context, sql, testCase[1]);
                 }
             } finally {
                 context.restoreToDefaultPageFrameSizes();
@@ -5989,8 +10674,924 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                     1\t4097\t99
                     3\t1\t3
                     """;
-            assertQuery(sql).noRandomAccess().sizeMayVary().returns(expected);
             assertBatch(sql, expected, null);
         });
+    }
+
+    private static final Object NULL_KEY = new Object();
+
+    private static int[] asofJoinMatches(long[] mTs, @Nullable Object[] mKeys, long[] sTs, @Nullable Object[] sKeys, boolean strictLt, long tolerance) {
+        final int[] matches = new int[mTs.length];
+        Arrays.fill(matches, -1);
+        if (sTs.length == 0) {
+            return matches;
+        }
+        if (mKeys == null) {
+            int s = 0;
+            int latest = -1;
+            for (int m = 0; m < mTs.length; m++) {
+                final long ts = mTs[m];
+                while (s < sTs.length && (strictLt ? sTs[s] < ts : sTs[s] <= ts)) {
+                    latest = s++;
+                }
+                if (latest >= 0 && (tolerance < 0 || ts - sTs[latest] <= tolerance)) {
+                    matches[m] = latest;
+                }
+            }
+            return matches;
+        }
+        final HashMap<Object, Integer> latestByKey = new HashMap<>();
+        int s = 0;
+        for (int m = 0; m < mTs.length; m++) {
+            final long ts = mTs[m];
+            while (s < sTs.length && (strictLt ? sTs[s] < ts : sTs[s] <= ts)) {
+                latestByKey.put(sKeys[s], s);
+                s++;
+            }
+            final Integer hit = latestByKey.get(mKeys[m]);
+            if (hit != null && (tolerance < 0 || ts - sTs[hit] <= tolerance)) {
+                matches[m] = hit;
+            }
+        }
+        return matches;
+    }
+
+    private static void assertBatchLimitFromPool(String sql, CharSequence fullPool, int expectedCount, CharSequence actual) {
+        final String[] actualRows = actual.toString().split("\n");
+        Assert.assertEquals(sql, expectedCount + 1, actualRows.length);
+        final String poolText = fullPool.toString();
+        final String expectedHeader = poolText.split("\n", 2)[0];
+        TestUtils.assertEquals(sql, expectedHeader, actualRows[0]);
+        if (expectedCount == 0) {
+            return;
+        }
+        final List<String> pool = poolText.lines().skip(1).sorted().collect(Collectors.toList());
+        for (int i = 1; i < actualRows.length; i++) {
+            final int idx = Collections.binarySearch(pool, actualRows[i]);
+            Assert.assertTrue(sql + ": unexpected row " + actualRows[i], idx >= 0);
+            pool.remove(idx);
+        }
+    }
+
+    private static void assertOpenFailuresReleaseSharedObjectsBatch(
+            CairoEngine engine,
+            SqlCompiler compiler,
+            SqlExecutionContext context,
+            String sql,
+            CharSequence expected,
+            boolean ordered
+    ) throws Exception {
+        final AtomicInteger steps = new AtomicInteger();
+        final AtomicInteger failedStep = new AtomicInteger();
+        engine.getBatchTestHooks().setPendingInjection((pipeline, sink, stage) -> {
+            if (stage == BatchTestHooks.OPEN_STEP && steps.incrementAndGet() == failedStep.get()) {
+                throw CairoException.nonCritical().put("injected open failure");
+            }
+        });
+        final QueryEngine previousEngine = context.getQueryEngine();
+        try {
+            context.setQueryEngine(QueryEngine.BATCH);
+            try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
+                int failures = 0;
+                for (int step = 1; ; step++) {
+                    steps.set(0);
+                    failedStep.set(step);
+                    try {
+                        final String rows = printFactoryRows(factory, context);
+                        Assert.assertTrue(sql + ": step " + step + " failed nothing", steps.get() < step);
+                        TestUtils.assertEquals(sql, ordered ? expected : sortedRows(expected), ordered ? rows : sortedRows(rows));
+                        break;
+                    } catch (CairoException e) {
+                        TestUtils.assertContains(sql, e.getFlyweightMessage(), "injected open failure");
+                        failures++;
+                    } finally {
+                        failedStep.set(0);
+                    }
+                    Assert.assertEquals(sql, 0, engine.getBusyReaderCount());
+                    final String recovered = printFactoryRows(factory, context);
+                    TestUtils.assertEquals(sql, ordered ? expected : sortedRows(expected), ordered ? recovered : sortedRows(recovered));
+                }
+                Assert.assertTrue(sql, failures > 2);
+            }
+        } finally {
+            context.setQueryEngine(previousEngine);
+            engine.getBatchTestHooks().setPendingInjection(null);
+        }
+    }
+
+    private static void assertParallelBatchLimited(
+            SqlCompiler compiler,
+            SqlExecutionContext context,
+            String sql,
+            CharSequence fullPool,
+            int expectedDataRows
+    ) throws SqlException {
+        final QueryEngine previousEngine = context.getQueryEngine();
+        context.setQueryEngine(QueryEngine.BATCH);
+        try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
+            for (int i = 0; i < 2; i++) {
+                assertBatchLimitFromPool(sql, fullPool, expectedDataRows, printFactoryRows(factory, context));
+            }
+        } finally {
+            context.setQueryEngine(previousEngine);
+        }
+    }
+
+    private static void assertParallelBatchOrdered(
+            SqlCompiler compiler,
+            SqlExecutionContext context,
+            String sql,
+            CharSequence expected
+    ) throws SqlException {
+        final QueryEngine previousEngine = context.getQueryEngine();
+        context.setQueryEngine(QueryEngine.BATCH);
+        try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
+            for (int i = 0; i < 2; i++) {
+                TestUtils.assertEquals(sql, expected, printFactoryRows(factory, context));
+            }
+        } finally {
+            context.setQueryEngine(previousEngine);
+        }
+    }
+
+    private static void assertParallelBatchUnordered(
+            SqlCompiler compiler,
+            SqlExecutionContext context,
+            String sql,
+            CharSequence expected
+    ) throws SqlException {
+        final String sortedExpected = sortedRows(expected);
+        final QueryEngine previousEngine = context.getQueryEngine();
+        context.setQueryEngine(QueryEngine.BATCH);
+        try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
+            for (int i = 0; i < 2; i++) {
+                TestUtils.assertEquals(sql, sortedExpected, sortedRows(printFactoryRows(factory, context)));
+            }
+        } finally {
+            context.setQueryEngine(previousEngine);
+        }
+    }
+
+    private static void assertPlanningFailuresFreeWhatTheyBuiltBatch(
+            CairoEngine engine,
+            SqlCompiler compiler,
+            SqlExecutionContext context,
+            String sql,
+            CharSequence expected,
+            boolean ordered
+    ) throws Exception {
+        try (PlanningFailure failure = new PlanningFailure(engine)) {
+            final String cmpExpected = ordered ? expected.toString() : sortedRows(expected);
+            int failures = 0;
+            for (int kind = 0; kind < PlanningFailure.KINDS; kind++) {
+                for (int event = 1; ; event++) {
+                    failure.failAt(kind, event);
+                    final QueryEngine previousEngine = context.getQueryEngine();
+                    context.setQueryEngine(QueryEngine.BATCH);
+                    try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
+                        if (!failure.hasFired()) {
+                            break;
+                        }
+                        failure.failAt(-1, 0);
+                        final String rows = printFactoryRows(factory, context);
+                        TestUtils.assertEquals(sql, cmpExpected, ordered ? rows : sortedRows(rows));
+                    } catch (Throwable th) {
+                        Assert.assertTrue(sql, failure.hasFired());
+                        TestUtils.assertContains(sql + ": " + th, th.getMessage(), "injected planning failure");
+                        failures++;
+                    } finally {
+                        failure.failAt(-1, 0);
+                        context.setQueryEngine(previousEngine);
+                    }
+                    Assert.assertEquals(sql, 0, engine.getBusyReaderCount());
+                }
+            }
+            Assert.assertTrue(sql, failures > 0);
+            final String actual = printRows(compiler, context, sql, QueryEngine.BATCH);
+            TestUtils.assertEquals(sql, cmpExpected, ordered ? actual : sortedRows(actual));
+        }
+    }
+
+    private static void assertSharedObjectExecutionsBatch(
+            SqlCompiler compiler,
+            SqlExecutionContext context,
+            String sql,
+            CharSequence expected,
+            boolean ordered
+    ) throws Exception {
+        final String cmpExpected = ordered ? expected.toString() : sortedRows(expected);
+        final QueryEngine previousEngine = context.getQueryEngine();
+        context.setQueryEngine(QueryEngine.BATCH);
+        try (
+                SqlExecutionContextImpl other = TestUtils.createSqlExecutionCtx(context.getCairoEngine(), context.getSharedQueryWorkerCount());
+                RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory();
+                RecordCursor first = factory.getCursor(context);
+                RecordCursor second = factory.getCursor(other)
+        ) {
+            final StringSink actual = new StringSink();
+            for (int execution = 0; execution < 2; execution++) {
+                final RecordCursor cursor = execution == 0 ? second : first;
+                for (int pass = 0; pass < 2; pass++) {
+                    CursorPrinter.println(cursor, factory.getMetadata(), actual);
+                    TestUtils.assertEquals(sql, cmpExpected, ordered ? actual : sortedRows(actual));
+                    cursor.toTop();
+                }
+            }
+        } finally {
+            context.setQueryEngine(previousEngine);
+        }
+    }
+
+    private static int compareVarchar(@Nullable String a, @Nullable String b) {
+        if (a == null && b == null) {
+            return 0;
+        }
+        if (a == null) {
+            return -1;
+        }
+        if (b == null) {
+            return 1;
+        }
+        return Utf8s.compare(new Utf8String(a), new Utf8String(b));
+    }
+
+    private static String countKeyedJoin(int[] leftK, long[] leftId, int[] rightK, long[] rightV, int kind, int residualMode) {
+        final Map<Integer, IntList> rightByKey = new HashMap<>();
+        for (int r = 0; r < rightK.length; r++) {
+            rightByKey.computeIfAbsent(rightK[r], _ -> new IntList()).add(r);
+        }
+        final boolean[] rightMatched = new boolean[rightK.length];
+        long total = 0;
+        for (int l = 0; l < leftK.length; l++) {
+            final IntList list = rightByKey.get(leftK[l]);
+            boolean leftMatched = false;
+            if (list != null) {
+                for (int i = 0, n = list.size(); i < n; i++) {
+                    final int r = list.getQuick(i);
+                    final boolean pass = switch (residualMode) {
+                        case 0 -> true;
+                        case 1 -> rightV[r] % 3 != leftId[l] % 3;
+                        case 2 -> rightV[r] >= leftId[l];
+                        default -> throw new AssertionError();
+                    };
+                    if (pass) {
+                        total++;
+                        leftMatched = true;
+                        rightMatched[r] = true;
+                    }
+                }
+            }
+            if (!leftMatched && (kind == 1 || kind == 3)) {
+                total++;
+            }
+        }
+        if (kind == 2 || kind == 3) {
+            for (boolean m : rightMatched) {
+                if (!m) {
+                    total++;
+                }
+            }
+        }
+        return "count\n" + total + "\n";
+    }
+
+    private static String formatDouble(double v) {
+        if (!Numbers.isFinite(v)) {
+            return "null";
+        }
+        final StringSink sink = new StringSink();
+        sink.put(v);
+        return sink.toString();
+    }
+
+    private static String formatIpv4(int ip) {
+        if (ip == Numbers.IPv4_NULL) {
+            return "";
+        }
+        final StringSink sink = new StringSink();
+        Numbers.intToIPv4Sink(sink, ip);
+        return sink.toString();
+    }
+
+    private static String formatTimestamp(long micros) {
+        if (micros == Numbers.LONG_NULL) {
+            return "";
+        }
+        final StringSink sink = new StringSink();
+        ColumnType.getTimestampDriver(ColumnType.TIMESTAMP_MICRO).append(sink, micros);
+        return sink.toString();
+    }
+
+    private static String formatTimestampNs(long nanos) {
+        if (nanos == Numbers.LONG_NULL) {
+            return "";
+        }
+        final StringSink sink = new StringSink();
+        ColumnType.getTimestampDriver(ColumnType.TIMESTAMP_NANO).append(sink, nanos);
+        return sink.toString();
+    }
+
+    private static int[][] horizonJoinMatches(long[] mTs, @Nullable Object[] mKeys, long[] sTs, @Nullable Object[] sKeys, long[] offsets) {
+        final int[][] matches = new int[mTs.length][offsets.length];
+        for (int oi = 0; oi < offsets.length; oi++) {
+            final long off = offsets[oi];
+            final long[] shifted = new long[mTs.length];
+            for (int i = 0; i < mTs.length; i++) {
+                shifted[i] = mTs[i] + off;
+            }
+            final int[] col = asofJoinMatches(shifted, mKeys, sTs, sKeys, false, -1);
+            for (int i = 0; i < mTs.length; i++) {
+                matches[i][oi] = col[i];
+            }
+        }
+        return matches;
+    }
+
+    private static String lpad(String s, int len, char pad) {
+        if (s.length() >= len) {
+            return s.substring(0, len);
+        }
+        final StringBuilder sb = new StringBuilder(len);
+        for (int i = s.length(); i < len; i++) {
+            sb.append(pad);
+        }
+        sb.append(s);
+        return sb.toString();
+    }
+
+    private static String cachedIntGroupsWindowExpected(int keyIdx, int idLo, int idHi, boolean filterMod5Ne1) {
+        final Map<Integer, long[]> stats = new HashMap<>();
+        final IntList rowIds = new IntList();
+        final IntList rowKeys = new IntList();
+        for (int x = idLo; x <= idHi; x++) {
+            if (filterMod5Ne1 && x % 5 == 1) {
+                continue;
+            }
+            final int key = switch (keyIdx) {
+                case 0 -> {
+                    final int m = x % 64;
+                    yield m < 56 ? Numbers.INT_NULL : m == 56 ? -1_048_576 : m == 57 ? 64 : m == 58 ? -128 : (x % 7 - 3);
+                }
+                case 1 -> x * 1_024;
+                case 2 -> x % 16 - 8;
+                case 3 -> x <= 8_192 ? (x % 16) : ((x % 2) * 64);
+                default -> throw new AssertionError();
+            };
+            rowIds.add(x);
+            rowKeys.add(key);
+            final long[] st = stats.computeIfAbsent(key, _ -> new long[2]);
+            if (x % 11 != 0) {
+                st[0] += x;
+                st[1]++;
+            }
+        }
+        final StringBuilder sb = new StringBuilder("id\tavg\n");
+        for (int i = 0, n = rowIds.size(); i < n; i++) {
+            final long[] st = stats.get(rowKeys.getQuick(i));
+            sb.append(rowIds.getQuick(i)).append('\t')
+                    .append(st[1] == 0 ? "null" : formatDouble((double) st[0] / st[1])).append('\n');
+        }
+        return sb.toString();
+    }
+
+    private static String orderedNumericGroupsExpected(boolean isLongKey, long lo, boolean filterMod7) {
+        final Map<Long, long[]> map = new HashMap<>();
+        for (long x = Math.max(1L, lo); x <= 131_101L; x++) {
+            if (filterMod7 && x % 7 == 2) {
+                continue;
+            }
+            final long r = x <= 24_576 ? (x % 4_096) : x <= 49_152 ? ((x * 7_919L) % 4_096) : ((x * 7_993L) % 8_192);
+            final int k = r == 0 ? -182_960 : r == 1 ? -139_407 : r == 2 ? Numbers.INT_NULL : (int) (r - 2_000);
+            final long key;
+            if (!isLongKey) {
+                key = k;
+            } else if (k == 13) {
+                key = 4_294_967_309L;
+            } else if (k == -13) {
+                key = -4_294_967_309L;
+            } else if (k == Numbers.INT_NULL) {
+                key = Numbers.LONG_NULL;
+            } else {
+                key = k;
+            }
+            // [count, sumN, hasD, countE16Signed, countE16Abs, sumSmall]
+            final long[] st = map.computeIfAbsent(key, _ -> new long[6]);
+            st[0]++;
+            st[1] += x % 10;
+            if (x % 19 != 0) {
+                st[2] = 1;
+                if (x % 11 == 0) {
+                    st[3]++;
+                    st[4]++;
+                } else if (x % 13 == 0) {
+                    st[3]--;
+                    st[4]++;
+                } else {
+                    st[5] += x % 17;
+                }
+            }
+        }
+        final BigDecimal e16 = BigDecimal.valueOf(10_000_000_000_000_000L);
+        final StringBuilder sb = new StringBuilder(isLongKey ? "l" : "k").append("\tsum\tcount\tsum1\tsum2\n");
+        for (Map.Entry<Long, long[]> e : map.entrySet()) {
+            final long key = e.getKey();
+            final boolean isKeyNull = isLongKey ? key == Numbers.LONG_NULL : (int) key == Numbers.INT_NULL;
+            final long[] st = e.getValue();
+            sb.append(isKeyNull ? "null" : Long.toString(key)).append('\t');
+            if (st[2] == 0) {
+                sb.append("null\t").append(st[0]).append('\t').append(st[1]).append("\tnull\n");
+            } else {
+                final double sumD = BigDecimal.valueOf(st[3]).multiply(e16).add(BigDecimal.valueOf(st[5])).doubleValue();
+                final double absD = BigDecimal.valueOf(st[4]).multiply(e16).add(BigDecimal.valueOf(st[5])).doubleValue();
+                sb.append(formatDouble(sumD)).append('\t').append(st[0]).append('\t').append(st[1]).append('\t').append(formatDouble(absD)).append('\n');
+            }
+        }
+        return sb.toString();
+    }
+
+    private static String outerResidualJoinC(int[][] aRows, int[][] bRows, int[][] cRows, String kind, int residualIdx) {
+        final List<int[]> ab = new ArrayList<>();
+        final boolean[] bMatched = new boolean[bRows.length];
+        for (int[] a : aRows) {
+            boolean aMatched = false;
+            for (int bi = 0; bi < bRows.length; bi++) {
+                final int[] b = bRows[bi];
+                final boolean pass = switch (residualIdx) {
+                    case 0 -> b[1] > 1;
+                    case 1 -> a[1] > 1;
+                    case 2 -> a[1] > 1 && b[1] > 1;
+                    case 3 -> b[1] > a[1];
+                    case 4 -> a[1] > 1 || a[0] == 2;
+                    case 5 -> b[1] == 0 || a[1] == 3;
+                    default -> throw new AssertionError();
+                };
+                if (pass) {
+                    ab.add(new int[]{a[0], a[2], b[0], b[2]});
+                    aMatched = true;
+                    bMatched[bi] = true;
+                }
+            }
+            if (!aMatched && ("LEFT".equals(kind) || "FULL".equals(kind))) {
+                ab.add(new int[]{a[0], a[2], Numbers.INT_NULL, Numbers.INT_NULL});
+            }
+        }
+        if ("RIGHT".equals(kind) || "FULL".equals(kind)) {
+            for (int bi = 0; bi < bRows.length; bi++) {
+                if (!bMatched[bi]) {
+                    ab.add(new int[]{Numbers.INT_NULL, Numbers.INT_NULL, bRows[bi][0], bRows[bi][2]});
+                }
+            }
+        }
+        final StringBuilder sb = new StringBuilder("id\tid1\tid2\n");
+        for (int[] row : ab) {
+            for (int[] c : cRows) {
+                if (row[1] == c[1] && row[3] == c[1]) {
+                    sb.append(row[0] == Numbers.INT_NULL ? "null" : Integer.toString(row[0])).append('\t')
+                            .append(row[2] == Numbers.INT_NULL ? "null" : Integer.toString(row[2])).append('\t')
+                            .append(c[0]).append('\n');
+                }
+            }
+        }
+        return sb.toString();
+    }
+
+    private static long parseMicros(String iso) {
+        try {
+            return ColumnType.getTimestampDriver(ColumnType.TIMESTAMP_MICRO).parseFloorLiteral(iso);
+        } catch (NumericException e) {
+            throw new AssertionError(e);
+        }
+    }
+
+    private static String rpad(String s, int len, char pad) {
+        if (s.length() >= len) {
+            return s.substring(s.length() - len);
+        }
+        final StringBuilder sb = new StringBuilder(len);
+        sb.append(s);
+        for (int i = s.length(); i < len; i++) {
+            sb.append(pad);
+        }
+        return sb.toString();
+    }
+
+    private static String segmentFrameLookupAsofExpected(int mStart, int mEnd) {
+        final StringBuilder sb = new StringBuilder((mEnd - mStart + 2) * 16);
+        sb.append("id\tid1\n");
+        for (int i = mStart; i <= mEnd; i++) {
+            final long qMax = Math.min(1_000_000L, 10L * i + 41L);
+            final long k = (i * 7L) % 5_000L;
+            final long rem = qMax % 5_000L;
+            final long qId = qMax - ((rem - k + 5_000L) % 5_000L);
+            sb.append(i).append('\t');
+            if (qId >= 1) {
+                sb.append(qId);
+            } else {
+                sb.append("null");
+            }
+            sb.append('\n');
+        }
+        return sb.toString();
+    }
+
+    private static String segmentFrameLookupHorizonExpected(long[] offsetsMicros) {
+        final StringBuilder sb = new StringBuilder(100_000 * offsetsMicros.length * 24);
+        sb.append("id\toffset\tid1\n");
+        for (int i = 1; i <= 100_000; i++) {
+            final long k = (i * 7L) % 5_000L;
+            for (long off : offsetsMicros) {
+                final long qMax = Math.min(1_000_000L, 10L * i + 41L + off / 100_000L);
+                sb.append(i).append('\t').append(off).append('\t');
+                if (qMax < 1) {
+                    sb.append("null\n");
+                } else {
+                    final long rem = qMax % 5_000L;
+                    final long qId = qMax - ((rem - k + 5_000L) % 5_000L);
+                    sb.append(qId >= 1 ? Long.toString(qId) : "null").append('\n');
+                }
+            }
+        }
+        return sb.toString();
+    }
+
+    private static List<int[]> spliceJoinPairs(long[] mTs, @Nullable Object[] mKeys, long[] sTs, @Nullable Object[] sKeys) {
+        final List<int[]> out = new ArrayList<>(mTs.length + sTs.length);
+        final HashMap<Object, Integer> masterLatest = new HashMap<>();
+        final HashMap<Object, Integer> slaveLatest = new HashMap<>();
+        final List<Object> pendingKeys = new ArrayList<>();
+        final IntList pendingMasterIdx = new IntList();
+        int m = 0;
+        int s = 0;
+        while (m < mTs.length || s < sTs.length) {
+            final int order = s == sTs.length ? -1 : m == mTs.length ? 1 : Long.compare(mTs[m], sTs[s]);
+            if (order < 0) {
+                final Object mk = mKeys == null ? NULL_KEY : mKeys[m];
+                final Integer partner = slaveLatest.get(mk);
+                masterLatest.put(mk, m);
+                out.add(new int[]{m, partner != null ? partner : -1});
+                m++;
+                continue;
+            }
+            if (order > 0) {
+                final Object sk = sKeys == null ? NULL_KEY : sKeys[s];
+                final Integer partner = masterLatest.get(sk);
+                slaveLatest.put(sk, s);
+                out.add(new int[]{partner != null ? partner : -1, s});
+                s++;
+                continue;
+            }
+            final long groupTs = mTs[m];
+            pendingKeys.clear();
+            pendingMasterIdx.clear();
+            while (m < mTs.length && mTs[m] == groupTs && s < sTs.length && sTs[s] == groupTs) {
+                final Object sk = sKeys == null ? NULL_KEY : sKeys[s];
+                int matchedPending = -1;
+                for (int p = 0, pn = pendingMasterIdx.size(); p < pn; p++) {
+                    if (pendingMasterIdx.getQuick(p) >= 0 && Objects.equals(pendingKeys.get(p), sk)) {
+                        matchedPending = p;
+                        break;
+                    }
+                }
+                if (matchedPending >= 0) {
+                    final int mIdx = pendingMasterIdx.getQuick(matchedPending);
+                    pendingMasterIdx.setQuick(matchedPending, -1);
+                    slaveLatest.put(sk, s);
+                    out.add(new int[]{mIdx, s});
+                    s++;
+                    continue;
+                }
+                final Object mk = mKeys == null ? NULL_KEY : mKeys[m];
+                masterLatest.put(mk, m);
+                if (Objects.equals(mk, sk)) {
+                    slaveLatest.put(sk, s);
+                    out.add(new int[]{m, s});
+                    m++;
+                    s++;
+                } else {
+                    pendingKeys.add(mk);
+                    pendingMasterIdx.add(m);
+                    m++;
+                }
+            }
+            while (s < sTs.length && sTs[s] == groupTs) {
+                final Object sk = sKeys == null ? NULL_KEY : sKeys[s];
+                int matchedPending = -1;
+                for (int p = 0, pn = pendingMasterIdx.size(); p < pn; p++) {
+                    if (pendingMasterIdx.getQuick(p) >= 0 && Objects.equals(pendingKeys.get(p), sk)) {
+                        matchedPending = p;
+                        break;
+                    }
+                }
+                if (matchedPending >= 0) {
+                    final int mIdx = pendingMasterIdx.getQuick(matchedPending);
+                    pendingMasterIdx.setQuick(matchedPending, -1);
+                    slaveLatest.put(sk, s);
+                    out.add(new int[]{mIdx, s});
+                } else {
+                    final Integer partner = masterLatest.get(sk);
+                    slaveLatest.put(sk, s);
+                    out.add(new int[]{partner != null ? partner : -1, s});
+                }
+                s++;
+            }
+            for (int p = 0, pn = pendingMasterIdx.size(); p < pn; p++) {
+                final int mIdx = pendingMasterIdx.getQuick(p);
+                if (mIdx >= 0) {
+                    final Integer partner = slaveLatest.get(pendingKeys.get(p));
+                    out.add(new int[]{mIdx, partner != null ? partner : -1});
+                }
+            }
+            while (m < mTs.length && mTs[m] == groupTs) {
+                final Object mk = mKeys == null ? NULL_KEY : mKeys[m];
+                final Integer partner = slaveLatest.get(mk);
+                masterLatest.put(mk, m);
+                out.add(new int[]{m, partner != null ? partner : -1});
+                m++;
+            }
+        }
+        return out;
+    }
+
+    private void assertBatchFails(String sql, String message) throws Exception {
+        withQueryEngine(QueryEngine.BATCH, () -> {
+            final String err = failure(sql);
+            TestUtils.assertContains(err, message);
+        });
+    }
+
+    private void assertBatchJoinOrder(String sql, String expected, boolean isFullFat) throws Exception {
+        assertBatchJoinOrder(sql, expected, isFullFat, null);
+    }
+
+    private void assertBatchJoinOrder(String sql, String expected, boolean isFullFat, @Nullable String limitPool) throws Exception {
+        final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
+        try (SqlCompiler compiler = engine.getSqlCompiler()) {
+            compiler.setFullFatJoins(isFullFat);
+            final String batchSql = sql.contains("row_number")
+                    ? "SELECT i, count(y) c, sum(y) ys, sum(n) ns FROM (" + sql + ") ORDER BY i"
+                    : sql;
+            final String expectedRows;
+            if (sql.contains("row_number")) {
+                final TreeMap<Integer, long[]> agg = new TreeMap<>();
+                final String[] lines = expected.split("\n");
+                for (int r = 1; r < lines.length; r++) {
+                    if (lines[r].isEmpty()) {
+                        continue;
+                    }
+                    final String[] cells = lines[r].split("\t");
+                    final int i = Integer.parseInt(cells[0]);
+                    final long[] a = agg.computeIfAbsent(i, _ -> new long[]{0, 0, 0});
+                    if (!"null".equals(cells[1])) {
+                        a[0]++;
+                        a[1] += Long.parseLong(cells[1]);
+                    }
+                    a[2] += Long.parseLong(cells[2]);
+                }
+                final StringBuilder sb = new StringBuilder("i\tc\tys\tns\n");
+                for (Map.Entry<Integer, long[]> e : agg.entrySet()) {
+                    final long[] a = e.getValue();
+                    sb.append(e.getKey()).append('\t').append(a[0]).append('\t')
+                            .append(a[0] == 0 ? "null" : Long.toString(a[1])).append('\t').append(a[2]).append('\n');
+                }
+                expectedRows = sb.toString();
+            } else {
+                expectedRows = expected;
+            }
+            final String actual = printRows(compiler, sqlExecutionContext, batchSql, QueryEngine.BATCH);
+            if (batchSql.contains("ORDER BY a.ts")) {
+                TestUtils.assertEquals(sql, sortedRows(expectedRows), sortedRows(actual));
+                TestUtils.assertEquals(sql, expectedRows.replaceAll("\t.*", ""), actual.replaceAll("\t.*", ""));
+            } else if (limitPool != null) {
+                final int expectedDataRows = (int) expectedRows.lines().count() - 1;
+                assertBatchLimitFromPool(sql, limitPool, expectedDataRows, actual);
+            } else if (hasMatchOrder(batchSql)) {
+                TestUtils.assertEquals(sql, expectedRows, actual);
+            } else {
+                TestUtils.assertEquals(sql, sortedRows(expectedRows), sortedRows(actual));
+            }
+            sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+            assertQuery(batchSql).noRandomAccess().fullFatJoins(isFullFat).returns(actual);
+        } finally {
+            sqlExecutionContext.setQueryEngine(previousEngine);
+        }
+    }
+
+    private void assertBatchJoinUnordered(String sql, String expected, @Nullable String timestamp) throws Exception {
+        final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
+        sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+        final StringSink actual = new StringSink();
+        try (
+                RecordCursorFactory batch = select(sql);
+                RecordCursor cursor = batch.getCursor(sqlExecutionContext)
+        ) {
+            CursorPrinter.println(cursor, batch.getMetadata(), actual, true, false);
+        } finally {
+            sqlExecutionContext.setQueryEngine(previousEngine);
+        }
+        TestUtils.assertEquals(sql, sortedRows(expected), sortedRows(actual));
+        assertBatch(sql, actual.toString(), timestamp);
+    }
+
+    private void assertBatchNumericUnordered(String sql, String expected) throws Exception {
+        final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
+        sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+        final StringSink actual = new StringSink();
+        try (
+                RecordCursorFactory batch = select(sql);
+                RecordCursor cursor = batch.getCursor(sqlExecutionContext)
+        ) {
+            CursorPrinter.println(cursor, batch.getMetadata(), actual, true, false);
+        } finally {
+            sqlExecutionContext.setQueryEngine(previousEngine);
+        }
+        assertWithinNumericRule(sortedRows(expected), sortedRows(actual));
+        assertBatch(sql, actual.toString(), null);
+    }
+
+    private static final class TableData {
+        final Map<String, Integer> colIndex = new HashMap<>();
+        final String[] colNames;
+        final int[] colTypes;
+        final boolean[][] isNull;
+        final String[][] printed;
+        final int rowCount;
+        final Object[][] values;
+
+        private TableData(String[] colNames, int[] colTypes, List<String[]> printedRows, List<boolean[]> nullRows, List<Object[]> valueRows) {
+            this.colNames = colNames;
+            this.colTypes = colTypes;
+            for (int c = 0; c < colNames.length; c++) {
+                colIndex.put(colNames[c], c);
+            }
+            this.rowCount = printedRows.size();
+            this.printed = printedRows.toArray(new String[0][]);
+            this.isNull = nullRows.toArray(new boolean[0][]);
+            this.values = valueRows.toArray(new Object[0][]);
+        }
+
+        static String nullPrinted(int colType) {
+            return switch (ColumnType.tagOf(colType)) {
+                case ColumnType.BOOLEAN -> "false";
+                case ColumnType.BYTE, ColumnType.SHORT -> "0";
+                case ColumnType.INT, ColumnType.LONG, ColumnType.FLOAT, ColumnType.DOUBLE, ColumnType.ARRAY -> "null";
+                default -> "";
+            };
+        }
+
+        static TableData read(CairoEngine engine, String tableName) {
+            try (TableReader reader = engine.getReader(tableName)) {
+                final TableReaderMetadata metadata = reader.getMetadata();
+                final int cols = metadata.getColumnCount();
+                final String[] names = new String[cols];
+                final int[] types = new int[cols];
+                for (int c = 0; c < cols; c++) {
+                    names[c] = metadata.getColumnName(c);
+                    types[c] = metadata.getColumnType(c);
+                }
+                final List<String[]> pRows = new ArrayList<>();
+                final List<boolean[]> nRows = new ArrayList<>();
+                final List<Object[]> vRows = new ArrayList<>();
+                final StringSink sink = new StringSink();
+                final Decimal128 d128 = new Decimal128();
+                final Decimal256 d256 = new Decimal256();
+                final TestTableReaderRecordCursor cursor = new TestTableReaderRecordCursor().of(reader);
+                final Record rec = cursor.getRecord();
+                while (cursor.hasNext()) {
+                    final String[] pr = new String[cols];
+                    final boolean[] nr = new boolean[cols];
+                    final Object[] vr = new Object[cols];
+                    for (int c = 0; c < cols; c++) {
+                        sink.clear();
+                        CursorPrinter.printColumn(rec, metadata, c, sink);
+                        pr[c] = sink.toString();
+                        final int type = types[c];
+                        switch (ColumnType.tagOf(type)) {
+                            case ColumnType.BOOLEAN -> vr[c] = rec.getBool(c);
+                            case ColumnType.BYTE -> vr[c] = rec.getByte(c);
+                            case ColumnType.SHORT -> vr[c] = rec.getShort(c);
+                            case ColumnType.CHAR -> {
+                                final char ch = rec.getChar(c);
+                                nr[c] = ch == 0;
+                                vr[c] = ch;
+                            }
+                            case ColumnType.INT -> {
+                                final int v = rec.getInt(c);
+                                nr[c] = v == Numbers.INT_NULL;
+                                vr[c] = v;
+                            }
+                            case ColumnType.IPv4 -> {
+                                final int v = rec.getIPv4(c);
+                                nr[c] = v == Numbers.IPv4_NULL;
+                                vr[c] = v;
+                            }
+                            case ColumnType.FLOAT -> {
+                                final float v = rec.getFloat(c);
+                                nr[c] = Float.isNaN(v);
+                                vr[c] = v;
+                            }
+                            case ColumnType.LONG, ColumnType.DATE, ColumnType.TIMESTAMP -> {
+                                final long v = rec.getLong(c);
+                                nr[c] = v == Numbers.LONG_NULL;
+                                vr[c] = v;
+                            }
+                            case ColumnType.DOUBLE -> {
+                                final double v = rec.getDouble(c);
+                                nr[c] = Double.isNaN(v);
+                                vr[c] = v;
+                            }
+                            case ColumnType.GEOBYTE -> nr[c] = rec.getGeoByte(c) == GeoHashes.BYTE_NULL;
+                            case ColumnType.GEOSHORT -> nr[c] = rec.getGeoShort(c) == GeoHashes.SHORT_NULL;
+                            case ColumnType.GEOINT -> nr[c] = rec.getGeoInt(c) == GeoHashes.INT_NULL;
+                            case ColumnType.GEOLONG -> nr[c] = rec.getGeoLong(c) == GeoHashes.NULL;
+                            case ColumnType.DECIMAL8 -> nr[c] = rec.getDecimal8(c) == Decimals.DECIMAL8_NULL;
+                            case ColumnType.DECIMAL16 -> nr[c] = rec.getDecimal16(c) == Decimals.DECIMAL16_NULL;
+                            case ColumnType.DECIMAL32 -> nr[c] = rec.getDecimal32(c) == Decimals.DECIMAL32_NULL;
+                            case ColumnType.DECIMAL64 -> nr[c] = rec.getDecimal64(c) == Decimals.DECIMAL64_NULL;
+                            case ColumnType.DECIMAL128 -> {
+                                rec.getDecimal128(c, d128);
+                                nr[c] = d128.isNull();
+                            }
+                            case ColumnType.DECIMAL256 -> {
+                                rec.getDecimal256(c, d256);
+                                nr[c] = d256.isNull();
+                            }
+                            case ColumnType.UUID, ColumnType.LONG128 -> nr[c] = Uuid.isNull(rec.getLong128Lo(c), rec.getLong128Hi(c));
+                            case ColumnType.LONG256 -> {
+                                final Long256 l256 = rec.getLong256A(c);
+                                nr[c] = Long256Impl.isNull(l256);
+                            }
+                            case ColumnType.STRING -> nr[c] = rec.getStrA(c) == null;
+                            case ColumnType.VARCHAR -> nr[c] = rec.getVarcharA(c) == null;
+                            case ColumnType.SYMBOL -> nr[c] = rec.getSymA(c) == null;
+                            case ColumnType.BINARY -> nr[c] = rec.getBin(c) == null;
+                            case ColumnType.ARRAY -> nr[c] = rec.getArray(c, type).isNull();
+                            default -> {
+                            }
+                        }
+                    }
+                    pRows.add(pr);
+                    nRows.add(nr);
+                    vRows.add(vr);
+                }
+                return new TableData(names, types, pRows, nRows, vRows);
+            }
+        }
+
+        int col(String name) {
+            return colIndex.get(name);
+        }
+
+        boolean getBool(int row, int col) {
+            return (Boolean) values[row][col];
+        }
+
+        @Nullable BigDecimal getDecimal(int row, int col) {
+            return isNull[row][col] ? null : new BigDecimal(printed[row][col]);
+        }
+
+        double getDouble(int row, int col) {
+            return (Double) values[row][col];
+        }
+
+        float getFloat(int row, int col) {
+            return (Float) values[row][col];
+        }
+
+        int getInt(int row, int col) {
+            return (Integer) values[row][col];
+        }
+
+        long getLong(int row, int col) {
+            return (Long) values[row][col];
+        }
+
+        short getShort(int row, int col) {
+            return (Short) values[row][col];
+        }
+
+        @Nullable String getStr(int row, int col) {
+            return isNull[row][col] ? null : printed[row][col];
+        }
+
+        Object joinKey(int row, int col) {
+            if (isNull[row][col]) {
+                return NULL_KEY;
+            }
+            return switch (ColumnType.tagOf(colTypes[col])) {
+                case ColumnType.DOUBLE -> {
+                    final double d = getDouble(row, col);
+                    yield d == 0.0 ? 0.0 : d;
+                }
+                case ColumnType.FLOAT -> {
+                    final float f = getFloat(row, col);
+                    yield f == 0.0f ? 0.0f : f;
+                }
+                default -> printed[row][col];
+            };
+        }
+
+        String printRow(int row) {
+            return String.join("\t", printed[row]);
+        }
     }
 }

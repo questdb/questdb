@@ -532,6 +532,19 @@ final class DecodeWindows {
     }
 
     /**
+     * Returns the sum of compressed bytes of {@code columns} (or every projected column when null) in the claimed
+     * Parquet row group without performing I/O, or {@code -1} when unavailable.
+     */
+    long compressedColumnBytes(@Nullable IntHashSet columns) {
+        final MorselFrame frame = source.morselFrame;
+        final ParquetDecoder decoder = frame.getParquetDecoder();
+        if (decoder == null) {
+            return -1L;
+        }
+        return getColumnResolver().compressedColumnBytes(decoder, columns, frame.getParquetRowGroup());
+    }
+
+    /**
      * The bytes of the decompressed pages that the window of frame rows {@code [lo, hi)} of the claimed frame holds
      * while it decodes the {@code columns}, or every column when null, which its driver reserves before the decode, see
      * {@link ParquetColumnResolver#windowPageBytes}.

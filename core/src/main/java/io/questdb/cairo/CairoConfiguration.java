@@ -963,6 +963,8 @@ public interface CairoConfiguration {
 
     double getPartitionEncoderParquetO3RewriteUnusedRatio();
 
+    long getPartitionEncoderParquetRowGroupMaxBytes();
+
     int getPartitionEncoderParquetRowGroupSize();
 
     int getPartitionEncoderParquetVersion();
@@ -2020,22 +2022,6 @@ public interface CairoConfiguration {
     @Nullable
     default AbstractTimestampFinder newTimestampFinder() {
         return null;
-    }
-
-    /**
-     * Resolves the default {@link ScanReadMode} for a batch plan generation.
-     * Production configurations delegate directly to {@link #getBatchReadMode()}.
-     */
-    default ScanReadMode resolveBatchReadMode() {
-        return getBatchReadMode();
-    }
-
-    /**
-     * Resolves the {@link QueryEngine} for the next query when the session or request has not pinned one.
-     * Production configurations return {@code current} unchanged.
-     */
-    default QueryEngine resolveSqlQueryEngine(QueryEngine current) {
-        return current;
     }
 
     boolean useWithinLatestByOptimisation();

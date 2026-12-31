@@ -70,6 +70,7 @@ public final class DictionaryConjuncts {
     // the scan columns whose Parquet dictionaries can decide a top-level conjunct, computed once from the immutable
     // expression program and used to measure dictionary bytes before testing under a memory limit
     private final IntHashSet filterColumns = new IntHashSet();
+    private final boolean isLateSplit;
     private final @Nullable NativePredicate predicate;
     private final @Nullable IntHashSet rfActiveColumns;
     private final @Nullable ObjList<PhysicalDynamicFilter.Binding> rfBindings;
@@ -108,11 +109,21 @@ public final class DictionaryConjuncts {
      * the {@code consumedColumns} of the source, or every column when null.
      */
     public DictionaryConjuncts(NativePredicate predicate, @Nullable IntHashSet consumedColumns) {
-        this(predicate, consumedColumns, null);
+        this(predicate, consumedColumns, null, false);
     }
 
     public DictionaryConjuncts(NativePredicate predicate, @Nullable IntHashSet consumedColumns, @Nullable IntHashSet stage0Columns) {
+        this(predicate, consumedColumns, stage0Columns, false);
+    }
+
+    public DictionaryConjuncts(
+            NativePredicate predicate,
+            @Nullable IntHashSet consumedColumns,
+            @Nullable IntHashSet stage0Columns,
+            boolean isLateSplit
+    ) {
         this.predicate = predicate;
+        this.isLateSplit = isLateSplit;
         this.rfActiveColumns = null;
         this.rfBindings = null;
         this.rfBindingDictSkipped = null;
@@ -133,6 +144,7 @@ public final class DictionaryConjuncts {
             @Nullable IntHashSet consumedColumns
     ) {
         this.predicate = null;
+        this.isLateSplit = false;
         this.rfActiveColumns = new IntHashSet();
         this.rfBindings = rfBindings;
         this.rfBindingDictSkipped = new long[rfBindings.size()];
@@ -146,6 +158,10 @@ public final class DictionaryConjuncts {
                 filterColumns.add(b.keyColumns.getQuick(0));
             }
         }
+    }
+
+    boolean isLateSplit() {
+        return isLateSplit;
     }
 
     @TestOnly

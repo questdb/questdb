@@ -38,6 +38,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::slice;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
 
 use qdb_core::col_type::{nulls, ColumnType, ColumnTypeTag};
 use rayon::prelude::*;
@@ -328,13 +329,15 @@ impl CopyIngestSession {
             worker_count,
             None,
             0,
+            0,
             cancel_flag,
         )
     }
 
     /// Parses `source[data_start..]` in a single bounded-memory parallel pass across `worker_count`
-    /// streaming `pread` / memory windows, spilling per-worker LZ4 sorted runs into `spill_dir`
-    /// whenever total buffered memory exceeds `spill_budget_bytes`.
+    /// streaming `pread` / memory windows, spilling per-worker LZ4 sorted runs into an optional
+    /// shared RAM-first compressed run pool (`ram_spill_budget_bytes`) before overflowing to
+    /// `spill_dir` whenever total buffered memory exceeds `spill_budget_bytes`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn stage_from_source(
         allocator: QdbAllocator,
@@ -352,6 +355,7 @@ impl CopyIngestSession {
         worker_count: usize,
         spill_dir: Option<PathBuf>,
         spill_budget_bytes: usize,
+        ram_spill_budget_bytes: usize,
         cancel_flag: Option<&AtomicBool>,
     ) -> Result<Self, CopyIngestStats> {
         let make_err_stats = |kind: i64, line: u64, off: u64, col: usize| CopyIngestStats {
@@ -450,6 +454,13 @@ impl CopyIngestSession {
         let earliest_ts_err_worker = AtomicUsize::new(usize::MAX);
         let source_ref = &source;
         let spill_dir_ref = spill_dir.as_ref();
+        let shared_ram_spill_budget: Option<Arc<AtomicUsize>> =
+            if spill_dir.is_some() && per_worker_spill > 0 && ram_spill_budget_bytes > 0 {
+                Some(Arc::new(AtomicUsize::new(ram_spill_budget_bytes)))
+            } else {
+                None
+            };
+        let evict_page_cache = shared_ram_spill_budget.is_some();
 
         let run_worker = |w_idx: usize,
                           start_offset: u64,
@@ -478,7 +489,12 @@ impl CopyIngestSession {
             };
             if let Some(dir) = spill_dir_ref {
                 if per_worker_spill > 0 {
-                    sink.configure_spill(dir.clone(), per_worker_spill, w_idx as u32);
+                    sink.configure_spill_with_ram_budget(
+                        dir.clone(),
+                        per_worker_spill,
+                        shared_ram_spill_budget.clone(),
+                        w_idx as u32,
+                    );
                 }
             }
 
@@ -538,7 +554,7 @@ impl CopyIngestSession {
                 })
                 .collect();
 
-            let mut reader = match CsvSliceReader::new(
+            let mut reader = match CsvSliceReader::new_with_cache_eviction(
                 source_ref,
                 start_offset,
                 raw_hi,
@@ -546,6 +562,7 @@ impl CopyIngestSession {
                 delimiter,
                 DEFAULT_READ_WINDOW_BYTES,
                 tier,
+                evict_page_cache,
             ) {
                 Ok(r) => r,
                 Err(e) => {

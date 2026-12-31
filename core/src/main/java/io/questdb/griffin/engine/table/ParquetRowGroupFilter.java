@@ -186,6 +186,15 @@ public final class ParquetRowGroupFilter {
     }
 
     /**
+     * Records a row group skipped by static filter/bloom evaluation in callers of
+     * {@code canSkipRowGroupWithRf} (which returns {@code -1} on static skip without updating this
+     * counter internally, unlike {@link #canSkipRowGroup} and {@link #canSkipRowGroupWithDynamic}).
+     */
+    public static void recordRowGroupSkipped() {
+        rowGroupsSkipped.incrementAndGet();
+    }
+
+    /**
      * Prepare the filter list from pushdown filter conditions. This resolves column indices
      * and serializes filter values into the provided buffers. Call once per partition, then
      * use {@link #canSkipRowGroup} for each row group.

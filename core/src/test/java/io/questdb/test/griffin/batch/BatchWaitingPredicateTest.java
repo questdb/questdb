@@ -28,6 +28,7 @@ import io.questdb.Metrics;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.CursorPrinter;
+import io.questdb.cairo.MicrosTimestampDriver;
 import io.questdb.cairo.O3PartitionJob;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
@@ -59,8 +60,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * Predicates of the batch engine that wait for WAL progress, in a sub-query or beside one. LEGACY, which waits in place,
- * is the reference of their rows.
+ * Predicates of the batch engine that wait for WAL progress, in a sub-query or beside one.
  */
 public class BatchWaitingPredicateTest extends AbstractCairoTest {
     private static final String SEQ_TABLE = "CREATE TABLE seq AS (SELECT x n, timestamp_sequence(0, 3_600_000_000L) ts FROM long_sequence(512))"
@@ -265,26 +265,30 @@ public class BatchWaitingPredicateTest extends AbstractCairoTest {
                         FROM long_sequence(20)
                     )""");
             final String waits = " AND x IN (CASE WHEN wait_wal_table('foo') THEN 1 ELSE 2 END, 4, 5, 6, 9, 10, 13)";
-            for (String predicate : new String[]{
+            final int[] allWait = {1, 4, 5, 6, 9, 10, 13};
+            final Object[][] cases = {
                     // texts of a SYMBOL, a STRING and a VARCHAR column, with NULL, empty and long ones
-                    "sym IN (SELECT sym FROM t WHERE x < 5)",
-                    "sym IN (SELECT sym FROM t)",
-                    "sym IN (SELECT sym::STRING FROM t WHERE x > 3)",
-                    "sym IN (SELECT (CASE WHEN x = 2 THEN '' WHEN x = 3 THEN repeat_me ELSE sym::STRING END)::VARCHAR FROM (SELECT x, sym, rpad('s1', 100, 'z') repeat_me FROM t))",
-                    "sym IN (SELECT sym FROM t WHERE x < 0)",
-                    "sym IN (SELECT NULL FROM t)",
+                    {"sym IN (SELECT sym FROM t WHERE x < 5)", new int[]{1, 4, 6, 9, 13}},
+                    {"sym IN (SELECT sym FROM t)", allWait},
+                    {"sym IN (SELECT sym::STRING FROM t WHERE x > 3)", allWait},
+                    {"sym IN (SELECT (CASE WHEN x = 2 THEN '' WHEN x = 3 THEN repeat_me ELSE sym::STRING END)::VARCHAR FROM (SELECT x, sym, rpad('s1', 100, 'z') repeat_me FROM t))", allWait},
+                    {"sym IN (SELECT sym FROM t WHERE x < 0)", new int[]{}},
+                    {"sym IN (SELECT NULL FROM t)", new int[]{5, 10}},
                     // scalars, also of no row and of NULL
-                    "sym = (SELECT max(sym::STRING) FROM t WHERE x < 5)",
-                    "x < (SELECT max(x) - 10 FROM t)",
-                    "x > (SELECT 5.5 FROM long_sequence(1))",
-                    "x >= (SELECT x FROM t WHERE x < 0)",
-                    "x::DECIMAL(18, 1) <= (SELECT 9.5::DECIMAL(18, 1) FROM long_sequence(1))",
-                    "ts > (SELECT '1970-01-01T00:00:00' FROM long_sequence(1))",
-                    "ts BETWEEN (SELECT '1970-01-01T00:00:03'::VARCHAR FROM long_sequence(1)) AND (SELECT min(ts) FROM t)",
-                    "(SELECT count() > 3 FROM t)",
-            }) {
-                assertWaitingRows("SELECT x, sym, ts FROM t WHERE " + predicate + waits, 0, 1);
-                assertWaitingRows("SELECT x, sym, ts FROM t WHERE x = 1 OR " + predicate + waits, 0, 1);
+                    {"sym = (SELECT max(sym::STRING) FROM t WHERE x < 5)", new int[]{4, 9}},
+                    {"x < (SELECT max(x) - 10 FROM t)", new int[]{1, 4, 5, 6, 9}},
+                    {"x > (SELECT 5.5 FROM long_sequence(1))", new int[]{6, 9, 10, 13}},
+                    {"x >= (SELECT x FROM t WHERE x < 0)", new int[]{}},
+                    {"x::DECIMAL(18, 1) <= (SELECT 9.5::DECIMAL(18, 1) FROM long_sequence(1))", new int[]{1, 4, 5, 6, 9}},
+                    {"ts > (SELECT '1970-01-01T00:00:00' FROM long_sequence(1))", new int[]{4, 5, 6, 9, 10, 13}},
+                    {"ts BETWEEN (SELECT '1970-01-01T00:00:03'::VARCHAR FROM long_sequence(1)) AND (SELECT min(ts) FROM t)", new int[]{1, 4, 5, 6, 9}},
+                    {"(SELECT count() > 3 FROM t)", allWait},
+            };
+            for (Object[] testCase : cases) {
+                final String predicate = (String) testCase[0];
+                final int[] matching = (int[]) testCase[1];
+                assertWaitingRows("SELECT x, sym, ts FROM t WHERE " + predicate + waits, expectedSubqueryTableRows(matching, false), 0, 1);
+                assertWaitingRows("SELECT x, sym, ts FROM t WHERE x = 1 OR " + predicate + waits, expectedSubqueryTableRows(matching, true), 0, 1);
             }
             final String failing = "SELECT x FROM t WHERE x < (SELECT x FROM t)" + waits;
             assertFailure(failing, failing.indexOf("(SELECT") + 1, "scalar sub-query returned more than one row");
@@ -295,36 +299,40 @@ public class BatchWaitingPredicateTest extends AbstractCairoTest {
     public void testWaitingSubqueriesWaitAtTheFirstRowThatReadsThem() throws Exception {
         assertMemoryLeak(() -> {
             createWalTables();
-            for (String predicate : new String[]{
-                    "x = (SELECT 2L" + WAITS + ")",
-                    "x < (SELECT 3L" + WAITS + ")",
-                    "x > (SELECT 2.5" + WAITS + ")",
-                    "x <= (SELECT 2" + WAITS + ")",
-                    "NOT (x >= (SELECT 3L" + WAITS + "))",
-                    "x::STRING > (SELECT '2'" + WAITS + ")",
+            final String allFour = expectedSequenceRows(1, 2, 3, 4);
+            final Object[][] cases = {
+                    {"x = (SELECT 2L" + WAITS + ")", new int[]{1, 2}},
+                    {"x < (SELECT 3L" + WAITS + ")", new int[]{1, 2}},
+                    {"x > (SELECT 2.5" + WAITS + ")", new int[]{1, 3, 4}},
+                    {"x <= (SELECT 2" + WAITS + ")", new int[]{1, 2}},
+                    {"NOT (x >= (SELECT 3L" + WAITS + "))", new int[]{1, 2}},
+                    {"x::STRING > (SELECT '2'" + WAITS + ")", new int[]{1, 3, 4}},
                     // no row, which compares as NULL
-                    "x < (SELECT 3L" + WAITS + " AND x > 1)",
-                    "(SELECT true" + WAITS + ")",
-                    "x::TIMESTAMP = (SELECT 2::TIMESTAMP" + WAITS + ")",
-                    "x::TIMESTAMP < (SELECT 3::TIMESTAMP" + WAITS + ")",
-                    "x::TIMESTAMP >= (SELECT 2::TIMESTAMP::TIMESTAMP_NS" + WAITS + ")",
+                    {"x < (SELECT 3L" + WAITS + " AND x > 1)", new int[]{1}},
+                    {"(SELECT true" + WAITS + ")", new int[]{1, 2, 3, 4}},
+                    {"x::TIMESTAMP = (SELECT 2::TIMESTAMP" + WAITS + ")", new int[]{1, 2}},
+                    {"x::TIMESTAMP < (SELECT 3::TIMESTAMP" + WAITS + ")", new int[]{1, 2}},
+                    {"x::TIMESTAMP >= (SELECT 2::TIMESTAMP::TIMESTAMP_NS" + WAITS + ")", new int[]{1, 2, 3, 4}},
                     // a text finer than the column rounds up for < and down for >
-                    "x::TIMESTAMP < (SELECT '1970-01-01T00:00:00.000002001'" + WAITS + ")",
-                    "x::TIMESTAMP > (SELECT '1970-01-01T00:00:00.000002999'::VARCHAR" + WAITS + ")",
-                    "x::TIMESTAMP <= (SELECT NULL::VARCHAR" + WAITS + ")",
-                    "x::TIMESTAMP BETWEEN (SELECT 3::TIMESTAMP" + WAITS + ") AND 2::TIMESTAMP",
-                    "x::TIMESTAMP BETWEEN 2::TIMESTAMP AND (SELECT '1970-01-01T00:00:00.000002'" + WAITS + ")",
-                    "x::TIMESTAMP BETWEEN (x - 1)::TIMESTAMP AND (SELECT 2::TIMESTAMP" + WAITS + ")",
-                    "x::TIMESTAMP NOT BETWEEN (SELECT 3::TIMESTAMP" + WAITS + ") AND (x + 1)::TIMESTAMP",
+                    {"x::TIMESTAMP < (SELECT '1970-01-01T00:00:00.000002001'" + WAITS + ")", new int[]{1, 2}},
+                    {"x::TIMESTAMP > (SELECT '1970-01-01T00:00:00.000002999'::VARCHAR" + WAITS + ")", new int[]{1, 3, 4}},
+                    {"x::TIMESTAMP <= (SELECT NULL::VARCHAR" + WAITS + ")", new int[]{1}},
+                    {"x::TIMESTAMP BETWEEN (SELECT 3::TIMESTAMP" + WAITS + ") AND 2::TIMESTAMP", new int[]{1, 2, 3}},
+                    {"x::TIMESTAMP BETWEEN 2::TIMESTAMP AND (SELECT '1970-01-01T00:00:00.000002'" + WAITS + ")", new int[]{1, 2}},
+                    {"x::TIMESTAMP BETWEEN (x - 1)::TIMESTAMP AND (SELECT 2::TIMESTAMP" + WAITS + ")", new int[]{1, 2}},
+                    {"x::TIMESTAMP NOT BETWEEN (SELECT 3::TIMESTAMP" + WAITS + ") AND (x + 1)::TIMESTAMP", new int[]{1, 2}},
                     // the read goes on after the bound it read before the wait, and one wait for both commits is enough
-                    "x::TIMESTAMP BETWEEN (SELECT 2::TIMESTAMP FROM long_sequence(1)) AND (SELECT 3::TIMESTAMP" + WAITS + ")",
-                    "x::TIMESTAMP BETWEEN (SELECT 3::TIMESTAMP" + WAITS + ") AND (SELECT 2::TIMESTAMP FROM long_sequence(1) WHERE wait_wal_table('bar'))",
-            }) {
-                assertWaitingRows("SELECT x FROM long_sequence(4) WHERE x = 1 OR " + predicate, 1, 1);
+                    {"x::TIMESTAMP BETWEEN (SELECT 2::TIMESTAMP FROM long_sequence(1)) AND (SELECT 3::TIMESTAMP" + WAITS + ")", new int[]{1, 2, 3}},
+                    {"x::TIMESTAMP BETWEEN (SELECT 3::TIMESTAMP" + WAITS + ") AND (SELECT 2::TIMESTAMP FROM long_sequence(1) WHERE wait_wal_table('bar'))", new int[]{1, 2, 3}},
+            };
+            for (Object[] testCase : cases) {
+                final String predicate = (String) testCase[0];
+                final int[] matching = (int[]) testCase[1];
+                assertWaitingRows("SELECT x FROM long_sequence(4) WHERE x = 1 OR " + predicate, expectedSequenceRows(matching), 1, 1);
                 // a query that reads no such row does not wait
-                assertWaitingRows("SELECT x FROM long_sequence(4) WHERE x > 0 OR " + predicate, 4, 0);
+                assertWaitingRows("SELECT x FROM long_sequence(4) WHERE x > 0 OR " + predicate, allFour, 4, 0);
                 // nor does a computed column under the filter keep the rows before the wait
-                assertWaitingRows("SELECT * FROM (SELECT x, x * 2.5 y FROM long_sequence(4)) WHERE y < 3 OR " + predicate, 1, 1);
+                assertWaitingRows("SELECT * FROM (SELECT x, x * 2.5 y FROM long_sequence(4)) WHERE y < 3 OR " + predicate, expectedSequencePairRows(matching), 1, 1);
             }
             for (String[] failing : new String[][]{
                     {"x::TIMESTAMP < (SELECT 'abc'" + WAITS + ")", "the cursor selected invalid timestamp value: abc"},
@@ -427,16 +435,11 @@ public class BatchWaitingPredicateTest extends AbstractCairoTest {
     }
 
     /**
-     * Asserts that BATCH returns LEGACY's rows of {@code sql} to a consumer of its cursor and to one of its batches that
+     * Asserts that BATCH returns {@code expected} to a consumer of its cursor and to one of its batches that
      * reads row by row, waiting {@code waits} times, the first time after {@code rowsBefore} rows.
      */
-    private static void assertWaitingRows(String sql, int rowsBefore, int waits) throws Exception {
+    private static void assertWaitingRows(String sql, String expected, int rowsBefore, int waits) throws Exception {
         drainWalQueue();
-        final StringSink expected = new StringSink();
-        sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
-        try (RecordCursorFactory factory = select(sql); RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-            CursorPrinter.println(cursor, factory.getMetadata(), expected);
-        }
         try (SqlExecutionContextImpl context = new SqlExecutionContextImpl(engine, 0).with(sqlExecutionContext.getSecurityContext())) {
             context.setQueryEngine(QueryEngine.BATCH);
             try (RecordCursorFactory factory = select(sql, context)) {
@@ -474,6 +477,53 @@ public class BatchWaitingPredicateTest extends AbstractCairoTest {
                 }
             }
         }
+    }
+
+    private static String expectedSequencePairRows(int... xs) {
+        final StringSink sink = new StringSink();
+        sink.put("x\ty\n");
+        for (int x : xs) {
+            sink.put(x).put('\t').put(x * 2.5).put('\n');
+        }
+        return sink.toString();
+    }
+
+    private static String expectedSequenceRows(int... xs) {
+        final StringSink sink = new StringSink();
+        sink.put("x\n");
+        for (int x : xs) {
+            sink.put(x).put('\n');
+        }
+        return sink.toString();
+    }
+
+    private static String expectedSubqueryTableRows(int[] matching, boolean includeOne) {
+        final StringSink sink = new StringSink();
+        sink.put("x\tsym\tts\n");
+        boolean hasOne = false;
+        for (int x : matching) {
+            if (x == 1) {
+                hasOne = true;
+                break;
+            }
+        }
+        if (includeOne && !hasOne) {
+            appendSubqueryTableRow(sink, 1);
+        }
+        for (int x : matching) {
+            appendSubqueryTableRow(sink, x);
+        }
+        return sink.toString();
+    }
+
+    private static void appendSubqueryTableRow(StringSink sink, int x) {
+        sink.put(x).put('\t');
+        if (x % 5 > 0) {
+            sink.put('s').put(x % 5);
+        }
+        sink.put('\t');
+        MicrosTimestampDriver.INSTANCE.append(sink, -1_000_000L + (x - 1L) * 500_000L);
+        sink.put('\n');
     }
 
     /**

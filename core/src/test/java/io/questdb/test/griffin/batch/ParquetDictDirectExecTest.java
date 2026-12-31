@@ -31,14 +31,15 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.sql.PageFrame;
 import io.questdb.cairo.sql.PageFrameCursor;
-import io.questdb.cairo.sql.PartitionFrameCursorFactory;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
+import io.questdb.griffin.batch.BatchExecution;
 import io.questdb.griffin.batch.BatchRecord;
+import io.questdb.griffin.batch.BatchRecordCursorFactory;
 import io.questdb.griffin.batch.BatchView;
 import io.questdb.griffin.batch.ColumnView;
 import io.questdb.griffin.batch.PlanAnalysis;
@@ -69,7 +70,13 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Comparator;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.TreeMap;
+import java.util.TreeSet;
 import java.util.stream.Stream;
 
 import static io.questdb.cairo.TableUtils.PARQUET_PARTITION_NAME;
@@ -80,6 +87,7 @@ import static io.questdb.cairo.TableUtils.PARQUET_PARTITION_NAME;
  */
 @RunWith(Parameterized.class)
 public class ParquetDictDirectExecTest extends AbstractCairoTest {
+    private static final Comparator<String> NULLS_FIRST_STR = Comparator.nullsFirst(Comparator.naturalOrder());
     private final boolean isDirect;
     private final String readMode;
 
@@ -152,12 +160,50 @@ public class ParquetDictDirectExecTest extends AbstractCairoTest {
             }
 
             // 1. DROP PARTITION mid-cursor on streaming SELECT DISTINCT v over uncompressed RLE_DICTIONARY Parquet.
-            final String distinctSql = "SELECT DISTINCT v FROM dict_drop";
-            final StringSink expected = new StringSink();
-            final QueryEngine previousEngine = context.getQueryEngine();
-            context.setQueryEngine(QueryEngine.LEGACY);
-            TestUtils.printSql(compiler, context, "SELECT DISTINCT v FROM dict_drop ORDER BY v", expected);
+            final TreeSet<String> expectedDistinctV = new TreeSet<>(NULLS_FIRST_STR);
+            final Map<String, Long> postDropCount = new TreeMap<>(NULLS_FIRST_STR);
+            final Map<String, Set<String>> postDropDistinctV2 = new HashMap<>();
+            for (int day = 1; day <= 3; day++) {
+                for (int x = 1; x <= 8_000; x++) {
+                    final String v = x % 17 == 0 ? null
+                            : x % 19 == 0 ? ""
+                              : x % 23 == 0 ? "café_" + (x % 5)
+                                : "grp_" + (x % 29);
+                    final String v2 = x % 13 == 0 ? null : "sub_" + (x % 37);
+                    expectedDistinctV.add(v);
+                    if (day >= 2) {
+                        postDropCount.merge(v, 1L, Long::sum);
+                        final Set<String> set = postDropDistinctV2.computeIfAbsent(v, _ -> new HashSet<>());
+                        if (v2 != null) {
+                            set.add(v2);
+                        }
+                    }
+                }
+            }
+            expectedDistinctV.add("tail");
+            postDropCount.merge("tail", 1L, Long::sum);
+            postDropDistinctV2.computeIfAbsent("tail", _ -> new HashSet<>()).add("sub_tail");
 
+            final StringSink expected = new StringSink();
+            expected.put("v\n");
+            for (String s : expectedDistinctV) {
+                if (s != null) {
+                    expected.put(s);
+                }
+                expected.put('\n');
+            }
+            final StringSink expectedPostDropGroup = new StringSink();
+            expectedPostDropGroup.put("v\tcount\tcount_distinct\n");
+            for (Map.Entry<String, Long> e : postDropCount.entrySet()) {
+                if (e.getKey() != null) {
+                    expectedPostDropGroup.put(e.getKey());
+                }
+                expectedPostDropGroup.put('\t').put(e.getValue()).put('\t')
+                        .put(postDropDistinctV2.get(e.getKey()).size()).put('\n');
+            }
+
+            final String distinctSql = "SELECT DISTINCT v FROM dict_drop";
+            final QueryEngine previousEngine = context.getQueryEngine();
             context.setQueryEngine(QueryEngine.BATCH);
             try (
                     BatchMetrics metrics = BatchMetrics.open();
@@ -177,7 +223,7 @@ public class ParquetDictDirectExecTest extends AbstractCairoTest {
                     final Utf8Sequence val = cursor.getRecord().getVarcharA(0);
                     rows.add(val != null ? val.toString() : null);
                 }
-                rows.sort(Comparator.nullsFirst(Comparator.naturalOrder()));
+                rows.sort(NULLS_FIRST_STR);
                 final StringSink actual = new StringSink();
                 actual.put("v\n");
                 for (int i = 0, n = rows.size(); i < n; i++) {
@@ -199,7 +245,7 @@ public class ParquetDictDirectExecTest extends AbstractCairoTest {
             try {
                 final String groupSql = "SELECT v, count(), count(DISTINCT v2) FROM dict_drop GROUP BY v ORDER BY v";
                 try {
-                    assertMatchesLegacyWithDict(compiler, context, groupSql, true);
+                    assertBatchWithDict(compiler, context, groupSql, expectedPostDropGroup, true);
                 } catch (CairoException e) {
                     Assert.assertTrue("expected OOM under tight memory limit, got: " + e.getMessage(), e.isOutOfMemory());
                 }
@@ -207,11 +253,12 @@ public class ParquetDictDirectExecTest extends AbstractCairoTest {
                 setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
             }
 
-            // Recovery check: subsequent query runs cleanly and matches LEGACY.
-            assertMatchesLegacyWithDict(
+            // Recovery check: subsequent query runs cleanly and matches independent expected output.
+            assertBatchWithDict(
                     compiler,
                     context,
                     "SELECT v, count(), count(DISTINCT v2) FROM dict_drop GROUP BY v ORDER BY v",
+                    expectedPostDropGroup,
                     true
             );
         });
@@ -254,7 +301,57 @@ public class ParquetDictDirectExecTest extends AbstractCairoTest {
                 );
             }
             engine.execute("INSERT INTO dict_exec VALUES ('tail', 'k_tail', 'z_tail', 999999, 1.0, '2024-01-03T00:00:00.000000Z')", context);
+            // Native (non-Parquet) shadow copy with identical data: never activates LAYOUT_DICT.
+            engine.execute("CREATE TABLE dict_exec_native AS (SELECT * FROM dict_exec) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL", context);
             engine.execute("ALTER TABLE dict_exec CONVERT PARTITION TO PARQUET LIST '2024-01-01', '2024-01-02'", context);
+
+            // Independent Java spot-checks on dict_exec totals so no shared bug across native and Parquet can hide.
+            final Map<String, long[]> javaDictExecByV = new TreeMap<>(NULLS_FIRST_STR);
+            final Set<String> javaDistinctV = new HashSet<>();
+            final Set<String> javaDistinctV2 = new HashSet<>();
+            final Set<String> javaDistinctV3 = new HashSet<>();
+            for (int day = 1; day <= 2; day++) {
+                for (long x = 1; x <= 12_000; x++) {
+                    final String v = x % 25 == 0 ? null
+                            : x % 31 == 0 ? ""
+                              : x % 37 == 0 ? "café_" + (x % 7)
+                                : x % 41 == 0 ? "🚀rocket_" + (x % 5)
+                                  : "grp_" + (x % 64);
+                    final String v2 = x % 19 == 0 ? null
+                            : x % 29 == 0 ? "long_dict_entry_value_beyond_inline_limit_" + (x % 48)
+                              : "k_" + (x % 40);
+                    final String v3 = x % 11 == 0 ? null : "z_" + (x % 16);
+                    final long k = x + (day - 1) * 12_000L;
+                    final long[] st = javaDictExecByV.computeIfAbsent(v, _ -> new long[2]);
+                    st[0]++;
+                    st[1] += k;
+                    if (v != null) {
+                        javaDistinctV.add(v);
+                    }
+                    if (v2 != null) {
+                        javaDistinctV2.add(v2);
+                    }
+                    if (v3 != null) {
+                        javaDistinctV3.add(v3);
+                    }
+                }
+            }
+            final long[] tailSt = javaDictExecByV.computeIfAbsent("tail", _ -> new long[2]);
+            tailSt[0]++;
+            tailSt[1] += 999_999L;
+            javaDistinctV.add("tail");
+            javaDistinctV2.add("k_tail");
+            javaDistinctV3.add("z_tail");
+            final StringSink expectedGroupByV = new StringSink();
+            expectedGroupByV.put("v\tcount\tsum\n");
+            for (Map.Entry<String, long[]> e : javaDictExecByV.entrySet()) {
+                if (e.getKey() != null) {
+                    expectedGroupByV.put(e.getKey());
+                }
+                expectedGroupByV.put('\t').put(e.getValue()[0]).put('\t').put(e.getValue()[1]).put('\n');
+            }
+            final String expectedDistinctCounts = "count_distinct\tcount_distinct1\tcount_distinct2\n"
+                    + javaDistinctV.size() + "\t" + javaDistinctV2.size() + "\t" + javaDistinctV3.size() + "\n";
 
             final String[] queries = {
                     // Single-key GROUP BY
@@ -302,51 +399,44 @@ public class ParquetDictDirectExecTest extends AbstractCairoTest {
                     "SELECT /*+ PARALLEL(4) */ DISTINCT v FROM dict_exec ORDER BY v",
             };
 
-            for (String sql : queries) {
-                assertMatchesLegacyWithDict(compiler, context, sql, true);
+            for (int i = 0; i < queries.length; i++) {
+                final String sql = queries[i];
+                final String baselineSql = sql.replace("dict_exec", "dict_exec_native");
+                final String baselineOut = printBatchNativeBaseline(compiler, context, baselineSql);
+                if (i == 0) {
+                    TestUtils.assertEquals("Java reference for GROUP BY v", expectedGroupByV, baselineOut);
+                } else if (i == 8) {
+                    TestUtils.assertEquals("Java reference for count(DISTINCT)", expectedDistinctCounts, baselineOut);
+                }
+                assertBatchWithDict(compiler, context, sql, baselineOut, true);
             }
 
             // Downstream SlotValue / NativeCursorReader.Texts consumer over DISTINCT LAYOUT_DICT subquery
-            assertMatchesLegacyWithDict(
-                    compiler,
-                    context,
-                    "SELECT k, v FROM dict_exec WHERE v::SYMBOL IN (SELECT DISTINCT v FROM dict_exec WHERE k < 5_000) AND k < 500 ORDER BY k",
-                    false
-            );
-            assertMatchesLegacyWithDict(
-                    compiler,
-                    context,
-                    "SELECT count() FROM dict_exec WHERE v::SYMBOL IN (SELECT DISTINCT v FROM dict_exec)",
-                    false
-            );
+            final String inSubquery1 = "SELECT k, v FROM dict_exec WHERE v::SYMBOL IN (SELECT DISTINCT v FROM dict_exec WHERE k < 5_000) AND k < 500 ORDER BY k";
+            assertBatchWithDict(compiler, context, inSubquery1,
+                    printBatchNativeBaseline(compiler, context, inSubquery1.replace("dict_exec", "dict_exec_native")), false);
+            final String inSubquery2 = "SELECT count() FROM dict_exec WHERE v::SYMBOL IN (SELECT DISTINCT v FROM dict_exec)";
+            assertBatchWithDict(compiler, context, inSubquery2, "count\n24001\n", false);
 
             // Sparse late-materialization and sparse dictionary-filtered queries copy VARCHAR rows
-            // to avoid pinning large pages on sparse windows; verify exact LEGACY parity on both.
-            assertMatchesLegacyWithDict(
-                    compiler,
-                    context,
+            // to avoid pinning large pages on sparse windows; verify exact parity against native table.
+            for (String sparseSql : new String[]{
                     "SELECT v, count() FROM dict_exec WHERE k % 17 = 0 GROUP BY v ORDER BY v",
-                    false
-            );
-            assertMatchesLegacyWithDict(
-                    compiler,
-                    context,
                     "SELECT v, v2, count() FROM dict_exec WHERE (k % 500 = 0 OR k % 500 = 1) AND (v IS NULL OR length(v) >= 0) AND (v2 IS NULL OR length(v2) >= 0) GROUP BY v, v2 ORDER BY v, v2",
-                    false
-            );
-            assertMatchesLegacyWithDict(
-                    compiler,
-                    context,
                     "SELECT v, count() FROM dict_exec WHERE v LIKE 'grp_1%' GROUP BY v ORDER BY v",
-                    false
-            );
+            }) {
+                assertBatchWithDict(compiler, context, sparseSql,
+                        printBatchNativeBaseline(compiler, context, sparseSql.replace("dict_exec", "dict_exec_native")), false);
+            }
 
             // Also verify non-dict-eligible plain SELECT (no GROUP BY / DISTINCT / COUNT(DISTINCT))
-            // does NOT activate LAYOUT_DICT and still matches LEGACY.
-            final PlanAnalysis plainMetrics = assertMatchesLegacyWithDict(
+            // does NOT activate LAYOUT_DICT and matches native table.
+            final String plainSql = "SELECT v, v2, k FROM dict_exec WHERE k <= 200 ORDER BY k";
+            final PlanAnalysis plainMetrics = assertBatchWithDict(
                     compiler,
                     context,
-                    "SELECT v, v2, k FROM dict_exec WHERE k <= 200 ORDER BY k",
+                    plainSql,
+                    printBatchNativeBaseline(compiler, context, plainSql.replace("dict_exec", "dict_exec_native")),
                     false
             );
             Assert.assertEquals("Plain SELECT must not request LAYOUT_DICT", 0L,
@@ -432,26 +522,89 @@ public class ParquetDictDirectExecTest extends AbstractCairoTest {
                     drainWalQueue();
                 }
 
+                // Independent Java oracle for all 4 batches of tbl (Day 1, Day 2a, Day 2b, Day 3).
+                final Map<String, long[]> byV = new TreeMap<>(NULLS_FIRST_STR);
+                final Map<String, Long> byVPlain = new TreeMap<>(NULLS_FIRST_STR);
+                final Map<String, Long> byVAddedCount = new TreeMap<>(NULLS_FIRST_STR);
+                final Map<String, Set<String>> byVAddedDistinctV = new HashMap<>();
+                final Set<String> distinctNonNullV = new HashSet<>();
+                for (long x = 1; x <= 3_000; x++) {
+                    final String v = x % 10 == 0 ? null : "d1_" + (x % 20);
+                    final String vp = x % 9 == 0 ? null : "p1_" + (x % 15);
+                    accumulateMixedRow(v, vp, x, null, byV, byVPlain, byVAddedCount, byVAddedDistinctV, distinctNonNullV);
+                }
+                for (long x = 1; x <= 500; x++) {
+                    final String v = x % 12 == 0 ? null : "d1_" + (x % 20);
+                    final String vp = "p2_" + (x % 15);
+                    accumulateMixedRow(v, vp, x + 5_000, null, byV, byVPlain, byVAddedCount, byVAddedDistinctV, distinctNonNullV);
+                }
+                for (long x = 1; x <= 2_500; x++) {
+                    final String v = x % 12 == 0 ? null : "d1_" + (x % 20);
+                    final String vp = "p2_" + (x % 15);
+                    final String va = x % 7 == 0 ? null : "add_" + (x % 12);
+                    accumulateMixedRow(v, vp, x + 10_000, va, byV, byVPlain, byVAddedCount, byVAddedDistinctV, distinctNonNullV);
+                }
+                for (long x = 1; x <= 1_500; x++) {
+                    final String v = x % 8 == 0 ? null : "d1_" + (x % 20);
+                    final String vp = "p3_" + (x % 15);
+                    final String va = x % 5 == 0 ? null : "add_" + (x % 12);
+                    accumulateMixedRow(v, vp, x + 20_000, va, byV, byVPlain, byVAddedCount, byVAddedDistinctV, distinctNonNullV);
+                }
+                final StringSink expByV = new StringSink();
+                expByV.put("v\tcount\tsum\n");
+                final StringSink expDistV = new StringSink();
+                expDistV.put("v\n");
+                for (Map.Entry<String, long[]> e : byV.entrySet()) {
+                    if (e.getKey() != null) {
+                        expByV.put(e.getKey());
+                        expDistV.put(e.getKey());
+                    }
+                    expByV.put('\t').put(e.getValue()[0]).put('\t').put(e.getValue()[1]).put('\n');
+                    expDistV.put('\n');
+                }
+                final String expCountDistV = "count_distinct\n" + distinctNonNullV.size() + "\n";
+                final StringSink expByVPlain = new StringSink();
+                expByVPlain.put("v_plain\tcount\n");
+                for (Map.Entry<String, Long> e : byVPlain.entrySet()) {
+                    if (e.getKey() != null) {
+                        expByVPlain.put(e.getKey());
+                    }
+                    expByVPlain.put('\t').put(e.getValue()).put('\n');
+                }
+                final StringSink expByVAdded = new StringSink();
+                expByVAdded.put("v_added\tcount\tcount_distinct\n");
+                final StringSink expDistVAdded = new StringSink();
+                expDistVAdded.put("v_added\n");
+                for (Map.Entry<String, Long> e : byVAddedCount.entrySet()) {
+                    if (e.getKey() != null) {
+                        expByVAdded.put(e.getKey());
+                        expDistVAdded.put(e.getKey());
+                    }
+                    expByVAdded.put('\t').put(e.getValue()).put('\t')
+                            .put(byVAddedDistinctV.get(e.getKey()).size()).put('\n');
+                    expDistVAdded.put('\n');
+                }
+
                 try (SqlCompiler compiler = engine.getSqlCompiler()) {
                     // `v`: dict on Day 1, PLAIN fallback on Day 2, native on Day 3 -> exact parity + dict activated on Day 1!
-                    assertMatchesLegacyWithDict(compiler, sqlExecutionContext,
-                            "SELECT v, count(), sum(k) FROM " + tbl + " GROUP BY v ORDER BY v", true);
-                    assertMatchesLegacyWithDict(compiler, sqlExecutionContext,
-                            "SELECT DISTINCT v FROM " + tbl + " ORDER BY v", true);
-                    assertMatchesLegacyWithDict(compiler, sqlExecutionContext,
-                            "SELECT count(DISTINCT v) FROM " + tbl, true);
+                    assertBatchWithDict(compiler, sqlExecutionContext,
+                            "SELECT v, count(), sum(k) FROM " + tbl + " GROUP BY v ORDER BY v", expByV, true);
+                    assertBatchWithDict(compiler, sqlExecutionContext,
+                            "SELECT DISTINCT v FROM " + tbl + " ORDER BY v", expDistV, true);
+                    assertBatchWithDict(compiler, sqlExecutionContext,
+                            "SELECT count(DISTINCT v) FROM " + tbl, expCountDistV, true);
 
                     // `v_plain`: PLAIN on all Parquet partitions -> seamless fallback (dictEncodedColumns == 0) + exact parity!
-                    final PlanAnalysis plainEv = assertMatchesLegacyWithDict(compiler, sqlExecutionContext,
-                            "SELECT v_plain, count() FROM " + tbl + " GROUP BY v_plain ORDER BY v_plain", false);
+                    final PlanAnalysis plainEv = assertBatchWithDict(compiler, sqlExecutionContext,
+                            "SELECT v_plain, count() FROM " + tbl + " GROUP BY v_plain ORDER BY v_plain", expByVPlain, false);
                     Assert.assertEquals("PLAIN-only VARCHAR column must fall back to VARCHAR_SLICE", 0L,
                             plainEv.getMetric(PlanAnalysis.Metric.DICT_ENCODED_COLUMNS));
 
                     // `v_added`: absent in Day 1, RLE_DICTIONARY in Day 2, native in Day 3 -> exact parity + dict activated on Day 2!
-                    assertMatchesLegacyWithDict(compiler, sqlExecutionContext,
-                            "SELECT v_added, count(), count(DISTINCT v) FROM " + tbl + " GROUP BY v_added ORDER BY v_added", true);
-                    assertMatchesLegacyWithDict(compiler, sqlExecutionContext,
-                            "SELECT DISTINCT v_added FROM " + tbl + " ORDER BY v_added", true);
+                    assertBatchWithDict(compiler, sqlExecutionContext,
+                            "SELECT v_added, count(), count(DISTINCT v) FROM " + tbl + " GROUP BY v_added ORDER BY v_added", expByVAdded, true);
+                    assertBatchWithDict(compiler, sqlExecutionContext,
+                            "SELECT DISTINCT v_added FROM " + tbl + " ORDER BY v_added", expDistVAdded, true);
                 }
             });
         }
@@ -490,18 +643,28 @@ public class ParquetDictDirectExecTest extends AbstractCairoTest {
             );
             engine.execute("ALTER TABLE dict_edge CONVERT PARTITION TO PARQUET LIST '2024-04-01'", context);
 
+            // Closed-form totals: sum(1..8000) + 9000 = 32_013_000; multiples of 7 in 1..8000 are 1142 with sum 4_568_571.
             // All-NULL dictionary column: exact parity across GROUP BY, DISTINCT, and COUNT(DISTINCT).
-            assertMatchesLegacyWithDict(compiler, context, "SELECT v_all_null, count(), sum(k) FROM dict_edge GROUP BY v_all_null", false);
-            assertMatchesLegacyWithDict(compiler, context, "SELECT DISTINCT v_all_null FROM dict_edge", false);
-            assertMatchesLegacyWithDict(compiler, context, "SELECT count(DISTINCT v_all_null) FROM dict_edge", false);
+            assertBatchWithDict(compiler, context, "SELECT v_all_null, count(), sum(k) FROM dict_edge GROUP BY v_all_null",
+                    "v_all_null\tcount\tsum\n\t8001\t32013000\n", false);
+            assertBatchWithDict(compiler, context, "SELECT DISTINCT v_all_null FROM dict_edge",
+                    "v_all_null\n\n", false);
+            assertBatchWithDict(compiler, context, "SELECT count(DISTINCT v_all_null) FROM dict_edge",
+                    "count_distinct\n0\n", false);
 
             // Single-entry (bit_width == 0) nullable and required dictionary columns MUST activate LAYOUT_DICT.
-            assertMatchesLegacyWithDict(compiler, context, "SELECT v_single_null, count(), sum(k) FROM dict_edge GROUP BY v_single_null ORDER BY v_single_null", true);
-            assertMatchesLegacyWithDict(compiler, context, "SELECT DISTINCT v_single_null FROM dict_edge ORDER BY v_single_null", true);
-            assertMatchesLegacyWithDict(compiler, context, "SELECT count(DISTINCT v_single_null) FROM dict_edge", true);
-            assertMatchesLegacyWithDict(compiler, context, "SELECT v_single_req, count(), sum(k) FROM dict_edge GROUP BY v_single_req ORDER BY v_single_req", true);
-            assertMatchesLegacyWithDict(compiler, context, "SELECT DISTINCT v_single_req FROM dict_edge ORDER BY v_single_req", true);
-            assertMatchesLegacyWithDict(compiler, context, "SELECT count(DISTINCT v_single_req) FROM dict_edge", true);
+            assertBatchWithDict(compiler, context, "SELECT v_single_null, count(), sum(k) FROM dict_edge GROUP BY v_single_null ORDER BY v_single_null",
+                    "v_single_null\tcount\tsum\n\t1142\t4568571\nonly_entry\t6859\t27444429\n", true);
+            assertBatchWithDict(compiler, context, "SELECT DISTINCT v_single_null FROM dict_edge ORDER BY v_single_null",
+                    "v_single_null\n\nonly_entry\n", true);
+            assertBatchWithDict(compiler, context, "SELECT count(DISTINCT v_single_null) FROM dict_edge",
+                    "count_distinct\n1\n", true);
+            assertBatchWithDict(compiler, context, "SELECT v_single_req, count(), sum(k) FROM dict_edge GROUP BY v_single_req ORDER BY v_single_req",
+                    "v_single_req\tcount\tsum\nonly_required_entry\t8001\t32013000\n", true);
+            assertBatchWithDict(compiler, context, "SELECT DISTINCT v_single_req FROM dict_edge ORDER BY v_single_req",
+                    "v_single_req\nonly_required_entry\n", true);
+            assertBatchWithDict(compiler, context, "SELECT count(DISTINCT v_single_req) FROM dict_edge",
+                    "count_distinct\n1\n", true);
         });
     }
 
@@ -541,9 +704,11 @@ public class ParquetDictDirectExecTest extends AbstractCairoTest {
             // 1. Direct JNI check: !allowBorrowedData (read_parquet contract) MUST copy uncompressed dict
             //    so isMmapReferenced() == false while dict_id != 0; allowBorrowedData == true borrows it.
             //    Also verify BatchRecord.getVarcharSize() and getVarcharA()/B() on LAYOUT_DICT including NULL (-1).
-            context.setQueryEngine(QueryEngine.LEGACY);
+            final QueryEngine prevEngine = context.getQueryEngine();
+            context.setQueryEngine(QueryEngine.BATCH);
+            context.setPageFrameRead(true);
             try (RecordCursorFactory pfFactory = compiler.compile("SELECT * FROM rp_dict_src WHERE ts IN '2024-05-01'", context).getRecordCursorFactory();
-                 PageFrameCursor pfc = pfFactory.getPageFrameCursor(context, PartitionFrameCursorFactory.ORDER_ASC);
+                 BatchExecution.Frames frames = ((BatchRecordCursorFactory) pfFactory.getBaseFactory()).openFrames(context);
                  DirectIntList cols = new DirectIntList(4, MemoryTag.NATIVE_DEFAULT);
                  DirectLongList dictWords = new DirectLongList(1, MemoryTag.NATIVE_DEFAULT);
                  RowGroupBuffers ownedBufs = new RowGroupBuffers(MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
@@ -552,6 +717,7 @@ public class ParquetDictDirectExecTest extends AbstractCairoTest {
                  ParquetDecodeProgress borrowProgress = new ParquetDecodeProgress();
                  BatchView batchView = new BatchView(1);
                  BatchRecord batchRecord = new BatchRecord()) {
+                final PageFrameCursor pfc = frames.getPageFrameCursor();
                 final PageFrame frame = pfc.next();
                 Assert.assertNotNull(frame);
                 final ParquetPartitionDecoder decoder = (ParquetPartitionDecoder) frame.getParquetDecoder();
@@ -621,9 +787,55 @@ public class ParquetDictDirectExecTest extends AbstractCairoTest {
                 Assert.assertTrue("expected NULL rows in dict sample", nullCount > 0);
                 Assert.assertTrue("expected empty string rows in dict sample", emptyCount > 0);
                 Assert.assertTrue("expected multi-byte UTF-8 rows in dict sample", utf8Count > 0);
+            } finally {
+                context.setPageFrameRead(false);
+                context.setQueryEngine(prevEngine);
             }
 
             // 2. End-to-end external read_parquet() with both uncompressed and compressed dict columns.
+            final Map<String, Long> uncompCount = new TreeMap<>(NULLS_FIRST_STR);
+            final Map<String, Set<String>> uncompDistComp = new HashMap<>();
+            final Map<String, long[]> compAgg = new TreeMap<>(NULLS_FIRST_STR);
+            for (long x = 1; x <= 8_000; x++) {
+                final String vu = x % 11 == 0 ? null
+                        : x % 13 == 0 ? ""
+                          : x % 17 == 0 ? "café_" + (x % 5)
+                            : "u_" + (x % 24);
+                final String vc = x % 9 == 0 ? null : "c_" + (x % 32);
+                uncompCount.merge(vu, 1L, Long::sum);
+                final Set<String> set = uncompDistComp.computeIfAbsent(vu, _ -> new HashSet<>());
+                if (vc != null) {
+                    set.add(vc);
+                }
+                final long[] st = compAgg.computeIfAbsent(vc, _ -> new long[2]);
+                st[0]++;
+                st[1] += x;
+            }
+            final StringSink expUncompGroup = new StringSink();
+            expUncompGroup.put("v_uncomp\tcount\tcount_distinct\n");
+            final StringSink expUncompDist = new StringSink();
+            expUncompDist.put("v_uncomp\n");
+            for (Map.Entry<String, Long> e : uncompCount.entrySet()) {
+                if (e.getKey() != null) {
+                    expUncompGroup.put(e.getKey());
+                    expUncompDist.put(e.getKey());
+                }
+                expUncompGroup.put('\t').put(e.getValue()).put('\t').put(uncompDistComp.get(e.getKey()).size()).put('\n');
+                expUncompDist.put('\n');
+            }
+            final StringSink expCompGroup = new StringSink();
+            expCompGroup.put("v_comp\tcount\tsum\n");
+            final StringSink expCompDist = new StringSink();
+            expCompDist.put("v_comp\n");
+            for (Map.Entry<String, long[]> e : compAgg.entrySet()) {
+                if (e.getKey() != null) {
+                    expCompGroup.put(e.getKey());
+                    expCompDist.put(e.getKey());
+                }
+                expCompGroup.put('\t').put(e.getValue()[0]).put('\t').put(e.getValue()[1]).put('\n');
+                expCompDist.put('\n');
+            }
+
             final String dirName = engine.verifyTableName("rp_dict_src").getDirName();
             engine.releaseInactive();
             final Path pqPath;
@@ -634,14 +846,14 @@ public class ParquetDictDirectExecTest extends AbstractCairoTest {
             final String relPath = Path.of(root).relativize(pqPath).toString().replace('\\', '/');
             final String rp = "read_parquet('" + relPath + "')";
 
-            assertMatchesLegacyWithDict(compiler, context,
-                    "SELECT v_uncomp, count(), count(DISTINCT v_comp) FROM " + rp + " GROUP BY v_uncomp ORDER BY v_uncomp", true);
-            assertMatchesLegacyWithDict(compiler, context,
-                    "SELECT v_comp, count(), sum(k) FROM " + rp + " GROUP BY v_comp ORDER BY v_comp", true);
-            assertMatchesLegacyWithDict(compiler, context,
-                    "SELECT DISTINCT v_uncomp FROM " + rp + " ORDER BY v_uncomp", true);
-            assertMatchesLegacyWithDict(compiler, context,
-                    "SELECT DISTINCT v_comp FROM " + rp + " ORDER BY v_comp", true);
+            assertBatchWithDict(compiler, context,
+                    "SELECT v_uncomp, count(), count(DISTINCT v_comp) FROM " + rp + " GROUP BY v_uncomp ORDER BY v_uncomp", expUncompGroup, true);
+            assertBatchWithDict(compiler, context,
+                    "SELECT v_comp, count(), sum(k) FROM " + rp + " GROUP BY v_comp ORDER BY v_comp", expCompGroup, true);
+            assertBatchWithDict(compiler, context,
+                    "SELECT DISTINCT v_uncomp FROM " + rp + " ORDER BY v_uncomp", expUncompDist, true);
+            assertBatchWithDict(compiler, context,
+                    "SELECT DISTINCT v_comp FROM " + rp + " ORDER BY v_comp", expCompDist, true);
         });
     }
 
@@ -684,6 +896,7 @@ public class ParquetDictDirectExecTest extends AbstractCairoTest {
                             + " ('', 'pay_empty', 999_003, 2.0, '2024-07-03T00:00:02.000000Z')",
                     context
             );
+            engine.execute("CREATE TABLE jq_probe_native AS (SELECT * FROM jq_probe) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL", context);
             engine.execute("ALTER TABLE jq_probe CONVERT PARTITION TO PARQUET LIST '2024-07-01', '2024-07-02'", context);
 
             // Dimension table with matching keys, duplicate keys (multi-match), unmatched build-only keys, NULL, '', UTF-8.
@@ -714,165 +927,211 @@ public class ParquetDictDirectExecTest extends AbstractCairoTest {
                             FROM long_sequence(65)""",
                     context
             );
+            engine.execute("CREATE TABLE jq_dim_native AS (SELECT * FROM jq_dim) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL", context);
             engine.execute("ALTER TABLE jq_dim CONVERT PARTITION TO PARQUET LIST '2024-07-01'", context);
 
+            // Independent Java reference for INNER JOIN (with QuestDB null-safe '=' semantics) so no bug in both
+            // native and Parquet hash joins can hide.
+            final Map<String, long[]> probeStats = new HashMap<>(); // [count, sumVal, nonNullPayloadCount]
+            for (int day = 1; day <= 2; day++) {
+                for (long x = 1; x <= 10_000; x++) {
+                    final String k = x % 19 == 0 ? null
+                            : x % 23 == 0 ? ""
+                              : x % 29 == 0 ? "café_" + (x % 5)
+                                : x % 31 == 0 ? "miss_" + (x % 7)
+                                  : "key_" + (x % 40);
+                    final long[] st = probeStats.computeIfAbsent(k, _ -> new long[3]);
+                    st[0]++;
+                    st[1] += (x % 100);
+                    if (x % 17 != 0) {
+                        st[2]++;
+                    }
+                }
+            }
+            for (Object[] extra : new Object[][]{{"key_1", 42L, 1L}, {null, 1L, 0L}, {"", 2L, 1L}}) {
+                final long[] st = probeStats.computeIfAbsent((String) extra[0], _ -> new long[3]);
+                st[0]++;
+                st[1] += (Long) extra[1];
+                st[2] += (Long) extra[2];
+            }
+            final Map<String, long[]> dimStats = new HashMap<>(); // [count, sumWeight]
+            for (long x = 1; x <= 65; x++) {
+                final String k = x == 1 ? null
+                        : x == 2 ? ""
+                          : x <= 7 ? "café_" + ((x - 3) % 5)
+                            : x <= 12 ? "build_only_" + x
+                              : "key_" + ((x - 13) % 30);
+                final long[] st = dimStats.computeIfAbsent(k, _ -> new long[2]);
+                st[0]++;
+                st[1] += x;
+            }
+            final Map<String, String> javaInnerRows = new TreeMap<>(NULLS_FIRST_STR);
+            for (Map.Entry<String, long[]> pe : probeStats.entrySet()) {
+                final long[] ds = dimStats.get(pe.getKey());
+                if (ds != null) {
+                    final long[] ps = pe.getValue();
+                    final long joinCnt = ps[0] * ds[0];
+                    final double sumVal = (double) (ps[1] * ds[0]);
+                    final long sumWeight = ps[0] * ds[1];
+                    final long payCnt = ps[2] * ds[0];
+                    final StringSink row = new StringSink();
+                    row.put(joinCnt).put('\t').put(sumVal).put('\t').put(sumWeight).put('\t').put(payCnt);
+                    javaInnerRows.put(pe.getKey(), row.toString());
+                }
+            }
+            final StringSink expectedInner = new StringSink();
+            expectedInner.put("k\tcount\tsum\tsum1\tcount1\n");
+            for (Map.Entry<String, String> e : javaInnerRows.entrySet()) {
+                if (e.getKey() != null) {
+                    expectedInner.put(e.getKey());
+                }
+                expectedInner.put('\t').put(e.getValue()).put('\n');
+            }
+
             // INNER JOIN (aggregating to keep result compact while checking every joined row & payload).
-            assertMatchesLegacyWithDict(
-                    compiler,
-                    context,
-                    "SELECT p.k, count(), sum(p.val), sum(d.weight), count(p.payload) "
-                            + "FROM jq_probe p INNER JOIN jq_dim d ON p.k = d.k "
-                            + "GROUP BY p.k ORDER BY p.k",
-                    true
-            );
+            final String innerSql = "SELECT p.k, count(), sum(p.val), sum(d.weight), count(p.payload) "
+                    + "FROM jq_probe p INNER JOIN jq_dim d ON p.k = d.k "
+                    + "GROUP BY p.k ORDER BY p.k";
+            final String innerNativeOut = printBatchNativeBaseline(compiler, context, toNativeJoinTables(innerSql));
+            TestUtils.assertEquals("Java reference for INNER JOIN", expectedInner, innerNativeOut);
+            assertBatchWithDict(compiler, context, innerSql, innerNativeOut, true);
+
             // LEFT JOIN (NULL-extended unmatched rows, including NULL and '' keys).
-            assertMatchesLegacyWithDict(
-                    compiler,
-                    context,
-                    "SELECT p.k, count(), count(d.tag), sum(d.weight) "
-                            + "FROM jq_probe p LEFT JOIN jq_dim d ON p.k = d.k "
-                            + "GROUP BY p.k ORDER BY p.k",
-                    true
-            );
+            final String leftSql = "SELECT p.k, count(), count(d.tag), sum(d.weight) "
+                    + "FROM jq_probe p LEFT JOIN jq_dim d ON p.k = d.k "
+                    + "GROUP BY p.k ORDER BY p.k";
+            assertBatchWithDict(compiler, context, leftSql,
+                    printBatchNativeBaseline(compiler, context, toNativeJoinTables(leftSql)), true);
+
             // RIGHT JOIN (build-only unmatched keys preserved).
-            assertMatchesLegacyWithDict(
-                    compiler,
-                    context,
-                    "SELECT d.k, count(), count(p.id), sum(p.val) "
-                            + "FROM jq_probe p RIGHT JOIN jq_dim d ON p.k = d.k "
-                            + "GROUP BY d.k ORDER BY d.k",
-                    true
-            );
+            final String rightSql = "SELECT d.k, count(), count(p.id), sum(p.val) "
+                    + "FROM jq_probe p RIGHT JOIN jq_dim d ON p.k = d.k "
+                    + "GROUP BY d.k ORDER BY d.k";
+            assertBatchWithDict(compiler, context, rightSql,
+                    printBatchNativeBaseline(compiler, context, toNativeJoinTables(rightSql)), true);
+
             // FULL OUTER JOIN (both probe-only and build-only unmatched rows preserved).
-            assertMatchesLegacyWithDict(
-                    compiler,
-                    context,
-                    "SELECT coalesce(p.k, d.k) AS ck, count(), count(p.id), count(d.weight) "
-                            + "FROM jq_probe p FULL OUTER JOIN jq_dim d ON p.k = d.k "
-                            + "GROUP BY ck ORDER BY ck",
-                    true
-            );
-            // SEMI JOIN (WHERE EXISTS ...; compare Batch Hash Semi Join against equivalent Legacy distinct INNER JOIN).
-            assertMatchesLegacyWithDict(
+            final String fullSql = "SELECT coalesce(p.k, d.k) AS ck, count(), count(p.id), count(d.weight) "
+                    + "FROM jq_probe p FULL OUTER JOIN jq_dim d ON p.k = d.k "
+                    + "GROUP BY ck ORDER BY ck";
+            assertBatchWithDict(compiler, context, fullSql,
+                    printBatchNativeBaseline(compiler, context, toNativeJoinTables(fullSql)), true);
+
+            // SEMI JOIN (WHERE EXISTS ...; compare Batch Parquet Hash Semi Join against equivalent native distinct INNER JOIN).
+            assertBatchWithDict(
                     compiler,
                     context,
                     "SELECT p.k, count(), sum(p.val) FROM jq_probe p "
                             + "WHERE EXISTS (SELECT 1 FROM jq_dim d WHERE d.k = p.k AND d.weight > 10) "
                             + "GROUP BY p.k ORDER BY p.k",
-                    "SELECT p.k, count(), sum(p.val) FROM jq_probe p "
-                            + "INNER JOIN (SELECT DISTINCT k FROM jq_dim WHERE weight > 10) d ON p.k = d.k "
-                            + "GROUP BY p.k ORDER BY p.k",
+                    printBatchNativeBaseline(
+                            compiler,
+                            context,
+                            "SELECT p.k, count(), sum(p.val) FROM jq_probe_native p "
+                                    + "INNER JOIN (SELECT DISTINCT k FROM jq_dim_native WHERE weight > 10) d ON p.k = d.k "
+                                    + "GROUP BY p.k ORDER BY p.k"
+                    ),
                     true
             );
             // ANTI JOIN (WHERE NOT EXISTS ...; includes NULL key matching QuestDB's null-safe =).
-            assertMatchesLegacyWithDict(
+            assertBatchWithDict(
                     compiler,
                     context,
                     "SELECT p.k, count(), sum(p.val) FROM jq_probe p "
                             + "WHERE NOT EXISTS (SELECT 1 FROM jq_dim d WHERE d.k = p.k AND d.weight <= 30) "
                             + "GROUP BY p.k ORDER BY p.k",
-                    "SELECT p.k, count(), sum(p.val) FROM jq_probe p "
-                            + "LEFT JOIN (SELECT DISTINCT k, 1 AS matched FROM jq_dim WHERE weight <= 30) d ON p.k = d.k "
-                            + "WHERE d.matched IS NULL "
-                            + "GROUP BY p.k ORDER BY p.k",
+                    printBatchNativeBaseline(
+                            compiler,
+                            context,
+                            "SELECT p.k, count(), sum(p.val) FROM jq_probe_native p "
+                                    + "LEFT JOIN (SELECT DISTINCT k, 1 AS matched FROM jq_dim_native WHERE weight <= 30) d ON p.k = d.k "
+                                    + "WHERE d.matched IS NULL "
+                                    + "GROUP BY p.k ORDER BY p.k"
+                    ),
                     true
             );
             // ANTI JOIN excluding NULL from build side (verifies NULL probe rows survive ANTI JOIN cleanly under LAYOUT_DICT).
-            assertMatchesLegacyWithDict(
+            assertBatchWithDict(
                     compiler,
                     context,
                     "SELECT p.k, count(), sum(p.val) FROM jq_probe p "
                             + "WHERE NOT EXISTS (SELECT 1 FROM jq_dim d WHERE d.k = p.k AND d.k IS NOT NULL AND d.weight <= 30) "
                             + "GROUP BY p.k ORDER BY p.k",
-                    "SELECT p.k, count(), sum(p.val) FROM jq_probe p "
-                            + "LEFT JOIN (SELECT DISTINCT k, 1 AS matched FROM jq_dim WHERE k IS NOT NULL AND weight <= 30) d ON p.k = d.k "
-                            + "WHERE d.matched IS NULL "
-                            + "GROUP BY p.k ORDER BY p.k",
+                    printBatchNativeBaseline(
+                            compiler,
+                            context,
+                            "SELECT p.k, count(), sum(p.val) FROM jq_probe_native p "
+                                    + "LEFT JOIN (SELECT DISTINCT k, 1 AS matched FROM jq_dim_native WHERE k IS NOT NULL AND weight <= 30) d ON p.k = d.k "
+                                    + "WHERE d.matched IS NULL "
+                                    + "GROUP BY p.k ORDER BY p.k"
+                    ),
                     true
             );
             // Non-equi residual predicate + pass-through FilterPlan and ProjectPlan on probe side.
-            assertMatchesLegacyWithDict(
-                    compiler,
-                    context,
-                    "SELECT sub.k, count(), sum(sub.val), sum(d.weight) "
-                            + "FROM (SELECT k, payload, val FROM jq_probe WHERE val >= 10) sub "
-                            + "LEFT JOIN jq_dim d ON sub.k = d.k AND sub.val > d.threshold "
-                            + "GROUP BY sub.k ORDER BY sub.k",
-                    true
-            );
+            final String residualSql = "SELECT sub.k, count(), sum(sub.val), sum(d.weight) "
+                    + "FROM (SELECT k, payload, val FROM jq_probe WHERE val >= 10) sub "
+                    + "LEFT JOIN jq_dim d ON sub.k = d.k AND sub.val > d.threshold "
+                    + "GROUP BY sub.k ORDER BY sub.k";
+            assertBatchWithDict(compiler, context, residualSql,
+                    printBatchNativeBaseline(compiler, context, toNativeJoinTables(residualSql)), true);
+
             // Non-key VARCHAR payload returned directly without GROUP BY (verify LAYOUT_DICT + payload materialization).
-            assertMatchesLegacyWithDict(
-                    compiler,
-                    context,
-                    "SELECT p.id, p.k, p.payload, d.tag "
-                            + "FROM jq_probe p INNER JOIN jq_dim d ON p.k = d.k "
-                            + "ORDER BY p.id, d.tag LIMIT 40",
-                    true
-            );
+            final String payloadSql = "SELECT p.id, p.k, p.payload, d.tag "
+                    + "FROM jq_probe p INNER JOIN jq_dim d ON p.k = d.k "
+                    + "ORDER BY p.id, d.tag LIMIT 40";
+            assertBatchWithDict(compiler, context, payloadSql,
+                    printBatchNativeBaseline(compiler, context, toNativeJoinTables(payloadSql)), true);
+
             // Highly selective late-materialization filter on probe side (decodes filtered rows cleanly).
-            assertMatchesLegacyWithDict(
-                    compiler,
-                    context,
-                    "SELECT p.id, p.k, p.payload, d.tag "
-                            + "FROM jq_probe p INNER JOIN jq_dim d ON p.k = d.k "
-                            + "WHERE p.id IN (100001, 100019, 100023, 100029, 200001, 999001, 999002, 999003) "
-                            + "ORDER BY p.id, d.tag",
-                    false
-            );
+            final String selectiveSql = "SELECT p.id, p.k, p.payload, d.tag "
+                    + "FROM jq_probe p INNER JOIN jq_dim d ON p.k = d.k "
+                    + "WHERE p.id IN (100001, 100019, 100023, 100029, 200001, 999001, 999002, 999003) "
+                    + "ORDER BY p.id, d.tag";
+            assertBatchWithDict(compiler, context, selectiveSql,
+                    printBatchNativeBaseline(compiler, context, toNativeJoinTables(selectiveSql)), false);
+
             // Single-threaded execution via /*+ parallel(1) */ hint.
-            assertMatchesLegacyWithDict(
-                    compiler,
-                    context,
-                    "SELECT /*+ parallel(1) */ p.k, count(), sum(d.weight) "
-                            + "FROM jq_probe p INNER JOIN jq_dim d ON p.k = d.k "
-                            + "GROUP BY p.k ORDER BY p.k",
-                    true
-            );
+            final String p1Sql = "SELECT /*+ parallel(1) */ p.k, count(), sum(d.weight) "
+                    + "FROM jq_probe p INNER JOIN jq_dim d ON p.k = d.k "
+                    + "GROUP BY p.k ORDER BY p.k";
+            assertBatchWithDict(compiler, context, p1Sql,
+                    printBatchNativeBaseline(compiler, context, toNativeJoinTables(p1Sql)), true);
+
             // Expression on key falls back cleanly (no LAYOUT_DICT required, results still exact).
-            assertMatchesLegacyWithDict(
-                    compiler,
-                    context,
-                    "SELECT count(), sum(d.weight) "
-                            + "FROM jq_probe p INNER JOIN jq_dim d ON lower(p.k) = lower(d.k)",
-                    false
-            );
+            final String exprKeySql = "SELECT count(), sum(d.weight) "
+                    + "FROM jq_probe p INNER JOIN jq_dim d ON lower(p.k) = lower(d.k)";
+            assertBatchWithDict(compiler, context, exprKeySql,
+                    printBatchNativeBaseline(compiler, context, toNativeJoinTables(exprKeySql)), false);
+
             // Cross-type VARCHAR probe joined to STRING build (VARCHAR stays LAYOUT_DICT, STRING cast to VARCHAR on build).
-            engine.execute("CREATE TABLE jq_dim_str AS (SELECT k::STRING AS k, weight FROM jq_dim)", context);
-            assertMatchesLegacyWithDict(
-                    compiler,
-                    context,
-                    "SELECT p.k, count(), sum(s.weight) "
-                            + "FROM jq_probe p INNER JOIN jq_dim_str s ON p.k = s.k "
-                            + "GROUP BY p.k ORDER BY p.k",
-                    true
-            );
+            engine.execute("CREATE TABLE jq_dim_str AS (SELECT k::STRING AS k, weight FROM jq_dim_native)", context);
+            final String crossTypeSql = "SELECT p.k, count(), sum(s.weight) "
+                    + "FROM jq_probe p INNER JOIN jq_dim_str s ON p.k = s.k "
+                    + "GROUP BY p.k ORDER BY p.k";
+            assertBatchWithDict(compiler, context, crossTypeSql,
+                    printBatchNativeBaseline(compiler, context, toNativeJoinTables(crossTypeSql)), true);
+
             // BuildSide.SMALLER runtime swap: small Parquet table on LEFT, large Parquet table on RIGHT (probed via LAYOUT_DICT).
-            assertMatchesLegacyWithDict(
-                    compiler,
-                    context,
-                    "SELECT d.k, count(), sum(p.val), sum(d.weight) "
-                            + "FROM jq_dim d INNER JOIN jq_probe p ON d.k = p.k "
-                            + "GROUP BY d.k ORDER BY d.k",
-                    true
-            );
+            final String swappedSql = "SELECT d.k, count(), sum(p.val), sum(d.weight) "
+                    + "FROM jq_dim d INNER JOIN jq_probe p ON d.k = p.k "
+                    + "GROUP BY d.k ORDER BY d.k";
+            assertBatchWithDict(compiler, context, swappedSql,
+                    printBatchNativeBaseline(compiler, context, toNativeJoinTables(swappedSql)), true);
+
             // Residual predicate referencing the LAYOUT_DICT join key itself (ON p.k = d.k AND length(p.k) > 4).
-            assertMatchesLegacyWithDict(
-                    compiler,
-                    context,
-                    "SELECT p.k, count(), sum(d.weight) "
-                            + "FROM jq_probe p INNER JOIN jq_dim d ON p.k = d.k AND length(p.k) > 4 "
-                            + "GROUP BY p.k ORDER BY p.k",
-                    true
-            );
+            final String residualKeySql = "SELECT p.k, count(), sum(d.weight) "
+                    + "FROM jq_probe p INNER JOIN jq_dim d ON p.k = d.k AND length(p.k) > 4 "
+                    + "GROUP BY p.k ORDER BY p.k";
+            assertBatchWithDict(compiler, context, residualKeySql,
+                    printBatchNativeBaseline(compiler, context, toNativeJoinTables(residualKeySql)), true);
+
             // Direct ORDER BY p.k on the LAYOUT_DICT join key without GROUP BY.
-            assertMatchesLegacyWithDict(
-                    compiler,
-                    context,
-                    "SELECT p.id, p.k, d.tag "
-                            + "FROM jq_probe p INNER JOIN jq_dim d ON p.k = d.k "
-                            + "ORDER BY p.k, p.id, d.tag LIMIT 50",
-                    true
-            );
+            final String directOrderSql = "SELECT p.id, p.k, d.tag "
+                    + "FROM jq_probe p INNER JOIN jq_dim d ON p.k = d.k "
+                    + "ORDER BY p.k, p.id, d.tag LIMIT 50";
+            assertBatchWithDict(compiler, context, directOrderSql,
+                    printBatchNativeBaseline(compiler, context, toNativeJoinTables(directOrderSql)), true);
+
             // Multi-way join where the LAYOUT_DICT key passes through two join steps.
             engine.execute(
                     """
@@ -896,45 +1155,55 @@ public class ParquetDictDirectExecTest extends AbstractCairoTest {
                             FROM long_sequence(40)""",
                     context
             );
+            engine.execute("CREATE TABLE jq_dim2_native AS (SELECT * FROM jq_dim2) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL", context);
             engine.execute("ALTER TABLE jq_dim2 CONVERT PARTITION TO PARQUET LIST '2024-07-01'", context);
-            assertMatchesLegacyWithDict(
-                    compiler,
-                    context,
-                    "SELECT p.k, count(), sum(d1.weight), sum(d2.w2) "
-                            + "FROM jq_probe p "
-                            + "INNER JOIN jq_dim d1 ON p.k = d1.k "
-                            + "INNER JOIN jq_dim2 d2 ON p.k = d2.k "
-                            + "GROUP BY p.k ORDER BY p.k",
-                    true
-            );
+            final String multiWaySql = "SELECT p.k, count(), sum(d1.weight), sum(d2.w2) "
+                    + "FROM jq_probe p "
+                    + "INNER JOIN jq_dim d1 ON p.k = d1.k "
+                    + "INNER JOIN jq_dim2 d2 ON p.k = d2.k "
+                    + "GROUP BY p.k ORDER BY p.k";
+            assertBatchWithDict(compiler, context, multiWaySql,
+                    printBatchNativeBaseline(compiler, context, toNativeJoinTables(multiWaySql)), true);
         });
     }
 
-    private static PlanAnalysis assertMatchesLegacyWithDict(
+    private static void accumulateMixedRow(
+            String v,
+            String vp,
+            long k,
+            String va,
+            Map<String, long[]> byV,
+            Map<String, Long> byVPlain,
+            Map<String, Long> byVAddedCount,
+            Map<String, Set<String>> byVAddedDistinctV,
+            Set<String> distinctNonNullV
+    ) {
+        final long[] st = byV.computeIfAbsent(v, _ -> new long[2]);
+        st[0]++;
+        st[1] += k;
+        if (v != null) {
+            distinctNonNullV.add(v);
+        }
+        byVPlain.merge(vp, 1L, Long::sum);
+        byVAddedCount.merge(va, 1L, Long::sum);
+        final Set<String> set = byVAddedDistinctV.computeIfAbsent(va, _ -> new HashSet<>());
+        if (v != null) {
+            set.add(v);
+        }
+    }
+
+    private static PlanAnalysis assertBatchWithDict(
             SqlCompiler compiler,
             SqlExecutionContext context,
             String sql,
+            CharSequence expected,
             boolean isDictExpected
     ) throws Exception {
-        return assertMatchesLegacyWithDict(compiler, context, sql, sql, isDictExpected);
-    }
-
-    private static PlanAnalysis assertMatchesLegacyWithDict(
-            SqlCompiler compiler,
-            SqlExecutionContext context,
-            String batchSql,
-            String legacySql,
-            boolean isDictExpected
-    ) throws Exception {
-        final StringSink expected = new StringSink();
         final QueryEngine previousEngine = context.getQueryEngine();
-        context.setQueryEngine(QueryEngine.LEGACY);
-        TestUtils.printSql(compiler, context, legacySql, expected);
-
         context.setQueryEngine(QueryEngine.BATCH);
         try (
                 BatchMetrics metrics = BatchMetrics.open();
-                RecordCursorFactory factory = compiler.compile(batchSql, context).getRecordCursorFactory();
+                RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory();
                 RecordCursor cursor = factory.getCursor(context)
         ) {
             final StringSink pass1 = new StringSink();
@@ -942,7 +1211,7 @@ public class ParquetDictDirectExecTest extends AbstractCairoTest {
 
             if (isDictExpected) {
                 Assert.assertTrue(
-                        "Expected LAYOUT_DICT activation for query: " + batchSql + " (got dictEncodedColumns=0)",
+                        "Expected LAYOUT_DICT activation for query: " + sql + " (got dictEncodedColumns=0)",
                         metrics.get(PlanAnalysis.Metric.DICT_ENCODED_COLUMNS) > 0
                 );
             }
@@ -953,10 +1222,34 @@ public class ParquetDictDirectExecTest extends AbstractCairoTest {
             TestUtils.assertCursor(expected, cursor, factory.getMetadata(), true, pass2);
             return metrics.metrics();
         } catch (AssertionError e) {
-            throw new AssertionError(batchSql, e);
+            throw new AssertionError(sql, e);
         } finally {
             context.setQueryEngine(previousEngine);
         }
+    }
+
+    private static String printBatchNativeBaseline(
+            SqlCompiler compiler,
+            SqlExecutionContext context,
+            String sql
+    ) throws Exception {
+        final QueryEngine previousEngine = context.getQueryEngine();
+        context.setQueryEngine(QueryEngine.BATCH);
+        try (BatchMetrics metrics = BatchMetrics.open()) {
+            final StringSink out = new StringSink();
+            TestUtils.printSql(compiler, context, sql, out);
+            Assert.assertEquals("native baseline must not use LAYOUT_DICT: " + sql,
+                    0L, metrics.get(PlanAnalysis.Metric.DICT_ENCODED_COLUMNS));
+            return out.toString();
+        } finally {
+            context.setQueryEngine(previousEngine);
+        }
+    }
+
+    private static String toNativeJoinTables(String sql) {
+        return sql.replace("jq_probe ", "jq_probe_native ")
+                .replace("jq_dim2 ", "jq_dim2_native ")
+                .replace("jq_dim ", "jq_dim_native ");
     }
 
     private static TestWorkerPool newPool() {

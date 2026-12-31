@@ -68,7 +68,13 @@ public final class MmapPrefetchCoordinator {
 
     private final LongList slotHashes = new LongList(MAX_TRACKED_COLUMN_SETS);
     private final ObjList<LongList> slotMasks = new ObjList<>(MAX_TRACKED_COLUMN_SETS);
+    private final int[] sparseFirstRg = new int[MAX_TRACKED_COLUMN_SETS];
+    private final int[] sparseHitCounts = new int[MAX_TRACKED_COLUMN_SETS];
+    private final ObjList<LongList> sparseHitMasks = new ObjList<>(MAX_TRACKED_COLUMN_SETS);
+    private final int[] sparseLastRg = new int[MAX_TRACKED_COLUMN_SETS];
+    private volatile boolean hasTriggeredSparseLookahead;
     private boolean isBackward;
+    private boolean isWarmSparseStart;
     private volatile long lookaheadBudgetBytes = DEFAULT_LOOKAHEAD_BUDGET_BYTES;
     private volatile int lookaheadRgs = DEFAULT_MAX_LOOKAHEAD_RGS;
     private int nextEvictSlot;
@@ -144,15 +150,33 @@ public final class MmapPrefetchCoordinator {
         return lookaheadRgs;
     }
 
+    public boolean hasTriggeredSparseLookahead() {
+        return hasTriggeredSparseLookahead;
+    }
+
     public synchronized void reset(int rowGroupCount, boolean isBackward) {
+        reset(rowGroupCount, isBackward, false);
+    }
+
+    public synchronized void reset(int rowGroupCount, boolean isBackward, boolean isWarmSparseStart) {
         this.rgCount = Math.max(0, rowGroupCount);
         this.isBackward = isBackward;
+        this.isWarmSparseStart = isWarmSparseStart;
+        this.hasTriggeredSparseLookahead = false;
         this.lookaheadRgs = DEFAULT_MAX_LOOKAHEAD_RGS;
         this.lookaheadBudgetBytes = DEFAULT_LOOKAHEAD_BUDGET_BYTES;
         this.slotCount = 0;
         this.nextEvictSlot = 0;
         for (int i = 0, n = slotMasks.size(); i < n; i++) {
             clearMask(slotMasks.getQuick(i));
+        }
+        for (int i = 0, n = sparseHitMasks.size(); i < n; i++) {
+            clearMask(sparseHitMasks.getQuick(i));
+        }
+        for (int i = 0; i < MAX_TRACKED_COLUMN_SETS; i++) {
+            sparseHitCounts[i] = 0;
+            sparseFirstRg[i] = Integer.MAX_VALUE;
+            sparseLastRg[i] = -1;
         }
     }
 
@@ -168,10 +192,10 @@ public final class MmapPrefetchCoordinator {
         }
     }
 
-    private LongList resolveMask(long hash) {
+    private int resolveSlotIndex(long hash) {
         for (int i = 0; i < slotCount; i++) {
             if (slotHashes.getQuick(i) == hash) {
-                return slotMasks.getQuick(i);
+                return i;
             }
         }
         if (slotCount < MAX_TRACKED_COLUMN_SETS) {
@@ -181,22 +205,97 @@ public final class MmapPrefetchCoordinator {
             } else {
                 slotHashes.add(hash);
             }
-            final LongList mask;
             if (idx < slotMasks.size()) {
-                mask = slotMasks.getQuick(idx);
-                clearMask(mask);
+                clearMask(slotMasks.getQuick(idx));
             } else {
-                mask = new LongList();
-                slotMasks.add(mask);
+                slotMasks.add(new LongList());
             }
-            return mask;
+            if (idx < sparseHitMasks.size()) {
+                clearMask(sparseHitMasks.getQuick(idx));
+            } else {
+                sparseHitMasks.add(new LongList());
+            }
+            sparseHitCounts[idx] = 0;
+            sparseFirstRg[idx] = Integer.MAX_VALUE;
+            sparseLastRg[idx] = -1;
+            return idx;
         }
         final int idx = nextEvictSlot;
         nextEvictSlot = (nextEvictSlot + 1) % MAX_TRACKED_COLUMN_SETS;
         slotHashes.setQuick(idx, hash);
-        final LongList mask = slotMasks.getQuick(idx);
-        clearMask(mask);
-        return mask;
+        clearMask(slotMasks.getQuick(idx));
+        clearMask(sparseHitMasks.getQuick(idx));
+        sparseHitCounts[idx] = 0;
+        sparseFirstRg[idx] = Integer.MAX_VALUE;
+        sparseLastRg[idx] = -1;
+        return idx;
+    }
+
+    private LongList resolveMask(long hash) {
+        return slotMasks.getQuick(resolveSlotIndex(hash));
+    }
+
+    /**
+     * Adaptively prefetches Phase-2 / sparse late-materialized columns ahead of {@code rg}.
+     * Tracks distinct row-group hit density per column set so ultra-sparse point queries issue
+     * zero speculative read-ahead, while queries touching late columns across &gt;= 50% of row
+     * groups ramp {@code MADV_WILLNEED} lookahead smoothly without disturbing CPU late decoding.
+     *
+     * @return the number of newly prefetched row groups (0 when throttled or already covered)
+     */
+    public int prefetchForSparseDecode(ParquetDecoder decoder, DirectIntList parquetColumns, int rg) {
+        if (!decoder.isMmapBacked() || parquetColumns.size() == 0 || rg < 0) {
+            return 0;
+        }
+        final long hash = hashColumns(parquetColumns);
+        final int adaptiveLookahead;
+        final long budget;
+        synchronized (this) {
+            final int totalRgs = this.rgCount > 0 ? this.rgCount : decoder.getRowGroupCount();
+            if (totalRgs <= 0 || rg >= totalRgs) {
+                return 0;
+            }
+            if (this.rgCount <= 0) {
+                this.rgCount = totalRgs;
+            }
+            final int maxLookahead = this.lookaheadRgs;
+            budget = this.lookaheadBudgetBytes;
+            if (maxLookahead <= 0 || budget <= 0L) {
+                return 0;
+            }
+            final int slot = resolveSlotIndex(hash);
+            final LongList seen = sparseHitMasks.getQuick(slot);
+            if (!isPrefetched(seen, rg)) {
+                markPrefetchedRange(seen, rg, rg + 1);
+                sparseHitCounts[slot]++;
+                if (rg < sparseFirstRg[slot]) {
+                    sparseFirstRg[slot] = rg;
+                }
+                if (rg > sparseLastRg[slot]) {
+                    sparseLastRg[slot] = rg;
+                }
+            }
+            final int hits = sparseHitCounts[slot];
+            final int span = sparseLastRg[slot] - sparseFirstRg[slot] + 1;
+            final int minHits = isWarmSparseStart ? 1 : 3;
+            if (hits < minHits) {
+                return 0;
+            }
+            if (span >= 3 && hits * 2 < span) {
+                return 0;
+            }
+            if (isWarmSparseStart && hits < 5) {
+                adaptiveLookahead = Math.min(8, maxLookahead);
+            } else if (hits < 5) {
+                adaptiveLookahead = Math.min(4, maxLookahead);
+            } else if (hits < 8) {
+                adaptiveLookahead = Math.min(8, maxLookahead);
+            } else {
+                adaptiveLookahead = maxLookahead;
+            }
+            hasTriggeredSparseLookahead = true;
+        }
+        return prefetchForDecode0(decoder, parquetColumns, rg, false, adaptiveLookahead, budget);
     }
 
     /**

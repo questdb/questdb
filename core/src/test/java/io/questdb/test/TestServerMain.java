@@ -25,22 +25,20 @@
 package io.questdb.test;
 
 import io.questdb.Bootstrap;
-import io.questdb.PropBootstrapConfiguration;
-import io.questdb.ServerConfiguration;
 import io.questdb.ServerMain;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.mp.WorkerPool;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.str.Path;
-import io.questdb.test.cairo.TestSqlExecutionContext;
 
 public class TestServerMain extends ServerMain {
     private SqlExecutionContext sqlExecutionContext;
 
     public TestServerMain(String... args) {
-        super(newTestBootstrap(args));
+        super(args);
     }
 
     public TestServerMain(final Bootstrap bootstrap) {
@@ -122,18 +120,9 @@ public class TestServerMain extends ServerMain {
         engine.setUp();
     }
 
-    private static Bootstrap newTestBootstrap(String... args) {
-        return new Bootstrap(new PropBootstrapConfiguration() {
-            @Override
-            public ServerConfiguration getServerConfiguration(Bootstrap bootstrap) throws Exception {
-                return AbstractBootstrapTest.newTestServerConfiguration(bootstrap, getEnv(), null, null);
-            }
-        }, args);
-    }
-
     private void ensureContext() {
         if (sqlExecutionContext == null) {
-            sqlExecutionContext = new TestSqlExecutionContext(getEngine(), 1).with(
+            sqlExecutionContext = new SqlExecutionContextImpl(getEngine(), 1).with(
                     getEngine().getConfiguration().getFactoryProvider().getSecurityContextFactory().getRootContext(),
                     null,
                     null,

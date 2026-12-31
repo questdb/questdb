@@ -52,7 +52,7 @@ import org.jetbrains.annotations.Nullable;
  * one, a CASE, a SWITCH or a COALESCE of decimal values, and a cast of a decimal or an integer to a decimal, whose
  * result has room for every result of its operands' digits, see {@link #isExact}, computes the result exactly and cannot
  * fail: the planner reads both facts, the first to tell which aggregates add up the same sum
- * in any order, see {@link BatchAggregateCompiler#mergeRule}, and the second to tell which calls cannot fail, see
+ * in any order, see {@code BatchAggregateCompiler.mergeRule}, and the second to tell which calls cannot fail, see
  * {@link BatchFallibility#canCallFail} and {@link BatchFallibility#canFail}.
  */
 public final class DecimalDigits {

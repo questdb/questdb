@@ -432,6 +432,7 @@ public class ReadParquetPageFrameCursor implements PageFrameCursor {
                 final long staticEnd = isFilterListPrepared ? filterBufEnd : 0;
                 final int code = decoder.canSkipRowGroupWithRf(rowGroupIndex, null, 0, staticList, staticEnd, rfPageFilters);
                 if (code == -1) {
+                    ParquetRowGroupFilter.recordRowGroupSkipped();
                     skippedRowGroups++;
                     frame.partitionHi = currentRgStartRow;
                     continue;

@@ -318,7 +318,7 @@ public class DeltaExplicitIoBatchTest extends AbstractCairoTest {
         setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 50);
         // Batch engine reads Delta partitions via Path.EXPLICIT (IoTableScan / IoDeltaMorselSource / IoDeltaRowFetch)
         // across all three Delta state modes: mmap (delta state maps base, batch uses explicit extent pipeline),
-        // io (direct=false), and direct_io (direct=true). In mmap mode we also assert legacy PartitionFrameWindowContext parity!
+        // io (direct=false), and direct_io (direct=true). In mmap mode we also assert mapped PartitionFrameWindowContext parity!
         setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, isDirect ? "direct_io" : "io");
         setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_WORKER_COUNT, 2);
         setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_COMPRESSION_CODEC, "uncompressed");
@@ -426,7 +426,7 @@ public class DeltaExplicitIoBatchTest extends AbstractCairoTest {
 
                 // Build Partition 0 (DAY1):
                 // - Parquet: 3 windows (50 base rows each, matching 3 Parquet row groups), window 1 tests cross-window dedup.
-                // - Native: 1 window (150 base rows, matching real QuestDB single-window native layout for LEGACY parity;
+                // - Native: 1 window (150 base rows, matching real QuestDB single-window native layout;
                 //   multi-window native windowIndex > 0 is tested separately in testBatchExplicitIoMultiWindowNativeAndMixedBaseOnlyWindows).
                 final ObjList<TestDeltaHarness.WindowSpec> day1Windows = new ObjList<>();
                 final ObjList<TestDeltaHarness.RunFileSpec> allDay1Runs = new ObjList<>();
@@ -612,19 +612,30 @@ public class DeltaExplicitIoBatchTest extends AbstractCairoTest {
                 };
 
                 harness.resetMetrics();
-                for (String q : queries) {
-                    refSink.clear();
-                    actSink.clear();
-                    final QueryEngine previousEngine = ctx.getQueryEngine();
-                    ctx.setQueryEngine(QueryEngine.LEGACY);
-                    TestUtils.printSql(compiler, ctx, q.replace("%s", refTable), refSink);
-                    ctx.setQueryEngine(QueryEngine.BATCH);
-                    try {
+                final QueryEngine previousEngine = ctx.getQueryEngine();
+                ctx.setQueryEngine(QueryEngine.BATCH);
+                try {
+                    for (String q : queries) {
+                        refSink.clear();
+                        actSink.clear();
+                        TestUtils.printSql(compiler, ctx, q.replace("%s", refTable), refSink);
                         TestUtils.printSql(compiler, ctx, q.replace("%s", table), actSink);
-                    } finally {
-                        ctx.setQueryEngine(previousEngine);
+                        TestUtils.assertEquals("parquet=" + isParquet + " mode=" + mode + " query=" + q, refSink, actSink);
+                        if (q.contains("GROUP BY sym")) {
+                            TestUtils.assertEquals(
+                                    """
+                                            sym\tcount\tsum\tmin\tmax
+                                            S0\t60\t333982\t6.0\t12044.0
+                                            S1\t61\t333995\t1.5\t12055.0
+                                            S2\t60\t294050\t3.0\t12022.0
+                                            S3\t59\t293959\t4.5\t12033.0
+                                            """,
+                                    actSink
+                            );
+                        }
                     }
-                    TestUtils.assertEquals("parquet=" + isParquet + " mode=" + mode + " query=" + q, refSink, actSink);
+                } finally {
+                    ctx.setQueryEngine(previousEngine);
                 }
 
                 // Verify our Phase B-2 async explicit-IO plumbing genuinely executed across all 3 modes!
@@ -636,8 +647,8 @@ public class DeltaExplicitIoBatchTest extends AbstractCairoTest {
                 Assert.assertTrue("TopK/Sort must invoke IoDeltaRowFetch (fetchRunRowsWithExtents)", harness.getFetchRunRowsCalls() > 0);
                 Assert.assertTrue("TopK/Sort must fetch Run refs", harness.getFetchRunRowsTotalRefs() > 0);
 
-                // In mmap mode, also verify legacy PartitionFrameWindowContext SQL parity across the same queries
-                // (excluding BETWEEN which requires Enterprise's ColdTimestampFinder in legacy mode; Batch verifies BETWEEN above).
+                // In mmap mode, also verify mapped PartitionFrameWindowContext SQL parity across the same queries
+                // (excluding BETWEEN which requires Enterprise's ColdTimestampFinder in mapped mode; explicit IO verifies BETWEEN above).
                 if (!isExplicitMode) {
                     harness.setPreinstalledExtentsRequired(false);
                     try {
@@ -650,7 +661,7 @@ public class DeltaExplicitIoBatchTest extends AbstractCairoTest {
                                 actSink.clear();
                                 TestUtils.printSql(compiler, ctx, q.replace("%s", refTable), refSink);
                                 TestUtils.printSql(compiler, ctx, q.replace("%s", table), actSink);
-                                TestUtils.assertEquals("legacy mmap parquet=" + isParquet + " query=" + q, refSink, actSink);
+                                TestUtils.assertEquals("mapped LEGACY parquet=" + isParquet + " query=" + q, refSink, actSink);
                             }
                         });
                     } finally {
@@ -735,21 +746,24 @@ public class DeltaExplicitIoBatchTest extends AbstractCairoTest {
                         tsJoinSql,
                         dictGroupRfSql
                 };
-                for (String rfSql : rfQueries) {
+                for (int rfIdx = 0; rfIdx < rfQueries.length; rfIdx++) {
+                    final String rfSql = rfQueries[rfIdx];
                     refSink.clear();
                     actSink.clear();
                     final QueryEngine previousEngine4 = ctx.getQueryEngine();
-                    ctx.setQueryEngine(QueryEngine.LEGACY);
-                    TestUtils.printSql(compiler, ctx, rfSql.replace("/*+ leading(t d) runtime_filter */ ", "")
-                            .replace("/*+ leading(g d) runtime_filter */ ", "").replace("%s", refTable), refSink);
-                    harness.resetMetrics();
                     ctx.setQueryEngine(QueryEngine.BATCH);
                     try {
+                        TestUtils.printSql(compiler, ctx, rfSql.replace("/*+ leading(t d) runtime_filter */ ", "")
+                                .replace("/*+ leading(g d) runtime_filter */ ", "").replace("%s", refTable), refSink);
+                        harness.resetMetrics();
                         TestUtils.printSql(compiler, ctx, rfSql.replace("%s", table), actSink);
                     } finally {
                         ctx.setQueryEngine(previousEngine4);
                     }
                     TestUtils.assertEquals("delta+rf parquet=" + isParquet + " mode=" + mode + " query=" + rfSql, refSink, actSink);
+                    if (rfIdx == 0) {
+                        Assert.assertEquals(5L, actSink.toString().lines().count());
+                    }
                     Assert.assertTrue("non-empty delta+rf must install explicit extents for query=" + rfSql,
                             harness.getInstallExtentsCalls() > 0);
                 }
@@ -795,14 +809,13 @@ public class DeltaExplicitIoBatchTest extends AbstractCairoTest {
                     final String oorRightSql = "SELECT /*+ leading(t d) runtime_filter */ t.k, t.vc, d.tag " +
                             "FROM %s t RIGHT JOIN " + tsOutOfRangeDim + " d ON t.ts = d.dts";
                     refSink.clear();
-                    ctx.setQueryEngine(QueryEngine.LEGACY);
                     TestUtils.printSql(compiler, ctx,
                             oorRightSql.replace("/*+ leading(t d) runtime_filter */ ", "").replace("%s", refTable), refSink);
                     harness.resetMetrics();
                     actSink.clear();
-                    ctx.setQueryEngine(QueryEngine.BATCH);
                     TestUtils.printSql(compiler, ctx, oorRightSql.replace("%s", table), actSink);
                     TestUtils.assertEquals("out-of-range RIGHT JOIN delta+rf parity", refSink, actSink);
+                    TestUtils.assertEquals("k\tvc\ttag\nnull\t\toor-right\n", actSink);
                     Assert.assertEquals("out-of-range RIGHT JOIN must skip all Delta extent installs",
                             0L, harness.getInstallExtentsCalls());
                     actSink.clear();
@@ -811,17 +824,16 @@ public class DeltaExplicitIoBatchTest extends AbstractCairoTest {
                             actSink.toString().contains("pruned partitions 3/3"));
 
                     // 1-row (NULL) RIGHT JOIN on t.ts = d.dts: QuestDB matches NULL=NULL so Level-1 does not prune;
-                    // verify exact LEGACY parity without crashes.
+                    // verify exact baseline parity without crashes.
                     final String nullRightSql = "SELECT /*+ leading(t d) runtime_filter */ t.k, t.vc, d.tag " +
                             "FROM %s t RIGHT JOIN " + nullTsDim + " d ON t.ts = d.dts";
                     refSink.clear();
-                    ctx.setQueryEngine(QueryEngine.LEGACY);
                     TestUtils.printSql(compiler, ctx,
                             nullRightSql.replace("/*+ leading(t d) runtime_filter */ ", "").replace("%s", refTable), refSink);
                     actSink.clear();
-                    ctx.setQueryEngine(QueryEngine.BATCH);
                     TestUtils.printSql(compiler, ctx, nullRightSql.replace("%s", table), actSink);
                     TestUtils.assertEquals("NULL RIGHT JOIN delta+rf parity", refSink, actSink);
+                    TestUtils.assertEquals("k\tvc\ttag\nnull\t\tnull-right\n", actSink);
                 } finally {
                     ctx.setQueryEngine(previousEngine5);
                 }
@@ -840,48 +852,50 @@ public class DeltaExplicitIoBatchTest extends AbstractCairoTest {
                         "FROM " + reuseDim + " d JOIN %s t ON d.id = t.k ORDER BY t.ts, t.k";
                 refSink.clear();
                 final QueryEngine previousEngine6 = ctx.getQueryEngine();
-                ctx.setQueryEngine(QueryEngine.LEGACY);
-                TestUtils.printSql(compiler, ctx, reuseSql.replace("/*+ runtime_filter */ ", "").replace("%s", refTable), refSink);
-
                 ctx.setQueryEngine(QueryEngine.BATCH);
-                try (RecordCursorFactory reuseFactory = compiler.compile(reuseSql.replace("%s", table), ctx).getRecordCursorFactory()) {
-                    // Run #1: active RF + toTop() reuse.
-                    harness.resetMetrics();
-                    try (RecordCursor c1 = reuseFactory.getCursor(ctx)) {
-                        actSink.clear();
-                        CursorPrinter.println(c1, reuseFactory.getMetadata(), actSink, true, false);
-                        TestUtils.assertEquals("delta+rf reuse run #1", refSink, actSink);
-                        c1.toTop();
-                        actSink.clear();
-                        CursorPrinter.println(c1, reuseFactory.getMetadata(), actSink, true, false);
-                        TestUtils.assertEquals("delta+rf reuse run #1 toTop", refSink, actSink);
-                    }
-                    Assert.assertTrue("delta+rf reuse run #1 must install extents", harness.getInstallExtentsCalls() > 0);
-                    actSink.clear();
-                    TestUtils.printSql(compiler, ctx, "EXPLAIN ANALYZE " + reuseSql.replace("%s", table), actSink);
-                    Assert.assertTrue("delta+rf reuse run #1 must have active dynamic filter on Delta:\n" + actSink,
-                            actSink.toString().contains("rf#1b: kept "));
+                try {
+                    TestUtils.printSql(compiler, ctx, reuseSql.replace("/*+ runtime_filter */ ", "").replace("%s", refTable), refSink);
+                    Assert.assertEquals(5L, refSink.toString().lines().count());
 
-                    // Grow reuseDim past JoinSides.FEW_ROWS (65,536) with non-matching keys so output stays identical.
-                    ctx.setQueryEngine(QueryEngine.LEGACY);
-                    deltaEng.execute(
-                            "INSERT INTO " + reuseDim + " SELECT 900_000L + x, 'pad' FROM long_sequence(66_000)",
-                            ctx
-                    );
-                    ctx.setQueryEngine(QueryEngine.BATCH);
-
-                    // Run #2 on the SAME factory: RF on Delta transitions active -> bypassed: smaller side cleanly!
-                    harness.resetMetrics();
-                    try (RecordCursor c2 = reuseFactory.getCursor(ctx)) {
+                    try (RecordCursorFactory reuseFactory = compiler.compile(reuseSql.replace("%s", table), ctx).getRecordCursorFactory()) {
+                        // Run #1: active RF + toTop() reuse.
+                        harness.resetMetrics();
+                        try (RecordCursor c1 = reuseFactory.getCursor(ctx)) {
+                            actSink.clear();
+                            CursorPrinter.println(c1, reuseFactory.getMetadata(), actSink, true, false);
+                            TestUtils.assertEquals("delta+rf reuse run #1", refSink, actSink);
+                            c1.toTop();
+                            actSink.clear();
+                            CursorPrinter.println(c1, reuseFactory.getMetadata(), actSink, true, false);
+                            TestUtils.assertEquals("delta+rf reuse run #1 toTop", refSink, actSink);
+                        }
+                        Assert.assertTrue("delta+rf reuse run #1 must install extents", harness.getInstallExtentsCalls() > 0);
                         actSink.clear();
-                        CursorPrinter.println(c2, reuseFactory.getMetadata(), actSink, true, false);
-                        TestUtils.assertEquals("delta+rf reuse run #2 (bypassed)", refSink, actSink);
+                        TestUtils.printSql(compiler, ctx, "EXPLAIN ANALYZE " + reuseSql.replace("%s", table), actSink);
+                        Assert.assertTrue("delta+rf reuse run #1 must have active dynamic filter on Delta:\n" + actSink,
+                                actSink.toString().contains("rf#1b: kept "));
+
+                        // Grow reuseDim past JoinSides.FEW_ROWS (65,536) with non-matching keys so output stays identical.
+                        ctx.setQueryEngine(previousEngine6);
+                        deltaEng.execute(
+                                "INSERT INTO " + reuseDim + " SELECT 900_000L + x, 'pad' FROM long_sequence(66_000)",
+                                ctx
+                        );
+                        ctx.setQueryEngine(QueryEngine.BATCH);
+
+                        // Run #2 on the SAME factory: RF on Delta transitions active -> bypassed: smaller side cleanly!
+                        harness.resetMetrics();
+                        try (RecordCursor c2 = reuseFactory.getCursor(ctx)) {
+                            actSink.clear();
+                            CursorPrinter.println(c2, reuseFactory.getMetadata(), actSink, true, false);
+                            TestUtils.assertEquals("delta+rf reuse run #2 (bypassed)", refSink, actSink);
+                        }
+                        Assert.assertTrue("delta+rf reuse run #2 must still install extents", harness.getInstallExtentsCalls() > 0);
+                        actSink.clear();
+                        TestUtils.printSql(compiler, ctx, "EXPLAIN ANALYZE " + reuseSql.replace("%s", table), actSink);
+                        Assert.assertTrue("delta+rf reuse run #2 must bypass RF on Delta:\n" + actSink,
+                                actSink.toString().contains("rf#1b: bypassed: smaller side"));
                     }
-                    Assert.assertTrue("delta+rf reuse run #2 must still install extents", harness.getInstallExtentsCalls() > 0);
-                    actSink.clear();
-                    TestUtils.printSql(compiler, ctx, "EXPLAIN ANALYZE " + reuseSql.replace("%s", table), actSink);
-                    Assert.assertTrue("delta+rf reuse run #2 must bypass RF on Delta:\n" + actSink,
-                            actSink.toString().contains("rf#1b: bypassed: smaller side"));
                 } finally {
                     ctx.setQueryEngine(previousEngine6);
                 }
@@ -976,7 +990,7 @@ public class DeltaExplicitIoBatchTest extends AbstractCairoTest {
                     Assert.assertTrue(cursor.hasNext());
                     int seen = 1;
                     // Drop partition 1 while cursor is open -- pinned IoPartition / TableReader txn must keep serving cleanly!
-                    ctx.setQueryEngine(QueryEngine.LEGACY);
+                    ctx.setQueryEngine(previousEngine);
                     deltaEng.execute("ALTER TABLE " + table + " DROP PARTITION LIST '2024-01-02'", ctx);
                     ctx.setQueryEngine(QueryEngine.BATCH);
                     while (cursor.hasNext()) {
@@ -1185,19 +1199,23 @@ public class DeltaExplicitIoBatchTest extends AbstractCairoTest {
                 final StringSink refSink = new StringSink();
                 final StringSink actSink = new StringSink();
                 harness.resetMetrics();
-                for (String q : queries) {
-                    refSink.clear();
-                    actSink.clear();
-                    final QueryEngine previousEngine = ctx.getQueryEngine();
-                    ctx.setQueryEngine(QueryEngine.LEGACY);
-                    TestUtils.printSql(compiler, ctx, q.replace("%s", refTable), refSink);
-                    ctx.setQueryEngine(QueryEngine.BATCH);
-                    try {
+                final QueryEngine previousEngine = ctx.getQueryEngine();
+                ctx.setQueryEngine(QueryEngine.BATCH);
+                try {
+                    for (int qi = 0; qi < queries.length; qi++) {
+                        final String q = queries[qi];
+                        refSink.clear();
+                        actSink.clear();
+                        TestUtils.printSql(compiler, ctx, q.replace("%s", refTable), refSink);
                         TestUtils.printSql(compiler, ctx, q.replace("%s", table), actSink);
-                    } finally {
-                        ctx.setQueryEngine(previousEngine);
+                        TestUtils.assertEquals("mw pq=" + isParquet + " direct=" + isDirect + " q=" + q, refSink, actSink);
+                        if (qi == 0) {
+                            // 150 base + 16 run + (1 hot row when isParquet) + header
+                            Assert.assertEquals(isParquet ? 168L : 167L, actSink.toString().lines().count());
+                        }
                     }
-                    TestUtils.assertEquals("mw pq=" + isParquet + " direct=" + isDirect + " q=" + q, refSink, actSink);
+                } finally {
+                    ctx.setQueryEngine(previousEngine);
                 }
                 Assert.assertTrue("window 2 cross-window dedup must invoke requiredBaseWindow", harness.getRequiredBaseWindowCalls() > 0);
             }, wrappedCfg, LOG);
@@ -2424,18 +2442,23 @@ public class DeltaExplicitIoBatchTest extends AbstractCairoTest {
                     };
                     final StringSink refSink = new StringSink();
                     final StringSink actSink = new StringSink();
-                    for (String q : queries) {
-                        refSink.clear();
-                        actSink.clear();
-                        ctx.setQueryEngine(QueryEngine.LEGACY);
-                        TestUtils.printSql(compiler, ctx, q.replace("%s", refTable), refSink);
-                        ctx.setQueryEngine(QueryEngine.BATCH);
-                        try {
+                    final QueryEngine previousEngine = ctx.getQueryEngine();
+                    ctx.setQueryEngine(QueryEngine.BATCH);
+                    try {
+                        for (int qi = 0; qi < queries.length; qi++) {
+                            final String q = queries[qi];
+                            refSink.clear();
+                            actSink.clear();
+                            TestUtils.printSql(compiler, ctx, q.replace("%s", refTable), refSink);
                             TestUtils.printSql(compiler, ctx, q.replace("%s", table), actSink);
-                        } finally {
-                            ctx.setQueryEngine(QueryEngine.LEGACY);
+                            TestUtils.assertEquals("sparse m6 q=" + q, refSink, actSink);
+                            if (qi == 0) {
+                                // 20 base rows (x=1,11..191) + 2 run rows (5001, 5003) + header = 23 lines.
+                                Assert.assertEquals(23L, actSink.toString().lines().count());
+                            }
                         }
-                        TestUtils.assertEquals("sparse m6 q=" + q, refSink, actSink);
+                    } finally {
+                        ctx.setQueryEngine(previousEngine);
                     }
                     Assert.assertTrue("Phase 2 materializeRemainingWithBase must run on selective filter",
                             harness.getMaterializeRemainingWithBaseCalls() > 0);
@@ -2595,6 +2618,7 @@ public class DeltaExplicitIoBatchTest extends AbstractCairoTest {
                             (0L) | (((-4L) & 0xFFFF_FFFFL) << 32),     // negative pathLen
                             (Integer.MAX_VALUE & 0xFFFF_FFFFL) | ((100L) << 32) // sum > Integer.MAX_VALUE
                     };
+                    final QueryEngine previousEngine = ctx.getQueryEngine();
                     for (long badSpec : badPathSpecs) {
                         harness.setCorruptExtentPathOffLen(badSpec);
                         ctx.setQueryEngine(QueryEngine.BATCH);
@@ -2610,7 +2634,7 @@ public class DeltaExplicitIoBatchTest extends AbstractCairoTest {
                             Assert.assertTrue("expected out-of-bounds path error, got: " + err.getMessage(),
                                     err.getMessage().contains("out of bounds"));
                         } finally {
-                            ctx.setQueryEngine(QueryEngine.LEGACY);
+                            ctx.setQueryEngine(previousEngine);
                             harness.setCorruptExtentPathOffLen(Long.MIN_VALUE);
                         }
                     }
@@ -2629,7 +2653,7 @@ public class DeltaExplicitIoBatchTest extends AbstractCairoTest {
                         });
                     } finally {
                         failSecondOpen.set(false);
-                        ctx.setQueryEngine(QueryEngine.LEGACY);
+                        ctx.setQueryEngine(previousEngine);
                     }
                     // Subsequent normal query succeeds and leaves zero leaked Run FDs.
                     ctx.setQueryEngine(QueryEngine.BATCH);
@@ -2638,7 +2662,7 @@ public class DeltaExplicitIoBatchTest extends AbstractCairoTest {
                         Assert.assertTrue(c.hasNext());
                         Assert.assertEquals(54L, c.getRecord().getLong(0));
                     } finally {
-                        ctx.setQueryEngine(QueryEngine.LEGACY);
+                        ctx.setQueryEngine(previousEngine);
                     }
                     Assert.assertTrue("openRO must have run", openCount.get() > 0);
                     Assert.assertTrue("zero leaked Run FDs across error and recovery: " + openRunFds, openRunFds.isEmpty());
@@ -2656,7 +2680,7 @@ public class DeltaExplicitIoBatchTest extends AbstractCairoTest {
         // 1) Tight CAIRO_QUERY_MEMORY_LIMIT_BYTES on a 2-worker Delta explicit-IO query with
         //    multiple subframes & ORDER BY (proving WindowPin single-counting + backpressure wiring).
         // 2) Multi-RG Parquet Delta partition with base-only windows + Delta window exercising
-        //    Parquet row-group pruning and dictionary execution with exact Legacy parity.
+        //    Parquet row-group pruning and dictionary execution with exact baseline parity.
         assertMemoryLeak(() -> {
             setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 50);
             setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_COMPRESSION_CODEC, "uncompressed");
@@ -2764,18 +2788,23 @@ public class DeltaExplicitIoBatchTest extends AbstractCairoTest {
                     };
                     final StringSink refSink = new StringSink();
                     final StringSink actSink = new StringSink();
-                    for (String q : queries) {
-                        refSink.clear();
-                        actSink.clear();
-                        ctx.setQueryEngine(QueryEngine.LEGACY);
-                        TestUtils.printSql(compiler, ctx, q.replace("%s", refTable), refSink);
-                        ctx.setQueryEngine(QueryEngine.BATCH);
-                        try {
+                    final QueryEngine previousEngine = ctx.getQueryEngine();
+                    ctx.setQueryEngine(QueryEngine.BATCH);
+                    try {
+                        for (int qi = 0; qi < queries.length; qi++) {
+                            final String q = queries[qi];
+                            refSink.clear();
+                            actSink.clear();
+                            TestUtils.printSql(compiler, ctx, q.replace("%s", refTable), refSink);
                             TestUtils.printSql(compiler, ctx, q.replace("%s", table), actSink);
-                        } finally {
-                            ctx.setQueryEngine(QueryEngine.LEGACY);
+                            TestUtils.assertEquals("pq prune/dict q=" + q, refSink, actSink);
+                            if (qi == 1) {
+                                // 34 base rows (x=2,8..200, sum=3434) + 1 run row (12501) -> count=35, sum=15935.
+                                TestUtils.assertEquals("tag\tcount\tsum\ncat-2\t35\t15935\n", actSink);
+                            }
                         }
-                        TestUtils.assertEquals("pq prune/dict q=" + q, refSink, actSink);
+                    } finally {
+                        ctx.setQueryEngine(previousEngine);
                     }
                 }, wrappedCfg, LOG);
             } finally {
@@ -2938,18 +2967,20 @@ public class DeltaExplicitIoBatchTest extends AbstractCairoTest {
                     };
                     final StringSink refSink = new StringSink();
                     final StringSink actSink = new StringSink();
-                    for (String q : queries) {
-                        refSink.clear();
-                        actSink.clear();
-                        ctx.setQueryEngine(QueryEngine.LEGACY);
-                        TestUtils.printSql(compiler, ctx, q.replace("%s", refTable), refSink);
-                        ctx.setQueryEngine(QueryEngine.BATCH);
-                        try {
+                    final QueryEngine previousEngine = ctx.getQueryEngine();
+                    ctx.setQueryEngine(QueryEngine.BATCH);
+                    try {
+                        for (int qi = 0; qi < queries.length; qi++) {
+                            final String q = queries[qi];
+                            refSink.clear();
+                            actSink.clear();
+                            TestUtils.printSql(compiler, ctx, q.replace("%s", refTable), refSink);
                             TestUtils.printSql(compiler, ctx, q.replace("%s", table), actSink);
-                        } finally {
-                            ctx.setQueryEngine(QueryEngine.LEGACY);
+                            TestUtils.assertEquals("M6-R2-C1 direct=" + isDirect + " q=" + q, refSink, actSink);
+                            Assert.assertEquals(qi == 0 ? 6L : 4L, actSink.toString().lines().count());
                         }
-                        TestUtils.assertEquals("M6-R2-C1 direct=" + isDirect + " q=" + q, refSink, actSink);
+                    } finally {
+                        ctx.setQueryEngine(previousEngine);
                     }
                 }, wrappedCfg, LOG);
             } finally {

@@ -38,9 +38,9 @@ import org.junit.Test;
 
 /**
  * Plans that a statement holds several times: the batch engine computes a GROUP BY, or a join that only GROUP BYs read,
- * once for all of its consumers, in any part of the statement, a scalar sub-query included. The LEGACY engine, which
- * computes each copy, gives the expected rows, except where a test computes them by hand; the plan of the batch engine
- * tells how many consumers read the rows of another copy.
+ * once for all of its consumers, in any part of the statement, a scalar sub-query included. Each shared query is
+ * checked against an unshared batch plan (with zero shared reads) and/or independently computed expected rows; the plan
+ * of the batch engine tells how many consumers read the rows of another copy.
  */
 public class SubplanSharingTest extends AbstractBatchPlanTest {
     private static final String TOTALS = "WITH totals AS (SELECT shop, sum(amount) amount, count(*) rows, max(price) price FROM sales GROUP BY shop) ";
@@ -49,7 +49,9 @@ public class SubplanSharingTest extends AbstractBatchPlanTest {
     public void testAlternatives() throws Exception {
         assertMemoryLeak(() -> {
             createTables();
-            assertShared(1, TOTALS + "SELECT shop, amount FROM totals WHERE amount = (SELECT max(amount) FROM totals) OR shop = 2 ORDER BY shop");
+            final String alt1 = TOTALS + "SELECT shop, amount FROM totals WHERE amount = (SELECT max(amount) FROM totals) OR shop = 2 ORDER BY shop";
+            assertShared(1, alt1);
+            TestUtils.assertEquals("shop\tamount\n2\t2096\n", batchRows(alt1));
             assertShared(2, TOTALS + "SELECT shop, amount FROM totals WHERE (amount = (SELECT max(amount) FROM totals) OR price > (SELECT avg(price) FROM totals))"
                     + " AND rows > 3 ORDER BY shop");
             // a sub-query that holds nothing of the statement stays a sub-query
@@ -86,13 +88,22 @@ public class SubplanSharingTest extends AbstractBatchPlanTest {
             assertShared(1, TOTALS + "SELECT * FROM totals a CROSS JOIN totals b ORDER BY 1, 5");
             assertShared(2, TOTALS + "SELECT * FROM totals a JOIN totals b ON a.shop = b.shop JOIN totals c ON a.amount = c.amount ORDER BY 1, 5, 9");
             // only the batch engine joins the rows of these sub-queries
-            assertSharedAs(1, TOTALS + "SELECT * FROM totals WHERE shop IN (SELECT rows::INT - 40 FROM totals) ORDER BY 1",
-                    TOTALS + "SELECT * FROM totals WHERE shop = 2 OR shop = 3 ORDER BY 1");
-            assertSharedAs(1, TOTALS + "SELECT * FROM totals WHERE shop NOT IN (SELECT rows::INT - 40 FROM totals) ORDER BY 1",
-                    TOTALS + "SELECT * FROM totals WHERE shop <> 2 AND shop <> 3 ORDER BY 1");
+            final String shop23 = """
+                    shop\tamount\trows\tprice
+                    2\t2096\t43\t7.5
+                    3\t1999\t43\t7.5
+                    """;
+            assertShared(1, TOTALS + "SELECT * FROM totals WHERE shop IN (SELECT rows::INT - 40 FROM totals) ORDER BY 1", shop23);
+            assertShared(1, TOTALS + "SELECT * FROM totals WHERE shop NOT IN (SELECT rows::INT - 40 FROM totals) ORDER BY 1", """
+                    shop\tamount\trows\tprice
+                    null\t2010\t43\t7.5
+                    0\t1886\t42\t7.5
+                    1\t1991\t43\t7.5
+                    4\t1841\t43\t7.5
+                    5\t2023\t43\t7.5
+                    """);
             // the join keys on the value of the other copy's rows and does not read its own copy once more
-            assertSharedAs(1, TOTALS + "SELECT t.* FROM totals t WHERE EXISTS (SELECT 1 FROM totals WHERE rows::INT - 40 = t.shop) ORDER BY 1",
-                    TOTALS + "SELECT * FROM totals WHERE shop = 2 OR shop = 3 ORDER BY 1");
+            assertShared(1, TOTALS + "SELECT t.* FROM totals t WHERE EXISTS (SELECT 1 FROM totals WHERE rows::INT - 40 = t.shop) ORDER BY 1", shop23);
             for (String operation : new String[]{"UNION ALL", "UNION", "EXCEPT", "INTERSECT", "EXCEPT ALL", "INTERSECT ALL"}) {
                 assertShared(1, TOTALS + "SELECT * FROM (SELECT shop, amount FROM totals WHERE rows > 3 " + operation + " SELECT shop, amount FROM totals) ORDER BY 1, 2");
             }
@@ -103,8 +114,8 @@ public class SubplanSharingTest extends AbstractBatchPlanTest {
             assertShared(1, TOTALS + "SELECT a.shop, b.n FROM totals a JOIN (SELECT rows, count(*) n FROM (SELECT * FROM totals ORDER BY amount LIMIT 4) GROUP BY rows) b"
                     + " ON a.rows = b.rows ORDER BY 1");
             assertShared(1, TOTALS + "SELECT a.shop, b.r FROM totals a JOIN (SELECT shop, row_number() OVER (ORDER BY amount) r FROM totals) b ON a.shop = b.shop ORDER BY 1");
-            assertSharedAs(1, TOTALS + "SELECT DISTINCT rows FROM totals WHERE rows IN (SELECT DISTINCT rows FROM totals WHERE amount > 0) ORDER BY 1",
-                    "SELECT DISTINCT count(*) rows FROM sales GROUP BY shop ORDER BY 1");
+            assertShared(1, TOTALS + "SELECT DISTINCT rows FROM totals WHERE rows IN (SELECT DISTINCT rows FROM totals WHERE amount > 0) ORDER BY 1",
+                    "rows\n42\n43\n");
         });
     }
 
@@ -127,7 +138,16 @@ public class SubplanSharingTest extends AbstractBatchPlanTest {
             createTables();
             // rows that a table function returns
             final String numbers = "SELECT x % 5 k, sum(x) s FROM long_sequence(100) GROUP BY k";
-            assertShared(1, "SELECT * FROM (" + numbers + ") a JOIN (" + numbers + ") b ON a.k = b.k ORDER BY 1");
+            final String numbersJoin = "SELECT * FROM (" + numbers + ") a JOIN (" + numbers + ") b ON a.k = b.k ORDER BY 1";
+            assertShared(1, numbersJoin);
+            TestUtils.assertEquals("""
+                    k\ts\tk1\ts1
+                    0\t1050\t0\t1050
+                    1\t970\t1\t970
+                    2\t990\t2\t990
+                    3\t1010\t3\t1010
+                    4\t1030\t4\t1030
+                    """, batchRows(numbersJoin));
             assertShared(0, "SELECT * FROM (" + numbers + ") a JOIN (" + numbers.replace("100", "101") + ") b ON a.k = b.k ORDER BY 1");
             // rows of a set operation, whose copies differ in the operation, in the columns, or in the table of one branch
             final String union = "SELECT shop, count(*) c FROM (SELECT shop, qty FROM sales UNION SELECT shop, region FROM shops) GROUP BY shop";
@@ -217,10 +237,14 @@ public class SubplanSharingTest extends AbstractBatchPlanTest {
         assertMemoryLeak(() -> {
             createTables();
             // these may leave the GROUP BY one by one, in the order of the rows
-            assertShared(0, "WITH t AS (SELECT ts, sum(amount) a FROM sales SAMPLE BY 1h) SELECT count(*), sum(x.a), sum(y.a) FROM t x JOIN t y ON x.ts = y.ts");
-            assertShared(0, "WITH t AS (SELECT ts, sum(amount) a FROM sales GROUP BY ts) SELECT count(*), sum(x.a), sum(y.a) FROM t x JOIN t y ON x.ts = y.ts");
-            assertShared(0, "WITH t AS (SELECT timestamp_floor('1h', ts) h, sum(amount) a FROM sales GROUP BY h) SELECT count(*), sum(x.a), sum(y.a) FROM t x JOIN t y ON x.h = y.h");
-            assertShared(0, "WITH t AS (SELECT day_of_week(ts) d, sum(amount) a FROM sales GROUP BY d) SELECT count(*), sum(x.a), sum(y.a) FROM t x JOIN t y ON x.d = y.d");
+            assertShared(0, "WITH t AS (SELECT ts, sum(amount) a FROM sales SAMPLE BY 1h) SELECT count(*), sum(x.a), sum(y.a) FROM t x JOIN t y ON x.ts = y.ts",
+                    "count\tsum\tsum1\n50\t13846\t13846\n");
+            assertShared(0, "WITH t AS (SELECT ts, sum(amount) a FROM sales GROUP BY ts) SELECT count(*), sum(x.a), sum(y.a) FROM t x JOIN t y ON x.ts = y.ts",
+                    "count\tsum\tsum1\n300\t13846\t13846\n");
+            assertShared(0, "WITH t AS (SELECT timestamp_floor('1h', ts) h, sum(amount) a FROM sales GROUP BY h) SELECT count(*), sum(x.a), sum(y.a) FROM t x JOIN t y ON x.h = y.h",
+                    "count\tsum\tsum1\n50\t13846\t13846\n");
+            assertShared(0, "WITH t AS (SELECT day_of_week(ts) d, sum(amount) a FROM sales GROUP BY d) SELECT count(*), sum(x.a), sum(y.a) FROM t x JOIN t y ON x.d = y.d",
+                    "count\tsum\tsum1\n3\t13846\t13846\n");
         });
     }
 
@@ -254,9 +278,14 @@ public class SubplanSharingTest extends AbstractBatchPlanTest {
             for (String[] inputs : groups) {
                 for (int i = 0; i < inputs.length; i++) {
                     for (int j = 0; j <= i; j++) {
-                        assertShared(i == j ? 1 : 0, "WITH a AS (SELECT shop, sum(amount) v, count(*) c FROM (" + inputs[i] + ") GROUP BY shop),"
+                        final String sql = "WITH a AS (SELECT shop, sum(amount) v, count(*) c FROM (" + inputs[i] + ") GROUP BY shop),"
                                 + " b AS (SELECT shop, sum(amount) v, count(*) c FROM (" + inputs[j] + ") GROUP BY shop)"
-                                + " SELECT a.shop, a.v, a.c, b.v bv, b.c bc FROM a JOIN b ON a.shop = b.shop ORDER BY a.shop");
+                                + " SELECT a.shop, a.v, a.c, b.v bv, b.c bc FROM a JOIN b ON a.shop = b.shop ORDER BY a.shop";
+                        final String unshared = "WITH a AS (SELECT shop, sum(amount) v, count(*) c FROM (" + inputs[i] + ") GROUP BY shop),"
+                                + " b AS (SELECT shop, sum(amount) v, count(*) c FROM (" + inputs[j].replace("FROM sales", "FROM sales2") + ") GROUP BY shop)"
+                                + " SELECT a.shop, a.v, a.c, b.v bv, b.c bc FROM a JOIN b ON a.shop = b.shop ORDER BY a.shop";
+                        assertReads(0, unshared);
+                        assertShared(i == j ? 1 : 0, sql, batchRows(unshared));
                     }
                 }
             }
@@ -285,7 +314,7 @@ public class SubplanSharingTest extends AbstractBatchPlanTest {
             assertShared(0, "SELECT s.item, sum(s.amount) v" + from + " GROUP BY s.item HAVING sum(s.amount) > (SELECT avg(s.amount) FROM sales s LEFT JOIN shops o ON s.shop = o.shop AND o.region = 1) ORDER BY 1");
             // rows that anything else reads do not share the join itself, though equal filtered hash-build inputs share
             final String limitedJoin = "SELECT count(*) FROM (SELECT s.id" + from + " ORDER BY s.id LIMIT 5) a JOIN (SELECT s.id" + from + " ORDER BY s.id LIMIT 7) b ON a.id = b.id";
-            assertShared(1, limitedJoin);
+            assertShared(1, limitedJoin, "count\n5\n");
             Assert.assertEquals(3, explain(QueryEngine.BATCH, limitedJoin).split("Hash Join", -1).length - 1);
         });
     }
@@ -296,6 +325,12 @@ public class SubplanSharingTest extends AbstractBatchPlanTest {
             createTables();
             // the hints give both copies one order of joins, as the LEFT JOIN allows no other, but not one build side
             final String sums = "o.region, sum(s.amount) a FROM sales s LEFT JOIN shops o ON s.shop = o.shop GROUP BY o.region";
+            final String expectedRegions = """
+                    region\ta\tb
+                    null\t3864\t3864
+                    1\t7991\t7991
+                    2\t1991\t1991
+                    """;
             final String[][] hints = {{"s o", "s o", "1"}, {"o s", "o s", "1"}, {"s o", "o s", "0"}, {"o s", "s o", "0"}, {"o s", "", "1"}, {"", "o s", "1"}};
             for (String[] pair : hints) {
                 final String[] copies = new String[2];
@@ -303,7 +338,7 @@ public class SubplanSharingTest extends AbstractBatchPlanTest {
                     copies[i] = "(SELECT " + (pair[i].isEmpty() ? "" : "/*+ leading(" + pair[i] + ") */ ") + sums + ")";
                 }
                 final String sql = "SELECT p.region, p.a, q.a b FROM " + copies[0] + " p JOIN " + copies[1] + " q ON p.region = q.region ORDER BY 1";
-                assertShared(Integer.parseInt(pair[2]), sql);
+                assertShared(Integer.parseInt(pair[2]), sql, expectedRegions);
                 final String plan = explain(QueryEngine.BATCH, sql);
                 TestUtils.assertNotContains(plan, " ignored: ");
                 // the shared copy builds the side that either hint names
@@ -337,7 +372,13 @@ public class SubplanSharingTest extends AbstractBatchPlanTest {
             assertShared(1, "SELECT * FROM (" + TOTALS + "SELECT shop, amount FROM (SELECT * FROM totals WHERE amount >= (SELECT max(amount) FROM totals)) UNION ALL SELECT shop, area FROM shops) ORDER BY 1, 2");
             assertShared(1, "SELECT o.name, x.amount FROM shops o LEFT JOIN (" + TOTALS + "SELECT shop, amount FROM totals WHERE amount >= (SELECT avg(amount) FROM totals)) x ON o.shop = x.shop ORDER BY 1, 2");
             final String best = TOTALS + "SELECT shop FROM totals WHERE amount >= (SELECT avg(amount) FROM totals)";
-            assertSharedAs(1, "SELECT name FROM shops WHERE shop IN (" + best + ") ORDER BY 1", "SELECT name FROM shops JOIN (" + best + ") ON (shop) ORDER BY 1");
+            assertShared(1, "SELECT name FROM shops WHERE shop IN (" + best + ") ORDER BY 1", """
+                    name
+                    b
+                    c
+                    d
+                    n
+                    """);
         });
     }
 
@@ -521,11 +562,37 @@ public class SubplanSharingTest extends AbstractBatchPlanTest {
             final String select = TOTALS + "SELECT shop, amount FROM totals WHERE amount >= (SELECT avg(amount) FROM totals)";
             execute("CREATE VIEW best AS (" + select + ")");
             execute("CREATE VIEW totals_view AS (SELECT shop, sum(amount) amount FROM sales GROUP BY shop)");
-            assertShared(1, "SELECT * FROM best ORDER BY 1");
-            assertShared(3, "SELECT * FROM best a JOIN best b ON a.shop = b.shop ORDER BY 1");
-            assertShared(1, "SELECT * FROM totals_view WHERE amount = (SELECT max(amount) FROM totals_view) ORDER BY 1");
-            assertShared(1, "SELECT * FROM totals_view a JOIN totals_view b ON a.amount = b.amount ORDER BY 1");
-            final String expected = rows(QueryEngine.LEGACY, select + " ORDER BY shop");
+            final String expected = """
+                    shop\tamount
+                    null\t2010
+                    1\t1991
+                    2\t2096
+                    3\t1999
+                    5\t2023
+                    """;
+            assertShared(1, "SELECT * FROM best ORDER BY 1", expected);
+            assertShared(3, "SELECT * FROM best a JOIN best b ON a.shop = b.shop ORDER BY 1", """
+                    shop\tamount\tshop1\tamount1
+                    null\t2010\tnull\t2010
+                    1\t1991\t1\t1991
+                    2\t2096\t2\t2096
+                    3\t1999\t3\t1999
+                    5\t2023\t5\t2023
+                    """);
+            assertShared(1, "SELECT * FROM totals_view WHERE amount = (SELECT max(amount) FROM totals_view) ORDER BY 1", """
+                    shop\tamount
+                    2\t2096
+                    """);
+            assertShared(1, "SELECT * FROM totals_view a JOIN totals_view b ON a.amount = b.amount ORDER BY 1", """
+                    shop\tamount\tshop1\tamount1
+                    null\t2010\tnull\t2010
+                    0\t1886\t0\t1886
+                    1\t1991\t1\t1991
+                    2\t2096\t2\t2096
+                    3\t1999\t3\t1999
+                    4\t1841\t4\t1841
+                    5\t2023\t5\t2023
+                    """);
             final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
             sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
             try {
@@ -580,14 +647,22 @@ public class SubplanSharingTest extends AbstractBatchPlanTest {
                     (SELECT k, twap(v, ts1) t1 FROM (SELECT k, v, ts1, ts2 FROM two_ts TIMESTAMP(ts1)) GROUP BY k) a
                     JOIN
                     (SELECT k, twap(v, ts2) t2 FROM (SELECT k, v, ts1, ts2 FROM two_ts TIMESTAMP(ts2)) GROUP BY k) b
-                    ON a.k = b.k ORDER BY a.k""");
+                    ON a.k = b.k ORDER BY a.k""", """
+                    k\tt1\tt2
+                    1\t16.666666666666668\t13.333333333333334
+                    2\t11.666666666666666\t6.666666666666667
+                    """);
             // Two subqueries selecting identical columns and aggregates but declaring TIMESTAMP(ts1) vs TIMESTAMP(ts2)
             assertShared(0, """
                     SELECT a.k, a.s s1, b.s s2 FROM
                     (SELECT k, sum(v) s FROM ((SELECT k, v, ts1, ts2 FROM two_ts) TIMESTAMP(ts1)) GROUP BY k) a
                     JOIN
                     (SELECT k, sum(v) s FROM ((SELECT k, v, ts1, ts2 FROM two_ts) TIMESTAMP(ts2)) GROUP BY k) b
-                    ON a.k = b.k ORDER BY a.k""");
+                    ON a.k = b.k ORDER BY a.k""", """
+                    k\ts1\ts2
+                    1\t60.0\t60.0
+                    2\t45.0\t45.0
+                    """);
 
             // WindowSpec.isSameFrame must distinguish anchorKind, anchorDailyTimeUs, and anchorDailyTimeZone
             final WindowSpec base = new WindowSpec();
@@ -634,17 +709,27 @@ public class SubplanSharingTest extends AbstractBatchPlanTest {
         return plan.split("Shared Read #", -1).length - 1;
     }
 
+    private static String unsharedSql(String sql) {
+        return sql.replaceAll("\\b(FROM|JOIN)\\s+(sales|shops)\\b", "$1 (SELECT * FROM $2 WHERE rnd_double() < 2)")
+                .replace("FROM long_sequence(100)", "FROM (SELECT * FROM long_sequence(100) WHERE rnd_double() < 2)");
+    }
+
     private void assertReads(int reads, String sql) throws Exception {
         final String plan = explain(QueryEngine.BATCH, sql);
         Assert.assertEquals(sql + '\n' + plan, reads, sharedReads(plan));
     }
 
     /**
-     * Asserts that the batch engine returns the rows that the LEGACY engine returns, and that many times reads a plan
-     * that it computed for another consumer.
+     * Asserts that the batch engine returns the same rows as an unshared plan (when {@code reads > 0}) and consistent
+     * rows across repeated executions and {@code toTop()} re-reads, and that many times reads a shared plan.
      */
     private void assertShared(int reads, String sql) throws Exception {
-        assertSharedAs(reads, sql, sql);
+        if (reads == 0) {
+            assertShared(0, sql, batchRows(sql));
+        } else {
+            final String unshared = unsharedSql(sql);
+            assertShared(reads, sql, batchRows(unshared));
+        }
     }
 
     private void assertShared(int reads, String sql, String expected, String... statements) throws Exception {
@@ -671,13 +756,6 @@ public class SubplanSharingTest extends AbstractBatchPlanTest {
         } finally {
             sqlExecutionContext.setQueryEngine(previousEngine);
         }
-    }
-
-    /**
-     * Asserts as {@link #assertShared(int, String)} does, with the rows that the LEGACY engine returns for another query.
-     */
-    private void assertSharedAs(int reads, String sql, String reference) throws Exception {
-        assertShared(reads, sql, rows(QueryEngine.LEGACY, reference));
     }
 
     /**

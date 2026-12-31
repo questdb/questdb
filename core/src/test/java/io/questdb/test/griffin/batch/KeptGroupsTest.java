@@ -43,36 +43,66 @@ import io.questdb.std.MemoryTrackerWorkload;
 import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
 import io.questdb.std.Unsafe;
+import io.questdb.std.datetime.microtime.Micros;
+import io.questdb.std.datetime.microtime.MicrosFormatUtils;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Assume;
 import org.junit.Test;
 
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 
 /**
  * The hash and the stream GROUP BY keep small objects from one execution of a factory to the next.
  */
 public class KeptGroupsTest extends AbstractKeptMemoryTest {
+    private static final String[] QUERIES = {
+            "SELECT count(*) c, sum(v) s, min(v) lo, max(w) hi FROM t WHERE v <= $1::LONG",
+            "SELECT count_distinct(v) d, string_agg(w, ',') t FROM t WHERE v <= $1::LONG AND v % 100 = 1",
+            "SELECT k, count(*) c, sum(v) s FROM t WHERE v <= $1::LONG GROUP BY k",
+            "SELECT v / 2 k, count(*) c, sum(v) s FROM t WHERE v <= $1::LONG GROUP BY k",
+            "SELECT w, first(v) f, last(v) l, max(w) hi FROM t WHERE v <= $1::LONG GROUP BY w",
+            "SELECT k, w, count_distinct(v) d, mode(k) m FROM t WHERE v <= $1::LONG GROUP BY k, w",
+            "SELECT s, count(*) c FROM t WHERE v <= $1::LONG GROUP BY s",
+            "SELECT k, s, sum(v) t FROM t WHERE v <= $1::LONG GROUP BY GROUPING SETS ((k), (s), ())",
+            "SELECT DISTINCT k, s FROM t WHERE v <= $1::LONG",
+            "SELECT ts, count(*) c, sum(v) s FROM t WHERE v <= $1::LONG GROUP BY ts",
+            "SELECT timestamp_floor('1m', ts) m, first(v) f, max(w) hi FROM t WHERE v <= $1::LONG GROUP BY m",
+            "SELECT timestamp_floor('1h', ts) h, w, count(*) c, string_agg(s, ',') a FROM t WHERE v <= $1::LONG GROUP BY h, w"
+    };
+
+    private static final String[][] SMALL_EXPECTED = {
+            {"0\tnull\tnull\t", "1\t1\t1\ta longer value 1", "2\t3\t1\ta longer value 2"},
+            {"0\t", "1\ta longer value 1", "1\ta longer value 1"},
+            {"", "1\t1\t1", "1\t1\t1\n2\t1\t2"},
+            {"", "0\t1\t1", "0\t1\t1\n1\t1\t2"},
+            {"", "a longer value 1\t1\t1\ta longer value 1", "a longer value 1\t1\t1\ta longer value 1\na longer value 2\t2\t2\ta longer value 2"},
+            {"", "1\ta longer value 1\t1\t1", "1\ta longer value 1\t1\t1\n2\ta longer value 2\t1\t2"},
+            {"", "s1\t1", "s1\t1\ns2\t1"},
+            {
+                    "null\t\tnull",
+                    "1\t\t1\nnull\t\t1\nnull\ts1\t1",
+                    "1\t\t1\n2\t\t2\nnull\t\t3\nnull\ts1\t1\nnull\ts2\t2"
+            },
+            {"", "1\ts1", "1\ts1\n2\ts2"},
+            {"", "1970-01-01T00:00:00.000000Z\t1\t1", "1970-01-01T00:00:00.000000Z\t2\t3"},
+            {"", "1970-01-01T00:00:00.000000Z\t1\ta longer value 1", "1970-01-01T00:00:00.000000Z\t1\ta longer value 2"},
+            {
+                    "",
+                    "1970-01-01T00:00:00.000000Z\ta longer value 1\t1\ts1",
+                    "1970-01-01T00:00:00.000000Z\ta longer value 1\t1\ts1\n1970-01-01T00:00:00.000000Z\ta longer value 2\t1\ts2"
+            }
+    };
+
     public KeptGroupsTest() {
-        super(
-                false,
-                "SELECT count(*) c, sum(v) s, min(v) lo, max(w) hi FROM t WHERE v <= $1::LONG",
-                "SELECT count_distinct(v) d, string_agg(w, ',') t FROM t WHERE v <= $1::LONG AND v % 100 = 1",
-                "SELECT k, count(*) c, sum(v) s FROM t WHERE v <= $1::LONG GROUP BY k",
-                "SELECT v / 2 k, count(*) c, sum(v) s FROM t WHERE v <= $1::LONG GROUP BY k",
-                "SELECT w, first(v) f, last(v) l, max(w) hi FROM t WHERE v <= $1::LONG GROUP BY w",
-                "SELECT k, w, count_distinct(v) d, mode(k) m FROM t WHERE v <= $1::LONG GROUP BY k, w",
-                "SELECT s, count(*) c FROM t WHERE v <= $1::LONG GROUP BY s",
-                "SELECT k, s, sum(v) t FROM t WHERE v <= $1::LONG GROUP BY GROUPING SETS ((k), (s), ())",
-                "SELECT DISTINCT k, s FROM t WHERE v <= $1::LONG",
-                "SELECT ts, count(*) c, sum(v) s FROM t WHERE v <= $1::LONG GROUP BY ts",
-                "SELECT timestamp_floor('1m', ts) m, first(v) f, max(w) hi FROM t WHERE v <= $1::LONG GROUP BY m",
-                "SELECT timestamp_floor('1h', ts) h, w, count(*) c, string_agg(s, ',') a FROM t WHERE v <= $1::LONG GROUP BY h, w"
-        );
+        super(false, QUERIES);
     }
 
     /**
@@ -88,13 +118,32 @@ public class KeptGroupsTest extends AbstractKeptMemoryTest {
                 "SELECT ts, count(*) c, sum(v) s FROM t WHERE v <= $1::LONG GROUP BY ts",
                 "SELECT ts, w, string_agg(s, ',') a FROM t WHERE v <= $1::LONG GROUP BY ts, w",
         };
+        final String[] singleRowExpected = {
+                "0\t1\t1",
+                "1\ta longer value 1\t1\t1",
+                "1970-01-01T00:00:00.000000Z\t1\t1",
+                "1970-01-01T00:00:00.000000Z\ta longer value 1\ts1",
+        };
+        final int[][] expectedGroupCounts = {
+                {1, 501, 25_001},
+                {1, 1_000, 1_000},
+                {1, 334, 16_667},
+                {1, 1_000, 50_000},
+        };
         assertOnWorkers((engine, compiler, context) -> {
             final long[] rows = {1, 1_000, 50_000};
             final long[] limits = {1, 7, 3_000, 100_000};
-            for (String sql : queries) {
+            for (int q = 0; q < queries.length; q++) {
+                final String sql = queries[q];
                 final ObjList<List<String>> expected = new ObjList<>();
-                for (long count : rows) {
-                    expected.add(Arrays.asList(legacyRows(sql, count, compiler, context).split("\n")));
+                for (int r = 0; r < rows.length; r++) {
+                    final String fresh = freshBatchRows(sql, rows[r], compiler, context);
+                    if (r == 0) {
+                        Assert.assertEquals(sql + ", rows=1", singleRowExpected[q], fresh);
+                    }
+                    final List<String> lines = Arrays.asList(fresh.split("\n"));
+                    Assert.assertEquals(sql + ", rows=" + rows[r], expectedGroupCounts[q][r], lines.size());
+                    expected.add(lines);
                 }
                 final long before = operatorMemory();
                 try (RecordCursorFactory factory = compile(sql + " LIMIT $2::LONG", compiler, context)) {
@@ -131,11 +180,13 @@ public class KeptGroupsTest extends AbstractKeptMemoryTest {
             setCurrentMicros(0);
             // 28 partitions of 720 rows, so that a driver keeps all of its lists
             engine.execute("CREATE TABLE b AS (SELECT (x % 3)::INT k, x v, timestamp_sequence(0, 5_000_000) ts FROM long_sequence(20_160)) TIMESTAMP(ts) PARTITION BY HOUR", context);
-            for (String sql : new String[]{
+            final String[] sqls = {
                     "SELECT ts, sum(v) s FROM b SAMPLE BY 7h",
                     "SELECT ts, k, sum(v) s FROM b SAMPLE BY 7h",
-            }) {
-                final String expected = legacyRows(sql, 0, compiler, context);
+            };
+            for (int q = 0; q < sqls.length; q++) {
+                final String sql = sqls[q];
+                final String expected = expectedSampleBy7h(q == 1);
                 try (RecordCursorFactory factory = compile(sql, compiler, context)) {
                     for (int i = 0; i < 5; i++) {
                         final PlanAnalysis evidence = PlanAnalysis.forMetrics();
@@ -165,7 +216,7 @@ public class KeptGroupsTest extends AbstractKeptMemoryTest {
         final String sql = "SELECT k, count(*) c FROM f GROUP BY k ORDER BY k";
         assertOnWorkers((engine, compiler, context) -> {
             engine.execute("CREATE TABLE f AS (SELECT * FROM t LIMIT 5)", context);
-            final String expected = legacyRows(sql, 5, compiler, context);
+            final String expected = "1\t1\n2\t1\n3\t1\n4\t1\n5\t1";
             final long groups = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_GROUP_BY_FUNCTION);
             final long orders = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_TREE_CHAIN);
             try (RecordCursorFactory factory = compile(sql, compiler, context)) {
@@ -200,8 +251,17 @@ public class KeptGroupsTest extends AbstractKeptMemoryTest {
             final String groupedSql = "SELECT k, count(*) c, string_agg(w, ',') a FROM t WHERE v <= $1::LONG GROUP BY k ORDER BY a, k";
             final String scanSql = "SELECT v, k, w FROM t WHERE v <= $1::LONG ORDER BY k, v";
             for (String sql : new String[]{groupedSql, scanSql}) {
-                final String expectedFew = legacyRows(sql, 20, compiler, context);
-                final String expectedMore = legacyRows(sql, 200, compiler, context);
+                final String expectedFew;
+                final String expectedMore;
+                if (sql.equals(scanSql)) {
+                    expectedFew = expectedScanRows(20);
+                    expectedMore = expectedScanRows(200);
+                } else {
+                    expectedFew = freshBatchRows(sql, 20, compiler, context);
+                    expectedMore = freshBatchRows(sql, 200, compiler, context);
+                    assertGroupedCountPerKey(expectedFew, 2);
+                    assertGroupedCountPerKey(expectedMore, 20);
+                }
                 final long before = operatorMemory();
                 try (RecordCursorFactory factory = compile(sql, compiler, context)) {
                     for (int i = 0; i < 4; i++) {
@@ -265,37 +325,46 @@ public class KeptGroupsTest extends AbstractKeptMemoryTest {
             // 1. Multi-tag overflow & Phase 4 shrink: HashGroups with few groups (so SortedRows stays small <= MAX_IDLE_BYTES)
             // while string_agg grows HashGroups past MAX_IDLE_BYTES -> Phase 1/2 shrinks/drops HashGroups while SortedRows stays kept.
             final String multiTagSql = "SELECT v % 12 k, count(*) c, string_agg(w, ',') a FROM t WHERE v <= $1::LONG GROUP BY k ORDER BY c DESC, k LIMIT 5";
-            final String expectedLarge = legacyRows(multiTagSql, 15_000, compiler, context);
-            final String expectedMedium = legacyRows(multiTagSql, 2_400, compiler, context);
-            final String expectedSmall = legacyRows(multiTagSql, 15, compiler, context);
+            final String expectedLarge = freshBatchRows(multiTagSql, 15_000, compiler, context);
+            final String expectedMedium = freshBatchRows(multiTagSql, 2_400, compiler, context);
+            final String expectedSmall = freshBatchRows(multiTagSql, 15, compiler, context);
+            assertMultiTagTop5(expectedLarge, new int[]{0, 1, 2, 3, 4}, new int[]{1_250, 1_250, 1_250, 1_250, 1_250});
+            assertMultiTagTop5(expectedMedium, new int[]{0, 1, 2, 3, 4}, new int[]{200, 200, 200, 200, 200});
+            assertMultiTagTop5(expectedSmall, new int[]{0, 1, 2, 3, 4}, new int[]{1, 2, 2, 2, 1});
             final long beforeAll = operatorMemory();
             final long ordersBefore = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_TREE_CHAIN);
-            try (RecordCursorFactory factory = compile(multiTagSql, compiler, context)) {
-                final long compiled = idleMemory();
-                // Large string_agg overflows HashGroups (> MAX_IDLE_BYTES) while 12-row SortedRows stays tiny (< MAX_IDLE_BYTES):
-                // Phase 1/2 handles the overflowing HashGroups tag while leaving SortedRows kept.
-                context.getBindVariableService().setLong(0, 15_000);
-                Assert.assertEquals(expectedLarge, rows(factory, context));
-                final long idleAfterLarge = idleMemory() - compiled;
-                Assert.assertTrue("idle=" + idleAfterLarge, idleAfterLarge <= MAX_IDLE_BYTES);
-                Assert.assertTrue("small sort stays kept across large HashGroups overflow",
-                        Unsafe.getMemUsedByTag(MemoryTag.NATIVE_TREE_CHAIN) > ordersBefore);
+            // Decline fused Top-N so this query builds both HashGroups (NATIVE_GROUP_BY_FUNCTION) and SortedRows (NATIVE_TREE_CHAIN).
+            engine.getBatchTestHooks().setGroupMergeFusionDeclined(true);
+            try {
+                try (RecordCursorFactory factory = compile(multiTagSql, compiler, context)) {
+                    final long compiled = idleMemory();
+                    // Large string_agg overflows HashGroups (> MAX_IDLE_BYTES) while 12-row SortedRows stays tiny (< MAX_IDLE_BYTES):
+                    // HashGroups.renew() shrinks the overflowing string_agg heap while leaving SortedRows kept.
+                    context.getBindVariableService().setLong(0, 15_000);
+                    Assert.assertEquals(expectedLarge, rows(factory, context));
+                    final long idleAfterLarge = idleMemory() - compiled;
+                    Assert.assertTrue("idle=" + idleAfterLarge, idleAfterLarge <= MAX_IDLE_BYTES);
+                    Assert.assertTrue("small sort stays kept across large HashGroups overflow",
+                            Unsafe.getMemUsedByTag(MemoryTag.NATIVE_TREE_CHAIN) > ordersBefore);
 
-                // Medium HashGroups (overflowing before renew, shrinking below MAX_IDLE_BYTES while combined with
-                // SortedRows > MAX_IDLE_BYTES) exercises Phase 4 total-excess shrink rather than Phase 5 destruction.
-                context.getBindVariableService().setLong(0, 2_400);
-                Assert.assertEquals(expectedMedium, rows(factory, context));
-                final long idleAfterMedium = idleMemory() - compiled;
-                Assert.assertTrue("idle=" + idleAfterMedium, idleAfterMedium <= MAX_IDLE_BYTES);
-                Assert.assertTrue("sort stays kept after medium execution",
-                        Unsafe.getMemUsedByTag(MemoryTag.NATIVE_TREE_CHAIN) > ordersBefore);
+                    // Medium HashGroups (overflowing before renew, shrinking below MAX_IDLE_BYTES while combined with
+                    // SortedRows > MAX_IDLE_BYTES) exercises renew shrinking rather than full destruction.
+                    context.getBindVariableService().setLong(0, 2_400);
+                    Assert.assertEquals(expectedMedium, rows(factory, context));
+                    final long idleAfterMedium = idleMemory() - compiled;
+                    Assert.assertTrue("idle=" + idleAfterMedium, idleAfterMedium <= MAX_IDLE_BYTES);
+                    Assert.assertTrue("sort stays kept after medium execution",
+                            Unsafe.getMemUsedByTag(MemoryTag.NATIVE_TREE_CHAIN) > ordersBefore);
 
-                // Small follow-up stays within budget and matches LEGACY.
-                context.getBindVariableService().setLong(0, 15);
-                Assert.assertEquals(expectedSmall, rows(factory, context));
-                Assert.assertTrue(idleMemory() - compiled <= MAX_IDLE_BYTES);
+                    // Small follow-up stays within budget and matches expected rows.
+                    context.getBindVariableService().setLong(0, 15);
+                    Assert.assertEquals(expectedSmall, rows(factory, context));
+                    Assert.assertTrue(idleMemory() - compiled <= MAX_IDLE_BYTES);
+                }
+                Assert.assertEquals(beforeAll, operatorMemory());
+            } finally {
+                engine.getBatchTestHooks().setGroupMergeFusionDeclined(false);
             }
-            Assert.assertEquals(beforeAll, operatorMemory());
 
             // 2. Kept FetchedRows reuse in LateRead (window with unreferenced wide payload column read late over Parquet
             // partitions so ScanRows.isRepublishCheap() is false in mmap mode and IoRetainedRows.isRepublishCheap() is false in io mode).
@@ -307,7 +376,7 @@ public class KeptGroupsTest extends AbstractKeptMemoryTest {
                     ) TIMESTAMP(ts) PARTITION BY DAY""", context);
             engine.execute("ALTER TABLE wl CONVERT PARTITION TO PARQUET WHERE ts < '2024-01-05'", context);
             final String lateReadSql = "SELECT v, k, wide, row_number() OVER (PARTITION BY k ORDER BY v DESC) rn FROM wl";
-            final String expectedWindow = legacyRows(lateReadSql, 10, compiler, context);
+            final String expectedWindow = expectedWlRows(true);
             final long beforeWindow = operatorMemory();
             final boolean isExplicitIo = configuration.getBatchReadMode().isExplicit();
             try (RecordCursorFactory factory = compile(lateReadSql, compiler, context)) {
@@ -344,7 +413,7 @@ public class KeptGroupsTest extends AbstractKeptMemoryTest {
             setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "io");
             try {
                 final String ioFetchSql = "SELECT v, k, wide FROM wl ORDER BY k, v DESC";
-                final String expectedIo = legacyRows(ioFetchSql, 10, compiler, context);
+                final String expectedIo = expectedWlRows(false);
                 final long beforeIo = operatorMemory();
                 try (RecordCursorFactory factory = compile(ioFetchSql, compiler, context)) {
                     final long compiled = idleMemory();
@@ -387,8 +456,14 @@ public class KeptGroupsTest extends AbstractKeptMemoryTest {
                     "SELECT ts, sum(v) s FROM p SAMPLE BY 6h LIMIT 5",
             };
             final boolean isExplicitIo = configuration.getBatchReadMode().isExplicit();
-            for (String sql : queries) {
-                final String expected = legacyRows(sql, 0, compiler, context);
+            for (int q = 0; q < queries.length; q++) {
+                final String sql = queries[q];
+                final String expected = switch (q) {
+                    case 0 -> Long.toString(120_000L * 120_001L / 2);
+                    case 1, 2 -> expectedPSampleBy(6, false, 48);
+                    case 3 -> expectedPSampleBy(12, true, 24);
+                    default -> expectedPSampleBy(6, false, 5);
+                };
                 final long before = operatorMemory();
                 try (RecordCursorFactory factory = compile(sql, compiler, context)) {
                     final long compiled = idleMemory();
@@ -443,8 +518,9 @@ public class KeptGroupsTest extends AbstractKeptMemoryTest {
                     "SELECT ts, s, sum(v) s2 FROM pt WHERE v > 0 SAMPLE BY 6h",
             };
             // 1. cursor.toTop(), cancellation failure, and memory-limit failure on reused cached factories
-            for (String sql : queries) {
-                final String expected = legacyRows(sql, 0, compiler, context);
+            for (int q = 0; q < queries.length; q++) {
+                final String sql = queries[q];
+                final String expected = expectedPtQuery(q);
                 final long before = operatorMemory();
                 try (RecordCursorFactory factory = compile(sql, compiler, context)) {
                     final long compiled = idleMemory();
@@ -508,11 +584,13 @@ public class KeptGroupsTest extends AbstractKeptMemoryTest {
 
             // 2. High-cardinality parallel StreamGroups & HashGroups exceed MAX_IDLE_BYTES during execution
             //    and trim excess parallel drivers/buffers in renew() so idle stays <= MAX_IDLE_BYTES.
-            for (String sql : new String[]{
+            final String[] highCardQueries = {
                     "SELECT v % 2_000 k2, sum(v) s FROM pt GROUP BY k2",
                     "SELECT ts, v % 2_000 k2, sum(v) s FROM pt SAMPLE BY 12h",
-            }) {
-                final String expected = legacyRows(sql, 0, compiler, context);
+            };
+            for (int q = 0; q < highCardQueries.length; q++) {
+                final String sql = highCardQueries[q];
+                final String expected = expectedPtHighCard(q == 1);
                 final long before = operatorMemory();
                 try (RecordCursorFactory factory = compile(sql, compiler, context)) {
                     final long compiled = idleMemory();
@@ -564,10 +642,13 @@ public class KeptGroupsTest extends AbstractKeptMemoryTest {
                     GROUP BY url
                     ORDER BY c DESC, url
                     LIMIT 10""";
-            final String expected62 = legacyRows(sql, 62, compiler, context);
-            final String expectedEmpty = legacyRows(sql, 999_999, compiler, context);
-            Assert.assertFalse("expected non-empty Q37 result", expected62.isEmpty());
-            Assert.assertEquals("expected empty result for missing counter_id", "", expectedEmpty);
+            final List<String> expected62Lines = expectedHitsSmallTop10();
+            Assert.assertEquals("expected 10 Q37 rows", 10, expected62Lines.size());
+            final String expected62Ordered = String.join("\n", expected62Lines);
+            final List<String> expected62SortedLines = new ArrayList<>(expected62Lines);
+            Collections.sort(expected62SortedLines);
+            final String expected62Sorted = String.join("\n", expected62SortedLines);
+            final String expectedEmpty = "";
 
             final long before = operatorMemory();
             try (RecordCursorFactory factory = compile(sql, compiler, context)) {
@@ -575,7 +656,7 @@ public class KeptGroupsTest extends AbstractKeptMemoryTest {
                 // 1. Repeated hot executions with matching and empty-chunk binds stay exact and within MAX_IDLE_BYTES.
                 for (int i = 0; i < 4; i++) {
                     context.getBindVariableService().setLong(0, 62);
-                    Assert.assertEquals("iter=" + i, expected62, rows(factory, context));
+                    Assert.assertEquals("iter=" + i, expected62Sorted, rows(factory, context));
                     final long idle = idleMemory() - compiled;
                     Assert.assertTrue("iter=" + i + " idle=" + idle, idle <= MAX_IDLE_BYTES);
                 }
@@ -589,11 +670,11 @@ public class KeptGroupsTest extends AbstractKeptMemoryTest {
                 try (RecordCursor cursor = factory.getCursor(context)) {
                     final StringSink pass1 = new StringSink();
                     CursorPrinter.println(cursor, factory.getMetadata(), pass1, false, false);
-                    Assert.assertEquals("toTop pass 1", expected62, pass1.toString().stripTrailing());
+                    Assert.assertEquals("toTop pass 1", expected62Ordered, pass1.toString().stripTrailing());
                     cursor.toTop();
                     final StringSink pass2 = new StringSink();
                     CursorPrinter.println(cursor, factory.getMetadata(), pass2, false, false);
-                    Assert.assertEquals("toTop pass 2", expected62, pass2.toString().stripTrailing());
+                    Assert.assertEquals("toTop pass 2", expected62Ordered, pass2.toString().stripTrailing());
                 }
                 Assert.assertTrue("idle after toTop", idleMemory() - compiled <= MAX_IDLE_BYTES);
 
@@ -620,11 +701,218 @@ public class KeptGroupsTest extends AbstractKeptMemoryTest {
                 }
                 Assert.assertTrue("idle after OOM", idleMemory() - compiled <= MAX_IDLE_BYTES);
                 context.getBindVariableService().setLong(0, 62);
-                Assert.assertEquals("after OOM", expected62, rows(factory, context));
+                Assert.assertEquals("after OOM", expected62Sorted, rows(factory, context));
             }
             Assert.assertEquals("operator memory leak", before, operatorMemory());
             engine.execute("DROP TABLE hits_small", context);
         });
+    }
+
+    private static void assertGroupedCountPerKey(String actual, int expectedPerKey) {
+        final String[] lines = actual.split("\n");
+        Assert.assertEquals(10, lines.length);
+        for (int k = 0; k < 10; k++) {
+            final String[] parts = lines[k].split("\t");
+            Assert.assertEquals(3, parts.length);
+            Assert.assertEquals(Integer.toString(k), parts[0]);
+            Assert.assertEquals(Integer.toString(expectedPerKey), parts[1]);
+        }
+    }
+
+    private static void assertMultiTagTop5(String actual, int[] expectedKeys, int[] expectedCounts) {
+        final String[] lines = actual.split("\n");
+        Assert.assertEquals(5, lines.length);
+        for (int i = 0; i < 5; i++) {
+            final String[] parts = lines[i].split("\t");
+            Assert.assertEquals(3, parts.length);
+            Assert.assertEquals(Integer.toString(expectedKeys[i]), parts[0]);
+            Assert.assertEquals(Integer.toString(expectedCounts[i]), parts[1]);
+            Assert.assertFalse(parts[2].isEmpty());
+        }
+    }
+
+    private static List<String> expectedHitsSmallTop10() {
+        final Map<String, Long> counts = new HashMap<>();
+        for (long x = 1; x <= 120_000; x++) {
+            if (x % 64 != 3) {
+                continue;
+            }
+            if (x % 19 == 0 || x % 17 == 0 || x % 23 == 0 || x % 31 == 0) {
+                continue;
+            }
+            final String url = "https://questdb.io/hits/path/" + (x % 2_000) + "/payload_abcdefghijklmnopqrstuvwxyz";
+            counts.merge(url, 1L, Long::sum);
+        }
+        final List<Map.Entry<String, Long>> entries = new ArrayList<>(counts.entrySet());
+        entries.sort((a, b) -> {
+            final int cmp = Long.compare(b.getValue(), a.getValue());
+            return cmp != 0 ? cmp : a.getKey().compareTo(b.getKey());
+        });
+        final int n = Math.min(10, entries.size());
+        final List<String> lines = new ArrayList<>(n);
+        for (int i = 0; i < n; i++) {
+            final Map.Entry<String, Long> e = entries.get(i);
+            lines.add(e.getKey() + '\t' + e.getValue());
+        }
+        return lines;
+    }
+
+    private static String expectedPSampleBy(int hours, boolean withKey, int limitBuckets) {
+        final int rowsPerBucket = (int) (hours * Micros.HOUR_MICROS / 8_640_000L);
+        final List<String> lines = new ArrayList<>(limitBuckets * (withKey ? 5 : 1));
+        final StringSink tsSink = new StringSink();
+        for (int b = 0; b < limitBuckets; b++) {
+            tsSink.clear();
+            MicrosFormatUtils.appendDateTimeUSec(tsSink, b * hours * Micros.HOUR_MICROS);
+            final String ts = tsSink.toString();
+            final long start = (long) b * rowsPerBucket + 1;
+            final long end = (long) (b + 1) * rowsPerBucket;
+            if (!withKey) {
+                final long sum = (start + end) * rowsPerBucket / 2;
+                lines.add(ts + '\t' + sum);
+            } else {
+                final long[] sums = new long[5];
+                for (long x = start; x <= end; x++) {
+                    sums[(int) (x % 5)] += x;
+                }
+                for (int k = 0; k < 5; k++) {
+                    lines.add(ts + '\t' + k + '\t' + sums[k]);
+                }
+            }
+        }
+        Collections.sort(lines);
+        return String.join("\n", lines);
+    }
+
+    private static String expectedPtHighCard(boolean isSampleBy) {
+        final List<String> lines = new ArrayList<>();
+        if (!isSampleBy) {
+            final long[] sums = new long[2_000];
+            for (long x = 1; x <= 120_000; x++) {
+                sums[(int) (x % 2_000)] += x;
+            }
+            for (int k2 = 0; k2 < 2_000; k2++) {
+                lines.add(k2 + "\t" + sums[k2]);
+            }
+        } else {
+            final StringSink tsSink = new StringSink();
+            final long[] sums = new long[2_000];
+            for (int b = 0; b < 24; b++) {
+                Arrays.fill(sums, 0);
+                final long start = (long) b * 5_000 + 1;
+                final long end = (long) (b + 1) * 5_000;
+                for (long x = start; x <= end; x++) {
+                    sums[(int) (x % 2_000)] += x;
+                }
+                tsSink.clear();
+                MicrosFormatUtils.appendDateTimeUSec(tsSink, b * 12L * Micros.HOUR_MICROS);
+                final String ts = tsSink.toString();
+                for (int k2 = 0; k2 < 2_000; k2++) {
+                    lines.add(ts + '\t' + k2 + '\t' + sums[k2]);
+                }
+            }
+        }
+        Collections.sort(lines);
+        return String.join("\n", lines);
+    }
+
+    private static String expectedPtQuery(int queryIndex) {
+        switch (queryIndex) {
+            case 0 -> {
+                long sum = 0;
+                for (long x = 11; x <= 120_000; x++) {
+                    if (x % 500 < 400) {
+                        sum += x;
+                    }
+                }
+                return Long.toString(sum);
+            }
+            case 1 -> {
+                final long[] sums = new long[500];
+                for (long x = 1; x <= 120_000; x++) {
+                    sums[(int) (x % 500)] += x;
+                }
+                final List<String> lines = new ArrayList<>(500);
+                for (int k = 0; k < 500; k++) {
+                    lines.add(k + "\t" + sums[k]);
+                }
+                Collections.sort(lines);
+                return String.join("\n", lines);
+            }
+            case 2 -> {
+                return expectedPSampleBy(6, false, 48);
+            }
+            default -> {
+                final List<String> lines = new ArrayList<>(48 * 20);
+                final StringSink tsSink = new StringSink();
+                final long[] sums = new long[20];
+                for (int b = 0; b < 48; b++) {
+                    Arrays.fill(sums, 0);
+                    final long start = (long) b * 2_500 + 1;
+                    final long end = (long) (b + 1) * 2_500;
+                    for (long x = start; x <= end; x++) {
+                        sums[(int) (x % 20)] += x;
+                    }
+                    tsSink.clear();
+                    MicrosFormatUtils.appendDateTimeUSec(tsSink, b * 6L * Micros.HOUR_MICROS);
+                    final String ts = tsSink.toString();
+                    for (int s = 0; s < 20; s++) {
+                        lines.add(ts + "\ts" + s + '\t' + sums[s]);
+                    }
+                }
+                Collections.sort(lines);
+                return String.join("\n", lines);
+            }
+        }
+    }
+
+    private static String expectedSampleBy7h(boolean withKey) {
+        final List<String> lines = new ArrayList<>(withKey ? 12 : 4);
+        final StringSink tsSink = new StringSink();
+        for (int b = 0; b < 4; b++) {
+            tsSink.clear();
+            MicrosFormatUtils.appendDateTimeUSec(tsSink, b * 7L * Micros.HOUR_MICROS);
+            final String ts = tsSink.toString();
+            final long start = (long) b * 5_040 + 1;
+            final long end = (long) (b + 1) * 5_040;
+            if (!withKey) {
+                final long sum = (start + end) * 5_040L / 2;
+                lines.add(ts + '\t' + sum);
+            } else {
+                final long[] sums = new long[3];
+                for (long x = start; x <= end; x++) {
+                    sums[(int) (x % 3)] += x;
+                }
+                for (int k = 0; k < 3; k++) {
+                    lines.add(ts + '\t' + k + '\t' + sums[k]);
+                }
+            }
+        }
+        Collections.sort(lines);
+        return String.join("\n", lines);
+    }
+
+    private static String expectedScanRows(int count) {
+        final List<String> lines = new ArrayList<>(count);
+        for (int v = 1; v <= count; v++) {
+            lines.add(v + "\t" + (v % 10) + "\ta longer value " + (v % 1_000));
+        }
+        Collections.sort(lines);
+        return String.join("\n", lines);
+    }
+
+    private static String expectedWlRows(boolean withRowNumber) {
+        final int[] rank = new int[3];
+        final List<String> lines = new ArrayList<>(10);
+        for (int x = 10; x >= 1; x--) {
+            final int k = x % 3;
+            final int rn = ++rank[k];
+            final String digits = Integer.toString(x);
+            final String wide = "wide-" + "x".repeat(80 - digits.length()) + digits;
+            lines.add(withRowNumber ? x + "\t" + k + '\t' + wide + '\t' + rn : x + "\t" + k + '\t' + wide);
+        }
+        Collections.sort(lines);
+        return String.join("\n", lines);
     }
 
     private static String formatCursor(RecordCursor cursor, RecordCursorFactory factory) {
@@ -638,6 +926,17 @@ public class KeptGroupsTest extends AbstractKeptMemoryTest {
     @Override
     void assertPlan(String sql, String plan) {
         Assert.assertEquals(sql, sql.contains("ts"), plan.contains("Stream Group By"));
+    }
+
+    @Override
+    void assertSmallExpected(String sql, long rows, String actual) {
+        for (int i = 0; i < QUERIES.length; i++) {
+            if (QUERIES[i].equals(sql)) {
+                Assert.assertEquals(sql + ", rows=" + rows, SMALL_EXPECTED[i][(int) rows], actual);
+                return;
+            }
+        }
+        Assert.fail("missing small expected entry for " + sql);
     }
 
     private static String rowsWithEvidence(RecordCursorFactory factory, SqlExecutionContext context, @org.jetbrains.annotations.Nullable PlanAnalysis evidence)

@@ -10,7 +10,7 @@ use parquet2::error::Error as Parquet2Error;
 use parquet2::metadata::{ColumnDescriptor, FileMetaData};
 use parquet2::read::{deserialize_metadata_projected, SharedFooterBytes};
 use parquet2::schema::types::{
-    PhysicalType, PrimitiveConvertedType, PrimitiveLogicalType, TimeUnit,
+    IntegerType, PhysicalType, PrimitiveConvertedType, PrimitiveLogicalType, TimeUnit,
 };
 use parquet2::schema::Repetition;
 use qdb_core::col_type::{ColumnType, ColumnTypeTag, QDB_TIMESTAMP_NS_COLUMN_TYPE_FLAG};
@@ -58,6 +58,8 @@ enum StatKind {
     Int16,
     Char,
     Int32,
+    UInt8,
+    UInt16,
     IPv4,
     Int64,
     DateInt32,
@@ -138,8 +140,24 @@ fn resolve_stat_kind(
             }
         }
         ColumnTypeTag::Int => {
-            if phys == PhysicalType::Int32 && !is_unsigned {
+            if phys != PhysicalType::Int32 {
+                None
+            } else if !is_unsigned {
                 Some(StatKind::Int32)
+            } else if matches!(
+                prim.logical_type,
+                Some(PrimitiveLogicalType::Integer(IntegerType::UInt8))
+            ) || (prim.logical_type.is_none()
+                && matches!(prim.converted_type, Some(PrimitiveConvertedType::Uint8)))
+            {
+                Some(StatKind::UInt8)
+            } else if matches!(
+                prim.logical_type,
+                Some(PrimitiveLogicalType::Integer(IntegerType::UInt16))
+            ) || (prim.logical_type.is_none()
+                && matches!(prim.converted_type, Some(PrimitiveConvertedType::Uint16)))
+            {
+                Some(StatKind::UInt16)
             } else {
                 None
             }
@@ -557,6 +575,8 @@ impl ParquetDecoder {
                 && matches!(
                     kind,
                     StatKind::Int32
+                        | StatKind::UInt8
+                        | StatKind::UInt16
                         | StatKind::IPv4
                         | StatKind::Int64
                         | StatKind::DecimalI64 { .. }
@@ -740,6 +760,35 @@ impl ParquetDecoder {
                         };
                         let (lo, hi) = (i32::from_le_bytes(min_arr), i32::from_le_bytes(max_arr));
                         if lo == i32::MIN || lo > hi {
+                            return false;
+                        }
+                        let (lo, hi) = (lo as i64, hi as i64);
+                        if !has_value {
+                            min_i64 = lo;
+                            max_i64 = hi;
+                            has_value = true;
+                        } else {
+                            if lo < min_i64 {
+                                min_i64 = lo;
+                            }
+                            if hi > max_i64 {
+                                max_i64 = hi;
+                            }
+                        }
+                    }
+                    StatKind::UInt8 | StatKind::UInt16 => {
+                        let (Ok(min_arr), Ok(max_arr)) =
+                            (<[u8; 4]>::try_from(min_b), <[u8; 4]>::try_from(max_b))
+                        else {
+                            return false;
+                        };
+                        let (lo, hi) = (u32::from_le_bytes(min_arr), u32::from_le_bytes(max_arr));
+                        let max_allowed = if matches!(kind, StatKind::UInt8) {
+                            u8::MAX as u32
+                        } else {
+                            u16::MAX as u32
+                        };
+                        if hi > max_allowed || lo > hi {
                             return false;
                         }
                         let (lo, hi) = (lo as i64, hi as i64);
@@ -4337,6 +4386,151 @@ mod tests {
                     flags: STAT_NEED_MIN,
                 }],
                 &mut out,
+            )
+            .unwrap());
+    }
+
+    #[test]
+    fn aggregate_column_stats_external_unsigned_ints_lossless_and_lossy() {
+        use crate::parquet_read::meta::{
+            ColumnStatsRequest, ColumnStatsResult, STAT_NEED_COUNT, STAT_NEED_MAX, STAT_NEED_MIN,
+        };
+        use arrow::array::{RecordBatch, UInt16Array, UInt32Array, UInt64Array, UInt8Array};
+        use arrow::datatypes::{DataType, Field, Schema};
+        use parquet::arrow::ArrowWriter;
+        use parquet::file::properties::{EnabledStatistics, WriterProperties};
+        use std::sync::Arc;
+
+        let tas = TestAllocatorState::new();
+        let allocator = tas.allocator();
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("u8_col", DataType::UInt8, true),
+            Field::new("u16_col", DataType::UInt16, true),
+            Field::new("u32_col", DataType::UInt32, true),
+            Field::new("u64_col", DataType::UInt64, true),
+        ]));
+        // 3 row groups: RG0 has low/mid values + NULL; RG1 is all NULL; RG2 has unsigned max (255, 65535).
+        let rg0 = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(UInt8Array::from(vec![
+                    Some(0u8),
+                    None,
+                    Some(127),
+                    Some(128),
+                ])),
+                Arc::new(UInt16Array::from(vec![
+                    Some(0u16),
+                    None,
+                    Some(32_767),
+                    Some(32_768),
+                ])),
+                Arc::new(UInt32Array::from(vec![
+                    Some(0u32),
+                    None,
+                    Some(10),
+                    Some(20),
+                ])),
+                Arc::new(UInt64Array::from(vec![
+                    Some(0u64),
+                    None,
+                    Some(10),
+                    Some(20),
+                ])),
+            ],
+        )
+        .unwrap();
+        let rg1 = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(UInt8Array::from(vec![None, None])),
+                Arc::new(UInt16Array::from(vec![None, None])),
+                Arc::new(UInt32Array::from(vec![None, None])),
+                Arc::new(UInt64Array::from(vec![None, None])),
+            ],
+        )
+        .unwrap();
+        let rg2 = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(UInt8Array::from(vec![Some(255u8), Some(42)])),
+                Arc::new(UInt16Array::from(vec![Some(65_535u16), Some(16_000)])),
+                Arc::new(UInt32Array::from(vec![Some(u32::MAX), Some(1)])),
+                Arc::new(UInt64Array::from(vec![Some(u64::MAX), Some(1)])),
+            ],
+        )
+        .unwrap();
+
+        let props = WriterProperties::builder()
+            .set_statistics_enabled(EnabledStatistics::Chunk)
+            .set_max_row_group_size(4)
+            .build();
+        let mut bytes = Vec::new();
+        {
+            let mut writer = ArrowWriter::try_new(&mut bytes, schema, Some(props)).unwrap();
+            writer.write(&rg0).unwrap();
+            writer.flush().unwrap();
+            writer.write(&rg1).unwrap();
+            writer.flush().unwrap();
+            writer.write(&rg2).unwrap();
+            writer.close().unwrap();
+        }
+
+        let len = bytes.len() as u64;
+        let mut cursor = Cursor::new(bytes);
+        let decoder = ParquetDecoder::read(allocator, &mut cursor, len).unwrap();
+        assert_eq!(decoder.row_group_count, 3);
+
+        let all_flags = STAT_NEED_COUNT | STAT_NEED_MIN | STAT_NEED_MAX;
+        let mut out = [ColumnStatsResult::default(); 2];
+        // UINT_8 and UINT_16 map losslessly to QuestDB INT: exact COUNT/MIN/MAX across multi-RG + all-NULL RG.
+        assert!(decoder
+            .aggregate_column_stats(
+                &[
+                    ColumnStatsRequest {
+                        col_idx: 0,
+                        qdb_col_type: ColumnType::new(ColumnTypeTag::Int, 0).code(),
+                        flags: all_flags,
+                    },
+                    ColumnStatsRequest {
+                        col_idx: 1,
+                        qdb_col_type: ColumnType::new(ColumnTypeTag::Int, 0).code(),
+                        flags: all_flags,
+                    },
+                ],
+                &mut out,
+            )
+            .unwrap());
+        assert_eq!(out[0].non_null_count, 5);
+        assert_eq!(out[0].min_bits, 0);
+        assert_eq!(out[0].max_bits, 255);
+        assert_eq!(out[0].has_value, 1);
+        assert_eq!(out[1].non_null_count, 5);
+        assert_eq!(out[1].min_bits, 0);
+        assert_eq!(out[1].max_bits, 65_535);
+        assert_eq!(out[1].has_value, 1);
+
+        // Lossy UINT_32 -> INT and UINT_64 -> LONG must still bail cleanly!
+        let mut single = [ColumnStatsResult::default(); 1];
+        assert!(!decoder
+            .aggregate_column_stats(
+                &[ColumnStatsRequest {
+                    col_idx: 2,
+                    qdb_col_type: ColumnType::new(ColumnTypeTag::Int, 0).code(),
+                    flags: all_flags,
+                }],
+                &mut single,
+            )
+            .unwrap());
+        assert!(!decoder
+            .aggregate_column_stats(
+                &[ColumnStatsRequest {
+                    col_idx: 3,
+                    qdb_col_type: ColumnType::new(ColumnTypeTag::Long, 0).code(),
+                    flags: all_flags,
+                }],
+                &mut single,
             )
             .unwrap());
     }

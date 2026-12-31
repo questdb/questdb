@@ -44,6 +44,9 @@ import io.questdb.griffin.engine.functions.test.TestLatchedCounterFunctionFactor
 import io.questdb.mp.WorkerPoolMode;
 import io.questdb.mp.continuation.FiberWaitCoordinator;
 import io.questdb.mp.continuation.TaskWait;
+import io.questdb.std.Decimals;
+import io.questdb.std.Numbers;
+import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
@@ -52,6 +55,7 @@ import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
+import java.util.Comparator;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -61,8 +65,8 @@ import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Rows of a sub-query that several places of a plan read: the drivers that compute them hand each batch to all readers
- * where each reader collects its rows and none waits for another, and store them otherwise. The LEGACY engine, which
- * computes the sub-query for each reader, gives the expected rows.
+ * where each reader collects its rows and none waits for another, and store them otherwise. Each query is verified
+ * against an unshared batch plan (with zero shared results/reads) and/or independently computed expected rows.
  */
 public class SharedResultTest extends AbstractCairoTest {
     private static final String GROUPS = "WITH g AS (SELECT k, x, sum(v) s FROM t GROUP BY k, x) ";
@@ -109,7 +113,8 @@ public class SharedResultTest extends AbstractCairoTest {
             {GROUPS + "SELECT d.w, sum(g.s) s FROM g JOIN d ON g.k = d.k AND d.w = 'none' GROUP BY d.w UNION ALL SELECT x::VARCHAR, max(s) FROM g GROUP BY x",
                     "handed out to 2 readers"},
             {GROUPS + "SELECT d.w, sum(g.s) s FROM g JOIN d ON g.k = d.k AND d.w = 'none' GROUP BY d.w"
-                    + " UNION ALL SELECT d.w, count(d.k) FROM g JOIN d e ON g.k = e.k AND e.w = 'none' RIGHT JOIN d ON g.k = d.k GROUP BY d.w", "handed out to 2 readers"},
+                    + " UNION ALL SELECT d.w, count(d.k) FROM g JOIN d e ON g.k = e.k AND e.w = 'none' RIGHT JOIN d ON g.k = d.k GROUP BY d.w",
+                    "handed out to 2 readers", "handed out to 2 readers"},
             // the rows that an ASOF JOIN looks up
             {TIMED + "SELECT count() c, sum(a.v) v, sum(b.s) s FROM t a ASOF JOIN ((SELECT * FROM g ORDER BY ts) TIMESTAMP(ts)) b UNION ALL SELECT x, max(s), count() FROM g GROUP BY x",
                     "handed out to 2 readers"},
@@ -145,9 +150,9 @@ public class SharedResultTest extends AbstractCairoTest {
     public void testAnalyzedRowsAreThoseOfEachReader() throws Exception {
         assertOnWorkers((engine, compiler, context) -> {
             createTables(engine, context, 6_000);
-            final String groups = rows(compiler, context, QueryEngine.LEGACY, "SELECT count() FROM (SELECT k, x FROM t GROUP BY k, x)").lines().toList().get(1);
+            final String groups = Long.toString(GroupModel.of(6_000, false).countPresent());
             for (String hint : new String[]{"", "/*+ parallel(1) */ "}) {
-                final String plan = rows(compiler, context, QueryEngine.BATCH, "EXPLAIN ANALYZE " + GROUPS + "SELECT " + hint
+                final String plan = batchRows(compiler, context, "EXPLAIN ANALYZE " + GROUPS + "SELECT " + hint
                         + "* FROM (SELECT x a, s b FROM g ORDER BY s, k, x) UNION ALL SELECT count(), min(s) FROM g");
                 for (String step : new String[]{"Shared Result #1", "Shared Read #1", "Sort "}) {
                     Assert.assertTrue(plan, plan.lines().filter(line -> line.contains(step)).allMatch(line -> line.replace(",", "").contains(" " + groups + " |")));
@@ -214,11 +219,11 @@ public class SharedResultTest extends AbstractCairoTest {
                     "SELECT /*+ parallel(%d) */ t.x, sum(t.v) s, z.r FROM t JOIN d ON t.k = d.k CROSS JOIN (SELECT sum(t.v / 7.0) r " + JOINED + ") z GROUP BY t.x, z.r ORDER BY t.x",
                     "SELECT /*+ parallel(%d) */ x, s FROM (SELECT t.x, sum(t.v) s " + JOINED + "GROUP BY t.x) WHERE s > (SELECT sum(t.v / 7.0) * 0.3 " + JOINED + ") ORDER BY x",
             }) {
-                final String expected = rows(compiler, context, QueryEngine.BATCH, sql.formatted(1));
+                final String expected = batchRows(compiler, context, sql.formatted(1));
                 Assert.assertTrue(expected.lines().count() > 2);
                 for (int workers = 2; workers <= 4; workers++) {
                     for (int run = 0; run < 3; run++) {
-                        TestUtils.assertEquals(expected, rows(compiler, context, QueryEngine.BATCH, sql.formatted(workers)));
+                        TestUtils.assertEquals(expected, batchRows(compiler, context, sql.formatted(workers)));
                     }
                 }
             }
@@ -229,19 +234,30 @@ public class SharedResultTest extends AbstractCairoTest {
     public void testFailureOfAReader() throws Exception {
         assertOnWorkers((engine, compiler, context) -> {
             createTables(engine, context, 6_000);
-            // the cast of $1 fails in a stage of one reader, in its GROUP BY, in the build that it waits for or in the shared rows
-            for (String sql : new String[]{
+            final GroupModel model = GroupModel.of(6_000, false);
+            final String expectedNonNullS = expectedFailureNonNullS(model);
+            final String[] sqls = {
                     GROUPS + "SELECT x a, sum(s) b FROM g GROUP BY x UNION ALL SELECT count(), min(s) FROM g WHERE (s::DOUBLE * $1)::DECIMAL(5,1) >= 0::DECIMAL(5,1)",
                     GROUPS + "SELECT count() a, min(s) b FROM g WHERE (s::DOUBLE * $1)::DECIMAL(5,1) >= 0::DECIMAL(5,1) UNION ALL SELECT x, sum(s) FROM g GROUP BY x",
                     GROUPS + "SELECT x a, max((s::DOUBLE * $1)::DECIMAL(5,1)) b FROM g GROUP BY x UNION ALL SELECT count(), 0::DECIMAL(5,1) FROM g WHERE s > 10",
                     GROUPS + "SELECT x a, sum(s) b FROM g GROUP BY x UNION ALL SELECT count(), min(g.s) FROM g JOIN d ON g.k = d.k AND (d.k::DOUBLE * $1)::DECIMAL(5,1) >= 0::DECIMAL(5,1)",
                     "SELECT x a, sum(s) b FROM (SELECT k, x, sum(v) s FROM t WHERE (v::DOUBLE * $1)::DECIMAL(5,1) >= 0::DECIMAL(5,1) GROUP BY k, x) GROUP BY x"
                             + " UNION ALL SELECT count(), min(s) FROM (SELECT k, x, sum(v) s FROM t WHERE (v::DOUBLE * $1)::DECIMAL(5,1) >= 0::DECIMAL(5,1) GROUP BY k, x)",
-            }) {
-                TestUtils.assertContains(sql, rows(compiler, context, QueryEngine.BATCH, "EXPLAIN " + sql), "handed out to 2 readers");
+            };
+            final String[] expecteds = {
+                    expectedNonNullS,
+                    expectedNonNullS,
+                    expectedFailureDecimalMax(model),
+                    expectedFailureJoinD(model),
+                    expectedNonNullS,
+            };
+            // the cast of $1 fails in a stage of one reader, in its GROUP BY, in the build that it waits for or in the shared rows
+            for (int i = 0; i < sqls.length; i++) {
+                final String sql = sqls[i];
+                final String expected = expecteds[i];
+                TestUtils.assertContains(sql, batchRows(compiler, context, "EXPLAIN " + sql), "handed out to 2 readers");
                 context.getBindVariableService().clear();
                 context.getBindVariableService().setDouble(0, 1);
-                final String expected = sorted(rows(compiler, context, QueryEngine.LEGACY, sql));
                 context.setQueryEngine(QueryEngine.BATCH);
                 try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
                     for (int run = 0; run < 3; run++) {
@@ -268,12 +284,12 @@ public class SharedResultTest extends AbstractCairoTest {
                     "SELECT count(), max(g.s) FROM g JOIN d ON g.k = d.k AND (d.k::DOUBLE * 1_000)::DECIMAL(5,1) >= 0::DECIMAL(5,1)",
             }) {
                 final String sql = GROUPS + "SELECT x a, sum(s) b FROM g GROUP BY x UNION ALL " + failing;
-                TestUtils.assertContains(sql, rows(compiler, context, QueryEngine.BATCH, "EXPLAIN " + sql), "handed out to 2 readers");
+                TestUtils.assertContains(sql, batchRows(compiler, context, "EXPLAIN " + sql), "handed out to 2 readers");
                 // 17 groups by x
                 for (int run = 0; run < 5; run++) {
-                    Assert.assertEquals(sql, 17 + 1, rows(compiler, context, QueryEngine.BATCH, sql + " LIMIT 17").lines().distinct().count());
+                    Assert.assertEquals(sql, 17 + 1, batchRows(compiler, context, sql + " LIMIT 17").lines().distinct().count());
                 }
-                final ImplicitCastException error = Assert.assertThrows(sql, ImplicitCastException.class, () -> rows(compiler, context, QueryEngine.BATCH, sql + " LIMIT 18"));
+                final ImplicitCastException error = Assert.assertThrows(sql, ImplicitCastException.class, () -> batchRows(compiler, context, sql + " LIMIT 18"));
                 TestUtils.assertContains(error.getFlyweightMessage(), "[DOUBLE -> DECIMAL(5,1)]");
             }
         });
@@ -287,7 +303,7 @@ public class SharedResultTest extends AbstractCairoTest {
             final String shared = "FROM t JOIN d ON t.x % 5 = d.w::LONG";
             final String sql = "SELECT t.x, sum(CASE WHEN test_latched_counter() THEN t.ts::LONG ELSE 0 END) s " + shared + " GROUP BY t.x"
                     + " UNION ALL SELECT max((CASE WHEN t.ts = '1970-01-01T00:01' THEN 1.0 ELSE 0.0 END * $1)::DECIMAL(5,1))::LONG, count() " + shared;
-            TestUtils.assertContains(rows(compiler, context, QueryEngine.BATCH, "EXPLAIN " + sql), "handed out to 2 readers");
+            TestUtils.assertContains(batchRows(compiler, context, "EXPLAIN " + sql), "handed out to 2 readers");
             // the first reader keeps the driver of the first frame, which holds the row that fails the second one, until the
             // driver of the next frame has handed its first batch to both, and that driver until the second reader failed
             final AtomicInteger firstFrameRows = new AtomicInteger();
@@ -333,7 +349,7 @@ public class SharedResultTest extends AbstractCairoTest {
                 hasFailed.set(new CountDownLatch(0));
                 context.getBindVariableService().clear();
                 context.getBindVariableService().setDouble(0, 1);
-                final String expected = sorted(rows(compiler, context, QueryEngine.LEGACY, sql));
+                final String expected = expectedFailureHandOff(6_000);
                 context.setQueryEngine(QueryEngine.BATCH);
                 try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
                     for (int run = 0; run < 3; run++) {
@@ -362,17 +378,17 @@ public class SharedResultTest extends AbstractCairoTest {
     public void testLimitWithoutRows() throws Exception {
         assertOnWorkers((engine, compiler, context) -> {
             createTables(engine, context, 6_000);
+            final GroupModel model = GroupModel.of(6_000, false);
             // the sort takes no row in an execution whose LIMIT keeps none
             final String sql = GROUPS + "SELECT * FROM (SELECT x a, s b FROM g ORDER BY s, k, x LIMIT $1) UNION ALL SELECT x, sum(s) FROM g GROUP BY x";
-            TestUtils.assertContains(sql, rows(compiler, context, QueryEngine.BATCH, "EXPLAIN " + sql), "handed out to 2 readers");
+            TestUtils.assertContains(sql, batchRows(compiler, context, "EXPLAIN " + sql), "handed out to 2 readers");
             try {
                 context.getBindVariableService().setLong(0, 3);
                 context.setQueryEngine(QueryEngine.BATCH);
                 try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
                     for (long limit : new long[]{3, 0, 5_000, 0, 1}) {
                         context.getBindVariableService().setLong(0, limit);
-                        final String expected = sorted(rows(compiler, context, QueryEngine.LEGACY, sql));
-                        context.setQueryEngine(QueryEngine.BATCH);
+                        final String expected = expectedLimitWithoutRows(model, limit);
                         Assert.assertEquals("LIMIT " + limit, expected, sorted(rows(factory, context)));
                     }
                 }
@@ -388,8 +404,8 @@ public class SharedResultTest extends AbstractCairoTest {
             createTables(engine, context, 60_000);
             engine.execute("CREATE TABLE wide AS (SELECT x k, (x % 17)::INT x, rpad(x::VARCHAR, 300, 'v')::VARCHAR v FROM long_sequence(60_000))", context);
             final String sql = "SELECT w.x, count_distinct(w.v) c FROM wide w JOIN d ON w.x = d.k GROUP BY w.x UNION ALL SELECT w.k, max(length(w.v)) FROM wide w JOIN d ON w.x = d.k GROUP BY w.k";
-            TestUtils.assertContains(sql, rows(compiler, context, QueryEngine.BATCH, "EXPLAIN " + sql), "handed out to 2 readers");
-            final String expected = sorted(rows(compiler, context, QueryEngine.LEGACY, sql));
+            TestUtils.assertContains(sql, batchRows(compiler, context, "EXPLAIN " + sql), "handed out to 2 readers");
+            final String expected = expectedMemoryLimit(60_000);
             context.setQueryEngine(QueryEngine.BATCH);
             try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
                 for (int run = 0; run < 2; run++) {
@@ -412,7 +428,7 @@ public class SharedResultTest extends AbstractCairoTest {
             createTables(engine, sqlExecutionContext, 3_000);
             final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
             try (SqlCompiler compiler = engine.getSqlCompiler()) {
-                assertQueries(compiler, sqlExecutionContext, "SELECT ");
+                assertQueries(compiler, sqlExecutionContext, "SELECT ", 3_000, false);
             } finally {
                 sqlExecutionContext.setQueryEngine(previousEngine);
             }
@@ -423,9 +439,9 @@ public class SharedResultTest extends AbstractCairoTest {
     public void testOneThread() throws Exception {
         assertOnWorkers((engine, compiler, context) -> {
             createTables(engine, context, 6_000);
-            assertQueries(compiler, context, "SELECT /*+ parallel(1) */ ");
+            assertQueries(compiler, context, "SELECT /*+ parallel(1) */ ", 6_000, false);
             // one thread finds the groups whole, so nothing merges parts of them
-            final String plan = rows(compiler, context, QueryEngine.BATCH, "EXPLAIN " + QUERIES[0][0].replaceFirst("SELECT ", "SELECT /*+ parallel(1) */ "));
+            final String plan = batchRows(compiler, context, "EXPLAIN " + QUERIES[0][0].replaceFirst("SELECT ", "SELECT /*+ parallel(1) */ "));
             Assert.assertFalse(plan, plan.contains("Partial") || plan.contains("merges"));
         });
     }
@@ -435,7 +451,7 @@ public class SharedResultTest extends AbstractCairoTest {
         assertOnWorkers((engine, compiler, context) -> {
             createTables(engine, context, 6_000);
             engine.execute("ALTER TABLE t CONVERT PARTITION TO PARQUET WHERE ts < '1970-01-04'", context);
-            assertQueries(compiler, context, "SELECT ");
+            assertQueries(compiler, context, "SELECT ", 6_000, false);
         });
     }
 
@@ -443,15 +459,21 @@ public class SharedResultTest extends AbstractCairoTest {
     public void testReadersThatEndTheirInput() throws Exception {
         assertOnWorkers((engine, compiler, context) -> {
             createTables(engine, context, 6_000);
-            for (String sql : new String[]{
+            final long[] expectedCounts = {
+                    GroupModel.of(6_000, false).countPresent(),
+                    countJoinedRows(6_000),
+            };
+            final String[] sqls = {
                     // one driver computes the groups and hands them out
                     GROUPS + "SELECT /*+ parallel(1) */ count() c FROM g UNION ALL SELECT count(x) FROM g",
                     // the drivers of a join read many morsels, and leave those that they are in once the readers have enough
                     "SELECT count(t.x) c " + JOINED + "UNION ALL SELECT count(t.ts) " + JOINED,
-            }) {
-                TestUtils.assertContains(rows(compiler, context, QueryEngine.BATCH, "EXPLAIN " + sql), "handed out to 2 readers");
-                final String expected = rows(compiler, context, QueryEngine.LEGACY, sql);
-                final long rowCount = Long.parseLong(expected.lines().toList().get(1));
+            };
+            for (int i = 0; i < sqls.length; i++) {
+                final String sql = sqls[i];
+                final long rowCount = expectedCounts[i];
+                final String expected = "c\n" + rowCount + "\n" + rowCount + "\n";
+                TestUtils.assertContains(batchRows(compiler, context, "EXPLAIN " + sql), "handed out to 2 readers");
                 context.setQueryEngine(QueryEngine.BATCH);
                 try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
                     for (int run = 0; run < 10; run++) {
@@ -512,8 +534,8 @@ public class SharedResultTest extends AbstractCairoTest {
                 }
             });
             try {
-                TestUtils.assertContains(rows(compiler, context, QueryEngine.BATCH, "EXPLAIN " + sql), "handed out to 2 readers");
-                final String expected = sorted(rows(compiler, context, QueryEngine.LEGACY, sql));
+                TestUtils.assertContains(batchRows(compiler, context, "EXPLAIN " + sql), "handed out to 2 readers");
+                final String expected = expectedPrepareNoMore(400);
                 context.setQueryEngine(QueryEngine.BATCH);
                 try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
                     builtRows.set(0);
@@ -585,11 +607,23 @@ public class SharedResultTest extends AbstractCairoTest {
                     {GROUPS + "SELECT x, max(s) m FROM g GROUP BY x UNION ALL SELECT x, min(s) FROM g GROUP BY x HAVING 1 = 0", "Empty Scan", "stored for 2 readers"},
             };
             try {
-                for (String[] query : queries) {
-                    final String plan = rows(compiler, context, QueryEngine.BATCH, "EXPLAIN " + query[0]);
+                for (int i = 0; i < queries.length; i++) {
+                    final String[] query = queries[i];
+                    final String plan = batchRows(compiler, context, "EXPLAIN " + query[0]);
                     TestUtils.assertContains(plan, query[1]);
                     TestUtils.assertContains(plan, " - rows: " + query[2] + '\n');
-                    assertMatchesLegacy(compiler, context, query[0]);
+                    if (i == 12) {
+                        assertBatchResult(compiler, context, query[0], expectedLateralLimit700());
+                    } else if (i == 13) {
+                        assertBatchResult(compiler, context, query[0], expectedLateralJoinWindow(6_000));
+                    } else {
+                        final String actual = assertMatchesUnshared(compiler, context, query[0]);
+                        if (i == 10) {
+                            Assert.assertEquals(query[0], expectedLongSeq5000(), actual);
+                        } else if (i == 18) {
+                            Assert.assertEquals(query[0], expectedLimitedDiv8(1_000), actual);
+                        }
+                    }
                 }
             } finally {
                 context.getBindVariableService().clear();
@@ -601,17 +635,24 @@ public class SharedResultTest extends AbstractCairoTest {
     public void testReaderWhoseConsumerNeedsNoRows() throws Exception {
         assertOnWorkers((engine, compiler, context) -> {
             createTables(engine, context, 6_000);
-            for (String sql : new String[]{
+            final GroupModel model = GroupModel.of(6_000, false);
+            final String[] sqls = {
                     // the other build of the join is empty, so nothing reads the groups
                     GROUPS + "SELECT a.x, a.s FROM (SELECT x, sum(s) s FROM g GROUP BY x) a JOIN (SELECT k::LONG k FROM d WHERE w = 'none') e ON a.x = e.k"
                             + " UNION ALL SELECT x, max(s) FROM g GROUP BY x",
                     // the client stops within the first branch
                     GROUPS + "SELECT x a, sum(s) b FROM g GROUP BY x UNION ALL SELECT k, count() FROM g GROUP BY k",
-            }) {
-                TestUtils.assertContains(sql, rows(compiler, context, QueryEngine.BATCH, "EXPLAIN " + sql), "handed out to 2 readers");
-                assertMatchesLegacy(compiler, context, sql);
+            };
+            final String[] expecteds = {
+                    expectedConsumerEmptyBuild(model),
+                    expectedConsumerUnionGroups(model),
+            };
+            for (int q = 0; q < sqls.length; q++) {
+                final String sql = sqls[q];
+                TestUtils.assertContains(sql, batchRows(compiler, context, "EXPLAIN " + sql), "handed out to 2 readers");
+                assertBatchResult(compiler, context, sql, expecteds[q]);
                 for (int limit : new int[]{1, 5}) {
-                    Assert.assertEquals(sql, limit + 1, rows(compiler, context, QueryEngine.BATCH, sql + " LIMIT " + limit).lines().count());
+                    Assert.assertEquals(sql, limit + 1, batchRows(compiler, context, sql + " LIMIT " + limit).lines().count());
                 }
                 try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
                     for (int read : new int[]{0, 1, 5}) {
@@ -646,7 +687,7 @@ public class SharedResultTest extends AbstractCairoTest {
         assertOnWorkers((engine, compiler, context) -> {
             createTables(engine, context, 700);
             engine.getBatchTestHooks().setSmallDataShared(false);
-            assertQueries(compiler, context, "SELECT ");
+            assertQueries(compiler, context, "SELECT ", 700, false);
         });
     }
 
@@ -658,7 +699,7 @@ public class SharedResultTest extends AbstractCairoTest {
         assertOnWorkers((engine, compiler, context) -> {
             createTables(engine, context, 3_000);
             for (String[] query : QUERIES) {
-                final String expected = sorted(rows(compiler, context, QueryEngine.LEGACY, query[0]));
+                final String expected = unsharedBatchRows(compiler, context, query[0]);
                 context.setQueryEngine(QueryEngine.BATCH);
                 try (RecordCursorFactory factory = compiler.compile(query[0], context).getRecordCursorFactory()) {
                     for (int run = 0; run < 4; run++) {
@@ -693,18 +734,44 @@ public class SharedResultTest extends AbstractCairoTest {
             // rows between those that are there
             engine.execute("INSERT INTO t SELECT k, v, y, x, o, dateadd('h', -5, ts) FROM t WHERE ts > '1970-01-02'", context);
             drainWalQueue(engine);
-            assertQueries(compiler, context, "SELECT ");
+            assertQueries(compiler, context, "SELECT ", 6_000, true);
         });
     }
 
-    private static void assertMatchesLegacy(SqlCompiler compiler, SqlExecutionContext context, String sql) throws SqlException {
-        final String expected = sorted(rows(compiler, context, QueryEngine.LEGACY, sql));
+    private static void appendSumByX(StringBuilder sb, GroupModel model) {
+        for (int xi = 0; xi < GroupModel.X_SLOTS; xi++) {
+            long sum = 0;
+            boolean isPresentX = false;
+            boolean hasV = false;
+            for (int ki = 0; ki < GroupModel.K_SLOTS; ki++) {
+                final int idx = ki * GroupModel.X_SLOTS + xi;
+                if (model.present[idx]) {
+                    isPresentX = true;
+                    if (model.hasV[idx]) {
+                        sum += model.sumV[idx];
+                        hasV = true;
+                    }
+                }
+            }
+            if (isPresentX) {
+                sb.append(xi).append('\t').append(hasV ? Long.toString(sum) : "null").append('\n');
+            }
+        }
+    }
+
+    private static void assertBatchResult(SqlCompiler compiler, SqlExecutionContext context, String sql, String expected) throws SqlException {
         context.setQueryEngine(QueryEngine.BATCH);
         try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
             for (int run = 0; run < 2; run++) {
                 Assert.assertEquals(sql, expected, sorted(rows(factory, context)));
             }
         }
+    }
+
+    private static String assertMatchesUnshared(SqlCompiler compiler, SqlExecutionContext context, String sql) throws SqlException {
+        final String expected = unsharedBatchRows(compiler, context, sql);
+        assertBatchResult(compiler, context, sql, expected);
+        return expected;
     }
 
     private static void assertOnWorkers(EngineTest test) throws Exception {
@@ -716,28 +783,54 @@ public class SharedResultTest extends AbstractCairoTest {
     private static void assertQueries(int rows) throws Exception {
         assertOnWorkers((engine, compiler, context) -> {
             createTables(engine, context, rows);
-            assertQueries(compiler, context, "SELECT ");
+            assertQueries(compiler, context, "SELECT ", rows, false);
         });
     }
 
     /**
-     * Asserts that the plan of each query, which starts with {@code select}, says how its readers get the rows, and that the
-     * rows equal LEGACY's.
+     * Asserts that the plan of each query, which starts with {@code select}, says how its readers get the rows, that
+     * the rows equal those of an unshared batch plan, and that representative queries match independently computed
+     * expected results.
      */
-    private static void assertQueries(SqlCompiler compiler, SqlExecutionContext context, String select) throws SqlException {
-        for (String[] query : QUERIES) {
+    private static void assertQueries(SqlCompiler compiler, SqlExecutionContext context, String select, int rows, boolean isWalWithO3) throws SqlException {
+        for (int q = 0; q < QUERIES.length; q++) {
+            final String[] query = QUERIES[q];
             // the hint belongs to the outermost SELECT
             final int main = query[0].startsWith("WITH") ? query[0].indexOf(") SELECT ") + 2 : 0;
             final String sql = query[0].substring(0, main) + select + query[0].substring(main + "SELECT ".length());
-            final String plan = rows(compiler, context, QueryEngine.BATCH, "EXPLAIN " + sql);
+            final String plan = batchRows(compiler, context, "EXPLAIN " + sql);
             final StringBuilder deliveries = new StringBuilder();
             for (int i = 1; i < query.length; i++) {
                 deliveries.append(query[i]).append('\n');
             }
             Assert.assertEquals(sql + '\n' + plan, deliveries.toString(), String.join("\n", plan.lines().filter(line -> line.contains(" rows: "))
                     .map(line -> line.substring(line.indexOf(" rows: ") + " rows: ".length())).sorted().toList()) + '\n');
-            assertMatchesLegacy(compiler, context, sql);
+            final String actual = assertMatchesUnshared(compiler, context, sql);
+            final String anchor = expectedAnchorQuery(q, rows, isWalWithO3);
+            if (anchor != null) {
+                Assert.assertEquals(sql, anchor, actual);
+            }
         }
+    }
+
+    private static String batchRows(SqlCompiler compiler, SqlExecutionContext context, String sql) throws SqlException {
+        context.setQueryEngine(QueryEngine.BATCH);
+        final StringSink rows = new StringSink();
+        TestUtils.printSql(compiler, context, sql, rows);
+        return rows.toString();
+    }
+
+    private static long countJoinedRows(int rows) {
+        long count = 0;
+        for (int i = 1; i <= rows; i++) {
+            if (i % 11 == 0) {
+                // QuestDB INT equi-join matches NULL = NULL against the 10 NULL rows in d (50, 100, ..., 500).
+                count += 10;
+            } else if (matchesD((int) ((i * 7_919L) % 809))) {
+                count++;
+            }
+        }
+        return count;
     }
 
     private static void createTables(CairoEngine engine, SqlExecutionContext context, int rows) throws SqlException {
@@ -754,11 +847,489 @@ public class SharedResultTest extends AbstractCairoTest {
         engine.execute("CREATE TABLE d AS (SELECT CASE WHEN x % 50 = 0 THEN NULL ELSE x::INT END k, (x % 3)::VARCHAR w FROM long_sequence(500))", context);
     }
 
-    private static String rows(SqlCompiler compiler, SqlExecutionContext context, QueryEngine queryEngine, String sql) throws SqlException {
-        context.setQueryEngine(queryEngine);
-        final StringSink rows = new StringSink();
-        TestUtils.printSql(compiler, context, sql, rows);
-        return rows.toString();
+    private static String expectedAnchorQuery(int queryIndex, int rows, boolean isWalWithO3) {
+        return switch (queryIndex) {
+            case 0 -> expectedJoinedHaving(rows, isWalWithO3, false);
+            case 1 -> expectedJoinedHaving(rows, isWalWithO3, true);
+            case 5 -> expectedThreeReadersGroups(GroupModel.of(rows, isWalWithO3));
+            case 19 -> expectedMaxGroupRows(GroupModel.of(rows, isWalWithO3));
+            default -> null;
+        };
+    }
+
+    private static String expectedConsumerEmptyBuild(GroupModel model) {
+        final long[] maxByX = new long[GroupModel.X_SLOTS];
+        final boolean[] hasByX = new boolean[GroupModel.X_SLOTS];
+        for (int ki = 0; ki < GroupModel.K_SLOTS; ki++) {
+            for (int xi = 0; xi < GroupModel.X_SLOTS; xi++) {
+                final int idx = ki * GroupModel.X_SLOTS + xi;
+                if (model.hasV[idx]) {
+                    if (!hasByX[xi] || model.sumV[idx] > maxByX[xi]) {
+                        maxByX[xi] = model.sumV[idx];
+                        hasByX[xi] = true;
+                    }
+                }
+            }
+        }
+        final StringBuilder sb = new StringBuilder("x\ts\n");
+        for (int xi = 0; xi < GroupModel.X_SLOTS; xi++) {
+            if (hasByX[xi]) {
+                sb.append(xi).append('\t').append(maxByX[xi]).append('\n');
+            }
+        }
+        return sorted(sb.toString());
+    }
+
+    private static String expectedConsumerUnionGroups(GroupModel model) {
+        final StringBuilder sb = new StringBuilder("a\tb\n");
+        appendSumByX(sb, model);
+        for (int ki = 0; ki < GroupModel.K_SLOTS; ki++) {
+            long cnt = 0;
+            for (int xi = 0; xi < GroupModel.X_SLOTS; xi++) {
+                if (model.present[ki * GroupModel.X_SLOTS + xi]) {
+                    cnt++;
+                }
+            }
+            if (cnt > 0) {
+                if (ki == GroupModel.NULL_K_INDEX) {
+                    sb.append("null");
+                } else {
+                    sb.append(ki);
+                }
+                sb.append('\t').append(cnt).append('\n');
+            }
+        }
+        return sorted(sb.toString());
+    }
+
+    private static String expectedFailureDecimalMax(GroupModel model) {
+        final long[] maxByX = new long[GroupModel.X_SLOTS];
+        final boolean[] hasByX = new boolean[GroupModel.X_SLOTS];
+        long gt10Count = 0;
+        for (int ki = 0; ki < GroupModel.K_SLOTS; ki++) {
+            for (int xi = 0; xi < GroupModel.X_SLOTS; xi++) {
+                final int idx = ki * GroupModel.X_SLOTS + xi;
+                if (model.hasV[idx]) {
+                    if (!hasByX[xi] || model.sumV[idx] > maxByX[xi]) {
+                        maxByX[xi] = model.sumV[idx];
+                        hasByX[xi] = true;
+                    }
+                    if (model.sumV[idx] > 10) {
+                        gt10Count++;
+                    }
+                }
+            }
+        }
+        final StringSink sink = new StringSink();
+        sink.put("a\tb\n");
+        for (int xi = 0; xi < GroupModel.X_SLOTS; xi++) {
+            if (hasByX[xi]) {
+                sink.put(xi).put('\t');
+                Decimals.append(maxByX[xi] * 10L, 5, 1, sink);
+                sink.put('\n');
+            }
+        }
+        sink.put(gt10Count).put('\t');
+        Decimals.append(0L, 5, 1, sink);
+        sink.put('\n');
+        return sorted(sink.toString());
+    }
+
+    private static String expectedFailureHandOff(int rows) {
+        // d.w::LONG is j % 3 for j = 1..500: 166 zeros, 167 ones, 167 twos
+        final int[] dCounts = {166, 167, 167, 0, 0};
+        final long[] sumTsByX = new long[GroupModel.X_SLOTS];
+        final boolean[] hasX = new boolean[GroupModel.X_SLOTS];
+        long totalJoinRows = 0;
+        for (int i = 1; i <= rows; i++) {
+            final int x = i % GroupModel.X_SLOTS;
+            final int m = dCounts[x % 5];
+            if (m > 0) {
+                hasX[x] = true;
+                sumTsByX[x] += (long) m * (i * 60_000_000L);
+                totalJoinRows += m;
+            }
+        }
+        final StringBuilder sb = new StringBuilder("x\ts\n");
+        for (int x = 0; x < GroupModel.X_SLOTS; x++) {
+            if (hasX[x]) {
+                sb.append(x).append('\t').append(sumTsByX[x]).append('\n');
+            }
+        }
+        sb.append("1\t").append(totalJoinRows).append('\n');
+        return sorted(sb.toString());
+    }
+
+    private static String expectedFailureJoinD(GroupModel model) {
+        final StringBuilder sb = new StringBuilder("a\tb\n");
+        appendSumByX(sb, model);
+        long joinCount = 0;
+        long minS = Long.MAX_VALUE;
+        boolean hasMin = false;
+        for (int ki = 0; ki < GroupModel.NULL_K_INDEX; ki++) {
+            if (!matchesD(ki)) {
+                continue;
+            }
+            for (int xi = 0; xi < GroupModel.X_SLOTS; xi++) {
+                final int idx = ki * GroupModel.X_SLOTS + xi;
+                if (model.present[idx]) {
+                    joinCount++;
+                    if (model.hasV[idx]) {
+                        if (!hasMin || model.sumV[idx] < minS) {
+                            minS = model.sumV[idx];
+                            hasMin = true;
+                        }
+                    }
+                }
+            }
+        }
+        sb.append(joinCount).append('\t').append(hasMin ? Long.toString(minS) : "null").append('\n');
+        return sorted(sb.toString());
+    }
+
+    private static String expectedFailureNonNullS(GroupModel model) {
+        final StringBuilder sb = new StringBuilder("a\tb\n");
+        appendSumByX(sb, model);
+        long nonNullCount = 0;
+        long minS = Long.MAX_VALUE;
+        boolean hasMin = false;
+        for (int idx = 0; idx < model.present.length; idx++) {
+            if (model.hasV[idx]) {
+                nonNullCount++;
+                if (!hasMin || model.sumV[idx] < minS) {
+                    minS = model.sumV[idx];
+                    hasMin = true;
+                }
+            }
+        }
+        sb.append(nonNullCount).append('\t').append(hasMin ? Long.toString(minS) : "null").append('\n');
+        return sorted(sb.toString());
+    }
+
+    private static String expectedJoinedHaving(int rows, boolean isWalWithO3, boolean isDiv8) {
+        final long[] sumByX = new long[GroupModel.X_SLOTS];
+        final boolean[] hasByX = new boolean[GroupModel.X_SLOTS];
+        long totalSum = 0;
+        boolean hasTotal = false;
+        for (int i = 1; i <= rows; i++) {
+            final int joinMult;
+            if (i % 11 == 0) {
+                // QuestDB INT equi-join matches NULL = NULL against the 10 NULL rows in d.
+                joinMult = 10;
+            } else {
+                final int k = (int) ((i * 7_919L) % 809);
+                if (!matchesD(k)) {
+                    continue;
+                }
+                joinMult = 1;
+            }
+            if (i % 13 != 0) {
+                final int mult = isWalWithO3 && i > 1_440 ? 2 : 1;
+                final long contrib = (long) mult * joinMult * (i % 101L);
+                final int x = i % GroupModel.X_SLOTS;
+                sumByX[x] += contrib;
+                hasByX[x] = true;
+                totalSum += contrib;
+                hasTotal = true;
+            }
+        }
+        final StringSink sink = new StringSink();
+        sink.put("x\ts\n");
+        if (hasTotal) {
+            if (isDiv8) {
+                final double threshold = (totalSum / 8.0) * 0.05;
+                for (int x = 0; x < GroupModel.X_SLOTS; x++) {
+                    if (hasByX[x]) {
+                        final double val = sumByX[x] / 8.0;
+                        if (val > threshold) {
+                            sink.put(x).put('\t').put(val).put('\n');
+                        }
+                    }
+                }
+            } else {
+                final double threshold = totalSum * 0.05;
+                for (int x = 0; x < GroupModel.X_SLOTS; x++) {
+                    if (hasByX[x] && sumByX[x] > threshold) {
+                        sink.put(x).put('\t').put(sumByX[x]).put('\n');
+                    }
+                }
+            }
+        }
+        return sorted(sink.toString());
+    }
+
+    private static String expectedLateralJoinWindow(int rows) {
+        final StringBuilder sb = new StringBuilder("x\tn\tr\n");
+        long rowNum = 0;
+        for (int i = 1; i <= rows; i++) {
+            final int joinMult;
+            if (i % 11 == 0) {
+                joinMult = 10;
+            } else {
+                final int k = (int) ((i * 7_919L) % 809);
+                if (!matchesD(k)) {
+                    continue;
+                }
+                joinMult = 1;
+            }
+            final long x = i % GroupModel.X_SLOTS;
+            final long n = Math.max(0L, x - 1);
+            for (int m = 0; m < joinMult; m++) {
+                rowNum++;
+                sb.append(x).append('\t').append(n).append('\t').append(rowNum).append('\n');
+            }
+        }
+        return sorted(sb.toString());
+    }
+
+    private static String expectedLateralLimit700() {
+        final StringBuilder sb = new StringBuilder("x\tv\tn\n");
+        for (int i = 1; i <= 700; i++) {
+            final long x = i % GroupModel.X_SLOTS;
+            final long n = Math.max(0L, x - 1);
+            sb.append(x).append('\t');
+            if (i % 13 == 0) {
+                sb.append("null");
+            } else {
+                sb.append(i % 101L);
+            }
+            sb.append('\t').append(n).append('\n');
+        }
+        return sorted(sb.toString());
+    }
+
+    private static String expectedLimitWithoutRows(GroupModel model, long limit) {
+        final ObjList<GroupRow> ordered = new ObjList<>();
+        for (int ki = 0; ki < GroupModel.K_SLOTS; ki++) {
+            final int k = ki == GroupModel.NULL_K_INDEX ? Numbers.INT_NULL : ki;
+            for (int xi = 0; xi < GroupModel.X_SLOTS; xi++) {
+                final int idx = ki * GroupModel.X_SLOTS + xi;
+                if (model.present[idx]) {
+                    final long s = model.hasV[idx] ? model.sumV[idx] : Numbers.LONG_NULL;
+                    ordered.add(new GroupRow(k, xi, s));
+                }
+            }
+        }
+        ordered.sort(Comparator.comparingLong(GroupRow::s).thenComparingInt(GroupRow::k).thenComparingLong(GroupRow::x));
+        final StringBuilder sb = new StringBuilder("a\tb\n");
+        final int take = (int) Math.min(limit, ordered.size());
+        for (int i = 0; i < take; i++) {
+            final GroupRow row = ordered.getQuick(i);
+            sb.append(row.x()).append('\t').append(row.s() == Numbers.LONG_NULL ? "null" : Long.toString(row.s())).append('\n');
+        }
+        appendSumByX(sb, model);
+        return sorted(sb.toString());
+    }
+
+    private static String expectedLimitedDiv8(int limit) {
+        long sumV = 0;
+        boolean hasV = false;
+        for (int i = 1; i <= limit; i++) {
+            if (i % 13 == 0) {
+                continue;
+            }
+            if (i % 11 == 0) {
+                sumV += 10L * (i % 101L);
+                hasV = true;
+            } else if (matchesD((int) ((i * 7_919L) % 809))) {
+                sumV += i % 101L;
+                hasV = true;
+            }
+        }
+        final StringSink sink = new StringSink();
+        sink.put("c\ts\n");
+        if (hasV) {
+            final double s = sumV / 8.0;
+            sink.put("1\t").put(s).put('\n');
+            sink.put("2\t").put(s).put('\n');
+        } else {
+            sink.put("1\tnull\n2\tnull\n");
+        }
+        return sorted(sink.toString());
+    }
+
+    private static String expectedLongSeq5000() {
+        final long[] sumByK = new long[1_000];
+        for (int x = 1; x <= 5_000; x++) {
+            sumByK[x % 1_000] += x;
+        }
+        final long[] maxByRem = new long[7];
+        long minS = Long.MAX_VALUE;
+        for (int k = 0; k < 1_000; k++) {
+            final long s = sumByK[k];
+            if (s > maxByRem[k % 7]) {
+                maxByRem[k % 7] = s;
+            }
+            if (s < minS) {
+                minS = s;
+            }
+        }
+        final StringBuilder sb = new StringBuilder("a\tm\n");
+        for (int rem = 0; rem < 7; rem++) {
+            sb.append(rem).append('\t').append(maxByRem[rem]).append('\n');
+        }
+        sb.append("1000\t").append(minS).append('\n');
+        return sorted(sb.toString());
+    }
+
+    private static String expectedMaxGroupRows(GroupModel model) {
+        long maxS = Long.MIN_VALUE;
+        boolean hasMax = false;
+        for (int idx = 0; idx < model.hasV.length; idx++) {
+            if (model.hasV[idx] && (!hasMax || model.sumV[idx] > maxS)) {
+                maxS = model.sumV[idx];
+                hasMax = true;
+            }
+        }
+        final StringBuilder sb = new StringBuilder("k\tx\ts\n");
+        if (hasMax) {
+            for (int ki = 0; ki < GroupModel.K_SLOTS; ki++) {
+                for (int xi = 0; xi < GroupModel.X_SLOTS; xi++) {
+                    final int idx = ki * GroupModel.X_SLOTS + xi;
+                    if (model.hasV[idx] && model.sumV[idx] == maxS) {
+                        sb.append(ki == GroupModel.NULL_K_INDEX ? "null" : Integer.toString(ki))
+                                .append('\t').append(xi).append('\t').append(maxS).append('\n');
+                    }
+                }
+            }
+        }
+        return sorted(sb.toString());
+    }
+
+    private static String expectedMemoryLimit(int rows) {
+        final long[] countByX = new long[GroupModel.X_SLOTS];
+        final StringBuilder sb = new StringBuilder("x\tc\n");
+        for (int i = 1; i <= rows; i++) {
+            final int x = i % GroupModel.X_SLOTS;
+            if (x != 0) {
+                countByX[x]++;
+                sb.append(i).append("\t300\n");
+            }
+        }
+        for (int x = 1; x < GroupModel.X_SLOTS; x++) {
+            sb.append(x).append('\t').append(countByX[x]).append('\n');
+        }
+        return sorted(sb.toString());
+    }
+
+    private static String expectedPrepareNoMore(int rows) {
+        final long[] sumByW = new long[3];
+        final boolean[] presentW = new boolean[3];
+        final boolean[] hasVW = new boolean[3];
+        final long[] maxByX = new long[GroupModel.X_SLOTS];
+        final boolean[] presentX = new boolean[GroupModel.X_SLOTS];
+        final boolean[] hasVX = new boolean[GroupModel.X_SLOTS];
+        // The 10 NULL rows in d (50, 100, ..., 500) have w = j % 3 counts: w=0 -> 3, w=1 -> 3, w=2 -> 4.
+        final int[] dNullByW = {3, 3, 4};
+        for (int i = 1; i <= rows; i++) {
+            final int x = i % GroupModel.X_SLOTS;
+            if (i % 11 == 0) {
+                presentX[x] = true;
+                for (int w = 0; w < 3; w++) {
+                    presentW[w] = true;
+                    if (i % 13 != 0) {
+                        sumByW[w] += (long) dNullByW[w] * (i % 101L);
+                        hasVW[w] = true;
+                    }
+                }
+                if (i % 13 != 0) {
+                    final long v = i % 101L;
+                    if (!hasVX[x] || v > maxByX[x]) {
+                        maxByX[x] = v;
+                        hasVX[x] = true;
+                    }
+                }
+                continue;
+            }
+            final int k = (int) ((i * 7_919L) % 809);
+            if (!matchesD(k)) {
+                continue;
+            }
+            final int w = k % 3;
+            presentW[w] = true;
+            presentX[x] = true;
+            if (i % 13 != 0) {
+                final long v = i % 101L;
+                sumByW[w] += v;
+                hasVW[w] = true;
+                if (!hasVX[x] || v > maxByX[x]) {
+                    maxByX[x] = v;
+                    hasVX[x] = true;
+                }
+            }
+        }
+        final StringBuilder sb = new StringBuilder("w\ts\n");
+        for (int w = 0; w < 3; w++) {
+            if (presentW[w]) {
+                sb.append(w).append('\t').append(hasVW[w] ? Long.toString(sumByW[w]) : "null").append('\n');
+            }
+        }
+        for (int x = 0; x < GroupModel.X_SLOTS; x++) {
+            if (presentX[x]) {
+                sb.append(x).append('\t').append(hasVX[x] ? Long.toString(maxByX[x]) : "null").append('\n');
+            }
+        }
+        return sorted(sb.toString());
+    }
+
+    private static String expectedThreeReadersGroups(GroupModel model) {
+        final StringBuilder sb = new StringBuilder("a\tb\n");
+        // Reader 1: SELECT x a, sum(s) b FROM g WHERE s > 50 GROUP BY x
+        for (int xi = 0; xi < GroupModel.X_SLOTS; xi++) {
+            long sum = 0;
+            boolean hasMatch = false;
+            for (int ki = 0; ki < GroupModel.K_SLOTS; ki++) {
+                final int idx = ki * GroupModel.X_SLOTS + xi;
+                if (model.hasV[idx] && model.sumV[idx] > 50) {
+                    sum += model.sumV[idx];
+                    hasMatch = true;
+                }
+            }
+            if (hasMatch) {
+                sb.append(xi).append('\t').append(sum).append('\n');
+            }
+        }
+        // Reader 2: SELECT k % 7, max(s * 2) FROM g GROUP BY 1 (bucket 7 represents NULL k)
+        final boolean[] presentRem = new boolean[8];
+        final boolean[] hasVRem = new boolean[8];
+        final long[] maxRem = new long[8];
+        long totalGroups = 0;
+        long minS = Long.MAX_VALUE;
+        boolean hasMin = false;
+        for (int ki = 0; ki < GroupModel.K_SLOTS; ki++) {
+            final int rem = ki == GroupModel.NULL_K_INDEX ? 7 : ki % 7;
+            for (int xi = 0; xi < GroupModel.X_SLOTS; xi++) {
+                final int idx = ki * GroupModel.X_SLOTS + xi;
+                if (model.present[idx]) {
+                    totalGroups++;
+                    presentRem[rem] = true;
+                    if (model.hasV[idx]) {
+                        final long doubled = model.sumV[idx] * 2L;
+                        if (!hasVRem[rem] || doubled > maxRem[rem]) {
+                            maxRem[rem] = doubled;
+                            hasVRem[rem] = true;
+                        }
+                        if (!hasMin || model.sumV[idx] < minS) {
+                            minS = model.sumV[idx];
+                            hasMin = true;
+                        }
+                    }
+                }
+            }
+        }
+        for (int rem = 0; rem < 8; rem++) {
+            if (presentRem[rem]) {
+                sb.append(rem == 7 ? "null" : Integer.toString(rem)).append('\t')
+                        .append(hasVRem[rem] ? Long.toString(maxRem[rem]) : "null").append('\n');
+            }
+        }
+        // Reader 3: SELECT count(), min(s) FROM g
+        sb.append(totalGroups).append('\t').append(hasMin ? Long.toString(minS) : "null").append('\n');
+        return sorted(sb.toString());
+    }
+
+    private static boolean matchesD(int k) {
+        return k >= 1 && k <= 500 && k % 50 != 0;
     }
 
     private static String rows(RecordCursorFactory factory, SqlExecutionContext context) throws SqlException {
@@ -773,9 +1344,86 @@ public class SharedResultTest extends AbstractCairoTest {
         return String.join("\n", rows.lines().sorted().toList());
     }
 
+    private static String unsharedBatchRows(SqlCompiler compiler, SqlExecutionContext context, String sql) throws SqlException {
+        final String unshared = unsharedSql(sql);
+        final String unsharedPlan = batchRows(compiler, context, "EXPLAIN " + unshared);
+        Assert.assertFalse(unshared + '\n' + unsharedPlan, unsharedPlan.contains("Shared Result") || unsharedPlan.contains("Shared Read"));
+        return sorted(batchRows(compiler, context, unshared));
+    }
+
+    private static String unsharedSql(String sql) {
+        if (sql.contains(GROUPS)) {
+            String unshared = sql.replace(GROUPS, "WITH g AS (SELECT k, x, sum(v) s FROM t WHERE rnd_double() < 2 GROUP BY k, x) ");
+            if (unshared.contains("FROM g JOIN d ON g.k = d.k AND d.w = 'none'") && unshared.contains("AND e.w = 'none'")) {
+                unshared = unshared.replace(
+                        "FROM g JOIN d ON g.k = d.k AND d.w = 'none'",
+                        "FROM g JOIN (SELECT * FROM d WHERE rnd_double() < 2) d ON g.k = d.k AND d.w = 'none'"
+                );
+            }
+            return unshared;
+        }
+        if (sql.contains(TIMED)) {
+            return sql.replace(TIMED, "WITH g AS (SELECT k, x, sum(v) s, max(ts) ts FROM t WHERE rnd_double() < 2 GROUP BY k, x) ");
+        }
+        if (sql.contains(LIMITED_JOIN)) {
+            return sql.replace(LIMITED_JOIN, "WITH g AS (SELECT a.x, d.w, sum(a.v) s FROM (SELECT * FROM t WHERE rnd_double() < 2 LIMIT 1_000) a JOIN d ON a.k = d.k GROUP BY a.x, d.w) ");
+        }
+        if (sql.contains(JOINED)) {
+            return sql.replace(JOINED, "FROM (SELECT * FROM t WHERE rnd_double() < 2) t JOIN d ON t.k = d.k ");
+        }
+        if (sql.contains("FROM t FULL JOIN d ")) {
+            return sql.replace("FROM t FULL JOIN d ", "FROM (SELECT * FROM t WHERE rnd_double() < 2) t FULL JOIN d ");
+        }
+        if (sql.contains("FROM long_sequence(5_000)")) {
+            return sql.replace("FROM long_sequence(5_000)", "FROM long_sequence(5_000) WHERE rnd_double() < 2");
+        }
+        if (sql.contains("SELECT * FROM t LIMIT ")) {
+            return sql.replace("SELECT * FROM t LIMIT ", "SELECT * FROM t WHERE rnd_double() < 2 LIMIT ");
+        }
+        throw new AssertionError("No unshared rewrite rule for: " + sql);
+    }
+
     @FunctionalInterface
     private interface EngineTest {
         void run(CairoEngine engine, SqlCompiler compiler, SqlExecutionContext context) throws Exception;
+    }
+
+    private record GroupRow(int k, long x, long s) {
+    }
+
+    private static final class GroupModel {
+        private static final int K_SLOTS = 810;
+        private static final int NULL_K_INDEX = 809;
+        private static final int X_SLOTS = 17;
+        final boolean[] hasV = new boolean[K_SLOTS * X_SLOTS];
+        final boolean[] present = new boolean[K_SLOTS * X_SLOTS];
+        final long[] sumV = new long[K_SLOTS * X_SLOTS];
+
+        static GroupModel of(int rows, boolean isWalWithO3) {
+            final GroupModel model = new GroupModel();
+            for (int i = 1; i <= rows; i++) {
+                final int mult = isWalWithO3 && i > 1_440 ? 2 : 1;
+                final int ki = i % 11 == 0 ? NULL_K_INDEX : (int) ((i * 7_919L) % 809);
+                final int xi = i % X_SLOTS;
+                final int idx = ki * X_SLOTS + xi;
+                model.present[idx] = true;
+                if (i % 13 != 0) {
+                    model.hasV[idx] = true;
+                    model.sumV[idx] += (long) mult * (i % 101L);
+                }
+            }
+            return model;
+        }
+
+        long countPresent() {
+            long count = 0;
+            for (boolean isPresent : present) {
+                if (isPresent) {
+                    count++;
+                }
+            }
+            return count;
+        }
     }
 
     /**

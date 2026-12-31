@@ -31,7 +31,7 @@
 //! encoding override in `ParquetEncodingConfig`.
 
 use std::cell::RefCell;
-use std::simd::cmp::{SimdOrd, SimdPartialEq};
+use std::simd::cmp::SimdPartialEq;
 use std::simd::num::SimdInt;
 use std::simd::Simd;
 
@@ -54,8 +54,10 @@ pub const ADAPTIVE_DELTA_MIN_ROWS: usize = 128;
 /// Minimum logical row count for adaptive `BYTE_STREAM_SPLIT`.
 pub const ADAPTIVE_BSS_MIN_ROWS: usize = 256;
 
-/// Parquet `DELTA_BINARY_PACKED` block size in non-null values.
+/// Parquet `DELTA_BINARY_PACKED` block size in non-null values (4 mini-blocks x 32 values).
 const DELTA_BLOCK_VALUES: usize = 128;
+const DELTA_MINI_BLOCKS: usize = 4;
+const DELTA_MINI_BLOCK_VALUES: usize = DELTA_BLOCK_VALUES / DELTA_MINI_BLOCKS;
 
 /// Number of evenly-spaced sample windows across the row group for the delta probe.
 const DELTA_PROBE_WINDOWS: usize = 8;
@@ -69,8 +71,8 @@ const DELTA_MIN_WINDOW_DELTAS: usize = 16;
 /// Minimum total non-null deltas across all sampled windows before enabling `DELTA_BINARY_PACKED`.
 const DELTA_MIN_TOTAL_DELTAS: usize = 32;
 
-/// Approximate per-block header overhead in bits (zigzag `min_delta` varint + 1 bit-width byte).
-const DELTA_BLOCK_HEADER_BITS: usize = 32;
+/// Approximate per-block header overhead in bits (zigzag `min_delta` varint + 4 bit-width bytes).
+const DELTA_BLOCK_HEADER_BITS: usize = 64;
 
 /// Maximum average bit-width for general `Int64` (`Long` / `GeoLong`) `DELTA_BINARY_PACKED`
 /// (requires >= 50% raw byte savings over 64-bit `PLAIN` before paying delta bit-unpacking).
@@ -78,10 +80,10 @@ const DELTA_MAX_AVG_BITS_I64: usize = 32;
 
 /// Maximum average bit-width for temporal `Int64` (`Timestamp` / `Date`) `DELTA_BINARY_PACKED`.
 /// Microsecond timestamps correlated with the designated timestamp (e.g., timezone-shifted local
-/// event times +/-12h -> ~37-38 bit deltas, or client clock skew -> ~36-41 bit deltas) exceed 32
-/// bits because 1 hour is already 3.6e9 us (~32 bits), yet still save 31-44% raw bytes with
-/// SIMD-decoded `DELTA_BINARY_PACKED`, while random 64-bit values stay around 63-64 bits.
-const DELTA_MAX_AVG_BITS_TEMPORAL_I64: usize = 44;
+/// timestamps +/-12h or device/client clocks with occasional dirty outliers) stay well below
+/// 48 bits (>= 25% guaranteed raw byte savings over 64-bit `PLAIN`), whereas random 64-bit values
+/// average 63-64 bits.
+const DELTA_MAX_AVG_BITS_TEMPORAL_I64: usize = 48;
 
 /// Number of contiguous sample windows for the floating-point `BYTE_STREAM_SPLIT` compression probe.
 const BSS_PROBE_WINDOWS: usize = 4;
@@ -381,7 +383,9 @@ struct DeltaWindowState {
     has_prev: bool,
     prev: i64,
     min_delta: i64,
-    max_delta: i64,
+    /// Per-32-value mini-block maximum delta (mirrors Parquet `block_size=128, mini_blocks=4`).
+    mb_max: [i64; DELTA_MINI_BLOCKS],
+    mb_count: [u8; DELTA_MINI_BLOCKS],
     deltas: usize,
 }
 
@@ -392,7 +396,8 @@ impl DeltaWindowState {
             has_prev: false,
             prev: 0,
             min_delta: i64::MAX,
-            max_delta: i64::MIN,
+            mb_max: [i64::MIN; DELTA_MINI_BLOCKS],
+            mb_count: [0; DELTA_MINI_BLOCKS],
             deltas: 0,
         }
     }
@@ -406,7 +411,11 @@ impl DeltaWindowState {
                 val.wrapping_sub(self.prev)
             };
             self.min_delta = self.min_delta.min(delta);
-            self.max_delta = self.max_delta.max(delta);
+            let mb = self.deltas / DELTA_MINI_BLOCK_VALUES;
+            if mb < DELTA_MINI_BLOCKS {
+                self.mb_max[mb] = self.mb_max[mb].max(delta);
+                self.mb_count[mb] += 1;
+            }
             self.deltas += 1;
         } else {
             self.has_prev = true;
@@ -414,17 +423,28 @@ impl DeltaWindowState {
         self.prev = val;
     }
 
+    /// Exact packed bit cost of this 128-delta window under Parquet's `4 x 32` mini-block layout
+    /// (excluding the fixed per-block header added by the caller).
     #[inline(always)]
-    fn bit_width(&self) -> usize {
+    fn total_payload_bits(&self) -> usize {
         if self.deltas == 0 {
             return 0;
         }
-        let span = self.max_delta.wrapping_sub(self.min_delta) as u64;
-        if span == 0 {
-            0
-        } else {
-            (64 - span.leading_zeros()) as usize
+        let mut bits = 0usize;
+        for mb in 0..DELTA_MINI_BLOCKS {
+            let cnt = self.mb_count[mb] as usize;
+            if cnt == 0 {
+                continue;
+            }
+            let span = self.mb_max[mb].wrapping_sub(self.min_delta) as u64;
+            let bw = if span == 0 {
+                0
+            } else {
+                (64 - span.leading_zeros()) as usize
+            };
+            bits += cnt * bw;
         }
+        bits
     }
 }
 
@@ -457,10 +477,21 @@ impl SimdTask for DeltaSliceI64Task<'_> {
         }
 
         let null_v = Simd::<i64, 8>::splat(nulls::LONG);
-        let mut min_v = Simd::<i64, 8>::splat(state.min_delta);
-        let mut max_v = Simd::<i64, 8>::splat(state.max_delta);
 
         while idx + 8 <= len && state.deltas + 8 <= max_deltas {
+            let mb = state.deltas / DELTA_MINI_BLOCK_VALUES;
+            let mb_rem = DELTA_MINI_BLOCK_VALUES - (state.deltas % DELTA_MINI_BLOCK_VALUES);
+            if mb_rem < 8 {
+                // Scalar peel up to the next 32-value mini-block boundary so every SIMD vector
+                // belongs to a single mini-block.
+                let v = slice[idx];
+                idx += 1;
+                if v != nulls::LONG {
+                    state.push_value::<false>(v);
+                }
+                continue;
+            }
+
             let chunk: [i64; 8] = [
                 slice[idx],
                 slice[idx + 1],
@@ -478,14 +509,13 @@ impl SimdTask for DeltaSliceI64Task<'_> {
                     chunk[6],
                 ];
                 let deltas = cur - Simd::<i64, 8>::from_array(prev_arr);
-                min_v = min_v.simd_min(deltas);
-                max_v = max_v.simd_max(deltas);
+                state.min_delta = state.min_delta.min(deltas.reduce_min());
+                state.mb_max[mb] = state.mb_max[mb].max(deltas.reduce_max());
+                state.mb_count[mb] += 8;
                 state.prev = chunk[7];
                 state.deltas += 8;
                 idx += 8;
             } else {
-                state.min_delta = state.min_delta.min(min_v.reduce_min());
-                state.max_delta = state.max_delta.max(max_v.reduce_max());
                 for &v in &chunk {
                     idx += 1;
                     if v != nulls::LONG {
@@ -495,13 +525,8 @@ impl SimdTask for DeltaSliceI64Task<'_> {
                         }
                     }
                 }
-                min_v = Simd::<i64, 8>::splat(state.min_delta);
-                max_v = Simd::<i64, 8>::splat(state.max_delta);
             }
         }
-
-        state.min_delta = state.min_delta.min(min_v.reduce_min());
-        state.max_delta = state.max_delta.max(max_v.reduce_max());
 
         while idx < len && state.deltas < max_deltas {
             let v = slice[idx];
@@ -542,11 +567,19 @@ impl SimdTask for DeltaSliceI32Task<'_> {
         }
 
         let null_v = Simd::<i32, 16>::splat(nulls::INT);
-        let mut min_v = Simd::<i32, 16>::splat(i32::MAX);
-        let mut max_v = Simd::<i32, 16>::splat(i32::MIN);
-        let mut simd_used = false;
 
         while idx + 16 <= len && state.deltas + 16 <= max_deltas {
+            let mb = state.deltas / DELTA_MINI_BLOCK_VALUES;
+            let mb_rem = DELTA_MINI_BLOCK_VALUES - (state.deltas % DELTA_MINI_BLOCK_VALUES);
+            if mb_rem < 16 {
+                let v = slice[idx];
+                idx += 1;
+                if v != nulls::INT {
+                    state.push_value::<true>(v as i64);
+                }
+                continue;
+            }
+
             let mut chunk = [0i32; 16];
             chunk.copy_from_slice(&slice[idx..idx + 16]);
             let cur = Simd::<i32, 16>::from_array(chunk);
@@ -555,20 +588,13 @@ impl SimdTask for DeltaSliceI32Task<'_> {
                 prev_arr[0] = state.prev as i32;
                 prev_arr[1..16].copy_from_slice(&chunk[0..15]);
                 let deltas = cur - Simd::<i32, 16>::from_array(prev_arr);
-                min_v = min_v.simd_min(deltas);
-                max_v = max_v.simd_max(deltas);
-                simd_used = true;
+                state.min_delta = state.min_delta.min(deltas.reduce_min() as i64);
+                state.mb_max[mb] = state.mb_max[mb].max(deltas.reduce_max() as i64);
+                state.mb_count[mb] += 16;
                 state.prev = chunk[15] as i64;
                 state.deltas += 16;
                 idx += 16;
             } else {
-                if simd_used {
-                    state.min_delta = state.min_delta.min(min_v.reduce_min() as i64);
-                    state.max_delta = state.max_delta.max(max_v.reduce_max() as i64);
-                    min_v = Simd::<i32, 16>::splat(i32::MAX);
-                    max_v = Simd::<i32, 16>::splat(i32::MIN);
-                    simd_used = false;
-                }
                 for &v in &chunk {
                     idx += 1;
                     if v != nulls::INT {
@@ -579,11 +605,6 @@ impl SimdTask for DeltaSliceI32Task<'_> {
                     }
                 }
             }
-        }
-
-        if simd_used {
-            state.min_delta = state.min_delta.min(min_v.reduce_min() as i64);
-            state.max_delta = state.max_delta.max(max_v.reduce_max() as i64);
         }
 
         while idx < len && state.deltas < max_deltas {
@@ -642,7 +663,7 @@ fn should_use_delta_with<T: Copy>(
         });
         if state.deltas >= DELTA_MIN_WINDOW_DELTAS {
             total_deltas += state.deltas;
-            total_weighted_bits += state.deltas * state.bit_width() + DELTA_BLOCK_HEADER_BITS;
+            total_weighted_bits += state.total_payload_bits() + DELTA_BLOCK_HEADER_BITS;
         }
     }
 
@@ -1548,7 +1569,9 @@ mod tests {
                     assert_eq!(got.deltas, exp.deltas);
                     if exp.deltas > 0 {
                         assert_eq!(got.min_delta, exp.min_delta);
-                        assert_eq!(got.max_delta, exp.max_delta);
+                        assert_eq!(got.mb_max, exp.mb_max);
+                        assert_eq!(got.mb_count, exp.mb_count);
+                        assert_eq!(got.total_payload_bits(), exp.total_payload_bits());
                     }
                 }
                 for (ci, slice) in cases_i32.iter().enumerate() {
@@ -1566,10 +1589,145 @@ mod tests {
                     assert_eq!(got.deltas, exp.deltas);
                     if exp.deltas > 0 {
                         assert_eq!(got.min_delta, exp.min_delta);
-                        assert_eq!(got.max_delta, exp.max_delta);
+                        assert_eq!(got.mb_max, exp.mb_max);
+                        assert_eq!(got.mb_count, exp.mb_count);
+                        assert_eq!(got.total_payload_bits(), exp.total_payload_bits());
                     }
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_delta_probe_miniblock_isolates_step_jumps() {
+        // Monotonic Int64 with a single +1_000_000_000_000 (40-bit) step jump once every
+        // 128 rows (e.g. session/market-close gaps or batch counter jumps). With 1x128
+        // blocks this would average 40 bits (> 32 -> rejected); with Parquet's standard
+        // 4x32 mini-blocks only 1 of 4 mini-blocks needs 40 bits while the other 3 need 1 bit
+        // (~11 bits avg <= 32 -> selected!).
+        let n = 4_096usize;
+        let mut vals = Vec::with_capacity(n);
+        let mut cur = 1_000i64;
+        for i in 0..n {
+            cur += if i > 0 && i % 128 == 70 {
+                1_000_000_000_000
+            } else {
+                1
+            };
+            vals.push(cur);
+        }
+        let bytes: &[u8] = unsafe {
+            std::slice::from_raw_parts(vals.as_ptr() as *const u8, vals.len() * size_of::<i64>())
+        };
+        let col = Column {
+            id: 0,
+            name: "step_i64",
+            data_type: qdb_core::col_type::ColumnType::new(ColumnTypeTag::Long, 0),
+            row_count: n,
+            column_top: 0,
+            primary_data: unsafe { std::mem::transmute::<&[u8], &'static [u8]>(bytes) },
+            secondary_data: &[],
+            symbol_offsets: &[],
+            designated_timestamp: false,
+            not_null_hint: true,
+            strided_timestamp_16: false,
+            designated_timestamp_ascending: true,
+            parquet_encoding_config: crate::parquet_write::schema::ParquetEncodingConfig::from_raw(
+                0,
+            ),
+            dense_symbol_dictionary: false,
+        };
+        let pt = PrimitiveType::from_physical("step_i64".to_string(), PhysicalType::Int64);
+        assert_eq!(
+            select_non_dict_encoding(
+                &pt,
+                ColumnTypeTag::Long,
+                &[col],
+                0,
+                n,
+                n,
+                CompressionOptions::Lz4Raw,
+                1.2,
+            ),
+            Some(Encoding::DeltaBinaryPacked)
+        );
+    }
+
+    #[test]
+    fn test_delta_probe_correlated_timestamp_with_dirty_outliers_vs_random() {
+        // Correlated microsecond timestamps (~+/-12h offset) with 0.5% dirty epoch-0 outliers
+        // still average <= 48 bits and select DELTA_BINARY_PACKED, while uniformly random
+        // 64-bit timestamps (~64 bits) stay PLAIN.
+        let n = 4_096usize;
+        let base_ts = 1_700_000_000_000_000i64;
+        let mut state = 0xfeed_face_cafe_beefu64;
+        let mut correlated = Vec::with_capacity(n);
+        let mut random_ts = Vec::with_capacity(n);
+        for i in 0..n {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let jitter = ((state >> 32) as i64 % 2_000_000_000) - 1_000_000_000;
+            let val = if i % 211 == 50 {
+                0 // dirty 1970 client clock outlier
+            } else {
+                base_ts + (i as i64) * 500 + jitter
+            };
+            correlated.push(val);
+            random_ts.push((state as i64).max(i64::MIN + 1));
+        }
+
+        let make_col = |slice: &[i64]| -> Column {
+            let bytes: &[u8] = unsafe {
+                std::slice::from_raw_parts(
+                    slice.as_ptr() as *const u8,
+                    std::mem::size_of_val(slice),
+                )
+            };
+            Column {
+                id: 0,
+                name: "ts",
+                data_type: qdb_core::col_type::ColumnType::new(ColumnTypeTag::Timestamp, 0),
+                row_count: n,
+                column_top: 0,
+                primary_data: unsafe { std::mem::transmute::<&[u8], &'static [u8]>(bytes) },
+                secondary_data: &[],
+                symbol_offsets: &[],
+                designated_timestamp: false,
+                not_null_hint: true,
+                strided_timestamp_16: false,
+                designated_timestamp_ascending: true,
+                parquet_encoding_config:
+                    crate::parquet_write::schema::ParquetEncodingConfig::from_raw(0),
+                dense_symbol_dictionary: false,
+            }
+        };
+        let pt = PrimitiveType::from_physical("ts".to_string(), PhysicalType::Int64);
+        assert_eq!(
+            select_non_dict_encoding(
+                &pt,
+                ColumnTypeTag::Timestamp,
+                &[make_col(&correlated)],
+                0,
+                n,
+                n,
+                CompressionOptions::Lz4Raw,
+                1.2,
+            ),
+            Some(Encoding::DeltaBinaryPacked)
+        );
+        assert_eq!(
+            select_non_dict_encoding(
+                &pt,
+                ColumnTypeTag::Timestamp,
+                &[make_col(&random_ts)],
+                0,
+                n,
+                n,
+                CompressionOptions::Lz4Raw,
+                1.2,
+            ),
+            None
+        );
     }
 }

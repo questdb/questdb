@@ -39,12 +39,21 @@ import io.questdb.griffin.engine.functions.bind.BindVariableServiceImpl;
 import io.questdb.mp.WorkerPool;
 import io.questdb.mp.WorkerPoolMode;
 import io.questdb.std.MemoryTracker;
+import io.questdb.std.Numbers;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.mp.TestWorkerPool;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
+
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
 
 /**
  * Tests single-stage radix-partitioned GROUP BY + COUNT(DISTINCT) execution (ClickBench Q09/Q10 shapes),
@@ -111,33 +120,131 @@ public class BatchSingleStageDistinctTest extends AbstractCairoTest {
                 TestUtils.assertContains(unlimPlan, "count_distinct(UserID)");
                 Assert.assertFalse(unlimPlan, unlimPlan.contains("distinct_arg"));
 
-                assertBatchMatchesLegacy(compiler, context, q09);
-                assertBatchToTopMatchesLegacy(compiler, context, q09);
-                assertBatchMatchesLegacy(compiler, context, q10);
-                assertBatchToTopMatchesLegacy(compiler, context, q10);
+                // Plain-Java reference model over the 260K deterministic rows of hits.
+                final class HitStats {
+                    final int regionId;
+                    long count;
+                    long sumAdv;
+                    long sumRes;
+                    long filterCount;
+                    final Set<Long> users = new HashSet<>();
+                    final Set<Long> filterUsers = new HashSet<>();
+
+                    HitStats(int regionId) {
+                        this.regionId = regionId;
+                    }
+                }
+                final Map<Integer, HitStats> hitMap = new HashMap<>();
+                for (long x = 1; x <= 260_000; x++) {
+                    final int regionId;
+                    if (x % 2 == 0) {
+                        regionId = 229;
+                    } else if (x % 503 == 0) {
+                        regionId = Numbers.INT_NULL;
+                    } else if (x % 509 == 0) {
+                        regionId = 999;
+                    } else {
+                        regionId = (int) ((x * 37L) % 1_000L);
+                    }
+                    final long userId = (x % 509 == 0 || x % 31 == 0)
+                            ? Numbers.LONG_NULL
+                            : 5_000_000_000L + Math.abs((x * 2_654_435_761L + 12_345L) % 90_001L);
+                    final short adv = (short) (x % 7);
+                    final short res = (short) (800 + (x % 1_200));
+
+                    final HitStats st = hitMap.computeIfAbsent(regionId, HitStats::new);
+                    st.count++;
+                    st.sumAdv += adv;
+                    st.sumRes += res;
+                    if (userId != Numbers.LONG_NULL) {
+                        st.users.add(userId);
+                    }
+                    if (adv > 2) {
+                        st.filterCount++;
+                    }
+                    if (adv < 4 && userId != Numbers.LONG_NULL) {
+                        st.filterUsers.add(userId);
+                    }
+                }
+
+                final List<HitStats> byU = new ArrayList<>(hitMap.values());
+                byU.sort(Comparator.comparingInt((HitStats s) -> s.users.size()).reversed().thenComparingInt(s -> s.regionId));
+                final StringSink q09Expected = new StringSink();
+                q09Expected.put("RegionID\tu\n");
+                for (int i = 0; i < Math.min(15, byU.size()); i++) {
+                    final HitStats s = byU.get(i);
+                    q09Expected.put(s.regionId).put('\t').put(s.users.size()).put('\n');
+                }
+
+                final List<HitStats> byC = new ArrayList<>(hitMap.values());
+                byC.sort(Comparator.comparingLong((HitStats s) -> s.count).reversed().thenComparingInt(s -> s.regionId));
+                final StringSink q10Expected = new StringSink();
+                q10Expected.put("RegionID\tsa\tc\taw\tu\n");
+                for (int i = 0; i < Math.min(15, byC.size()); i++) {
+                    final HitStats s = byC.get(i);
+                    q10Expected.put(s.regionId).put('\t')
+                            .put(s.sumAdv).put('\t')
+                            .put(s.count).put('\t')
+                            .put((double) s.sumRes / (double) s.count).put('\t')
+                            .put(s.users.size()).put('\n');
+                }
+
+                assertBatch(compiler, context, q09, q09Expected.toString());
+                assertBatchToTop(compiler, context, q09, q09Expected.toString());
+                assertBatch(compiler, context, q10, q10Expected.toString());
+                assertBatchToTop(compiler, context, q10, q10Expected.toString());
 
                 // Verify NULL group key (RegionID IS NULL) and all-NULL distinct group (RegionID = 999)
                 // emit COUNT(DISTINCT UserID) = 0 while sibling COUNT(*)/SUM/AVG still count all rows.
-                assertBatchMatchesLegacy(compiler, context, """
+                final StringSink q3Expected = new StringSink();
+                q3Expected.put("RegionID\tSUM\tCOUNT\tAVG\tcount_distinct\n");
+                for (int rid : new int[]{Numbers.INT_NULL, 0, 1, 229, 999}) {
+                    final HitStats s = hitMap.get(rid);
+                    if (s != null) {
+                        q3Expected.put(s.regionId).put('\t')
+                                .put(s.sumAdv).put('\t')
+                                .put(s.count).put('\t')
+                                .put((double) s.sumRes / (double) s.count).put('\t')
+                                .put(s.users.size()).put('\n');
+                    }
+                }
+                assertBatch(compiler, context, """
                         SELECT RegionID, SUM(AdvEngineID), COUNT(*), AVG(ResolutionWidth), COUNT(DISTINCT UserID)
                         FROM hits
                         WHERE RegionID IS NULL OR RegionID IN (229, 999, 0, 1)
                         GROUP BY RegionID
                         ORDER BY RegionID
-                        """);
+                        """, q3Expected.toString());
 
                 // Verify HAVING over distinct count and CTE/subquery wrapping.
-                assertBatchMatchesLegacy(compiler, context, """
+                final List<HitStats> byRegion = new ArrayList<>(hitMap.values());
+                byRegion.sort(Comparator.comparingInt(s -> s.regionId));
+                final StringSink cteExpected = new StringSink();
+                cteExpected.put("RegionID\tc\tu\n");
+                for (HitStats s : byRegion) {
+                    if (s.users.isEmpty() || s.users.size() > 50_000) {
+                        cteExpected.put(s.regionId).put('\t').put(s.count).put('\t').put(s.users.size()).put('\n');
+                    }
+                }
+                assertBatch(compiler, context, """
                         WITH agg AS (
                             SELECT RegionID, COUNT(*) AS c, COUNT(DISTINCT UserID) AS u
                             FROM hits
                             GROUP BY RegionID
                         )
                         SELECT RegionID, c, u FROM agg WHERE u = 0 OR u > 50_000 ORDER BY RegionID
-                        """);
+                        """, cteExpected.toString());
 
                 // Verify FILTER (WHERE ...) on COUNT(DISTINCT) and sibling aggregates.
-                assertBatchMatchesLegacy(compiler, context, """
+                final List<HitStats> byFu = new ArrayList<>(hitMap.values());
+                byFu.sort(Comparator.comparingInt((HitStats s) -> s.filterUsers.size()).reversed().thenComparingInt(s -> s.regionId));
+                final StringSink filterExpected = new StringSink();
+                filterExpected.put("RegionID\tfc\tfu\n");
+                for (int i = 0; i < Math.min(20, byFu.size()); i++) {
+                    final HitStats s = byFu.get(i);
+                    filterExpected.put(s.regionId).put('\t').put(s.filterCount).put('\t').put(s.filterUsers.size()).put('\n');
+                }
+                assertBatch(compiler, context, """
                         SELECT
                             RegionID,
                             COUNT(*) FILTER (WHERE AdvEngineID > 2) AS fc,
@@ -146,7 +253,7 @@ public class BatchSingleStageDistinctTest extends AbstractCairoTest {
                         GROUP BY RegionID
                         ORDER BY fu DESC, RegionID ASC
                         LIMIT 20
-                        """);
+                        """, filterExpected.toString());
             } finally {
                 pool.haltAndAssertCleanForTest(WorkerPool.DEFAULT_HALT_TIMEOUT_NANOS);
             }
@@ -202,29 +309,221 @@ public class BatchSingleStageDistinctTest extends AbstractCairoTest {
                 final String vcPlan = explainBatch(compiler, context, "SELECT k1, COUNT(DISTINCT d_vc) FROM multi GROUP BY k1");
                 TestUtils.assertContains(vcPlan, "distinct_arg");
 
-                final String[] queries = {
-                        // High group-count (80K groups) -> bits > 0 MergeDistinctToSpread path (Q09 & Q10 shapes)
-                        "SELECT k_high, COUNT(DISTINCT d_long) AS u FROM multi GROUP BY k_high ORDER BY u DESC, k_high ASC LIMIT 25",
-                        "SELECT k_high, SUM(v), COUNT(*), COUNT(DISTINCT d_int) AS u FROM multi GROUP BY k_high ORDER BY u DESC, k_high ASC LIMIT 25",
-                        // Sparse LONG keys -> KeyToGroup::Hash path
-                        "SELECT k_sparse, COUNT(DISTINCT d_long) AS u, SUM(v) FROM multi GROUP BY k_sparse ORDER BY k_sparse LIMIT 30",
-                        // All fixed-width distinct value kinds
-                        "SELECT k1, COUNT(DISTINCT d_int) AS u FROM multi GROUP BY k1 ORDER BY k1",
-                        "SELECT k1, COUNT(DISTINCT d_long) AS u FROM multi GROUP BY k1 ORDER BY k1",
-                        "SELECT k1, COUNT(DISTINCT d_short) AS u FROM multi GROUP BY k1 ORDER BY k1",
-                        "SELECT k1, COUNT(DISTINCT d_ip) AS u FROM multi GROUP BY k1 ORDER BY k1",
-                        "SELECT k1, COUNT(DISTINCT d_date) AS u FROM multi GROUP BY k1 ORDER BY k1",
-                        "SELECT k1, COUNT(DISTINCT d_ts) AS u FROM multi GROUP BY k1 ORDER BY k1",
-                        "SELECT k1, COUNT(DISTINCT d_sym) AS u FROM multi GROUP BY k1 ORDER BY k1",
-                        // Composite <= 8B key (Word64) with sibling aggregates
-                        "SELECT k1, k2, COUNT(*) AS c, SUM(v) AS sv, COUNT(DISTINCT d_long) AS u FROM multi GROUP BY k1, k2 ORDER BY k1, k2 LIMIT 30",
-                        // > 8B key fallback and VARCHAR fallback
-                        "SELECT k1, k2, k3, COUNT(DISTINCT d_long) AS u FROM multi GROUP BY k1, k2, k3 ORDER BY k1, k2, k3 LIMIT 20",
-                        "SELECT k1, COUNT(DISTINCT d_vc) AS u FROM multi GROUP BY k1 ORDER BY k1"
-                };
-                for (String sql : queries) {
-                    assertBatchMatchesLegacy(compiler, context, sql);
+                final class HighGroup {
+                    final int key;
+                    long count;
+                    long sumV;
+                    final Set<Long> dLong = new HashSet<>();
+                    final Set<Integer> dInt = new HashSet<>();
+
+                    HighGroup(int key) {
+                        this.key = key;
+                    }
                 }
+                final class SparseGroup {
+                    final long key;
+                    long sumV;
+                    final Set<Long> dLong = new HashSet<>();
+
+                    SparseGroup(long key) {
+                        this.key = key;
+                    }
+                }
+                final class CompGroup {
+                    final int k1;
+                    final int k2;
+                    final int k3;
+                    long count;
+                    long sumV;
+                    final Set<Long> dLong = new HashSet<>();
+
+                    CompGroup(int k1, int k2, int k3) {
+                        this.k1 = k1;
+                        this.k2 = k2;
+                        this.k3 = k3;
+                    }
+                }
+                final Map<Integer, HighGroup> highGroups = new HashMap<>(100_000);
+                final Map<Long, SparseGroup> sparseGroups = new HashMap<>(512);
+                final Map<Long, CompGroup> comp2Groups = new HashMap<>(64);
+                final Map<Long, CompGroup> comp3Groups = new HashMap<>(64);
+                @SuppressWarnings("unchecked")
+                final Set<Integer>[] k1Int = new HashSet[16];
+                @SuppressWarnings("unchecked")
+                final Set<Long>[] k1Long = new HashSet[16];
+                @SuppressWarnings("unchecked")
+                final Set<Short>[] k1Short = new HashSet[16];
+                @SuppressWarnings("unchecked")
+                final Set<Integer>[] k1Ip = new HashSet[16];
+                @SuppressWarnings("unchecked")
+                final Set<Long>[] k1Date = new HashSet[16];
+                @SuppressWarnings("unchecked")
+                final Set<Long>[] k1Ts = new HashSet[16];
+                @SuppressWarnings("unchecked")
+                final Set<Integer>[] k1Sym = new HashSet[16];
+                @SuppressWarnings("unchecked")
+                final Set<Integer>[] k1Vc = new HashSet[16];
+                for (int i = 0; i < 16; i++) {
+                    k1Int[i] = new HashSet<>();
+                    k1Long[i] = new HashSet<>();
+                    k1Short[i] = new HashSet<>();
+                    k1Ip[i] = new HashSet<>();
+                    k1Date[i] = new HashSet<>();
+                    k1Ts[i] = new HashSet<>();
+                    k1Sym[i] = new HashSet<>();
+                    k1Vc[i] = new HashSet<>();
+                }
+
+                for (long x = 1; x <= 260_000; x++) {
+                    final int kHigh;
+                    if (x <= 140_000) {
+                        kHigh = (int) (x % 32);
+                    } else if (x % 997 == 0) {
+                        kHigh = Numbers.INT_NULL;
+                    } else {
+                        kHigh = (int) (x % 80_000);
+                    }
+                    final long kSparse = x % 991 == 0 ? Numbers.LONG_NULL : (x % 256) * 1_000_000_007L;
+                    final int k1 = (int) (x % 16);
+                    final int k2 = (int) (x % 32);
+                    final int k3 = (int) (x % 8);
+                    final int dInt = x % 23 == 0 ? Numbers.INT_NULL : (int) ((x * 13L) % 70_000L);
+                    final long dLong = x % 29 == 0 ? Numbers.LONG_NULL : 5_000_000_000L + ((x * 17L) % 120_000L);
+                    final short dShort = (short) ((x * 7L) % 20_000L - 10_000L);
+                    final int dIp = x % 19 == 0 ? Numbers.IPv4_NULL : (int) ((x % 60_000L) + 1);
+                    final long dDate = x % 31 == 0 ? Numbers.LONG_NULL : (x % 60_000L) * 1_000L;
+                    final long dTs = x % 37 == 0 ? Numbers.LONG_NULL : (x % 60_000L) * 1_000L;
+                    final int dSym = x % 41 == 0 ? -1 : (int) (x % 5_000L);
+                    final int dVc = x % 43 == 0 ? -1 : (int) (x % 2_000L);
+                    final long v = x % 100L;
+
+                    final HighGroup hg = highGroups.computeIfAbsent(kHigh, HighGroup::new);
+                    hg.count++;
+                    hg.sumV += v;
+                    if (dLong != Numbers.LONG_NULL) {
+                        hg.dLong.add(dLong);
+                    }
+                    if (dInt != Numbers.INT_NULL) {
+                        hg.dInt.add(dInt);
+                    }
+
+                    final SparseGroup sg = sparseGroups.computeIfAbsent(kSparse, SparseGroup::new);
+                    sg.sumV += v;
+                    if (dLong != Numbers.LONG_NULL) {
+                        sg.dLong.add(dLong);
+                    }
+
+                    if (dInt != Numbers.INT_NULL) {
+                        k1Int[k1].add(dInt);
+                    }
+                    if (dLong != Numbers.LONG_NULL) {
+                        k1Long[k1].add(dLong);
+                    }
+                    k1Short[k1].add(dShort);
+                    if (dIp != Numbers.IPv4_NULL) {
+                        k1Ip[k1].add(dIp);
+                    }
+                    if (dDate != Numbers.LONG_NULL) {
+                        k1Date[k1].add(dDate);
+                    }
+                    if (dTs != Numbers.LONG_NULL) {
+                        k1Ts[k1].add(dTs);
+                    }
+                    if (dSym >= 0) {
+                        k1Sym[k1].add(dSym);
+                    }
+                    if (dVc >= 0) {
+                        k1Vc[k1].add(dVc);
+                    }
+
+                    final long c2Key = (((long) k1) << 32) | (k2 & 0xFFFF_FFFFL);
+                    final CompGroup c2 = comp2Groups.computeIfAbsent(c2Key, key -> new CompGroup(k1, k2, 0));
+                    c2.count++;
+                    c2.sumV += v;
+                    if (dLong != Numbers.LONG_NULL) {
+                        c2.dLong.add(dLong);
+                    }
+
+                    final long c3Key = (((long) k1) << 16) | (((long) k2) << 8) | k3;
+                    final CompGroup c3 = comp3Groups.computeIfAbsent(c3Key, key -> new CompGroup(k1, k2, k3));
+                    if (dLong != Numbers.LONG_NULL) {
+                        c3.dLong.add(dLong);
+                    }
+                }
+
+                // High group-count (80K groups) -> bits > 0 MergeDistinctToSpread path (Q09 & Q10 shapes)
+                final List<HighGroup> highByLong = new ArrayList<>(highGroups.values());
+                highByLong.sort(Comparator.comparingInt((HighGroup g) -> g.dLong.size()).reversed().thenComparingInt(g -> g.key));
+                final StringSink qHighLong = new StringSink();
+                qHighLong.put("k_high\tu\n");
+                for (int i = 0; i < 25; i++) {
+                    final HighGroup g = highByLong.get(i);
+                    qHighLong.put(g.key).put('\t').put(g.dLong.size()).put('\n');
+                }
+                assertBatch(compiler, context,
+                        "SELECT k_high, COUNT(DISTINCT d_long) AS u FROM multi GROUP BY k_high ORDER BY u DESC, k_high ASC LIMIT 25",
+                        qHighLong.toString());
+
+                final List<HighGroup> highByInt = new ArrayList<>(highGroups.values());
+                highByInt.sort(Comparator.comparingInt((HighGroup g) -> g.dInt.size()).reversed().thenComparingInt(g -> g.key));
+                final StringSink qHighInt = new StringSink();
+                qHighInt.put("k_high\tSUM\tCOUNT\tu\n");
+                for (int i = 0; i < 25; i++) {
+                    final HighGroup g = highByInt.get(i);
+                    qHighInt.put(g.key).put('\t').put(g.sumV).put('\t').put(g.count).put('\t').put(g.dInt.size()).put('\n');
+                }
+                assertBatch(compiler, context,
+                        "SELECT k_high, SUM(v), COUNT(*), COUNT(DISTINCT d_int) AS u FROM multi GROUP BY k_high ORDER BY u DESC, k_high ASC LIMIT 25",
+                        qHighInt.toString());
+
+                // Sparse LONG keys -> KeyToGroup::Hash path
+                final List<SparseGroup> sparseList = new ArrayList<>(sparseGroups.values());
+                sparseList.sort(Comparator.comparingLong(g -> g.key));
+                final StringSink qSparse = new StringSink();
+                qSparse.put("k_sparse\tu\tSUM\n");
+                for (int i = 0; i < 30; i++) {
+                    final SparseGroup g = sparseList.get(i);
+                    qSparse.put(g.key).put('\t').put(g.dLong.size()).put('\t').put(g.sumV).put('\n');
+                }
+                assertBatch(compiler, context,
+                        "SELECT k_sparse, COUNT(DISTINCT d_long) AS u, SUM(v) FROM multi GROUP BY k_sparse ORDER BY k_sparse LIMIT 30",
+                        qSparse.toString());
+
+                // All fixed-width distinct value kinds + VARCHAR fallback
+                assertBatch(compiler, context, "SELECT k1, COUNT(DISTINCT d_int) AS u FROM multi GROUP BY k1 ORDER BY k1", formatK1Sets(k1Int));
+                assertBatch(compiler, context, "SELECT k1, COUNT(DISTINCT d_long) AS u FROM multi GROUP BY k1 ORDER BY k1", formatK1Sets(k1Long));
+                assertBatch(compiler, context, "SELECT k1, COUNT(DISTINCT d_short) AS u FROM multi GROUP BY k1 ORDER BY k1", formatK1Sets(k1Short));
+                assertBatch(compiler, context, "SELECT k1, COUNT(DISTINCT d_ip) AS u FROM multi GROUP BY k1 ORDER BY k1", formatK1Sets(k1Ip));
+                assertBatch(compiler, context, "SELECT k1, COUNT(DISTINCT d_date) AS u FROM multi GROUP BY k1 ORDER BY k1", formatK1Sets(k1Date));
+                assertBatch(compiler, context, "SELECT k1, COUNT(DISTINCT d_ts) AS u FROM multi GROUP BY k1 ORDER BY k1", formatK1Sets(k1Ts));
+                assertBatch(compiler, context, "SELECT k1, COUNT(DISTINCT d_sym) AS u FROM multi GROUP BY k1 ORDER BY k1", formatK1Sets(k1Sym));
+
+                // Composite <= 8B key (Word64) with sibling aggregates
+                final List<CompGroup> c2List = new ArrayList<>(comp2Groups.values());
+                c2List.sort(Comparator.comparingInt((CompGroup g) -> g.k1).thenComparingInt(g -> g.k2));
+                final StringSink qComp2 = new StringSink();
+                qComp2.put("k1\tk2\tc\tsv\tu\n");
+                for (int i = 0; i < 30; i++) {
+                    final CompGroup g = c2List.get(i);
+                    qComp2.put(g.k1).put('\t').put(g.k2).put('\t').put(g.count).put('\t').put(g.sumV).put('\t').put(g.dLong.size()).put('\n');
+                }
+                assertBatch(compiler, context,
+                        "SELECT k1, k2, COUNT(*) AS c, SUM(v) AS sv, COUNT(DISTINCT d_long) AS u FROM multi GROUP BY k1, k2 ORDER BY k1, k2 LIMIT 30",
+                        qComp2.toString());
+
+                // > 8B key fallback and VARCHAR fallback
+                final List<CompGroup> c3List = new ArrayList<>(comp3Groups.values());
+                c3List.sort(Comparator.comparingInt((CompGroup g) -> g.k1).thenComparingInt(g -> g.k2).thenComparingInt(g -> g.k3));
+                final StringSink qComp3 = new StringSink();
+                qComp3.put("k1\tk2\tk3\tu\n");
+                for (int i = 0; i < 20; i++) {
+                    final CompGroup g = c3List.get(i);
+                    qComp3.put(g.k1).put('\t').put(g.k2).put('\t').put(g.k3).put('\t').put(g.dLong.size()).put('\n');
+                }
+                assertBatch(compiler, context,
+                        "SELECT k1, k2, k3, COUNT(DISTINCT d_long) AS u FROM multi GROUP BY k1, k2, k3 ORDER BY k1, k2, k3 LIMIT 20",
+                        qComp3.toString());
+                assertBatch(compiler, context, "SELECT k1, COUNT(DISTINCT d_vc) AS u FROM multi GROUP BY k1 ORDER BY k1", formatK1Sets(k1Vc));
             } finally {
                 pool.haltAndAssertCleanForTest(WorkerPool.DEFAULT_HALT_TIMEOUT_NANOS);
             }
@@ -244,10 +543,12 @@ public class BatchSingleStageDistinctTest extends AbstractCairoTest {
                 engine.execute("CREATE TABLE one_nonnull (k INT, d LONG, v INT)", context);
                 engine.execute("INSERT INTO one_nonnull VALUES (NULL, 7, 10)", context);
 
-                assertBatchMatchesLegacy(compiler, context, "SELECT k, COUNT(DISTINCT d) FROM empty_t GROUP BY k");
-                assertBatchMatchesLegacy(compiler, context, "SELECT COUNT(DISTINCT d) FROM empty_t");
-                assertBatchMatchesLegacy(compiler, context, "SELECT k, COUNT(*), SUM(v), COUNT(DISTINCT d) FROM one_t GROUP BY k");
-                assertBatchMatchesLegacy(compiler, context, "SELECT k, COUNT(*), SUM(v), COUNT(DISTINCT d) FROM one_nonnull GROUP BY k");
+                assertBatch(compiler, context, "SELECT k, COUNT(DISTINCT d) FROM empty_t GROUP BY k", "k\tcount_distinct\n");
+                assertBatch(compiler, context, "SELECT COUNT(DISTINCT d) FROM empty_t", "count_distinct\n0\n");
+                assertBatch(compiler, context, "SELECT k, COUNT(*), SUM(v), COUNT(DISTINCT d) FROM one_t GROUP BY k",
+                        "k\tCOUNT\tSUM\tcount_distinct\n42\t1\t10\t0\n");
+                assertBatch(compiler, context, "SELECT k, COUNT(*), SUM(v), COUNT(DISTINCT d) FROM one_nonnull GROUP BY k",
+                        "k\tCOUNT\tSUM\tcount_distinct\nnull\t1\t10\t1\n");
 
                 // Parquet table + bind-variable reuse across executions
                 engine.execute("""
@@ -262,13 +563,14 @@ public class BatchSingleStageDistinctTest extends AbstractCairoTest {
                         """, context);
                 engine.execute("ALTER TABLE pq CONVERT PARTITION TO PARQUET WHERE ts >= '2024-03-01'", context);
 
-                assertBatchMatchesLegacy(compiler, context, """
+                final String expectedPqAll = computePqExpected(0, 15, true);
+                assertBatch(compiler, context, """
                         SELECT k, COUNT(*) AS c, SUM(v) AS sv, COUNT(DISTINCT d) AS u
                         FROM pq
                         GROUP BY k
                         ORDER BY u DESC, k ASC
                         LIMIT 15
-                        """);
+                        """, expectedPqAll);
 
                 // Reuse compiled factory with changing bind variables
                 final BindVariableServiceImpl bindService = new BindVariableServiceImpl(configuration);
@@ -282,10 +584,8 @@ public class BatchSingleStageDistinctTest extends AbstractCairoTest {
                         ORDER BY u DESC, k ASC
                         LIMIT 10
                         """;
-                bindService.setInt(0, 0);
-                final String expected0 = runSql(compiler, bindCtx, QueryEngine.LEGACY, bindSql);
-                bindService.setInt(0, 5);
-                final String expected5 = runSql(compiler, bindCtx, QueryEngine.LEGACY, bindSql);
+                final String expected0 = computePqExpected(0, 10, false);
+                final String expected5 = computePqExpected(5, 10, false);
 
                 bindCtx.setQueryEngine(QueryEngine.BATCH);
                 try (RecordCursorFactory factory = compiler.compile(bindSql, bindCtx).getRecordCursorFactory()) {
@@ -322,14 +622,36 @@ public class BatchSingleStageDistinctTest extends AbstractCairoTest {
                         ) TIMESTAMP(ts) PARTITION BY DAY
                         """, context);
 
+                @SuppressWarnings("unchecked")
+                final Set<Integer>[] vcSets = new HashSet[32];
+                final long[] tsNanoCounts = new long[32];
+                for (int k = 0; k < 32; k++) {
+                    vcSets[k] = new HashSet<>();
+                }
+                for (long x = 1; x <= 80_000; x++) {
+                    final int k = (int) (x % 32);
+                    vcSets[k].add((int) (x % 500));
+                    if (x % 17 != 0) {
+                        tsNanoCounts[k]++;
+                    }
+                }
+                final StringSink vcExpected = new StringSink();
+                vcExpected.put("k\tcount_distinct\n");
+                final StringSink tsNanoExpected = new StringSink();
+                tsNanoExpected.put("k\tcount_distinct\n");
+                for (int k = 0; k < 32; k++) {
+                    vcExpected.put(k).put('\t').put(vcSets[k].size()).put('\n');
+                    tsNanoExpected.put(k).put('\t').put(tsNanoCounts[k]).put('\n');
+                }
+
                 final String nonStaticSymPlan = explainBatch(compiler, context, "SELECT k, COUNT(DISTINCT vc::SYMBOL) FROM ns_sym GROUP BY k");
                 Assert.assertFalse(nonStaticSymPlan, nonStaticSymPlan.contains("distinct_arg"));
-                assertBatchMatchesLegacy(compiler, context, "SELECT k, COUNT(DISTINCT vc::SYMBOL) FROM ns_sym GROUP BY k ORDER BY k");
+                assertBatch(compiler, context, "SELECT k, COUNT(DISTINCT vc::SYMBOL) FROM ns_sym GROUP BY k ORDER BY k", vcExpected.toString());
 
                 final String tsNanoPlan = explainBatch(compiler, context, "SELECT k, COUNT(DISTINCT ts_ns) FROM ns_sym GROUP BY k");
                 TestUtils.assertContains(tsNanoPlan, "count_distinct(ts_ns)");
                 Assert.assertFalse(tsNanoPlan, tsNanoPlan.contains("distinct_arg"));
-                assertBatchMatchesLegacy(compiler, context, "SELECT k, COUNT(DISTINCT ts_ns) FROM ns_sym GROUP BY k ORDER BY k");
+                assertBatch(compiler, context, "SELECT k, COUNT(DISTINCT ts_ns) FROM ns_sym GROUP BY k ORDER BY k", tsNanoExpected.toString());
 
                 // Same-row CellError tie-breaking and empty-FILTER short-circuiting after crossing the
                 // 256 KiB partitioned-distinct switch threshold (serial 1 worker for deterministic order).
@@ -349,31 +671,42 @@ public class BatchSingleStageDistinctTest extends AbstractCairoTest {
                         ) TIMESTAMP(ts) PARTITION BY DAY
                         """, context);
 
+                final long[] ceSumV = new long[32];
+                final long[] ceDist = new long[32];
+                for (long x = 1; x <= 85_000; x++) {
+                    final int k = (int) (x % 32);
+                    ceSumV[k] += x % 10;
+                    if (x <= 75_000) {
+                        ceDist[k]++;
+                    }
+                }
+                final StringSink ceExpected = new StringSink();
+                ceExpected.put("k\tSUM\tcount_distinct\n");
+                for (int k = 0; k < 32; k++) {
+                    ceExpected.put(k).put('\t').put(ceSumV[k]).put('\t').put(ceDist[k]).put('\n');
+                }
+
                 try (SqlExecutionContextImpl serialCtx = new SqlExecutionContextImpl(engine, 0)
                         .with(context.getSecurityContext())) {
                     // Rows 1..75_000 activate part_distinct; the later 4_096-row batch holding id = 80_000
                     // has an empty FILTER selection and skips load_input without throwing on cb::INT.
-                    assertBatchMatchesLegacy(compiler, serialCtx, """
+                    assertBatch(compiler, serialCtx, """
                             SELECT k, SUM(v), COUNT(DISTINCT d + (cb::INT)) FILTER (WHERE id <= 75_000)
                             FROM ce_t
                             GROUP BY k
                             ORDER BY k
-                            """);
+                            """, ceExpected.toString());
 
                     // Same row (id = 80_000) fails in both SUM and COUNT(DISTINCT): earlier aggregate wins.
                     final String sumFirstSql = "SELECT k, SUM(d + (ca::INT)), COUNT(DISTINCT d + (cb::INT)) FROM ce_t GROUP BY k";
                     final String distFirstSql = "SELECT k, COUNT(DISTINCT d + (cb::INT)), SUM(d + (ca::INT)) FROM ce_t GROUP BY k";
 
-                    final String expectedSumFirst = runExpectingError(compiler, serialCtx, QueryEngine.LEGACY, sumFirstSql);
-                    final String actualSumFirst = runExpectingError(compiler, serialCtx, QueryEngine.BATCH, sumFirstSql);
-                    TestUtils.assertContains(expectedSumFirst, "inconvertible value: x [CHAR -> INT]");
-                    Assert.assertEquals(sumFirstSql, expectedSumFirst, actualSumFirst);
+                    final String actualSumFirst = runExpectingError(compiler, serialCtx, sumFirstSql);
+                    TestUtils.assertContains(actualSumFirst, "inconvertible value: x [CHAR -> INT]");
                     assertZeroTrackedMemory(serialCtx);
 
-                    final String expectedDistFirst = runExpectingError(compiler, serialCtx, QueryEngine.LEGACY, distFirstSql);
-                    final String actualDistFirst = runExpectingError(compiler, serialCtx, QueryEngine.BATCH, distFirstSql);
-                    TestUtils.assertContains(expectedDistFirst, "inconvertible value: y [CHAR -> INT]");
-                    Assert.assertEquals(distFirstSql, expectedDistFirst, actualDistFirst);
+                    final String actualDistFirst = runExpectingError(compiler, serialCtx, distFirstSql);
+                    TestUtils.assertContains(actualDistFirst, "inconvertible value: y [CHAR -> INT]");
                     Assert.assertNotEquals(actualSumFirst, actualDistFirst);
                     assertZeroTrackedMemory(serialCtx);
                 }
@@ -383,13 +716,63 @@ public class BatchSingleStageDistinctTest extends AbstractCairoTest {
         }, configuration, LOG));
     }
 
+    private static String computePqExpected(int minV, int limit, boolean includeSumV) {
+        final class PqGroup {
+            final int k;
+            long count;
+            long sumV;
+            final Set<Long> distinct = new HashSet<>();
+
+            PqGroup(int k) {
+                this.k = k;
+            }
+        }
+        final Map<Integer, PqGroup> groups = new HashMap<>();
+        for (long x = 1; x <= 120_000; x++) {
+            final int v = (int) (x % 10);
+            if (v < minV) {
+                continue;
+            }
+            final int k = x % 3 == 0 ? 229 : (int) (x % 300);
+            final long d = x % 17 == 0 ? Numbers.LONG_NULL : (x * 29L) % 55_000L;
+            final PqGroup g = groups.computeIfAbsent(k, PqGroup::new);
+            g.count++;
+            g.sumV += v;
+            if (d != Numbers.LONG_NULL) {
+                g.distinct.add(d);
+            }
+        }
+        final List<PqGroup> sorted = new ArrayList<>(groups.values());
+        sorted.sort(Comparator.comparingInt((PqGroup g) -> g.distinct.size()).reversed().thenComparingInt(g -> g.k));
+        final StringSink out = new StringSink();
+        out.put(includeSumV ? "k\tc\tsv\tu\n" : "k\tc\tu\n");
+        for (int i = 0; i < Math.min(limit, sorted.size()); i++) {
+            final PqGroup g = sorted.get(i);
+            out.put(g.k).put('\t').put(g.count).put('\t');
+            if (includeSumV) {
+                out.put(g.sumV).put('\t');
+            }
+            out.put(g.distinct.size()).put('\n');
+        }
+        return out.toString();
+    }
+
+    private static String formatK1Sets(Set<?>[] sets) {
+        final StringSink out = new StringSink();
+        out.put("k1\tu\n");
+        for (int k1 = 0; k1 < sets.length; k1++) {
+            out.put(k1).put('\t').put(sets[k1].size()).put('\n');
+        }
+        return out.toString();
+    }
+
     private static String runExpectingError(
             SqlCompiler compiler,
             SqlExecutionContext context,
-            QueryEngine engine,
             String sql
     ) {
-        context.setQueryEngine(engine);
+        final QueryEngine prev = context.getQueryEngine();
+        context.setQueryEngine(QueryEngine.BATCH);
         try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
             try (RecordCursor cursor = factory.getCursor(context)) {
                 while (cursor.hasNext()) {
@@ -398,6 +781,8 @@ public class BatchSingleStageDistinctTest extends AbstractCairoTest {
             }
         } catch (Exception e) {
             return e.getMessage();
+        } finally {
+            context.setQueryEngine(prev);
         }
         Assert.fail("expected error for: " + sql);
         return "";
@@ -411,7 +796,15 @@ public class BatchSingleStageDistinctTest extends AbstractCairoTest {
     }
 
     private static String explainBatch(SqlCompiler compiler, SqlExecutionContext context, String sql) throws SqlException {
-        return runSql(compiler, context, QueryEngine.BATCH, "EXPLAIN " + sql);
+        final QueryEngine prev = context.getQueryEngine();
+        context.setQueryEngine(QueryEngine.BATCH);
+        try {
+            final StringSink out = new StringSink();
+            TestUtils.printSql(compiler, context, "EXPLAIN " + sql, out);
+            return out.toString();
+        } finally {
+            context.setQueryEngine(prev);
+        }
     }
 
     private static String printCursor(RecordCursor cursor, RecordMetadata metadata) {
@@ -430,44 +823,43 @@ public class BatchSingleStageDistinctTest extends AbstractCairoTest {
         }
     }
 
-    private static String runSql(SqlCompiler compiler, SqlExecutionContext context, QueryEngine engine, String sql) throws SqlException {
-        context.setQueryEngine(engine);
-        final StringSink out = new StringSink();
-        TestUtils.printSql(compiler, context, sql, out);
-        return out.toString();
-    }
-
-    private void assertBatchMatchesLegacy(
+    private void assertBatch(
             SqlCompiler compiler,
             SqlExecutionContext context,
-            String sql
+            String sql,
+            String expected
     ) throws SqlException {
-        final String legacy = runSql(compiler, context, QueryEngine.LEGACY, sql);
+        final QueryEngine prev = context.getQueryEngine();
         context.setQueryEngine(QueryEngine.BATCH);
         try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
             for (int run = 0; run < 2; run++) {
                 final String actual = printFactory(factory, context);
-                Assert.assertEquals(sql + " (run " + run + ")", legacy, actual);
+                Assert.assertEquals(sql + " (run " + run + ")", expected, actual);
                 assertZeroTrackedMemory(context);
             }
+        } finally {
+            context.setQueryEngine(prev);
         }
     }
 
-    private void assertBatchToTopMatchesLegacy(
+    private void assertBatchToTop(
             SqlCompiler compiler,
             SqlExecutionContext context,
-            String sql
+            String sql,
+            String expected
     ) throws SqlException {
-        final String legacy = runSql(compiler, context, QueryEngine.LEGACY, sql);
+        final QueryEngine prev = context.getQueryEngine();
         context.setQueryEngine(QueryEngine.BATCH);
         try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
             try (RecordCursor cursor = factory.getCursor(context)) {
                 final RecordMetadata metadata = factory.getMetadata();
-                Assert.assertEquals(sql + " (pass 1)", legacy, printCursor(cursor, metadata));
+                Assert.assertEquals(sql + " (pass 1)", expected, printCursor(cursor, metadata));
                 cursor.toTop();
-                Assert.assertEquals(sql + " (after toTop)", legacy, printCursor(cursor, metadata));
+                Assert.assertEquals(sql + " (after toTop)", expected, printCursor(cursor, metadata));
             }
             assertZeroTrackedMemory(context);
+        } finally {
+            context.setQueryEngine(prev);
         }
     }
 }

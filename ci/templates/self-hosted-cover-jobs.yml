@@ -108,5 +108,6 @@ jobs:
     steps:
       - template: steps.yml
         parameters:
+          prebuiltRustCoverageArtifact: qdbr-coverage-linux-x86-64
           # Match "Run tests with Coverage" (70m) so plain-fuzz* legs share the 80m job budget.
           testTimeoutInMinutes: 70

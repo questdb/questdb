@@ -26,6 +26,8 @@ package io.questdb.test.griffin.batch;
 
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CursorPrinter;
+import io.questdb.cairo.arr.ArrayView;
+import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.QueryEngine;
@@ -53,18 +55,20 @@ public class UnnestDemandTest extends AbstractCairoTest {
                     "UNNEST(CASE WHEN test_latched_counter() THEN t.a ELSE t.b END) u(v)",
                     "UNNEST((CASE WHEN test_latched_counter() THEN t.j ELSE 'x' END) COLUMNS(v INT)) u(v)"
             };
-            for (String list : lists) {
+            for (int kind = 0; kind < lists.length; kind++) {
+                final String list = lists[kind];
+                final boolean isDouble = kind == 0;
                 final String sql = "SELECT t.id, u.v FROM t, " + list + " WHERE t.id > " + EMPTY_ROWS;
                 // one row at first, and then those that its elements promise: 2 rows for the other 7 elements
-                assertListsRead(sql + " LIMIT 12", 3);
-                assertListsRead(sql + " LIMIT " + ELEMENTS, 1);
-                assertListsRead(sql + " LIMIT 10, 11", 3);
+                assertListsRead(sql + " LIMIT 12", 3, expectedRange(0, 12, isDouble));
+                assertListsRead(sql + " LIMIT " + ELEMENTS, 1, expectedRange(0, ELEMENTS, isDouble));
+                assertListsRead(sql + " LIMIT 10, 11", 3, expectedRange(10, 11, isDouble));
                 // one element of a row passes the filter
-                assertListsRead(sql + " AND u.v % " + ELEMENTS + " = 0 LIMIT 3", 3);
+                assertListsRead(sql + " AND u.v % " + ELEMENTS + " = 0 LIMIT 3", 3, expectedMultiples(3, isDouble));
                 // every element of a row leads to all elements of another list
-                assertListsRead("SELECT u.v, w.v FROM t, UNNEST(t.a) w(v), " + list + " WHERE t.id > " + EMPTY_ROWS + " LIMIT 11", 3);
+                assertListsRead("SELECT u.v, w.v FROM t, UNNEST(t.a) w(v), " + list + " WHERE t.id > " + EMPTY_ROWS + " LIMIT 11", 3, expectedCross(11, isDouble));
                 // without elements each read takes as many rows as all before it: 1, 1, 2, 4, ..., 64
-                assertListsRead("SELECT t.id, u.v FROM t, " + list + " LIMIT 3", 128);
+                assertListsRead("SELECT t.id, u.v FROM t, " + list + " LIMIT 3", 128, expectedRange(0, 3, isDouble));
             }
         });
     }
@@ -94,25 +98,39 @@ public class UnnestDemandTest extends AbstractCairoTest {
             // a list takes 16_000 bytes, and those of a batch of 2_048 rows would take 32 MB
             execute("CREATE TABLE wide AS (SELECT x id, rnd_double_array(1, 0, 0, 2_000) a FROM long_sequence(4_000))");
             final String sql = "SELECT sum(u.v) v, count() c FROM wide, UNNEST(wide.a + wide.id) u(v)";
-            final StringSink expected = new StringSink();
-            withQueryEngine(QueryEngine.LEGACY, () -> {
-                try (RecordCursorFactory factory = select("SELECT sum(array_sum(a) + 2_000 * id) v, 8_000_000 c FROM wide")) {
-                    print(factory, expected);
-                }
-            });
             final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
             sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
-            try (RecordCursorFactory factory = select(sql)) {
-                final StringSink actual = new StringSink();
-                try (BatchMetrics metrics = BatchMetrics.open(); RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                    Assert.assertTrue(cursor.hasNext());
-                    actual.put(Math.round(cursor.getRecord().getDouble(0))).put('\t').put(cursor.getRecord().getLong(1));
-                    Assert.assertFalse(cursor.hasNext());
-                    Assert.assertTrue("bytes=" + metrics.get(Metric.SIZED_BATCH_BYTES), metrics.get(Metric.SIZED_BATCH_BYTES) <= 16 << 20);
-                    Assert.assertTrue("rows=" + metrics.get(Metric.SIZED_READ_ROWS), metrics.get(Metric.SIZED_READ_ROWS) > 1_000 && metrics.get(Metric.SIZED_READ_ROWS) < 1_049);
+            try {
+                // Compute the independent reference sum and count directly from the stored arrays.
+                double expectedSum = 0;
+                long expectedCount = 0;
+                try (RecordCursorFactory scanFactory = select("SELECT id, a FROM wide");
+                     RecordCursor scanCursor = scanFactory.getCursor(sqlExecutionContext)) {
+                    final Record record = scanCursor.getRecord();
+                    final int arrayType = scanFactory.getMetadata().getColumnType(1);
+                    while (scanCursor.hasNext()) {
+                        final long id = record.getLong(0);
+                        final ArrayView arr = record.getArray(1, arrayType);
+                        final int len = arr.getFlatViewLength();
+                        for (int i = 0; i < len; i++) {
+                            expectedSum += arr.getDouble(i) + id;
+                        }
+                        expectedCount += len;
+                    }
                 }
-                final String[] values = expected.toString().split("[\t\n]");
-                TestUtils.assertEquals(Math.round(Double.parseDouble(values[0])) + "\t" + values[1], actual);
+                Assert.assertEquals(8_000_000L, expectedCount);
+
+                try (RecordCursorFactory factory = select(sql)) {
+                    final StringSink actual = new StringSink();
+                    try (BatchMetrics metrics = BatchMetrics.open(); RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        Assert.assertTrue(cursor.hasNext());
+                        actual.put(Math.round(cursor.getRecord().getDouble(0))).put('\t').put(cursor.getRecord().getLong(1));
+                        Assert.assertFalse(cursor.hasNext());
+                        Assert.assertTrue("bytes=" + metrics.get(Metric.SIZED_BATCH_BYTES), metrics.get(Metric.SIZED_BATCH_BYTES) <= 16 << 20);
+                        Assert.assertTrue("rows=" + metrics.get(Metric.SIZED_READ_ROWS), metrics.get(Metric.SIZED_READ_ROWS) > 1_000 && metrics.get(Metric.SIZED_READ_ROWS) < 1_049);
+                    }
+                    TestUtils.assertEquals(Math.round(expectedSum) + "\t" + expectedCount, actual);
+                }
             } finally {
                 sqlExecutionContext.setQueryEngine(previousEngine);
             }
@@ -168,13 +186,59 @@ public class UnnestDemandTest extends AbstractCairoTest {
         });
     }
 
-    private void assertListsRead(String sql, int expectedRows) throws Exception {
-        final StringSink expected = new StringSink();
-        withQueryEngine(QueryEngine.LEGACY, () -> {
-            try (RecordCursorFactory factory = select(sql)) {
-                print(factory, expected);
+    private static String expectedCross(int limit, boolean isDouble) {
+        final StringSink sink = new StringSink();
+        int count = 0;
+        final int base = (EMPTY_ROWS + 1) * ELEMENTS;
+        for (int w = 0; w < ELEMENTS && count < limit; w++) {
+            final double wv = base - (ELEMENTS - 1 - w);
+            for (int u = 0; u < ELEMENTS && count < limit; u++) {
+                final int uv = base - (ELEMENTS - 1 - u);
+                if (isDouble) {
+                    sink.put((double) uv);
+                } else {
+                    sink.put(uv);
+                }
+                sink.put('\t').put(wv).put('\n');
+                count++;
             }
-        });
+        }
+        return sink.toString();
+    }
+
+    private static String expectedMultiples(int limit, boolean isDouble) {
+        final StringSink sink = new StringSink();
+        for (int i = 0; i < limit; i++) {
+            final int id = EMPTY_ROWS + 1 + i;
+            final int v = id * ELEMENTS;
+            sink.put(id).put('\t');
+            if (isDouble) {
+                sink.put((double) v);
+            } else {
+                sink.put(v);
+            }
+            sink.put('\n');
+        }
+        return sink.toString();
+    }
+
+    private static String expectedRange(int lo, int hi, boolean isDouble) {
+        final StringSink sink = new StringSink();
+        for (int idx = lo; idx < hi; idx++) {
+            final int id = EMPTY_ROWS + 1 + idx / ELEMENTS;
+            final int v = id * ELEMENTS - (ELEMENTS - 1 - idx % ELEMENTS);
+            sink.put(id).put('\t');
+            if (isDouble) {
+                sink.put((double) v);
+            } else {
+                sink.put(v);
+            }
+            sink.put('\n');
+        }
+        return sink.toString();
+    }
+
+    private void assertListsRead(String sql, int expectedRows, String expected) throws Exception {
         final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
         sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
         try (RecordCursorFactory factory = select(sql)) {

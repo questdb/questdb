@@ -34,7 +34,10 @@ import io.questdb.griffin.plan.logical.CursorExpression;
 import io.questdb.griffin.plan.logical.ExpressionVisitor;
 import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.FunctionSourcePlan;
+import io.questdb.griffin.plan.logical.JoinInput;
+import io.questdb.griffin.plan.logical.JoinPlan;
 import io.questdb.griffin.plan.logical.LogicalPlan;
+import io.questdb.griffin.plan.logical.LogicalPlans;
 import io.questdb.griffin.plan.logical.PlanExpressionVisitor;
 import io.questdb.griffin.plan.logical.PlanTable;
 import io.questdb.griffin.plan.logical.PlanTables;
@@ -84,6 +87,7 @@ final class ViewDefinitionReads {
     private final StringSink markedColumn = new StringSink();
     // and the ones it lends to the reads that set none of its OVERRIDABLE variables
     private final LowerCaseCharSequenceHashSet otherReadLentColumns = new LowerCaseCharSequenceHashSet();
+    private final ObjHashSet<Subquery> inlinedSubqueries = new ObjHashSet<>();
     private final ObjList<Subquery> pendingSubqueries = new ObjList<>();
     private final ObjHashSet<Subquery> reachedSubqueries = new ObjHashSet<>();
     private final ExpressionVisitor cursorCollector = expression -> {
@@ -172,16 +176,26 @@ final class ViewDefinitionReads {
         final boolean hasOtherReadWildcard = columns.contains(ViewDefinition.OTHER_READ_WILDCARD);
         final IntList columnIndexes = scan.getSourceColumnIndexes();
         for (int i = 0, n = columnIndexes.size(); i < n; i++) {
-            final String columnName = table.getColumnName(columnIndexes.getQuick(i));
-            if (ViewGraph.isLent(lentColumns, columnName) || !ViewGraph.isLent(otherReadLentColumns, columnName)) {
-                if (columns.add(columnName)) {
-                    columns.remove(markedColumn(columnName));
-                }
-            } else if (!hasOtherReadWildcard && columns.excludes(columnName)) {
-                final int index = columns.keyIndex(markedColumn(columnName));
-                if (index > -1) {
-                    columns.addAt(index, markedColumn.toString());
-                }
+            collectColumn(columns, table.getColumnName(columnIndexes.getQuick(i)), hasOtherReadWildcard);
+        }
+        if (scan.getNativeTimestampColumnName() != null && scan.getNativeTimestampSourceIndex() >= 0) {
+            collectColumn(columns, table.getColumnName(scan.getNativeTimestampSourceIndex()), hasOtherReadWildcard);
+        }
+    }
+
+    private void collectColumn(
+            LowerCaseCharSequenceHashSet columns,
+            String columnName,
+            boolean hasOtherReadWildcard
+    ) {
+        if (ViewGraph.isLent(lentColumns, columnName) || !ViewGraph.isLent(otherReadLentColumns, columnName)) {
+            if (columns.add(columnName)) {
+                columns.remove(markedColumn(columnName));
+            }
+        } else if (!hasOtherReadWildcard && columns.excludes(columnName)) {
+            final int index = columns.keyIndex(markedColumn(columnName));
+            if (index > -1) {
+                columns.addAt(index, markedColumn.toString());
             }
         }
     }
@@ -232,6 +246,15 @@ final class ViewDefinitionReads {
         visitCount++;
         if (plan instanceof ScanPlan scan) {
             scans.add(scan);
+        } else if (functionSources != null && plan instanceof JoinPlan join) {
+            final ObjList<JoinInput> inputs = LogicalPlans.orderedSteps(join);
+            for (int i = 0, n = inputs.size(); i < n; i++) {
+                final Subquery subquery = inputs.getQuick(i).getExpressionSubquery();
+                if (subquery != null) {
+                    reachedSubqueries.add(subquery);
+                    inlinedSubqueries.add(subquery);
+                }
+            }
         }
         if (functionSources != null) {
             plan.visitReads(subqueryVisitor);
@@ -280,7 +303,10 @@ final class ViewDefinitionReads {
             final int rootScanCount = scans.size();
             authorizeScans(executionContext, planTables, rootScanCount);
             while (pendingSubqueries.size() > 0) {
-                pendingSubqueries.popLast().getRoot().walkTopDown(scanCollector);
+                final Subquery subquery = pendingSubqueries.popLast();
+                if (!inlinedSubqueries.contains(subquery)) {
+                    subquery.getRoot().walkTopDown(scanCollector);
+                }
             }
             dependencies.clear();
             for (int i = 0, n = planTables.getTableCount(); i < n; i++) {
@@ -306,6 +332,7 @@ final class ViewDefinitionReads {
         } finally {
             this.functionSources = null;
             scans.clear();
+            inlinedSubqueries.clear();
             pendingSubqueries.clear();
             reachedSubqueries.clear();
             lentColumns.clear();

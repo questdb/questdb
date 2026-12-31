@@ -1,11 +1,16 @@
-//! API to read and use bloom filters
+//! API to read, build, and use bloom filters
+mod builder;
 mod hash;
 mod read;
 mod split_block;
 
+pub use builder::BloomFilterBuilder;
 pub use hash::{hash_byte, hash_native};
 pub use read::{read, read_from_slice, read_from_slice_at_offset, total_size};
-pub use split_block::{insert, is_in_set};
+pub use split_block::{
+    insert, insert_batch, is_in_set, optimal_num_bytes, MAXIMUM_BLOOM_FILTER_BYTES,
+    MINIMUM_BLOOM_FILTER_BYTES,
+};
 
 #[cfg(test)]
 mod tests {

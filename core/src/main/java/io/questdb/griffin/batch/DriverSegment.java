@@ -1740,9 +1740,13 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
         if (sink.readsLongBatches()) {
             serveLongBatches();
         }
-        if (sink.wantsLead() && canPushScanPrefilter()) {
-            isWaitingForSinkLead = true;
-            scan.setSinkAdmitting(true);
+        if (sink.wantsLead()) {
+            if (handedInput != null && activeDriverCount > 1) {
+                sink.endLead();
+            } else if (canPushScanPrefilter()) {
+                isWaitingForSinkLead = true;
+                scan.setSinkAdmitting(true);
+            }
         }
     }
 
@@ -2298,6 +2302,9 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
         if (activeDriverCount > 1) {
             seedFirstObservationsOnce();
         }
+        if (scan instanceof TableScan tableScan && hasBriefSinkOrLatestDemand()) {
+            tableScan.setBriefDemand(true);
+        }
         final Mode target;
         if (activeDriverCount == 1) {
             // while the runtime shuts down it refuses the task, which ends the query as QueryTaskGroup says
@@ -2309,9 +2316,9 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
         } else {
             final long rowCount = Math.min(enoughRows, rowLimit);
             final boolean hasFewRows = !usesLocalDelivery() && BatchRuntime.isSmall(rowCount);
+            // Honor BatchTestHooks#setSmallDataShared(true), which asks tests to run every driver immediately.
+            final boolean isSmallDataShared = context.getCairoEngine().getBatchTestHooks().isSmallDataShared();
             if (hasFewRows && gather != null && delivery == gather) {
-                // Honor BatchTestHooks#setSmallDataShared(true), which asks tests to run every driver immediately.
-                final boolean isSmallDataShared = context.getCairoEngine().getBatchTestHooks().isSmallDataShared();
                 isSmallLimitRamp = !isSmallDataShared && handedInput == null && activeDriverCount > 1;
                 morselRowLimit = isSmallLimitRamp ? Math.min(baseMorselRowLimit, SMALL_LIMIT_MORSEL_ROWS) : baseMorselRowLimit;
                 final int initialWindow = isSmallLimitRamp ? Math.min(SMALL_LIMIT_INITIAL_DRIVERS, activeDriverCount) : activeDriverCount;
@@ -2321,8 +2328,8 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
                 morselRowLimit = baseMorselRowLimit;
                 isSmallLimitRamp = false;
             }
-            final boolean canEndEarly = hasFewRows || latestKeyCount() >= 0 || usesLocalDelivery() && local.canEndInput();
-            final boolean wantsSinkLead = usesLocalDelivery() && local.wantsLead() && handedInput == null;
+            final boolean canEndEarly = hasFewRows || hasBriefSinkOrLatestDemand();
+            final boolean wantsSinkLead = !isSmallDataShared && usesLocalDelivery() && local.wantsLead() && handedInput == null;
             final boolean isLeading = scheduler.getFailedMorsel() < 0
                     && ((wantsSinkLead && canRunWithoutTask())
                     || (openDriverCount < activeDriverCount && !rows.hasCostlyRows() && (canEndEarly || isInputBrief())));
@@ -2421,11 +2428,19 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
             drivers.getQuick(i).renewTask();
         }
         taskCount = activeDriverCount;
-        final boolean isDeferringPeers = usesLocalDelivery()
+        final boolean isSmallDataShared = context.getCairoEngine().getBatchTestHooks().isSmallDataShared();
+        final boolean hasActiveSinkLead = usesLocalDelivery()
                 && local.wantsLead()
                 && !local.isLeadComplete()
                 && handedInput == null
                 && activeDriverCount > 1;
+        if (isSmallDataShared && hasActiveSinkLead) {
+            // Tests asking for all drivers immediately bypass single-driver Phase-1 lead; end admission
+            // before launching parallel tasks so concurrent workers never enter STATE_ADMITTING.
+            local.endLead();
+            onSinkLeadDecided();
+        }
+        final boolean isDeferringPeers = !isSmallDataShared && hasActiveSinkLead;
         final boolean isDeferringDriver0 = isOwnerDrivingFirst
                 && activeDriverCount > 1
                 && hasWorkers()
@@ -2673,12 +2688,16 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
         }
     }
 
+    private boolean hasBriefSinkOrLatestDemand() {
+        return latestKeyCount() >= 0 || usesLocalDelivery() && local.canEndInput();
+    }
+
     @Override
     public void demand(long rows, long enoughRows) {
         if (enoughRows != this.enoughRows) {
             this.enoughRows = enoughRows;
             if (scan instanceof TableScan tableScan) {
-                tableScan.setBriefDemand(enoughRows <= TableScan.MORSEL_ROW_LIMIT);
+                tableScan.setBriefDemand(enoughRows <= TableScan.MORSEL_ROW_LIMIT || hasBriefSinkOrLatestDemand());
             }
         }
     }

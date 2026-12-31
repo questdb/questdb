@@ -1142,6 +1142,11 @@ public class CairoConfigurationWrapper implements CairoConfiguration {
     }
 
     @Override
+    public long getPartitionEncoderParquetRowGroupMaxBytes() {
+        return getDelegate().getPartitionEncoderParquetRowGroupMaxBytes();
+    }
+
+    @Override
     public int getPartitionEncoderParquetRowGroupSize() {
         return getDelegate().getPartitionEncoderParquetRowGroupSize();
     }
@@ -2410,22 +2415,8 @@ public class CairoConfigurationWrapper implements CairoConfiguration {
         return getDelegate().newTimestampFinder();
     }
 
-    @Override
-    public ScanReadMode resolveBatchReadMode() {
-        return getDelegate().resolveBatchReadMode();
-    }
-
-    @Override
-    public QueryEngine resolveSqlQueryEngine(QueryEngine current) {
-        return getDelegate().resolveSqlQueryEngine(current);
-    }
-
     public void setDelegate(CairoConfiguration delegate) {
         this.delegate.set(delegate);
-    }
-
-    public CairoConfiguration unwrapDelegate() {
-        return getDelegate();
     }
 
     @Override

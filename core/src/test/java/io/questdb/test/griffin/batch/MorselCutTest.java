@@ -526,18 +526,9 @@ public class MorselCutTest extends AbstractCairoTest {
             // 3. Reusing a cached join plan with dynamic runtime filter interval pruning across executions:
             //    dynamicIntervalCursor stays non-null after detach(), while origPartitionFrameCursor resets cleanly.
             final String joinSql = "SELECT sum(t.v) FROM t JOIN u ON t.ts = u.ts";
-            final long expectedJoin;
-            final QueryEngine prev = context.getQueryEngine();
-            context.setQueryEngine(QueryEngine.LEGACY);
-            try (
-                    RecordCursorFactory lf = compiler.compile(joinSql, context).getRecordCursorFactory();
-                    RecordCursor lc = lf.getCursor(context)
-            ) {
-                Assert.assertTrue(lc.hasNext());
-                expectedJoin = lc.getRecord().getLong(0);
-            } finally {
-                context.setQueryEngine(prev);
-            }
+            // t.ts = (x - 1) * 864_000 for x in 1..400_000; u.ts = 86_400_000_000 + (y - 1) * 1_000_000 for y in 1..100.
+            // (x - 100_001) * 108 = (y - 1) * 125 has the unique solution y = 1, x = 100_001 since gcd(108, 125) = 1.
+            final long expectedJoin = 100_001L;
             try (RecordCursorFactory factory = compiler.compile(joinSql, context).getRecordCursorFactory()) {
                 for (int i = 0; i < 3; i++) {
                     try (RecordCursor c = factory.getCursor(context)) {

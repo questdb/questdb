@@ -163,17 +163,21 @@ public class ParquetDirectSinkTest extends AbstractCairoTest {
                     ) TIMESTAMP(ts) PARTITION BY DAY WAL FORMAT PARQUET""");
 
             TestUtils.assertEquals(
-                    dumpQuery(QueryEngine.LEGACY, "SELECT \"column\", type FROM table_columns('ds_adapt_direct')"),
-                    dumpQuery(QueryEngine.LEGACY, "SELECT \"column\", type FROM table_columns('ds_adapt_src')")
+                    dumpBatchQuery("SELECT \"column\", type FROM table_columns('ds_adapt_direct')"),
+                    dumpBatchQuery("SELECT \"column\", type FROM table_columns('ds_adapt_src')")
             );
 
-            executeWithEngine(QueryEngine.LEGACY, "INSERT INTO ds_adapt_ref SELECT * FROM ds_adapt_src");
+            executeWithDirectSinkDisabled("INSERT INTO ds_adapt_ref SELECT * FROM ds_adapt_src");
             drainWalQueue();
             executeWithEngine(QueryEngine.BATCH, "INSERT INTO ds_adapt_direct SELECT * FROM ds_adapt_src");
 
             assertZeroWalTransactions("ds_adapt_direct");
             assertAllPartitionsParquet("ds_adapt_direct", 1);
-            assertTableParityBothEngines("ds_adapt_ref", "ds_adapt_direct");
+            assertTableParity("ds_adapt_ref", "ds_adapt_direct");
+            TestUtils.assertEquals(
+                    "c\tmin_id\tmax_id\tsum_id\tmax_dbl\n2000\t1000011\t1022000\t2022011000\t105.0\n",
+                    dumpBatchQuery("SELECT count() c, min(id) min_id, max(id) max_id, sum(id) sum_id, max(smooth_dbl) max_dbl FROM ds_adapt_direct")
+            );
 
             final TableToken token = engine.verifyTableName("ds_adapt_direct");
             final java.nio.file.Path tableDir = java.nio.file.Path.of(root.toString(), token.getDirName());
@@ -459,20 +463,25 @@ public class ParquetDirectSinkTest extends AbstractCairoTest {
                         ts TIMESTAMP
                     ) TIMESTAMP(ts) PARTITION BY DAY WAL FORMAT PARQUET""");
 
-            executeWithEngine(QueryEngine.LEGACY, "INSERT INTO enc_ref SELECT * FROM enc_src");
+            executeWithDirectSinkDisabled("INSERT INTO enc_ref SELECT * FROM enc_src");
             drainWalQueue();
             executeWithEngine(QueryEngine.BATCH, "INSERT INTO enc_direct SELECT * FROM enc_src");
 
             assertZeroWalTransactions("enc_direct");
             assertAllPartitionsParquet("enc_direct", 5);
             assertWalTableHealthy("enc_direct", 0, 0);
-            assertTableParityBothEngines("enc_ref", "enc_direct");
+            assertTableParity("enc_ref", "enc_direct");
 
             // Query using bloom-filter column predicate.
             final String filterSql = "SELECT id, sym, vc, price, ts FROM enc_direct WHERE sym = 'tag_7' ORDER BY ts";
             TestUtils.assertEquals(
-                    dumpQuery(QueryEngine.LEGACY, filterSql.replace("enc_direct", "enc_ref")),
-                    dumpQuery(QueryEngine.BATCH, filterSql)
+                    dumpBatchQuery(filterSql.replace("enc_direct", "enc_ref")),
+                    dumpBatchQuery(filterSql)
+            );
+            // x in 1..120 with x % 15 == 7 -> {7, 22, 37, 52, 67, 82, 97, 112}: 8 rows, sum(id)=476; x=7 and x=112 have x % 7 == 0 (vc NULL) -> 6 non-null vc.
+            TestUtils.assertEquals(
+                    "c\ts\tvc_cnt\n8\t476\t6\n",
+                    dumpBatchQuery("SELECT count() c, sum(id) s, count(vc) vc_cnt FROM enc_direct WHERE sym = 'tag_7'")
             );
         });
     }
@@ -501,12 +510,20 @@ public class ParquetDirectSinkTest extends AbstractCairoTest {
             granularities.add("WEEK");
             granularities.add("MONTH");
             granularities.add("YEAR");
+            final String expectedCalRows = """
+                    id\tts
+                    1\t1970-01-01T12:00:00.000000Z
+                    2\t1970-01-05T00:00:00.000000Z
+                    3\t2024-02-28T23:59:59.000000Z
+                    4\t2024-02-29T12:00:00.000000Z
+                    5\t2024-03-01T00:00:00.000000Z
+                    6\t2025-01-01T00:00:00.000000Z
+                    """;
             for (int g = 0, gn = granularities.size(); g < gn; g++) {
                 final String gran = granularities.getQuick(g);
                 final String refName = "gran_ref_" + gran.toLowerCase();
                 final String dirName = "gran_dir_" + gran.toLowerCase();
-                executeWithEngine(
-                        QueryEngine.LEGACY,
+                executeWithDirectSinkDisabled(
                         "CREATE TABLE " + refName + " AS (SELECT * FROM cal_src ORDER BY id DESC) TIMESTAMP(ts) PARTITION BY " + gran + " WAL FORMAT PARQUET"
                 );
                 drainWalQueue();
@@ -516,10 +533,11 @@ public class ParquetDirectSinkTest extends AbstractCairoTest {
                 );
                 assertNoWalSegments(dirName);
                 assertWalTableHealthy(dirName, 0, 0);
-                assertTableParityBothEngines(refName, dirName);
+                assertTableParity(refName, dirName);
+                TestUtils.assertEquals(expectedCalRows, dumpBatchQuery("SELECT id, ts FROM " + dirName + " ORDER BY ts, id"));
                 TestUtils.assertEquals(
-                        dumpQuery(QueryEngine.LEGACY, "SELECT name, numRows, isParquet FROM table_partitions('" + refName + "') ORDER BY name"),
-                        dumpQuery(QueryEngine.LEGACY, "SELECT name, numRows, isParquet FROM table_partitions('" + dirName + "') ORDER BY name")
+                        dumpBatchQuery("SELECT name, numRows, isParquet FROM table_partitions('" + refName + "') ORDER BY name"),
+                        dumpBatchQuery("SELECT name, numRows, isParquet FROM table_partitions('" + dirName + "') ORDER BY name")
                 );
             }
 
@@ -535,8 +553,7 @@ public class ParquetDirectSinkTest extends AbstractCairoTest {
                         FROM long_sequence(20)
                     )""");
 
-            executeWithEngine(
-                    QueryEngine.LEGACY,
+            executeWithDirectSinkDisabled(
                     "CREATE TABLE ns_ref AS (SELECT id, tag, ts_ns FROM ns_src ORDER BY id DESC) TIMESTAMP(ts_ns) PARTITION BY DAY WAL FORMAT PARQUET"
             );
             drainWalQueue();
@@ -546,27 +563,39 @@ public class ParquetDirectSinkTest extends AbstractCairoTest {
             );
             assertNoWalSegments("ns_dir");
             assertAllPartitionsParquet("ns_dir", 10);
-            assertTableParityBothEngines("ns_ref", "ns_dir", "ts_ns");
+            assertTableParity("ns_ref", "ns_dir", "ts_ns");
+            TestUtils.assertEquals(
+                    "c\tlo\thi\tmin_ts\tmax_ts\n20\t1\t20\t2024-06-01T00:00:00.000000000Z\t2024-06-10T12:00:00.000000000Z\n",
+                    dumpBatchQuery("SELECT count() c, min(id) lo, max(id) hi, min(ts_ns) min_ts, max(ts_ns) max_ts FROM ns_dir")
+            );
 
             // Micro -> Nano scaling into FORMAT PARQUET WAL table
             execute("CREATE TABLE scale_to_ns_ref (id LONG, tag VARCHAR, ts TIMESTAMP_NS) TIMESTAMP(ts) PARTITION BY DAY WAL FORMAT PARQUET");
             execute("CREATE TABLE scale_to_ns_dir (id LONG, tag VARCHAR, ts TIMESTAMP_NS) TIMESTAMP(ts) PARTITION BY DAY WAL FORMAT PARQUET");
-            executeWithEngine(QueryEngine.LEGACY, "INSERT INTO scale_to_ns_ref SELECT id, tag, ts_us FROM ns_src");
+            executeWithDirectSinkDisabled("INSERT INTO scale_to_ns_ref SELECT id, tag, ts_us FROM ns_src");
             drainWalQueue();
             executeWithEngine(QueryEngine.BATCH, "INSERT INTO scale_to_ns_dir SELECT id, tag, ts_us FROM ns_src");
             assertZeroWalTransactions("scale_to_ns_dir");
             assertAllPartitionsParquet("scale_to_ns_dir", 10);
-            assertTableParityBothEngines("scale_to_ns_ref", "scale_to_ns_dir");
+            assertTableParity("scale_to_ns_ref", "scale_to_ns_dir");
+            TestUtils.assertEquals(
+                    "c\tlo\thi\tmin_ts\tmax_ts\n20\t1\t20\t2024-06-01T00:00:00.000000000Z\t2024-06-10T12:00:00.000000000Z\n",
+                    dumpBatchQuery("SELECT count() c, min(id) lo, max(id) hi, min(ts) min_ts, max(ts) max_ts FROM scale_to_ns_dir")
+            );
 
             // Nano -> Micro scaling into FORMAT PARQUET WAL table
             execute("CREATE TABLE scale_to_us_ref (id LONG, tag VARCHAR, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL FORMAT PARQUET");
             execute("CREATE TABLE scale_to_us_dir (id LONG, tag VARCHAR, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL FORMAT PARQUET");
-            executeWithEngine(QueryEngine.LEGACY, "INSERT INTO scale_to_us_ref SELECT id, tag, ts_ns FROM ns_src");
+            executeWithDirectSinkDisabled("INSERT INTO scale_to_us_ref SELECT id, tag, ts_ns FROM ns_src");
             drainWalQueue();
             executeWithEngine(QueryEngine.BATCH, "INSERT INTO scale_to_us_dir SELECT id, tag, ts_ns FROM ns_src");
             assertZeroWalTransactions("scale_to_us_dir");
             assertAllPartitionsParquet("scale_to_us_dir", 10);
-            assertTableParityBothEngines("scale_to_us_ref", "scale_to_us_dir");
+            assertTableParity("scale_to_us_ref", "scale_to_us_dir");
+            TestUtils.assertEquals(
+                    "c\tlo\thi\tmin_ts\tmax_ts\n20\t1\t20\t2024-06-01T00:00:00.000000Z\t2024-06-10T12:00:00.000000Z\n",
+                    dumpBatchQuery("SELECT count() c, min(id) lo, max(id) hi, min(ts) min_ts, max(ts) max_ts FROM scale_to_us_dir")
+            );
         });
     }
 
@@ -576,8 +605,7 @@ public class ParquetDirectSinkTest extends AbstractCairoTest {
             createRichSourceTable("rich_src", 360);
 
             // 1. Sorted input (15 day partitions, zero-sort fast path!).
-            executeWithEngine(
-                    QueryEngine.LEGACY,
+            executeWithDirectSinkDisabled(
                     "CREATE TABLE pq_sorted_ref AS (SELECT * FROM rich_src) TIMESTAMP(ts) PARTITION BY DAY WAL FORMAT PARQUET"
             );
             drainWalQueue();
@@ -589,11 +617,14 @@ public class ParquetDirectSinkTest extends AbstractCairoTest {
             assertNoWalSegments("pq_sorted_dir");
             assertWalTableHealthy("pq_sorted_dir", 0, 0);
             assertAllPartitionsParquet("pq_sorted_dir", 15);
-            assertTableParityBothEngines("pq_sorted_ref", "pq_sorted_dir");
+            assertTableParity("pq_sorted_ref", "pq_sorted_dir");
+            TestUtils.assertEquals(
+                    "c\ts\tc_int\tc_sym\tc_var\n360\t64980\t288\t288\t288\n",
+                    dumpBatchQuery("SELECT count() c, sum(id) s, count(v_int) c_int, count(s_sym) c_sym, count(s_var) c_var FROM pq_sorted_dir")
+            );
 
             // 2. Out-of-order input (LSD radix sort + interleaved multi-partition scatter!).
-            executeWithEngine(
-                    QueryEngine.LEGACY,
+            executeWithDirectSinkDisabled(
                     "CREATE TABLE pq_unsorted_ref AS (SELECT * FROM rich_src ORDER BY (id * 37) % 360) TIMESTAMP(ts) PARTITION BY DAY WAL FORMAT PARQUET"
             );
             drainWalQueue();
@@ -605,9 +636,9 @@ public class ParquetDirectSinkTest extends AbstractCairoTest {
             assertNoWalSegments("pq_unsorted_dir");
             assertWalTableHealthy("pq_unsorted_dir", 0, 0);
             assertAllPartitionsParquet("pq_unsorted_dir", 15);
-            assertTableParityBothEngines("pq_unsorted_ref", "pq_unsorted_dir");
+            assertTableParity("pq_unsorted_ref", "pq_unsorted_dir");
             // Unsorted input must produce identical sorted rows as sorted input.
-            assertTableParityBothEngines("pq_sorted_dir", "pq_unsorted_dir");
+            assertTableParity("pq_sorted_dir", "pq_unsorted_dir");
 
             // 3. Direct CTAS reading FROM a Parquet table (exercises LAYOUT_VARCHAR_SLICE / LAYOUT_DICT!).
             executeWithEngine(
@@ -616,7 +647,7 @@ public class ParquetDirectSinkTest extends AbstractCairoTest {
             );
             assertNoWalSegments("pq_from_pq");
             assertAllPartitionsParquet("pq_from_pq", 15);
-            assertTableParityBothEngines("pq_sorted_dir", "pq_from_pq");
+            assertTableParity("pq_sorted_dir", "pq_from_pq");
         });
     }
 
@@ -630,20 +661,20 @@ public class ParquetDirectSinkTest extends AbstractCairoTest {
             execute("CREATE TABLE ins_dir AS (SELECT * FROM ins_src WHERE 1 = 0) TIMESTAMP(ts) PARTITION BY DAY WAL FORMAT PARQUET");
 
             // 1. First bulk INSERT into empty table (days 1-2): direct Parquet fast path, 0 WAL txns!
-            executeWithEngine(QueryEngine.LEGACY, "INSERT INTO ins_ref SELECT * FROM ins_src WHERE ts < '2024-01-03T00:00:00.000000Z'");
+            executeWithDirectSinkDisabled("INSERT INTO ins_ref SELECT * FROM ins_src WHERE ts < '2024-01-03T00:00:00.000000Z'");
             drainWalQueue();
             executeWithEngine(QueryEngine.BATCH, "INSERT INTO ins_dir SELECT * FROM ins_src WHERE ts < '2024-01-03T00:00:00.000000Z'");
             assertZeroWalTransactions("ins_dir");
             assertAllPartitionsParquet("ins_dir", 2);
-            assertTableParityBothEngines("ins_ref", "ins_dir");
+            assertTableParity("ins_ref", "ins_dir");
 
             // 2. Second bulk INSERT into non-overlapping future days (days 4-5): still direct Parquet fast path, 0 WAL!
-            executeWithEngine(QueryEngine.LEGACY, "INSERT INTO ins_ref SELECT * FROM ins_src WHERE ts >= '2024-01-04T00:00:00.000000Z'");
+            executeWithDirectSinkDisabled("INSERT INTO ins_ref SELECT * FROM ins_src WHERE ts >= '2024-01-04T00:00:00.000000Z'");
             drainWalQueue();
             executeWithEngine(QueryEngine.BATCH, "INSERT INTO ins_dir SELECT * FROM ins_src WHERE ts >= '2024-01-04T00:00:00.000000Z'");
             assertZeroWalTransactions("ins_dir");
             assertAllPartitionsParquet("ins_dir", 4);
-            assertTableParityBothEngines("ins_ref", "ins_dir");
+            assertTableParity("ins_ref", "ins_dir");
 
             // 3. Mid-stream overlap fallback: batch 0 has fresh day 3 (2024-01-03), later rows overlap day 1 (2024-01-01)!
             // Create a large enough source (> 1 batch = 65_536 rows) so batch 0 buffers day 6 and batch 1 hits overlap on day 1!
@@ -665,7 +696,7 @@ public class ParquetDirectSinkTest extends AbstractCairoTest {
             execute("INSERT INTO mid_dir VALUES (0, 'seed', '2024-01-01T00:00:00.000000Z')");
             drainWalQueue();
 
-            executeWithEngine(QueryEngine.LEGACY, "INSERT INTO mid_ref SELECT id, sym_s::SYMBOL, ts FROM mid_src");
+            executeWithDirectSinkDisabled("INSERT INTO mid_ref SELECT id, sym_s::SYMBOL, ts FROM mid_src");
             executeWithEngine(QueryEngine.BATCH, "INSERT INTO mid_dir SELECT id, sym_s::SYMBOL, ts FROM mid_src");
             drainWalQueue();
             assertQuery("SELECT count(), min(id), max(id) FROM mid_dir")
@@ -673,10 +704,10 @@ public class ParquetDirectSinkTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .returns("count\tmin\tmax\n72001\t0\t72000\n");
-            TestUtils.assertEquals(
-                    dumpQuery(QueryEngine.LEGACY, "SELECT count(), sum(id), count_distinct(sym_s) FROM mid_ref"),
-                    dumpQuery(QueryEngine.BATCH, "SELECT count(), sum(id), count_distinct(sym_s) FROM mid_dir")
-            );
+            // id=0 + 1..72_000 -> sum = 72_000*72_001/2 = 2_592_036_000; 6 distinct symbols ('seed', 'm_0'..'m_4').
+            final String midExpected = "count\tsum\tcount_distinct\n72001\t2592036000\t6\n";
+            TestUtils.assertEquals(midExpected, dumpBatchQuery("SELECT count(), sum(id), count_distinct(sym_s) FROM mid_ref"));
+            TestUtils.assertEquals(midExpected, dumpBatchQuery("SELECT count(), sum(id), count_distinct(sym_s) FROM mid_dir"));
 
             // 4. Omitted target columns (SYMBOL, VARCHAR, DECIMAL, BINARY omitted -> must be NULL with symbol null flag!).
             execute("""
@@ -697,12 +728,16 @@ public class ParquetDirectSinkTest extends AbstractCairoTest {
                         omitted_bin BINARY,
                         ts TIMESTAMP
                     ) TIMESTAMP(ts) PARTITION BY DAY WAL FORMAT PARQUET""");
-            executeWithEngine(QueryEngine.LEGACY, "INSERT INTO omit_ref (id, ts) SELECT id, ts FROM ins_src");
+            executeWithDirectSinkDisabled("INSERT INTO omit_ref (id, ts) SELECT id, ts FROM ins_src");
             drainWalQueue();
             executeWithEngine(QueryEngine.BATCH, "INSERT INTO omit_dir (id, ts) SELECT id, ts FROM ins_src");
             assertZeroWalTransactions("omit_dir");
             assertAllPartitionsParquet("omit_dir", 5);
-            assertTableParityBothEngines("omit_ref", "omit_dir");
+            assertTableParity("omit_ref", "omit_dir");
+            TestUtils.assertEquals(
+                    "c\tc_sym\tc_vc\tc_dec\tc_bin\n120\t0\t0\t0\t0\n",
+                    dumpBatchQuery("SELECT count() c, count(omitted_sym) c_sym, count(omitted_vc) c_vc, count(omitted_dec) c_dec, sum(CASE WHEN omitted_bin IS NOT NULL THEN 1 ELSE 0 END) c_bin FROM omit_dir")
+            );
 
             // 5. Dedup and indexed-symbol FORMAT PARQUET WAL tables cleanly fall back to WAL without error.
             execute("CREATE TABLE dedup_pq (id LONG, k INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL FORMAT PARQUET DEDUP UPSERT KEYS(ts, k)");
@@ -770,8 +805,7 @@ public class ParquetDirectSinkTest extends AbstractCairoTest {
             ParquetPartitionSink.setMinInsertRowsForTesting(1);
             createRichSourceTable("life_src", 120); // 5 days: 2024-01-01 .. 2024-01-05
 
-            executeWithEngine(
-                    QueryEngine.LEGACY,
+            executeWithDirectSinkDisabled(
                     "CREATE TABLE life_ref AS (SELECT * FROM life_src) TIMESTAMP(ts) PARTITION BY DAY WAL FORMAT PARQUET"
             );
             drainWalQueue();
@@ -794,7 +828,7 @@ public class ParquetDirectSinkTest extends AbstractCairoTest {
             execute(String.format(inOrderInsert, "life_dir"));
             execute(String.format(o3Insert, "life_dir"));
             drainWalQueue();
-            assertTableParityBothEngines("life_ref", "life_dir");
+            assertTableParity("life_ref", "life_dir");
             assertWalTableHealthy("life_dir", 2, 2);
 
             // 2. ALTER TABLE ADD COLUMN, DROP COLUMN, DROP PARTITION, CONVERT PARTITION TO NATIVE.
@@ -810,9 +844,9 @@ public class ParquetDirectSinkTest extends AbstractCairoTest {
                 execute("ALTER TABLE " + tbl + " CONVERT PARTITION TO NATIVE LIST '2024-01-03'");
             }
             drainWalQueue();
-            assertTableParityBothEngines("life_ref", "life_dir");
+            assertTableParity("life_ref", "life_dir");
 
-            final String expectedBeforeRestart = dumpQuery(QueryEngine.LEGACY, "SELECT * FROM life_dir ORDER BY ts, id");
+            final String expectedBeforeRestart = dumpBatchQuery("SELECT * FROM life_dir ORDER BY ts, id");
 
             // 3. Full engine restart & reopen against the exact same root directory!
             engine.releaseAllWriters();
@@ -822,14 +856,15 @@ public class ParquetDirectSinkTest extends AbstractCairoTest {
             try (CairoEngine reopened = new CairoEngine(configuration);
                  SqlExecutionContextImpl reopenCtx = new SqlExecutionContextImpl(reopened, 1)) {
                 reopenCtx.with(AllowAllSecurityContext.INSTANCE);
-                // Read under both LEGACY and BATCH on the freshly reopened engine.
-                reopenCtx.setQueryEngine(QueryEngine.LEGACY);
-                TestUtils.assertEquals(expectedBeforeRestart, dumpQuery(reopened, reopenCtx, "SELECT * FROM life_dir ORDER BY ts, id"));
                 reopenCtx.setQueryEngine(QueryEngine.BATCH);
                 TestUtils.assertEquals(expectedBeforeRestart, dumpQuery(reopened, reopenCtx, "SELECT * FROM life_dir ORDER BY ts, id"));
+                // 120 + 3 inserted - 24 dropped (day 1) = 99 rows; min(id)=25, max(id)=9003, 1 non-null extra_vc.
+                TestUtils.assertEquals(
+                        "c\tlo\thi\tec\n99\t25\t9003\t1\n",
+                        dumpQuery(reopened, reopenCtx, "SELECT count() c, min(id) lo, max(id) hi, count(extra_vc) ec FROM life_dir")
+                );
 
                 // Verify wal_tables() reports healthy non-suspended state with matching txns.
-                reopenCtx.setQueryEngine(QueryEngine.LEGACY);
                 final String walState = dumpQuery(reopened, reopenCtx, "SELECT suspended, bufferedTxnSize, (sequencerTxn = writerTxn) AS synced FROM wal_tables() WHERE name = 'life_dir'");
                 TestUtils.assertEquals("suspended\tbufferedTxnSize\tsynced\nfalse\t0\ttrue\n", walState);
             }
@@ -911,10 +946,15 @@ public class ParquetDirectSinkTest extends AbstractCairoTest {
 
             // Apply the exact same transactions to reference table.
             execute("INSERT INTO race_ref VALUES (-3, 'concurrent_sym', 'conc_vc', 'conc_s', '2024-07-01T02:00:00.000000Z')");
-            executeWithEngine(QueryEngine.LEGACY, "INSERT INTO race_ref SELECT * FROM race_src");
+            executeWithDirectSinkDisabled("INSERT INTO race_ref SELECT * FROM race_src");
             drainWalQueue();
 
-            assertTableParityBothEngines("race_ref", "race_dir");
+            assertTableParity("race_ref", "race_dir");
+            // Seeded (-1,-2,-3 -> sum -6) + 1..72 (sum 2628) = 75 rows, sum 2622, 5 distinct non-null symbols.
+            TestUtils.assertEquals(
+                    "c\ts\tsyms\n75\t2622\t5\n",
+                    dumpBatchQuery("SELECT count() c, sum(id) s, count_distinct(sym) syms FROM race_dir")
+            );
             assertQuery("SELECT count() FROM race_dir").noLeakCheck().noRandomAccess().expectSize().returns("count\n75\n");
             assertWalTableHealthy("race_dir", 3, 3);
             assertNoStagingDirsUnderDbRoot();
@@ -1045,14 +1085,12 @@ public class ParquetDirectSinkTest extends AbstractCairoTest {
             Assert.assertFalse(new File(tableDir, ".pq_direct_1").exists());
             Assert.assertFalse(new File(tableDir, ".pq_direct_0_999999_99").exists());
 
-            // Restart and read under both engines to verify _pm integrity.
+            // Restart and read on the freshly reopened engine to verify _pm integrity.
             engine.releaseAllWriters();
             engine.releaseAllReaders();
             try (CairoEngine reopened = new CairoEngine(configuration);
                  SqlExecutionContextImpl reopenCtx = new SqlExecutionContextImpl(reopened, 1)) {
                 reopenCtx.with(AllowAllSecurityContext.INSTANCE);
-                reopenCtx.setQueryEngine(QueryEngine.LEGACY);
-                TestUtils.assertEquals("count\tmin\tmax\n48\t1\t48\n", dumpQuery(reopened, reopenCtx, "SELECT count(), min(id), max(id) FROM crash_pq"));
                 reopenCtx.setQueryEngine(QueryEngine.BATCH);
                 TestUtils.assertEquals("count\tmin\tmax\n48\t1\t48\n", dumpQuery(reopened, reopenCtx, "SELECT count(), min(id), max(id) FROM crash_pq"));
             }
@@ -1178,7 +1216,7 @@ public class ParquetDirectSinkTest extends AbstractCairoTest {
             drainWalQueue();
             execute("INSERT INTO split_pq VALUES (-1, '2024-04-01T09:00:00.000001Z')");
             drainWalQueue();
-            final String partsBeforeDrop = dumpQuery(QueryEngine.LEGACY, "SELECT name FROM table_partitions('split_pq') ORDER BY name");
+            final String partsBeforeDrop = dumpBatchQuery("SELECT name FROM table_partitions('split_pq') ORDER BY name");
             Assert.assertTrue("expected split partition in table_partitions: " + partsBeforeDrop, partsBeforeDrop.contains("2024-04-01T09"));
 
             // Remove ONLY the lower half [00:00 .. 09:00:00.000001) via WAL replace-range, leaving ONLY the mid-day split!
@@ -1191,10 +1229,10 @@ public class ParquetDirectSinkTest extends AbstractCairoTest {
             }
             drainWalQueue();
 
-            final String partsAfterAttach = dumpQuery(QueryEngine.LEGACY, "SELECT name FROM table_partitions('split_pq') ORDER BY name");
+            final String partsAfterAttach = dumpBatchQuery("SELECT name FROM table_partitions('split_pq') ORDER BY name");
             Assert.assertTrue("expected only mid-day split partition to exist: " + partsAfterAttach, partsAfterAttach.contains("2024-04-01T09"));
             Assert.assertFalse("lower half 2024-04-01 must have been dropped: " + partsAfterAttach, partsAfterAttach.contains("\n2024-04-01\n"));
-            final String remainingBefore = dumpQuery(QueryEngine.LEGACY, "SELECT count() FROM split_pq");
+            final String remainingBefore = dumpBatchQuery("SELECT count() FROM split_pq");
             final long beforeCount = Long.parseLong(remainingBefore.split("\n")[1].trim());
             Assert.assertTrue("split upper half must hold rows", beforeCount > 0);
 
@@ -1231,13 +1269,13 @@ public class ParquetDirectSinkTest extends AbstractCairoTest {
             minGrans.add("5 MINUTES");
             minGrans.add("15 MINUTES");
             minGrans.add("30 MINUTES");
+            final int[] expectedMinParts = {18, 6, 3};
             for (int g = 0; g < minGrans.size(); g++) {
                 final String gran = minGrans.getQuick(g);
                 final String suffix = gran.replace(" ", "_").toLowerCase();
                 final String refTbl = "min_ref_" + suffix;
                 final String dirTbl = "min_dir_" + suffix;
-                executeWithEngine(
-                        QueryEngine.LEGACY,
+                executeWithDirectSinkDisabled(
                         "CREATE TABLE " + refTbl + " AS (SELECT * FROM min_src ORDER BY id DESC) TIMESTAMP(ts) PARTITION BY " + gran + " WAL FORMAT PARQUET"
                 );
                 drainWalQueue();
@@ -1247,10 +1285,15 @@ public class ParquetDirectSinkTest extends AbstractCairoTest {
                 );
                 assertNoWalSegments(dirTbl);
                 assertWalTableHealthy(dirTbl, 0, 0);
-                assertTableParityBothEngines(refTbl, dirTbl);
+                assertAllPartitionsParquet(dirTbl, expectedMinParts[g]);
+                assertTableParity(refTbl, dirTbl);
                 TestUtils.assertEquals(
-                        dumpQuery(QueryEngine.LEGACY, "SELECT name, numRows, isParquet FROM table_partitions('" + refTbl + "') ORDER BY name"),
-                        dumpQuery(QueryEngine.LEGACY, "SELECT name, numRows, isParquet FROM table_partitions('" + dirTbl + "') ORDER BY name")
+                        "c\tlo\thi\n90\t1\t90\n",
+                        dumpBatchQuery("SELECT count() c, min(id) lo, max(id) hi FROM " + dirTbl)
+                );
+                TestUtils.assertEquals(
+                        dumpBatchQuery("SELECT name, numRows, isParquet FROM table_partitions('" + refTbl + "') ORDER BY name"),
+                        dumpBatchQuery("SELECT name, numRows, isParquet FROM table_partitions('" + dirTbl + "') ORDER BY name")
                 );
             }
         });
@@ -1292,7 +1335,6 @@ public class ParquetDirectSinkTest extends AbstractCairoTest {
                             "CREATE TABLE " + tbl + " AS (SELECT * FROM " + srcTbl + ") TIMESTAMP(ts) PARTITION BY DAY WAL FORMAT PARQUET",
                             firstCtx
                     );
-                    firstCtx.setQueryEngine(QueryEngine.LEGACY);
                     final TableToken tok = firstEngine.verifyTableName(tbl);
                     try (Path walPath = new Path().of(modeCfg.getDbRoot()).concat(tok).concat("wal1")) {
                         Assert.assertFalse("expected 0 WAL segments for " + tbl, modeCfg.getFilesFacade().exists(walPath.$()));
@@ -1310,7 +1352,6 @@ public class ParquetDirectSinkTest extends AbstractCairoTest {
                     reopenCtx.with(AllowAllSecurityContext.INSTANCE);
                     reopenCtx.setQueryEngine(QueryEngine.BATCH);
                     TestUtils.assertEquals(before, dumpQuery(reopened, reopenCtx, "SELECT * FROM " + tbl + " ORDER BY ts, id"));
-                    reopenCtx.setQueryEngine(QueryEngine.LEGACY);
                     TestUtils.assertEquals(
                             "suspended\tbufferedTxnSize\nfalse\t0\n",
                             dumpQuery(reopened, reopenCtx, "SELECT suspended, bufferedTxnSize FROM wal_tables() WHERE name = '" + tbl + "'")
@@ -1401,7 +1442,6 @@ public class ParquetDirectSinkTest extends AbstractCairoTest {
                 } finally {
                     failFsync.set(false);
                 }
-                fiCtx.setQueryEngine(QueryEngine.LEGACY);
                 TestUtils.assertEquals("count\n0\n", dumpQuery(fiEngine, fiCtx, "SELECT count() FROM fs_pq"));
                 final TableToken fsTok = fiEngine.verifyTableName("fs_pq");
                 final File[] entries = new File(fsyncRoot, fsTok.getDirName()).listFiles();
@@ -1624,19 +1664,28 @@ public class ParquetDirectSinkTest extends AbstractCairoTest {
                         FROM long_sequence(48)
                     ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL""");
 
-            executeWithEngine(QueryEngine.LEGACY, "INSERT INTO sym_ref SELECT * FROM sym_in");
+            executeWithDirectSinkDisabled("INSERT INTO sym_ref SELECT * FROM sym_in");
             drainWalQueue();
             executeWithEngine(QueryEngine.BATCH, "INSERT INTO sym_dir SELECT * FROM sym_in");
             // Committed directly with zero additional WAL txn (seqTxn stays at 1 from seed)!
             assertWalTableHealthy("sym_dir", 1, 1);
             assertAllPartitionsParquet("sym_dir", 3);
-            assertTableParityBothEngines("sym_ref", "sym_dir");
+            assertTableParity("sym_ref", "sym_dir");
+            // 3 seeded + 48 incoming = 51 rows; s1 has 8 NULLs (43 non-null, 6 distinct including ''); s2 has 1+12 NULLs (38 non-null, 3 distinct).
+            TestUtils.assertEquals(
+                    "c\tc1\tc2\td1\td2\n51\t43\t38\t6\t3\n",
+                    dumpBatchQuery("SELECT count() c, count(s1) c1, count(s2) c2, count_distinct(s1) d1, count_distinct(s2) d2 FROM sym_dir")
+            );
 
             // Follow-up O3 WAL insert referencing both pre-existing and newly merged direct symbols + restart!
             execute("INSERT INTO sym_ref VALUES (999, 'delta', 'x3_new', '2024-03-02T12:30:00.000000Z')");
             execute("INSERT INTO sym_dir VALUES (999, 'delta', 'x3_new', '2024-03-02T12:30:00.000000Z')");
             drainWalQueue();
-            assertTableParityBothEngines("sym_ref", "sym_dir");
+            assertTableParity("sym_ref", "sym_dir");
+            TestUtils.assertEquals(
+                    "c\tc1\tc2\n52\t44\t39\n",
+                    dumpBatchQuery("SELECT count() c, count(s1) c1, count(s2) c2 FROM sym_dir")
+            );
         });
     }
 
@@ -1671,8 +1720,7 @@ public class ParquetDirectSinkTest extends AbstractCairoTest {
                     FROM edge_src
                     WHERE id % 2 = 1
                     ORDER BY ts DESC""";
-            executeWithEngine(
-                    QueryEngine.LEGACY,
+            executeWithDirectSinkDisabled(
                     "CREATE TABLE edge_ref AS (" + complexSelect + ") TIMESTAMP(ts) PARTITION BY DAY WAL FORMAT PARQUET"
             );
             drainWalQueue();
@@ -1682,11 +1730,15 @@ public class ParquetDirectSinkTest extends AbstractCairoTest {
             );
             assertNoWalSegments("edge_dir");
             assertAllPartitionsParquet("edge_dir", 5);
-            assertTableParityBothEngines("edge_ref", "edge_dir");
+            assertTableParity("edge_ref", "edge_dir");
+            // Odd ids in 1..120 -> 60 rows, min=1, max=119, sum=60^2=3600, sum(42)=2520.
+            TestUtils.assertEquals(
+                    "c\tlo\thi\ts\tsc\n60\t1\t119\t3600\t2520\n",
+                    dumpBatchQuery("SELECT count() c, min(id) lo, max(id) hi, sum(id) s, sum(c_int) sc FROM edge_dir")
+            );
 
             // 1b. Filtered native VARCHAR with aux-only predicate (`s_var IS NOT NULL` / `length(s_var) > 0`).
-            executeWithEngine(
-                    QueryEngine.LEGACY,
+            executeWithDirectSinkDisabled(
                     "CREATE TABLE aux_vc_ref AS (SELECT id, s_var, ts FROM edge_src WHERE s_var IS NOT NULL AND length(s_var) > 0) TIMESTAMP(ts) PARTITION BY DAY WAL FORMAT PARQUET"
             );
             drainWalQueue();
@@ -1695,7 +1747,9 @@ public class ParquetDirectSinkTest extends AbstractCairoTest {
                     "CREATE TABLE aux_vc_dir AS (SELECT id, s_var, ts FROM edge_src WHERE s_var IS NOT NULL AND length(s_var) > 0) TIMESTAMP(ts) PARTITION BY DAY WAL FORMAT PARQUET"
             );
             drainWalQueue();
-            assertTableParityBothEngines("aux_vc_ref", "aux_vc_dir");
+            assertTableParity("aux_vc_ref", "aux_vc_dir");
+            // 120 rows minus x%5==0 (NULL, 24) and x%5==1 ('', 24) = 72 rows.
+            TestUtils.assertEquals("c\n72\n", dumpBatchQuery("SELECT count() c FROM aux_vc_dir"));
 
             // 2. Negative (pre-1970) and NULL designated timestamps hit clean fallback and throw QuestDB's canonical error.
             execute("""
@@ -1966,14 +2020,15 @@ public class ParquetDirectSinkTest extends AbstractCairoTest {
                 Assert.assertFalse("lv_after_ctas must stay valid after seeding", ctasLv.isInvalid());
                 Assert.assertEquals(LiveViewState.SEED_STATE_ACTIVE, ctasLv.getStateReader().getSeedState());
 
-                final String expectedCtas = dumpQuery(
-                        QueryEngine.LEGACY,
+                final String expectedCtas = dumpBatchQuery(
                         "SELECT ts, sym, id, sum(id) OVER (PARTITION BY sym ORDER BY ts ROWS BETWEEN 3 PRECEDING AND CURRENT ROW) AS s FROM lv_ctas ORDER BY ts, sym"
                 );
                 TestUtils.assertEquals(
                         expectedCtas,
-                        dumpQuery(QueryEngine.LEGACY, "SELECT ts, sym, id, s FROM lv_after_ctas ORDER BY ts, sym")
+                        dumpBatchQuery("SELECT ts, sym, id, s FROM lv_after_ctas ORDER BY ts, sym")
                 );
+                // s_0 last 4 ids before WAL insert: 36 + 40 + 44 + 48 = 168.0.
+                TestUtils.assertEquals("s\n168.0\n", dumpBatchQuery("SELECT s FROM lv_after_ctas WHERE id = 48"));
                 assertQuery("SELECT count() FROM lv_after_ctas").noLeakCheck().noRandomAccess().expectSize().returns("count\n48\n");
 
                 // Subsequent WAL INSERT on lv_ctas must apply incrementally without duplicating seeded rows!
@@ -1981,14 +2036,15 @@ public class ParquetDirectSinkTest extends AbstractCairoTest {
                 drainWalQueue();
                 driveLiveViewToQuiescence(lvJob, "lv_after_ctas");
                 Assert.assertFalse("lv_after_ctas must stay valid after incremental WAL insert", ctasLv.isInvalid());
-                final String expectedCtasAfterWal = dumpQuery(
-                        QueryEngine.LEGACY,
+                final String expectedCtasAfterWal = dumpBatchQuery(
                         "SELECT ts, sym, id, sum(id) OVER (PARTITION BY sym ORDER BY ts ROWS BETWEEN 3 PRECEDING AND CURRENT ROW) AS s FROM lv_ctas ORDER BY ts, sym"
                 );
                 TestUtils.assertEquals(
                         expectedCtasAfterWal,
-                        dumpQuery(QueryEngine.LEGACY, "SELECT ts, sym, id, s FROM lv_after_ctas ORDER BY ts, sym")
+                        dumpBatchQuery("SELECT ts, sym, id, s FROM lv_after_ctas ORDER BY ts, sym")
                 );
+                // s_1 window ending at id=99: 37 + 41 + 45 + 99 = 222.0.
+                TestUtils.assertEquals("s\n222.0\n", dumpBatchQuery("SELECT s FROM lv_after_ctas WHERE id = 99"));
                 assertQuery("SELECT count() FROM lv_after_ctas").noLeakCheck().noRandomAccess().expectSize().returns("count\n49\n");
 
                 // 2. Sequential CREATE LIVE VIEW after direct-to-Parquet bulk INSERT (seqTxn == 0, 48 rows).
@@ -2532,8 +2588,7 @@ public class ParquetDirectSinkTest extends AbstractCairoTest {
     }
 
     private void assertAllPartitionsParquet(String tableName, int expectedPartitionCount) throws SqlException {
-        final String dump = dumpQuery(
-                QueryEngine.LEGACY,
+        final String dump = dumpBatchQuery(
                 "SELECT count() AS total, sum(CASE WHEN isParquet THEN 1 ELSE 0 END) AS pq FROM table_partitions('" + tableName + "')"
         );
         TestUtils.assertEquals("total\tpq\n" + expectedPartitionCount + "\t" + expectedPartitionCount + "\n", dump);
@@ -2574,21 +2629,19 @@ public class ParquetDirectSinkTest extends AbstractCairoTest {
         }
     }
 
-    private void assertTableParityBothEngines(String expectedTable, String actualTable) throws SqlException {
-        assertTableParityBothEngines(expectedTable, actualTable, "ts");
+    private void assertTableParity(String expectedTable, String actualTable) throws SqlException {
+        assertTableParity(expectedTable, actualTable, "ts");
     }
 
-    private void assertTableParityBothEngines(String expectedTable, String actualTable, String tsCol) throws SqlException {
+    private void assertTableParity(String expectedTable, String actualTable, String tsCol) throws SqlException {
         final String expectedSql = "SELECT * FROM " + expectedTable + " ORDER BY " + tsCol + ", id";
         final String actualSql = "SELECT * FROM " + actualTable + " ORDER BY " + tsCol + ", id";
-        final String expected = dumpQuery(QueryEngine.LEGACY, expectedSql);
-        TestUtils.assertEquals("LEGACY read mismatch for " + actualTable, expected, dumpQuery(QueryEngine.LEGACY, actualSql));
-        TestUtils.assertEquals("BATCH read mismatch for " + actualTable, expected, dumpQuery(QueryEngine.BATCH, actualSql));
+        final String expected = dumpBatchQuery(expectedSql);
+        TestUtils.assertEquals("BATCH read mismatch for " + actualTable, expected, dumpBatchQuery(actualSql));
     }
 
     private void assertWalTableHealthy(String tableName, long expectedSeqTxn, long expectedWriterTxn) throws SqlException {
-        final String dump = dumpQuery(
-                QueryEngine.LEGACY,
+        final String dump = dumpBatchQuery(
                 "SELECT suspended, sequencerTxn, writerTxn, bufferedTxnSize FROM wal_tables() WHERE name = '" + tableName + "'"
         );
         TestUtils.assertEquals(
@@ -2599,10 +2652,7 @@ public class ParquetDirectSinkTest extends AbstractCairoTest {
 
     private void assertZeroWalTransactions(String tableName) throws SqlException {
         assertWalTableHealthy(tableName, 0, 0);
-        final String txns = dumpQuery(
-                QueryEngine.LEGACY,
-                "SELECT count() FROM wal_transactions('" + tableName + "')"
-        );
+        final String txns = dumpBatchQuery("SELECT count() FROM wal_transactions('" + tableName + "')");
         TestUtils.assertEquals("count\n0\n", txns);
     }
 
@@ -2638,6 +2688,10 @@ public class ParquetDirectSinkTest extends AbstractCairoTest {
                         timestamp_sequence('2024-01-01T00:00:00.000000Z', 3_600_000_000L) AS ts
                     FROM long_sequence(%d)
                 ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL""", name, rows));
+    }
+
+    private String dumpBatchQuery(String sql) throws SqlException {
+        return dumpQuery(QueryEngine.BATCH, sql);
     }
 
     private String dumpQuery(QueryEngine engineMode, String sql) throws SqlException {
@@ -3121,9 +3175,9 @@ public class ParquetDirectSinkTest extends AbstractCairoTest {
                             FROM long_sequence(12_000)
                         )""");
 
-                // Reference via LEGACY path.
+                // Reference via standard WAL path (direct sink disabled).
                 execute("CREATE TABLE m3_ref (id LONG, ts TIMESTAMP, sym SYMBOL, vc VARCHAR, str_col STRING, dval DOUBLE) TIMESTAMP(ts) PARTITION BY DAY WAL FORMAT PARQUET");
-                executeWithEngine(QueryEngine.LEGACY, "INSERT INTO m3_ref SELECT * FROM m3_unsorted_src");
+                executeWithDirectSinkDisabled("INSERT INTO m3_ref SELECT * FROM m3_unsorted_src");
                 drainWalQueue();
 
                 // 1. Unsorted CTAS exceeding 128 KiB spill budget stays on direct Parquet (seqTxn == 0)!
@@ -3206,11 +3260,21 @@ public class ParquetDirectSinkTest extends AbstractCairoTest {
                         .expectSize()
                         .returns("count\tmin\tmax\n12001\t1\t888888\n");
 
-                // Exact parity check across m3_ref, m3_ctas, and m3_ins.
+                // Exact parity check across m3_ref, m3_ctas, and m3_ins plus independent per-day verification.
                 final String checkAgg = "SELECT timestamp_floor('d', ts) AS d, count(), sum(id), round(sum(dval), 2), count_distinct(sym), count_distinct(vc), count_distinct(str_col) FROM %s GROUP BY d ORDER BY d";
-                final String expectedAgg = dumpQuery(QueryEngine.LEGACY, String.format(checkAgg, "m3_ref"));
-                Assert.assertEquals(expectedAgg, dumpQuery(QueryEngine.BATCH, String.format(checkAgg, "m3_ctas")));
-                Assert.assertEquals(expectedAgg, dumpQuery(QueryEngine.BATCH, String.format(checkAgg, "m3_ins")));
+                final String expectedAgg = dumpBatchQuery(String.format(checkAgg, "m3_ref"));
+                Assert.assertEquals(expectedAgg, dumpBatchQuery(String.format(checkAgg, "m3_ctas")));
+                Assert.assertEquals(expectedAgg, dumpBatchQuery(String.format(checkAgg, "m3_ins")));
+                TestUtils.assertEquals(
+                        """
+                                d\tc\ts
+                                2024-06-07T00:00:00.000000Z\t3000\t18003000
+                                2024-06-08T00:00:00.000000Z\t3000\t18000000
+                                2024-06-09T00:00:00.000000Z\t3000\t17997000
+                                2024-06-10T00:00:00.000000Z\t3000\t18006000
+                                """,
+                        dumpBatchQuery("SELECT timestamp_floor('d', ts) AS d, count() c, sum(id) s FROM m3_ctas GROUP BY d ORDER BY d")
+                );
             } finally {
                 ParquetPartitionSink.setAfterStageBeforePublishHookForTesting(null);
                 ParquetPartitionSink.setSpillThresholdBytesForTesting(-1L);
@@ -3239,7 +3303,7 @@ public class ParquetDirectSinkTest extends AbstractCairoTest {
                             FROM long_sequence(20_000)
                         )""");
                 execute("CREATE TABLE m3_press_ref (id LONG, ts TIMESTAMP, vc VARCHAR) TIMESTAMP(ts) PARTITION BY DAY WAL FORMAT PARQUET");
-                executeWithEngine(QueryEngine.LEGACY, "INSERT INTO m3_press_ref SELECT * FROM m3_press_src");
+                executeWithDirectSinkDisabled("INSERT INTO m3_press_ref SELECT * FROM m3_press_src");
                 drainWalQueue();
 
                 // Simulate upstream GROUP BY / JOIN holding 10 MiB out of a 16 MiB query memory limit
@@ -3280,8 +3344,17 @@ public class ParquetDirectSinkTest extends AbstractCairoTest {
 
                 final String checkSql = "SELECT timestamp_floor('d', ts) AS d, count(), sum(id), min(vc), max(vc) FROM %s GROUP BY d ORDER BY d";
                 Assert.assertEquals(
-                        dumpQuery(QueryEngine.LEGACY, String.format(checkSql, "m3_press_ref")),
-                        dumpQuery(QueryEngine.BATCH, String.format(checkSql, "m3_press_dst"))
+                        dumpBatchQuery(String.format(checkSql, "m3_press_ref")),
+                        dumpBatchQuery(String.format(checkSql, "m3_press_dst"))
+                );
+                TestUtils.assertEquals(
+                        """
+                                d\tc\ts
+                                2024-07-08T00:00:00.000000Z\t6667\t66676667
+                                2024-07-09T00:00:00.000000Z\t6667\t66670000
+                                2024-07-10T00:00:00.000000Z\t6666\t66663333
+                                """,
+                        dumpBatchQuery("SELECT timestamp_floor('d', ts) AS d, count() c, sum(id) s FROM m3_press_dst GROUP BY d ORDER BY d")
                 );
             } finally {
                 ParquetPartitionSink.setSpillThresholdBytesForTesting(-1L);
@@ -3332,7 +3405,7 @@ public class ParquetDirectSinkTest extends AbstractCairoTest {
                 execute(String.format(dstDdl, "ds_auto_direct"));
                 execute(String.format(dstDdl, "ds_lz4_direct"));
 
-                executeWithEngine(QueryEngine.LEGACY, "INSERT INTO ds_auto_ref SELECT * FROM ds_auto_src");
+                executeWithDirectSinkDisabled("INSERT INTO ds_auto_ref SELECT * FROM ds_auto_src");
                 drainWalQueue();
                 executeWithEngine(QueryEngine.BATCH, "INSERT INTO ds_auto_direct SELECT * FROM ds_auto_src");
 
@@ -3341,8 +3414,12 @@ public class ParquetDirectSinkTest extends AbstractCairoTest {
 
                 assertZeroWalTransactions("ds_auto_direct");
                 assertAllPartitionsParquet("ds_auto_direct", 1);
-                assertTableParityBothEngines("ds_auto_ref", "ds_auto_direct");
-                assertTableParityBothEngines("ds_auto_ref", "ds_lz4_direct");
+                assertTableParity("ds_auto_ref", "ds_auto_direct");
+                assertTableParity("ds_auto_ref", "ds_lz4_direct");
+                TestUtils.assertEquals(
+                        "c\tmin_id\tmax_id\td_small\n5000\t1000011\t1055000\t16\n",
+                        dumpBatchQuery("SELECT count() c, min(id) min_id, max(id) max_id, count_distinct(small_vc) d_small FROM ds_auto_direct")
+                );
 
                 final java.nio.file.Path autoPq = findFirstParquetFile("ds_auto_direct");
                 final java.nio.file.Path lz4Pq = findFirstParquetFile("ds_lz4_direct");
@@ -3370,6 +3447,16 @@ public class ParquetDirectSinkTest extends AbstractCairoTest {
             return walk.filter(p -> p.getFileName().toString().equals("data.parquet"))
                     .findFirst()
                     .orElseThrow();
+        }
+    }
+
+    private void executeWithDirectSinkDisabled(String sql) throws SqlException {
+        final boolean prevEnabled = ParquetPartitionSink.isEnabled();
+        ParquetPartitionSink.setEnabledForTesting(false);
+        try {
+            executeWithEngine(QueryEngine.BATCH, sql);
+        } finally {
+            ParquetPartitionSink.setEnabledForTesting(prevEnabled);
         }
     }
 

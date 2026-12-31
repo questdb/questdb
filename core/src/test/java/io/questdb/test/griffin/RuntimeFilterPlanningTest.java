@@ -90,7 +90,16 @@ public class RuntimeFilterPlanningTest extends AbstractBatchPlanTest {
                     "SELECT /*+ leading(g d) runtime_filter */ g.k, g.c, d.name"
                             + " FROM (SELECT k, count(*) c FROM fact GROUP BY k) g"
                             + " JOIN dim d ON g.k = d.k ORDER BY 1, 2, 3",
-                    true,
+                    """
+                            k\tc\tname
+                            null\t27\tc
+                            0\t39\ta
+                            1\t39\ta
+                            1\t39\tb
+                            1\t39\tb
+                            2\t39\tb
+                            3\t39\t
+                            """,
                     catalog -> {
                         Assert.assertEquals(1, catalog.getFilterCount());
                         final ConsumerTarget target = catalog.getFilter(0).getTarget(0);
@@ -104,7 +113,6 @@ public class RuntimeFilterPlanningTest extends AbstractBatchPlanTest {
                     "SELECT /*+ leading(g d) runtime_filter */ g.g, g.mk, d.name"
                             + " FROM (SELECT g, max(k) mk FROM fact GROUP BY g) g"
                             + " JOIN dim d ON g.mk = d.k ORDER BY 1, 2, 3",
-                    true,
                     catalog -> {
                         Assert.assertEquals(1, catalog.getFilterCount());
                         final ConsumerTarget target = catalog.getFilter(0).getTarget(0);
@@ -123,7 +131,6 @@ public class RuntimeFilterPlanningTest extends AbstractBatchPlanTest {
                         "SELECT /*+ leading(g d) runtime_filter */ g.k, g.g, g.c, d.name"
                                 + " FROM (SELECT k, g, count(*) c FROM fact " + grouping + ") g"
                                 + " JOIN dim d ON g.k = d.k ORDER BY 1, 2, 3, 4",
-                        false,
                         catalog -> {
                             Assert.assertEquals(1, catalog.getFilterCount());
                             final ConsumerTarget target = catalog.getFilter(0).getTarget(0);
@@ -138,7 +145,6 @@ public class RuntimeFilterPlanningTest extends AbstractBatchPlanTest {
                     "SELECT /*+ leading(g d) runtime_filter */ g.k, g.g, g.c, d.name"
                             + " FROM (SELECT k, g, count(*) c FROM fact GROUP BY GROUPING SETS ((k, g), (k))) g"
                             + " JOIN dim d ON g.k = d.k ORDER BY 1, 2, 3, 4",
-                    false,
                     catalog -> {
                         Assert.assertEquals(1, catalog.getFilterCount());
                         final ConsumerTarget target = catalog.getFilter(0).getTarget(0);
@@ -152,7 +158,6 @@ public class RuntimeFilterPlanningTest extends AbstractBatchPlanTest {
                     "SELECT /*+ leading(g d) runtime_filter */ g.k, g.s, d.name"
                             + " FROM (SELECT k, sum(1.0m / (dc + 1.0m)) s FROM fact WHERE dc IS NOT NULL GROUP BY k) g"
                             + " JOIN dim d ON g.k = d.k ORDER BY 1, 2, 3",
-                    true,
                     catalog -> {
                         Assert.assertEquals(1, catalog.getFilterCount());
                         final ConsumerTarget target = catalog.getFilter(0).getTarget(0);
@@ -173,7 +178,6 @@ public class RuntimeFilterPlanningTest extends AbstractBatchPlanTest {
                         "SELECT /*+ leading(g d) runtime_filter */ g.k, g.a, d.name"
                                 + " FROM (SELECT k, " + aggExpr + " a FROM dec60_fact GROUP BY k) g"
                                 + " JOIN dim d ON g.k = d.k ORDER BY 1, 2, 3",
-                        false,
                         catalog -> {
                             Assert.assertEquals(aggExpr, 1, catalog.getFilterCount());
                             final ConsumerTarget target = catalog.getFilter(0).getTarget(0);
@@ -192,7 +196,6 @@ public class RuntimeFilterPlanningTest extends AbstractBatchPlanTest {
             // 1. Fixed SLAVE build (filter on fact disables BuildSide.SMALLER)
             inspectCatalog(
                     "SELECT /*+ leading(f d) runtime_filter */ f.id, d.name FROM fact f JOIN dim d ON f.k = d.k WHERE f.id > 0 ORDER BY 1, 2",
-                    true,
                     catalog -> {
                         Assert.assertEquals(1, catalog.getFilterCount());
                         Assert.assertEquals(0, catalog.getCompositeGroupCount());
@@ -231,7 +234,6 @@ public class RuntimeFilterPlanningTest extends AbstractBatchPlanTest {
             // 2. Fixed MASTER build: leading(d f) builds MASTER when fact is unfiltered? Use filter on d so SMALLER is off and d builds MASTER via leading(f d) reversed
             inspectCatalog(
                     "SELECT /*+ leading((d) f) runtime_filter */ f.id, d.name FROM dim d JOIN fact f ON d.k = f.k WHERE d.w IS NOT NULL ORDER BY 1, 2",
-                    true,
                     catalog -> {
                         Assert.assertEquals(1, catalog.getFilterCount());
                         final RuntimeFilterPlan rf = catalog.getFilter(0);
@@ -254,7 +256,6 @@ public class RuntimeFilterPlanningTest extends AbstractBatchPlanTest {
                 final String smallerFrom = " FROM fact f JOIN read_parquet('rf_smaller.parquet') p ON f.k = p.k";
                 inspectCatalog(
                         "SELECT /*+ runtime_filter */ f.id, p.v" + smallerFrom + " ORDER BY 1, 2",
-                        true,
                         catalog -> {
                             Assert.assertEquals(2, catalog.getFilterCount());
                             final RuntimeFilterPlan rfA = catalog.getFilter(0);
@@ -278,7 +279,6 @@ public class RuntimeFilterPlanningTest extends AbstractBatchPlanTest {
                 // 4. Directed hint restricts BuildSide.SMALLER to only one direction
                 inspectCatalog(
                         "SELECT /*+ runtime_filter((p f)) */ f.id, p.v" + smallerFrom + " ORDER BY 1, 2",
-                        true,
                         catalog -> {
                             Assert.assertEquals(1, catalog.getFilterCount());
                             final RuntimeFilterPlan rf = catalog.getFilter(0);
@@ -289,7 +289,6 @@ public class RuntimeFilterPlanningTest extends AbstractBatchPlanTest {
                 );
                 inspectCatalog(
                         "SELECT /*+ runtime_filter((f p)) */ f.id, p.v" + smallerFrom + " ORDER BY 1, 2",
-                        true,
                         catalog -> {
                             Assert.assertEquals(1, catalog.getFilterCount());
                             final RuntimeFilterPlan rf = catalog.getFilter(0);
@@ -312,7 +311,6 @@ public class RuntimeFilterPlanningTest extends AbstractBatchPlanTest {
             inspectCatalog(
                     "SELECT /*+ leading(f d) runtime_filter */ f.id, d.name"
                             + " FROM fact f JOIN dim d ON f.k = d.k AND f.g = d.w WHERE f.id > 0 ORDER BY 1, 2",
-                    true,
                     catalog -> {
                         Assert.assertEquals(2, catalog.getFilterCount());
                         Assert.assertEquals(1, catalog.getCompositeGroupCount());
@@ -337,7 +335,6 @@ public class RuntimeFilterPlanningTest extends AbstractBatchPlanTest {
                     "SELECT /*+ leading(p d) runtime_filter */ p.id, d.name"
                             + " FROM (SELECT id, k, g + 1 g1 FROM fact WHERE id > 0) p"
                             + " JOIN dim d ON p.k = d.k AND p.g1 = d.w ORDER BY 1, 2",
-                    true,
                     catalog -> {
                         Assert.assertEquals(2, catalog.getFilterCount());
                         Assert.assertEquals(0, catalog.getCompositeGroupCount());
@@ -361,7 +358,6 @@ public class RuntimeFilterPlanningTest extends AbstractBatchPlanTest {
                     "SELECT /*+ leading(u d) runtime_filter */ u.id, d.name"
                             + " FROM (SELECT id, k, g FROM fact WHERE id < 50 UNION ALL SELECT id, k, g FROM fact WHERE id > 250) u"
                             + " JOIN dim d ON u.k = d.k AND u.g = d.w ORDER BY 1, 2",
-                    true,
                     catalog -> {
                         Assert.assertEquals(2, catalog.getFilterCount());
                         Assert.assertEquals(2, catalog.getCompositeGroupCount());
@@ -380,7 +376,6 @@ public class RuntimeFilterPlanningTest extends AbstractBatchPlanTest {
                         "SELECT /*+ runtime_filter */ f.id, p.v"
                                 + " FROM fact f JOIN read_parquet('rf_comp.parquet') p"
                                 + " ON f.k = p.k AND f.g = p.g ORDER BY 1, 2",
-                        true,
                         catalog -> {
                             Assert.assertEquals(4, catalog.getFilterCount());
                             Assert.assertEquals(2, catalog.getCompositeGroupCount());
@@ -407,7 +402,6 @@ public class RuntimeFilterPlanningTest extends AbstractBatchPlanTest {
             // 1. Infallible FilterPlan passes through to ScanPlan
             inspectCatalog(
                     "SELECT /*+ leading(f d) runtime_filter */ f.id, d.name FROM fact f JOIN dim d ON f.k = d.k WHERE f.g = 1 ORDER BY 1, 2",
-                    true,
                     catalog -> {
                         Assert.assertEquals(1, catalog.getFilterCount());
                         final ConsumerTarget target = catalog.getFilter(0).getTarget(0);
@@ -420,7 +414,6 @@ public class RuntimeFilterPlanningTest extends AbstractBatchPlanTest {
             inspectCatalog(
                     "SELECT /*+ leading(f d) runtime_filter */ f.id, d.name FROM fact f JOIN dim d ON f.k = d.k"
                             + " WHERE f.dc IS NOT NULL AND 1.0m / (f.dc + 1.0m) > 0 ORDER BY 1, 2",
-                    true,
                     catalog -> {
                         Assert.assertEquals(1, catalog.getFilterCount());
                         final ConsumerTarget target = catalog.getFilter(0).getTarget(0);
@@ -434,7 +427,6 @@ public class RuntimeFilterPlanningTest extends AbstractBatchPlanTest {
             // 3. Random predicate on probe table stops with Placement.ABOVE_OPERATOR
             inspectCatalog(
                     "SELECT /*+ leading(f d) runtime_filter */ f.id, d.name FROM fact f JOIN dim d ON f.k = d.k WHERE f.id > rnd_int(0, 10, 0)",
-                    false,
                     catalog -> {
                         Assert.assertEquals(1, catalog.getFilterCount());
                         Assert.assertEquals(Placement.ABOVE_OPERATOR, catalog.getFilter(0).getTarget(0).getPlacement());
@@ -489,7 +481,6 @@ public class RuntimeFilterPlanningTest extends AbstractBatchPlanTest {
                         "SELECT /*+ leading(g d) runtime_filter */ g.id, d.name"
                                 + " FROM (SELECT f.id, f.k FROM fact f WHERE rf_obs_filter(f.id)) g"
                                 + " JOIN dim d ON g.k = d.k ORDER BY 1, 2",
-                        true,
                         catalog -> {
                             Assert.assertEquals(1, catalog.getFilterCount());
                             Assert.assertEquals(Placement.ABOVE_OPERATOR, catalog.getFilter(0).getTarget(0).getPlacement());
@@ -504,7 +495,6 @@ public class RuntimeFilterPlanningTest extends AbstractBatchPlanTest {
                     "SELECT /*+ leading(s d) runtime_filter */ s.id, d.name"
                             + " FROM (SELECT id, k FROM fact WHERE id > 0 ORDER BY id DESC) s"
                             + " JOIN dim d ON s.k = d.k ORDER BY 1, 2",
-                    true,
                     catalog -> {
                         Assert.assertEquals(1, catalog.getFilterCount());
                         final ConsumerTarget target = catalog.getFilter(0).getTarget(0);
@@ -518,7 +508,6 @@ public class RuntimeFilterPlanningTest extends AbstractBatchPlanTest {
                     "SELECT /*+ leading(s d) runtime_filter */ s.k, s.ts, d.name"
                             + " FROM (SELECT DISTINCT k, ts FROM fact WHERE id > 0) s"
                             + " JOIN dim d ON s.k = d.k ORDER BY 1, 2, 3",
-                    true,
                     catalog -> {
                         Assert.assertEquals(1, catalog.getFilterCount());
                         final ConsumerTarget target = catalog.getFilter(0).getTarget(0);
@@ -541,7 +530,6 @@ public class RuntimeFilterPlanningTest extends AbstractBatchPlanTest {
                     "SELECT /*+ leading(g d) runtime_filter */ g.id, d.name"
                             + " FROM (SELECT id, k FROM fact ORDER BY id LIMIT 40) g"
                             + " JOIN dim d ON g.k = d.k ORDER BY 1, 2",
-                    true,
                     catalog -> {
                         Assert.assertEquals(1, catalog.getFilterCount());
                         final ConsumerTarget target = catalog.getFilter(0).getTarget(0);
@@ -555,7 +543,6 @@ public class RuntimeFilterPlanningTest extends AbstractBatchPlanTest {
                     "SELECT /*+ leading(g d) runtime_filter */ g.ts, g.k, g.c, d.name"
                             + " FROM (SELECT ts, k, count() c FROM fact SAMPLE BY 1h) g"
                             + " JOIN dim d ON g.k = d.k ORDER BY 1, 2, 3, 4",
-                    true,
                     catalog -> {
                         Assert.assertEquals(1, catalog.getFilterCount());
                         final ConsumerTarget target = catalog.getFilter(0).getTarget(0);
@@ -571,7 +558,6 @@ public class RuntimeFilterPlanningTest extends AbstractBatchPlanTest {
                     "SELECT /*+ leading(g d) runtime_filter */ g.ts, g.k, g.c, d.name"
                             + " FROM (SELECT ts, k, count() c FROM fact SAMPLE BY 1h FILL(NULL)) g"
                             + " JOIN dim d ON g.k = d.k ORDER BY 1, 2, 3, 4",
-                    true,
                     catalog -> {
                         Assert.assertEquals(1, catalog.getFilterCount());
                         final ConsumerTarget target = catalog.getFilter(0).getTarget(0);
@@ -585,7 +571,6 @@ public class RuntimeFilterPlanningTest extends AbstractBatchPlanTest {
                     "WITH c AS (SELECT k, count(*) n FROM fact GROUP BY k)"
                             + " SELECT /*+ leading(c1 c2) runtime_filter */ c1.k, c1.n, c2.n"
                             + " FROM c c1 JOIN c c2 ON c1.k = c2.k WHERE c1.n > 0 ORDER BY 1, 2, 3",
-                    true,
                     catalog -> {
                         Assert.assertEquals(1, catalog.getFilterCount());
                         final ConsumerTarget target = catalog.getFilter(0).getTarget(0);
@@ -601,7 +586,6 @@ public class RuntimeFilterPlanningTest extends AbstractBatchPlanTest {
                     "SELECT /*+ leading(w d) runtime_filter */ w.id, w.s, d.name"
                             + " FROM (SELECT f.id, f.k, sum(q.p) s FROM fact f WINDOW JOIN quotes q ON f.k = q.k RANGE BETWEEN 1 MINUTE PRECEDING AND 1 MINUTE FOLLOWING) w"
                             + " JOIN dim d ON w.k = d.k ORDER BY 1, 2, 3",
-                    false,
                     catalog -> {
                         Assert.assertEquals(1, catalog.getFilterCount());
                         final ConsumerTarget target = catalog.getFilter(0).getTarget(0);
@@ -614,7 +598,6 @@ public class RuntimeFilterPlanningTest extends AbstractBatchPlanTest {
                     "SELECT /*+ leading(w t) runtime_filter */ w.id, w.c, t.t"
                             + " FROM (SELECT f.id, count(q.p) c FROM fact f WINDOW JOIN quotes q ON f.k = q.k RANGE BETWEEN 1 MINUTE PRECEDING AND 1 MINUTE FOLLOWING) w"
                             + " JOIN tag t ON w.c = t.p ORDER BY 1, 2, 3",
-                    false,
                     catalog -> {
                         Assert.assertEquals(1, catalog.getFilterCount());
                         final ConsumerTarget target = catalog.getFilter(0).getTarget(0);
@@ -628,7 +611,6 @@ public class RuntimeFilterPlanningTest extends AbstractBatchPlanTest {
                             + " FROM (SELECT f.id, f.k, sum(q.p) s FROM fact f WINDOW JOIN quotes q ON f.k = q.k AND 1.0m / (f.dc + 1.0m) > 0"
                             + " RANGE BETWEEN 1 MINUTE PRECEDING AND 1 MINUTE FOLLOWING WHERE f.dc IS NOT NULL) w"
                             + " JOIN dim d ON w.k = d.k ORDER BY 1, 2, 3",
-                    false,
                     catalog -> {
                         Assert.assertEquals(1, catalog.getFilterCount());
                         final ConsumerTarget target = catalog.getFilter(0).getTarget(0);
@@ -645,7 +627,6 @@ public class RuntimeFilterPlanningTest extends AbstractBatchPlanTest {
                                 + " FROM (SELECT f.id, f.k, " + wjAgg + " a FROM fact f WINDOW JOIN dec_quotes q ON f.k = q.k"
                                 + " RANGE BETWEEN 1 MINUTE PRECEDING AND 1 MINUTE FOLLOWING) w"
                                 + " JOIN dim d ON w.k = d.k ORDER BY 1, 2, 3",
-                        false,
                         catalog -> {
                             Assert.assertEquals(wjAgg, 1, catalog.getFilterCount());
                             final ConsumerTarget target = catalog.getFilter(0).getTarget(0);
@@ -661,7 +642,6 @@ public class RuntimeFilterPlanningTest extends AbstractBatchPlanTest {
                             + " (SELECT ts, k, dc60 FROM dec_quotes WHERE 1.0m / (dc60 + 1.0m) > 0) q ON f.k = q.k"
                             + " RANGE BETWEEN 1 MINUTE PRECEDING AND 1 MINUTE FOLLOWING) w"
                             + " JOIN dim d ON w.k = d.k ORDER BY 1, 2, 3",
-                    false,
                     catalog -> {
                         Assert.assertEquals(1, catalog.getFilterCount());
                         final ConsumerTarget target = catalog.getFilter(0).getTarget(0);
@@ -675,7 +655,6 @@ public class RuntimeFilterPlanningTest extends AbstractBatchPlanTest {
                             + " FROM (SELECT f.id, f.k, sum(q.p) s FROM fact f WINDOW JOIN quotes q ON f.k = q.k"
                             + " RANGE BETWEEN 1 MINUTE PRECEDING AND 1 MINUTE FOLLOWING WHERE false) w"
                             + " JOIN dim d ON w.k = d.k ORDER BY 1, 2, 3",
-                    false,
                     catalog -> Assert.assertEquals(0, catalog.getFilterCount())
             );
 
@@ -684,7 +663,6 @@ public class RuntimeFilterPlanningTest extends AbstractBatchPlanTest {
                     "SELECT /*+ leading(h d) runtime_filter */ h.k, h.avg_p, d.name"
                             + " FROM (SELECT f.k, avg(q.p) avg_p FROM fact f HORIZON JOIN quotes q ON (k) LIST (0s, 60s) AS h GROUP BY f.k) h"
                             + " JOIN dim d ON h.k = d.k ORDER BY 1, 2, 3",
-                    false,
                     catalog -> {
                         Assert.assertEquals(1, catalog.getFilterCount());
                         final ConsumerTarget target = catalog.getFilter(0).getTarget(0);
@@ -696,7 +674,6 @@ public class RuntimeFilterPlanningTest extends AbstractBatchPlanTest {
                     "SELECT /*+ leading(h t) runtime_filter */ h.offset, h.c, t.t"
                             + " FROM (SELECT h.offset, count(q.p) c FROM fact f HORIZON JOIN quotes q ON (k) LIST (0s, 60s) AS h GROUP BY h.offset) h"
                             + " JOIN tag t ON h.offset = t.p ORDER BY 1, 2, 3",
-                    false,
                     catalog -> {
                         Assert.assertEquals(1, catalog.getFilterCount());
                         final ConsumerTarget target = catalog.getFilter(0).getTarget(0);
@@ -710,7 +687,6 @@ public class RuntimeFilterPlanningTest extends AbstractBatchPlanTest {
                             + " (SELECT ts, k, dc60 FROM dec_quotes WHERE 1.0m / (dc60 + 1.0m) > 0) q"
                             + " ON (k) LIST (0s, 60s) AS h GROUP BY f.k) h"
                             + " JOIN dim d ON h.k = d.k ORDER BY 1, 2, 3",
-                    false,
                     catalog -> {
                         Assert.assertEquals(1, catalog.getFilterCount());
                         final ConsumerTarget target = catalog.getFilter(0).getTarget(0);
@@ -723,7 +699,6 @@ public class RuntimeFilterPlanningTest extends AbstractBatchPlanTest {
             inspectCatalog(
                     "SELECT /*+ runtime_filter */ f.id, d.name FROM fact f JOIN dim d ON f.k = d.k"
                             + " WHERE f.i >= (SELECT min(d2.w) FROM dim d2 WHERE d2.k = f.k) ORDER BY 1, 2",
-                    false,
                     catalog -> Assert.assertTrue(catalog.getFilterCount() >= 1)
             );
         });
@@ -736,7 +711,6 @@ public class RuntimeFilterPlanningTest extends AbstractBatchPlanTest {
             // 1. SEMI join (EXISTS): SLAVE build pushes to fact
             inspectCatalog(
                     "SELECT /*+ runtime_filter */ f.id FROM fact f WHERE f.id > 0 AND EXISTS (SELECT 1 FROM dim d WHERE d.k = f.k) ORDER BY f.id",
-                    false,
                     catalog -> {
                         Assert.assertEquals(1, catalog.getFilterCount());
                         final RuntimeFilterPlan rf = catalog.getFilter(0);
@@ -749,7 +723,6 @@ public class RuntimeFilterPlanningTest extends AbstractBatchPlanTest {
             // 2. RIGHT OUTER join: SLAVE build (dim) pushes to master (fact); MASTER build does NOT push
             inspectCatalog(
                     "SELECT /*+ leading(f d) runtime_filter */ f.id, d.name FROM fact f RIGHT JOIN dim d ON f.k = d.k WHERE f.id > 0 OR d.k IS NOT NULL ORDER BY 1, 2",
-                    true,
                     catalog -> {
                         Assert.assertEquals(1, catalog.getFilterCount());
                         final RuntimeFilterPlan rf = catalog.getFilter(0);
@@ -761,7 +734,6 @@ public class RuntimeFilterPlanningTest extends AbstractBatchPlanTest {
             // RIGHT OUTER on unfiltered tables may choose BuildSide.SMALLER, but ONLY IF_SLAVE_BUILT is eligible!
             inspectCatalog(
                     "SELECT /*+ runtime_filter */ f.id, d.name FROM fact f RIGHT JOIN dim d ON f.k = d.k ORDER BY 1, 2",
-                    true,
                     catalog -> {
                         Assert.assertEquals(1, catalog.getFilterCount());
                         final RuntimeFilterPlan rf = catalog.getFilter(0);
@@ -774,12 +746,10 @@ public class RuntimeFilterPlanningTest extends AbstractBatchPlanTest {
             // 3. LEFT OUTER join: SLAVE build is ineligible; MASTER build (via leading(d f)) pushes f -> d!
             inspectCatalog(
                     "SELECT /*+ leading(f d) runtime_filter */ f.id, d.name FROM fact f LEFT JOIN dim d ON f.k = d.k WHERE f.id > 0 ORDER BY 1, 2",
-                    true,
                     catalog -> Assert.assertEquals(0, catalog.getFilterCount())
             );
             inspectCatalog(
                     "SELECT /*+ leading(d f) runtime_filter */ f.id, d.name FROM fact f LEFT JOIN dim d ON f.k = d.k WHERE f.id > 0 ORDER BY 1, 2",
-                    true,
                     catalog -> {
                         Assert.assertEquals(1, catalog.getFilterCount());
                         final RuntimeFilterPlan rf = catalog.getFilter(0);
@@ -794,13 +764,11 @@ public class RuntimeFilterPlanningTest extends AbstractBatchPlanTest {
             inspectCatalog(
                     "SELECT /*+ leading(f d@sub) runtime_filter */ f.id FROM fact f WHERE f.id > 0"
                             + " AND NOT EXISTS (SELECT /*+ qb_name(sub) */ 1 FROM dim d WHERE d.k = f.k) ORDER BY f.id",
-                    false,
                     catalog -> Assert.assertEquals(0, catalog.getFilterCount())
             );
             inspectCatalog(
                     "SELECT /*+ leading(d@sub f) runtime_filter */ f.id FROM fact f WHERE f.id > 0"
                             + " AND NOT EXISTS (SELECT /*+ qb_name(sub) */ 1 FROM dim d WHERE d.k = f.k AND d.w > f.g) ORDER BY f.id",
-                    false,
                     catalog -> {
                         Assert.assertEquals(1, catalog.getFilterCount());
                         final RuntimeFilterPlan rf = catalog.getFilter(0);
@@ -812,7 +780,6 @@ public class RuntimeFilterPlanningTest extends AbstractBatchPlanTest {
             inspectCatalog(
                     "SELECT /*+ leading(d@sub f) runtime_filter */ f.id FROM fact f WHERE f.id > 0 AND f.dc IS NOT NULL"
                             + " AND NOT EXISTS (SELECT /*+ qb_name(sub) */ 1 FROM dim d WHERE d.k = f.k AND 1.0m / (f.dc + 1.0m) > d.w) ORDER BY f.id",
-                    false,
                     catalog -> Assert.assertEquals(0, catalog.getFilterCount())
             );
 
@@ -826,31 +793,27 @@ public class RuntimeFilterPlanningTest extends AbstractBatchPlanTest {
             inspectCatalog(
                     "SELECT /*+ leading(a b c) runtime_filter((b a)) */ a.id, b.id, c.id"
                             + " FROM nm_a a RIGHT JOIN nm_b b ON b.x > a.x JOIN nm_c c ON a.w = c.k AND b.k = c.k ORDER BY 1, 2, 3",
-                    true,
+                    "id\tid1\tid2\n1\t1\t1\n",
                     catalog -> Assert.assertEquals(0, catalog.getFilterCount())
             );
 
             // 6. FULL OUTER and CROSS joins are ineligible
             inspectCatalog(
                     "SELECT /*+ runtime_filter */ f.id, d.name FROM fact f FULL JOIN dim d ON f.k = d.k ORDER BY 1, 2",
-                    true,
                     catalog -> Assert.assertEquals(0, catalog.getFilterCount())
             );
             inspectCatalog(
                     "SELECT /*+ runtime_filter */ f.id, d.name FROM fact f CROSS JOIN dim d WHERE f.id < 5 ORDER BY 1, 2",
-                    true,
                     catalog -> Assert.assertEquals(0, catalog.getFilterCount())
             );
 
             // 7. Statically emptied probes: isMasterEmptied (RIGHT JOIN ... AND false) and isSlaveEmptied (LEFT JOIN ... AND false with MASTER build)
             inspectCatalog(
                     "SELECT /*+ leading(f d) runtime_filter */ f.id, d.name FROM fact f RIGHT JOIN dim d ON f.k = d.k AND false ORDER BY 1, 2",
-                    true,
                     catalog -> Assert.assertEquals(0, catalog.getFilterCount())
             );
             inspectCatalog(
                     "SELECT /*+ leading(d f) runtime_filter */ f.id, d.name FROM fact f LEFT JOIN dim d ON f.k = d.k AND false ORDER BY 1, 2",
-                    true,
                     catalog -> Assert.assertEquals(0, catalog.getFilterCount())
             );
         });
@@ -870,7 +833,6 @@ public class RuntimeFilterPlanningTest extends AbstractBatchPlanTest {
             // 1. Designated timestamp key sets canPrunePartitions = true, canPruneRowGroups = true, canLateFilter = true
             inspectCatalog(
                     "SELECT /*+ leading(f d) runtime_filter */ f.id, d.id FROM fact f JOIN dim_types d ON f.ts = d.ts WHERE f.id > 0 ORDER BY 1, 2",
-                    true,
                     catalog -> {
                         Assert.assertEquals(1, catalog.getFilterCount());
                         final ConsumerTarget target = catalog.getFilter(0).getTarget(0);
@@ -885,7 +847,6 @@ public class RuntimeFilterPlanningTest extends AbstractBatchPlanTest {
             for (String col : new String[]{"b", "s", "i", "l", "f", "d", "dc", "v", "sym", "str", "ch", "u", "ip", "flag", "dt", "geo"}) {
                 inspectCatalog(
                         "SELECT /*+ leading(f d) runtime_filter */ f.id, d.id FROM fact f JOIN dim_types d ON f." + col + " = d." + col + " WHERE f.id > 0 ORDER BY 1, 2",
-                        true,
                         catalog -> {
                             Assert.assertEquals("col=" + col, 1, catalog.getFilterCount());
                             final ConsumerTarget target = catalog.getFilter(0).getTarget(0);
@@ -900,7 +861,6 @@ public class RuntimeFilterPlanningTest extends AbstractBatchPlanTest {
             // 3. LONG256: LEAF_SCAN with canPruneRowGroups = false, canLateFilter = true
             inspectCatalog(
                     "SELECT /*+ leading(f d) runtime_filter */ f.id, d.id FROM fact f JOIN dim_types d ON f.l256 = d.l256 WHERE f.id > 0 ORDER BY 1, 2",
-                    true,
                     catalog -> {
                         Assert.assertEquals(1, catalog.getFilterCount());
                         final ConsumerTarget target = catalog.getFilter(0).getTarget(0);
@@ -914,7 +874,6 @@ public class RuntimeFilterPlanningTest extends AbstractBatchPlanTest {
             for (String cond : new String[]{"f.sym = d.v", "f.str = d.v", "f.ts = d.ts_ns"}) {
                 inspectCatalog(
                         "SELECT /*+ leading(f d) runtime_filter */ f.id, d.id FROM fact f JOIN dim_types d ON " + cond + " WHERE f.id > 0 ORDER BY 1, 2",
-                        false,
                         catalog -> {
                             Assert.assertEquals(cond, 1, catalog.getFilterCount());
                             Assert.assertEquals(cond, Placement.LEAF_SCAN, catalog.getFilter(0).getTarget(0).getPlacement());
@@ -925,12 +884,10 @@ public class RuntimeFilterPlanningTest extends AbstractBatchPlanTest {
             // 5. Indexed SYMBOL scan: skip dead non-timestamp filter, keep partition-pruning designated timestamp filter
             inspectCatalog(
                     "SELECT /*+ leading(f d) runtime_filter */ f.id, d.name FROM idx_fact f JOIN dim d ON f.k = d.k WHERE f.sym = 's1' ORDER BY 1, 2",
-                    true,
                     catalog -> Assert.assertEquals(0, catalog.getFilterCount())
             );
             inspectCatalog(
                     "SELECT /*+ leading(f d) runtime_filter */ f.id, d.id FROM idx_fact f JOIN dim_types d ON f.ts = d.ts WHERE f.sym = 's1' ORDER BY 1, 2",
-                    true,
                     catalog -> {
                         Assert.assertEquals(1, catalog.getFilterCount());
                         final ConsumerTarget target = catalog.getFilter(0).getTarget(0);
@@ -944,7 +901,6 @@ public class RuntimeFilterPlanningTest extends AbstractBatchPlanTest {
             // 6. Generic table function (long_sequence): ABOVE_OPERATOR on FunctionSourcePlan
             inspectCatalog(
                     "SELECT /*+ leading(s d) runtime_filter */ s.x, d.name FROM long_sequence(20) s JOIN dim d ON s.x = d.k::LONG ORDER BY 1, 2",
-                    true,
                     catalog -> {
                         Assert.assertEquals(1, catalog.getFilterCount());
                         final ConsumerTarget target = catalog.getFilter(0).getTarget(0);
@@ -972,7 +928,6 @@ public class RuntimeFilterPlanningTest extends AbstractBatchPlanTest {
                 }
                 inspectCatalog(
                         "SELECT /*+ leading(p d) runtime_filter */ p.k, p.v, d.name FROM read_parquet('rf_test.parquet') p JOIN dim d ON p.k = d.k ORDER BY 1, 2, 3",
-                        true,
                         catalog -> {
                             Assert.assertEquals(1, catalog.getFilterCount());
                             final ConsumerTarget target = catalog.getFilter(0).getTarget(0);
@@ -989,7 +944,6 @@ public class RuntimeFilterPlanningTest extends AbstractBatchPlanTest {
                 try {
                     inspectCatalog(
                             "SELECT /*+ leading(f d) runtime_filter */ f.id, d.name FROM fact f JOIN dim d ON f.k = d.k WHERE f.id > 0 ORDER BY 1, 2",
-                            true,
                             catalog -> {
                                 Assert.assertEquals(1, catalog.getFilterCount());
                                 final ConsumerTarget target = catalog.getFilter(0).getTarget(0);
@@ -1000,7 +954,6 @@ public class RuntimeFilterPlanningTest extends AbstractBatchPlanTest {
                     );
                     inspectCatalog(
                             "SELECT /*+ leading(p d) runtime_filter */ p.k, p.v, d.name FROM read_parquet('rf_test.parquet') p JOIN dim d ON p.k = d.k ORDER BY 1, 2, 3",
-                            true,
                             catalog -> {
                                 Assert.assertEquals(1, catalog.getFilterCount());
                                 final ConsumerTarget target = catalog.getFilter(0).getTarget(0);
@@ -1024,7 +977,6 @@ public class RuntimeFilterPlanningTest extends AbstractBatchPlanTest {
                     + "(SELECT ts, k, count() OVER (PARTITION BY k ORDER BY ts ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) rn FROM lv_base)");
             inspectCatalog(
                     "SELECT /*+ leading(lv d) runtime_filter */ lv.ts, d.id FROM lv_rf lv JOIN dim_types d ON lv.ts = d.ts WHERE lv.k >= 0 ORDER BY 1, 2",
-                    false,
                     catalog -> {
                         Assert.assertEquals(1, catalog.getFilterCount());
                         final ConsumerTarget target = catalog.getFilter(0).getTarget(0);
@@ -1037,7 +989,6 @@ public class RuntimeFilterPlanningTest extends AbstractBatchPlanTest {
             inspectCatalog(
                     "SELECT /*+ leading(lv d) runtime_filter */ lv.ts, d.id FROM lv_rf lv JOIN dim_types d ON lv.ts = d.ts"
                             + " WHERE lv.k IS NOT NULL AND 1.0m / (lv.k::DECIMAL(10, 2) + 1.0m) > 0 ORDER BY 1, 2",
-                    false,
                     catalog -> {
                         Assert.assertEquals(1, catalog.getFilterCount());
                         final ConsumerTarget target = catalog.getFilter(0).getTarget(0);
@@ -1050,7 +1001,6 @@ public class RuntimeFilterPlanningTest extends AbstractBatchPlanTest {
             inspectCatalog(
                     "SELECT /*+ leading(f d) runtime_filter */ f.id, d.name FROM fact f JOIN dim d ON f.k = d.k"
                             + " WHERE f.ts IN '2024-01-01' AND f.ts IN '2024-01-02' ORDER BY 1, 2",
-                    true,
                     catalog -> Assert.assertEquals(0, catalog.getFilterCount())
             );
         });
@@ -1064,7 +1014,6 @@ public class RuntimeFilterPlanningTest extends AbstractBatchPlanTest {
             inspectCatalog(
                     "SELECT /*+ leading(f d t) runtime_filter */ f.id, d.name, t.t"
                             + " FROM fact f JOIN dim d ON f.k = d.k JOIN tag t ON f.g = t.g WHERE f.id > 0 ORDER BY 1, 2, 3",
-                    true,
                     catalog -> {
                         Assert.assertEquals(2, catalog.getFilterCount());
                         assertScanTable(catalog.getFilter(0).getTarget(0).getTargetPlan(), "fact");
@@ -1077,7 +1026,6 @@ public class RuntimeFilterPlanningTest extends AbstractBatchPlanTest {
             inspectCatalog(
                     "SELECT /*+ leading(f d t) runtime_filter */ f.id, d.name, t.t"
                             + " FROM fact f JOIN dim d ON f.k = d.k JOIN tag t ON d.k = t.g WHERE f.id > 0 ORDER BY 1, 2, 3",
-                    true,
                     catalog -> {
                         Assert.assertEquals(2, catalog.getFilterCount());
                         final RuntimeFilterPlan rf1 = catalog.getFilter(0); // step 1 (dim -> fact)
@@ -1093,7 +1041,6 @@ public class RuntimeFilterPlanningTest extends AbstractBatchPlanTest {
             inspectCatalog(
                     "SELECT /*+ leading(f d t) runtime_filter */ f.id, d.name, t.t"
                             + " FROM fact f JOIN dim d ON f.k = d.k JOIN tag t ON d.w = t.g WHERE f.id > 0 ORDER BY 1, 2, 3",
-                    true,
                     catalog -> {
                         Assert.assertEquals(2, catalog.getFilterCount());
                         assertScanTable(catalog.getFilter(0).getTarget(0).getTargetPlan(), "fact");
@@ -1105,7 +1052,6 @@ public class RuntimeFilterPlanningTest extends AbstractBatchPlanTest {
             inspectCatalog(
                     "SELECT /*+ leading(f d t) runtime_filter */ f.id, d.name, t.t"
                             + " FROM fact f JOIN dim d ON f.sym = d.name JOIN tag t ON d.name = t.t WHERE f.id > 0 ORDER BY 1, 2, 3",
-                    false,
                     catalog -> {
                         Assert.assertEquals(2, catalog.getFilterCount());
                         Assert.assertEquals(2, catalog.getFilter(1).getTargetCount());
@@ -1117,7 +1063,6 @@ public class RuntimeFilterPlanningTest extends AbstractBatchPlanTest {
             inspectCatalog(
                     "SELECT /*+ leading(f d1 d2) runtime_filter */ f.id, d1.k, d2.k"
                             + " FROM fact f JOIN ts_ns_dim d1 ON f.ts = d1.ts_ns JOIN ts_us_dim d2 ON d1.ts_ns = d2.ts WHERE f.id > 0 ORDER BY 1, 2, 3",
-                    false,
                     catalog -> {
                         Assert.assertEquals(2, catalog.getFilterCount());
                         Assert.assertEquals(2, catalog.getFilter(1).getTargetCount());
@@ -1131,7 +1076,6 @@ public class RuntimeFilterPlanningTest extends AbstractBatchPlanTest {
             inspectCatalog(
                     "SELECT /*+ leading(f d t t2) runtime_filter */ f.id, d.name, t.t, t2.lbl"
                             + " FROM fact f JOIN dim d ON f.k = d.k JOIN tag t ON d.w = t.g JOIN tag2 t2 ON t.p = t2.p WHERE f.id > 0 ORDER BY 1, 2, 3, 4",
-                    true,
                     catalog -> {
                         Assert.assertEquals(3, catalog.getFilterCount());
                         assertScanTable(catalog.getFilter(0).getTarget(0).getTargetPlan(), "fact");
@@ -1144,7 +1088,6 @@ public class RuntimeFilterPlanningTest extends AbstractBatchPlanTest {
             inspectCatalog(
                     "SELECT /*+ leading(f u d) runtime_filter */ f.id, u.v, d.name"
                             + " FROM fact f CROSS JOIN UNNEST(ARRAY[f.id]) AS u(v) JOIN dim d ON f.k = d.k WHERE f.id > 0 AND f.id <= 5 ORDER BY 1, 2, 3",
-                    false,
                     catalog -> {
                         Assert.assertEquals(1, catalog.getFilterCount());
                         assertScanTable(catalog.getFilter(0).getTarget(0).getTargetPlan(), "fact");
@@ -1154,7 +1097,6 @@ public class RuntimeFilterPlanningTest extends AbstractBatchPlanTest {
                     "SELECT /*+ leading(f u d) runtime_filter */ f.id, u.v, d.name"
                             + " FROM fact f CROSS JOIN UNNEST(ARRAY[(1.0m / (f.dc + 1.0m))::DOUBLE]) AS u(v) JOIN dim d ON f.k = d.k"
                             + " WHERE f.id > 0 AND f.id <= 5 AND f.dc IS NOT NULL ORDER BY 1, 2, 3",
-                    false,
                     catalog -> Assert.assertEquals(0, catalog.getFilterCount())
             );
 
@@ -1162,7 +1104,6 @@ public class RuntimeFilterPlanningTest extends AbstractBatchPlanTest {
             inspectCatalog(
                     "SELECT /*+ leading(f (d t)) runtime_filter */ f.id, d.name, t.t"
                             + " FROM fact f JOIN dim d ON f.k = d.k JOIN tag t ON d.w = t.g WHERE f.id > 0 ORDER BY 1, 2, 3",
-                    true,
                     catalog -> {
                         Assert.assertTrue("expected filters for both outer and nested join", catalog.getFilterCount() >= 2);
                         boolean hitsFact = false;
@@ -1189,7 +1130,6 @@ public class RuntimeFilterPlanningTest extends AbstractBatchPlanTest {
             inspectCatalog(
                     "SELECT /*+ leading(f d t) runtime_filter */ f.id, d.name, t.t"
                             + " FROM fact f RIGHT JOIN dim d ON f.k = d.k JOIN tag t ON f.g = t.g WHERE d.w IS NOT NULL ORDER BY 1, 2, 3",
-                    true,
                     catalog -> {
                         // Step 1 (RIGHT JOIN d -> f) is legal, step 2 (tag on f.g) cannot push past RIGHT JOIN to f if RIGHT is preserved;
                         // wait: if f.g = t.g reduces RIGHT JOIN to INNER, both push; use LEFT JOIN on step 1 with tag on f.g instead:
@@ -1200,7 +1140,6 @@ public class RuntimeFilterPlanningTest extends AbstractBatchPlanTest {
             inspectCatalog(
                     "SELECT /*+ leading(f d t) runtime_filter */ f.id, d.name, t.t"
                             + " FROM fact f LEFT JOIN dim d ON f.k = d.k JOIN tag t ON f.g = t.g WHERE f.id > 0 ORDER BY 1, 2, 3",
-                    true,
                     catalog -> {
                         Assert.assertEquals(1, catalog.getFilterCount());
                         Assert.assertEquals(2, catalog.getFilter(0).getProducerStepPosition());
@@ -1213,7 +1152,6 @@ public class RuntimeFilterPlanningTest extends AbstractBatchPlanTest {
                     "SELECT /*+ leading(f d t) runtime_filter */ f.id, d.name, t.t"
                             + " FROM fact f JOIN dim d ON f.k = d.k AND 1.0m / (f.dc + 1.0m) > d.w"
                             + " JOIN tag t ON f.g = t.g WHERE f.id > 0 AND f.dc IS NOT NULL ORDER BY 1, 2, 3",
-                    true,
                     catalog -> {
                         // Step 1 pushes d -> fact, while step 2 is blocked by step 1's fallible ON residual!
                         Assert.assertEquals(1, catalog.getFilterCount());
@@ -1227,7 +1165,6 @@ public class RuntimeFilterPlanningTest extends AbstractBatchPlanTest {
                     "SELECT /*+ leading(f d t) runtime_filter */ f.id, d.name, t.t"
                             + " FROM fact f JOIN dim d ON f.k = d.k AND 1.0m / (f.dc + 1.0m) > d.w"
                             + " JOIN tag t ON d.w = t.g WHERE f.id > 0 AND f.dc IS NOT NULL ORDER BY 1, 2, 3",
-                    true,
                     catalog -> {
                         Assert.assertEquals(1, catalog.getFilterCount());
                         Assert.assertEquals(1, catalog.getFilter(0).getProducerStepPosition());
@@ -1238,7 +1175,6 @@ public class RuntimeFilterPlanningTest extends AbstractBatchPlanTest {
                     "SELECT /*+ leading(f d t) runtime_filter */ f.id, d.name, t.t"
                             + " FROM fact f JOIN dim d ON f.k = d.k JOIN tag t ON d.w = t.g"
                             + " WHERE f.id > 0 AND f.dc IS NOT NULL AND 1.0m / (f.dc + 1.0m) > 0 ORDER BY 1, 2, 3",
-                    true,
                     catalog -> {
                         Assert.assertEquals(1, catalog.getFilterCount());
                         Assert.assertEquals(1, catalog.getFilter(0).getProducerStepPosition());
@@ -1290,7 +1226,6 @@ public class RuntimeFilterPlanningTest extends AbstractBatchPlanTest {
                         "SELECT /*+ leading(g d t) runtime_filter */ g.id, d.name, t.t"
                                 + " FROM (SELECT f.id, f.k FROM fact f WHERE rf_snow_obs(f.id)) g"
                                 + " JOIN dim d ON g.k = d.k JOIN tag t ON d.w = t.g ORDER BY 1, 2, 3",
-                        true,
                         catalog -> {
                             Assert.assertEquals(1, catalog.getFilterCount());
                             Assert.assertEquals(1, catalog.getFilter(0).getProducerStepPosition());
@@ -1309,7 +1244,6 @@ public class RuntimeFilterPlanningTest extends AbstractBatchPlanTest {
                     "SELECT /*+ leading(f q d) runtime_filter */ f.id, q.dc, d.name"
                             + " FROM fact f ASOF JOIN (SELECT ts, k, dc FROM asof_q WHERE 1.0m / (dc + 1.0m) > 0) q"
                             + " JOIN dim d ON f.k = d.k WHERE f.id > 0 ORDER BY 1, 2, 3",
-                    false,
                     catalog -> Assert.assertEquals(0, catalog.getFilterCount())
             );
 
@@ -1318,7 +1252,6 @@ public class RuntimeFilterPlanningTest extends AbstractBatchPlanTest {
                     "SELECT /*+ leading(d f t) runtime_filter */ f.id, d.name, t.t"
                             + " FROM fact f LEFT JOIN (SELECT k, name, w FROM dim WHERE w IS NOT NULL AND 1.0m / (w::DECIMAL(10, 2) + 1.0m) > 0) d"
                             + " ON f.k = d.k JOIN tag t ON f.g = t.g WHERE f.id > 0 ORDER BY 1, 2, 3",
-                    true,
                     catalog -> {
                         // Step 1 (MASTER build) pushes f -> d (ABOVE_OPERATOR on d's filter); step 2 (tag) is blocked from pushing into f!
                         Assert.assertEquals(1, catalog.getFilterCount());
@@ -1333,7 +1266,6 @@ public class RuntimeFilterPlanningTest extends AbstractBatchPlanTest {
                     "SELECT /*+ leading(f d t) runtime_filter */ f.id, d.name, t.t"
                             + " FROM fact f CROSS JOIN (SELECT k, name FROM dim WHERE w IS NOT NULL AND 1.0m / (w::DECIMAL(10, 2) + 1.0m) > 0) d"
                             + " JOIN tag t ON f.g = t.g WHERE f.id > 0 AND f.id <= 10 ORDER BY 1, 2, 3",
-                    true,
                     catalog -> Assert.assertEquals(0, catalog.getFilterCount())
             );
 
@@ -1343,7 +1275,6 @@ public class RuntimeFilterPlanningTest extends AbstractBatchPlanTest {
                     "SELECT /*+ leading(f d t) runtime_filter */ f.id, d.name, t.t"
                             + " FROM fact f JOIN (SELECT k, name FROM dim WHERE w IS NOT NULL AND 1.0m / (w::DECIMAL(10, 2) + 1.0m) > 0) d"
                             + " ON f.k = d.k JOIN tag t ON f.g = t.g WHERE f.id > 0 ORDER BY 1, 2, 3",
-                    true,
                     catalog -> {
                         Assert.assertEquals(2, catalog.getFilterCount());
                         Assert.assertEquals(1, catalog.getFilter(0).getProducerStepPosition());
@@ -1367,7 +1298,6 @@ public class RuntimeFilterPlanningTest extends AbstractBatchPlanTest {
                         "SELECT /*+ leading(s d t) runtime_filter */ s.k, s.s, d.name, t.t"
                                 + " FROM (" + step0Subquery + ") s"
                                 + " JOIN dim d ON s.k = d.k JOIN tag t ON d.w = t.g ORDER BY 1, 2, 3, 4",
-                        false,
                         catalog -> {
                             Assert.assertEquals(step0Subquery, 1, catalog.getFilterCount());
                             Assert.assertEquals(step0Subquery, 1, catalog.getFilter(0).getProducerStepPosition());
@@ -1390,7 +1320,6 @@ public class RuntimeFilterPlanningTest extends AbstractBatchPlanTest {
                     "SELECT /*+ leading(p d) runtime_filter */ p.id, d.name"
                             + " FROM (SELECT id, k::INT AS k2 FROM fact WHERE id > 0) p"
                             + " JOIN dim d ON p.k2 = d.k ORDER BY 1, 2",
-                    true,
                     catalog -> {
                         Assert.assertEquals(1, catalog.getFilterCount());
                         final ConsumerTarget target = catalog.getFilter(0).getTarget(0);
@@ -1419,7 +1348,6 @@ public class RuntimeFilterPlanningTest extends AbstractBatchPlanTest {
                         "SELECT /*+ leading(p d) runtime_filter */ p.id, d." + dimCol
                                 + " FROM (SELECT id, " + expr + " AS w FROM fact WHERE id > 0) p"
                                 + " JOIN dim_w d ON p.w = d." + dimCol + " ORDER BY 1, 2",
-                        true,
                         catalog -> {
                             Assert.assertEquals(expr, 1, catalog.getFilterCount());
                             final ConsumerTarget target = catalog.getFilter(0).getTarget(0);
@@ -1438,7 +1366,6 @@ public class RuntimeFilterPlanningTest extends AbstractBatchPlanTest {
                         "SELECT /*+ leading(p d) runtime_filter */ p.id, d.i"
                                 + " FROM (SELECT id, " + expr + " AS w FROM fact WHERE id > 0) p"
                                 + " JOIN dim_w d ON p.w = d.i ORDER BY 1, 2",
-                        true,
                         catalog -> {
                             Assert.assertEquals(expr, 1, catalog.getFilterCount());
                             final ConsumerTarget target = catalog.getFilter(0).getTarget(0);
@@ -1453,7 +1380,6 @@ public class RuntimeFilterPlanningTest extends AbstractBatchPlanTest {
                     "SELECT /*+ leading(p d) runtime_filter */ p.id, p.r, d.name"
                             + " FROM (SELECT id, k, 1.0m / (dc + 1.0m) AS r FROM fact WHERE id > 0 AND dc IS NOT NULL) p"
                             + " JOIN dim d ON p.k = d.k ORDER BY 1, 2, 3",
-                    true,
                     catalog -> {
                         Assert.assertEquals(1, catalog.getFilterCount());
                         final ConsumerTarget target = catalog.getFilter(0).getTarget(0);
@@ -1467,7 +1393,6 @@ public class RuntimeFilterPlanningTest extends AbstractBatchPlanTest {
                     "SELECT /*+ leading(p d) runtime_filter */ p.id, p.r, d.name"
                             + " FROM (SELECT id, k, rnd_int(0, 10, 0) AS r FROM fact WHERE id > 0) p"
                             + " JOIN dim d ON p.k = d.k",
-                    false,
                     catalog -> {
                         Assert.assertEquals(1, catalog.getFilterCount());
                         final ConsumerTarget target = catalog.getFilter(0).getTarget(0);
@@ -1489,7 +1414,6 @@ public class RuntimeFilterPlanningTest extends AbstractBatchPlanTest {
                     "SELECT /*+ leading(u d) runtime_filter */ u.id, d.name"
                             + " FROM (SELECT id, k FROM fact WHERE id <= 20 UNION ALL SELECT id, k FROM fact2) u"
                             + " JOIN dim d ON u.k = d.k ORDER BY 1, 2",
-                    true,
                     catalog -> {
                         Assert.assertEquals(1, catalog.getFilterCount());
                         final RuntimeFilterPlan rf = catalog.getFilter(0);
@@ -1505,7 +1429,6 @@ public class RuntimeFilterPlanningTest extends AbstractBatchPlanTest {
                     "SELECT /*+ leading(u d) runtime_filter */ u.k, d.name"
                             + " FROM (SELECT k FROM fact WHERE id <= 20 UNION SELECT k FROM fact2) u"
                             + " JOIN dim d ON u.k = d.k ORDER BY 1, 2",
-                    true,
                     catalog -> {
                         Assert.assertEquals(1, catalog.getFilterCount());
                         final RuntimeFilterPlan rf = catalog.getFilter(0);
@@ -1517,7 +1440,7 @@ public class RuntimeFilterPlanningTest extends AbstractBatchPlanTest {
             // 3. Top-level INTERSECT with /*+ runtime_filter */ (lowered to SEMI join by SetOperationLowering)
             inspectCatalog(
                     "SELECT /*+ runtime_filter */ k FROM fact WHERE id > 0 INTERSECT SELECT k FROM dim ORDER BY k",
-                    false,
+                    "k\nnull\n0\n1\n2\n3\n",
                     catalog -> {
                         Assert.assertEquals(1, catalog.getFilterCount());
                         Assert.assertEquals(JoinKind.SEMI, catalog.getFilter(0).getProducerStep().getJoinType());
@@ -1529,7 +1452,6 @@ public class RuntimeFilterPlanningTest extends AbstractBatchPlanTest {
                     "SELECT /*+ leading(u d) runtime_filter */ u.id, d.name"
                             + " FROM (SELECT id, k FROM fact WHERE id <= 20 UNION ALL SELECT id, kl FROM fact2) u"
                             + " JOIN (SELECT k::LONG kl, name FROM dim) d ON u.k = d.kl ORDER BY 1, 2",
-                    true,
                     catalog -> {
                         Assert.assertEquals(1, catalog.getFilterCount());
                         final RuntimeFilterPlan rf = catalog.getFilter(0);
@@ -1559,7 +1481,6 @@ public class RuntimeFilterPlanningTest extends AbstractBatchPlanTest {
                 inspectCatalog(
                         "SELECT /*+ leading(u d) runtime_filter */ u.k, u.val, d.name FROM (" + unionSql + ") u"
                                 + " JOIN dim d ON u.k = d.k ORDER BY 1, 2, 3",
-                        true,
                         catalog -> {
                             Assert.assertEquals(1, catalog.getFilterCount());
                             final ConsumerTarget target = catalog.getFilter(0).getTarget(0);
@@ -1574,7 +1495,6 @@ public class RuntimeFilterPlanningTest extends AbstractBatchPlanTest {
                     "SELECT /*+ leading(u d) runtime_filter */ u.val, d.name"
                             + " FROM (SELECT k val FROM fact WHERE id <= 10 UNION ALL SELECT d val FROM fact WHERE id <= 10) u"
                             + " JOIN (SELECT k::DOUBLE kd, name FROM dim) d ON u.val = d.kd ORDER BY 1, 2",
-                    true,
                     catalog -> {
                         Assert.assertEquals(1, catalog.getFilterCount());
                         final ConsumerTarget target = catalog.getFilter(0).getTarget(0);
@@ -1592,7 +1512,6 @@ public class RuntimeFilterPlanningTest extends AbstractBatchPlanTest {
                 inspectCatalog(
                         "SELECT /*+ leading(u d) runtime_filter */ u.k, u.val, d.name FROM (" + unionSql + ") u"
                                 + " JOIN dim d ON u.k = d.k ORDER BY 1, 3",
-                        false,
                         catalog -> {
                             Assert.assertEquals(unionSql, 1, catalog.getFilterCount());
                             final ConsumerTarget target = catalog.getFilter(0).getTarget(0);
@@ -1611,7 +1530,6 @@ public class RuntimeFilterPlanningTest extends AbstractBatchPlanTest {
                 inspectCatalog(
                         "SELECT /*+ leading(u d) runtime_filter */ u.k, d.name FROM (" + unionSql + ") u"
                                 + " JOIN dim d ON u.k = d.name ORDER BY 1, 2",
-                        false,
                         catalog -> {
                             Assert.assertEquals(unionSql, 1, catalog.getFilterCount());
                             final RuntimeFilterPlan rf = catalog.getFilter(0);
@@ -1628,12 +1546,12 @@ public class RuntimeFilterPlanningTest extends AbstractBatchPlanTest {
             // AggregatePlan and lowers EXCEPT to an ANTI step with BuildSide.SLAVE, which is ineligible (0 filters)
             inspectCatalog(
                     "SELECT /*+ runtime_filter */ k FROM fact WHERE id > 0 EXCEPT SELECT k FROM dim ORDER BY k",
-                    false,
+                    "k\n4\n5\n6\n",
                     catalog -> Assert.assertEquals(0, catalog.getFilterCount())
             );
             inspectCatalog(
                     "SELECT /*+ runtime_filter */ k FROM dim EXCEPT SELECT k FROM fact WHERE id > 0 ORDER BY k",
-                    false,
+                    "k\n8\n9\n",
                     catalog -> Assert.assertEquals(0, catalog.getFilterCount())
             );
         });
@@ -1646,7 +1564,7 @@ public class RuntimeFilterPlanningTest extends AbstractBatchPlanTest {
             // Scalar subquery compiled via QueryPlanner.compileSubquery keeps its runtime filter in catalog after main query compiles
             inspectCatalog(
                     "SELECT id FROM fact WHERE k = (SELECT /*+ leading(d t) runtime_filter */ max(d.k) FROM dim d JOIN tag t ON d.w = t.g WHERE d.w IS NOT NULL) ORDER BY id",
-                    true,
+                    "id\n",
                     catalog -> {
                         Assert.assertEquals(1, catalog.getFilterCount());
                         assertScanTable(catalog.getFilter(0).getTarget(0).getTargetPlan(), "dim");
@@ -1665,7 +1583,6 @@ public class RuntimeFilterPlanningTest extends AbstractBatchPlanTest {
                             + " FROM (SELECT id, k, row_number() OVER (PARTITION BY k ORDER BY id) rn,"
                             + " count(*) OVER (PARTITION BY k) cnt FROM fact WHERE id > 0) w"
                             + " JOIN dim d ON w.k = d.k ORDER BY 1, 2, 3, 4",
-                    true,
                     catalog -> {
                         Assert.assertEquals(1, catalog.getFilterCount());
                         final ConsumerTarget target = catalog.getFilter(0).getTarget(0);
@@ -1680,7 +1597,6 @@ public class RuntimeFilterPlanningTest extends AbstractBatchPlanTest {
                             + " FROM (SELECT id, k, row_number() OVER (PARTITION BY k ORDER BY id) rn1,"
                             + " row_number() OVER (PARTITION BY g ORDER BY id) rn2 FROM fact WHERE id > 0) w"
                             + " JOIN dim d ON w.k = d.k ORDER BY 1, 2, 3, 4",
-                    true,
                     catalog -> {
                         Assert.assertEquals(1, catalog.getFilterCount());
                         final ConsumerTarget target = catalog.getFilter(0).getTarget(0);
@@ -1694,7 +1610,6 @@ public class RuntimeFilterPlanningTest extends AbstractBatchPlanTest {
                     "SELECT /*+ leading(w d) runtime_filter */ w.id, w.rn, d.name"
                             + " FROM (SELECT id, k, row_number() OVER (ORDER BY id) rn FROM fact WHERE id > 0) w"
                             + " JOIN dim d ON w.k = d.k ORDER BY 1, 2, 3",
-                    true,
                     catalog -> {
                         Assert.assertEquals(1, catalog.getFilterCount());
                         final ConsumerTarget target = catalog.getFilter(0).getTarget(0);
@@ -1708,7 +1623,6 @@ public class RuntimeFilterPlanningTest extends AbstractBatchPlanTest {
                     "SELECT /*+ leading(w d) runtime_filter */ w.id, w.s, d.name"
                             + " FROM (SELECT id, k, sum(1.0m / (dc + 1.0m)) OVER (PARTITION BY k) s FROM fact WHERE id > 0 AND dc IS NOT NULL) w"
                             + " JOIN dim d ON w.k = d.k ORDER BY 1, 2, 3",
-                    true,
                     catalog -> {
                         Assert.assertEquals(1, catalog.getFilterCount());
                         final ConsumerTarget target = catalog.getFilter(0).getTarget(0);
@@ -1722,7 +1636,6 @@ public class RuntimeFilterPlanningTest extends AbstractBatchPlanTest {
                     "SELECT /*+ leading(w d) runtime_filter */ w.id, w.rn, d.name"
                             + " FROM (SELECT id, k, row_number() OVER (PARTITION BY k ORDER BY id) rn FROM fact WHERE id > 0) w"
                             + " JOIN (SELECT k::LONG kl, name FROM dim) d ON w.rn = d.kl ORDER BY 1, 2, 3",
-                    true,
                     catalog -> {
                         Assert.assertEquals(1, catalog.getFilterCount());
                         final ConsumerTarget target = catalog.getFilter(0).getTarget(0);
@@ -1742,7 +1655,6 @@ public class RuntimeFilterPlanningTest extends AbstractBatchPlanTest {
                         "SELECT /*+ leading(w d) runtime_filter */ w.id, w.val, d.name"
                                 + " FROM (SELECT id, k, " + winExpr + " val FROM win_dec60) w"
                                 + " JOIN dim d ON w.k = d.k ORDER BY 1, 2, 3",
-                        false,
                         catalog -> {
                             Assert.assertEquals(winExpr, 1, catalog.getFilterCount());
                             final ConsumerTarget target = catalog.getFilter(0).getTarget(0);
@@ -1758,7 +1670,6 @@ public class RuntimeFilterPlanningTest extends AbstractBatchPlanTest {
                             + " JOIN (SELECT /*+ qb_name(q) */ k, approx_percentile(i, 0.5) val FROM win_dec60 GROUP BY k) q"
                             + " ON f.k = q.k) w"
                             + " JOIN dim d ON w.k = d.k ORDER BY 1, 2, 3",
-                    false,
                     catalog -> {
                         Assert.assertEquals(1, catalog.getFilterCount());
                         final ConsumerTarget target = catalog.getFilter(0).getTarget(0);
@@ -1777,7 +1688,6 @@ public class RuntimeFilterPlanningTest extends AbstractBatchPlanTest {
                             "SELECT /*+ leading(s d) runtime_filter */ s.ts, s.k, d.name"
                                     + " FROM (SELECT ts, k FROM fact SUBSAMPLE uniform(5)) s"
                                     + " JOIN dim d ON s.k = d.k ORDER BY 1, 2, 3",
-                            false,
                             catalog -> {
                                 Assert.assertEquals("light=" + isLight, 1, catalog.getFilterCount());
                                 final ConsumerTarget target = catalog.getFilter(0).getTarget(0);
@@ -1803,7 +1713,6 @@ public class RuntimeFilterPlanningTest extends AbstractBatchPlanTest {
                     "SELECT /*+ leading(l d) runtime_filter */ l.id, d.name"
                             + " FROM (SELECT id, k, g, ts FROM fact LATEST ON ts PARTITION BY k) l"
                             + " JOIN dim d ON l.k = d.k ORDER BY 1, 2",
-                    true,
                     catalog -> {
                         Assert.assertEquals(1, catalog.getFilterCount());
                         final ConsumerTarget target = catalog.getFilter(0).getTarget(0);
@@ -1815,7 +1724,6 @@ public class RuntimeFilterPlanningTest extends AbstractBatchPlanTest {
                     "SELECT /*+ leading(l d) runtime_filter */ l.id, d.name"
                             + " FROM (SELECT id, k, g, ts FROM fact LATEST ON ts PARTITION BY g) l"
                             + " JOIN dim d ON l.k = d.k ORDER BY 1, 2",
-                    true,
                     catalog -> {
                         Assert.assertEquals(1, catalog.getFilterCount());
                         final ConsumerTarget target = catalog.getFilter(0).getTarget(0);
@@ -1830,7 +1738,6 @@ public class RuntimeFilterPlanningTest extends AbstractBatchPlanTest {
             inspectCatalog(
                     "SELECT /*+ leading(f d) runtime_filter */ d.k, f.id, f.ts"
                             + " FROM dim d LEFT JOIN fact f ON d.k = f.k WHERE f.ts >= $1 ORDER BY 1, 2, 3",
-                    true,
                     catalog -> {
                         Assert.assertEquals(1, catalog.getFilterCount());
                         final RuntimeFilterPlan rf = catalog.getFilter(0);
@@ -1905,18 +1812,17 @@ public class RuntimeFilterPlanningTest extends AbstractBatchPlanTest {
         }
     }
 
-    private void inspectCatalog(String sql, boolean compareWithLegacy, CatalogAssertion assertion) throws Exception {
-        if (compareWithLegacy) {
-            final String expected = rows(QueryEngine.LEGACY, withoutHints(sql));
-            final String actual = rows(QueryEngine.BATCH, sql);
-            TestUtils.assertEquals(sql, expected, actual);
-        } else {
-            // Still verify BATCH matches unhinted BATCH
-            final String expected = rows(QueryEngine.BATCH, withoutHints(sql));
-            final String actual = rows(QueryEngine.BATCH, sql);
-            if (!sql.contains("rnd_int")) {
-                TestUtils.assertEquals(sql, expected, actual);
-            }
+    private void inspectCatalog(String sql, CatalogAssertion assertion) throws Exception {
+        inspectCatalog(sql, null, assertion);
+    }
+
+    private void inspectCatalog(String sql, String expectedRows, CatalogAssertion assertion) throws Exception {
+        final String actual = batchRows(sql);
+        if (!sql.contains("rnd_int")) {
+            TestUtils.assertEquals(sql, batchRows(withoutHints(sql)), actual);
+        }
+        if (expectedRows != null) {
+            TestUtils.assertEquals(sql, expectedRows, actual);
         }
         final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
         sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);

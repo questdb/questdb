@@ -6,7 +6,6 @@
 //! encoding paths route through here — `slice_to_page_simd` /
 //! `int_slice_to_page_*` take an `Encoding` parameter and dispatch internally.
 
-use std::collections::HashSet;
 use std::fmt::Debug;
 
 use crate::parquet::error::{fmt_err, ParquetResult};
@@ -15,7 +14,7 @@ use crate::parquet_write::util::{
     build_plain_page, encode_primitive_def_levels, ExactSizedIter, MaxMin,
 };
 use crate::parquet_write::Nullable;
-use parquet2::bloom_filter::hash_native;
+use parquet2::bloom_filter::{hash_native, BloomFilterBuilder};
 use parquet2::encoding::delta_bitpacked::{encode, encode_i32};
 use parquet2::encoding::Encoding;
 use parquet2::page::{DataPage, Page};
@@ -31,7 +30,7 @@ pub fn int_slice_to_page_nullable<T, P, const UNSIGNED_STATS: bool>(
     options: WriteOptions,
     primitive_type: PrimitiveType,
     encoding: Encoding,
-    bloom_hashes: Option<&mut HashSet<u64>>,
+    bloom_hashes: Option<&mut BloomFilterBuilder>,
 ) -> ParquetResult<Page>
 where
     P: NativeType + num_traits::AsPrimitive<i64>,
@@ -94,7 +93,7 @@ fn slice_to_page_nullable_impl<T, P, const UNSIGNED_STATS: bool, F>(
     primitive_type: PrimitiveType,
     encoding: Encoding,
     encode_fn: F,
-    mut bloom_hashes: Option<&mut HashSet<u64>>,
+    mut bloom_hashes: Option<&mut BloomFilterBuilder>,
 ) -> ParquetResult<DataPage>
 where
     P: NativeType,
@@ -170,7 +169,7 @@ pub fn int_slice_to_page_notnull<T, P>(
     options: WriteOptions,
     primitive_type: PrimitiveType,
     encoding: Encoding,
-    bloom_hashes: Option<&mut HashSet<u64>>,
+    bloom_hashes: Option<&mut BloomFilterBuilder>,
 ) -> ParquetResult<Page>
 where
     P: NativeType + num_traits::AsPrimitive<i64>,
@@ -212,7 +211,7 @@ fn slice_to_page_notnull<T, P, F: Fn(&[T], usize) -> Vec<u8>>(
     primitive_type: PrimitiveType,
     encoding: Encoding,
     encode_fn: F,
-    bloom_hashes: Option<&mut HashSet<u64>>,
+    bloom_hashes: Option<&mut BloomFilterBuilder>,
 ) -> ParquetResult<DataPage>
 where
     P: NativeType,
@@ -229,6 +228,7 @@ where
 
     let statistics = match (options.write_statistics, bloom_hashes) {
         (true, Some(h)) => {
+            h.reserve(slice.len());
             let mut statistics = MaxMin::new();
             for value in slice {
                 let v: P = value.as_();
@@ -253,6 +253,7 @@ where
             ))
         }
         (false, Some(h)) => {
+            h.reserve(slice.len());
             for value in slice {
                 h.insert(hash_native(value.as_()));
             }
@@ -376,7 +377,7 @@ pub trait SimdEncodable: NativeType {
         slice: &[Self],
         column_top: usize,
         compute_stats: bool,
-        bloom_hashes: Option<&mut HashSet<u64>>,
+        bloom_hashes: Option<&mut BloomFilterBuilder>,
     ) -> std::io::Result<DefLevelResult<Self>>;
 
     /// Compacts non-null values from `slice` as little-endian PLAIN bytes into `buffer`.
@@ -470,7 +471,7 @@ impl SimdEncodable for i64 {
         slice: &[Self],
         column_top: usize,
         compute_stats: bool,
-        bloom_hashes: Option<&mut HashSet<u64>>,
+        bloom_hashes: Option<&mut BloomFilterBuilder>,
     ) -> std::io::Result<DefLevelResult<Self>> {
         encode_i64_def_levels(buffer, slice, column_top, compute_stats, bloom_hashes)
     }
@@ -514,7 +515,7 @@ impl SimdEncodable for i32 {
         slice: &[Self],
         column_top: usize,
         compute_stats: bool,
-        bloom_hashes: Option<&mut HashSet<u64>>,
+        bloom_hashes: Option<&mut BloomFilterBuilder>,
     ) -> std::io::Result<DefLevelResult<Self>> {
         encode_i32_def_levels(buffer, slice, column_top, compute_stats, bloom_hashes)
     }
@@ -559,7 +560,7 @@ impl SimdEncodable for f64 {
         slice: &[Self],
         column_top: usize,
         compute_stats: bool,
-        bloom_hashes: Option<&mut HashSet<u64>>,
+        bloom_hashes: Option<&mut BloomFilterBuilder>,
     ) -> std::io::Result<DefLevelResult<Self>> {
         encode_f64_def_levels(buffer, slice, column_top, compute_stats, bloom_hashes)
     }
@@ -595,7 +596,7 @@ impl SimdEncodable for f32 {
         slice: &[Self],
         column_top: usize,
         compute_stats: bool,
-        bloom_hashes: Option<&mut HashSet<u64>>,
+        bloom_hashes: Option<&mut BloomFilterBuilder>,
     ) -> std::io::Result<DefLevelResult<Self>> {
         encode_f32_def_levels(buffer, slice, column_top, compute_stats, bloom_hashes)
     }
@@ -632,7 +633,7 @@ pub fn slice_to_page_simd<T: SimdEncodable>(
     options: WriteOptions,
     primitive_type: PrimitiveType,
     encoding: Encoding,
-    bloom_hashes: Option<&mut HashSet<u64>>,
+    bloom_hashes: Option<&mut BloomFilterBuilder>,
 ) -> ParquetResult<Page> {
     if primitive_type.field_info.repetition != Repetition::Optional {
         return Err(fmt_err!(
@@ -886,7 +887,7 @@ mod tests {
     fn int_slice_to_page_notnull_with_bloom_and_stats() {
         let data: Vec<i8> = vec![1, 2, 3];
         let pt = required_type_for(ColumnTypeTag::Byte);
-        let mut bloom = HashSet::new();
+        let mut bloom = BloomFilterBuilder::new();
         let page = int_slice_to_page_notnull::<i8, i32>(
             &data,
             0,
@@ -906,7 +907,7 @@ mod tests {
         let data: Vec<i8> = vec![1, 2];
         let pt = required_type_for(ColumnTypeTag::Byte);
         let opts = WriteOptions { write_statistics: false, ..write_options() };
-        let mut bloom = HashSet::new();
+        let mut bloom = BloomFilterBuilder::new();
         let page = int_slice_to_page_notnull::<i8, i32>(
             &data,
             0,

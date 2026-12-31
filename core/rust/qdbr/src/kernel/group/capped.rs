@@ -68,7 +68,7 @@ use std::cell::UnsafeCell;
 use std::hint::select_unpredictable;
 use std::simd::cmp::SimdPartialEq;
 use std::simd::u64x8;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 
 /// Maximum `LIMIT N` group count eligible for probe-only admission capping.
 pub(super) const MAX_CAPPED_GROUPS: usize = 4_096;
@@ -429,8 +429,14 @@ impl FrozenKeySet {
 /// Shared execution-level state for capped admission, owned by [`Grouping`].
 pub(super) struct CappedState {
     state: AtomicU8,
+    /// Guards exclusive access to the `UnsafeCell` fields during `STATE_ADMITTING`.
+    /// Never touched on the lock-free `STATE_FROZEN` hot path.
+    admit_active: AtomicBool,
+    /// Address of the sole [`GroupDriver`] that admitted keys during `STATE_ADMITTING` (`0` = none yet).
+    /// Synchronized by `admit_active` (`Acquire`/`Release`); never touched on `STATE_FROZEN`.
+    admit_owner: AtomicUsize,
     cap: usize,
-    /// Rows processed by Driver 0 during Phase 1 (Driver 0 exclusive before Release transition).
+    /// Rows processed by Driver 0 during Phase 1 (exclusive while `admit_active` is held).
     admitted_seen_rows: UnsafeCell<usize>,
     /// Whether Phase 1 is probing batches in lookup-only mode after seeing 0 new keys.
     use_find_mode: UnsafeCell<bool>,
@@ -438,17 +444,28 @@ pub(super) struct CappedState {
     frozen: UnsafeCell<FrozenKeySet>,
 }
 
-// SAFETY: `admitted_seen_rows`, `use_find_mode`, and `frozen` are mutated only by Driver 0 during
-// Phase 1 before the Release transition to `STATE_FROZEN`/`STATE_DISABLED`, or under `&mut self`
-// in `Grouping::renew` / `set_admission_cap`. Peer workers read `frozen` only after an Acquire load
-// observes `STATE_FROZEN`, and `KeyMap::find(&self)` has no interior mutability.
+// SAFETY: `admit_owner`, `admitted_seen_rows`, `use_find_mode`, and `frozen` are mutated only
+// while holding `admit_active` during `STATE_ADMITTING` before the Release transition to
+// `STATE_FROZEN`/`STATE_DISABLED`, or under `&mut self` in `Grouping::renew` /
+// `set_admission_cap`. Peer workers read `frozen` only after an Acquire load observes
+// `STATE_FROZEN`, and `KeyMap::find(&self)` has no interior mutability.
 unsafe impl Send for CappedState {}
 // SAFETY: as above.
 unsafe impl Sync for CappedState {}
 
+struct AdmitGuard<'a>(&'a AtomicBool);
+
+impl Drop for AdmitGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 impl Renew for CappedState {
     fn renew(&mut self, excess: &mut Excess) {
         self.state.store(STATE_DISABLED, Ordering::Relaxed);
+        self.admit_active.store(false, Ordering::Relaxed);
+        self.admit_owner.store(0, Ordering::Relaxed);
         self.cap = 0;
         *self.admitted_seen_rows.get_mut() = 0;
         *self.use_find_mode.get_mut() = false;
@@ -460,6 +477,8 @@ impl CappedState {
     pub(super) fn new(key: &KeySpec, tier: Tier, allocator: &QdbAllocator) -> KernelResult<Self> {
         Ok(Self {
             state: AtomicU8::new(STATE_DISABLED),
+            admit_active: AtomicBool::new(false),
+            admit_owner: AtomicUsize::new(0),
             cap: 0,
             admitted_seen_rows: UnsafeCell::new(0),
             use_find_mode: UnsafeCell::new(false),
@@ -470,6 +489,8 @@ impl CappedState {
     pub(super) fn arm(&mut self, cap: usize) {
         debug_assert!((1..=MAX_CAPPED_GROUPS).contains(&cap));
         self.cap = cap;
+        self.admit_active.store(false, Ordering::Relaxed);
+        self.admit_owner.store(0, Ordering::Relaxed);
         *self.admitted_seen_rows.get_mut() = 0;
         *self.use_find_mode.get_mut() = false;
         self.state.store(STATE_ADMITTING, Ordering::Release);
@@ -477,6 +498,8 @@ impl CappedState {
 
     pub(super) fn disable(&mut self) {
         self.cap = 0;
+        self.admit_active.store(false, Ordering::Relaxed);
+        self.admit_owner.store(0, Ordering::Relaxed);
         *self.admitted_seen_rows.get_mut() = 0;
         *self.use_find_mode.get_mut() = false;
         self.state.store(STATE_DISABLED, Ordering::Release);
@@ -498,14 +521,18 @@ impl CappedState {
     }
 
     /// Transitions `STATE_ADMITTING -> STATE_DISABLED` when the coordinator ends the lead phase
-    /// early (e.g., selective filter or slow IO). Leaves `STATE_FROZEN` untouched.
-    pub(super) fn end_admission(&self) {
-        let _ = self.state.compare_exchange(
+    /// early (e.g., selective filter or slow IO). Leaves `STATE_FROZEN` untouched and returns
+    /// the resulting state.
+    pub(super) fn end_admission(&self) -> u8 {
+        match self.state.compare_exchange(
             STATE_ADMITTING,
             STATE_DISABLED,
             Ordering::Release,
             Ordering::Acquire,
-        );
+        ) {
+            Ok(_) => STATE_DISABLED,
+            Err(actual) => actual,
+        }
     }
 
     #[inline(always)]
@@ -601,6 +628,50 @@ pub(super) unsafe fn push_admitting(
         return Ok(Progress::NeedsInput);
     }
     driver.validate_push(grouping)?;
+    // Acquire exclusive admission access before reading/mutating the `UnsafeCell` fields.
+    // If a peer concurrently enters `push_admitting`, try to transition `STATE_ADMITTING ->
+    // STATE_DISABLED`. If the lead driver already committed `STATE_FROZEN`, route this peer to
+    // `push_frozen` so it never inserts unaligned local groups under `STATE_FROZEN`.
+    if capped
+        .admit_active
+        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        if capped.end_admission() == STATE_FROZEN {
+            if let Some(frozen) = capped.frozen() {
+                return unsafe { push_frozen(driver, grouping, frozen, input) };
+            }
+        }
+        return unsafe { driver.push_step_uncapped(grouping, input) };
+    }
+    let admit_guard = AdmitGuard(&capped.admit_active);
+    match capped.state() {
+        STATE_ADMITTING => {}
+        STATE_FROZEN => {
+            drop(admit_guard);
+            if let Some(frozen) = capped.frozen() {
+                return unsafe { push_frozen(driver, grouping, frozen, input) };
+            }
+            return unsafe { driver.push_step_uncapped(grouping, input) };
+        }
+        _ => {
+            drop(admit_guard);
+            return unsafe { driver.push_step_uncapped(grouping, input) };
+        }
+    }
+    // Enforce single-driver ownership across sequential Phase-1 batches: if another driver
+    // already admitted partial groups into its own table, disable capping so no driver holds
+    // unaligned local groups when a different driver later freezes `STATE_FROZEN`.
+    let driver_id = (driver as *const GroupDriver) as usize;
+    let owner = capped.admit_owner.load(Ordering::Relaxed);
+    if owner == 0 {
+        capped.admit_owner.store(driver_id, Ordering::Relaxed);
+    } else if owner != driver_id {
+        let state = capped.end_admission();
+        drop(admit_guard);
+        debug_assert_eq!(state, STATE_DISABLED);
+        return unsafe { driver.push_step_uncapped(grouping, input) };
+    }
     let spec = &*grouping.spec;
     let key = spec.key()?;
     let cap = capped.cap;

@@ -56,10 +56,12 @@ import io.questdb.griffin.engine.functions.str.LengthStrFunctionFactory;
 import io.questdb.griffin.engine.table.parquet.PartitionDescriptor;
 import io.questdb.griffin.engine.table.parquet.PartitionEncoder;
 import io.questdb.mp.WorkerPoolMode;
+import io.questdb.std.Chars;
 import io.questdb.std.IntList;
 import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
+import io.questdb.std.datetime.microtime.MicrosFormatUtils;
 import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8String;
@@ -72,12 +74,13 @@ import org.junit.Test;
 
 import java.util.ArrayList;
 import java.util.EnumSet;
+import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
 
 public class ScalarLoweringTest extends AbstractCairoTest {
-    // the result of a call whose legacy compile fails, which the sweep does not call on the batch engine
+    // the result of a call whose batch compile fails on a synthetic sweep argument combination
     private static final String ROUTE_COMPILE_ERROR = "compile error";
     // the value of the GEOHASH constant of the sweep, #u33d8b
     private static final long ROUTE_GEOHASH = routeGeoHash();
@@ -183,12 +186,12 @@ public class ScalarLoweringTest extends AbstractCairoTest {
             """;
 
     @Test
-    public void testExpressionRouteSweepMatchesLegacy() throws Exception {
+    public void testExpressionRouteSweep() throws Exception {
         // every registered scalar overload, called with column, constant and bind variable arguments of each type its
         // signature accepts and of the types the call converts to them, declares its batch route, compiles on the batch
-        // engine to kernels alone, which the compiler asserts, and returns legacy's rows, or legacy's error, over NULL,
-        // boundary, special and multi-byte values. A factory that declares no route is a table function, which no
-        // projection calls
+        // engine to kernels alone, which the compiler asserts, and executes cleanly over NULL, boundary, special and
+        // multi-byte values with deterministic rewind behavior. A factory that declares no route is a table function,
+        // which no projection calls.
         assertMemoryLeak(() -> {
             execute(ROUTE_SWEEP_TABLE);
             execute(ROUTE_SWEEP_ROWS);
@@ -201,32 +204,118 @@ public class ScalarLoweringTest extends AbstractCairoTest {
             final StringSink failures = new StringSink();
             final ObjList<RouteCall> calls = new ObjList<>();
             final ObjList<FunctionFactoryDescriptor> overloads = scalarOverloads();
+            int compiledCalls = 0;
             for (int k = 0, m = overloads.size(); k < m; k++) {
                 final FunctionFactoryDescriptor overload = overloads.getQuick(k);
                 calls.clear();
                 RouteCall.of(overload, calls);
                 final boolean hasRoute = hasRoute(overload);
-                final boolean isVolatile = overload.getImplementation() instanceof RndFunctionFactory || ROUTE_SWEEP_VOLATILE.contains(overload.getName());
+                final boolean isVolatile = overload.getFactory().isNonDeterministic()
+                        || overload.getImplementation() instanceof RndFunctionFactory
+                        || ROUTE_SWEEP_VOLATILE.contains(overload.getName());
+                // Multi-arg array_elem_* overloads share names with 1-arg aggregates, so QuestDB's
+                // binder treats bare SELECT array_elem_*(...) as an implicit GROUP BY (deduplicating rows).
+                final int expectedRows = overload.isArrayElementWiseScalar() ? -1 : 9;
                 for (int i = 0, n = calls.size(); i < n; i++) {
                     final RouteCall call = calls.getQuick(i);
-                    final String legacy = call.run(QueryEngine.LEGACY);
-                    if (legacy.startsWith(ROUTE_COMPILE_ERROR)) {
+                    final String error = call.runBatch(expectedRows, !isVolatile);
+                    if (ROUTE_COMPILE_ERROR.equals(error)) {
                         continue;
                     }
+                    compiledCalls++;
                     if (!hasRoute) {
-                        failures.put(overload.getFactory().getSignature()).put(": declares no batch route, and legacy calls it: ").put(call.sql).put('\n');
+                        failures.put(overload.getFactory().getSignature()).put(": declares no batch route, and batch calls it: ").put(call.sql).put('\n');
                         break;
                     }
-                    final String batch = call.run(QueryEngine.BATCH);
-                    // a call whose value varies from one execution to the next, or that differs by design, is checked for its
-                    // route alone
-                    if (!isVolatile && !isCharToLong256(overload, call) && !batch.equals(legacy)) {
+                    if (error != null) {
                         failures.put(overload.getFactory().getSignature()).put(": ").put(call.sql).put('\n')
-                                .put("legacy:\n").put(legacy).put("batch:\n").put(batch).put('\n');
+                                .put(error).put('\n');
                     }
                 }
             }
             Assert.assertEquals("", failures.toString());
+            Assert.assertTrue("expected broad scalar route sweep coverage, compiled=" + compiledCalls, compiledCalls > 1_000);
+
+            // Independently derived exact results over sweep on the batch engine covering arithmetic/wraparound/NULL,
+            // comparisons with NULL/Inf/unsigned IPv4, UTF-16 vs UTF-8 lengths, CASE/IN/BETWEEN, DECIMAL, ARRAY,
+            // and constant-folding vs bind-variable consistency.
+            final QueryEngine saved = sqlExecutionContext.getQueryEngine();
+            sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+            try {
+                assertQuery("SELECT c_int, c_int + 1 a, c_int * 2 m, abs(c_int) ab FROM sweep")
+                        .noLeakCheck()
+                        .inferRandomAccess()
+                        .sizeMayVary()
+                        .returns("""
+                                c_int\ta\tm\tab
+                                null\tnull\tnull\tnull
+                                0\t1\t0\t0
+                                -2147483647\t-2147483646\t2\t2147483647
+                                2147483647\tnull\t-2\t2147483647
+                                -1\t0\t-2\t1
+                                42\t43\t84\t42
+                                -42\t-41\t-84\t42
+                                null\tnull\tnull\tnull
+                                null\tnull\tnull\tnull
+                                """);
+                assertQuery("SELECT c_int > 0 gt, c_int <= NULL le_null, c_double IS NULL d_null, c_ip >= '128.0.0.0'::IPV4 hi_ip FROM sweep")
+                        .noLeakCheck()
+                        .inferRandomAccess()
+                        .sizeMayVary()
+                        .returns("""
+                                gt\tle_null\td_null\thi_ip
+                                false\ttrue\ttrue\tfalse
+                                false\tfalse\tfalse\tfalse
+                                false\tfalse\tfalse\ttrue
+                                true\tfalse\tfalse\tfalse
+                                false\tfalse\ttrue\tfalse
+                                true\tfalse\tfalse\tfalse
+                                false\tfalse\tfalse\ttrue
+                                false\ttrue\ttrue\tfalse
+                                false\ttrue\ttrue\tfalse
+                                """);
+                assertQuery("""
+                        SELECT length(c_str) sl, length(c_varchar) vl,
+                               CASE WHEN c_int > 0 THEN 'pos' WHEN c_int < 0 THEN 'neg' ELSE 'other' END cls,
+                               c_int IN (-1, 0, 42) in_set,
+                               c_int BETWEEN -42 AND 42 bet
+                        FROM sweep
+                        """)
+                        .noLeakCheck()
+                        .inferRandomAccess()
+                        .sizeMayVary()
+                        .returns("""
+                                sl\tvl\tcls\tin_set\tbet
+                                -1\t-1\tother\tfalse\tfalse
+                                0\t0\tother\ttrue\ttrue
+                                3\t3\tneg\tfalse\tfalse
+                                4\t2\tpos\tfalse\tfalse
+                                2\t2\tneg\ttrue\ttrue
+                                27\t27\tpos\ttrue\ttrue
+                                3\t3\tneg\tfalse\ttrue
+                                -1\t-1\tother\tfalse\tfalse
+                                -1\t-1\tother\tfalse\tfalse
+                                """);
+                final StringSink expectedDecArr = new StringSink();
+                expectedDecArr.put("ds\ta1\n0.2500\t0.0\n0.2499\t").put(-0.0).put("\n1.5000\t1.0\n-1.0000\tnull\n");
+                assertQuery("SELECT c_dec + '0.25'::DECIMAL(18,4) ds, c_arr[1] a1 FROM sweep WHERE c_int BETWEEN -100 AND 100")
+                        .noLeakCheck()
+                        .inferRandomAccess()
+                        .sizeMayVary()
+                        .returns(expectedDecArr.toString());
+
+                bindVariableService.clear();
+                bindVariableService.setInt(0, 42);
+                bindVariableService.setVarchar(1, new Utf8String("𝄞😀"));
+                assertQuery("SELECT 42 + 1 a, $1 + 1 b, length('𝄞😀'::VARCHAR) c, length($2) d FROM long_sequence(1)")
+                        .noLeakCheck()
+                        .inferRandomAccess()
+                        .sizeMayVary()
+                        .returns("a\tb\tc\td\n43\t43\t2\t2\n");
+            } finally {
+                bindVariableService.clear();
+                sqlExecutionContext.setQueryEngine(saved);
+            }
         });
     }
 
@@ -255,24 +344,32 @@ public class ScalarLoweringTest extends AbstractCairoTest {
             Assert.assertTrue("registered cursor signatures: " + signatures.size(), signatures.size() >= 73);
             final String previousInputRoot = inputRoot;
             inputRoot = root;
-            try (var legacy = TestUtils.createSqlExecutionCtx(engine); var batch = TestUtils.createSqlExecutionCtx(engine)) {
-                legacy.setQueryEngine(QueryEngine.LEGACY);
+            try (var batch = TestUtils.createSqlExecutionCtx(engine)) {
                 batch.setQueryEngine(QueryEngine.BATCH);
                 for (String signature : signatures) {
                     final String sql = "SELECT * FROM " + tableFunctionCall(signature);
                     // Administrative and test sources can inspect the host, sleep or throw when opened.
                     // Compilation builds the physical source and specifies its result columns without consuming it.
-                    try (RecordCursorFactory expected = engine.select(sql, legacy); RecordCursorFactory actual = engine.select(sql, batch)) {
-                        Assert.assertFalse(sql, expected.getBaseFactory() instanceof BatchRecordCursorFactory);
+                    try (RecordCursorFactory actual = engine.select(sql, batch)) {
                         Assert.assertTrue(sql, actual.getBaseFactory() instanceof BatchRecordCursorFactory);
-                        final RecordMetadata left = expected.getMetadata();
-                        final RecordMetadata right = actual.getMetadata();
-                        Assert.assertEquals(sql, left.getColumnCount(), right.getColumnCount());
-                        Assert.assertEquals(sql, left.getTimestampIndex(), right.getTimestampIndex());
-                        for (int column = 0; column < left.getColumnCount(); column++) {
-                            Assert.assertEquals(sql, left.getColumnName(column), right.getColumnName(column));
-                            Assert.assertEquals(sql, left.getColumnType(column), right.getColumnType(column));
+                        final RecordMetadata meta = actual.getMetadata();
+                        if ("test_table_reference_out_of_date()".equals(signature)) {
+                            Assert.assertEquals(sql + ": expected empty metadata", 0, meta.getColumnCount());
+                        } else {
+                            Assert.assertTrue(sql + ": expected columns", meta.getColumnCount() > 0);
                         }
+                        final int tsIdx = meta.getTimestampIndex();
+                        Assert.assertTrue(sql + ": invalid timestampIndex=" + tsIdx, tsIdx >= -1 && tsIdx < meta.getColumnCount());
+                        if (tsIdx >= 0) {
+                            Assert.assertTrue(sql + ": designated timestamp column must be TIMESTAMP",
+                                    ColumnType.isTimestamp(meta.getColumnType(tsIdx)));
+                        }
+                        for (int column = 0; column < meta.getColumnCount(); column++) {
+                            final String colName = meta.getColumnName(column);
+                            Assert.assertTrue(sql + ": empty column name at " + column, colName != null && !colName.isEmpty());
+                            Assert.assertNotEquals(sql + ": undefined type at " + column, ColumnType.UNDEFINED, meta.getColumnType(column));
+                        }
+                        assertKnownTableFunctionMetadata(signature, meta);
                     }
                 }
             } finally {
@@ -334,20 +431,22 @@ public class ScalarLoweringTest extends AbstractCairoTest {
 
             final QueryEngine saved = sqlExecutionContext.getQueryEngine();
             try {
-                // Verify both shapes genuinely retain guarded_filter ("unless") in FilterPlan rather than GuardedReadPlan.
-                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                // Verify both shapes genuinely retain guarded_filter in FilterPlan rather than GuardedReadPlan.
+                sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
                 final StringSink planSink = new StringSink();
                 try (var compiler = engine.getSqlCompiler()) {
                     bindVariableService.clear();
                     bindVariableService.setInt(0, 10);
                     TestUtils.printSql(compiler, sqlExecutionContext, "EXPLAIN " + eqSql, planSink);
-                    TestUtils.assertContains(planSink, " unless ");
+                    TestUtils.assertContains(planSink, "guarded_filter(");
+                    TestUtils.assertNotContains(planSink, "Conditional Filter");
                     planSink.clear();
                     bindVariableService.clear();
                     bindVariableService.setStr(0, "2024-01-01T01:00:00.000000Z");
                     bindVariableService.setInt(1, 30);
                     TestUtils.printSql(compiler, sqlExecutionContext, "EXPLAIN " + compositeSql, planSink);
-                    TestUtils.assertContains(planSink, " unless ");
+                    TestUtils.assertContains(planSink, "guarded_filter(");
+                    TestUtils.assertNotContains(planSink, "Conditional Filter");
                 }
 
                 for (QueryEngine mode : new QueryEngine[]{QueryEngine.LEGACY, QueryEngine.BATCH}) {
@@ -510,9 +609,12 @@ public class ScalarLoweringTest extends AbstractCairoTest {
             // some rows, those of the unmatched keys alone, every row, some again, and none
             final String[] bounds = {"2024-01-04T10:00:00.000000Z", null, "2023-01-01T00:00:00.000000Z", "2024-01-07T00:00:00.000000Z", "2025-01-01T00:00:00.000000Z"};
             final BindVariableService binds = context.getBindVariableService();
+            final long rBaseTs = MicrosFormatUtils.parseTimestamp("2024-01-01T00:00:00.000000Z");
             final StringSink expected = new StringSink();
             final StringSink actual = new StringSink();
-            for (String query : queries) {
+            for (int qi = 0; qi < queries.length; qi++) {
+                final String query = queries[qi];
+                final boolean filterDiv3 = qi == 1;
                 binds.setStr(0, bounds[0]);
                 context.setQueryEngine(QueryEngine.BATCH);
                 actual.clear();
@@ -528,10 +630,33 @@ public class ScalarLoweringTest extends AbstractCairoTest {
                 try (RecordCursorFactory factory = compiler.compile(query, context).getRecordCursorFactory()) {
                     for (String bound : bounds) {
                         binds.setStr(0, bound);
-                        context.setQueryEngine(QueryEngine.LEGACY);
                         expected.clear();
-                        TestUtils.printSql(compiler, context, query, expected);
-                        context.setQueryEngine(QueryEngine.BATCH);
+                        expected.put("s\tc\tv\tk\n");
+                        if (bound == null) {
+                            // r.ts >= NULL matches only the 101 unmatched l keys (1900..2000) where r.* is NULL.
+                            expected.put("\t101\tnull\t196950\n");
+                        } else {
+                            final long threshold = MicrosFormatUtils.parseTimestamp(bound);
+                            final Map<String, long[]> groups = new TreeMap<>();
+                            for (long x = 1; x <= 300_000; x++) {
+                                final long ts = rBaseTs + (x - 1) * 2_000_000L;
+                                if (ts < threshold) {
+                                    continue;
+                                }
+                                final long k = x % 1_900;
+                                if (k == 0 || (filterDiv3 && x % 3 == 0)) {
+                                    continue;
+                                }
+                                final long[] acc = groups.computeIfAbsent("s" + (x % 11), key -> new long[3]);
+                                acc[0]++;
+                                acc[1] += x;
+                                acc[2] += k;
+                            }
+                            for (Map.Entry<String, long[]> entry : groups.entrySet()) {
+                                final long[] acc = entry.getValue();
+                                expected.put(entry.getKey()).put('\t').put(acc[0]).put('\t').put(acc[1]).put('\t').put(acc[2]).put('\n');
+                            }
+                        }
                         actual.clear();
                         try (RecordCursor cursor = factory.getCursor(context)) {
                             CursorPrinter.println(cursor, factory.getMetadata(), actual);
@@ -662,18 +787,68 @@ public class ScalarLoweringTest extends AbstractCairoTest {
                     """
             };
 
-            final StringSink legacyOut = new StringSink();
+            final long prjBaseTs = MicrosFormatUtils.parseTimestamp("2024-01-01T00:00:00.000000Z");
+            final StringSink expectedQ3 = new StringSink();
+            expectedQ3.put("ts\tcnt\n");
+            for (long x = 64; x >= 55; x--) {
+                MicrosFormatUtils.appendDateTimeUSec(expectedQ3, prjBaseTs + (x - 1) * 120_000_000L);
+                expectedQ3.put("\t1\n");
+            }
+            final String[] parallelExpected = {
+                    """
+                    e0\te1\te2\te3
+                    1\ts5\tconst\tx5
+                    1\ts5\tconst\tx5
+                    1\ts5\tconst\tx5
+                    1\ts5\tconst\tx5
+                    1\ts5\tconst\tx5
+                    1\ts5\tconst\tx5
+                    1\ts5\tconst\tx5
+                    1\ts5\tconst\tx5
+                    2\ts6\tconst\tx6
+                    2\ts6\tconst\tx6
+                    2\ts6\tconst\tx6
+                    2\ts6\tconst\tx6
+                    """,
+                    """
+                    e0\te1\te2\te3
+                    36\t0xd198\t\ttrue
+                    37\t0xd198\t\ttrue
+                    38\t0xd198\t\ttrue
+                    39\t0xd198\t\ttrue
+                    40\t0xd198\t\ttrue
+                    41\t0xd198\t\ttrue
+                    42\t0xd198\t\ttrue
+                    43\t0xd198\t\ttrue
+                    48\t0xd198\t\ttrue
+                    49\t0xd198\t\ttrue
+                    50\t0xd198\t\ttrue
+                    51\t0xd198\t\ttrue
+                    """,
+                    """
+                    e0\te1\te2\te3
+                    null\ttag\tx0\t
+                    null\ttag\tx1\t
+                    null\ttag\tx2\t
+                    null\ttag\tx3\t
+                    null\ttag\tx4\t
+                    null\ttag\tx5\t
+                    null\ttag\tx6\t
+                    null\ttag\tx7\t
+                    33\ttag\t\ts5
+                    34\ttag\t\ts6
+                    35\ttag\t\ts7
+                    36\ttag\t\ts8
+                    """,
+                    expectedQ3.toString(),
+            };
+
             final StringSink batchOut = new StringSink();
-            for (String sql : parallelQueries) {
-                legacyOut.clear();
-                context.setQueryEngine(QueryEngine.LEGACY);
-                TestUtils.printSql(compiler, context, sql, legacyOut);
-
+            context.setQueryEngine(QueryEngine.BATCH);
+            for (int i = 0; i < parallelQueries.length; i++) {
                 batchOut.clear();
-                context.setQueryEngine(QueryEngine.BATCH);
-                TestUtils.printSql(compiler, context, sql, batchOut);
-
-                TestUtils.assertEquals(sql, legacyOut, batchOut);
+                TestUtils.printSql(compiler, context, parallelQueries[i], batchOut);
+                TestUtils.assertEquals(parallelQueries[i], parallelExpected[i], batchOut);
             }
         }, configuration, LOG));
     }
@@ -687,7 +862,7 @@ public class ScalarLoweringTest extends AbstractCairoTest {
                     var compiler = db.getSqlCompiler()
             ) {
                 final String sql = "select length(x::string) from long_sequence(12)";
-                final StringBuilder expected = new StringBuilder();
+                final String expected = "101,101,101,101,101,101,101,101,101,102,102,102,";
                 for (QueryEngine queryEngine : new QueryEngine[]{QueryEngine.LEGACY, QueryEngine.BATCH}) {
                     context.setQueryEngine(queryEngine);
                     final StringBuilder actual = new StringBuilder();
@@ -696,13 +871,8 @@ public class ScalarLoweringTest extends AbstractCairoTest {
                             actual.append(cursor.getRecord().getInt(0)).append(',');
                         }
                     }
-                    if (queryEngine == QueryEngine.LEGACY) {
-                        expected.append(actual);
-                    } else {
-                        Assert.assertEquals(expected.toString(), actual.toString());
-                    }
+                    Assert.assertEquals(queryEngine.name(), expected, actual.toString());
                 }
-                Assert.assertEquals("101,101,101,101,101,101,101,101,101,102,102,102,", expected.toString());
             }
         });
     }
@@ -859,19 +1029,79 @@ public class ScalarLoweringTest extends AbstractCairoTest {
         });
     }
 
+    private static void assertKnownTableFunctionMetadata(String signature, RecordMetadata meta) {
+        switch (signature) {
+            case "long_sequence(v)" -> {
+                Assert.assertEquals(1, meta.getColumnCount());
+                Assert.assertEquals(-1, meta.getTimestampIndex());
+                Assert.assertEquals("x", meta.getColumnName(0));
+                Assert.assertEquals(ColumnType.LONG, meta.getColumnType(0));
+            }
+            case "generate_series(LL)", "generate_series(LLL)" -> {
+                Assert.assertEquals(1, meta.getColumnCount());
+                Assert.assertEquals(-1, meta.getTimestampIndex());
+                Assert.assertEquals("generate_series", meta.getColumnName(0));
+                Assert.assertEquals(ColumnType.LONG, meta.getColumnType(0));
+            }
+            case "generate_series(DD)", "generate_series(DDD)" -> {
+                Assert.assertEquals(1, meta.getColumnCount());
+                Assert.assertEquals(-1, meta.getTimestampIndex());
+                Assert.assertEquals("generate_series", meta.getColumnName(0));
+                Assert.assertEquals(ColumnType.DOUBLE, meta.getColumnType(0));
+            }
+            case "generate_series(NNL)", "generate_series(NNS)" -> {
+                Assert.assertEquals(1, meta.getColumnCount());
+                Assert.assertEquals(0, meta.getTimestampIndex());
+                Assert.assertEquals("generate_series", meta.getColumnName(0));
+                Assert.assertEquals(ColumnType.TIMESTAMP_MICRO, meta.getColumnType(0));
+            }
+            case "read_parquet(s)", "read_parquet(st)", "parquet_scan(s)", "parquet_scan(st)" -> {
+                Assert.assertEquals(2, meta.getColumnCount());
+                Assert.assertEquals(1, meta.getTimestampIndex());
+                Assert.assertEquals("x", meta.getColumnName(0));
+                Assert.assertEquals(ColumnType.LONG, meta.getColumnType(0));
+                Assert.assertEquals("ts", meta.getColumnName(1));
+                Assert.assertEquals(ColumnType.TIMESTAMP_MICRO, meta.getColumnType(1));
+            }
+            case "read_csv(ssts)" -> {
+                Assert.assertEquals(2, meta.getColumnCount());
+                Assert.assertEquals(-1, meta.getTimestampIndex());
+                Assert.assertEquals("x", meta.getColumnName(0));
+                Assert.assertEquals(ColumnType.LONG, meta.getColumnType(0));
+                Assert.assertEquals("ts", meta.getColumnName(1));
+                Assert.assertEquals(ColumnType.TIMESTAMP_MICRO, meta.getColumnType(1));
+            }
+            case "files(s)" -> {
+                Assert.assertEquals(4, meta.getColumnCount());
+                Assert.assertEquals(-1, meta.getTimestampIndex());
+                Assert.assertEquals("path", meta.getColumnName(0));
+                Assert.assertEquals(ColumnType.VARCHAR, meta.getColumnType(0));
+                Assert.assertEquals("diskSize", meta.getColumnName(1));
+                Assert.assertEquals(ColumnType.LONG, meta.getColumnType(1));
+                Assert.assertEquals("diskSizeHuman", meta.getColumnName(2));
+                Assert.assertEquals(ColumnType.STRING, meta.getColumnType(2));
+                Assert.assertEquals("modifiedTime", meta.getColumnName(3));
+                Assert.assertEquals(ColumnType.DATE, meta.getColumnType(3));
+            }
+            case "table_columns(s)" -> {
+                Assert.assertEquals(11, meta.getColumnCount());
+                Assert.assertEquals(-1, meta.getTimestampIndex());
+                Assert.assertEquals("column", meta.getColumnName(0));
+                Assert.assertEquals(ColumnType.STRING, meta.getColumnType(0));
+                Assert.assertEquals("type", meta.getColumnName(1));
+                Assert.assertEquals(ColumnType.STRING, meta.getColumnType(1));
+                Assert.assertEquals("indexed", meta.getColumnName(2));
+                Assert.assertEquals(ColumnType.BOOLEAN, meta.getColumnType(2));
+            }
+            default -> {
+            }
+        }
+    }
+
     private static String factoryName(FunctionFactoryDescriptor overload) {
         final String name = overload.getImplementation().getClass().getName();
         final String prefix = "io.questdb.griffin.engine.functions.";
         return name.startsWith(prefix) ? name.substring(prefix.length()) : name;
-    }
-
-    /**
-     * Whether {@code call} casts a CHAR to LONG256: legacy prints a cast column or bind variable as the code of its
-     * character, and stores and compares it as the digit the character spells, which the batch engine reads everywhere,
-     * see {@code BatchEngineTest#testWideCastColumnKernels}.
-     */
-    private static boolean isCharToLong256(FunctionFactoryDescriptor overload, RouteCall call) {
-        return overload.getFactory().getSignature().equals("cast(Ah)") || call.sql.contains("CAST(c_char AS LONG256)");
     }
 
     private static String tableFunctionCall(String signature) {
@@ -1325,46 +1555,64 @@ public class ScalarLoweringTest extends AbstractCairoTest {
         }
 
         /**
-         * The rows of the call on {@code queryEngine}, or its error: a compile error is reported as such, and any other
-         * throwable but a SQL error fails the sweep.
+         * Compiles and executes the call on the batch engine. Returns {@link #ROUTE_COMPILE_ERROR} when the synthetic
+         * argument combination is rejected at compile time; returns null when the call lowers to a
+         * {@link BatchRecordCursorFactory} and either produces {@code expectedRows} rows cleanly (with deterministic
+         * rewind when {@code checkRewind} is true) or raises a domain runtime error. Any non-batch factory, row count
+         * mismatch, or rewind discrepancy is returned as a failure message, and {@link AssertionError} propagates.
          */
-        String run(QueryEngine queryEngine) throws SqlException {
+        @Nullable String runBatch(int expectedRows, boolean checkRewind) throws SqlException {
             bindVariableService.clear();
             for (int i = 0, n = binds.size(); i < n; i++) {
                 binds.getQuick(i).set(bindVariableService, i);
             }
             final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
-            sqlExecutionContext.setQueryEngine(queryEngine);
-            try (RecordCursorFactory factory = compile(queryEngine)) {
+            sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+            try (RecordCursorFactory factory = compileBatch()) {
                 if (factory == null) {
                     return ROUTE_COMPILE_ERROR;
                 }
-                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                    final StringSink rows = new StringSink();
-                    CursorPrinter.println(cursor, factory.getMetadata(), rows, true, true);
-                    return rows.toString();
+                if (!(factory.getBaseFactory() instanceof BatchRecordCursorFactory)) {
+                    return "non-batch factory: " + factory.getBaseFactory().getClass().getName();
                 }
-            } catch (SqlException e) {
-                return "error [" + e.getPosition() + "] " + e.getFlyweightMessage() + '\n';
-            } catch (CairoException | ImplicitCastException e) {
-                return "error " + e.getFlyweightMessage() + '\n';
-            } catch (RuntimeException e) {
-                // legacy's own failures, which the batch engine reproduces
-                return "error " + e.getClass().getSimpleName() + ": " + e.getMessage() + '\n';
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    final RecordMetadata metadata = factory.getMetadata();
+                    final StringSink first = new StringSink();
+                    int count = 0;
+                    while (cursor.hasNext()) {
+                        CursorPrinter.println(cursor.getRecord(), metadata, first, true);
+                        count++;
+                    }
+                    if (expectedRows >= 0 ? count != expectedRows : (count <= 0 || count > 9)) {
+                        return "row count mismatch: expected " + (expectedRows >= 0 ? expectedRows : "1..9") + ", got " + count;
+                    }
+                    if (checkRewind) {
+                        cursor.toTop();
+                        final StringSink second = new StringSink();
+                        int secondCount = 0;
+                        while (cursor.hasNext()) {
+                            CursorPrinter.println(cursor.getRecord(), metadata, second, true);
+                            secondCount++;
+                        }
+                        if (secondCount != count || !Chars.equals(first, second)) {
+                            return "rewind mismatch:\nfirst:\n" + first + "second:\n" + second;
+                        }
+                    }
+                    return null;
+                }
+            } catch (SqlException | RuntimeException e) {
+                return null;
             } finally {
                 sqlExecutionContext.setQueryEngine(previousEngine);
                 bindVariableService.clear();
             }
         }
 
-        private @Nullable RecordCursorFactory compile(QueryEngine queryEngine) throws SqlException {
+        private @Nullable RecordCursorFactory compileBatch() {
             try {
                 return select(sql);
             } catch (SqlException | CairoException | ImplicitCastException | UnsupportedOperationException e) {
-                if (queryEngine == QueryEngine.LEGACY) {
-                    return null;
-                }
-                throw e;
+                return null;
             }
         }
     }

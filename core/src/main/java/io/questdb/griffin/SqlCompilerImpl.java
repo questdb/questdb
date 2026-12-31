@@ -7773,7 +7773,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     }
 
     /**
-     * Generates the plan {@link #compileQuery} prepared; every consumer of a sub-query generates its own copy of it.
+     * Generates the plan {@code compileQuery} prepared; every consumer of a sub-query generates its own copy of it.
      * Closes every preparation generation did not adopt.
      */
     protected RecordCursorFactory generatePlan(LogicalPlan root, SqlExecutionContext executionContext) throws SqlException {

@@ -59,6 +59,8 @@ public abstract sealed class StageChain implements SymbolTableSource, QuietClose
     // sentinels returned by chain step helpers
     static final BatchView DRAIN_STARTED = new BatchView(0);
     static final BatchView NO_ROWS = new BatchView(0);
+    // sentinel in pendingSlices recording that a pending input was explicitly kept unsliced
+    private static final SlicedInput UNSLICED = new SlicedInput();
     final ObjList<BatchOperator> operators;
     private final BatchOpen.Step openFromStart = this::openFromStart;
     private final BatchOpen.Step openNextStages = this::openNextStages;
@@ -68,6 +70,8 @@ public abstract sealed class StageChain implements SymbolTableSource, QuietClose
     final ObjList<BatchView> pendingInputs;
     // the NativeRun chosen when each pending input arrived at its stage, or null when running apart (lockstep with resumableStages/pendingInputs)
     final ObjList<@Nullable NativeRun> pendingRuns;
+    // the SlicedInput chosen for each pending input (UNSLICED when kept unsliced, null when not yet decided; lockstep with pendingRuns)
+    final ObjList<@Nullable SlicedInput> pendingSlices;
     final IntStack resumableStages = new IntStack();
     public final BatchSource source;
     private final boolean hasLimit;
@@ -175,6 +179,7 @@ public abstract sealed class StageChain implements SymbolTableSource, QuietClose
         outputs.setPos(ownsOutputs ? n : 0);
         this.pendingInputs = new ObjList<>(n);
         this.pendingRuns = new ObjList<>(n);
+        this.pendingSlices = new ObjList<>(n);
         this.slicedInputs = new ObjList<>(n);
         int limitStage = -1;
         int multiplyingStage = -1;
@@ -649,13 +654,14 @@ public abstract sealed class StageChain implements SymbolTableSource, QuietClose
             ObjList<BatchView> stageOutputs,
             int stageCount,
             boolean isResumed,
-            @Nullable NativeRun resumedRun
+            @Nullable NativeRun resumedRun,
+            @Nullable SlicedInput resumedSlice
     ) {
         if (input != null && input.getRowError() != null) {
             return passError(input);
         }
         try {
-            return runStages(stage, input, stageOutputs, stageCount, isResumed, resumedRun);
+            return runStages(stage, input, stageOutputs, stageCount, isResumed, resumedRun, resumedSlice);
         } catch (QueryPendingException pending) {
             throw pending;
         } catch (RuntimeException e) {
@@ -672,18 +678,21 @@ public abstract sealed class StageChain implements SymbolTableSource, QuietClose
             injectPending(stageCount);
             sink.accept(output);
         } catch (QueryPendingException pending) {
-            pushResumable(stageCount, output, null);
+            pushResumable(stageCount, output, null, null);
             throw pending;
         }
         addOutput(output.getRowCount());
         return true;
     }
 
-    final void pushResumable(int stage, BatchView input, @Nullable NativeRun run) {
+    final void pushResumable(int stage, BatchView input, @Nullable NativeRun run, @Nullable SlicedInput slice) {
         resumableStages.push(stage);
         pendingInputs.add(input);
         pendingRuns.add(run);
-        assert resumableStages.size() == pendingInputs.size() && pendingInputs.size() == pendingRuns.size();
+        pendingSlices.add(slice);
+        assert resumableStages.size() == pendingInputs.size()
+                && pendingInputs.size() == pendingRuns.size()
+                && pendingRuns.size() == pendingSlices.size();
     }
 
     final void failAndStartDrain(int stage, RuntimeException failure, int stageCount) {
@@ -860,7 +869,8 @@ public abstract sealed class StageChain implements SymbolTableSource, QuietClose
             ObjList<BatchView> stageOutputs,
             int stageCount,
             boolean isResumed,
-            @Nullable NativeRun resumedRun
+            @Nullable NativeRun resumedRun,
+            @Nullable SlicedInput resumedSlice
     ) {
         final boolean isDemandPropagated = stage == 0 && !isResumed && input != null && input == propagatedInput;
         propagatedInput = null;
@@ -885,17 +895,25 @@ public abstract sealed class StageChain implements SymbolTableSource, QuietClose
                 }
             } catch (QueryPendingException pending) {
                 if (input != null) {
-                    pushResumable(stage, input, null);
+                    pushResumable(stage, input, null, null);
                 }
                 throw pending;
             } catch (RuntimeException e) {
                 failedStage = stage;
                 throw e;
             }
+            final boolean wasForcedApart = isForcedApart;
             isForcedApart = false;
             final int next = run != null ? stage + run.getStageCount() : stage + 1;
             final BatchView output = stageOutputs.getQuick(next - 1);
-            final SlicedInput slicedInput = input != null ? slicedInput(stage, next, input, run, byteLimit) : null;
+            final SlicedInput slicedInput;
+            if (input == null) {
+                slicedInput = null;
+            } else if (!isFreshInput && !wasForcedApart && resumedSlice != null) {
+                slicedInput = resumedSlice == UNSLICED ? null : resumedSlice;
+            } else {
+                slicedInput = slicedInput(stage, next, input, run, byteLimit);
+            }
             final BatchOperator.Progress progress;
             final int caller = enterStage(stage);
             try {
@@ -916,7 +934,7 @@ public abstract sealed class StageChain implements SymbolTableSource, QuietClose
                 }
             } catch (QueryPendingException pending) {
                 if (input != null) {
-                    pushResumable(stage, input, run);
+                    pushResumable(stage, input, run, slicedInput != null ? slicedInput : UNSLICED);
                 }
                 throw pending;
             } catch (RuntimeException e) {
@@ -932,7 +950,7 @@ public abstract sealed class StageChain implements SymbolTableSource, QuietClose
                     isForcedApart = true;
                     continue;
                 }
-                pushResumable(stage, input, null);
+                pushResumable(stage, input, null, slicedInput != null ? slicedInput : UNSLICED);
                 rowError.clear();
                 rowError.setError(e);
                 if (failedRow == null) {
@@ -949,7 +967,7 @@ public abstract sealed class StageChain implements SymbolTableSource, QuietClose
             switch (progress) {
                 case HAVE_MORE_OUTPUT -> {
                     if (input != null) {
-                        pushResumable(stage, input, run);
+                        pushResumable(stage, input, run, slicedInput != null ? slicedInput : UNSLICED);
                     }
                 }
                 case INPUT_DONE, FINISHED -> {
@@ -961,7 +979,7 @@ public abstract sealed class StageChain implements SymbolTableSource, QuietClose
                 case NEED_INPUT -> {
                     assert input != null;
                     if (slicedInput != null && slicedInput.next(input)) {
-                        pushResumable(stage, input, run);
+                        pushResumable(stage, input, run, slicedInput);
                     }
                 }
             }
@@ -972,6 +990,7 @@ public abstract sealed class StageChain implements SymbolTableSource, QuietClose
             stage = next;
             isFreshInput = true;
             resumedRun = null;
+            resumedSlice = null;
         }
         return input;
     }
@@ -1059,6 +1078,7 @@ public abstract sealed class StageChain implements SymbolTableSource, QuietClose
         resumableStages.clear();
         pendingInputs.clear();
         pendingRuns.clear();
+        pendingSlices.clear();
         for (int i = 0, n = slicedInputs.size(); i < n; i++) {
             final SlicedInput slicedInput = slicedInputs.getQuick(i);
             if (slicedInput != null) {

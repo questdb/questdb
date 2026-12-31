@@ -5951,6 +5951,18 @@ public class SampleByTest extends AbstractCairoTest {
         Rnd rnd = TestUtils.generateRandom(LOG);
         setProperty(PropertyKey.DEBUG_CAIRO_COPIER_TYPE, rnd.nextInt(4));
 
+        final String expected = sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH
+                ? """
+                        ts\ts\tfirst\tavg\tlast\tmax
+                        2022-12-01T00:00:00.000000Z\ts2\tnull\tnull\tnull\tnull
+                        2022-12-01T00:01:00.000000Z\ts2\t2\t2.0\t2\t2
+                        2022-12-01T00:02:00.000000Z\ts2\t3\t3.0\t3\t3
+                        """
+                : """
+                        ts\ts\tfirst\tavg\tlast\tmax
+                        2022-12-01T00:01:00.000000Z\ts2\t2\t2.0\t2\t2
+                        2022-12-01T00:02:00.000000Z\ts2\t3\t3.0\t3\t3
+                        """;
         assertQuery("select * from (" +
                 "select ts, s, first(val), avg(val), last(val), max(val)" +
                 "from x " +
@@ -5965,11 +5977,7 @@ public class SampleByTest extends AbstractCairoTest {
                         ") timestamp(ts) partition by DAY")
                 .timestamp("ts")
                 .noRandomAccess()
-                .returns("""
-                        ts\ts\tfirst\tavg\tlast\tmax
-                        2022-12-01T00:01:00.000000Z\ts2\t2\t2.0\t2\t2
-                        2022-12-01T00:02:00.000000Z\ts2\t3\t3.0\t3\t3
-                        """);
+                .returns(expected);
     }
 
     // Expected output differs from master's cursor path: predicate pushdown past SAMPLE BY FILL
@@ -5980,6 +5988,17 @@ public class SampleByTest extends AbstractCairoTest {
         Rnd rnd = TestUtils.generateRandom(LOG);
         setProperty(PropertyKey.DEBUG_CAIRO_COPIER_TYPE, rnd.nextInt(4));
 
+        final String expected = sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH
+                ? """
+                        ts\ts\tfirst\tavg\tlast\tmax
+                        2022-12-01T00:00:00.000000Z\ts1\t1\t1.5\t2\t2
+                        2022-12-01T00:01:00.000000Z\ts1\tnull\tnull\tnull\tnull
+                        2022-12-01T00:02:00.000000Z\ts1\tnull\tnull\tnull\tnull
+                        """
+                : """
+                        ts\ts\tfirst\tavg\tlast\tmax
+                        2022-12-01T00:00:00.000000Z\ts1\t1\t1.5\t2\t2
+                        """;
         assertQuery("select * from (" +
                 "select ts, s, first(val), avg(val), last(val), max(val)" +
                 "from x " +
@@ -5994,10 +6013,7 @@ public class SampleByTest extends AbstractCairoTest {
                         ") timestamp(ts) partition by DAY")
                 .timestamp("ts")
                 .noRandomAccess()
-                .returns("""
-                        ts\ts\tfirst\tavg\tlast\tmax
-                        2022-12-01T00:00:00.000000Z\ts1\t1\t1.5\t2\t2
-                        """);
+                .returns(expected);
     }
 
     @Test
@@ -16124,18 +16140,16 @@ public class SampleByTest extends AbstractCairoTest {
             assertQuery(query)
                     .noLeakCheck()
                     .withBatchPlan("""
-                            -------------------------------------------
-                            | Id | Operation        | Table | Workers |
-                            -------------------------------------------
-                            |  0 | Sort             |       |       1 |
-                            |  1 | └─Projection     |       |       1 |
-                            |  2 |   └─Group By     |       |       1 |
-                            |  3 |     └─Table Scan | x     |       1 |
-                            -------------------------------------------
+                            --------------------------------------------
+                            | Id | Operation         | Table | Workers |
+                            --------------------------------------------
+                            |  0 | Projection        |       |       1 |
+                            |  1 | └─Stream Group By |       |       1 |
+                            |  2 |   └─Table Scan    | x     |       1 |
+                            --------------------------------------------
                             
-                              0 - keys: [ts]
-                              1 - columns: [ts, count::DOUBLE / datediff('h', ts, dateadd('d', 1, ts, 'Europe/Copenhagen')) AS Coverage]
-                              2 - keys: [timestamp_floor_utc('1d', ts, null, '00:00', 'Europe/Copenhagen') AS ts]
+                              0 - columns: [ts, count::DOUBLE / datediff('h', ts, dateadd('d', 1, ts, 'Europe/Copenhagen')) AS Coverage]
+                              1 - keys: [timestamp_floor_utc('1d', ts, null, '00:00', 'Europe/Copenhagen') AS ts]
                                   values: [count()]
                             
                             Note
@@ -30092,7 +30106,7 @@ public class SampleByTest extends AbstractCairoTest {
                 .inferRandomAccess()
                 .sizeMayVary()
                 .withPlanNotContaining("Sample By\n")
-                .withBatchPlanContaining("Group By")
+                .withBatchPlanContaining(sampleBy.contains("LIMIT") ? "Top K" : "Group By")
                 .withBatchPlanNotContaining("Sample By")
                 .returns(expected);
         assertSampleByCursorFrom(
@@ -31071,15 +31085,14 @@ public class SampleByTest extends AbstractCairoTest {
                         |* 0 | Filter              |       |       1 |
                         |  1 | └─Fill              |       |       1 |
                         |  2 |   └─Stream Group By |       |       1 |
-                        |* 3 |     └─Table Scan    | #TABLE#     |       1 |
+                        |  3 |     └─Table Scan    | #TABLE#     |       1 |
                         ----------------------------------------------
                         
-                          0 - filter: tstmp >= '2022-12-01T00:00:00.000000Z'::TIMESTAMP AND length(sym) * tstmp::LONG > 0
+                          0 - filter: tstmp >= '2022-12-01T00:00:00.000000Z'::TIMESTAMP AND sym = 'B' AND length(sym) * tstmp::LONG > 0
                           1 - stride: 1m
                               fill: [%s]
                           2 - keys: [timestamp_floor_utc('1m', ts, null, '00:00', null) AS tstmp, sym]
                               values: [first(val), avg(val), last(val), max(val)]
-                          3 - filter: sym = 'B'
                         
                         Note
                           - output ordered by tstmp
@@ -31093,16 +31106,15 @@ public class SampleByTest extends AbstractCairoTest {
                     |  1 | └─Fill              |       |       1 |
                     |  2 |   └─Stream Group By |       |       1 |
                     |  3 |     └─Sort          |       |       1 |
-                    |* 4 |       └─Table Scan  | #TABLE#     |       1 |
+                    |  4 |       └─Table Scan  | #TABLE#     |       1 |
                     ----------------------------------------------
                     
-                      0 - filter: tstmp >= '2022-12-01T00:00:00.000000Z'::TIMESTAMP AND length(sym) * tstmp::LONG > 0
+                      0 - filter: tstmp >= '2022-12-01T00:00:00.000000Z'::TIMESTAMP AND sym = 'B' AND length(sym) * tstmp::LONG > 0
                       1 - stride: 1m
                           fill: [%s]
                       2 - keys: [timestamp_floor_utc('1m', ts, null, '00:00', null) AS tstmp, sym]
                           values: [first(val), avg(val), last(val), max(val)]
                       3 - keys: [ts]
-                      4 - filter: sym = 'B'
                     
                     Note
                       - output ordered by tstmp

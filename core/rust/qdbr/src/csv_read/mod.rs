@@ -2034,6 +2034,7 @@ mod tests {
                 statistics_enabled: true,
                 raw_array_encoding: false,
                 row_group_size: Some(4096),
+                row_group_max_bytes: None,
                 data_page_size: Some(64 * 1024),
                 version: 1,
                 bloom_filter_fpp: 0.01,

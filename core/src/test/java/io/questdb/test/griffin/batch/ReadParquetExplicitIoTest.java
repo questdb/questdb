@@ -54,6 +54,7 @@ import io.questdb.griffin.engine.table.parquet.PartitionEncoder;
 import io.questdb.mp.continuation.FiberWaitCoordinator;
 import io.questdb.mp.continuation.TaskWait;
 import io.questdb.std.BinarySequence;
+import io.questdb.std.Chars;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Unsafe;
@@ -77,6 +78,7 @@ import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
+import java.util.Arrays;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
@@ -168,11 +170,6 @@ public class ReadParquetExplicitIoTest extends AbstractCairoTest {
                 @Override
                 public CharSequence getSqlCopyInputRoot() {
                     return root;
-                }
-
-                @Override
-                public ScanReadMode resolveBatchReadMode() {
-                    return ScanReadMode.IO;
                 }
             };
             try (
@@ -270,16 +267,45 @@ public class ReadParquetExplicitIoTest extends AbstractCairoTest {
             final String compressedFile = "all_types_zstd.parquet";
             exportTableToParquet("all_types", compressedFile, 2, 256, ParquetCompression.COMPRESSION_ZSTD);
 
+            final String expectedFiltered = """
+                    i\tl\tv\tsym\tdec\tarr\tall_null
+                    -2147483647\t-9223372036854775807\tshort\tsymA\t12345.6789\t[1.0,2.5,null]\tnull
+                    0\t0\t\tsymB\t-0.0001\t[]\tnull
+                    2147483647\t9223372036854775807\tnon_inlined_zero_copy_utf8_🚀_日本語_payload_value_0003\tsymA\t99999999999999.9999\t[-1.25,3.75]\tnull
+                    -1\t-1\tanother_non_inlined_varchar_value_for_zero_copy_pinning\tsymC\t0.0000\t[0.0]\tnull
+                    """;
+            final String expectedByV = """
+                    v\tc
+                    \t1
+                    \t1
+                    another_non_inlined_varchar_value_for_zero_copy_pinning\t1
+                    non_inlined_zero_copy_utf8_🚀_日本語_payload_value_0003\t1
+                    short\t1
+                    """;
+            final String expectedBySym = """
+                    sym\tc\tsi
+                    \t1\tnull
+                    symA\t2\t0
+                    symB\t1\t0
+                    symC\t1\t-1
+                    """;
+            final String nativeAllRows = runBatchInMode("mmap", "SELECT * FROM all_types ORDER BY ts");
+            Assert.assertEquals(6, nativeAllRows.lines().count());
+
             for (String pq : new String[]{file, compressedFile}) {
-                final String[] queries = {
-                        "SELECT * FROM read_parquet('" + pq + "') ORDER BY ts",
+                assertAllModesMatchExpected("SELECT * FROM read_parquet('" + pq + "') ORDER BY ts", nativeAllRows);
+                assertAllModesMatchExpected(
                         "SELECT i, l, v, sym, dec, arr, all_null FROM read_parquet('" + pq + "') WHERE i IS NOT NULL ORDER BY ts",
+                        expectedFiltered
+                );
+                assertAllModesMatchExpected(
                         "SELECT v, count() c FROM read_parquet('" + pq + "') GROUP BY v ORDER BY v",
+                        expectedByV
+                );
+                assertAllModesMatchExpected(
                         "SELECT sym, count() c, sum(i) si FROM read_parquet('" + pq + "') GROUP BY sym ORDER BY sym",
-                };
-                for (String sql : queries) {
-                    assertAllModesParity(sql);
-                }
+                        expectedBySym
+                );
             }
         });
     }
@@ -311,15 +337,74 @@ public class ReadParquetExplicitIoTest extends AbstractCairoTest {
             final String file = "bin_as_string.parquet";
             exportTableToParquet("bin_tbl", file, 500, 1024, ParquetCompression.COMPRESSION_ZSTD);
 
-            final String[] queries = {
-                    "SELECT id, bcol FROM read_parquet('" + file + "', true) WHERE id > 2_000 ORDER BY id",
-                    "SELECT count() c, min(bcol) mn, max(bcol) mx FROM read_parquet('" + file + "', true) WHERE id >= 500 AND id < 1_500",
-                    "SELECT id, bcol FROM read_parquet('" + file + "', false) WHERE id < 25 ORDER BY id",
-                    "SELECT id, length(bcol) l FROM read_parquet('" + file + "', true) WHERE bcol LIKE '%_13_%' ORDER BY id",
-            };
-            for (String sql : queries) {
-                assertAllModesParity(sql);
+            final StringSink expectedGt2000 = new StringSink();
+            expectedGt2000.put("id\tbcol\n");
+            for (int i = 2_001; i <= 2_500; i++) {
+                expectedGt2000.put(i).put('\t');
+                final String s = binaryTestString(i);
+                if (s != null) {
+                    expectedGt2000.put(s);
+                }
+                expectedGt2000.put('\n');
             }
+
+            byte[] minBytes = null;
+            byte[] maxBytes = null;
+            String minStr = null;
+            String maxStr = null;
+            for (int i = 500; i < 1_500; i++) {
+                final String s = binaryTestString(i);
+                if (s == null) {
+                    continue;
+                }
+                final byte[] b = s.getBytes(StandardCharsets.UTF_8);
+                if (minBytes == null || Arrays.compareUnsigned(b, minBytes) < 0) {
+                    minBytes = b;
+                    minStr = s;
+                }
+                if (maxBytes == null || Arrays.compareUnsigned(b, maxBytes) > 0) {
+                    maxBytes = b;
+                    maxStr = s;
+                }
+            }
+            final String expectedRangeAgg = "c\tmn\tmx\n1000\t" + minStr + '\t' + maxStr + '\n';
+
+            final StringSink expectedRawBin = new StringSink();
+            expectedRawBin.put("id\tbcol\n");
+            for (int i = 1; i < 25; i++) {
+                expectedRawBin.put(i).put('\t');
+                final String s = binaryTestString(i);
+                if (s != null) {
+                    Chars.toSink(new ByteArrayBinarySequence(s.getBytes(StandardCharsets.UTF_8)), expectedRawBin);
+                }
+                expectedRawBin.put('\n');
+            }
+
+            final StringSink expectedLike13 = new StringSink();
+            expectedLike13.put("id\tl\n");
+            for (int i = 1; i <= 2_500; i++) {
+                final String s = binaryTestString(i);
+                if (s != null && matchesLikePercentUnderscore13UnderscorePercent(s)) {
+                    expectedLike13.put(i).put('\t').put(s.codePointCount(0, s.length())).put('\n');
+                }
+            }
+
+            assertAllModesMatchExpected(
+                    "SELECT id, bcol FROM read_parquet('" + file + "', true) WHERE id > 2_000 ORDER BY id",
+                    expectedGt2000.toString()
+            );
+            assertAllModesMatchExpected(
+                    "SELECT count() c, min(bcol) mn, max(bcol) mx FROM read_parquet('" + file + "', true) WHERE id >= 500 AND id < 1_500",
+                    expectedRangeAgg
+            );
+            assertAllModesMatchExpected(
+                    "SELECT id, bcol FROM read_parquet('" + file + "', false) WHERE id < 25 ORDER BY id",
+                    expectedRawBin.toString()
+            );
+            assertAllModesMatchExpected(
+                    "SELECT id, length(bcol) l FROM read_parquet('" + file + "', true) WHERE bcol LIKE '%_13_%' ORDER BY id",
+                    expectedLike13.toString()
+            );
         });
     }
 
@@ -341,65 +426,111 @@ public class ReadParquetExplicitIoTest extends AbstractCairoTest {
             final String file = "clickbench_shapes.parquet";
             exportTableToParquet("cb_src", file, 750, 2048, ParquetCompression.COMPRESSION_SNAPPY);
 
-            final String[] queries = {
+            final String srcToken = "read_parquet('" + file + "')";
+            final String[] nativeParityQueries = {
                     // Narrow projection
-                    "SELECT count() c, sum(id) s, min(val) mn, max(val) mx FROM read_parquet('" + file + "')",
+                    "SELECT count() c, sum(id) s, min(val) mn, max(val) mx FROM " + srcToken,
                     // GROUP BY dictionary column (LAYOUT_DICT)
-                    "SELECT cat, count() c, sum(val) sv FROM read_parquet('" + file + "') GROUP BY cat ORDER BY c DESC, cat",
+                    "SELECT cat, count() c, sum(val) sv FROM " + srcToken + " GROUP BY cat ORDER BY c DESC, cat",
                     // Late materialization + ORDER BY + LIMIT
-                    "SELECT id, cat, url FROM read_parquet('" + file + "') WHERE grp = 7 AND id > 1_000 ORDER BY id DESC LIMIT 25",
+                    "SELECT id, cat, url FROM " + srcToken + " WHERE grp = 7 AND id > 1_000 ORDER BY id DESC LIMIT 25",
                     // LIMIT lo, hi and negative LIMIT
-                    "SELECT id, cat FROM read_parquet('" + file + "') ORDER BY id LIMIT 10, 20",
-                    "SELECT id, cat FROM read_parquet('" + file + "') ORDER BY id LIMIT -15",
+                    "SELECT id, cat FROM " + srcToken + " ORDER BY id LIMIT 10, 20",
+                    "SELECT id, cat FROM " + srcToken + " ORDER BY id LIMIT -15",
                     // CTE + Subquery
-                    "WITH q AS (SELECT id, cat, val FROM read_parquet('" + file + "') WHERE id <= 3_000) SELECT cat, count() c, sum(val) s FROM q GROUP BY cat ORDER BY cat",
+                    "WITH q AS (SELECT id, cat, val FROM " + srcToken + " WHERE id <= 3_000) SELECT cat, count() c, sum(val) s FROM q GROUP BY cat ORDER BY cat",
                     // Window function
-                    "SELECT id, cat, row_number() OVER (PARTITION BY cat ORDER BY id) rn FROM read_parquet('" + file + "') WHERE id <= 100 ORDER BY id",
+                    "SELECT id, cat, row_number() OVER (PARTITION BY cat ORDER BY id) rn FROM " + srcToken + " WHERE id <= 100 ORDER BY id",
                     // Set operations
-                    "SELECT id FROM read_parquet('" + file + "') WHERE id <= 50 UNION ALL SELECT id FROM read_parquet('" + file + "') WHERE id >= 5_980 ORDER BY id",
-                    "SELECT id FROM read_parquet('" + file + "') WHERE id <= 100 INTERSECT SELECT id FROM read_parquet('" + file + "') WHERE id >= 90 AND id <= 120 ORDER BY id",
-                    "SELECT id FROM read_parquet('" + file + "') WHERE id <= 20 EXCEPT SELECT id FROM read_parquet('" + file + "') WHERE id <= 15 ORDER BY id",
+                    "SELECT id FROM " + srcToken + " WHERE id <= 50 UNION ALL SELECT id FROM " + srcToken + " WHERE id >= 5_980 ORDER BY id",
+                    "SELECT id FROM " + srcToken + " WHERE id <= 100 INTERSECT SELECT id FROM " + srcToken + " WHERE id >= 90 AND id <= 120 ORDER BY id",
+                    "SELECT id FROM " + srcToken + " WHERE id <= 20 EXCEPT SELECT id FROM " + srcToken + " WHERE id <= 15 ORDER BY id",
                     // SAMPLE BY
-                    "SELECT ts, count() c, sum(id) s FROM read_parquet('" + file + "') SAMPLE BY 10m ORDER BY ts",
-                    // Hints override
-                    "SELECT /*+ read_mode(io) */ cat, count() c FROM read_parquet('" + file + "') GROUP BY cat ORDER BY cat",
-                    "SELECT /*+ read_mode(direct_io) */ cat, count() c FROM read_parquet('" + file + "') GROUP BY cat ORDER BY cat",
-                    "SELECT /*+ read_mode(mmap) */ cat, count() c FROM read_parquet('" + file + "') GROUP BY cat ORDER BY cat",
-                    // Page frame consumer downgrade
-                    "SELECT touch(SELECT id FROM read_parquet('" + file + "'))",
+                    "SELECT ts, count() c, sum(id) s FROM " + srcToken + " SAMPLE BY 10m ORDER BY ts",
             };
 
-            for (String sql : queries) {
-                assertAllModesParity(sql);
+            for (String sql : nativeParityQueries) {
+                final String nativeExpected = runBatchInMode("mmap", sql.replace(srcToken, "cb_src"));
+                assertAllModesMatchExpected(sql, nativeExpected);
             }
 
+            // Explicit independently computed assertions on representative shapes
+            assertAllModesMatchExpected(
+                    "SELECT count() c, sum(id) s, min(val) mn, max(val) mx FROM " + srcToken,
+                    "c\ts\tmn\tmx\n6000\t18003000\t1.25\t7500.0\n"
+            );
+            assertAllModesMatchExpected(
+                    "SELECT id FROM " + srcToken + " WHERE id <= 20 EXCEPT SELECT id FROM " + srcToken + " WHERE id <= 15 ORDER BY id",
+                    "id\n16\n17\n18\n19\n20\n"
+            );
+
+            // Hints override: verify against Java-computed category counts
+            final long[] catCounts = new long[11];
+            for (int x = 1; x <= 6_000; x++) {
+                catCounts[x % 11]++;
+            }
+            final String[] sortedCats = new String[11];
+            for (int i = 0; i < 11; i++) {
+                sortedCats[i] = "cat_" + i;
+            }
+            Arrays.sort(sortedCats);
+            final StringSink expectedCats = new StringSink();
+            expectedCats.put("cat\tc\n");
+            for (String cat : sortedCats) {
+                final int idx = Integer.parseInt(cat.substring(4));
+                expectedCats.put(cat).put('\t').put(catCounts[idx]).put('\n');
+            }
+            for (String hint : new String[]{"io", "direct_io", "mmap"}) {
+                assertAllModesMatchExpected(
+                        "SELECT /*+ read_mode(" + hint + ") */ cat, count() c FROM " + srcToken + " GROUP BY cat ORDER BY cat",
+                        expectedCats.toString()
+                );
+            }
+
+            // Page frame consumer downgrade: verify all batch modes agree cleanly
+            final String touchSql = "SELECT touch(SELECT id FROM " + srcToken + ")";
+            final String touchMmap = runBatchInMode("mmap", touchSql);
+            TestUtils.assertContains(touchMmap, "\"data_pages\":");
+            assertAllModesMatchExpected(touchSql, touchMmap);
+
             // Also verify ReadParquetRecordCursorFactory (parallel_read_parquet=false) in batch explicit modes.
+            final long[] catGt500Count = new long[11];
+            final long[] catGt500Sum = new long[11];
+            for (int x = 501; x <= 6_000; x++) {
+                final int idx = x % 11;
+                catGt500Count[idx]++;
+                catGt500Sum[idx] += x;
+            }
+            final StringSink expectedGt500 = new StringSink();
+            expectedGt500.put("cat\tc\ts\n");
+            for (String cat : sortedCats) {
+                final int idx = Integer.parseInt(cat.substring(4));
+                expectedGt500.put(cat).put('\t').put(catGt500Count[idx]).put('\t').put(catGt500Sum[idx]).put('\n');
+            }
             setProperty(PropertyKey.CAIRO_SQL_PARALLEL_READ_PARQUET_ENABLED, "false");
             try {
+                final String serialPqSql = "SELECT cat, count() c, sum(id) s FROM " + srcToken + " WHERE id > 500 GROUP BY cat ORDER BY cat";
                 for (String mode : EXPLICIT_MODES) {
-                    setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, mode);
-                    assertBatchMatchesLegacy("SELECT cat, count() c, sum(id) s FROM read_parquet('" + file + "') WHERE id > 500 GROUP BY cat ORDER BY cat");
+                    TestUtils.assertEquals(mode, expectedGt500.toString(), runBatchInMode(mode, serialPqSql));
                 }
             } finally {
                 setProperty(PropertyKey.CAIRO_SQL_PARALLEL_READ_PARQUET_ENABLED, "true");
             }
 
-            // Bind variables
+            // Bind variables: id in [1_000, 2_000] -> 1001 rows, sum = 1001 * 3000 / 2 = 1501500
+            final String expectedBind = "c\ts\n1001\t1501500\n";
             for (String mode : EXPLICIT_MODES) {
                 setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, mode);
-                final String bindSql = "SELECT count() c, sum(id) s FROM read_parquet('" + file + "') WHERE id >= $1 AND id <= $2";
-                final StringSink expected = new StringSink();
+                final String bindSql = "SELECT count() c, sum(id) s FROM " + srcToken + " WHERE id >= $1 AND id <= $2";
                 final StringSink actual = new StringSink();
                 final QueryEngine prev = sqlExecutionContext.getQueryEngine();
                 try {
                     sqlExecutionContext.getBindVariableService().clear();
                     sqlExecutionContext.getBindVariableService().setInt(0, 1_000);
                     sqlExecutionContext.getBindVariableService().setInt(1, 2_000);
-                    sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
-                    printSql(bindSql, expected);
                     sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
                     printSql(bindSql, actual);
-                    TestUtils.assertEquals(expected, actual);
+                    TestUtils.assertEquals(mode, expectedBind, actual);
                 } finally {
                     sqlExecutionContext.setQueryEngine(prev);
                     sqlExecutionContext.getBindVariableService().clear();
@@ -625,33 +756,61 @@ public class ReadParquetExplicitIoTest extends AbstractCairoTest {
                     ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL""");
             exportTableToParquet("multi_rg", "multi_rg.parquet", 1_000, 2048, ParquetCompression.COMPRESSION_ZSTD);
 
-            for (String file : new String[]{"one_row.parquet", "multi_rg.parquet"}) {
-                assertAllModesParity("SELECT count() c, sum(id) s FROM read_parquet('" + file + "')");
-                assertAllModesParity("SELECT id, v FROM read_parquet('" + file + "') ORDER BY id LIMIT 20");
-            }
-            for (String emptyFile : new String[]{"empty_no_rg.parquet", "empty_rg.parquet"}) {
-                assertAllModesParity("SELECT * FROM read_parquet('" + emptyFile + "')");
-                assertAllModesParity("SELECT count() c FROM read_parquet('" + emptyFile + "')");
+            final StringSink expectedMultiTop20 = new StringSink();
+            expectedMultiTop20.put("id\tv\n");
+            for (int i = 1; i <= 20; i++) {
+                expectedMultiTop20.put(i).put("\trg_payload_non_inlined_string_value_").put(i).put('\n');
             }
 
+            assertAllModesMatchExpected("SELECT count() c, sum(id) s FROM read_parquet('one_row.parquet')", "c\ts\n1\t42\n");
+            assertAllModesMatchExpected(
+                    "SELECT id, v FROM read_parquet('one_row.parquet') ORDER BY id LIMIT 20",
+                    "id\tv\n42\tonly_one_row_non_inlined_value\n"
+            );
+            assertAllModesMatchExpected("SELECT count() c, sum(id) s FROM read_parquet('multi_rg.parquet')", "c\ts\n12000\t72006000\n");
+            assertAllModesMatchExpected(
+                    "SELECT id, v FROM read_parquet('multi_rg.parquet') ORDER BY id LIMIT 20",
+                    expectedMultiTop20.toString()
+            );
+            // 0-row-group empty file
+            final String emptyNoRgSelectAll = "SELECT * FROM read_parquet('empty_no_rg.parquet')";
+            final String emptyNoRgHeader = runBatchInMode("mmap", emptyNoRgSelectAll);
+            Assert.assertEquals("expected header-only output for empty_no_rg.parquet", 1, emptyNoRgHeader.lines().count());
+            assertAllModesMatchExpected(emptyNoRgSelectAll, emptyNoRgHeader);
+            assertAllModesMatchExpected("SELECT count() c FROM read_parquet('empty_no_rg.parquet')", "c\n0\n");
+
+            // File containing an empty row group alongside non-empty row groups (4 rows total)
+            final String emptyRgSelectAll = "SELECT * FROM read_parquet('empty_rg.parquet')";
+            final String emptyRgExpected = runBatchInMode("mmap", emptyRgSelectAll);
+            Assert.assertEquals("expected header + 4 rows for empty_rg.parquet", 5, emptyRgExpected.lines().count());
+            assertAllModesMatchExpected(emptyRgSelectAll, emptyRgExpected);
+            assertAllModesMatchExpected("SELECT count() c FROM read_parquet('empty_rg.parquet')", "c\n4\n");
+            assertAllModesMatchExpected(
+                    "SELECT ts FROM read_parquet('empty_rg.parquet') ORDER BY ts",
+                    """
+                            ts
+                            2024-01-01T00:00:00.000000Z
+                            2024-01-02T00:00:00.000000Z
+                            2024-01-03T00:00:00.000000Z
+                            2024-01-04T00:00:00.000000Z
+                            """
+            );
+
             // Repeated execution of the SAME compiled factory (plan cache reuse) in io and direct_io
+            final String expectedRepeated = "c\ts\tmn\tmx\n10000\t70005000\trg_payload_non_inlined_string_value_10000\trg_payload_non_inlined_string_value_9999\n";
             final QueryEngine prev = sqlExecutionContext.getQueryEngine();
             sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
             try {
                 for (String mode : EXPLICIT_MODES) {
                     setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, mode);
                     final String sql = "SELECT count() c, sum(id) s, min(v) mn, max(v) mx FROM read_parquet('multi_rg.parquet') WHERE id > 2_000";
-                    final StringSink ref = new StringSink();
-                    sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
-                    printSql(sql, ref);
-                    sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
                     try (RecordCursorFactory factory = select(sql)) {
                         for (int run = 0; run < 3; run++) {
                             final StringSink actual = new StringSink();
                             try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                                 CursorPrinter.println(cursor, factory.getMetadata(), actual);
                             }
-                            TestUtils.assertEquals("run " + run + " in mode " + mode, ref, actual);
+                            TestUtils.assertEquals("run " + run + " in mode " + mode, expectedRepeated, actual);
                         }
                     }
                 }
@@ -729,11 +888,6 @@ public class ReadParquetExplicitIoTest extends AbstractCairoTest {
                     @Override
                     public CharSequence getSqlCopyInputRoot() {
                         return root;
-                    }
-
-                    @Override
-                    public ScanReadMode resolveBatchReadMode() {
-                        return ScanReadMode.of(mode);
                     }
                 };
                 try (
@@ -817,7 +971,10 @@ public class ReadParquetExplicitIoTest extends AbstractCairoTest {
             final int footerLen = ByteBuffer.wrap(raw, raw.length - 8, 4).order(ByteOrder.LITTLE_ENDIAN).getInt();
             Assert.assertTrue("expected footer > 64 KiB to exercise 2nd pread, got " + footerLen, footerLen > (64 << 10));
 
-            assertAllModesParity("SELECT count() c, sum(col_with_descriptive_name_0) s0, sum(col_with_descriptive_name_24) s24 FROM read_parquet('" + file + "')");
+            assertAllModesMatchExpected(
+                    "SELECT count() c, sum(col_with_descriptive_name_0) s0, sum(col_with_descriptive_name_24) s24 FROM read_parquet('" + file + "')",
+                    "c\ts0\ts24\n2500\t3126250\t3186250\n"
+            );
         });
     }
 
@@ -837,10 +994,8 @@ public class ReadParquetExplicitIoTest extends AbstractCairoTest {
             exportTableToParquet("mem_src", file, 1_000, 2048, ParquetCompression.COMPRESSION_ZSTD);
 
             final String sql = "SELECT count() c, sum(id) s, min(v1) m1, max(v2) m2 FROM read_parquet('" + file + "')";
-            final StringSink expected = new StringSink();
+            final String expected = "c\ts\tm1\tm2\n8000\t32004000\tmemory_limit_test_payload_string_0123456789_1\tsecond_payload_column_abcdef0123456789_999\n";
             final QueryEngine prev = sqlExecutionContext.getQueryEngine();
-            sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
-            printSql(sql, expected);
 
             try {
                 sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
@@ -944,15 +1099,41 @@ public class ReadParquetExplicitIoTest extends AbstractCairoTest {
                         SELECT (39_500 + x)::INT k, ('d_' || x)::VARCHAR label FROM long_sequence(10)
                     )""");
 
+            final int padPrefixLen = "padding_column_data_for_size_measurement_0123456789_abcdefghijklmnopqrstuvwxyz_".length();
+            long fullPadLen = 0;
+            for (int x = 1; x <= 40_000; x++) {
+                fullPadLen += padPrefixLen + Integer.toString(x).length();
+            }
+            final String expectedFull = "c\ts\tlp\n40000\t8000200000\t" + fullPadLen + '\n';
+
+            long prunedSum = 0;
+            long prunedPadLen = 0;
+            for (int x = 39_501; x <= 40_000; x++) {
+                prunedSum += x * 10L;
+                prunedPadLen += padPrefixLen + Integer.toString(x).length();
+            }
+            final String expectedStaticPruned = "c\ts\tlp\n500\t" + prunedSum + '\t' + prunedPadLen + '\n';
+
+            final StringSink expectedJoin = new StringSink();
+            expectedJoin.put("k\tv\tlp\tlabel\n");
+            for (int i = 1; i <= 10; i++) {
+                final int k = 39_500 + i;
+                expectedJoin.put(k).put('\t').put(k * 10L).put('\t')
+                        .put(padPrefixLen + Integer.toString(k).length())
+                        .put("\td_").put(i).put('\n');
+            }
+
             for (String mode : EXPLICIT_MODES) {
                 setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, mode);
 
                 final PlanAnalysis fullEv = runAndVerifyWithMetrics(
-                        "SELECT count() c, sum(v) s, sum(length(pad)) lp FROM read_parquet('" + file + "')"
+                        "SELECT count() c, sum(v) s, sum(length(pad)) lp FROM read_parquet('" + file + "')",
+                        expectedFull
                 );
                 // Static min/max pushdown skips 19 of 20 row groups
                 final PlanAnalysis staticPrunedEv = runAndVerifyWithMetrics(
-                        "SELECT count() c, sum(v) s, sum(length(pad)) lp FROM read_parquet('" + file + "') WHERE k > 39_500"
+                        "SELECT count() c, sum(v) s, sum(length(pad)) lp FROM read_parquet('" + file + "') WHERE k > 39_500",
+                        expectedStaticPruned
                 );
                 Assert.assertTrue(
                         "static RG pruning must reduce READ_BYTES in " + mode
@@ -964,7 +1145,7 @@ public class ReadParquetExplicitIoTest extends AbstractCairoTest {
 
                 // Dynamic Level-2 runtime filter from hash join prunes 19 of 20 row groups
                 final String joinSql = "SELECT /*+ leading(p d) runtime_filter */ p.k, p.v, length(p.pad) lp, d.label FROM read_parquet('" + file + "') p JOIN dim_filter d ON p.k = d.k ORDER BY p.k";
-                final PlanAnalysis joinEv = runAndVerifyWithMetrics(joinSql);
+                final PlanAnalysis joinEv = runAndVerifyWithMetrics(joinSql, expectedJoin.toString());
                 Assert.assertTrue(
                         "dynamic join RF must prune row groups in " + mode
                                 + " [joinRead=" + joinEv.getMetric(PlanAnalysis.Metric.READ_BYTES)
@@ -1123,11 +1304,6 @@ public class ReadParquetExplicitIoTest extends AbstractCairoTest {
                     public CharSequence getSqlCopyInputRoot() {
                         return root;
                     }
-
-                    @Override
-                    public ScanReadMode resolveBatchReadMode() {
-                        return ScanReadMode.of(mode);
-                    }
                 };
                 try (
                         CairoEngine eng = new CairoEngine(cfg);
@@ -1199,20 +1375,15 @@ public class ReadParquetExplicitIoTest extends AbstractCairoTest {
         });
     }
 
-    private void assertAllModesParity(String sql) throws Exception {
-        final StringSink reference = new StringSink();
+    private void assertAllModesMatchExpected(String sql, String expected) throws Exception {
         final QueryEngine prev = sqlExecutionContext.getQueryEngine();
         try {
-            setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "mmap");
-            sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
-            printSql(sql, reference);
-
             sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
             for (String mode : new String[]{"mmap", "io", "direct_io"}) {
                 setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, mode);
                 final StringSink actual = new StringSink();
                 printSql(sql, actual);
-                TestUtils.assertEquals("mode=" + mode + ", sql=" + sql, reference, actual);
+                TestUtils.assertEquals("mode=" + mode + ", sql=" + sql, expected, actual);
             }
         } finally {
             setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "mmap");
@@ -1220,19 +1391,37 @@ public class ReadParquetExplicitIoTest extends AbstractCairoTest {
         }
     }
 
-    private void assertBatchMatchesLegacy(String sql) throws Exception {
-        final StringSink expected = new StringSink();
-        final StringSink actual = new StringSink();
+    private String runBatchInMode(String mode, String sql) throws Exception {
         final QueryEngine prev = sqlExecutionContext.getQueryEngine();
+        final String prevMode = configuration.getBatchReadMode().getName();
         try {
-            sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
-            printSql(sql, expected);
+            setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, mode);
             sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
-            printSql(sql, actual);
-            TestUtils.assertEquals(sql, expected, actual);
+            final StringSink out = new StringSink();
+            printSql(sql, out);
+            return out.toString();
         } finally {
+            setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, prevMode);
             sqlExecutionContext.setQueryEngine(prev);
         }
+    }
+
+    private static boolean matchesLikePercentUnderscore13UnderscorePercent(String s) {
+        int idx = s.indexOf("13", 1);
+        return idx >= 1 && idx + 2 < s.length();
+    }
+
+    private static String binaryTestString(int i) {
+        if (i % 19 == 0) {
+            return null;
+        }
+        if (i % 17 == 0) {
+            return "";
+        }
+        if (i % 13 == 0) {
+            return "utf8_🚀_日本語_13_" + i;
+        }
+        return "payload_str_" + (i % 11) + "_long_zero_copy_slice_" + i;
     }
 
     private static void assertFailsExecution(RecordCursorFactory factory, SqlExecutionContext ctx, String label) {
@@ -1298,11 +1487,8 @@ public class ReadParquetExplicitIoTest extends AbstractCairoTest {
         }
     }
 
-    private PlanAnalysis runAndVerifyWithMetrics(String sql) throws Exception {
-        final StringSink expected = new StringSink();
+    private PlanAnalysis runAndVerifyWithMetrics(String sql, String expected) throws Exception {
         final QueryEngine prev = sqlExecutionContext.getQueryEngine();
-        sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
-        printSql(sql, expected);
         sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
         try (
                 BatchMetrics metrics = BatchMetrics.open();

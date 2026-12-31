@@ -403,11 +403,13 @@ public final class BatchPipeline extends StageChain implements BatchSource {
             BatchView input;
             boolean isResumed = false;
             NativeRun resumedRun = null;
+            SlicedInput resumedSlice = null;
             if (resumableStages.notEmpty()) {
                 circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
                 stage = resumableStages.pop();
                 input = pendingInputs.popLast();
                 resumedRun = pendingRuns.popLast();
+                resumedSlice = pendingSlices.popLast();
                 isResumed = true;
             } else if (finishStage >= 0) {
                 clearDrain();
@@ -443,7 +445,7 @@ public final class BatchPipeline extends StageChain implements BatchSource {
                 }
                 circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
             }
-            input = runOrDrain(stage, input, outputs, stageCount, isResumed, resumedRun);
+            input = runOrDrain(stage, input, outputs, stageCount, isResumed, resumedRun, resumedSlice);
             if (input != DRAIN_STARTED && deliverOutput(sink, input, stageCount) && stopAfterBatch) {
                 return true;
             }

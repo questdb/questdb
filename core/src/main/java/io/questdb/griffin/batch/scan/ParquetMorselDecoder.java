@@ -66,6 +66,7 @@ final class ParquetMorselDecoder implements PageFrameMemory, QuietCloseable {
     private int decodedRowHi;
     private int decodedRowLo;
     private @Nullable ParquetDecoder frameDecoder;
+    private @Nullable MmapPrefetchCoordinator framePrefetchCoordinator;
     // the serial of the frame of the decode
     private int frameSerial;
     // counts the decodes, each of which writes the values of the columns it decodes
@@ -250,7 +251,7 @@ final class ParquetMorselDecoder implements PageFrameMemory, QuietCloseable {
         try {
             resolver.openParquet(frameDecoder, filterColumnIndexes, false, false);
             snapshotTypes();
-            buffers.decodeRemainingColumns(filterColumnIndexes, rowGroup, rowGroupLo, rowGroupHi, filteredRows, fillWithNulls, isBorrowedDataAllowed);
+            buffers.decodeRemainingColumns(filterColumnIndexes, rowGroup, rowGroupLo, rowGroupHi, filteredRows, fillWithNulls, isBorrowedDataAllowed, framePrefetchCoordinator);
         } catch (Throwable th) {
             fail(th);
             throw th;
@@ -277,7 +278,7 @@ final class ParquetMorselDecoder implements PageFrameMemory, QuietCloseable {
         try {
             resolver.openParquet(frameDecoder, includedColumns, true, false);
             snapshotTypes();
-            buffers.decodeRemainingColumns(filterColumnIndexes, rowGroup, rowGroupLo, rowGroupHi, filteredRows, fillWithNulls, isBorrowedDataAllowed);
+            buffers.decodeRemainingColumns(filterColumnIndexes, rowGroup, rowGroupLo, rowGroupHi, filteredRows, fillWithNulls, isBorrowedDataAllowed, framePrefetchCoordinator);
         } catch (Throwable th) {
             fail(th);
             throw th;
@@ -424,7 +425,7 @@ final class ParquetMorselDecoder implements PageFrameMemory, QuietCloseable {
             }
             openBuffers();
             buffers.decodePacked(frame.getParquetRowGroup(), frame.getParquetRowGroupLo(), frame.getParquetRowGroupHi(), sortedRowsAddr, sortedRowCount,
-                    isCopyingVarchars, progress, allowBorrowedData);
+                    isCopyingVarchars, progress, allowBorrowedData, frame.getPrefetchCoordinator());
         } catch (Throwable th) {
             fail(th);
             throw th;
@@ -560,6 +561,7 @@ final class ParquetMorselDecoder implements PageFrameMemory, QuietCloseable {
         hasDecode = true;
         this.rowCount = rowCount;
         frameDecoder = frame.getParquetDecoder();
+        framePrefetchCoordinator = frame.getPrefetchCoordinator();
         rowGroup = frame.getParquetRowGroup();
         rowGroupLo = frame.getParquetRowGroupLo();
         rowGroupHi = frame.getParquetRowGroupHi();
@@ -577,6 +579,7 @@ final class ParquetMorselDecoder implements PageFrameMemory, QuietCloseable {
     private void forget() {
         claim = -1;
         decodedColumns = null;
+        framePrefetchCoordinator = null;
         rowCount = 0;
         isBorrowedDataAllowed = false;
     }

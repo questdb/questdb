@@ -164,13 +164,13 @@ public class BatchFillParallelTest extends AbstractCairoTest {
                         """, context);
 
                 // 1. Verify EXPLAIN for parallel unkeyed FillPlan over StreamGroupBy (no Ordered Gather between them).
-                final String prevPlan = rows(compiler, context, QueryEngine.BATCH,
+                final String prevPlan = rows(compiler, context,
                         "EXPLAIN SELECT ts, sum(v), avg(d), last(s) FROM t SAMPLE BY 1s FILL(PREV, PREV, PREV)");
                 assertOperationWorkers(prevPlan, "Fill", workers);
                 Assert.assertFalse("unexpected Sort before parallel Fill:\n" + prevPlan, prevPlan.contains("Sort"));
 
                 // 2. Verify EXPLAIN for parallel unkeyed SampleByPlan (FILL(LINEAR)).
-                final String linearPlan = rows(compiler, context, QueryEngine.BATCH,
+                final String linearPlan = rows(compiler, context,
                         "EXPLAIN SELECT ts, sum(v), avg(d) FROM t SAMPLE BY 1s FILL(LINEAR)");
                 assertOperationWorkers(linearPlan, "Fill", workers);
                 Assert.assertFalse("unexpected Ordered Gather before Fill:\n" + linearPlan,
@@ -185,7 +185,7 @@ public class BatchFillParallelTest extends AbstractCairoTest {
                         """, context);
                 engine.execute("INSERT INTO dim_u SELECT 'k' || (x - 1), x::INT FROM long_sequence(4)", context);
                 final String unorderedSql = "SELECT t.ts, sum(t.v), avg(t.d) FROM t JOIN dim_u d ON t.k = d.k SAMPLE BY 1s FILL(PREV, NULL)";
-                final String unorderedPlan = rows(compiler, context, QueryEngine.BATCH, "EXPLAIN " + unorderedSql);
+                final String unorderedPlan = rows(compiler, context, "EXPLAIN " + unorderedSql);
                 assertOperationWorkers(unorderedPlan, "Fill", workers);
                 assertOperationWorkers(unorderedPlan, "Group By", workers);
                 Assert.assertFalse("unexpected Sort between Group By and parallel Fill:\n" + unorderedPlan,
@@ -195,14 +195,16 @@ public class BatchFillParallelTest extends AbstractCairoTest {
 
                 // 4. Verify 10-row huge expansion (> 40_000 buckets via FROM..TO) actually fans out across workers.
                 final String expandSql = "SELECT ts, sum(v), avg(d), last(s) FROM tiny SAMPLE BY 1s FROM '2024-01-01T00:00:00.000000Z' TO '2024-01-01T12:00:00.000000Z' FILL(PREV, LINEAR, 'gap')";
-                final String expandExpected = rows(compiler, context, QueryEngine.LEGACY, expandSql);
+                final String expandSerial = serialRows(engine, compiler, context, expandSql);
                 final long beforeExpand = runtime.getLaunchCount(LaunchResult.LAUNCHED);
-                final String expandActual = rows(compiler, context, QueryEngine.BATCH, expandSql);
-                TestUtils.assertEquals(expandSql, expandExpected, expandActual);
+                final String expandActual = rows(compiler, context, expandSql);
+                TestUtils.assertEquals(expandSql, expandSerial, expandActual);
+                verifyTinyExpandRows(expandActual);
                 Assert.assertTrue("expected parallel worker launches for 43_200-bucket expansion",
                         runtime.getLaunchCount(LaunchResult.LAUNCHED) > beforeExpand);
 
-                // 5. Exhaustive correctness vs LEGACY across strategies, alignments, DST, FROM..TO, TIMESTAMP_NS, and FILL_WAY.
+                // 5. Exhaustive correctness across strategies, alignments, DST, FROM..TO, TIMESTAMP_NS, and FILL_WAY:
+                //    parallel execution matches 0-worker serial execution AND independent mathematical ground truth.
                 final String[] queries = {
                         "SELECT ts, sum(v), avg(d), last(s) FROM t SAMPLE BY 1s FILL(NULL)",
                         "SELECT ts, sum(v), avg(d), last(s) FROM t SAMPLE BY 1s FILL(999, 1.25, 'fallback')",
@@ -220,10 +222,26 @@ public class BatchFillParallelTest extends AbstractCairoTest {
                         "SELECT ts, sum(v), avg(d) FROM dst SAMPLE BY 1m FILL(PREV, LINEAR) ALIGN TO CALENDAR TIME ZONE 'Europe/Berlin'",
                         "SELECT ts, sum(v), avg(d) FROM dst SAMPLE BY 1h FILL(PREV, LINEAR) ALIGN TO CALENDAR TIME ZONE 'Europe/Berlin'",
                 };
-                for (String sql : queries) {
-                    final String expected = rows(compiler, context, QueryEngine.LEGACY, sql);
-                    final String actual = rows(compiler, context, QueryEngine.BATCH, sql);
-                    TestUtils.assertEquals("workers=" + workers + " " + sql, expected, actual);
+                for (int q = 0; q < queries.length; q++) {
+                    final String sql = queries[q];
+                    final String serial = serialRows(engine, compiler, context, sql);
+                    final String actual = rows(compiler, context, sql);
+                    TestUtils.assertEquals("workers=" + workers + " " + sql, serial, actual);
+                    if (q == 0) {
+                        verifyTNullFill(actual);
+                    } else if (q == 1) {
+                        verifyTConstFill(actual);
+                    } else if (q == 2) {
+                        verifyTPrevFill(actual);
+                    } else if (q == 4) {
+                        verifyTLinearFill(actual);
+                    } else if (q == 10) {
+                        verifyEmptyFill(actual);
+                    } else if (q == 11) {
+                        verifyOneRowFill(actual);
+                    } else if (q == 14) {
+                        verifyDstHourFill(actual);
+                    }
                 }
             });
         }
@@ -256,13 +274,20 @@ public class BatchFillParallelTest extends AbstractCairoTest {
                     "SELECT ts, sum(v), avg(d) FROM t SAMPLE BY 1s FILL(NULL) LIMIT 2048",
                     "SELECT ts, sum(v), avg(d) FROM t SAMPLE BY 1s FILL(99, 1.5) LIMIT 5, 25",
             };
-            for (String sql : briefQueries) {
-                final String plan = rows(compiler, context, QueryEngine.BATCH, "EXPLAIN " + sql);
+            final String[] briefExpected = {
+                    "ts\tsum\tavg\n",
+                    expectedLimitTableSlice(0, 10, "PREV"),
+                    expectedLimitTableSlice(0, 10, "LINEAR"),
+                    expectedLimitTableSlice(0, 2048, "NULL"),
+                    expectedLimitTableSlice(5, 25, "CONST"),
+            };
+            for (int i = 0; i < briefQueries.length; i++) {
+                final String sql = briefQueries[i];
+                final String plan = rows(compiler, context, "EXPLAIN " + sql);
                 assertOperationWorkers(plan, "Fill", 1);
                 TestUtils.assertContains("expected small-LIMIT streaming note in plan for " + sql + ":\n" + plan,
                         plan, "streams buckets for a small LIMIT");
-                TestUtils.assertEquals(sql, rows(compiler, context, QueryEngine.LEGACY, sql),
-                        rows(compiler, context, QueryEngine.BATCH, sql));
+                TestUtils.assertEquals(sql, briefExpected[i], rows(compiler, context, sql));
             }
 
             // Large LIMIT (> 2048), negative LIMIT, and ORDER BY + LIMIT stay parallel on unkeyed FILL without small-LIMIT note.
@@ -272,13 +297,22 @@ public class BatchFillParallelTest extends AbstractCairoTest {
                     "SELECT ts, sum(v), avg(d) FROM t SAMPLE BY 1s FILL(LINEAR) LIMIT -15",
                     "SELECT ts, sum(v) s, avg(d) a FROM t SAMPLE BY 1s FILL(PREV, LINEAR) ORDER BY s DESC, ts DESC LIMIT 12",
             };
-            for (String sql : parallelLimitQueries) {
-                final String plan = rows(compiler, context, QueryEngine.BATCH, "EXPLAIN " + sql);
+            for (int i = 0; i < parallelLimitQueries.length; i++) {
+                final String sql = parallelLimitQueries[i];
+                final String plan = rows(compiler, context, "EXPLAIN " + sql);
                 assertOperationWorkers(plan, "Fill", 4);
                 Assert.assertFalse("unexpected small-LIMIT note for " + sql + ":\n" + plan,
                         plan.contains("streams buckets for a small LIMIT"));
-                TestUtils.assertEquals(sql, rows(compiler, context, QueryEngine.LEGACY, sql),
-                        rows(compiler, context, QueryEngine.BATCH, sql));
+                final String actual = rows(compiler, context, sql);
+                TestUtils.assertEquals(sql, serialRows(engine, compiler, context, sql), actual);
+                if (i == 0) {
+                    TestUtils.assertEquals(sql, expectedLimitTableSlice(0, 5000, "PREV"), actual);
+                } else if (i == 1) {
+                    // Total buckets for 800 rows at 40s step = 799 * 40 + 1 = 31_961 (indices 0..31_960).
+                    TestUtils.assertEquals(sql, expectedLimitTableSlice(31_951, 31_961, "PREV"), actual);
+                } else if (i == 2) {
+                    TestUtils.assertEquals(sql, expectedLimitTableSlice(31_946, 31_961, "LINEAR"), actual);
+                }
             }
         });
     }
@@ -327,7 +361,7 @@ public class BatchFillParallelTest extends AbstractCairoTest {
                         "SELECT ts, k, sum(v), avg(d) FROM k_tbl SAMPLE BY 1s FILL(LINEAR) ORDER BY ts, k",
                         "SELECT ts, k, sum(v), last(w) FROM k_tbl SAMPLE BY 1s FILL(PREV) ORDER BY ts, k",
                         // Outer GROUP BY over parallel unkeyed and keyed FILL
-                        "SELECT count(), sum(sv), sum(ad) FROM (SELECT ts, sum(v) sv, avg(d) ad FROM k_tbl SAMPLE BY 1s FILL(PREV, LINEAR)) WHERE sv > 100",
+                        "SELECT count(), sum(sv), round(sum(ad), 4) FROM (SELECT ts, sum(v) sv, avg(d) ad FROM k_tbl SAMPLE BY 1s FILL(PREV, LINEAR)) WHERE sv > 100",
                         "SELECT k, count(), sum(sv), max(lw) FROM (SELECT ts, k, sum(v) sv, last(w) lw FROM k_tbl SAMPLE BY 1s FILL(PREV)) GROUP BY k ORDER BY k",
                         // CTE + JOIN over parallel keyed FILL
                         """
@@ -353,10 +387,33 @@ public class BatchFillParallelTest extends AbstractCairoTest {
                         )
                         """,
                 };
-                for (String sql : queries) {
+                for (int q = 0; q < queries.length; q++) {
+                    final String sql = queries[q];
+                    final String actual = rows(compiler, context, sql);
                     TestUtils.assertEquals("workers=" + workers + " " + sql,
-                            rows(compiler, context, QueryEngine.LEGACY, sql),
-                            rows(compiler, context, QueryEngine.BATCH, sql));
+                            serialRows(engine, compiler, context, sql),
+                            actual);
+                    if (q == 0) {
+                        // 1_440 rows every 15s -> 1_439 * 15 + 1 = 21_586 timestamps across all 8 keys -> 172_688 rows.
+                        // At t=15s (x=1), k0 has not appeared yet (null, null, 'gap') and k1 has (1, 1.5, 'payload_1').
+                        final String[] lines = actual.split("\n", -1);
+                        Assert.assertEquals("header + 172_688 rows + trailing empty", 172_690, lines.length);
+                        Assert.assertEquals("2024-01-01T00:00:15.000000Z\tk0\tnull\tnull\tgap", lines[1]);
+                        Assert.assertEquals("2024-01-01T00:00:15.000000Z\tk1\t1\t1.5\tpayload_1", lines[2]);
+                        Assert.assertEquals("2024-01-01T00:00:16.000000Z\tk1\t1\tnull\tgap", lines[10]);
+                    } else if (q == 4) {
+                        // Per-key count for k_tbl (1_440 rows, 8 keys): every key spans all 21_586 timestamps.
+                        final String[] lines = actual.split("\n", -1);
+                        Assert.assertEquals("header + 8 keys + trailing empty", 10, lines.length);
+                        Assert.assertTrue(lines[1].startsWith("k0\t21586\t"));
+                        Assert.assertTrue(lines[2].startsWith("k1\t21586\t"));
+                    } else if (q == 5) {
+                        // CTE + JOIN over 1m LINEAR fill: 8 keys joined with dim labels lbl_0..lbl_7.
+                        final String[] lines = actual.split("\n", -1);
+                        Assert.assertEquals("header + 8 keys + trailing empty", 10, lines.length);
+                        Assert.assertTrue(lines[1].startsWith("k0\tlbl_0\t"));
+                        Assert.assertTrue(lines[8].startsWith("k7\tlbl_7\t"));
+                    }
                 }
             });
         }
@@ -396,13 +453,14 @@ public class BatchFillParallelTest extends AbstractCairoTest {
                     "SELECT /*+ parallel(1) */ ts, k, sum(v), avg(d) FROM t SAMPLE BY 1m FILL(LINEAR) ORDER BY ts, k",
             };
             for (String sql : parallelOneQueries) {
-                final String plan = rows(compiler, context, QueryEngine.BATCH, "EXPLAIN " + sql);
+                final String plan = rows(compiler, context, "EXPLAIN " + sql);
                 Assert.assertFalse("unexpected Gather in 1-thread plan for " + sql + ":\n" + plan, plan.contains("Gather"));
                 Assert.assertFalse("unexpected Partial in 1-thread plan for " + sql + ":\n" + plan, plan.contains("Partial "));
                 Assert.assertEquals("expected single execution box for " + sql + ":\n" + plan, 3, countSeparatorLines(plan));
                 assertOperationWorkers(plan, "Fill", 1);
 
-                final String expected = rows(compiler, context, QueryEngine.LEGACY, sql.replace("/*+ parallel(1) */ ", ""));
+                final String parallelSql = sql.replace("/*+ parallel(1) */ ", "");
+                final String expected = rows(compiler, context, parallelSql);
                 context.setQueryEngine(QueryEngine.BATCH);
                 try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
                     final long launches = runtime.getLaunchCount(LaunchResult.LAUNCHED);
@@ -431,13 +489,13 @@ public class BatchFillParallelTest extends AbstractCairoTest {
                     """, context);
 
             final String dynamicSql = "SELECT ts, sum(v), avg(d) FROM small_t SAMPLE BY 1s FILL(PREV, LINEAR)";
-            final String dynamicPlan = rows(compiler, context, QueryEngine.BATCH, "EXPLAIN " + dynamicSql);
+            final String dynamicPlan = rows(compiler, context, "EXPLAIN " + dynamicSql);
             assertOperationWorkers(dynamicPlan, "Fill", 4);
 
             context.setQueryEngine(QueryEngine.BATCH);
             try (RecordCursorFactory factory = compiler.compile(dynamicSql, context).getRecordCursorFactory()) {
                 // Pass 1: 10 rows spanning 451 buckets (<= 16_384) -> parts == 1 -> host.useOwner() -> 0 launches!
-                final String expSmall = rows(compiler, context, QueryEngine.LEGACY, dynamicSql);
+                final String expSmall = expectedSmallT(false);
                 final long launchesBeforeSmall = runtime.getLaunchCount(LaunchResult.LAUNCHED);
                 context.setQueryEngine(QueryEngine.BATCH);
                 TestUtils.assertEquals("small pass", expSmall, rows(factory, context));
@@ -446,7 +504,8 @@ public class BatchFillParallelTest extends AbstractCairoTest {
 
                 // Pass 2: insert 1 row 10 hours later (36_000 buckets > 16_384, only 11 input rows!) -> parallel multi-part execution on the SAME factory!
                 engine.execute("INSERT INTO small_t VALUES ('2024-01-01T10:00:00.000000Z', 999, 99.5)", context);
-                final String expLarge = rows(compiler, context, QueryEngine.LEGACY, dynamicSql);
+                final String expLarge = serialRows(engine, compiler, context, dynamicSql);
+                verifySmallTLarge(expLarge);
                 final long launchesBeforeLarge = runtime.getLaunchCount(LaunchResult.LAUNCHED);
                 context.setQueryEngine(QueryEngine.BATCH);
                 TestUtils.assertEquals("large pass", expLarge, rows(factory, context));
@@ -512,12 +571,44 @@ public class BatchFillParallelTest extends AbstractCairoTest {
                     "SELECT ts, k, sum(v), avg(d) FROM t0 SAMPLE BY 1m FILL(PREV) ORDER BY ts, k",
                     "SELECT ts, k, sum(v), avg(d) FROM t0 SAMPLE BY 1m FILL(LINEAR) ORDER BY ts, k",
             };
-            for (String sql : queries) {
-                final String plan = rows(QueryEngine.BATCH, "EXPLAIN " + sql);
+            for (int q = 0; q < queries.length; q++) {
+                final String sql = queries[q];
+                final String plan = rows("EXPLAIN " + sql);
                 Assert.assertFalse("unexpected Gather with 0 workers for " + sql + ":\n" + plan, plan.contains("Gather"));
                 Assert.assertEquals("expected single box with 0 workers for " + sql + ":\n" + plan, 3, countSeparatorLines(plan));
                 assertOperationWorkers(plan, "Fill", 1);
-                TestUtils.assertEquals(sql, rows(QueryEngine.LEGACY, sql), rows(QueryEngine.BATCH, sql));
+                final String actual = rows(sql);
+                if (q == 0) {
+                    // 500 rows every 40s -> 499 * 40 + 1 = 19_961 buckets.
+                    final String[] lines = actual.split("\n", -1);
+                    Assert.assertEquals(19_963, lines.length);
+                    Assert.assertEquals("2024-01-01T00:00:40.000000Z\t1\t1.5", lines[1]);
+                    Assert.assertEquals("2024-01-01T00:00:41.000000Z\t1\t1.5", lines[2]);
+                    Assert.assertEquals("2024-01-01T05:33:20.000000Z\t500\t750.0", lines[19_961]);
+                } else if (q == 1) {
+                    final String[] lines = actual.split("\n", -1);
+                    Assert.assertEquals(19_963, lines.length);
+                    Assert.assertEquals("2024-01-01T00:00:40.000000Z\t1\t1.5", lines[1]);
+                    Assert.assertEquals("2024-01-01T00:01:00.000000Z\t1\t2.25", lines[21]);
+                    Assert.assertEquals("2024-01-01T05:33:20.000000Z\t500\t750.0", lines[19_961]);
+                } else if (q == 2) {
+                    // 1m buckets from 00:00 to 05:33 (334 minutes) across all 4 keys (k0..k3).
+                    final String[] lines = actual.split("\n", -1);
+                    Assert.assertEquals("2024-01-01T00:00:00.000000Z\tk0\tnull\tnull", lines[1]);
+                    Assert.assertEquals("2024-01-01T00:00:00.000000Z\tk1\t1\t1.5", lines[2]);
+                    Assert.assertEquals("2024-01-01T00:01:00.000000Z\tk0\tnull\tnull", lines[5]);
+                    Assert.assertEquals("2024-01-01T00:01:00.000000Z\tk1\t1\t1.5", lines[6]);
+                    Assert.assertEquals("2024-01-01T00:01:00.000000Z\tk2\t2\t3.0", lines[7]);
+                    Assert.assertEquals("2024-01-01T00:01:00.000000Z\tk3\tnull\tnull", lines[8]);
+                    Assert.assertEquals("2024-01-01T05:33:00.000000Z\tk0\t500\t750.0", lines[lines.length - 5]);
+                } else {
+                    final String[] lines = actual.split("\n", -1);
+                    // FILL(LINEAR) extrapolates leading missing buckets backward along the first two points of each key:
+                    // k0 has (00:02:00Z, 4, 6.0) and (00:05:00Z, 8, 12.0) -> at 00:00:00Z: (4*5 - 8*2)/3 = 1, (6*5 - 12*2)/3 = 2.0.
+                    Assert.assertEquals("2024-01-01T00:00:00.000000Z\tk0\t1\t2.0", lines[1]);
+                    Assert.assertEquals("2024-01-01T00:00:00.000000Z\tk1\t1\t1.5", lines[2]);
+                    Assert.assertEquals("2024-01-01T05:33:00.000000Z\tk0\t500\t750.0", lines[lines.length - 5]);
+                }
             }
             // Verify unkeyed streaming FILL with 0 workers emits first bucket before consuming all rows of t0.
             execute("""
@@ -529,7 +620,7 @@ public class BatchFillParallelTest extends AbstractCairoTest {
                     ) TIMESTAMP(ts) PARTITION BY DAY
                     """);
             final String streamSql = "SELECT ts, sum(v) s FROM t_stream WHERE test_latched_counter() SAMPLE BY 1s FILL(PREV)";
-            final String streamPlan = rows(QueryEngine.BATCH, "EXPLAIN " + streamSql);
+            final String streamPlan = rows("EXPLAIN " + streamSql);
             assertOperationWorkers(streamPlan, "Fill", 1);
             Assert.assertFalse("unexpected Sort in streaming FILL plan:\n" + streamPlan, streamPlan.contains("Sort"));
             TestLatchedCounterFunctionFactory.reset(null);
@@ -581,10 +672,18 @@ public class BatchFillParallelTest extends AbstractCairoTest {
                     // 1. Repeated execution with changing bind vars + cursor.toTop() + early close.
                     for (long bound : new long[]{900, 10, 600, 0, 900}) {
                         context.getBindVariableService().setLong(0, bound);
-                        final String expected = rows(compiler, context, QueryEngine.LEGACY, sql);
+                        final String expected = serialRows(engine, compiler, context, sql);
                         context.setQueryEngine(QueryEngine.BATCH);
                         try (RecordCursor cursor = factory.getCursor(context)) {
-                            TestUtils.assertEquals(sql + " pass1 bound=" + bound, expected, drain(cursor, factory));
+                            final String pass1 = drain(cursor, factory);
+                            TestUtils.assertEquals(sql + " pass1 bound=" + bound, expected, pass1);
+                            if (bound == 0) {
+                                Assert.assertEquals("ts\t" + (sql.contains("k,") ? "k\t" : "") + "sum\tavg\tlast\n", pass1);
+                            } else if (!sql.contains("k,")) {
+                                final String[] lines = pass1.split("\n", -1);
+                                Assert.assertEquals((bound - 1) * 40 + 3, lines.length);
+                                Assert.assertEquals("2024-01-01T00:00:40.000000Z\t1\t1.25\tstr_1", lines[1]);
+                            }
                             cursor.toTop();
                             TestUtils.assertEquals(sql + " toTop bound=" + bound, expected, drain(cursor, factory));
                         }
@@ -649,7 +748,7 @@ public class BatchFillParallelTest extends AbstractCairoTest {
                     // Clean recovery on the exact same factory after cancellation + OOM.
                     context.getBindVariableService().clear();
                     context.getBindVariableService().setLong(0, 900);
-                    final String expectedAfter = rows(compiler, context, QueryEngine.LEGACY, sql);
+                    final String expectedAfter = serialRows(engine, compiler, context, sql);
                     context.setQueryEngine(QueryEngine.BATCH);
                     TestUtils.assertEquals(sql + " after cancel+OOM", expectedAfter, rows(factory, context));
                 }
@@ -686,22 +785,39 @@ public class BatchFillParallelTest extends AbstractCairoTest {
 
             // 1. Small LIMIT on 4 workers with WHERE test_latched_counter(): streams on 1 worker and stops early!
             final String limitedSql = "SELECT ts, sum(v) s FROM lc WHERE test_latched_counter() SAMPLE BY 1s FILL(PREV) LIMIT 10";
-            final String limitedPlan = rows(compiler, context, QueryEngine.BATCH, "EXPLAIN " + limitedSql);
+            final String limitedPlan = rows(compiler, context, "EXPLAIN " + limitedSql);
             assertOperationWorkers(limitedPlan, "Fill", 1);
             TestUtils.assertContains("expected small-LIMIT streaming note:\n" + limitedPlan,
                     limitedPlan, "streams buckets for a small LIMIT");
-            final String expectedLimited = rows(compiler, context, QueryEngine.LEGACY, limitedSql);
+            final String expectedLimited = """
+                    ts\ts
+                    2024-01-01T00:00:02.000000Z\t1
+                    2024-01-01T00:00:03.000000Z\t1
+                    2024-01-01T00:00:04.000000Z\t2
+                    2024-01-01T00:00:05.000000Z\t2
+                    2024-01-01T00:00:06.000000Z\t3
+                    2024-01-01T00:00:07.000000Z\t3
+                    2024-01-01T00:00:08.000000Z\t4
+                    2024-01-01T00:00:09.000000Z\t4
+                    2024-01-01T00:00:10.000000Z\t5
+                    2024-01-01T00:00:11.000000Z\t5
+                    """;
             TestLatchedCounterFunctionFactory.reset(null);
-            final String actualLimited = rows(compiler, context, QueryEngine.BATCH, limitedSql);
+            final String actualLimited = rows(compiler, context, limitedSql);
             final int rowsReadLimited = TestLatchedCounterFunctionFactory.getCount();
             TestUtils.assertEquals(limitedSql, expectedLimited, actualLimited);
             Assert.assertTrue("expected early stop before scanning all " + totalRows + " rows, got " + rowsReadLimited,
                     rowsReadLimited > 0 && rowsReadLimited < totalRows);
 
-            // 2. Full scan with WHERE test_latched_counter() and NO LIMIT on 4 workers matches LEGACY.
+            // 2. Full scan with WHERE test_latched_counter() and NO LIMIT on 4 workers matches serial execution and row count.
             final String fullSql = "SELECT ts, sum(v) s FROM lc WHERE test_latched_counter() SAMPLE BY 1s FILL(PREV)";
-            TestUtils.assertEquals(fullSql, rows(compiler, context, QueryEngine.LEGACY, fullSql),
-                    rows(compiler, context, QueryEngine.BATCH, fullSql));
+            final String fullActual = rows(compiler, context, fullSql);
+            TestUtils.assertEquals(fullSql, serialRows(engine, compiler, context, fullSql), fullActual);
+            final String[] fullLines = fullActual.split("\n", -1);
+            // 40_000 rows every 2s -> 39_999 * 2 + 1 = 79_999 buckets.
+            Assert.assertEquals(79_999 + 2, fullLines.length);
+            Assert.assertEquals("2024-01-01T00:00:02.000000Z\t1", fullLines[1]);
+            Assert.assertEquals("2024-01-01T22:13:20.000000Z\t40000", fullLines[79_999]);
 
             // 3. Runtime bind and scalar-subquery FROM..TO bounds and fill constants on 4 workers.
             final String subqueryBoundsSql = """
@@ -712,17 +828,29 @@ public class BatchFillParallelTest extends AbstractCairoTest {
                     TO (SELECT max(ts) FROM lc)
                     FILL(PREV, LINEAR)
                     """;
+            final String subActual = rows(compiler, context, subqueryBoundsSql);
             TestUtils.assertEquals("subquery FROM..TO",
-                    rows(compiler, context, QueryEngine.LEGACY, subqueryBoundsSql),
-                    rows(compiler, context, QueryEngine.BATCH, subqueryBoundsSql));
+                    serialRows(engine, compiler, context, subqueryBoundsSql),
+                    subActual);
+            final String[] subLines = subActual.split("\n", -1);
+            // Half-open [min, max) = 79_998 buckets.
+            Assert.assertEquals(79_998 + 2, subLines.length);
+            Assert.assertEquals("2024-01-01T00:00:02.000000Z\t1\t0.5", subLines[1]);
+            Assert.assertEquals("2024-01-01T00:00:03.000000Z\t1\t0.75", subLines[2]);
 
             final String bindBoundsSql = "SELECT ts, sum(v) s, avg(d) a FROM lc SAMPLE BY 1s FROM $1 TO $2 FILL(PREV, 1.5)";
             context.getBindVariableService().clear();
             context.getBindVariableService().setTimestamp(0, MicrosFormatUtils.parseTimestamp("2024-01-01T00:00:00.000000Z"));
             context.getBindVariableService().setTimestamp(1, MicrosFormatUtils.parseTimestamp("2024-01-01T06:00:00.000000Z"));
+            final String bindActual = rows(compiler, context, bindBoundsSql);
             TestUtils.assertEquals("bind FROM..TO",
-                    rows(compiler, context, QueryEngine.LEGACY, bindBoundsSql),
-                    rows(compiler, context, QueryEngine.BATCH, bindBoundsSql));
+                    serialRows(engine, compiler, context, bindBoundsSql),
+                    bindActual);
+            final String[] bindLines = bindActual.split("\n", -1);
+            Assert.assertEquals(21_600 + 2, bindLines.length);
+            Assert.assertEquals("2024-01-01T00:00:00.000000Z\tnull\t1.5", bindLines[1]);
+            Assert.assertEquals("2024-01-01T00:00:02.000000Z\t1\t0.5", bindLines[3]);
+            Assert.assertEquals("2024-01-01T00:00:03.000000Z\t1\t1.5", bindLines[4]);
 
             // 4. Genuinely materialized Shared Result CTE feeding unkeyed FILL(LINEAR) + FILL(PREV) on both 4 workers and parallel(1).
             final String sharedCteSql = """
@@ -738,13 +866,13 @@ public class BatchFillParallelTest extends AbstractCairoTest {
                         SELECT ts, sum(v) s FROM ordered SAMPLE BY 2s FILL(PREV)
                     )
                     """;
-            final String sharedPlan4 = rows(compiler, context, QueryEngine.BATCH, "EXPLAIN " + sharedCteSql);
+            final String sharedPlan4 = rows(compiler, context, "EXPLAIN " + sharedCteSql);
             TestUtils.assertContains("expected Shared Result in 4-worker CTE plan:\n" + sharedPlan4,
                     sharedPlan4, "Shared Result");
             assertOperationWorkers(sharedPlan4, "Fill", 4);
-            final String sharedExpected = rows(compiler, context, QueryEngine.LEGACY, sharedCteSql);
+            final String sharedExpected = serialRows(engine, compiler, context, sharedCteSql);
             TestUtils.assertEquals("4-worker shared CTE unkeyed LINEAR+PREV",
-                    sharedExpected, rows(compiler, context, QueryEngine.BATCH, sharedCteSql));
+                    sharedExpected, rows(compiler, context, sharedCteSql));
 
             final String sharedCteOneThreadSql = """
                     WITH base AS (
@@ -759,7 +887,7 @@ public class BatchFillParallelTest extends AbstractCairoTest {
                         SELECT ts, sum(v) s FROM ordered SAMPLE BY 2s FILL(PREV)
                     )
                     """;
-            final String sharedPlan1 = rows(compiler, context, QueryEngine.BATCH, "EXPLAIN " + sharedCteOneThreadSql);
+            final String sharedPlan1 = rows(compiler, context, "EXPLAIN " + sharedCteOneThreadSql);
             TestUtils.assertContains("expected Shared Result in 1-thread CTE plan:\n" + sharedPlan1,
                     sharedPlan1, "Shared Result");
             Assert.assertFalse("unexpected Gather in 1-thread shared CTE plan:\n" + sharedPlan1,
@@ -779,9 +907,15 @@ public class BatchFillParallelTest extends AbstractCairoTest {
                     "SELECT ts, sum(v) s FROM (SELECT ts, v FROM lc WHERE test_latched_counter() LIMIT 500) SAMPLE BY 1s FILL(PREV)",
                     "SELECT ts, sum(v) s FROM (SELECT ts, v FROM lc WHERE test_latched_counter() LIMIT 500) SAMPLE BY 1s FILL(LINEAR)",
             }) {
+                final String actual = rows(compiler, context, serialUpstreamSql);
                 TestUtils.assertEquals(serialUpstreamSql,
-                        rows(compiler, context, QueryEngine.LEGACY, serialUpstreamSql),
-                        rows(compiler, context, QueryEngine.BATCH, serialUpstreamSql));
+                        serialRows(engine, compiler, context, serialUpstreamSql),
+                        actual);
+                final String[] lines = actual.split("\n", -1);
+                // 500 rows every 2s -> 999 buckets.
+                Assert.assertEquals(999 + 2, lines.length);
+                Assert.assertEquals("2024-01-01T00:00:02.000000Z\t1", lines[1]);
+                Assert.assertEquals("2024-01-01T00:16:40.000000Z\t500", lines[999]);
             }
         });
     }
@@ -820,10 +954,10 @@ public class BatchFillParallelTest extends AbstractCairoTest {
                     "SELECT /*+ parallel(1) */ ts, k, sum(v) sv, avg(d) ad FROM k1 WHERE v <= $1 SAMPLE BY 1m FROM '2024-01-01T00:00:00.000000Z' TO '2024-01-01T08:00:00.000000Z' FILL(LINEAR) ORDER BY ts, k",
             };
             for (String sql : keyedOneThreadQueries) {
-                final String legacySql = sql.replace("/*+ parallel(1) */ ", "");
+                final String parallelSql = sql.replace("/*+ parallel(1) */ ", "");
                 context.getBindVariableService().clear();
                 context.getBindVariableService().setLong(0, 600);
-                final String plan = rows(compiler, context, QueryEngine.BATCH, "EXPLAIN " + sql);
+                final String plan = rows(compiler, context, "EXPLAIN " + sql);
                 Assert.assertFalse("unexpected Gather in 1T keyed plan:\n" + plan, plan.contains("Gather"));
                 Assert.assertEquals("expected single box in 1T keyed plan:\n" + plan, 3, countSeparatorLines(plan));
                 assertOperationWorkers(plan, "Fill", 1);
@@ -833,11 +967,23 @@ public class BatchFillParallelTest extends AbstractCairoTest {
                     // Changing binds (including 0 = empty input!) + toTop() + 0 fiber launches!
                     for (long bound : new long[]{600, 0, 50, 600}) {
                         context.getBindVariableService().setLong(0, bound);
-                        final String expected = rows(compiler, context, QueryEngine.LEGACY, legacySql);
+                        final String expected = rows(compiler, context, parallelSql);
                         final long launches = runtime.getLaunchCount(LaunchResult.LAUNCHED);
                         context.setQueryEngine(QueryEngine.BATCH);
                         try (RecordCursor cursor = factory.getCursor(context)) {
-                            TestUtils.assertEquals(sql + " bound=" + bound, expected, drain(cursor, factory));
+                            final String actual = drain(cursor, factory);
+                            TestUtils.assertEquals(sql + " bound=" + bound, expected, actual);
+                            if (bound == 0) {
+                                if (sql.contains("FROM '2024")) {
+                                    Assert.assertEquals("ts\tk\tsv\tad\n", actual);
+                                } else {
+                                    Assert.assertEquals("ts\tk\tsv\tlw\n", actual);
+                                }
+                            } else if (bound == 50 && !sql.contains("FROM '2024")) {
+                                final String[] lines = actual.split("\n", -1);
+                                Assert.assertEquals("2024-01-01T00:00:00.000000Z\tk0\tnull\t", lines[1]);
+                                Assert.assertEquals("2024-01-01T00:00:00.000000Z\tk1\t1\tw_1", lines[2]);
+                            }
                             cursor.toTop();
                             TestUtils.assertEquals(sql + " toTop bound=" + bound, expected, drain(cursor, factory));
                         }
@@ -895,7 +1041,7 @@ public class BatchFillParallelTest extends AbstractCairoTest {
 
                     // Clean recovery after cancel + OOM.
                     context.getBindVariableService().setLong(0, 600);
-                    final String expAfter = rows(compiler, context, QueryEngine.LEGACY, legacySql);
+                    final String expAfter = rows(compiler, context, parallelSql);
                     context.setQueryEngine(QueryEngine.BATCH);
                     TestUtils.assertEquals("1T keyed FILL recovery", expAfter, rows(factory, context));
                 }
@@ -915,9 +1061,17 @@ public class BatchFillParallelTest extends AbstractCairoTest {
                         FILL(PREV)
                     )
                     """;
+            final String windowActual = rows(compiler, context, windowOverFillSql);
             TestUtils.assertEquals("WINDOW over parallel unkeyed FILL",
-                    rows(compiler, context, QueryEngine.LEGACY, windowOverFillSql),
-                    rows(compiler, context, QueryEngine.BATCH, windowOverFillSql));
+                    serialRows(engine, compiler, context, windowOverFillSql),
+                    windowActual);
+            final String[] winLines = windowActual.split("\n", -1);
+            // 600 rows every 40s -> 599 * 40 + 1 = 23_961 buckets.
+            Assert.assertEquals(23_961 + 2, winLines.length);
+            Assert.assertEquals("2024-01-01T00:00:40.000000Z\t1\t1.0\tnull", winLines[1]);
+            Assert.assertEquals("2024-01-01T00:00:41.000000Z\t1\t2.0\t1", winLines[2]);
+            Assert.assertEquals("2024-01-01T00:00:45.000000Z\t1\t6.0\t1", winLines[6]);
+            Assert.assertEquals("2024-01-01T00:01:20.000000Z\t2\t7.0\t1", winLines[41]);
         });
 
         // Part 3: WAL table with Parquet partition + ALTER TABLE ADD COLUMN after data exists on 4 workers!
@@ -971,10 +1125,20 @@ public class BatchFillParallelTest extends AbstractCairoTest {
                         "SELECT ts, k, sum(v), last(extra_s) FROM wal_pq SAMPLE BY 1m FILL(PREV, 'missing') ORDER BY ts, k",
                         "SELECT ts, k, sum(v), avg(extra_d) FROM wal_pq SAMPLE BY 1m FILL(LINEAR) ORDER BY ts, k",
                 };
-                for (String sql : walParquetQueries) {
+                for (int q = 0; q < walParquetQueries.length; q++) {
+                    final String sql = walParquetQueries[q];
+                    final String actual = rows(compiler, context, sql);
                     TestUtils.assertEquals("WAL+Parquet+ALTER " + sql,
-                            rows(compiler, context, QueryEngine.LEGACY, sql),
-                            rows(compiler, context, QueryEngine.BATCH, sql));
+                            serialRows(engine, compiler, context, sql),
+                            actual);
+                    if (q == 0) {
+                        final String[] lines = actual.split("\n", -1);
+                        // Day 1 starts 2024-01-01T00:00:40Z (v=10, d=1.5, extra_d=null, extra_s=null)
+                        // Day 2 ends 2024-01-02T05:33:20Z (v=10000, d=1500.0, extra_d=125.0, extra_s='added_500')
+                        Assert.assertEquals("2024-01-01T00:00:40.000000Z\t10\t1.5\tnull\t", lines[1]);
+                        Assert.assertEquals("2024-01-01T00:00:50.000000Z\t10\t1.875\tnull\tmissing", lines[2]);
+                        Assert.assertEquals("2024-01-02T05:33:20.000000Z\t10000\t1500.0\t125.0\tadded_500", lines[lines.length - 2]);
+                    }
                 }
             }, walConfig, LOG);
         });
@@ -1047,17 +1211,168 @@ public class BatchFillParallelTest extends AbstractCairoTest {
         }
     }
 
-    private static String rows(SqlCompiler compiler, SqlExecutionContext context, QueryEngine engine, String sql) throws SqlException {
-        context.setQueryEngine(engine);
+    private static String rows(SqlCompiler compiler, SqlExecutionContext context, String sql) throws SqlException {
+        context.setQueryEngine(QueryEngine.BATCH);
         try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
             return rows(factory, context);
         }
     }
 
-    private String rows(QueryEngine queryEngine, String sql) throws SqlException {
-        try (SqlCompiler compiler = engine.getSqlCompiler()) {
-            return rows(compiler, sqlExecutionContext, queryEngine, sql);
+    private static String serialRows(CairoEngine db, SqlCompiler compiler, SqlExecutionContext context, String sql) throws SqlException {
+        try (SqlExecutionContextImpl serialCtx = new SqlExecutionContextImpl(db, 0)) {
+            serialCtx.with(context.getSecurityContext(), context.getBindVariableService(), null, -1, null);
+            serialCtx.setQueryEngine(QueryEngine.BATCH);
+            try (RecordCursorFactory factory = compiler.compile(sql, serialCtx).getRecordCursorFactory()) {
+                return rows(factory, serialCtx);
+            }
         }
+    }
+
+    private String rows(String sql) throws SqlException {
+        try (SqlCompiler compiler = engine.getSqlCompiler()) {
+            return rows(compiler, sqlExecutionContext, sql);
+        }
+    }
+
+    private static String expectedLimitTableSlice(int startBucket, int endBucketExclusive, String mode) {
+        final StringSink sink = new StringSink();
+        sink.put("ts\tsum\tavg\n");
+        final long baseUs = 1_704_067_200_000_000L + 40_000_000L; // 2024-01-01T00:00:40Z
+        for (int b = startBucket; b < endBucketExclusive; b++) {
+            final long ts = baseUs + b * 1_000_000L;
+            MicrosFormatUtils.appendDateTimeUSec(sink, ts);
+            final int x = b / 40 + 1;
+            final int rem = b % 40;
+            if (rem == 0) {
+                sink.put('\t').put(x * 3L).put('\t').put(x * 0.5).put('\n');
+            } else {
+                switch (mode) {
+                    case "PREV" -> sink.put('\t').put(x * 3L).put('\t').put(x * 0.5).put('\n');
+                    case "LINEAR" -> {
+                        final long sumVal = (long) (x * 3L + (3.0 / 40.0) * rem);
+                        final double avgVal = x * 0.5 + (0.5 / 40.0) * rem;
+                        sink.put('\t').put(sumVal).put('\t').put(avgVal).put('\n');
+                    }
+                    case "NULL" -> sink.put("\tnull\tnull\n");
+                    case "CONST" -> sink.put("\t99\t1.5\n");
+                    default -> throw new AssertionError(mode);
+                }
+            }
+        }
+        return sink.toString();
+    }
+
+    private static String expectedSmallT(boolean includeExtra) {
+        final StringSink sink = new StringSink();
+        sink.put("ts\tsum\tavg\n");
+        final long baseUs = 1_704_067_200_000_000L + 50_000_000L; // 2024-01-01T00:00:50Z
+        final int buckets = includeExtra ? 35_951 : 451;
+        for (int b = 0; b < buckets; b++) {
+            MicrosFormatUtils.appendDateTimeUSec(sink, baseUs + b * 1_000_000L);
+            if (b <= 450) {
+                final int x = b / 50 + 1;
+                final int rem = b % 50;
+                final long sumVal = x * 5L;
+                final double avgVal = rem == 0
+                        ? x * 0.25
+                        : ((x * 0.25) * (50 - rem) + ((x + 1) * 0.25) * rem) / 50.0;
+                sink.put('\t').put(sumVal).put('\t').put(avgVal).put('\n');
+            }
+        }
+        return sink.toString();
+    }
+
+    private static void verifyDstHourFill(String actual) {
+        final String[] lines = actual.split("\n", -1);
+        // 2024-03-30T22:00Z -> 2024-10-27T05:00Z: 210 days (1+30+31+30+31+31+30+26) * 24h + 7h + 1 = 5_048 buckets.
+        Assert.assertEquals(5_048 + 2, lines.length);
+        // Spring-forward: 6 UTC hours between 2024-03-30T22:00Z (10, 1.0) and 2024-03-31T04:00Z (70, 7.0).
+        Assert.assertEquals("2024-03-30T22:00:00.000000Z\t10\t1.0", lines[1]);
+        Assert.assertEquals("2024-03-30T23:00:00.000000Z\t10\t2.0", lines[2]);
+        Assert.assertEquals("2024-03-31T00:00:00.000000Z\t10\t3.0", lines[3]);
+        Assert.assertEquals("2024-03-31T01:00:00.000000Z\t10\t4.0", lines[4]);
+        Assert.assertEquals("2024-03-31T02:00:00.000000Z\t10\t5.0", lines[5]);
+        Assert.assertEquals("2024-03-31T03:00:00.000000Z\t10\t6.0", lines[6]);
+        Assert.assertEquals("2024-03-31T04:00:00.000000Z\t70\t7.0", lines[7]);
+        // Fall-back: 7 UTC hours between 2024-10-26T22:00Z (20, 2.0) and 2024-10-27T05:00Z (90, 9.0).
+        Assert.assertEquals("2024-10-26T22:00:00.000000Z\t20\t2.0", lines[5_041]);
+        Assert.assertEquals("2024-10-27T00:00:00.000000Z\t20\t4.0", lines[5_043]);
+        Assert.assertEquals("2024-10-27T05:00:00.000000Z\t90\t9.0", lines[5_048]);
+    }
+
+    private static void verifyEmptyFill(String actual) {
+        final String[] lines = actual.split("\n", -1);
+        // SAMPLE BY FROM..TO on an empty table emits 0 rows (header + trailing empty line).
+        Assert.assertEquals(2, lines.length);
+    }
+
+    private static void verifyOneRowFill(String actual) {
+        final String[] lines = actual.split("\n", -1);
+        Assert.assertEquals(21_600 + 2, lines.length);
+        Assert.assertEquals("2024-01-01T00:00:00.000000Z\tnull\tnull\tone_const", lines[1]);
+        Assert.assertEquals("2024-01-01T02:59:59.000000Z\tnull\tnull\tone_const", lines[10_800]);
+        Assert.assertEquals("2024-01-01T03:00:00.000000Z\t42\t3.5\tonly", lines[10_801]);
+        // FILL(LINEAR) holds the last observed value on trailing buckets after the final observation.
+        Assert.assertEquals("2024-01-01T03:00:01.000000Z\t42\t3.5\tone_const", lines[10_802]);
+        Assert.assertEquals("2024-01-01T05:59:59.000000Z\t42\t3.5\tone_const", lines[21_600]);
+    }
+
+    private static void verifySmallTLarge(String actual) {
+        final String[] lines = actual.split("\n", -1);
+        // 00:00:50Z .. 10:00:00Z inclusive = 35_951 buckets.
+        Assert.assertEquals(35_951 + 2, lines.length);
+        Assert.assertEquals("2024-01-01T00:00:50.000000Z\t5\t0.25", lines[1]);
+        Assert.assertEquals("2024-01-01T00:08:20.000000Z\t50\t2.5", lines[451]);
+        Assert.assertEquals("2024-01-01T10:00:00.000000Z\t999\t99.5", lines[35_951]);
+    }
+
+    private static void verifyTConstFill(String actual) {
+        final String[] lines = actual.split("\n", -1);
+        Assert.assertEquals(39_961 + 2, lines.length);
+        Assert.assertEquals("2024-03-31T00:00:40.000000Z\t10\t1.25\tval_1", lines[1]);
+        Assert.assertEquals("2024-03-31T00:00:41.000000Z\t999\t1.25\tfallback", lines[2]);
+        Assert.assertEquals("2024-03-31T11:06:40.000000Z\t10000\t1250.0\tval_1000", lines[39_961]);
+    }
+
+    private static void verifyTLinearFill(String actual) {
+        final String[] lines = actual.split("\n", -1);
+        Assert.assertEquals(39_961 + 2, lines.length);
+        Assert.assertEquals("2024-03-31T00:00:40.000000Z\t10\t1.25", lines[1]);
+        // Halfway between x=1 (10, 1.25) and x=2 (20, 2.5) at +20s -> (15, 1.875).
+        Assert.assertEquals("2024-03-31T00:01:00.000000Z\t15\t1.875", lines[21]);
+        Assert.assertEquals("2024-03-31T00:01:20.000000Z\t20\t2.5", lines[41]);
+        Assert.assertEquals("2024-03-31T11:06:40.000000Z\t10000\t1250.0", lines[39_961]);
+    }
+
+    private static void verifyTNullFill(String actual) {
+        final String[] lines = actual.split("\n", -1);
+        Assert.assertEquals(39_961 + 2, lines.length);
+        Assert.assertEquals("2024-03-31T00:00:40.000000Z\t10\t1.25\tval_1", lines[1]);
+        Assert.assertEquals("2024-03-31T00:00:41.000000Z\tnull\tnull\t", lines[2]);
+        Assert.assertEquals("2024-03-31T00:01:20.000000Z\t20\t2.5\tval_2", lines[41]);
+        Assert.assertEquals("2024-03-31T11:06:40.000000Z\t10000\t1250.0\tval_1000", lines[39_961]);
+    }
+
+    private static void verifyTPrevFill(String actual) {
+        final String[] lines = actual.split("\n", -1);
+        Assert.assertEquals(39_961 + 2, lines.length);
+        Assert.assertEquals("2024-03-31T00:00:40.000000Z\t10\t1.25\tval_1", lines[1]);
+        Assert.assertEquals("2024-03-31T00:00:41.000000Z\t10\t1.25\tval_1", lines[2]);
+        Assert.assertEquals("2024-03-31T11:06:40.000000Z\t10000\t1250.0\tval_1000", lines[39_961]);
+    }
+
+    private static void verifyTinyExpandRows(String actual) {
+        final String[] lines = actual.split("\n", -1);
+        // Half-open [00:00:00, 12:00:00) -> 43_200 buckets.
+        Assert.assertEquals(43_200 + 2, lines.length);
+        Assert.assertEquals("2024-01-01T00:00:00.000000Z\tnull\tnull\tgap", lines[1]);
+        Assert.assertEquals("2024-01-01T00:58:19.000000Z\tnull\tnull\tgap", lines[3_500]);
+        Assert.assertEquals("2024-01-01T00:58:20.000000Z\t100\t2.5\trow_1", lines[3_501]);
+        // Halfway between row_1 (3500s, d=2.5) and row_2 (7000s, d=5.0) at 5250s -> d=3.75.
+        Assert.assertEquals("2024-01-01T01:27:30.000000Z\t100\t3.75\tgap", lines[5_251]);
+        Assert.assertEquals("2024-01-01T09:43:20.000000Z\t1000\t25.0\trow_10", lines[35_001]);
+        Assert.assertEquals("2024-01-01T09:43:21.000000Z\t1000\t25.0\tgap", lines[35_002]);
+        Assert.assertEquals("2024-01-01T11:59:59.000000Z\t1000\t25.0\tgap", lines[43_200]);
     }
 
     @FunctionalInterface

@@ -44,6 +44,7 @@ pub mod parquet_read;
 pub mod parquet_write;
 #[cfg(feature = "jni-exports")]
 pub mod qwp_zstd;
+pub mod spill;
 #[cfg(feature = "jni-exports")]
 mod wal_lock;
 

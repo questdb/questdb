@@ -43,8 +43,8 @@ import org.junit.Test;
 
 /**
  * The batch engine reads equal sub-queries of a query level once for each execution, wherever the statement states them
- * and whichever stages read them. The LEGACY engine, which runs each of them, is the reference of the rows. Each
- * sub-query of the tests reads one row of a table by {@code test_latched_counter()}, which counts the reads.
+ * and whichever stages read them. Each sub-query of the tests reads one row of a table by
+ * {@code test_latched_counter()}, which counts the reads.
  */
 public class SubqueryMergeTest extends AbstractCairoTest {
     private static final String LIMIT = "(SELECT y * 10 m FROM d WHERE y = 5 AND test_latched_counter())";
@@ -56,43 +56,66 @@ public class SubqueryMergeTest extends AbstractCairoTest {
     public void testDifferentSubqueriesStayApart() throws Exception {
         run((engine, compiler, context) -> {
             // another constant, another column, another type, another table and another order of the operands
-            assertReads(compiler, context, "SELECT count() FROM t WHERE x < " + LIMIT + " AND x > (SELECT y * 10 FROM d WHERE y = 1 AND test_latched_counter())", 2);
-            assertReads(compiler, context, "SELECT count() FROM t WHERE x < " + LIMIT + " AND x > (SELECT z FROM d WHERE y = 5 AND test_latched_counter())", 2);
-            assertReads(compiler, context, "SELECT count() FROM t WHERE x < " + LIMIT + " AND x > (SELECT (y * 10)::INT FROM d WHERE y = 5 AND test_latched_counter())", 2);
-            assertReads(compiler, context, "SELECT count() FROM t WHERE x < " + LIMIT + " AND x > (SELECT y * 10 FROM e WHERE y = 5 AND test_latched_counter())", 2);
+            assertReads(compiler, context, "SELECT count() FROM t WHERE x < " + LIMIT + " AND x > (SELECT y * 10 FROM d WHERE y = 1 AND test_latched_counter())", 2, "count\n39\n");
+            assertReads(compiler, context, "SELECT count() FROM t WHERE x < " + LIMIT + " AND x > (SELECT z FROM d WHERE y = 5 AND test_latched_counter())", 2, "count\n39\n");
+            assertReads(compiler, context, "SELECT count() FROM t WHERE x < " + LIMIT + " AND x > (SELECT (y * 10)::INT FROM d WHERE y = 5 AND test_latched_counter())", 2, "count\n0\n");
+            assertReads(compiler, context, "SELECT count() FROM t WHERE x < " + LIMIT + " AND x > (SELECT y * 10 FROM e WHERE y = 5 AND test_latched_counter())", 2, "count\n0\n");
             assertReads(compiler, context, "SELECT count() FROM t WHERE x < " + LIMIT + " AND x > (SELECT y - z FROM d WHERE y = 5 AND test_latched_counter())"
-                    + " AND x > (SELECT z - y FROM d WHERE y = 5 AND test_latched_counter())", 3);
+                    + " AND x > (SELECT z - y FROM d WHERE y = 5 AND test_latched_counter())", 3, "count\n44\n");
         });
     }
 
     @Test
     public void testEqualSubqueriesAreReadOnce() throws Exception {
         run((engine, compiler, context) -> {
-            final String[] queries = {
+            final StringSink expectedGt50 = new StringSink();
+            expectedGt50.put("x\tb\n");
+            for (int x = 51; x <= 100; x++) {
+                expectedGt50.put(x).put("\tfalse\n");
+            }
+            final StringSink expectedWindow = new StringSink();
+            expectedWindow.put("x\ts\n");
+            final long[] runningByKey = new long[5];
+            for (int x = 1; x < 50; x++) {
+                final int k = x % 5;
+                runningByKey[k] += x;
+                expectedWindow.put(x).put('\t').put((double) runningByKey[k]).put('\n');
+            }
+            final String[][] queries = {
                     // the conjuncts of one filter, by any comparison
-                    "SELECT count() FROM t WHERE x <= " + LIMIT + " AND x >= " + SAME_LIMIT,
-                    "SELECT count() FROM t WHERE x = " + LIMIT + " OR x > " + SAME_LIMIT + " OR " + LIMIT + " < x",
-                    "DECLARE @m := " + LIMIT + " SELECT count() FROM t WHERE x <= @m AND x >= @m",
-                    "WITH l AS " + LIMIT + " SELECT count() FROM t WHERE x <= (SELECT m FROM l) AND x >= (SELECT * FROM l)",
+                    {"SELECT count() FROM t WHERE x <= " + LIMIT + " AND x >= " + SAME_LIMIT, "count\n1\n"},
+                    {"SELECT count() FROM t WHERE x = " + LIMIT + " OR x > " + SAME_LIMIT + " OR " + LIMIT + " < x", "count\n51\n"},
+                    {"DECLARE @m := " + LIMIT + " SELECT count() FROM t WHERE x <= @m AND x >= @m", "count\n1\n"},
+                    {"WITH l AS " + LIMIT + " SELECT count() FROM t WHERE x <= (SELECT m FROM l) AND x >= (SELECT * FROM l)", "count\n1\n"},
                     // a filter and the projection above it, a sort key and an aggregate
-                    "SELECT x, x = " + SAME_LIMIT + " b FROM t WHERE x > " + LIMIT + " ORDER BY x",
-                    "SELECT x FROM t WHERE x > " + LIMIT + " ORDER BY x < " + SAME_LIMIT + ", x LIMIT 3",
-                    "SELECT k, sum(CASE WHEN x < " + LIMIT + " THEN x END) a, count(CASE WHEN x >= " + SAME_LIMIT + " THEN x END) b "
-                            + "FROM t WHERE x <> " + LIMIT + " GROUP BY k ORDER BY k",
+                    {"SELECT x, x = " + SAME_LIMIT + " b FROM t WHERE x > " + LIMIT + " ORDER BY x", expectedGt50.toString()},
+                    {"SELECT x FROM t WHERE x > " + LIMIT + " ORDER BY x < " + SAME_LIMIT + ", x LIMIT 3", "x\n51\n52\n53\n"},
+                    {
+                            "SELECT k, sum(CASE WHEN x < " + LIMIT + " THEN x END) a, count(CASE WHEN x >= " + SAME_LIMIT + " THEN x END) b "
+                                    + "FROM t WHERE x <> " + LIMIT + " GROUP BY k ORDER BY k",
+                            """
+                                    k\ta\tb
+                                    k0\t225\t10
+                                    k1\t235\t10
+                                    k2\t245\t10
+                                    k3\t255\t10
+                                    k4\t265\t10
+                                    """
+                    },
                     // both sides of a join, its condition and the filter above it
-                    "SELECT count(), sum(a.x) FROM (SELECT * FROM t WHERE x < " + LIMIT + ") a JOIN (SELECT * FROM u WHERE x < " + SAME_LIMIT + ") b ON a.x = b.x",
-                    "SELECT count(), sum(b.x) FROM (SELECT * FROM t WHERE x > " + LIMIT + ") a LEFT JOIN u b ON a.x = b.x WHERE b.x IS NULL OR b.x > " + SAME_LIMIT,
+                    {"SELECT count(), sum(a.x) FROM (SELECT * FROM t WHERE x < " + LIMIT + ") a JOIN (SELECT * FROM u WHERE x < " + SAME_LIMIT + ") b ON a.x = b.x", "count\tsum\n49\t1225\n"},
+                    {"SELECT count(), sum(b.x) FROM (SELECT * FROM t WHERE x > " + LIMIT + ") a LEFT JOIN u b ON a.x = b.x WHERE b.x IS NULL OR b.x > " + SAME_LIMIT, "count\tsum\n50\t1965\n"},
                     // the branches of a set operation
-                    "SELECT x FROM (SELECT x FROM t WHERE x = " + LIMIT + " UNION ALL SELECT x FROM u WHERE x = " + SAME_LIMIT + ") ORDER BY x",
+                    {"SELECT x FROM (SELECT x FROM t WHERE x = " + LIMIT + " UNION ALL SELECT x FROM u WHERE x = " + SAME_LIMIT + ") ORDER BY x", "x\n50\n50\n"},
                     // the argument of a window function
-                    "SELECT x, sum(CASE WHEN x < " + LIMIT + " THEN x ELSE 0 END) OVER (PARTITION BY k ORDER BY x) s FROM t WHERE x < " + SAME_LIMIT + " ORDER BY x",
+                    {"SELECT x, sum(CASE WHEN x < " + LIMIT + " THEN x ELSE 0 END) OVER (PARTITION BY k ORDER BY x) s FROM t WHERE x < " + SAME_LIMIT + " ORDER BY x", expectedWindow.toString()},
             };
-            for (String sql : queries) {
-                assertReads(compiler, context, sql, 1);
+            for (String[] query : queries) {
+                assertReads(compiler, context, query[0], 1, query[1]);
             }
             // two rows of a list, which one read returns
-            assertReads(compiler, context, "SELECT count() FROM t WHERE k IN " + TEXTS + " AND (x < 50 OR k IN " + TEXTS + ")", 2);
-            assertReads(compiler, context, "SELECT count() FROM (SELECT * FROM t WHERE k IN " + TEXTS + ") a JOIN (SELECT * FROM u WHERE k IN " + TEXTS + ") b ON a.x = b.x", 2);
+            assertReads(compiler, context, "SELECT count() FROM t WHERE k IN " + TEXTS + " AND (x < 50 OR k IN " + TEXTS + ")", 2, "count\n40\n");
+            assertReads(compiler, context, "SELECT count() FROM (SELECT * FROM t WHERE k IN " + TEXTS + ") a JOIN (SELECT * FROM u WHERE k IN " + TEXTS + ") b ON a.x = b.x", 2, "count\n32\n");
         });
     }
 
@@ -129,8 +152,16 @@ public class SubqueryMergeTest extends AbstractCairoTest {
             };
             for (String[] group : groups) {
                 for (int i = 0; i < group.length; i++) {
+                    final int vi = group[i].contains("sum(i)") ? 2 : 5;
                     for (int j = 0; j <= i; j++) {
-                        assertReads(compiler, context, "SELECT count() FROM t WHERE x < (" + group[i] + ") OR x > (" + group[j] + ")", i == j ? 1 : 2);
+                        final int vj = group[j].contains("sum(i)") ? 2 : 5;
+                        int expectedCount = 0;
+                        for (int x = 1; x <= 100; x++) {
+                            if (x < vi || x > vj) {
+                                expectedCount++;
+                            }
+                        }
+                        assertReads(compiler, context, "SELECT count() FROM t WHERE x < (" + group[i] + ") OR x > (" + group[j] + ")", i == j ? 1 : 2, "count\n" + expectedCount + "\n");
                     }
                 }
             }
@@ -143,15 +174,27 @@ public class SubqueryMergeTest extends AbstractCairoTest {
             engine.execute("CREATE TABLE r AS (SELECT x, (x * 600_000_000)::TIMESTAMP ts FROM long_sequence(500)) TIMESTAMP(ts) PARTITION BY DAY", context);
             final String lo = "(SELECT (y * 6_000_000_000)::TIMESTAMP FROM d WHERE y = 5 AND test_latched_counter())";
             final String hi = "(SELECT (y * 6_000_000_000)::TIMESTAMP + 3_600_000_000L FROM d WHERE y = 9 AND test_latched_counter())";
+            // lo = 1970-01-01T08:20:00 (x=50), hi = 1970-01-01T16:00:00 (x=96); rows are every 10 minutes
+            final String expectedGrid = """
+                    ts\tcount
+                    1970-01-01T08:20:00.000000Z\t6
+                    1970-01-01T09:20:00.000000Z\t6
+                    1970-01-01T10:20:00.000000Z\t6
+                    1970-01-01T11:20:00.000000Z\t6
+                    1970-01-01T12:20:00.000000Z\t6
+                    1970-01-01T13:20:00.000000Z\t6
+                    1970-01-01T14:20:00.000000Z\t6
+                    1970-01-01T15:20:00.000000Z\t4
+                    """;
             // the intervals of a scan, the filter that stays above it, and the scan of another table
-            assertReads(compiler, context, "SELECT count(), min(ts) FROM r WHERE ts >= " + lo, 1);
-            assertReads(compiler, context, "SELECT count(), min(ts) FROM r WHERE ts >= " + lo + " AND ts <= " + hi, 2);
-            assertReads(compiler, context, "SELECT count(), min(ts) FROM r WHERE ts >= " + lo + " AND (x % 2 = 0 OR ts > " + lo + ")", 1);
-            assertReads(compiler, context, "SELECT count() FROM (SELECT * FROM r WHERE ts > " + lo + ") a JOIN (SELECT * FROM r WHERE ts > " + lo + ") b ON a.x = b.x + 1", 1);
+            assertReads(compiler, context, "SELECT count(), min(ts) FROM r WHERE ts >= " + lo, 1, "count\tmin\n451\t1970-01-01T08:20:00.000000Z\n");
+            assertReads(compiler, context, "SELECT count(), min(ts) FROM r WHERE ts >= " + lo + " AND ts <= " + hi, 2, "count\tmin\n47\t1970-01-01T08:20:00.000000Z\n");
+            assertReads(compiler, context, "SELECT count(), min(ts) FROM r WHERE ts >= " + lo + " AND (x % 2 = 0 OR ts > " + lo + ")", 1, "count\tmin\n451\t1970-01-01T08:20:00.000000Z\n");
+            assertReads(compiler, context, "SELECT count() FROM (SELECT * FROM r WHERE ts > " + lo + ") a JOIN (SELECT * FROM r WHERE ts > " + lo + ") b ON a.x = b.x + 1", 1, "count\n449\n");
             // the grid of a SAMPLE BY and of its FILL
-            assertReads(compiler, context, "SELECT ts, count() FROM r SAMPLE BY 1h FROM " + lo + " TO " + hi, 2);
-            assertReads(compiler, context, "SELECT ts, count() FROM r SAMPLE BY 1h FROM " + lo + " TO " + hi + " FILL(NULL)", 2);
-            assertReads(compiler, context, "SELECT ts, count() FROM r WHERE ts >= " + lo + " AND ts < " + hi + " SAMPLE BY 1h FROM " + lo + " TO " + hi + " FILL(0)", 2);
+            assertReads(compiler, context, "SELECT ts, count() FROM r SAMPLE BY 1h FROM " + lo + " TO " + hi, 2, expectedGrid);
+            assertReads(compiler, context, "SELECT ts, count() FROM r SAMPLE BY 1h FROM " + lo + " TO " + hi + " FILL(NULL)", 2, expectedGrid);
+            assertReads(compiler, context, "SELECT ts, count() FROM r WHERE ts >= " + lo + " AND ts < " + hi + " SAMPLE BY 1h FROM " + lo + " TO " + hi + " FILL(0)", 2, expectedGrid);
         });
     }
 
@@ -198,12 +241,10 @@ public class SubqueryMergeTest extends AbstractCairoTest {
     }
 
     /**
-     * Asserts that each execution on BATCH reads {@code reads} rows by {@code test_latched_counter()} and returns the
-     * rows of LEGACY.
+     * Asserts that each execution on BATCH reads {@code reads} rows by {@code test_latched_counter()} and returns
+     * {@code expected}.
      */
-    private static void assertReads(SqlCompiler compiler, SqlExecutionContext context, String sql, int reads) throws Exception {
-        final StringSink expected = new StringSink();
-        withQueryEngine(QueryEngine.LEGACY, context, () -> TestUtils.printSql(compiler, context, sql, expected));
+    private static void assertReads(SqlCompiler compiler, SqlExecutionContext context, String sql, int reads, String expected) throws Exception {
         final StringSink actual = new StringSink();
         final QueryEngine previousEngine = context.getQueryEngine();
         context.setQueryEngine(QueryEngine.BATCH);

@@ -25,8 +25,9 @@
 package io.questdb.test.griffin;
 
 import io.questdb.cairo.CairoEngine;
+import io.questdb.cairo.CursorPrinter;
+import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
-import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.TextPlanSink;
@@ -50,18 +51,17 @@ final class PlanShape {
     }
 
     static void assertSameRows(CairoEngine engine, SqlExecutionContext context, String sql) throws Exception {
-        final QueryEngine previous = context.getQueryEngine();
-        final StringSink expected = new StringSink();
-        final StringSink actual = new StringSink();
-        try {
-            context.setQueryEngine(QueryEngine.LEGACY);
-            TestUtils.printSql(engine, context, sql, expected);
-            context.setQueryEngine(QueryEngine.BATCH);
-            TestUtils.printSql(engine, context, sql, actual);
-            TestUtils.assertEquals(sql, expected, actual);
-        } finally {
-            context.setQueryEngine(previous);
+        final StringSink firstPass = new StringSink();
+        final StringSink secondPass = new StringSink();
+        try (
+                RecordCursorFactory factory = engine.select(sql, context);
+                RecordCursor cursor = factory.getCursor(context)
+        ) {
+            CursorPrinter.println(cursor, factory.getMetadata(), firstPass);
+            cursor.toTop();
+            CursorPrinter.println(cursor, factory.getMetadata(), secondPass);
         }
+        TestUtils.assertEquals(sql, firstPass, secondPass);
     }
 
     static <T extends LogicalPlan> void assertPlanned(CairoEngine engine, SqlExecutionContext context, String sql, Class<T> type, PlanAssertion<T> assertion) throws Exception {

@@ -26,7 +26,7 @@ use crate::parquet_read::decoders::{
 };
 use crate::parquet_read::decompress::{
     lz4_decompress_page, lz4_decompress_partial, record_partial_decompress, snappy_decompress_page,
-    snappy_decompress_partial, zstd_decompress_page, zstd_decompress_partial,
+    snappy_decompress_partial, zstd_decompress_page, ZstdPartialStream,
 };
 use crate::parquet_read::page::{
     split_buffer, DataPage, DictPage, LevelPosition, StoredPage, ValuePosition,
@@ -4494,6 +4494,59 @@ pub(super) fn decompress_stored_aux_only<'a>(
         ));
     }
     let mut target = initial_est.min(expected_values);
+    if page.compression == Compression::Zstd {
+        let mut zstd_stream = ZstdPartialStream::new(
+            levels,
+            compressed_values,
+            page.uncompressed_size,
+            decompress_buffer,
+            zstd_dctx,
+        )?;
+        loop {
+            let escalating_full = target >= full_threshold;
+            let step_target = if escalating_full {
+                expected_values
+            } else {
+                target
+            };
+            let total_len = zstd_stream.decompress_to(step_target, decompress_buffer)?;
+            if escalating_full {
+                return Ok((
+                    DataPage {
+                        buffer: &decompress_buffer[..total_len],
+                        ..page.page
+                    },
+                    page.uncompressed_size,
+                ));
+            }
+            let prefix = &decompress_buffer[..total_len];
+            match check_delta_length_prefix(
+                page.page.header,
+                page.page.descriptor,
+                prefix,
+                expected_values,
+                num_values,
+                levels_size,
+            ) {
+                DeltaLengthPrefixStatus::Complete => {
+                    let values_decompressed = total_len - levels_size;
+                    let skipped = expected_values.saturating_sub(values_decompressed);
+                    record_partial_decompress(values_decompressed, skipped);
+                    return Ok((
+                        DataPage {
+                            buffer: &decompress_buffer[..total_len],
+                            ..page.page
+                        },
+                        page.uncompressed_size,
+                    ));
+                }
+                DeltaLengthPrefixStatus::NeedAtLeast(min_needed) => {
+                    let doubled = target.saturating_mul(2);
+                    target = doubled.max(min_needed).min(expected_values);
+                }
+            }
+        }
+    }
     loop {
         if target >= full_threshold {
             decompress_page(
@@ -4516,14 +4569,6 @@ pub(super) fn decompress_stored_aux_only<'a>(
                 page.uncompressed_size,
                 target,
                 decompress_buffer,
-            )?,
-            Compression::Zstd => zstd_decompress_partial(
-                levels,
-                compressed_values,
-                page.uncompressed_size,
-                target,
-                decompress_buffer,
-                zstd_dctx,
             )?,
             Compression::Snappy => snappy_decompress_partial(
                 levels,

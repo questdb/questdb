@@ -56,7 +56,7 @@ public class DefaultTestCairoConfiguration extends DefaultCairoConfiguration {
 
     @Override
     public ScanReadMode getBatchReadMode() {
-        return TestExecutionMode.observeTestReadMode();
+        return Overrides.getTestBatchReadMode();
     }
 
     /**
@@ -134,10 +134,5 @@ public class DefaultTestCairoConfiguration extends DefaultCairoConfiguration {
     @Override
     public boolean mangleTableDirNames() {
         return true;
-    }
-
-    @Override
-    public ScanReadMode resolveBatchReadMode() {
-        return TestExecutionMode.drawQueryReadMode();
     }
 }

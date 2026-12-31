@@ -55,15 +55,19 @@ import org.junit.Assert;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * DISTINCT over a SYMBOL column with a posting index, which reads the keys of the index and no row. The rows come from
- * legacy over a copy of the table without an index, and those of a LIMIT from legacy over the index, as one driver puts
- * the keys out in the same order: that of the dictionary, with NULL last. Several drivers put them out in any order.
+ * DISTINCT over a SYMBOL column with a posting index, which reads the keys of the index and no row. Expected keys come
+ * from an independent Java reference model (plus a plain non-indexed copy of the table on the batch engine): one driver
+ * puts the keys out in dictionary order with NULL last, while several drivers put them out in any order.
  */
 public class IndexKeysInputTest extends AbstractCairoTest {
     // the keys that the index of the first partition has with its delta, or null where no partition has one
@@ -176,10 +180,8 @@ public class IndexKeysInputTest extends AbstractCairoTest {
             unsetSymbolNullFlag("t", "s");
             final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
             try {
-                for (QueryEngine queryEngine : new QueryEngine[]{QueryEngine.LEGACY, QueryEngine.BATCH}) {
-                    sqlExecutionContext.setQueryEngine(queryEngine);
-                    assertRows("s\nk1\nk2\nk3\nk4\nk0\n\n", "SELECT DISTINCT s FROM t");
-                }
+                sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+                assertRows("s\nk1\nk2\nk3\nk4\nk0\n\n", "SELECT DISTINCT s FROM t");
             } finally {
                 sqlExecutionContext.setQueryEngine(previousEngine);
             }
@@ -187,9 +189,9 @@ public class IndexKeysInputTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testParallelReadMatchesLegacy() throws Exception {
+    public void testParallelRead() throws Exception {
         final TestWorkerPool pool = new TestWorkerPool("index-keys", 4, Metrics.DISABLED, WorkerPoolMode.FIBER_HOST);
-        assertMemoryLeak(() -> TestUtils.execute(pool, (engine, compiler, context) -> assertMatchesLegacy(compiler, context, false), configuration, LOG));
+        assertMemoryLeak(() -> TestUtils.execute(pool, (engine, compiler, context) -> assertAllShapes(compiler, context, false), configuration, LOG));
     }
 
     @Test
@@ -219,10 +221,10 @@ public class IndexKeysInputTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testSerialReadMatchesLegacy() throws Exception {
+    public void testSerialRead() throws Exception {
         assertMemoryLeak(() -> {
             try (SqlCompiler compiler = engine.getSqlCompiler()) {
-                assertMatchesLegacy(compiler, sqlExecutionContext, true);
+                assertAllShapes(compiler, sqlExecutionContext, true);
             }
         });
     }
@@ -252,17 +254,16 @@ public class IndexKeysInputTest extends AbstractCairoTest {
     }
 
     /**
-     * Expects from {@code keys} under {@code limit} as many of the keys as from legacy, each once: several drivers put the
-     * keys out in any order, so the LIMIT may take any of them.
+     * Expects from {@code keys} under {@code limit} exactly {@code expectedCount} distinct keys from {@code allExpected}:
+     * several drivers put the keys out in any order, so the LIMIT may take any of them.
      */
-    private static void assertAnyKeys(String keys, String limit, SqlCompiler compiler, SqlExecutionContext context) throws SqlException {
-        final Set<String> untaken = new HashSet<>(readKeys(keys, compiler, context));
-        final int expected = readKeys(keys + limit, compiler, context).size();
+    private static void assertAnyKeys(String keys, String limit, List<String> allExpected, int expectedCount, SqlCompiler compiler, SqlExecutionContext context) throws SqlException {
+        final Set<String> untaken = new HashSet<>(allExpected);
         final QueryEngine previousEngine = context.getQueryEngine();
         context.setQueryEngine(QueryEngine.BATCH);
         try {
             final List<String> actual = readKeys(keys + limit, compiler, context);
-            Assert.assertEquals(keys + limit, expected, actual.size());
+            Assert.assertEquals(keys + limit, expectedCount, actual.size());
             for (String key : actual) {
                 Assert.assertTrue(keys + limit + ": " + key, untaken.remove(key));
             }
@@ -301,17 +302,15 @@ public class IndexKeysInputTest extends AbstractCairoTest {
             deltaKeys = new int[]{0, 1, 2, others + 5};
             final QueryEngine previousEngine = context.getQueryEngine();
             try {
-                for (QueryEngine queryEngine : new QueryEngine[]{QueryEngine.LEGACY, QueryEngine.BATCH}) {
-                    context.setQueryEngine(queryEngine);
-                    setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, queryEngine == QueryEngine.BATCH ? 8L << 20 : 0);
-                    for (String sql : new String[]{
-                            "SELECT DISTINCT s FROM d",
-                            "SELECT " + columns + " FROM (SELECT DISTINCT s FROM d) UNION ALL SELECT " + columns + " FROM e WHERE s = 'none'",
-                    }) {
-                        final StringSink actual = new StringSink();
-                        TestUtils.printSql(compiler, context, sql, actual);
-                        TestUtils.assertEquals(queryEngine + ": " + sql, expected, sortedFirstColumn(actual));
-                    }
+                context.setQueryEngine(QueryEngine.BATCH);
+                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 8L << 20);
+                for (String sql : new String[]{
+                        "SELECT DISTINCT s FROM d",
+                        "SELECT " + columns + " FROM (SELECT DISTINCT s FROM d) UNION ALL SELECT " + columns + " FROM e WHERE s = 'none'",
+                }) {
+                    final StringSink actual = new StringSink();
+                    TestUtils.printSql(compiler, context, sql, actual);
+                    TestUtils.assertEquals(sql, expected, sortedFirstColumn(actual));
                 }
             } finally {
                 context.setQueryEngine(previousEngine);
@@ -323,10 +322,10 @@ public class IndexKeysInputTest extends AbstractCairoTest {
         }
     }
 
-    private static void assertMatchesLegacy(SqlCompiler compiler, SqlExecutionContext context, boolean isSerial) throws SqlException {
+    private static void assertAllShapes(SqlCompiler compiler, SqlExecutionContext context, boolean isSerial) throws SqlException {
         // the keys, the rows and the rows of an hour: ranges of 256 keys or all at once, a few partitions or many, keys that
         // each partition has and keys that one has
-        for (Object[] shape : new Object[][]{
+        final Object[][] shapes = {
                 {"'k' || x % 5", 1_000, 10},
                 {"'k' || x % 1_000", 16_000, 200},
                 {"'k' || x % 256", 16_000, 200},
@@ -335,14 +334,18 @@ public class IndexKeysInputTest extends AbstractCairoTest {
                 {"CASE WHEN x > 39_990 THEN NULL ELSE 'k' || x / 3 END", 40_000, 400},
                 {"NULL", 1_000, 100},
                 {"'k'", 0, 1},
-        }) {
-            createTables(context, (String) shape[0], (int) shape[1], (int) shape[2]);
-            assertTableMatchesLegacy(compiler, context, isSerial);
+        };
+        for (int shapeIdx = 0; shapeIdx < shapes.length; shapeIdx++) {
+            final Object[] shape = shapes[shapeIdx];
+            final int rows = (int) shape[1];
+            final int hourRows = (int) shape[2];
+            createTables(context, (String) shape[0], rows, hourRows);
+            assertTableShapes(compiler, context, isSerial, shapeIdx, rows, hourRows);
             // the first half of the partitions, whose keys come behind those of the others
-            if ((int) shape[1] > 0) {
-                final long half = (int) shape[1] / 2 * (3_600_000_000L / (int) shape[2]);
+            if (rows > 0) {
+                final long half = rows / 2 * (3_600_000_000L / hourRows);
                 context.getCairoEngine().execute("ALTER TABLE t CONVERT PARTITION TO PARQUET WHERE ts < " + half, context);
-                assertTableMatchesLegacy(compiler, context, isSerial);
+                assertTableShapes(compiler, context, isSerial, shapeIdx, rows, hourRows);
             }
             context.getCairoEngine().execute("DROP TABLE t", context);
             context.getCairoEngine().execute("DROP TABLE plain", context);
@@ -375,25 +378,63 @@ public class IndexKeysInputTest extends AbstractCairoTest {
         TestUtils.assertEquals(sqlExecutionContext.getQueryEngine() + ": " + sql, expected, actual);
     }
 
-    private static void assertTableMatchesLegacy(SqlCompiler compiler, SqlExecutionContext context, boolean isSerial) throws SqlException {
+    private static void assertTableShapes(
+            SqlCompiler compiler,
+            SqlExecutionContext context,
+            boolean isSerial,
+            int shapeIdx,
+            int rows,
+            int hourRows
+    ) throws SqlException {
+        final String[] filters = {
+                "",
+                " WHERE ts IN '1970-01-01T02'",
+                " WHERE ts >= '1970-01-01T01:30' AND ts < '1970-01-03T07:10'",
+                " WHERE ts > '1980-01-01'",
+        };
+        final long[] filterLo = {
+                Long.MIN_VALUE,
+                2L * 3_600_000_000L,
+                (3600L + 30L * 60L) * 1_000_000L,
+                10L * 365L * 86_400_000_000L,
+        };
+        final long[] filterHi = {
+                Long.MAX_VALUE,
+                3L * 3_600_000_000L,
+                ((2L * 24L + 7L) * 3600L + 10L * 60L) * 1_000_000L,
+                Long.MAX_VALUE,
+        };
+        final String[] limits = {"", " LIMIT 5", " LIMIT 300, 310", " LIMIT -3"};
+
         for (String column : new String[]{"s", "late"}) {
-            for (String filter : new String[]{
-                    "",
-                    " WHERE ts IN '1970-01-01T02'",
-                    " WHERE ts >= '1970-01-01T01:30' AND ts < '1970-01-03T07:10'",
-                    " WHERE ts > '1980-01-01'",
-            }) {
+            final boolean isLate = column.equals("late");
+            for (int f = 0; f < filters.length; f++) {
+                final String filter = filters[f];
                 final String keys = "SELECT DISTINCT " + column + " FROM t" + filter;
+                final QueryEngine prev = context.getQueryEngine();
                 final StringSink plan = new StringSink();
                 context.setQueryEngine(QueryEngine.BATCH);
-                TestUtils.printSql(compiler, context, "EXPLAIN " + keys, plan);
+                try {
+                    TestUtils.printSql(compiler, context, "EXPLAIN " + keys, plan);
+                } finally {
+                    context.setQueryEngine(prev);
+                }
                 TestUtils.assertContains(plan, "Distinct Index Scan");
-                assertMatchesLegacy(keys + " ORDER BY 1", keys.replace("FROM t", "FROM plain") + " ORDER BY 1", compiler, context);
-                for (String limit : new String[]{"", " LIMIT 5", " LIMIT 300, 310", " LIMIT -3"}) {
+
+                final List<String> dictOrder = expectedDistinctKeys(shapeIdx, rows, hourRows, isLate, filterLo[f], filterHi[f]);
+                final List<String> sortedOrder = new ArrayList<>(dictOrder);
+                Collections.sort(sortedOrder);
+                final String expectedSorted = formatKeys(column, sortedOrder);
+                assertBatchTwice(keys + " ORDER BY 1", expectedSorted, compiler, context);
+                // Indexed scan must also match the non-indexed plain copy on the batch engine.
+                assertBatchTwice(keys.replace("FROM t", "FROM plain") + " ORDER BY 1", expectedSorted, compiler, context);
+
+                for (String limit : limits) {
+                    final List<String> sliced = sliceLimit(dictOrder, limit);
                     if (isSerial) {
-                        assertMatchesLegacy(keys + limit, keys + limit, compiler, context);
+                        assertBatchTwice(keys + limit, formatKeys(column, sliced), compiler, context);
                     } else {
-                        assertAnyKeys(keys, limit, compiler, context);
+                        assertAnyKeys(keys, limit, dictOrder, sliced.size(), compiler, context);
                     }
                 }
             }
@@ -401,13 +442,10 @@ public class IndexKeysInputTest extends AbstractCairoTest {
     }
 
     /**
-     * Expects the rows of {@code reference} on legacy from {@code sql} on the batch engine, from two executions.
+     * Expects {@code expected} from {@code sql} on the batch engine, across two executions of the same factory.
      */
-    private static void assertMatchesLegacy(String sql, String reference, SqlCompiler compiler, SqlExecutionContext context) throws SqlException {
+    private static void assertBatchTwice(String sql, String expected, SqlCompiler compiler, SqlExecutionContext context) throws SqlException {
         final QueryEngine previousEngine = context.getQueryEngine();
-        context.setQueryEngine(QueryEngine.LEGACY);
-        final StringSink expected = new StringSink();
-        TestUtils.printSql(compiler, context, reference, expected);
         context.setQueryEngine(QueryEngine.BATCH);
         try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
             for (int i = 0; i < 2; i++) {
@@ -420,6 +458,82 @@ public class IndexKeysInputTest extends AbstractCairoTest {
         } finally {
             context.setQueryEngine(previousEngine);
         }
+    }
+
+    private static String evalShapeKey(int shapeIdx, int x) {
+        return switch (shapeIdx) {
+            case 0 -> "k" + (x % 5);
+            case 1 -> "k" + (x % 1_000);
+            case 2 -> "k" + (x % 256);
+            case 3 -> x % 7 == 0 ? null : "k" + (x % 1_000);
+            case 4 -> "k" + x;
+            case 5 -> x > 39_990 ? null : "k" + (x / 3);
+            case 6 -> null;
+            case 7 -> "k";
+            default -> throw new IllegalArgumentException("shape=" + shapeIdx);
+        };
+    }
+
+    /**
+     * Computes distinct values for {@code column} under {@code [tsLo, tsHi)} in symbol dictionary order, with NULL
+     * (represented as empty string) last.
+     */
+    private static List<String> expectedDistinctKeys(int shapeIdx, int rows, int hourRows, boolean isLate, long tsLo, long tsHi) {
+        final int half = rows / 2;
+        final long step = 3_600_000_000L / hourRows;
+        final Map<String, Integer> dict = new LinkedHashMap<>();
+        final List<String> dictValues = new ArrayList<>();
+        for (int x = isLate ? half + 1 : 1; x <= rows; x++) {
+            final String val = evalShapeKey(shapeIdx, x);
+            if (val != null && !dict.containsKey(val)) {
+                dict.put(val, dictValues.size());
+                dictValues.add(val);
+            }
+        }
+        final boolean[] present = new boolean[dictValues.size()];
+        boolean hasNull = false;
+        for (int x = 1; x <= rows; x++) {
+            final long ts = (x - 1L) * step;
+            if (ts < tsLo || ts >= tsHi) {
+                continue;
+            }
+            final String val = (isLate && x <= half) ? null : evalShapeKey(shapeIdx, x);
+            if (val == null) {
+                hasNull = true;
+            } else {
+                present[dict.get(val)] = true;
+            }
+        }
+        final List<String> out = new ArrayList<>();
+        for (int i = 0; i < dictValues.size(); i++) {
+            if (present[i]) {
+                out.add(dictValues.get(i));
+            }
+        }
+        if (hasNull) {
+            out.add("");
+        }
+        return out;
+    }
+
+    private static String formatKeys(String column, List<String> keys) {
+        final StringBuilder sb = new StringBuilder();
+        sb.append(column).append('\n');
+        for (String key : keys) {
+            sb.append(key).append('\n');
+        }
+        return sb.toString();
+    }
+
+    private static List<String> sliceLimit(List<String> keys, String limit) {
+        final int n = keys.size();
+        return switch (limit) {
+            case "" -> keys;
+            case " LIMIT 5" -> keys.subList(0, Math.min(5, n));
+            case " LIMIT 300, 310" -> keys.subList(Math.min(300, n), Math.min(310, n));
+            case " LIMIT -3" -> keys.subList(Math.max(0, n - 3), n);
+            default -> throw new IllegalArgumentException("limit=" + limit);
+        };
     }
 
     private static void createTables(String key, int rows, int hourRows) throws SqlException {

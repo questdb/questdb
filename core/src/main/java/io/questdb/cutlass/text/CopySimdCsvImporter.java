@@ -68,6 +68,7 @@ import io.questdb.std.LongList;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
+import io.questdb.std.Os;
 import io.questdb.std.Unsafe;
 import io.questdb.std.datetime.CommonUtils;
 import io.questdb.std.datetime.DateFormat;
@@ -130,6 +131,7 @@ public final class CopySimdCsvImporter {
 
     private static volatile boolean isForceRustFileStreamForTesting = false;
     private static volatile boolean isSimdCopyEnabled = true;
+    private static volatile long ramSpillBudgetOverrideForTesting = -1L;
     private static volatile long spillBudgetOverrideForTesting = -1L;
 
     private CopySimdCsvImporter() {
@@ -152,6 +154,11 @@ public final class CopySimdCsvImporter {
     @TestOnly
     public static void setForceRustFileStreamForTesting(boolean isForce) {
         isForceRustFileStreamForTesting = isForce;
+    }
+
+    @TestOnly
+    public static void setRamSpillBudgetBytesForTesting(long bytes) {
+        ramSpillBudgetOverrideForTesting = bytes;
     }
 
     @TestOnly
@@ -267,14 +274,15 @@ public final class CopySimdCsvImporter {
             return false;
         }
 
-        // Determine bounded spill budget. If the RSS budget is too tight for even a single
-        // worker's working set, fall back cleanly to the legacy importer before allocating.
+        // Determine bounded spill budget and RAM-first compressed run pool budget. If RSS
+        // headroom is too tight for even a single worker's working set, fall back cleanly.
         final long spillBudgetBytes = resolveSpillBudgetBytes();
         if (spillBudgetBytes < 0) {
             LOG.info().$("SIMD partitioned COPY falling back to legacy importer [table=").$(tableToken)
                     .$(", reason=insufficient_rss_headroom]").$();
             return false;
         }
+        final long ramSpillBudgetBytes = resolveRamSpillBudgetBytes(spillBudgetBytes);
 
         final FilesFacade ff = importer.getFilesFacade();
         final Path inputFilePath = importer.getInputFilePath();
@@ -467,6 +475,7 @@ public final class CopySimdCsvImporter {
                         isSpillDirCreated ? spillDirSink.ptr() : 0L,
                         isSpillDirCreated ? spillDirSink.size() : 0,
                         isSpillDirCreated ? spillBudgetBytes : 0L,
+                        isSpillDirCreated ? ramSpillBudgetBytes : 0L,
                         circuitBreaker != null ? cancelFlagAddr : 0L
                 );
                 if (stageJobPtr != 0) {
@@ -862,6 +871,7 @@ public final class CopySimdCsvImporter {
                         configuration.isPartitionEncoderParquetStatisticsEnabled(),
                         configuration.isPartitionEncoderParquetRawArrayEncoding(),
                         configuration.getPartitionEncoderParquetRowGroupSize(),
+                        configuration.getPartitionEncoderParquetRowGroupMaxBytes(),
                         configuration.getPartitionEncoderParquetDataPageSize(),
                         configuration.getPartitionEncoderParquetVersion(),
                         configuration.getPartitionEncoderParquetBloomFilterFpp(),
@@ -1805,6 +1815,31 @@ public final class CopySimdCsvImporter {
                 Unsafe.free(bufAddr, cap, MemoryTag.NATIVE_PARALLEL_IMPORT);
             }
         }
+    }
+
+    private static long resolveRamSpillBudgetBytes(long rawSpillBudgetBytes) {
+        final long override = ramSpillBudgetOverrideForTesting;
+        if (override >= 0) {
+            return override;
+        }
+        // When a test explicitly sets a tiny raw spill budget to exercise disk spilling, keep
+        // RAM spill proportional (0 for tiny test budgets) so disk-spill tests remain deterministic.
+        if (spillBudgetOverrideForTesting > 0 && spillBudgetOverrideForTesting < 16L * 1024L * 1024L) {
+            return 0L;
+        }
+        final long rssLimit = Unsafe.getRssMemLimit();
+        if (rssLimit > 0) {
+            final long headroom = rssLimit - Unsafe.getRssMemUsed() - rawSpillBudgetBytes;
+            return headroom > 0 ? (headroom * 40L) / 100L : 0L;
+        }
+        final long totalPhys = Os.getMemorySizeFromMXBean();
+        if (totalPhys <= 0) {
+            return 0L;
+        }
+        final long jvmMax = Runtime.getRuntime().maxMemory();
+        final long jvmReserve = (jvmMax > 0 && jvmMax < totalPhys) ? jvmMax : 0L;
+        final long freeEstimate = totalPhys - jvmReserve - Unsafe.getRssMemUsed() - rawSpillBudgetBytes;
+        return freeEstimate > 0 ? (freeEstimate * 45L) / 100L : 0L;
     }
 
     private static long resolveSpillBudgetBytes() {

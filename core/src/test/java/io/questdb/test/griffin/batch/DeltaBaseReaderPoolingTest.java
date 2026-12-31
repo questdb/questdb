@@ -255,16 +255,22 @@ public class DeltaBaseReaderPoolingTest extends AbstractCairoTest {
 
                     // Sparse filter (<50% survivors) exercises Native selected->contiguous fallback (Day 1),
                     // Parquet filtered decode (Day 2), and Native selected compaction (Day 3) in both scan directions.
-                    for (String template : new String[]{
-                            "SELECT k, v FROM %s WHERE k % 11 = 0 ORDER BY k",
-                            "SELECT k, v FROM %s WHERE k % 13 = 1 ORDER BY ts DESC",
-                            "SELECT count(), sum(k), count(v) FROM %s"
-                    }) {
-                        final StringSink expected = new StringSink();
-                        final StringSink actual = new StringSink();
-                        withQueryEngine(QueryEngine.LEGACY, ctx, () -> TestUtils.printSql(compiler, ctx, template.replace("%s", refTable), expected));
-                        withQueryEngine(QueryEngine.BATCH, ctx, () -> TestUtils.printSql(compiler, ctx, template.replace("%s", table), actual));
-                        TestUtils.assertEquals(template, expected, actual);
+                    final String[][] checks = {
+                            {"SELECT k, v FROM %s WHERE k % 11 = 0 ORDER BY k", expectedMultiWindowMod11Asc()},
+                            {"SELECT k, v FROM %s WHERE k % 13 = 1 ORDER BY ts DESC", expectedMultiWindowMod13Desc()},
+                            {"SELECT count(), sum(k), count(v) FROM %s", "count\tsum\tcount1\n1200\t1440600\t1100\n"}
+                    };
+                    for (String[] check : checks) {
+                        final String template = check[0];
+                        final String expected = check[1];
+                        final StringSink actualRef = new StringSink();
+                        final StringSink actualDelta = new StringSink();
+                        withQueryEngine(QueryEngine.BATCH, ctx, () -> {
+                            TestUtils.printSql(compiler, ctx, template.replace("%s", refTable), actualRef);
+                            TestUtils.printSql(compiler, ctx, template.replace("%s", table), actualDelta);
+                        });
+                        TestUtils.assertEquals(template + " (ref)", expected, actualRef);
+                        TestUtils.assertEquals(template + " (delta)", expected, actualDelta);
                     }
                 }, wrappedCfg, LOG);
             } finally {
@@ -333,6 +339,51 @@ public class DeltaBaseReaderPoolingTest extends AbstractCairoTest {
             }
             harness.assertNoLeaks();
         });
+    }
+
+    private static void appendMultiWindowRow(StringSink sink, int k) {
+        sink.put(k).put('\t');
+        if (k > 100 && k <= 400) {
+            appendRpad(sink, "d1_" + (k - 100), 64, 'a');
+        } else if (k > 1_000 && k <= 1_400) {
+            appendRpad(sink, "d2_" + (k - 1_000), 64, 'b');
+        } else if (k > 2_000 && k <= 2_400) {
+            appendRpad(sink, "d3_" + (k - 2_000), 64, 'c');
+        }
+        sink.put('\n');
+    }
+
+    private static void appendRpad(StringSink sink, String prefix, int len, char pad) {
+        sink.put(prefix);
+        for (int i = prefix.length(); i < len; i++) {
+            sink.put(pad);
+        }
+    }
+
+    private static String expectedMultiWindowMod11Asc() {
+        final StringSink sink = new StringSink();
+        sink.put("k\tv\n");
+        for (int[] range : new int[][]{{1, 400}, {1_001, 1_400}, {2_001, 2_400}}) {
+            for (int k = range[0]; k <= range[1]; k++) {
+                if (k % 11 == 0) {
+                    appendMultiWindowRow(sink, k);
+                }
+            }
+        }
+        return sink.toString();
+    }
+
+    private static String expectedMultiWindowMod13Desc() {
+        final StringSink sink = new StringSink();
+        sink.put("k\tv\n");
+        for (int[] range : new int[][]{{2_400, 2_001}, {1_400, 1_001}, {400, 1}}) {
+            for (int k = range[0]; k >= range[1]; k--) {
+                if (k % 13 == 1) {
+                    appendMultiWindowRow(sink, k);
+                }
+            }
+        }
+        return sink.toString();
     }
 
     private static void markDeltaPartition(CairoEngine eng, String tableName, int partitionIndex, long partitionTs) {

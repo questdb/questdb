@@ -62,7 +62,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 /**
  * Exhaustive tests for direct designated-timestamp endpoint aggregates ({@code MIN/MAX/FIRST/LAST/COUNT})
  * over explicit-IO ({@code io} and {@code direct_io}) scans: verifies O(1) partition opens, tiny
- * {@code READ_BYTES}, zero mmaps, exact LEGACY parity across native/Parquet/mixed/interval/composite/empty
+ * {@code READ_BYTES}, zero mmaps, exact expected endpoints across native/Parquet/mixed/interval/composite/empty
  * shapes, and zero FD or native memory leaks under I/O failures, OOM, and cancellation.
  */
 @RunWith(Parameterized.class)
@@ -82,7 +82,7 @@ public class BatchExplicitIoTimestampEndpointsTest extends AbstractCairoTest {
     @Before
     public void setUp() {
         super.setUp();
-        sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+        sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
         setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, isDirect ? "direct_io" : "io");
         setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_WORKER_COUNT, 2);
     }
@@ -101,23 +101,29 @@ public class BatchExplicitIoTimestampEndpointsTest extends AbstractCairoTest {
             try {
                 // 1. Empty table
                 engine.execute("CREATE TABLE empty_t (ts TIMESTAMP, v LONG) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL", context);
-                assertMatchesLegacy(
+                assertBatchResult(
                         compiler,
                         context,
-                        "SELECT min(ts), max(ts), first(ts), last(ts), first_not_null(ts), last_not_null(ts), count(*), count(ts) FROM empty_t"
+                        "SELECT min(ts), max(ts), first(ts), last(ts), first_not_null(ts), last_not_null(ts), count(*), count(ts) FROM empty_t",
+                        "min\tmax\tfirst\tlast\tfirst_not_null\tlast_not_null\tcount\tcount1\n"
+                                + "\t\t\t\t\t\t0\t0\n"
                 );
-                assertMatchesLegacy(
+                assertBatchResult(
                         compiler,
                         context,
-                        "SELECT min(ts), max(ts), count(*) FROM empty_t WHERE ts BETWEEN '2024-01-01' AND '2024-01-05'"
+                        "SELECT min(ts), max(ts), count(*) FROM empty_t WHERE ts BETWEEN '2024-01-01' AND '2024-01-05'",
+                        "min\tmax\tcount\n"
+                                + "\t\t0\n"
                 );
 
                 // 2. Single-row table
                 engine.execute("INSERT INTO empty_t VALUES ('2024-06-15T12:34:56.789000Z', 1)", context);
-                final PlanAnalysis singleEv = assertMatchesLegacy(
+                final PlanAnalysis singleEv = assertBatchResult(
                         compiler,
                         context,
-                        "SELECT min(ts), max(ts), first(ts), last(ts), count(*), count(ts) FROM empty_t"
+                        "SELECT min(ts), max(ts), first(ts), last(ts), count(*), count(ts) FROM empty_t",
+                        "min\tmax\tfirst\tlast\tcount\tcount1\n"
+                                + "2024-06-15T12:34:56.789000Z\t2024-06-15T12:34:56.789000Z\t2024-06-15T12:34:56.789000Z\t2024-06-15T12:34:56.789000Z\t1\t1\n"
                 );
                 final long maxSingleRead = isDirect ? Files.DIRECT_IO_ALIGNMENT : Long.BYTES;
                 Assert.assertTrue(
@@ -133,10 +139,12 @@ public class BatchExplicitIoTimestampEndpointsTest extends AbstractCairoTest {
                                 + ") TIMESTAMP(ts) PARTITION BY NONE BYPASS WAL",
                         context
                 );
-                final PlanAnalysis unpartEv = assertMatchesLegacy(
+                final PlanAnalysis unpartEv = assertBatchResult(
                         compiler,
                         context,
-                        "SELECT min(ts), max(ts), first(ts), last(ts), count(*) FROM unpart_t"
+                        "SELECT min(ts), max(ts), first(ts), last(ts), count(*) FROM unpart_t",
+                        "min\tmax\tfirst\tlast\tcount\n"
+                                + "2024-01-01T00:00:00.000000Z\t2024-01-01T13:53:19.000000Z\t2024-01-01T00:00:00.000000Z\t2024-01-01T13:53:19.000000Z\t50000\n"
                 );
                 final long maxUnpartRead = isDirect ? 2L * Files.DIRECT_IO_ALIGNMENT : 2L * Long.BYTES;
                 Assert.assertTrue(
@@ -144,13 +152,15 @@ public class BatchExplicitIoTimestampEndpointsTest extends AbstractCairoTest {
                         unpartEv.getMetric(PlanAnalysis.Metric.READ_BYTES) > 0
                                 && unpartEv.getMetric(PlanAnalysis.Metric.READ_BYTES) <= maxUnpartRead
                 );
-                assertMatchesLegacy(
+                assertBatchResult(
                         compiler,
                         context,
-                        "SELECT min(ts), max(ts), count(*) FROM unpart_t WHERE ts BETWEEN '2024-01-01T00:05:00' AND '2024-01-01T00:10:00'"
+                        "SELECT min(ts), max(ts), count(*) FROM unpart_t WHERE ts BETWEEN '2024-01-01T00:05:00' AND '2024-01-01T00:10:00'",
+                        "min\tmax\tcount\n"
+                                + "2024-01-01T00:05:00.000000Z\t2024-01-01T00:10:00.000000Z\t301\n"
                 );
 
-                // 4. Composite partition via O3 split (falls back cleanly and matches LEGACY)
+                // 4. Composite partition via O3 split (falls back cleanly and returns exact endpoints)
                 setProperty(PropertyKey.CAIRO_O3_PARTITION_SPLIT_MIN_SIZE, 1024);
                 engine.execute("CREATE TABLE comp_t (ts TIMESTAMP, v LONG) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL", context);
                 engine.execute(
@@ -161,15 +171,19 @@ public class BatchExplicitIoTimestampEndpointsTest extends AbstractCairoTest {
                         "INSERT INTO comp_t SELECT timestamp_sequence('2024-01-01T00:00:05', 1_000_000L), x FROM long_sequence(100)",
                         context
                 );
-                assertMatchesLegacy(
+                assertBatchResult(
                         compiler,
                         context,
-                        "SELECT min(ts), max(ts), first(ts), last(ts), count(*), count(ts) FROM comp_t"
+                        "SELECT min(ts), max(ts), first(ts), last(ts), count(*), count(ts) FROM comp_t",
+                        "min\tmax\tfirst\tlast\tcount\tcount1\n"
+                                + "2024-01-01T00:00:00.000000Z\t2024-01-01T01:23:19.000000Z\t2024-01-01T00:00:00.000000Z\t2024-01-01T01:23:19.000000Z\t5100\t5100\n"
                 );
-                assertMatchesLegacy(
+                assertBatchResult(
                         compiler,
                         context,
-                        "SELECT min(ts), max(ts), count(*) FROM comp_t WHERE ts BETWEEN '2024-01-01T00:01:00' AND '2024-01-01T00:20:00'"
+                        "SELECT min(ts), max(ts), count(*) FROM comp_t WHERE ts BETWEEN '2024-01-01T00:01:00' AND '2024-01-01T00:20:00'",
+                        "min\tmax\tcount\n"
+                                + "2024-01-01T00:01:00.000000Z\t2024-01-01T00:20:00.000000Z\t1186\n"
                 );
 
                 // 5. Nanosecond designated timestamp precision
@@ -180,17 +194,25 @@ public class BatchExplicitIoTimestampEndpointsTest extends AbstractCairoTest {
                                 + ") TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL",
                         context
                 );
-                final PlanAnalysis nsEv = assertMatchesLegacy(
+                final PlanAnalysis nsEv = assertBatchResult(
                         compiler,
                         context,
-                        "SELECT min(ts), max(ts), first(ts), last(ts), first_not_null(ts), last_not_null(ts), count(*) FROM ns_t"
+                        "SELECT min(ts), max(ts), first(ts), last(ts), first_not_null(ts), last_not_null(ts), count(*) FROM ns_t",
+                        "min\tmax\tfirst\tlast\tfirst_not_null\tlast_not_null\tcount\n"
+                                + "2024-03-01T00:00:00.000000000Z\t2024-03-05T00:00:04.999000000Z\t2024-03-01T00:00:00.000000000Z\t2024-03-05T00:00:04.999000000Z\t2024-03-01T00:00:00.000000000Z\t2024-03-05T00:00:04.999000000Z\t25000\n"
                 );
                 Assert.assertTrue(
                         "nanosecond direct read bytes too large: " + nsEv.getMetric(PlanAnalysis.Metric.READ_BYTES),
                         nsEv.getMetric(PlanAnalysis.Metric.READ_BYTES) > 0
                                 && nsEv.getMetric(PlanAnalysis.Metric.READ_BYTES) <= maxUnpartRead
                 );
-                assertMatchesLegacy(compiler, context, "SELECT min(ts), max(ts), count(ts) FROM ns_t");
+                assertBatchResult(
+                        compiler,
+                        context,
+                        "SELECT min(ts), max(ts), count(ts) FROM ns_t",
+                        "min\tmax\tcount\n"
+                                + "2024-03-01T00:00:00.000000000Z\t2024-03-05T00:00:04.999000000Z\t25000\n"
+                );
             } finally {
                 pool.haltAndAssertCleanForTest(WorkerPool.DEFAULT_HALT_TIMEOUT_NANOS);
             }
@@ -361,8 +383,20 @@ public class BatchExplicitIoTimestampEndpointsTest extends AbstractCairoTest {
                 assertZeroTrackedMemory(cancelCtx);
 
                 // 6. Table remains completely healthy after every fault.
-                assertMatchesLegacy(compiler, context, sql);
-                assertMatchesLegacy(compiler, context, intervalSql);
+                assertBatchResult(
+                        compiler,
+                        context,
+                        sql,
+                        "min\tmax\tcount\n"
+                                + "2024-01-01T00:00:00.000000Z\t2024-01-05T00:00:04.999000Z\t25000\n"
+                );
+                assertBatchResult(
+                        compiler,
+                        context,
+                        intervalSql,
+                        "min\tmax\tcount\n"
+                                + "2024-01-01T00:00:01.000000Z\t2024-01-05T00:00:01.000000Z\t20001\n"
+                );
                 Assert.assertTrue("leaked FDs after healthy re-run: " + openColumnFds, openColumnFds.isEmpty());
             } finally {
                 pool.haltAndAssertCleanForTest(WorkerPool.DEFAULT_HALT_TIMEOUT_NANOS);
@@ -416,12 +450,18 @@ public class BatchExplicitIoTimestampEndpointsTest extends AbstractCairoTest {
 
                 final String allAggsSql = "SELECT min(ts), max(ts), first(ts), last(ts), first_not_null(ts), last_not_null(ts), count(*) FROM hits_ts";
                 final String q06Sql = "SELECT min(ts), max(ts) FROM hits_ts";
+                final String expectedQ06 = "min\tmax\n2024-01-01T00:00:00.000000Z\t2024-01-12T00:00:49.999000Z\n";
+
+                // Warm TableReader metadata (_meta, _txn, _cv) without opening any partitions so mmap counting measures query reads only.
+                try (io.questdb.cairo.TableReader ignored = engine.getReader("hits_ts")) {
+                    // intentionally empty
+                }
 
                 // 1. Unfiltered full scan across 12 partitions: must open ONLY first & last partition (<= 2 opens),
                 // zero mmaps, and READ_BYTES <= 16B (io) or <= 8192B (direct_io)!
                 tsOpens.set(0);
                 tsMmaps.set(0);
-                final PlanAnalysis q06Ev = assertMatchesLegacyCounting(compiler, context, q06Sql, counting);
+                final PlanAnalysis q06Ev = assertBatchResultCounting(compiler, context, q06Sql, expectedQ06, counting);
                 final long maxExpectedReadBytes = isDirect ? 2L * Files.DIRECT_IO_ALIGNMENT : 2L * Long.BYTES;
                 Assert.assertEquals("expected exactly 2 partition ts.d opens for 12-partition table", 2, tsOpens.get());
                 Assert.assertEquals("explicit-IO endpoint read must never mmap", 0, tsMmaps.get());
@@ -435,17 +475,37 @@ public class BatchExplicitIoTimestampEndpointsTest extends AbstractCairoTest {
                 // All 7 direct endpoint aggregate families together
                 tsOpens.set(0);
                 tsMmaps.set(0);
-                assertMatchesLegacyCounting(compiler, context, allAggsSql, counting);
+                assertBatchResultCounting(
+                        compiler,
+                        context,
+                        allAggsSql,
+                        "min\tmax\tfirst\tlast\tfirst_not_null\tlast_not_null\tcount\n"
+                                + "2024-01-01T00:00:00.000000Z\t2024-01-12T00:00:49.999000Z\t2024-01-01T00:00:00.000000Z\t2024-01-12T00:00:49.999000Z\t2024-01-01T00:00:00.000000Z\t2024-01-12T00:00:49.999000Z\t600000\n",
+                        counting
+                );
                 Assert.assertEquals(2, tsOpens.get());
                 Assert.assertEquals(0, tsMmaps.get());
-                // count(ts) implicitly casts ts::LONG so it falls back to HashGroups; verify exact LEGACY parity.
-                assertMatchesLegacy(compiler, context, "SELECT min(ts), max(ts), count(ts) FROM hits_ts");
+                // count(ts) implicitly casts ts::LONG so it falls back to HashGroups; verify exact output.
+                assertBatchResult(
+                        compiler,
+                        context,
+                        "SELECT min(ts), max(ts), count(ts) FROM hits_ts",
+                        "min\tmax\tcount\n"
+                                + "2024-01-01T00:00:00.000000Z\t2024-01-12T00:00:49.999000Z\t600000\n"
+                );
 
                 // 2. Interval spanning 10 whole partitions (days 2..11): must NEVER open the 8 interior partitions!
                 final String wholeSpanSql = "SELECT min(ts), max(ts), count(*) FROM hits_ts WHERE ts >= '2024-01-02' AND ts < '2024-01-12'";
                 tsOpens.set(0);
                 tsMmaps.set(0);
-                final PlanAnalysis wholeSpanEv = assertMatchesLegacyCounting(compiler, context, wholeSpanSql, counting);
+                final PlanAnalysis wholeSpanEv = assertBatchResultCounting(
+                        compiler,
+                        context,
+                        wholeSpanSql,
+                        "min\tmax\tcount\n"
+                                + "2024-01-02T00:00:00.000000Z\t2024-01-11T00:00:49.999000Z\t500000\n",
+                        counting
+                );
                 Assert.assertTrue("interior partitions should stay closed, opened=" + tsOpens.get(), tsOpens.get() <= 2);
                 Assert.assertEquals(0, tsMmaps.get());
                 Assert.assertTrue(
@@ -459,7 +519,14 @@ public class BatchExplicitIoTimestampEndpointsTest extends AbstractCairoTest {
                         + "WHERE ts BETWEEN '2024-01-02T00:00:10.000000Z' AND '2024-01-11T00:00:25.000000Z'";
                 tsOpens.set(0);
                 tsMmaps.set(0);
-                final PlanAnalysis boundaryEv = assertMatchesLegacyCounting(compiler, context, boundarySpanSql, counting);
+                final PlanAnalysis boundaryEv = assertBatchResultCounting(
+                        compiler,
+                        context,
+                        boundarySpanSql,
+                        "min\tmax\tfirst\tlast\tcount\n"
+                                + "2024-01-02T00:00:10.000000Z\t2024-01-11T00:00:25.000000Z\t2024-01-02T00:00:10.000000Z\t2024-01-11T00:00:25.000000Z\t465001\n",
+                        counting
+                );
                 Assert.assertEquals("boundary interval across 10 partitions must open only the 2 boundary partitions", 2, tsOpens.get());
                 Assert.assertEquals(0, tsMmaps.get());
                 Assert.assertTrue(
@@ -469,17 +536,21 @@ public class BatchExplicitIoTimestampEndpointsTest extends AbstractCairoTest {
                 );
 
                 // 4. Disjoint multi-interval within same partition & across partitions, plus empty interval
-                assertMatchesLegacy(
+                assertBatchResult(
                         compiler,
                         context,
-                        "SELECT min(ts), max(ts), count(*) FROM hits_ts WHERE ts IN ('2024-01-03T00:00:05.000000Z', '2024-01-03T00:00:40.000000Z', '2024-01-09T00:00:12.000000Z')"
+                        "SELECT min(ts), max(ts), count(*) FROM hits_ts WHERE ts IN ('2024-01-03T00:00:05.000000Z', '2024-01-03T00:00:40.000000Z', '2024-01-09T00:00:12.000000Z')",
+                        "min\tmax\tcount\n"
+                                + "2024-01-03T00:00:05.000000Z\t2024-01-09T00:00:12.000000Z\t3\n"
                 );
                 tsOpens.set(0);
                 tsMmaps.set(0);
-                assertMatchesLegacyCounting(
+                assertBatchResultCounting(
                         compiler,
                         context,
                         "SELECT min(ts), max(ts), count(*) FROM hits_ts WHERE ts BETWEEN '2025-01-01' AND '2025-01-02'",
+                        "min\tmax\tcount\n"
+                                + "\t\t0\n",
                         counting
                 );
                 Assert.assertEquals("empty interval must open 0 partitions", 0, tsOpens.get());
@@ -487,17 +558,10 @@ public class BatchExplicitIoTimestampEndpointsTest extends AbstractCairoTest {
 
                 // 4b. Backward scan (ORDER BY ts DESC): first(ts) == max(ts) and last(ts) == min(ts),
                 // still opening ONLY 2 partitions with tiny READ_BYTES and 0 mmaps!
-                // Compare against serial LEGACY (parallel LEGACY reads backward page-frame chunks in forward order)
-                // and verify exact expected endpoints directly.
-                final SqlExecutionContextImpl serialLegacyCtx = new SqlExecutionContextImpl(engine, 0);
-                serialLegacyCtx.with(context.getSecurityContext(), null, null, -1, null);
-                serialLegacyCtx.setParallelGroupByEnabled(false);
-                serialLegacyCtx.setQueryEngine(QueryEngine.LEGACY);
-
                 final String bwdSql = "SELECT min(ts), max(ts), first(ts), last(ts), first_not_null(ts), last_not_null(ts), count(*) "
                         + "FROM (SELECT ts FROM hits_ts ORDER BY ts DESC)";
-                final StringSink expectedBwd = new StringSink();
-                TestUtils.printSql(compiler, serialLegacyCtx, bwdSql, expectedBwd);
+                final String expectedBwd = "min\tmax\tfirst\tlast\tfirst_not_null\tlast_not_null\tcount\n"
+                        + "2024-01-01T00:00:00.000000Z\t2024-01-12T00:00:49.999000Z\t2024-01-12T00:00:49.999000Z\t2024-01-01T00:00:00.000000Z\t2024-01-12T00:00:49.999000Z\t2024-01-01T00:00:00.000000Z\t600000\n";
                 tsOpens.set(0);
                 tsMmaps.set(0);
                 context.setQueryEngine(QueryEngine.BATCH);
@@ -538,8 +602,8 @@ public class BatchExplicitIoTimestampEndpointsTest extends AbstractCairoTest {
 
                 final String bwdIntervalSql = "SELECT min(ts), max(ts), first(ts), last(ts), count(*) "
                         + "FROM (SELECT ts FROM hits_ts WHERE ts >= '2024-01-02' AND ts < '2024-01-12' ORDER BY ts DESC)";
-                final StringSink expectedBwdInt = new StringSink();
-                TestUtils.printSql(compiler, serialLegacyCtx, bwdIntervalSql, expectedBwdInt);
+                final String expectedBwdInt = "min\tmax\tfirst\tlast\tcount\n"
+                        + "2024-01-02T00:00:00.000000Z\t2024-01-11T00:00:49.999000Z\t2024-01-11T00:00:49.999000Z\t2024-01-02T00:00:00.000000Z\t500000\n";
                 tsOpens.set(0);
                 tsMmaps.set(0);
                 final PlanAnalysis bwdIntervalEv;
@@ -580,12 +644,18 @@ public class BatchExplicitIoTimestampEndpointsTest extends AbstractCairoTest {
                                 + ") TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL",
                         context
                 );
+                // Warm TableReader metadata (_meta, _txn, _cv) without opening any partitions so mmap counting measures query reads only.
+                try (io.questdb.cairo.TableReader ignored = engine.getReader("small_part_ts")) {
+                    // intentionally empty
+                }
                 tsOpens.set(0);
                 tsMmaps.set(0);
-                final PlanAnalysis singlePartIntEv = assertMatchesLegacyCounting(
+                final PlanAnalysis singlePartIntEv = assertBatchResultCounting(
                         compiler,
                         context,
                         "SELECT min(ts), max(ts), count(*) FROM small_part_ts WHERE ts >= '2024-06-02' AND ts < '2024-06-03'",
+                        "min\tmax\tcount\n"
+                                + "2024-06-02T00:00:00.000000Z\t2024-06-02T00:00:00.299000Z\t300\n",
                         counting
                 );
                 Assert.assertEquals("single whole partition interval must open 1 file", 1, tsOpens.get());
@@ -605,9 +675,13 @@ public class BatchExplicitIoTimestampEndpointsTest extends AbstractCairoTest {
                 assertZeroTrackedMemory(context);
 
                 try (RecordCursorFactory factory = compiler.compile(q06Sql, context).getRecordCursorFactory()) {
-                    assertFactoryMatchesLegacy(factory, compiler, context, q06Sql);
+                    assertFactoryResult(factory, context, expectedQ06);
                     engine.execute("INSERT INTO hits_ts VALUES ('2024-01-20T05:06:07.000000Z', 999999)", context);
-                    assertFactoryMatchesLegacy(factory, compiler, context, q06Sql);
+                    assertFactoryResult(
+                            factory,
+                            context,
+                            "min\tmax\n2024-01-01T00:00:00.000000Z\t2024-01-20T05:06:07.000000Z\n"
+                    );
                 }
             } finally {
                 counting.set(false);
@@ -672,10 +746,12 @@ public class BatchExplicitIoTimestampEndpointsTest extends AbstractCairoTest {
                 engine.execute("ALTER TABLE mix_ts CONVERT PARTITION TO PARQUET WHERE ts < '2024-02-05'", context);
 
                 final String q06Sql = "SELECT min(ts), max(ts), first(ts), last(ts), first_not_null(ts), last_not_null(ts), count(*) FROM mix_ts";
+                final String expectedMixFull = "min\tmax\tfirst\tlast\tfirst_not_null\tlast_not_null\tcount\n"
+                        + "2024-02-01T00:00:00.000000Z\t2024-02-06T00:00:09.999000Z\t2024-02-01T00:00:00.000000Z\t2024-02-06T00:00:09.999000Z\t2024-02-01T00:00:00.000000Z\t2024-02-06T00:00:09.999000Z\t60000\n";
                 pmOpens.set(0);
                 tsOpens.set(0);
                 anyMmaps.set(0);
-                assertMatchesLegacyCounting(compiler, context, q06Sql, counting);
+                assertBatchResultCounting(compiler, context, q06Sql, expectedMixFull, counting);
                 Assert.assertEquals("expected 1 Parquet _pm open (first partition)", 1, pmOpens.get());
                 Assert.assertEquals("expected 1 native ts.d open (last partition)", 1, tsOpens.get());
                 Assert.assertEquals("explicit-IO Parquet/native endpoint read must never mmap", 0, anyMmaps.get());
@@ -684,21 +760,25 @@ public class BatchExplicitIoTimestampEndpointsTest extends AbstractCairoTest {
                 pmOpens.set(0);
                 tsOpens.set(0);
                 anyMmaps.set(0);
-                assertMatchesLegacyCounting(
+                assertBatchResultCounting(
                         compiler,
                         context,
                         "SELECT min(ts), max(ts), count(*) FROM mix_ts WHERE ts >= '2024-02-02' AND ts < '2024-02-05'",
+                        "min\tmax\tcount\n"
+                                + "2024-02-02T00:00:00.000000Z\t2024-02-04T00:00:09.999000Z\t30000\n",
                         counting
                 );
                 Assert.assertEquals("whole Parquet interval must open only first & last _pm", 2, pmOpens.get());
                 Assert.assertEquals(0, tsOpens.get());
                 Assert.assertEquals(0, anyMmaps.get());
 
-                // Interval straddling a Parquet row group (falls back cleanly to full explicit-IO scan, exact LEGACY parity)
-                assertMatchesLegacy(
+                // Interval straddling a Parquet row group (falls back cleanly to full explicit-IO scan)
+                assertBatchResult(
                         compiler,
                         context,
-                        "SELECT min(ts), max(ts), count(*) FROM mix_ts WHERE ts BETWEEN '2024-02-02T00:00:01' AND '2024-02-02T00:00:05'"
+                        "SELECT min(ts), max(ts), count(*) FROM mix_ts WHERE ts BETWEEN '2024-02-02T00:00:01' AND '2024-02-02T00:00:05'",
+                        "min\tmax\tcount\n"
+                                + "2024-02-02T00:00:01.000000Z\t2024-02-02T00:00:05.000000Z\t4001\n"
                 );
 
                 // Convert days 5..6 to Parquet by appending a trailing partition and dropping it so all 6 partitions are Parquet.
@@ -708,7 +788,7 @@ public class BatchExplicitIoTimestampEndpointsTest extends AbstractCairoTest {
                 pmOpens.set(0);
                 tsOpens.set(0);
                 anyMmaps.set(0);
-                assertMatchesLegacyCounting(compiler, context, q06Sql, counting);
+                assertBatchResultCounting(compiler, context, q06Sql, expectedMixFull, counting);
                 Assert.assertEquals("all-Parquet 6-partition table must open only 2 _pm files", 2, pmOpens.get());
                 Assert.assertEquals(0, tsOpens.get());
                 Assert.assertEquals(0, anyMmaps.get());
@@ -726,7 +806,14 @@ public class BatchExplicitIoTimestampEndpointsTest extends AbstractCairoTest {
                 pmOpens.set(0);
                 tsOpens.set(0);
                 anyMmaps.set(0);
-                assertMatchesLegacyCounting(compiler, context, "SELECT min(ts), max(ts), count(*) FROM single_pq", counting);
+                assertBatchResultCounting(
+                        compiler,
+                        context,
+                        "SELECT min(ts), max(ts), count(*) FROM single_pq",
+                        "min\tmax\tcount\n"
+                                + "2024-05-01T00:00:00.000000Z\t2024-05-01T00:00:04.999000Z\t5000\n",
+                        counting
+                );
                 Assert.assertEquals("single-partition Parquet must open _pm once", 1, pmOpens.get());
                 Assert.assertEquals(0, tsOpens.get());
                 Assert.assertEquals(0, anyMmaps.get());
@@ -737,15 +824,11 @@ public class BatchExplicitIoTimestampEndpointsTest extends AbstractCairoTest {
         }, configuration, LOG));
     }
 
-    private static void assertFactoryMatchesLegacy(
+    private static void assertFactoryResult(
             RecordCursorFactory factory,
-            SqlCompiler compiler,
             SqlExecutionContext context,
-            String sql
+            CharSequence expected
     ) throws Exception {
-        final StringSink expected = new StringSink();
-        context.setQueryEngine(QueryEngine.LEGACY);
-        TestUtils.printSql(compiler, context, sql, expected);
         context.setQueryEngine(QueryEngine.BATCH);
         try (RecordCursor cursor = factory.getCursor(context)) {
             TestUtils.assertCursor(expected, cursor, factory.getMetadata(), true, new StringSink());
@@ -755,24 +838,22 @@ public class BatchExplicitIoTimestampEndpointsTest extends AbstractCairoTest {
         assertZeroTrackedMemory(context);
     }
 
-    private static PlanAnalysis assertMatchesLegacy(
-            SqlCompiler compiler,
-            SqlExecutionContext context,
-            String sql
-    ) throws Exception {
-        return assertMatchesLegacyCounting(compiler, context, sql, null);
-    }
-
-    private static PlanAnalysis assertMatchesLegacyCounting(
+    private static PlanAnalysis assertBatchResult(
             SqlCompiler compiler,
             SqlExecutionContext context,
             String sql,
+            CharSequence expected
+    ) throws Exception {
+        return assertBatchResultCounting(compiler, context, sql, expected, null);
+    }
+
+    private static PlanAnalysis assertBatchResultCounting(
+            SqlCompiler compiler,
+            SqlExecutionContext context,
+            String sql,
+            CharSequence expected,
             AtomicBoolean counting
     ) throws Exception {
-        final StringSink expected = new StringSink();
-        context.setQueryEngine(QueryEngine.LEGACY);
-        TestUtils.printSql(compiler, context, sql, expected);
-
         context.setQueryEngine(QueryEngine.BATCH);
         if (counting != null) {
             counting.set(true);

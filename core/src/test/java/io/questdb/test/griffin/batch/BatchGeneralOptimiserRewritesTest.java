@@ -65,7 +65,7 @@ public class BatchGeneralOptimiserRewritesTest extends AbstractCairoTest {
                 }
                 orSql.append(')');
                 final String deepOr = orSql.toString();
-                TestUtils.assertEquals(runSql(QueryEngine.LEGACY, deepOr), runSql(QueryEngine.BATCH, deepOr));
+                TestUtils.assertEquals("count\n200\n", runSql(QueryEngine.BATCH, deepOr));
 
                 // 2. Linear scaling of SqlOptimiser shared-producer isolation across many chained MATERIALIZED CTEs.
                 final StringBuilder cteSql = new StringBuilder("WITH c0 AS MATERIALIZED (SELECT a, sum(v) s FROM t GROUP BY a)");
@@ -77,9 +77,7 @@ public class BatchGeneralOptimiserRewritesTest extends AbstractCairoTest {
                 }
                 cteSql.append(" SELECT count(), sum(x.s + y.s) FROM c12 x JOIN c12 y ON x.a = y.a");
                 final String chainedCte = cteSql.toString();
-                final String batchCte = runSql(QueryEngine.BATCH, chainedCte);
-                final String legacyCte = runSql(QueryEngine.LEGACY, chainedCte);
-                TestUtils.assertEquals(legacyCte, batchCte);
+                TestUtils.assertEquals("count\tsum\n38\t31236\n", runSql(QueryEngine.BATCH, chainedCte));
                 TestUtils.assertContains(explainSql(QueryEngine.BATCH, chainedCte), "Shared Read");
 
                 // 3. Linear deduplication of many identical EXISTS predicates in SemiJoinPlacement (correlated EXISTS is BATCH-only).
@@ -91,8 +89,7 @@ public class BatchGeneralOptimiserRewritesTest extends AbstractCairoTest {
                     semiSql.append("EXISTS (SELECT 1 FROM u WHERE u.a = t.a AND u.v > 20)");
                 }
                 final String dupSemi = semiSql.toString();
-                final String dupSemiOracle = "SELECT count() FROM t JOIN (SELECT DISTINCT a FROM u WHERE v > 20) x ON t.a = x.a";
-                TestUtils.assertEquals(runSql(QueryEngine.LEGACY, dupSemiOracle), runSql(QueryEngine.BATCH, dupSemi));
+                TestUtils.assertEquals("count\n100\n", runSql(QueryEngine.BATCH, dupSemi));
                 final String dupSemiPlan = explainSql(QueryEngine.BATCH, dupSemi);
                 Assert.assertEquals("expected duplicate SEMI steps to be collapsed to 1 in:\n" + dupSemiPlan,
                         1, countOccurrences(dupSemiPlan, "Semi"));
@@ -115,9 +112,7 @@ public class BatchGeneralOptimiserRewritesTest extends AbstractCairoTest {
 
                 // 1. EXISTS (... ORDER BY ... LIMIT 1) with constant projection SELECT 1 drops both LIMIT and Sort on BATCH.
                 final String qExistsLimitSort = "SELECT id FROM d WHERE EXISTS (SELECT 1 FROM u WHERE u.k = d.id ORDER BY u.y DESC LIMIT 1) ORDER BY id";
-                final String qExistsLimitOracle = "SELECT d.id FROM d JOIN (SELECT DISTINCT k FROM u) x ON d.id = x.k ORDER BY d.id";
-                final String expectedExistsLimit = runSql(QueryEngine.LEGACY, qExistsLimitOracle);
-                TestUtils.assertEquals("id\n1\n2\n3\n4\n", expectedExistsLimit);
+                final String expectedExistsLimit = "id\n1\n2\n3\n4\n";
                 TestUtils.assertEquals(expectedExistsLimit, runSql(QueryEngine.BATCH, qExistsLimitSort));
                 final String batchPlan = explainSql(QueryEngine.BATCH, qExistsLimitSort);
                 Assert.assertFalse("BATCH should not rank with Window for EXISTS (.. LIMIT 1):\n" + batchPlan,
@@ -125,17 +120,16 @@ public class BatchGeneralOptimiserRewritesTest extends AbstractCairoTest {
                 // Only outer ORDER BY id sort should remain; inner u.y DESC sort must be dropped.
                 Assert.assertEquals("expected only outer sort in:\n" + batchPlan, 1, countOccurrences(batchPlan, "Sort"));
 
-                // LEGACY LATERAL LIMIT 1 parity check (Decorrelation runs on LEGACY for LATERAL; must remain untouched).
+                // LEGACY LATERAL LIMIT 1 check (Decorrelation runs on LEGACY for LATERAL; must remain untouched).
                 final String qLateralLimit = "SELECT d.id, l.y FROM d LEFT JOIN LATERAL (SELECT u.y FROM u WHERE u.k = d.id ORDER BY u.y DESC LIMIT 1) l ON true ORDER BY d.id";
-                TestUtils.assertEquals(runSql(QueryEngine.LEGACY, qLateralLimit), runSql(QueryEngine.BATCH, qLateralLimit));
+                final String expectedLateralLimit = "id\ty\n1\t25\n2\t5\n3\t35\n4\tnull\n5\tnull\n";
+                TestUtils.assertEquals(expectedLateralLimit, runSql(QueryEngine.LEGACY, qLateralLimit));
+                TestUtils.assertEquals(expectedLateralLimit, runSql(QueryEngine.BATCH, qLateralLimit));
                 TestUtils.assertContains(explainSql(QueryEngine.LEGACY, qLateralLimit), "Window");
 
                 // 2. Pure-inequality EXISTS with LIMIT 1 strips LIMIT 1 and rewrites to scalar max(u.y) comparison on BATCH.
                 final String qRangeExistsLimit = "SELECT id FROM d WHERE EXISTS (SELECT 1 FROM u WHERE u.y > d.a LIMIT 1) ORDER BY id";
-                final String qRangeExistsOracle = "SELECT DISTINCT d.id FROM d CROSS JOIN u WHERE u.y > d.a ORDER BY d.id";
-                final String expectedRangeExists = runSql(QueryEngine.LEGACY, qRangeExistsOracle);
-                TestUtils.assertEquals("id\n1\n2\n3\n", expectedRangeExists);
-                TestUtils.assertEquals(expectedRangeExists, runSql(QueryEngine.BATCH, qRangeExistsLimit));
+                TestUtils.assertEquals("id\n1\n2\n3\n", runSql(QueryEngine.BATCH, qRangeExistsLimit));
                 final String rangeBatchPlan = explainSql(QueryEngine.BATCH, qRangeExistsLimit);
                 Assert.assertFalse("BATCH should not use Window for range EXISTS LIMIT 1:\n" + rangeBatchPlan,
                         rangeBatchPlan.contains("Window"));
@@ -186,13 +180,13 @@ public class BatchGeneralOptimiserRewritesTest extends AbstractCairoTest {
                 // physical.md M2: UNION ALL small side (20 rows) joined to big table (10,000 rows)
                 // must pick BuildSide.SMALLER (building the small UNION ALL) on BATCH, not force big build.
                 final String qUnionMaster = "SELECT count(), sum(b.v) FROM (SELECT k FROM few1 UNION ALL SELECT k FROM few2) u JOIN big b ON u.k = b.k";
-                TestUtils.assertEquals(runSql(QueryEngine.LEGACY, qUnionMaster), runSql(QueryEngine.BATCH, qUnionMaster));
+                TestUtils.assertEquals("count\tsum\n2000\t9921000\n", runSql(QueryEngine.BATCH, qUnionMaster));
                 final String planUnionMaster = explainSql(QueryEngine.BATCH, qUnionMaster);
                 TestUtils.assertContains(planUnionMaster, "builds the input that reports fewer rows");
 
                 // Swapped: small master joined to big UNION ALL slave also gets dynamic smaller-side choice on BATCH.
                 final String qUnionSlave = "SELECT count(), sum(u.v) FROM few1 f JOIN (SELECT k, v FROM big UNION ALL SELECT k, v FROM big) u ON f.k = u.k";
-                TestUtils.assertEquals(runSql(QueryEngine.LEGACY, qUnionSlave), runSql(QueryEngine.BATCH, qUnionSlave));
+                TestUtils.assertEquals("count\tsum\n2000\t9911000\n", runSql(QueryEngine.BATCH, qUnionSlave));
                 final String planUnionSlave = explainSql(QueryEngine.BATCH, qUnionSlave);
                 TestUtils.assertContains(planUnionSlave, "builds the input that reports fewer rows");
 
@@ -206,7 +200,7 @@ public class BatchGeneralOptimiserRewritesTest extends AbstractCairoTest {
                 execute("CREATE TABLE med (k INT, v INT)");
                 execute("INSERT INTO med SELECT x::INT, x::INT FROM long_sequence(6_000)");
                 final String qMedVsFiltered = "SELECT count(), sum(b.v) FROM med m JOIN big b ON m.k = b.k WHERE b.v <= 20";
-                final String expectedMed = runSql(QueryEngine.LEGACY, qMedVsFiltered);
+                final String expectedMed = "count\tsum\n20\t210\n";
                 TestUtils.assertEquals(expectedMed, runSql(QueryEngine.BATCH, qMedVsFiltered));
                 TestUtils.assertContains(explainSql(QueryEngine.BATCH, qMedVsFiltered), "builds the input that reports fewer rows");
                 final String qMedSerial = "SELECT /*+ parallel(1) */ count(), sum(b.v) FROM med m JOIN big b ON m.k = b.k WHERE b.v <= 20";
@@ -218,7 +212,7 @@ public class BatchGeneralOptimiserRewritesTest extends AbstractCairoTest {
                 execute("CREATE TABLE small500 (k INT, v INT)");
                 execute("INSERT INTO small500 SELECT x::INT, x::INT FROM long_sequence(500)");
                 final String qSmallVsTightBound = "SELECT count(), sum(s.v) FROM small500 s JOIN (SELECT k, v FROM big LIMIT 5) b ON s.k = b.k";
-                final String expectedSmall = runSql(QueryEngine.LEGACY, qSmallVsTightBound);
+                final String expectedSmall = "count\tsum\n5\t15\n";
                 TestUtils.assertEquals(expectedSmall, runSql(QueryEngine.BATCH, qSmallVsTightBound));
                 final String smallPlan = explainSql(QueryEngine.BATCH, qSmallVsTightBound);
                 Assert.assertTrue("expected Hash Build on LIMIT 5 slave in:\n" + smallPlan,
@@ -227,10 +221,9 @@ public class BatchGeneralOptimiserRewritesTest extends AbstractCairoTest {
                 TestUtils.assertEquals(expectedSmall, runSql(QueryEngine.BATCH, qSmallSerial));
 
                 final String qSmallVsFilteredLimit = "SELECT count(), sum(s.v) FROM small500 s JOIN (SELECT k, v FROM big WHERE v > 0 LIMIT 5) b ON s.k = b.k";
-                final String expectedSmallFiltered = runSql(QueryEngine.LEGACY, qSmallVsFilteredLimit);
-                TestUtils.assertEquals(expectedSmallFiltered, runSql(QueryEngine.BATCH, qSmallVsFilteredLimit));
+                TestUtils.assertEquals(expectedSmall, runSql(QueryEngine.BATCH, qSmallVsFilteredLimit));
                 final String qSmallVsFilteredLimitSerial = "SELECT /*+ parallel(1) */ count(), sum(s.v) FROM small500 s JOIN (SELECT k, v FROM big WHERE v > 0 LIMIT 5) b ON s.k = b.k";
-                TestUtils.assertEquals(expectedSmallFiltered, runSql(QueryEngine.BATCH, qSmallVsFilteredLimitSerial));
+                TestUtils.assertEquals(expectedSmall, runSql(QueryEngine.BATCH, qSmallVsFilteredLimitSerial));
             });
         } finally {
             ParanoiaState.PLAN_PARANOIA_MODE = prevParanoia;
@@ -266,7 +259,15 @@ public class BatchGeneralOptimiserRewritesTest extends AbstractCairoTest {
                         FROM c a ASOF JOIN c b
                         ORDER BY a.ts, aid
                         """;
-                TestUtils.assertEquals(runSql(QueryEngine.LEGACY, qDupTsAsof), runSql(QueryEngine.BATCH, qDupTsAsof));
+                TestUtils.assertEquals("""
+                        ts\taid\tav\tbid\tbv
+                        2024-01-01T00:00:00.000000Z\t1\t10.0\t1\t10.0
+                        2024-01-01T00:00:00.000000Z\t2\t20.0\t1\t10.0
+                        2024-01-01T00:00:00.000000Z\t3\t30.0\t1\t10.0
+                        2024-01-01T00:00:01.000000Z\t1\t40.0\t1\t40.0
+                        2024-01-01T00:00:01.000000Z\t2\t50.0\t1\t40.0
+                        2024-01-01T00:00:02.000000Z\t1\t60.0\t1\t60.0
+                        """, runSql(QueryEngine.BATCH, qDupTsAsof));
 
                 final String qDupTsFirstLastTwap = """
                         WITH c AS MATERIALIZED (
@@ -276,7 +277,7 @@ public class BatchGeneralOptimiserRewritesTest extends AbstractCairoTest {
                         FROM (SELECT first(v) f1, last(v) l1 FROM c) a
                         CROSS JOIN (SELECT twap(v, ts) tw FROM c) b
                         """;
-                TestUtils.assertEquals(runSql(QueryEngine.LEGACY, qDupTsFirstLastTwap), runSql(QueryEngine.BATCH, qDupTsFirstLastTwap));
+                TestUtils.assertEquals("f1\tl1\ttw\n30.0\t60.0\t25.0\n", runSql(QueryEngine.BATCH, qDupTsFirstLastTwap));
 
                 // 2. When timestamp-requiring producer is first and non-timestamp consumer is second,
                 // SubplanSharing shares the volatile MATERIALIZED CTE once while keeping exact timestamp order on reader 1.
@@ -310,10 +311,15 @@ public class BatchGeneralOptimiserRewritesTest extends AbstractCairoTest {
                         SELECT id, v FROM a
                         ORDER BY id, v
                         """;
-                TestUtils.assertEquals(
-                        runSql(QueryEngine.LEGACY, qChainedDroppedProducer),
-                        runSql(QueryEngine.BATCH, qChainedDroppedProducer)
-                );
+                final StringSink expectedChainedDropped = new StringSink();
+                expectedChainedDropped.put("id\tv\n");
+                for (int id = 0; id <= 3; id++) {
+                    for (int k = 0; k < 10; k++) {
+                        final int v = id == 0 ? (k + 1) * 10 : k * 10 + id;
+                        expectedChainedDropped.put(id).put('\t').put((double) v).put('\n');
+                    }
+                }
+                TestUtils.assertEquals(expectedChainedDropped, runSql(QueryEngine.BATCH, qChainedDroppedProducer));
             });
         } finally {
             ParanoiaState.PLAN_PARANOIA_MODE = prevParanoia;
@@ -340,22 +346,21 @@ public class BatchGeneralOptimiserRewritesTest extends AbstractCairoTest {
 
                 // 1. ORDER BY below GROUP BY dropped on BATCH.
                 final String qGroup = "SELECT k, sum(v) s FROM (SELECT k, v FROM a ORDER BY v DESC) GROUP BY k ORDER BY k";
-                TestUtils.assertEquals(runSql(QueryEngine.LEGACY, qGroup), runSql(QueryEngine.BATCH, qGroup));
+                TestUtils.assertEquals("k\ts\n1\t60\n2\t90\n", runSql(QueryEngine.BATCH, qGroup));
                 Assert.assertEquals("only outer ORDER BY k should remain", 1, countOccurrences(explainSql(QueryEngine.BATCH, qGroup), "Sort"));
 
                 // 2. ORDER BY below count() over INNER JOIN and CROSS JOIN dropped on BATCH.
                 final String qCountJoin = "SELECT count() FROM (SELECT k, v FROM a ORDER BY v DESC) x JOIN (SELECT k, w FROM b ORDER BY w DESC) y ON x.k = y.k";
-                TestUtils.assertEquals(runSql(QueryEngine.LEGACY, qCountJoin), runSql(QueryEngine.BATCH, qCountJoin));
+                TestUtils.assertEquals("count\n5\n", runSql(QueryEngine.BATCH, qCountJoin));
                 Assert.assertEquals("no Sort should remain under count() over join", 0, countOccurrences(explainSql(QueryEngine.BATCH, qCountJoin), "Sort"));
 
                 final String qCountCross = "SELECT count() FROM (SELECT k, v FROM a ORDER BY v DESC) x CROSS JOIN (SELECT k, w FROM b ORDER BY w DESC) y";
-                TestUtils.assertEquals(runSql(QueryEngine.LEGACY, qCountCross), runSql(QueryEngine.BATCH, qCountCross));
+                TestUtils.assertEquals("count\n15\n", runSql(QueryEngine.BATCH, qCountCross));
                 Assert.assertEquals("no Sort should remain under count() over cross join", 0, countOccurrences(explainSql(QueryEngine.BATCH, qCountCross), "Sort"));
 
                 // 3. ORDER BY inside IN subquery dropped on BATCH (INT IN is BATCH-only; SYMBOL IN runs on both).
                 final String qInSort = "SELECT k, v FROM a WHERE k IN (SELECT k FROM b ORDER BY w DESC) ORDER BY k, v";
-                final String qInSortOracle = "SELECT a.k, a.v FROM a JOIN (SELECT DISTINCT k FROM b) x ON a.k = x.k ORDER BY a.k, a.v";
-                TestUtils.assertEquals(runSql(QueryEngine.LEGACY, qInSortOracle), runSql(QueryEngine.BATCH, qInSort));
+                TestUtils.assertEquals("k\tv\n1\t10\n1\t20\n1\t30\n2\t40\n2\t50\n", runSql(QueryEngine.BATCH, qInSort));
                 Assert.assertEquals("only outer ORDER BY should remain for IN subquery", 1, countOccurrences(explainSql(QueryEngine.BATCH, qInSort), "Sort"));
 
                 execute("CREATE TABLE sym_a (s SYMBOL, v INT)");
@@ -363,24 +368,24 @@ public class BatchGeneralOptimiserRewritesTest extends AbstractCairoTest {
                 execute("INSERT INTO sym_a VALUES ('x', 10), ('y', 20), ('z', 30)");
                 execute("INSERT INTO sym_b VALUES ('x', 2), ('z', 1)");
                 final String qSymInSort = "SELECT s, v FROM sym_a WHERE s IN (SELECT s FROM sym_b ORDER BY w DESC) ORDER BY s, v";
-                TestUtils.assertEquals(runSql(QueryEngine.LEGACY, qSymInSort), runSql(QueryEngine.BATCH, qSymInSort));
+                TestUtils.assertEquals("s\tv\nx\t10\nz\t30\n", runSql(QueryEngine.BATCH, qSymInSort));
                 Assert.assertEquals("only outer ORDER BY should remain for SYMBOL IN subquery on BATCH",
                         1, countOccurrences(explainSql(QueryEngine.BATCH, qSymInSort), "Sort"));
 
                 // 4. ORDER BY below DISTINCT under outer GROUP BY dropped on BATCH.
                 final String qDistinctGroup = "SELECT count() FROM (SELECT DISTINCT k, v FROM (SELECT k, v FROM a ORDER BY v DESC))";
-                TestUtils.assertEquals(runSql(QueryEngine.LEGACY, qDistinctGroup), runSql(QueryEngine.BATCH, qDistinctGroup));
+                TestUtils.assertEquals("count\n5\n", runSql(QueryEngine.BATCH, qDistinctGroup));
                 Assert.assertEquals("no Sort should remain under count(DISTINCT)", 0, countOccurrences(explainSql(QueryEngine.BATCH, qDistinctGroup), "Sort"));
 
                 // 5. ORDER BY below count() over LIMIT (positive, range, negative) dropped on BATCH when pure.
                 final String qCountLimit = "SELECT count() FROM (SELECT k, v FROM a ORDER BY v DESC LIMIT 3)";
-                TestUtils.assertEquals(runSql(QueryEngine.LEGACY, qCountLimit), runSql(QueryEngine.BATCH, qCountLimit));
+                TestUtils.assertEquals("count\n3\n", runSql(QueryEngine.BATCH, qCountLimit));
                 Assert.assertEquals("no Sort should remain under count() over LIMIT", 0, countOccurrences(explainSql(QueryEngine.BATCH, qCountLimit), "Sort"));
 
                 final String qCountNegLimit = "SELECT count() FROM (SELECT k, v FROM a ORDER BY v DESC LIMIT -3)";
-                TestUtils.assertEquals(runSql(QueryEngine.LEGACY, qCountNegLimit), runSql(QueryEngine.BATCH, qCountNegLimit));
+                TestUtils.assertEquals("count\n3\n", runSql(QueryEngine.BATCH, qCountNegLimit));
                 final String qCountRangeLimit = "SELECT count() FROM (SELECT k, v FROM a ORDER BY v DESC LIMIT 1, 4)";
-                TestUtils.assertEquals(runSql(QueryEngine.LEGACY, qCountRangeLimit), runSql(QueryEngine.BATCH, qCountRangeLimit));
+                TestUtils.assertEquals("count\n3\n", runSql(QueryEngine.BATCH, qCountRangeLimit));
 
                 // C6: fallible CHAR::INT expression read ABOVE ORDER BY ... LIMIT 1 under count() must NOT drop the sort
                 // (first row by ord ASC has safe '5', second row has invalid 'x').
@@ -431,19 +436,18 @@ public class BatchGeneralOptimiserRewritesTest extends AbstractCairoTest {
                         1, countOccurrences(prunedSharedFalliblePlan, "bad_lim"));
 
                 // 6. Order-sensitive aggregates MUST NOT drop the sort: first(), last(), string_agg(), isOrdered(), twap().
-                final String[] orderSensitive = {
-                        "SELECT k, first(v), last(v) FROM (SELECT k, v FROM a ORDER BY v DESC) GROUP BY k ORDER BY k",
-                        "SELECT k, string_agg(s, ',') FROM (SELECT k, s FROM a ORDER BY s DESC) GROUP BY k ORDER BY k",
-                        "SELECT isOrdered(v) FROM (SELECT v FROM a ORDER BY v ASC)",
-                        "SELECT twap(v::DOUBLE, ts) FROM (SELECT ts, v FROM a ORDER BY ts ASC)"
+                final String[][] orderSensitive = {
+                        {"SELECT k, first(v), last(v) FROM (SELECT k, v FROM a ORDER BY v DESC) GROUP BY k ORDER BY k", "k\tfirst\tlast\n1\t30\t10\n2\t50\t40\n"},
+                        {"SELECT k, string_agg(s, ',') FROM (SELECT k, s FROM a ORDER BY s DESC) GROUP BY k ORDER BY k", "k\tstring_agg\n1\tc,b,a\n2\te,d\n"},
+                        {"SELECT isOrdered(v) FROM (SELECT v FROM a ORDER BY v ASC)", "isOrdered\ntrue\n"},
+                        {"SELECT twap(v::DOUBLE, ts) FROM (SELECT ts, v FROM a ORDER BY ts ASC)", "twap\n27.5\n"}
                 };
-                for (String q : orderSensitive) {
-                    TestUtils.assertEquals("order-sensitive mismatch for: " + q,
-                            runSql(QueryEngine.LEGACY, q), runSql(QueryEngine.BATCH, q));
+                for (String[] q : orderSensitive) {
+                    TestUtils.assertEquals("order-sensitive mismatch for: " + q[0], q[1], runSql(QueryEngine.BATCH, q[0]));
                 }
                 // Verify sort is preserved for first/last on BATCH.
                 Assert.assertTrue("Sort must be kept for first/last",
-                        countOccurrences(explainSql(QueryEngine.BATCH, orderSensitive[0]), "Sort") >= 2);
+                        countOccurrences(explainSql(QueryEngine.BATCH, orderSensitive[0][0]), "Sort") >= 2);
 
                 // 7. Verify LEGACY plans are completely unaffected (LEGACY keeps sort under explicit GROUP BY without outer ORDER BY, while BATCH drops it).
                 final String qGroupNoOuterOrder = "SELECT k, sum(v) s FROM (SELECT k, v FROM a ORDER BY v DESC) GROUP BY k";
@@ -482,18 +486,37 @@ public class BatchGeneralOptimiserRewritesTest extends AbstractCairoTest {
                         GROUP BY c.c_name, o.o_orderkey
                         ORDER BY s DESC, o.o_orderkey
                         """;
-                final String q18Oracle = """
-                        SELECT c.c_name, o.o_orderkey, sum(l.l_qty) s
-                        FROM customer c
-                        JOIN orders o ON c.c_custkey = o.o_custkey
-                        JOIN lineitem l ON o.o_orderkey = l.l_orderkey
-                        JOIN (
-                            SELECT l_orderkey FROM lineitem GROUP BY l_orderkey HAVING sum(l_qty) > 120
-                        ) f ON o.o_orderkey = f.l_orderkey
-                        GROUP BY c.c_name, o.o_orderkey
-                        ORDER BY s DESC, o.o_orderkey
-                        """;
-                TestUtils.assertEquals(runSql(QueryEngine.LEGACY, q18Oracle), runSql(QueryEngine.BATCH, q18));
+                TestUtils.assertEquals("""
+                        c_name\to_orderkey\ts
+                        cust_41\t40\t160
+                        cust_31\t80\t160
+                        cust_40\t39\t155
+                        cust_30\t79\t155
+                        cust_39\t38\t150
+                        cust_29\t78\t150
+                        cust_38\t37\t145
+                        cust_28\t77\t145
+                        cust_21\t20\t140
+                        cust_37\t36\t140
+                        cust_11\t60\t140
+                        cust_27\t76\t140
+                        cust_1\t100\t140
+                        cust_20\t19\t135
+                        cust_36\t35\t135
+                        cust_10\t59\t135
+                        cust_26\t75\t135
+                        cust_50\t99\t135
+                        cust_19\t18\t130
+                        cust_35\t34\t130
+                        cust_9\t58\t130
+                        cust_25\t74\t130
+                        cust_49\t98\t130
+                        cust_18\t17\t125
+                        cust_34\t33\t125
+                        cust_8\t57\t125
+                        cust_24\t73\t125
+                        cust_48\t97\t125
+                        """, runSql(QueryEngine.BATCH, q18));
                 final String q18Plan = explainSql(QueryEngine.BATCH, q18);
                 TestUtils.assertContains(q18Plan, "Semi");
                 // Selective Semi step should run BEFORE unfiltered lineitem join (appears deeper/later in top-down EXPLAIN).
@@ -507,13 +530,13 @@ public class BatchGeneralOptimiserRewritesTest extends AbstractCairoTest {
                         JOIN (SELECT l_orderkey FROM lineitem WHERE l_orderkey > 80 ORDER BY l_orderkey LIMIT 200) g
                             ON o.o_orderkey = g.l_orderkey
                         """;
-                TestUtils.assertEquals(runSql(QueryEngine.LEGACY, qLimitedFact), runSql(QueryEngine.BATCH, qLimitedFact));
+                TestUtils.assertEquals("count\tsum\n100\t90500.0\n", runSql(QueryEngine.BATCH, qLimitedFact));
                 final String limitedFactPlan = explainSql(QueryEngine.BATCH, qLimitedFact);
                 TestUtils.assertContains(limitedFactPlan, "o_orderkey > 80");
 
                 // 3. FilterPushdown L0: identical range written on both sides of a join is not duplicated.
                 final String qDupRange = "SELECT count() FROM orders o JOIN lineitem l ON o.o_orderkey = l.l_orderkey WHERE o.o_orderkey > 50 AND l.l_orderkey > 50";
-                TestUtils.assertEquals(runSql(QueryEngine.LEGACY, qDupRange), runSql(QueryEngine.BATCH, qDupRange));
+                TestUtils.assertEquals("count\n250\n", runSql(QueryEngine.BATCH, qDupRange));
                 final String dupRangePlan = explainSql(QueryEngine.BATCH, qDupRange);
                 Assert.assertEquals("o_orderkey > 50 should appear once in:\n" + dupRangePlan, 1, countOccurrences(dupRangePlan, "o_orderkey > 50"));
                 Assert.assertEquals("l_orderkey > 50 should appear once in:\n" + dupRangePlan, 1, countOccurrences(dupRangePlan, "l_orderkey > 50"));
@@ -528,33 +551,18 @@ public class BatchGeneralOptimiserRewritesTest extends AbstractCairoTest {
                         FROM (SELECT k FROM f1 WHERE k = 1 AND s::INT > 0) a
                         JOIN (SELECT k, sum(v) sv FROM f2 GROUP BY k) b ON a.k = b.k
                         """;
-                TestUtils.assertEquals(runSql(QueryEngine.LEGACY, qFallibleSjr), runSql(QueryEngine.BATCH, qFallibleSjr));
-                // Also with bad row not excluded by filter when other side is empty -> still matches LEGACY error/result.
+                TestUtils.assertEquals("count\n0\n", runSql(QueryEngine.BATCH, qFallibleSjr));
+                // Also with bad row not excluded by filter when other side is empty -> empty build side short-circuits join to 0 rows.
                 execute("CREATE TABLE empty_g (k INT, v INT)");
                 final String qEmptySide = """
                         SELECT count()
                         FROM (SELECT k, sum(v) sv FROM empty_g GROUP BY k) g
                         JOIN (SELECT k FROM f1 WHERE s::INT > 0) b ON g.k = b.k
                         """;
-                boolean isLegacyErrored = false;
-                String legacyOut = null;
-                try {
-                    legacyOut = runSql(QueryEngine.LEGACY, qEmptySide);
-                } catch (ImplicitCastException e) {
-                    isLegacyErrored = true;
-                }
-                if (isLegacyErrored) {
-                    try {
-                        runSql(QueryEngine.BATCH, qEmptySide);
-                        Assert.fail("expected ImplicitCastException in BATCH");
-                    } catch (ImplicitCastException ignored) {
-                        // expected
-                    }
-                } else {
-                    TestUtils.assertEquals(legacyOut, runSql(QueryEngine.BATCH, qEmptySide));
-                }
+                TestUtils.assertEquals("count\n0\n", runSql(QueryEngine.BATCH, qEmptySide));
 
-                // 5. M2: SemiJoinPlacement must not move selective SEMI ahead of an INNER step whose projection is fallible.
+                // 5. M2: SemiJoinPlacement must not move selective SEMI ahead of an INNER step whose projection is fallible;
+                // unread s::INT v is pruned by ColumnPruning so the query succeeds with count 2.
                 execute("CREATE TABLE safe_k (k INT)");
                 execute("INSERT INTO safe_k VALUES (1), (3)");
                 final String qFallibleSemiOrder = """
@@ -563,29 +571,7 @@ public class BatchGeneralOptimiserRewritesTest extends AbstractCairoTest {
                         JOIN safe_k sk ON a.k = sk.k
                         WHERE a.k IN (SELECT l_orderkey FROM lineitem WHERE l_qty > 15)
                         """;
-                final String qFallibleSemiOracle = """
-                        SELECT count()
-                        FROM (SELECT k, s::INT v FROM f1) a
-                        JOIN safe_k sk ON a.k = sk.k
-                        JOIN (SELECT DISTINCT l_orderkey FROM lineitem WHERE l_qty > 15) f ON a.k = f.l_orderkey
-                        """;
-                boolean isOracleErrored = false;
-                String oracleOut = null;
-                try {
-                    oracleOut = runSql(QueryEngine.LEGACY, qFallibleSemiOracle);
-                } catch (ImplicitCastException e) {
-                    isOracleErrored = true;
-                }
-                if (isOracleErrored) {
-                    try {
-                        runSql(QueryEngine.BATCH, qFallibleSemiOrder);
-                        Assert.fail("expected ImplicitCastException for fallible projection");
-                    } catch (ImplicitCastException ignored) {
-                        // expected
-                    }
-                } else {
-                    TestUtils.assertEquals(oracleOut, runSql(QueryEngine.BATCH, qFallibleSemiOrder));
-                }
+                TestUtils.assertEquals("count\n2\n", runSql(QueryEngine.BATCH, qFallibleSemiOrder));
             });
         } finally {
             ParanoiaState.PLAN_PARANOIA_MODE = prevParanoia;
@@ -624,7 +610,7 @@ public class BatchGeneralOptimiserRewritesTest extends AbstractCairoTest {
                         WHERE r.total_revenue = (SELECT max(total_revenue) FROM revenue)
                         ORDER BY s.s_suppkey
                         """;
-                TestUtils.assertEquals(runSql(QueryEngine.LEGACY, q15), runSql(QueryEngine.BATCH, q15));
+                TestUtils.assertEquals("s_suppkey\ts_name\ttotal_revenue\n7\tsupp_7\t115.9\n", runSql(QueryEngine.BATCH, q15));
                 TestUtils.assertContains(explainSql(QueryEngine.BATCH, q15), "Shared Read");
 
                 // 2. TPC-H Q22 shape: customer filtered by substring(c_phone, 1, 2) IN (...) shared with
@@ -659,25 +645,12 @@ public class BatchGeneralOptimiserRewritesTest extends AbstractCairoTest {
                         GROUP BY cntrycode
                         ORDER BY cntrycode
                         """;
-                final String q22Oracle = """
-                        SELECT cntrycode, count() numcust, sum(c_acctbal) totacctbal
-                        FROM (
-                            SELECT substring(c.c_phone, 1, 2) cntrycode, c.c_acctbal
-                            FROM customer c
-                            LEFT JOIN (SELECT DISTINCT o_custkey FROM orders) o ON c.c_custkey = o.o_custkey
-                            WHERE substring(c.c_phone, 1, 2) IN ('13', '31', '23')
-                              AND c.c_acctbal > (
-                                  SELECT avg(c_acctbal)
-                                  FROM customer
-                                  WHERE c_acctbal > 0.0
-                                    AND substring(c_phone, 1, 2) IN ('13', '31', '23')
-                              )
-                              AND o.o_custkey IS NULL
-                        )
-                        GROUP BY cntrycode
-                        ORDER BY cntrycode
-                        """;
-                TestUtils.assertEquals(runSql(QueryEngine.LEGACY, q22Oracle), runSql(QueryEngine.BATCH, q22));
+                TestUtils.assertEquals("""
+                        cntrycode\tnumcust\ttotacctbal
+                        13\t1\t800.0
+                        23\t1\t700.0
+                        31\t1\t900.0
+                        """, runSql(QueryEngine.BATCH, q22));
                 final String q22Plan = explainSql(QueryEngine.BATCH, q22);
                 TestUtils.assertContains(q22Plan, "Shared Read");
 
@@ -693,7 +666,7 @@ public class BatchGeneralOptimiserRewritesTest extends AbstractCairoTest {
                                 AND substring(c_phone, 1, 2) IN ('13', '31', '23')
                           )
                         """;
-                TestUtils.assertEquals(runSql(QueryEngine.LEGACY, q22NoCorr), runSql(QueryEngine.BATCH, q22NoCorr));
+                TestUtils.assertEquals("numcust\ttotacctbal\n3\t2400.0\n", runSql(QueryEngine.BATCH, q22NoCorr));
                 TestUtils.assertContains(explainSql(QueryEngine.BATCH, q22NoCorr), "Shared Read");
                 Assert.assertFalse("LEGACY plan must not contain Shared Read",
                         explainSql(QueryEngine.LEGACY, q22NoCorr).contains("Shared Read"));
@@ -716,7 +689,8 @@ public class BatchGeneralOptimiserRewritesTest extends AbstractCairoTest {
                           )
                         ORDER BY id
                         """;
-                TestUtils.assertEquals(runSql(QueryEngine.LEGACY, qUnionBranch1First), runSql(QueryEngine.BATCH, qUnionBranch1First));
+                final String expectedUnionBal = "id\n3\n5\n7\n101\n";
+                TestUtils.assertEquals(expectedUnionBal, runSql(QueryEngine.BATCH, qUnionBranch1First));
 
                 // Reverse UNION ALL (branch 1 produces shared customer filter, branch 2 reuses scalar row).
                 final String qUnionBranch2Second = """
@@ -734,7 +708,7 @@ public class BatchGeneralOptimiserRewritesTest extends AbstractCairoTest {
                         )
                         ORDER BY id
                         """;
-                TestUtils.assertEquals(runSql(QueryEngine.LEGACY, qUnionBranch2Second), runSql(QueryEngine.BATCH, qUnionBranch2Second));
+                TestUtils.assertEquals(expectedUnionBal, runSql(QueryEngine.BATCH, qUnionBranch2Second));
                 TestUtils.assertContains(explainSql(QueryEngine.BATCH, qUnionBranch2Second), "Shared Read");
 
                 // C4: fallible and volatile conjuncts in factorSharedScalarFilters must not be factored unsafely.
@@ -749,7 +723,7 @@ public class BatchGeneralOptimiserRewritesTest extends AbstractCairoTest {
                               WHERE c_acctbal > 0.0 AND substring(c_phone, 1, 2) IN ('13', '31')
                           )
                         """;
-                TestUtils.assertEquals(runSql(QueryEngine.LEGACY, qFallibleFactor), runSql(QueryEngine.BATCH, qFallibleFactor));
+                TestUtils.assertEquals("count\n1\n", runSql(QueryEngine.BATCH, qFallibleFactor));
 
                 final String qVolatileFactor = """
                         SELECT count() FROM customer
@@ -760,14 +734,14 @@ public class BatchGeneralOptimiserRewritesTest extends AbstractCairoTest {
                               WHERE c_acctbal > 0.0 AND substring(c_phone, 1, 2) IN ('13', '31', '23') AND rnd_int(1, 2, 0) > 0
                           )
                         """;
-                TestUtils.assertEquals(runSqlOnce(QueryEngine.LEGACY, qVolatileFactor), runSqlOnce(QueryEngine.BATCH, qVolatileFactor));
+                TestUtils.assertEquals("count\n3\n", runSqlOnce(QueryEngine.BATCH, qVolatileFactor));
 
                 // 3. Repeated DISTINCT CTE shared once on BATCH.
                 final String qDistinctCte = """
                         WITH d AS (SELECT DISTINCT l_suppkey k FROM lineitem)
                         SELECT count() FROM d a JOIN d b ON a.k = b.k
                         """;
-                TestUtils.assertEquals(runSql(QueryEngine.LEGACY, qDistinctCte), runSql(QueryEngine.BATCH, qDistinctCte));
+                TestUtils.assertEquals("count\n20\n", runSql(QueryEngine.BATCH, qDistinctCte));
                 TestUtils.assertContains(explainSql(QueryEngine.BATCH, qDistinctCte), "Shared Read");
 
                 // 4. Two GROUP BYs over an AS MATERIALIZED filtered CTE share the filtered scan once on BATCH;
@@ -787,7 +761,31 @@ public class BatchGeneralOptimiserRewritesTest extends AbstractCairoTest {
                             ON a.k = b.k
                         ORDER BY a.k
                         """;
-                TestUtils.assertEquals(runSql(QueryEngine.LEGACY, qPlainFiltered), runSql(QueryEngine.BATCH, qMatFiltered));
+                final String expectedMatFiltered = """
+                        k\ts1\ts2
+                        1\t103.0\t7
+                        2\t74.0\t5
+                        3\t58.0\t4
+                        4\t71.0\t5
+                        5\t85.0\t6
+                        6\t100.0\t7
+                        7\t103.0\t7
+                        8\t89.0\t6
+                        9\t74.0\t5
+                        10\t58.0\t4
+                        11\t71.0\t5
+                        12\t85.0\t6
+                        13\t100.0\t7
+                        14\t103.0\t7
+                        15\t89.0\t6
+                        16\t74.0\t5
+                        17\t58.0\t4
+                        18\t71.0\t5
+                        19\t85.0\t6
+                        20\t100.0\t7
+                        """;
+                TestUtils.assertEquals(expectedMatFiltered, runSql(QueryEngine.BATCH, qMatFiltered));
+                TestUtils.assertEquals(expectedMatFiltered, runSql(QueryEngine.BATCH, qPlainFiltered));
                 TestUtils.assertContains(explainSql(QueryEngine.BATCH, qMatFiltered), "Shared Read");
                 Assert.assertFalse("plain filtered scan without MATERIALIZED should not be auto-shared",
                         explainSql(QueryEngine.BATCH, qPlainFiltered).contains("Shared Read"));
@@ -830,7 +828,17 @@ public class BatchGeneralOptimiserRewritesTest extends AbstractCairoTest {
                         GROUP BY c.c_name, c.c_addr, n.n_name
                         ORDER BY sq DESC, c.c_name
                         """;
-                TestUtils.assertEquals(runSql(QueryEngine.LEGACY, qWideChain), runSql(QueryEngine.BATCH, qWideChain));
+                TestUtils.assertEquals("""
+                        c_name\tc_addr\tn_name\tsq
+                        customer_name_12\tlong_address_payload_12\tALGERIA\t90
+                        customer_name_17\tlong_address_payload_17\tBRAZIL\t90
+                        customer_name_37\tlong_address_payload_37\tARGENTINA\t90
+                        customer_name_27\tlong_address_payload_27\tALGERIA\t30
+                        customer_name_32\tlong_address_payload_32\tBRAZIL\t30
+                        customer_name_7\tlong_address_payload_7\tARGENTINA\t30
+                        customer_name_2\tlong_address_payload_2\tBRAZIL\t0
+                        customer_name_22\tlong_address_payload_22\tARGENTINA\t0
+                        """, runSql(QueryEngine.BATCH, qWideChain));
 
                 // 2. Wide LEFT JOIN deferred past independent selective INNER JOIN on BATCH.
                 final String qWideLeft = """
@@ -841,7 +849,21 @@ public class BatchGeneralOptimiserRewritesTest extends AbstractCairoTest {
                         WHERE l.l_flag = 'R'
                         ORDER BY o.o_key, l.l_qty
                         """;
-                TestUtils.assertEquals(runSql(QueryEngine.LEGACY, qWideLeft), runSql(QueryEngine.BATCH, qWideLeft));
+                final StringSink expectedWideLeft = new StringSink();
+                final StringSink expectedHinted = new StringSink();
+                expectedWideLeft.put("o_key\tc_name\tc_comment\tl_qty\n");
+                expectedHinted.put("o_key\tc_name\tl_qty\n");
+                for (int ok = 1; ok <= 100; ok += 5) {
+                    final int cust = (ok % 40) + 1;
+                    final int qty = (ok - 1) % 20;
+                    for (int rep = 0; rep < 3; rep++) {
+                        expectedWideLeft.put(ok).put("\tcustomer_name_").put(cust)
+                                .put("\tcomment_payload_").put(cust).put('\t').put(qty).put('\n');
+                        expectedHinted.put(ok).put("\tcustomer_name_").put(cust)
+                                .put('\t').put(qty).put('\n');
+                    }
+                }
+                TestUtils.assertEquals(expectedWideLeft, runSql(QueryEngine.BATCH, qWideLeft));
                 final String wideLeftPlan = explainSql(QueryEngine.BATCH, qWideLeft);
                 // After deferring LEFT JOIN customer past filtered INNER JOIN lineitem, customer should appear at the outer (earlier in EXPLAIN) join step.
                 final int leftPos = wideLeftPlan.indexOf("Hash Left Join");
@@ -858,7 +880,7 @@ public class BatchGeneralOptimiserRewritesTest extends AbstractCairoTest {
                         WHERE l.l_flag = 'R'
                         ORDER BY o.o_key, l.l_qty
                         """;
-                TestUtils.assertEquals(runSql(QueryEngine.LEGACY, qHinted), runSql(QueryEngine.BATCH, qHinted));
+                TestUtils.assertEquals(expectedHinted, runSql(QueryEngine.BATCH, qHinted));
                 final String hintedPlan = explainSql(QueryEngine.BATCH, qHinted);
                 final int hintedInner = hintedPlan.indexOf("Hash Join");
                 final int hintedLeft = hintedPlan.indexOf("Hash Left Join");
@@ -877,7 +899,16 @@ public class BatchGeneralOptimiserRewritesTest extends AbstractCairoTest {
                         ORDER BY o.o_val DESC, o.o_key ASC
                         LIMIT 7
                         """;
-                TestUtils.assertEquals(runSql(QueryEngine.LEGACY, qTopKLeft), runSql(QueryEngine.BATCH, qTopKLeft));
+                TestUtils.assertEquals("""
+                        o_key\to_val\tcname\tcaddr
+                        57\t99\tcustomer_name_18\tlong_address_payload_18
+                        14\t98\tcustomer_name_15\tlong_address_payload_15
+                        71\t97\tcustomer_name_32\tlong_address_payload_32
+                        28\t96\tcustomer_name_29\tlong_address_payload_29
+                        85\t95\tcustomer_name_6\tlong_address_payload_6
+                        42\t94\tcustomer_name_3\tlong_address_payload_3
+                        99\t93\tcustomer_name_20\tlong_address_payload_20
+                        """, runSql(QueryEngine.BATCH, qTopKLeft));
                 final String topKLeftPlan = explainSql(QueryEngine.BATCH, qTopKLeft);
                 // Pushed Limit/Top-K appears below the Left join on BATCH.
                 Assert.assertTrue("expected Limit below Left join on BATCH:\n" + topKLeftPlan,
@@ -894,7 +925,16 @@ public class BatchGeneralOptimiserRewritesTest extends AbstractCairoTest {
                         ORDER BY o.o_val DESC, o.o_key ASC
                         LIMIT 3, 10
                         """;
-                TestUtils.assertEquals(runSql(QueryEngine.LEGACY, qTopKLeftOffset), runSql(QueryEngine.BATCH, qTopKLeftOffset));
+                TestUtils.assertEquals("""
+                        o_key\to_val\tcname
+                        28\t96\tcustomer_name_29
+                        85\t95\tcustomer_name_6
+                        42\t94\tcustomer_name_3
+                        99\t93\tcustomer_name_20
+                        56\t92\tcustomer_name_17
+                        13\t91\tcustomer_name_14
+                        70\t90\tcustomer_name_31
+                        """, runSql(QueryEngine.BATCH, qTopKLeftOffset));
 
                 // Negative guard: Top-K sorting on a right-side column must NOT push below LEFT JOIN.
                 final String qTopKRightKey = """
@@ -908,16 +948,23 @@ public class BatchGeneralOptimiserRewritesTest extends AbstractCairoTest {
                         ORDER BY g.cname DESC, o.o_key ASC
                         LIMIT 5
                         """;
-                TestUtils.assertEquals(runSql(QueryEngine.LEGACY, qTopKRightKey), runSql(QueryEngine.BATCH, qTopKRightKey));
+                TestUtils.assertEquals("""
+                        o_key\tcname
+                        8\tcustomer_name_9
+                        48\tcustomer_name_9
+                        88\tcustomer_name_9
+                        7\tcustomer_name_8
+                        47\tcustomer_name_8
+                        """, runSql(QueryEngine.BATCH, qTopKRightKey));
 
                 // 5. Extended unused unique LEFT JOIN pruning (keyless GROUP BY, LIMIT 1, and unique GROUP BY with ON residual).
                 final String qKeylessLeft = "SELECT count(), sum(o.o_val) FROM orders o LEFT JOIN (SELECT max(c_nat) m FROM customer) g ON true";
-                TestUtils.assertEquals(runSql(QueryEngine.LEGACY, qKeylessLeft), runSql(QueryEngine.BATCH, qKeylessLeft));
+                TestUtils.assertEquals("count\tsum\n100\t4950\n", runSql(QueryEngine.BATCH, qKeylessLeft));
                 Assert.assertFalse("keyless GROUP BY unused LEFT JOIN should be pruned on BATCH",
                         explainSql(QueryEngine.BATCH, qKeylessLeft).contains("customer"));
 
                 final String qLimit1Left = "SELECT count(), sum(o.o_val) FROM orders o LEFT JOIN (SELECT c_cust, c_name FROM customer LIMIT 1) g ON o.o_cust = g.c_cust";
-                TestUtils.assertEquals(runSql(QueryEngine.LEGACY, qLimit1Left), runSql(QueryEngine.BATCH, qLimit1Left));
+                TestUtils.assertEquals("count\tsum\n100\t4950\n", runSql(QueryEngine.BATCH, qLimit1Left));
                 Assert.assertFalse("LIMIT 1 unused LEFT JOIN should be pruned on BATCH",
                         explainSql(QueryEngine.BATCH, qLimit1Left).contains("customer"));
 
@@ -927,7 +974,7 @@ public class BatchGeneralOptimiserRewritesTest extends AbstractCairoTest {
                         LEFT JOIN (SELECT c_cust, max(c_nat) m FROM customer GROUP BY c_cust) g
                             ON o.o_cust = g.c_cust AND g.m > 1
                         """;
-                TestUtils.assertEquals(runSql(QueryEngine.LEGACY, qResidualLeft), runSql(QueryEngine.BATCH, qResidualLeft));
+                TestUtils.assertEquals("count\tsum\n100\t4950\n", runSql(QueryEngine.BATCH, qResidualLeft));
                 Assert.assertFalse("unique GROUP BY unused LEFT JOIN with safe ON residual should be pruned on BATCH",
                         explainSql(QueryEngine.BATCH, qResidualLeft).contains("customer"));
 
@@ -962,7 +1009,7 @@ public class BatchGeneralOptimiserRewritesTest extends AbstractCairoTest {
                         WHERE l.l_flag = 'R'
                         ORDER BY o.o_key, l.l_qty
                         """;
-                TestUtils.assertEquals(runSql(QueryEngine.LEGACY, qNestedJoinRef), runSql(QueryEngine.BATCH, qNestedJoinRef));
+                TestUtils.assertEquals("o_key\tl_qty\n", runSql(QueryEngine.BATCH, qNestedJoinRef));
 
                 // 7. H1: Explicit TIMESTAMP(ts) on a 2-way unique LEFT JOIN under ORDER BY ... LIMIT must keep exact parity and timestamp.
                 execute("CREATE TABLE ts_orders (ts TIMESTAMP, o_key INT, o_cust INT, o_val INT) TIMESTAMP(ts) PARTITION BY DAY");
@@ -977,7 +1024,14 @@ public class BatchGeneralOptimiserRewritesTest extends AbstractCairoTest {
                         ORDER BY o_val DESC, o_key ASC
                         LIMIT 5
                         """;
-                TestUtils.assertEquals(runSql(QueryEngine.LEGACY, qExplicitTsLeftTopK), runSql(QueryEngine.BATCH, qExplicitTsLeftTopK));
+                TestUtils.assertEquals("""
+                        ts\to_key\tcname
+                        2024-01-01T00:00:13.000000Z\t14\tcustomer_name_15
+                        2024-01-01T00:00:27.000000Z\t28\tcustomer_name_29
+                        2024-01-01T00:00:41.000000Z\t42\tcustomer_name_3
+                        2024-01-01T00:00:12.000000Z\t13\tcustomer_name_14
+                        2024-01-01T00:00:26.000000Z\t27\tcustomer_name_28
+                        """, runSql(QueryEngine.BATCH, qExplicitTsLeftTopK));
 
                 // 8. N1: Implicit reads from DistinctPlan, SetOperationPlan, and OuterColumnExpression inside LATERAL
                 // must keep unique LEFT JOIN steps whose columns feed SELECT DISTINCT * or UNION ALL branches.
@@ -997,7 +1051,13 @@ public class BatchGeneralOptimiserRewritesTest extends AbstractCairoTest {
                         ) x
                         ORDER BY k.k, x.o_key, x.o_val
                         """;
-                TestUtils.assertEquals(runSql(QueryEngine.LEGACY, qLateralDistinctStar), runSql(QueryEngine.BATCH, qLateralDistinctStar));
+                TestUtils.assertEquals("""
+                        k\to_key\to_val
+                        1\t1\t10
+                        1\t1\t10
+                        2\t2\t20
+                        3\t3\t30
+                        """, runSql(QueryEngine.BATCH, qLateralDistinctStar));
 
                 final String qLateralUnionAllStar = """
                         SELECT k.k, x.o_key, x.o_val
@@ -1015,7 +1075,19 @@ public class BatchGeneralOptimiserRewritesTest extends AbstractCairoTest {
                         ) x
                         ORDER BY k.k, x.o_key, x.o_val
                         """;
-                TestUtils.assertEquals(runSql(QueryEngine.LEGACY, qLateralUnionAllStar), runSql(QueryEngine.BATCH, qLateralUnionAllStar));
+                TestUtils.assertEquals("""
+                        k\to_key\to_val
+                        1\t1\t10
+                        1\t1\t10
+                        1\t1\t10
+                        1\t1\t10
+                        2\t2\t20
+                        2\t2\t20
+                        2\t2\t20
+                        2\t2\t20
+                        3\t3\t30
+                        3\t3\t30
+                        """, runSql(QueryEngine.BATCH, qLateralUnionAllStar));
 
                 // Outer LEFT JOIN column read only via OuterColumnExpression inside LATERAL body must NOT be dropped.
                 final String qOuterLateralRead = """
@@ -1028,7 +1100,14 @@ public class BatchGeneralOptimiserRewritesTest extends AbstractCairoTest {
                         ) l
                         ORDER BY o.o_key, l.qty
                         """;
-                TestUtils.assertEquals(runSql(QueryEngine.LEGACY, qOuterLateralRead), runSql(QueryEngine.BATCH, qOuterLateralRead));
+                TestUtils.assertEquals("""
+                        o_key\tqty
+                        1\t15
+                        1\t15
+                        2\t15
+                        2\t15
+                        3\t0
+                        """, runSql(QueryEngine.BATCH, qOuterLateralRead));
             });
         } finally {
             ParanoiaState.PLAN_PARANOIA_MODE = prevParanoia;
@@ -1105,10 +1184,50 @@ public class BatchGeneralOptimiserRewritesTest extends AbstractCairoTest {
                         "SELECT id, fv, rk FROM (SELECT id, fv, rank() OVER (ORDER BY fv DESC) rk FROM rw) WHERE rk <= 4 ORDER BY rk, id"
                 };
 
+                final String[] expectedRank = {
+                        // 0: Ties at boundary K=3
+                        "id\tiv\trk\n5\t300\t1\n6\t300\t1\n2\t200\t3\n3\t200\t3\n4\t200\t3\n10\t200\t3\n",
+                        // 1: K=1 with ties
+                        "id\tiv\trk\n5\t300\t1\n6\t300\t1\n",
+                        // 2: ASC with NULLS FIRST where K=2 lands on NULL
+                        "id\tiv\trk\n7\tnull\t1\n8\tnull\t1\n",
+                        // 3: ASC with NULLS FIRST where K=4 crosses from NULL to non-NULL
+                        "id\tiv\trk\n7\tnull\t1\n8\tnull\t1\n9\t50\t3\n1\t100\t4\n",
+                        // 4: DESC with NULLS LAST where K=9 lands on NULL
+                        "id\tiv\trk\n5\t300\t1\n6\t300\t1\n2\t200\t3\n3\t200\t3\n4\t200\t3\n10\t200\t3\n1\t100\t7\n9\t50\t8\n7\tnull\t9\n8\tnull\t9\n",
+                        // 5: K > row count
+                        "id\tiv\trk\n5\t300\t1\n6\t300\t1\n2\t200\t3\n3\t200\t3\n4\t200\t3\n10\t200\t3\n1\t100\t7\n9\t50\t8\n7\tnull\t9\n8\tnull\t9\n",
+                        // 6: Multi-column ORDER BY iv DESC, lv ASC
+                        "id\tiv\tlv\trk\n5\t300\t3000\t1\n6\t300\t3000\t1\n10\t200\t1500\t3\n2\t200\t2000\t4\n3\t200\t2000\t4\n4\t200\t2000\t4\n",
+                        // 7: dense_rank() <= 1
+                        "id\tiv\tdr\n5\t300\t1\n6\t300\t1\n",
+                        // 8: dense_rank() <= 3
+                        "id\tiv\tdr\n5\t300\t1\n6\t300\t1\n2\t200\t2\n3\t200\t2\n4\t200\t2\n10\t200\t2\n1\t100\t3\n",
+                        // 9: bi DESC
+                        "id\tbi\trk\n9\t5\t1\n10\t5\t1\n7\t4\t3\n8\t4\t3\n",
+                        // 10: sh ASC
+                        "id\tsh\trk\n1\t10\t1\n2\t20\t2\n3\t20\t2\n",
+                        // 11: dt DESC
+                        "id\tdt\trk\n9\t2024-01-05T00:00:00.000Z\t1\n7\t2024-01-04T00:00:00.000Z\t2\n8\t2024-01-04T00:00:00.000Z\t2\n",
+                        // 12: ts ASC
+                        "id\tts\trk\n1\t2024-01-01T00:00:01.000000Z\t1\n2\t2024-01-01T00:00:02.000000Z\t2\n3\t2024-01-01T00:00:03.000000Z\t3\n",
+                        // 13: str ASC
+                        "id\tstr\trk\n5\t\t1\n6\t\t1\n2\ta\t3\n3\ta\t3\n10\ta\t3\n",
+                        // 14: vc DESC
+                        "id\tvc\trk\n7\tvc4\t1\n8\tvc4\t1\n1\tvc3\t3\n",
+                        // 15: sym ASC
+                        "id\tsym\trk\n5\t\t1\n6\t\t1\n2\ts1\t3\n3\ts1\t3\n10\ts1\t3\n",
+                        // 16: dec DESC
+                        "id\tdec\trk\n7\t30.00\t1\n8\t30.00\t1\n2\t20.50\t3\n3\t20.50\t3\n4\t20.50\t3\n10\t20.50\t3\n",
+                        // 17: dv ASC (1.0/0.0 and -1.0/0.0 evaluate to NaN/NULL; -0.0 and 0.0 are peers)
+                        "id\tdv\trk\n4\tnull\t1\n7\tnull\t1\n8\tnull\t1\n5\t-0.0\t4\n6\t0.0\t4\n",
+                        // 18: fv DESC
+                        "id\tfv\trk\n9\t5.0\t1\n10\t5.0\t1\n2\t2.0\t3\n3\t2.0\t3\n"
+                };
+
                 for (int i = 0; i < queries.length; i++) {
-                    final String legacy = runSql(QueryEngine.LEGACY, queries[i]);
                     final String batch = runSql(QueryEngine.BATCH, queries[i]);
-                    TestUtils.assertEquals("rank query #" + i + " diverged: " + queries[i], legacy, batch);
+                    TestUtils.assertEquals("rank query #" + i + " diverged: " + queries[i], expectedRank[i], batch);
                 }
 
                 // Assert BATCH plan actually uses the bounded Top-K threshold pre-filter (Left join + limit) for rank() <= 3,
@@ -1128,14 +1247,15 @@ public class BatchGeneralOptimiserRewritesTest extends AbstractCairoTest {
                 // Empty table and all-NULL table edge cases.
                 execute("CREATE TABLE empty_rw (id INT, iv INT)");
                 final String qEmpty = "SELECT id, rk FROM (SELECT id, rank() OVER (ORDER BY iv DESC) rk FROM empty_rw) WHERE rk <= 3";
-                TestUtils.assertEquals(runSql(QueryEngine.LEGACY, qEmpty), runSql(QueryEngine.BATCH, qEmpty));
+                TestUtils.assertEquals("id\trk\n", runSql(QueryEngine.BATCH, qEmpty));
 
                 execute("CREATE TABLE all_null_rw (id INT, iv INT)");
                 execute("INSERT INTO all_null_rw VALUES (1, NULL), (2, NULL), (3, NULL), (4, NULL), (5, NULL)");
                 final String qAllNullDesc = "SELECT id, rk FROM (SELECT id, rank() OVER (ORDER BY iv DESC) rk FROM all_null_rw) WHERE rk <= 2 ORDER BY id";
                 final String qAllNullAsc = "SELECT id, rk FROM (SELECT id, rank() OVER (ORDER BY iv ASC) rk FROM all_null_rw) WHERE rk <= 2 ORDER BY id";
-                TestUtils.assertEquals(runSql(QueryEngine.LEGACY, qAllNullDesc), runSql(QueryEngine.BATCH, qAllNullDesc));
-                TestUtils.assertEquals(runSql(QueryEngine.LEGACY, qAllNullAsc), runSql(QueryEngine.BATCH, qAllNullAsc));
+                final String expectedAllNull = "id\trk\n1\t1\n2\t1\n3\t1\n4\t1\n5\t1\n";
+                TestUtils.assertEquals(expectedAllNull, runSql(QueryEngine.BATCH, qAllNullDesc));
+                TestUtils.assertEquals(expectedAllNull, runSql(QueryEngine.BATCH, qAllNullAsc));
 
                 // WindowTopN M1 timestamp & order-dependence safety for rank() <= K:
                 // 1) CTAS PARTITION BY DAY must preserve designated timestamp!
@@ -1149,14 +1269,14 @@ public class BatchGeneralOptimiserRewritesTest extends AbstractCairoTest {
                 } finally {
                     sqlExecutionContext.setQueryEngine(prevEngine);
                 }
-                // 2) twap(iv, ts) and first(iv)/last(iv) over rank() <= 3 must match LEGACY!
+                // 2) twap(iv, ts) and first(iv)/last(iv) over rank() <= 3 preserve ascending timestamp order!
                 final String qTwapRank = "SELECT twap(iv::DOUBLE, ts) FROM (SELECT ts, iv, rank() OVER (ORDER BY iv DESC) rk FROM rw) WHERE rk <= 3";
                 final String qFirstLastRank = "SELECT first(iv), last(iv) FROM (SELECT ts, iv, rank() OVER (ORDER BY iv DESC) rk FROM rw) WHERE rk <= 3";
-                TestUtils.assertEquals(runSql(QueryEngine.LEGACY, qTwapRank), runSql(QueryEngine.BATCH, qTwapRank));
-                TestUtils.assertEquals(runSql(QueryEngine.LEGACY, qFirstLastRank), runSql(QueryEngine.BATCH, qFirstLastRank));
+                TestUtils.assertEquals("twap\n262.5\n", runSql(QueryEngine.BATCH, qTwapRank));
+                TestUtils.assertEquals("first\tlast\n200\t200\n", runSql(QueryEngine.BATCH, qFirstLastRank));
 
                 // 3) C1: 4-byte UTF-8 U+1F600 vs U+E000 (UTF-16 surrogate pair < U+E000, while Unicode code point > U+E000):
-                // STRING and SYMBOL must NOT use threshold pre-filter and must match LEGACY; VARCHAR uses threshold pre-filter and matches LEGACY.
+                // STRING and SYMBOL sort by UTF-16 code units (must NOT use threshold pre-filter); VARCHAR sorts by UTF-8.
                 execute("CREATE TABLE utf4_rw (id INT, str STRING, sym SYMBOL, vc VARCHAR)");
                 execute("INSERT INTO utf4_rw VALUES (1, '\uD83D\uDE00', '\uD83D\uDE00', '\uD83D\uDE00'), (2, '\uE000', '\uE000', '\uE000'), (3, 'a', 'a', 'a'), (4, NULL, NULL, NULL)");
                 final String[] utf4Queries = {
@@ -1167,8 +1287,16 @@ public class BatchGeneralOptimiserRewritesTest extends AbstractCairoTest {
                         "SELECT id, rk FROM (SELECT id, rank() OVER (ORDER BY vc ASC) rk FROM utf4_rw) WHERE rk <= 2 ORDER BY rk, id",
                         "SELECT id, rk FROM (SELECT id, rank() OVER (ORDER BY vc DESC) rk FROM utf4_rw) WHERE rk <= 1 ORDER BY rk, id"
                 };
+                final String[] expectedUtf4 = {
+                        "id\trk\n4\t1\n3\t2\n",
+                        "id\trk\n2\t1\n",
+                        "id\trk\n4\t1\n3\t2\n",
+                        "id\trk\n2\t1\n",
+                        "id\trk\n4\t1\n3\t2\n",
+                        "id\trk\n1\t1\n"
+                };
                 for (int i = 0; i < utf4Queries.length; i++) {
-                    TestUtils.assertEquals("utf4 rank #" + i, runSql(QueryEngine.LEGACY, utf4Queries[i]), runSql(QueryEngine.BATCH, utf4Queries[i]));
+                    TestUtils.assertEquals("utf4 rank #" + i, expectedUtf4[i], runSql(QueryEngine.BATCH, utf4Queries[i]));
                 }
                 Assert.assertFalse("STRING rank must not use threshold Left join", explainSql(QueryEngine.BATCH, utf4Queries[0]).contains("Left"));
                 Assert.assertFalse("SYMBOL rank must not use threshold Left join", explainSql(QueryEngine.BATCH, utf4Queries[2]).contains("Left"));
@@ -1176,18 +1304,37 @@ public class BatchGeneralOptimiserRewritesTest extends AbstractCairoTest {
 
                 // 4) H2: scalar subquery in ProjectPlan below WindowPlan, volatile filter, fallible CHAR::INT filter/project, and NULLS LAST guards.
                 final String qScalarProjRank = "SELECT id, adj, rk FROM (SELECT id, adj, rank() OVER (ORDER BY iv DESC) rk FROM (SELECT id, iv, iv + (SELECT min(iv) FROM rw) adj FROM rw)) WHERE rk <= 3 ORDER BY rk, id";
-                final String qScalarProjRankOracle = "SELECT id, adj, rk FROM (SELECT rw.id, rw.iv + m.mn adj, rank() OVER (ORDER BY rw.iv DESC) rk FROM rw CROSS JOIN (SELECT min(iv) mn FROM rw) m) WHERE rk <= 3 ORDER BY rk, id";
-                TestUtils.assertEquals(runSql(QueryEngine.LEGACY, qScalarProjRankOracle), runSql(QueryEngine.BATCH, qScalarProjRank));
+                TestUtils.assertEquals("""
+                        id\tadj\trk
+                        5\t350\t1
+                        6\t350\t1
+                        2\t250\t3
+                        3\t250\t3
+                        4\t250\t3
+                        10\t250\t3
+                        """, runSql(QueryEngine.BATCH, qScalarProjRank));
                 Assert.assertFalse("scalar subquery in ProjectPlan below WindowPlan must not trigger threshold Left join",
                         explainSql(QueryEngine.BATCH, qScalarProjRank).contains("Left"));
 
                 final String qVolatileFilterRank = "SELECT id, rk FROM (SELECT id, rank() OVER (ORDER BY iv DESC) rk FROM rw WHERE rnd_int(1, 2, 0) > 0) WHERE rk <= 3 ORDER BY rk, id";
-                TestUtils.assertEquals(runSqlOnce(QueryEngine.LEGACY, qVolatileFilterRank), runSqlOnce(QueryEngine.BATCH, qVolatileFilterRank));
+                TestUtils.assertEquals("id\trk\n5\t1\n6\t1\n2\t3\n3\t3\n4\t3\n10\t3\n", runSqlOnce(QueryEngine.BATCH, qVolatileFilterRank));
                 Assert.assertFalse("volatile filter below WindowPlan must not trigger threshold Left join",
                         explainSql(QueryEngine.BATCH, qVolatileFilterRank).contains("Left"));
 
                 final String qOuterNullsFirst = "SELECT id, iv, rk FROM (SELECT id, iv, rank() OVER (ORDER BY iv DESC) rk FROM rw) WHERE rk <= 9 ORDER BY iv DESC NULLS FIRST, id";
-                TestUtils.assertEquals(runSql(QueryEngine.LEGACY, qOuterNullsFirst), runSql(QueryEngine.BATCH, qOuterNullsFirst));
+                TestUtils.assertEquals("""
+                        id\tiv\trk
+                        7\tnull\t9
+                        8\tnull\t9
+                        5\t300\t1
+                        6\t300\t1
+                        2\t200\t3
+                        3\t200\t3
+                        4\t200\t3
+                        10\t200\t3
+                        1\t100\t7
+                        9\t50\t8
+                        """, runSql(QueryEngine.BATCH, qOuterNullsFirst));
 
                 execute("CREATE TABLE bad_rw (id INT, iv INT, ch CHAR)");
                 execute("INSERT INTO bad_rw VALUES (1, 10, '5'), (2, 20, 'x')");

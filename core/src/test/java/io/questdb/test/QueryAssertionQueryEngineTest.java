@@ -24,29 +24,16 @@
 
 package io.questdb.test;
 
-import io.questdb.PropertyKey;
-import io.questdb.cairo.CairoConfiguration;
-import io.questdb.cairo.CairoConfigurationWrapper;
-import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.ColumnType;
-import io.questdb.cairo.read.ScanReadMode;
-import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.sql.Record;
 import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompiler;
-import io.questdb.griffin.SqlExecutionContext;
-import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.batch.BatchTestHooks;
 import io.questdb.griffin.batch.scan.ReadPathPolicy;
 import io.questdb.griffin.engine.table.PageFrameRecordCursorFactory;
 import io.questdb.std.ObjList;
-import io.questdb.std.QuietCloseable;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.cairo.Overrides;
-import io.questdb.test.cairo.TestExecutionMode;
-import io.questdb.test.cairo.TestExecutionMode.EngineMode;
-import io.questdb.test.cairo.TestExecutionMode.ReadMode;
-import io.questdb.test.cairo.TestSqlExecutionContext;
 import io.questdb.test.tools.BindVarTuple;
 import io.questdb.test.tools.MutationStep;
 import io.questdb.test.tools.TestUtils;
@@ -193,122 +180,120 @@ public class QueryAssertionQueryEngineTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             execute(CREATE_T);
             final String sql = "SELECT v FROM t";
-            try (QuietCloseable ignored = TestExecutionMode.freezeReadMode()) {
-                final String batchPlan = explainOn(QueryEngine.BATCH, sql);
-                TestUtils.assertContains(batchPlan, "Table Scan");
+            final String batchPlan = explainOn(QueryEngine.BATCH, sql);
+            TestUtils.assertContains(batchPlan, "Table Scan");
 
-                // Combined legacy + batch plan expectations pass on whichever engine is active.
-                assertQuery(sql)
-                        .noLeakCheck()
-                        .expectSize()
-                        .withPlan(LEGACY_SCAN_PLAN)
-                        .withBatchPlan(batchPlan)
-                        .returns(EXPECTED_V);
-                assertQuery(sql)
-                        .noLeakCheck()
-                        .expectSize()
-                        .withPlan(LEGACY_SCAN_PLAN)
-                        .withBatchPlan("QUERY PLAN\n" + batchPlan)
-                        .returns(EXPECTED_V);
-                assertQuery(sql)
-                        .noLeakCheck()
-                        .expectSize()
-                        .withPlanOf("SELECT v FROM t WHERE true")
-                        .withBatchPlanOf("SELECT v FROM t")
-                        .withPlanContaining("Frame forward scan on: t")
-                        .withPlanNotContaining("Table Scan")
-                        .withPlanMatching(Pattern.compile("Row\\s+forward\\s+scan"))
-                        .withPlanMatching("Frame\\s+forward\\s+scan")
-                        .withBatchPlanContaining("Table Scan")
-                        .withBatchPlanNotContaining("PageFrame")
-                        .withBatchPlanMatching(Pattern.compile("Table\\s+Scan"))
-                        .withBatchPlanMatching("Table\\s+Scan")
-                        .returns(EXPECTED_V);
+            // Combined legacy + batch plan expectations pass on whichever engine is active.
+            assertQuery(sql)
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlan(LEGACY_SCAN_PLAN)
+                    .withBatchPlan(batchPlan)
+                    .returns(EXPECTED_V);
+            assertQuery(sql)
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlan(LEGACY_SCAN_PLAN)
+                    .withBatchPlan("QUERY PLAN\n" + batchPlan)
+                    .returns(EXPECTED_V);
+            assertQuery(sql)
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlanOf("SELECT v FROM t WHERE true")
+                    .withBatchPlanOf("SELECT v FROM t")
+                    .withPlanContaining("Frame forward scan on: t")
+                    .withPlanNotContaining("Table Scan")
+                    .withPlanMatching(Pattern.compile("Row\\s+forward\\s+scan"))
+                    .withPlanMatching("Frame\\s+forward\\s+scan")
+                    .withBatchPlanContaining("Table Scan")
+                    .withBatchPlanNotContaining("PageFrame")
+                    .withBatchPlanMatching(Pattern.compile("Table\\s+Scan"))
+                    .withBatchPlanMatching("Table\\s+Scan")
+                    .returns(EXPECTED_V);
 
-                // Plan-only terminals with paired batch plans and additive chaining.
+            // Plan-only terminals with paired batch plans and additive chaining.
+            assertQuery(sql)
+                    .noLeakCheck()
+                    .withBatchPlan(batchPlan)
+                    .assertsPlan(LEGACY_SCAN_PLAN);
+            assertQuery(sql)
+                    .noLeakCheck()
+                    .withBatchPlanOf("SELECT v FROM t")
+                    .assertsPlanOf("SELECT v FROM t");
+            assertQuery(sql)
+                    .noLeakCheck()
+                    .withPlanNotContaining("Table Scan")
+                    .withBatchPlanContaining("Table Scan")
+                    .withBatchPlanNotContaining("PageFrame")
+                    .assertsPlanContaining("PageFrame");
+            assertQuery(sql)
+                    .noLeakCheck()
+                    .withPlanContaining("PageFrame")
+                    .withBatchPlanMatching("Table\\s+Scan")
+                    .assertsPlanMatching("Row\\s+forward\\s+scan");
+            assertQuery(sql)
+                    .noLeakCheck()
+                    .withBatchPlanMatching(Pattern.compile("Table\\s+Scan"))
+                    .assertsPlanMatching(Pattern.compile("Row\\s+forward\\s+scan"));
+
+            // Duplicate exact/query plan combinations and unsupported logical-plan options throw IllegalStateException.
+            Assert.assertThrows(IllegalStateException.class,
+                    () -> assertQuery(sql).noLeakCheck().withPlan(LEGACY_SCAN_PLAN).assertsPlan(LEGACY_SCAN_PLAN));
+            Assert.assertThrows(IllegalStateException.class,
+                    () -> assertQuery(sql).noLeakCheck().withPlanOf(sql).assertsPlanOf(sql));
+            Assert.assertThrows(IllegalStateException.class,
+                    () -> assertQuery(sql).noLeakCheck().withBatchPlan(batchPlan).assertsLogicalPlan(""));
+            Assert.assertThrows(IllegalStateException.class,
+                    () -> assertQuery(sql).noLeakCheck().fullFatJoins().assertsLogicalPlan(""));
+
+            // Engine-specific mismatch checks: each engine checks only its own plan expectation.
+            if (!isBatchEngine()) {
                 assertQuery(sql)
                         .noLeakCheck()
-                        .withBatchPlan(batchPlan)
+                        .withBatchPlan("WRONG BATCH PLAN\n")
                         .assertsPlan(LEGACY_SCAN_PLAN);
+                Assert.assertThrows(AssertionError.class, () -> assertQuery(sql)
+                        .noLeakCheck()
+                        .withBatchPlan(batchPlan)
+                        .assertsPlan("WRONG LEGACY PLAN\n"));
+            } else {
                 assertQuery(sql)
                         .noLeakCheck()
-                        .withBatchPlanOf("SELECT v FROM t")
-                        .assertsPlanOf("SELECT v FROM t");
-                assertQuery(sql)
+                        .withBatchPlan(batchPlan)
+                        .assertsPlan("WRONG LEGACY PLAN\n");
+                Assert.assertThrows(AssertionError.class, () -> assertQuery(sql)
                         .noLeakCheck()
-                        .withPlanNotContaining("Table Scan")
-                        .withBatchPlanContaining("Table Scan")
-                        .withBatchPlanNotContaining("PageFrame")
-                        .assertsPlanContaining("PageFrame");
-                assertQuery(sql)
+                        .withBatchPlan("WRONG BATCH PLAN\n")
+                        .assertsPlan(LEGACY_SCAN_PLAN));
+                Assert.assertThrows(AssertionError.class, () -> assertQuery(sql)
                         .noLeakCheck()
-                        .withPlanContaining("PageFrame")
-                        .withBatchPlanMatching("Table\\s+Scan")
-                        .assertsPlanMatching("Row\\s+forward\\s+scan");
-                assertQuery(sql)
+                        .withBatchPlanContaining("PageFrame")
+                        .assertsPlan(LEGACY_SCAN_PLAN));
+                Assert.assertThrows(AssertionError.class, () -> assertQuery(sql)
                         .noLeakCheck()
-                        .withBatchPlanMatching(Pattern.compile("Table\\s+Scan"))
-                        .assertsPlanMatching(Pattern.compile("Row\\s+forward\\s+scan"));
+                        .withBatchPlanNotContaining("Table Scan")
+                        .assertsPlan(LEGACY_SCAN_PLAN));
+                Assert.assertThrows(AssertionError.class, () -> assertQuery(sql)
+                        .noLeakCheck()
+                        .withBatchPlanMatching("NoSuchOperator")
+                        .assertsPlan(LEGACY_SCAN_PLAN));
+                Assert.assertThrows(AssertionError.class, () -> assertQuery(sql)
+                        .noLeakCheck()
+                        .withBatchPlanOf("SELECT v FROM t ORDER BY v DESC")
+                        .assertsPlan(LEGACY_SCAN_PLAN));
 
-                // Duplicate exact/query plan combinations and unsupported logical-plan options throw IllegalStateException.
-                Assert.assertThrows(IllegalStateException.class,
-                        () -> assertQuery(sql).noLeakCheck().withPlan(LEGACY_SCAN_PLAN).assertsPlan(LEGACY_SCAN_PLAN));
-                Assert.assertThrows(IllegalStateException.class,
-                        () -> assertQuery(sql).noLeakCheck().withPlanOf(sql).assertsPlanOf(sql));
-                Assert.assertThrows(IllegalStateException.class,
-                        () -> assertQuery(sql).noLeakCheck().withBatchPlan(batchPlan).assertsLogicalPlan(""));
-                Assert.assertThrows(IllegalStateException.class,
-                        () -> assertQuery(sql).noLeakCheck().fullFatJoins().assertsLogicalPlan(""));
-
-                // Engine-specific mismatch checks: each engine checks only its own plan expectation.
-                if (!isBatchEngine()) {
-                    assertQuery(sql)
-                            .noLeakCheck()
-                            .withBatchPlan("WRONG BATCH PLAN\n")
-                            .assertsPlan(LEGACY_SCAN_PLAN);
-                    Assert.assertThrows(AssertionError.class, () -> assertQuery(sql)
-                            .noLeakCheck()
-                            .withBatchPlan(batchPlan)
-                            .assertsPlan("WRONG LEGACY PLAN\n"));
-                } else {
-                    assertQuery(sql)
-                            .noLeakCheck()
-                            .withBatchPlan(batchPlan)
-                            .assertsPlan("WRONG LEGACY PLAN\n");
-                    Assert.assertThrows(AssertionError.class, () -> assertQuery(sql)
-                            .noLeakCheck()
-                            .withBatchPlan("WRONG BATCH PLAN\n")
-                            .assertsPlan(LEGACY_SCAN_PLAN));
-                    Assert.assertThrows(AssertionError.class, () -> assertQuery(sql)
-                            .noLeakCheck()
-                            .withBatchPlanContaining("PageFrame")
-                            .assertsPlan(LEGACY_SCAN_PLAN));
-                    Assert.assertThrows(AssertionError.class, () -> assertQuery(sql)
-                            .noLeakCheck()
-                            .withBatchPlanNotContaining("Table Scan")
-                            .assertsPlan(LEGACY_SCAN_PLAN));
-                    Assert.assertThrows(AssertionError.class, () -> assertQuery(sql)
-                            .noLeakCheck()
-                            .withBatchPlanMatching("NoSuchOperator")
-                            .assertsPlan(LEGACY_SCAN_PLAN));
-                    Assert.assertThrows(AssertionError.class, () -> assertQuery(sql)
-                            .noLeakCheck()
-                            .withBatchPlanOf("SELECT v FROM t ORDER BY v DESC")
-                            .assertsPlan(LEGACY_SCAN_PLAN));
-
-                    // On BATCH without withBatchPlan*, withPlan*/assertsPlan* assert directly against the batch plan.
-                    assertQuery(sql).noLeakCheck().withPlan(batchPlan).returns(EXPECTED_V);
-                    assertQuery(sql).noLeakCheck().assertsPlan(batchPlan);
-                    assertQuery(sql).noLeakCheck().assertsPlanContaining("Table Scan");
-                    assertQuery(sql).noLeakCheck().assertsPlanNotContaining("PageFrame");
-                    assertQuery(sql).noLeakCheck().assertsPlanMatching("Table\\s+Scan");
-                    assertQuery(sql).noLeakCheck().assertsPlanOf(sql);
-                    // A legacy-only plan without withBatchPlan* naturally fails on BATCH with a plan mismatch.
-                    Assert.assertThrows(AssertionError.class,
-                            () -> assertQuery(sql).noLeakCheck().withPlan(LEGACY_SCAN_PLAN).returns(EXPECTED_V));
-                    Assert.assertThrows(AssertionError.class,
-                            () -> assertQuery(sql).noLeakCheck().assertsPlan(LEGACY_SCAN_PLAN));
-                }
+                // On BATCH without withBatchPlan*, withPlan*/assertsPlan* assert directly against the batch plan.
+                assertQuery(sql).noLeakCheck().withPlan(batchPlan).returns(EXPECTED_V);
+                assertQuery(sql).noLeakCheck().assertsPlan(batchPlan);
+                assertQuery(sql).noLeakCheck().assertsPlanContaining("Table Scan");
+                assertQuery(sql).noLeakCheck().assertsPlanNotContaining("PageFrame");
+                assertQuery(sql).noLeakCheck().assertsPlanMatching("Table\\s+Scan");
+                assertQuery(sql).noLeakCheck().assertsPlanOf(sql);
+                // A legacy-only plan without withBatchPlan* naturally fails on BATCH with a plan mismatch.
+                Assert.assertThrows(AssertionError.class,
+                        () -> assertQuery(sql).noLeakCheck().withPlan(LEGACY_SCAN_PLAN).returns(EXPECTED_V));
+                Assert.assertThrows(AssertionError.class,
+                        () -> assertQuery(sql).noLeakCheck().assertsPlan(LEGACY_SCAN_PLAN));
             }
         });
     }
@@ -317,72 +302,70 @@ public class QueryAssertionQueryEngineTest extends AbstractCairoTest {
     public void testRawExplainQueriesWithCommentsAndBatchPlan() throws Exception {
         assertMemoryLeak(() -> {
             execute(CREATE_T);
-            try (QuietCloseable ignored = TestExecutionMode.freezeReadMode()) {
-                final String batchPlan = explainOn(QueryEngine.BATCH, "SELECT v FROM t");
-                final String legacyWithHeader = "QUERY PLAN\n" + LEGACY_SCAN_PLAN;
-                final String batchWithHeader = "QUERY PLAN\n" + batchPlan;
+            final String batchPlan = explainOn(QueryEngine.BATCH, "SELECT v FROM t");
+            final String legacyWithHeader = "QUERY PLAN\n" + LEGACY_SCAN_PLAN;
+            final String batchWithHeader = "QUERY PLAN\n" + batchPlan;
 
-                // Raw EXPLAIN with leading SQL comments and withBatchPlan (with and without QUERY PLAN header).
-                assertQuery("-- leading comment\n/* block */ EXPLAIN SELECT v FROM t")
-                        .noLeakCheck()
-                        .noRandomAccess()
-                        .expectSize()
-                        .withBatchPlan(batchPlan)
-                        .returns(legacyWithHeader);
-                assertQuery("/* outer /* inner */ */ EXPLAIN SELECT v FROM t")
-                        .noLeakCheck()
-                        .noRandomAccess()
-                        .expectSize()
-                        .withBatchPlan(batchWithHeader)
-                        .returns(legacyWithHeader);
-                assertQuery("/* block */ EXPLAIN SELECT v FROM t")
-                        .noLeakCheck()
-                        .noRandomAccess()
-                        .expectSize()
-                        .withBatchPlanContaining("Table Scan")
-                        .withBatchPlanNotContaining("PageFrame")
-                        .returns(legacyWithHeader);
+            // Raw EXPLAIN with leading SQL comments and withBatchPlan (with and without QUERY PLAN header).
+            assertQuery("-- leading comment\n/* block */ EXPLAIN SELECT v FROM t")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .withBatchPlan(batchPlan)
+                    .returns(legacyWithHeader);
+            assertQuery("/* outer /* inner */ */ EXPLAIN SELECT v FROM t")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .withBatchPlan(batchWithHeader)
+                    .returns(legacyWithHeader);
+            assertQuery("/* block */ EXPLAIN SELECT v FROM t")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .withBatchPlanContaining("Table Scan")
+                    .withBatchPlanNotContaining("PageFrame")
+                    .returns(legacyWithHeader);
 
-                // fullFatJoins() on raw EXPLAIN handles withBatchPlan* uniformly on BATCH.
-                assertQuery("EXPLAIN SELECT v FROM t")
+            // fullFatJoins() on raw EXPLAIN handles withBatchPlan* uniformly on BATCH.
+            assertQuery("EXPLAIN SELECT v FROM t")
+                    .noLeakCheck()
+                    .fullFatJoins()
+                    .noRandomAccess()
+                    .expectSize()
+                    .withBatchPlan(batchWithHeader)
+                    .returns(legacyWithHeader);
+            assertQuery("EXPLAIN SELECT v FROM t")
+                    .noLeakCheck()
+                    .fullFatJoins()
+                    .noRandomAccess()
+                    .expectSize()
+                    .withBatchPlanContaining("Table Scan")
+                    .withBatchPlanNotContaining("PageFrame")
+                    .returns(legacyWithHeader);
+
+            if (isBatchEngine()) {
+                Assert.assertThrows(AssertionError.class, () -> assertQuery("EXPLAIN SELECT v FROM t")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .withBatchPlanContaining("PageFrame")
+                        .returns(legacyWithHeader));
+                Assert.assertThrows(AssertionError.class, () -> assertQuery("EXPLAIN SELECT v FROM t")
                         .noLeakCheck()
                         .fullFatJoins()
                         .noRandomAccess()
                         .expectSize()
-                        .withBatchPlan(batchWithHeader)
-                        .returns(legacyWithHeader);
-                assertQuery("EXPLAIN SELECT v FROM t")
-                        .noLeakCheck()
-                        .fullFatJoins()
-                        .noRandomAccess()
-                        .expectSize()
-                        .withBatchPlanContaining("Table Scan")
-                        .withBatchPlanNotContaining("PageFrame")
-                        .returns(legacyWithHeader);
-
-                if (isBatchEngine()) {
-                    Assert.assertThrows(AssertionError.class, () -> assertQuery("EXPLAIN SELECT v FROM t")
-                            .noLeakCheck()
-                            .noRandomAccess()
-                            .expectSize()
-                            .withBatchPlanContaining("PageFrame")
-                            .returns(legacyWithHeader));
-                    Assert.assertThrows(AssertionError.class, () -> assertQuery("EXPLAIN SELECT v FROM t")
-                            .noLeakCheck()
-                            .fullFatJoins()
-                            .noRandomAccess()
-                            .expectSize()
-                            .withBatchPlanContaining("PageFrame")
-                            .returns(legacyWithHeader));
-                }
-
-                // Raw EXPLAIN without withBatchPlan* compares directly against expected on the active engine.
-                assertQuery("EXPLAIN SELECT v FROM t")
-                        .noLeakCheck()
-                        .noRandomAccess()
-                        .expectSize()
-                        .returns(isBatchEngine() ? batchWithHeader : legacyWithHeader);
+                        .withBatchPlanContaining("PageFrame")
+                        .returns(legacyWithHeader));
             }
+
+            // Raw EXPLAIN without withBatchPlan* compares directly against expected on the active engine.
+            assertQuery("EXPLAIN SELECT v FROM t")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns(isBatchEngine() ? batchWithHeader : legacyWithHeader);
         });
     }
 
@@ -711,125 +694,6 @@ public class QueryAssertionQueryEngineTest extends AbstractCairoTest {
                                 2\t99
                                 1\t1
                                 """));
-            }
-        });
-    }
-
-    @Test
-    public void testExpectedReadModeDetailsAreNeverStrippedUnderRandomMode() throws Exception {
-        assertMemoryLeak(() -> {
-            execute(CREATE_T);
-            // Capture the exact MMAP batch plan from the compiler so spacing matches.
-            final String actualMmapPlan;
-            try (var ignored = TestExecutionMode.withModeForTesting(EngineMode.BATCH, ReadMode.MMAP, 42L, "NoStrip#capture")) {
-                ((TestSqlExecutionContext) sqlExecutionContext).setQueryEngineUnpinned(QueryEngine.BATCH);
-                actualMmapPlan = explainOn(QueryEngine.BATCH, "SELECT v FROM t");
-            }
-            final String planExpectingDirectIo = actualMmapPlan + "\n  0 - read: direct_io\n";
-            final String planExpectingLateRead = actualMmapPlan + "\n  0 - read after filter: [v]\n";
-
-            // Find a seed whose first random query draw is MMAP so asserting read: direct_io or read after filter MUST fail.
-            long mmapSeed = 1L;
-            while (TestExecutionMode.selectQueryReadMode(mmapSeed, TestExecutionMode.hashTestId("NoStrip#fail"), 0L) != ScanReadMode.MMAP) {
-                mmapSeed++;
-            }
-            try (var ignored = TestExecutionMode.withModeForTesting(EngineMode.BATCH, ReadMode.RANDOM, mmapSeed, "NoStrip#fail")) {
-                ((TestSqlExecutionContext) sqlExecutionContext).setQueryEngineUnpinned(QueryEngine.BATCH);
-                try (QuietCloseable frozen = TestExecutionMode.freezeReadMode()) {
-                    Assert.assertThrows(
-                            "expected plan asserting read: direct_io must NOT be stripped under ReadMode.RANDOM",
-                            AssertionError.class,
-                            () -> assertQuery("SELECT v FROM t")
-                                    .noLeakCheck()
-                                    .withBatchPlan(planExpectingDirectIo)
-                                    .assertsPlan(LEGACY_SCAN_PLAN)
-                    );
-                    Assert.assertThrows(
-                            "expected plan asserting read after filter must NOT be stripped under ReadMode.RANDOM",
-                            AssertionError.class,
-                            () -> assertQuery("SELECT v FROM t")
-                                    .noLeakCheck()
-                                    .withBatchPlan(planExpectingLateRead)
-                                    .assertsPlan(LEGACY_SCAN_PLAN)
-                    );
-                    Assert.assertThrows(
-                            "raw EXPLAIN asserting read: direct_io must NOT be stripped under ReadMode.RANDOM",
-                            AssertionError.class,
-                            () -> assertQuery("EXPLAIN SELECT v FROM t")
-                                    .noLeakCheck()
-                                    .noRandomAccess()
-                                    .expectSize()
-                                    .returns("QUERY PLAN\n" + planExpectingDirectIo)
-                    );
-                }
-            }
-
-            // Observing configuration.getBatchReadMode() (making isReadModeObserved() true) disables stripping too.
-            long ioSeed = 1L;
-            while (TestExecutionMode.selectTestReadMode(ioSeed, TestExecutionMode.hashTestId("NoStrip#observed")) != ScanReadMode.IO) {
-                ioSeed++;
-            }
-            try (var ignored = TestExecutionMode.withModeForTesting(EngineMode.BATCH, ReadMode.RANDOM, ioSeed, "NoStrip#observed")) {
-                ((TestSqlExecutionContext) sqlExecutionContext).setQueryEngineUnpinned(QueryEngine.BATCH);
-                Assert.assertEquals(ScanReadMode.IO, configuration.getBatchReadMode());
-                Assert.assertTrue(TestExecutionMode.isReadModeObserved());
-                Assert.assertThrows(
-                        "observing read mode must disable silent stripping of read: io",
-                        AssertionError.class,
-                        () -> assertQuery("SELECT v FROM t")
-                                .noLeakCheck()
-                                .withBatchPlan(actualMmapPlan)
-                                .assertsPlan(LEGACY_SCAN_PLAN)
-                );
-            }
-
-            // Wrapping a pinned CairoTestConfiguration in CairoConfigurationWrapper still disables stripping.
-            engine.releaseInactive();
-            setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "io");
-            try (var ignored = TestExecutionMode.withModeForTesting(EngineMode.BATCH, ReadMode.RANDOM, 42L, "NoStrip#wrapped")) {
-                final CairoConfiguration wrapped = new CairoConfigurationWrapper(configuration);
-                try (CairoEngine wrappedEngine = new CairoEngine(wrapped)) {
-                    try (SqlExecutionContext wrappedCtx = new SqlExecutionContextImpl(wrappedEngine, 1)
-                            .with(AllowAllSecurityContext.INSTANCE)) {
-                        wrappedCtx.setQueryEngine(QueryEngine.BATCH);
-                        Assert.assertThrows(
-                                "wrapped pinned CairoTestConfiguration must disable silent stripping",
-                                AssertionError.class,
-                                () -> assertQuery("SELECT v FROM t")
-                                        .withEngine(wrappedEngine)
-                                        .withContext(wrappedCtx)
-                                        .noLeakCheck()
-                                        .withBatchPlan(actualMmapPlan)
-                                        .assertsPlan(LEGACY_SCAN_PLAN)
-                        );
-                    }
-                }
-            } finally {
-                setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, (String) null);
-            }
-        });
-    }
-
-    @Test
-    public void testPairedPlanCompilationsFreezeReadModeUnderRandomMode() throws Exception {
-        assertMemoryLeak(() -> {
-            execute(CREATE_T);
-            try (var ignored = TestExecutionMode.withModeForTesting(EngineMode.BATCH, ReadMode.RANDOM, 42L, "PairedFreeze#test")) {
-                ((TestSqlExecutionContext) sqlExecutionContext).setQueryEngineUnpinned(QueryEngine.BATCH);
-                // Paired assertsPlanOf / withBatchPlanOf and non-text EXPLAIN must never fail due to
-                // drawing two different random read modes for the two paired compilations.
-                for (int i = 0; i < 15; i++) {
-                    assertQuery("SELECT v FROM t")
-                            .noLeakCheck()
-                            .withBatchPlanOf("SELECT v FROM t")
-                            .assertsPlanOf("SELECT v FROM t");
-                    assertQuery("EXPLAIN SELECT v FROM t")
-                            .noLeakCheck()
-                            .noRandomAccess()
-                            .expectSize()
-                            .withBatchPlanContaining("Table Scan")
-                            .returns("QUERY PLAN\n" + LEGACY_SCAN_PLAN);
-                }
             }
         });
     }

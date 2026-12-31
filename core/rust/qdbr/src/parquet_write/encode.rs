@@ -22,7 +22,7 @@
 //! focused dispatch functions. Each function matches `(encoding, column_tag)`
 //! and constructs the right concrete encoder from `encoders::*`.
 
-use std::collections::HashSet;
+use parquet2::bloom_filter::BloomFilterBuilder;
 use std::sync::{Arc, Mutex};
 
 use parquet2::encoding::Encoding;
@@ -55,7 +55,7 @@ pub fn encode_column_chunk(
     first_partition_start: usize,
     last_partition_end: usize,
     options: WriteOptions,
-    bloom_set: Option<Arc<Mutex<HashSet<u64>>>>,
+    bloom_set: Option<Arc<Mutex<BloomFilterBuilder>>>,
 ) -> ParquetResult<Vec<Page>> {
     encode_column_chunk_checking_ascii(
         encoding,
@@ -81,7 +81,7 @@ pub(crate) fn encode_column_chunk_checking_ascii(
     first_partition_start: usize,
     last_partition_end: usize,
     options: WriteOptions,
-    bloom_set: Option<Arc<Mutex<HashSet<u64>>>>,
+    bloom_set: Option<Arc<Mutex<BloomFilterBuilder>>>,
     check_ascii: bool,
 ) -> ParquetResult<(Vec<Page>, bool)> {
     encode_column_chunk_inner(
@@ -107,7 +107,7 @@ pub(crate) fn encode_column_chunk_adaptive_checking_ascii(
     first_partition_start: usize,
     last_partition_end: usize,
     options: WriteOptions,
-    bloom_set: Option<Arc<Mutex<HashSet<u64>>>>,
+    bloom_set: Option<Arc<Mutex<BloomFilterBuilder>>>,
     check_ascii: bool,
     adaptive: bool,
 ) -> ParquetResult<(Vec<Page>, bool)> {
@@ -132,7 +132,7 @@ fn encode_column_chunk_inner(
     first_partition_start: usize,
     last_partition_end: usize,
     options: WriteOptions,
-    bloom_set: Option<Arc<Mutex<HashSet<u64>>>>,
+    bloom_set: Option<Arc<Mutex<BloomFilterBuilder>>>,
     check_ascii: bool,
     adaptive: bool,
 ) -> ParquetResult<(Vec<Page>, bool)> {
@@ -294,7 +294,7 @@ fn try_encode_adaptive_dict(
     first_partition_start: usize,
     last_partition_end: usize,
     options: WriteOptions,
-    bloom_set: Option<Arc<Mutex<HashSet<u64>>>>,
+    bloom_set: Option<Arc<Mutex<BloomFilterBuilder>>>,
     check_ascii: bool,
     limits: rle_dictionary::AdaptiveDictLimits,
 ) -> ParquetResult<Option<(Vec<Page>, bool)>> {
@@ -631,7 +631,7 @@ fn encode_boolean_dispatch(
     first_partition_start: usize,
     last_partition_end: usize,
     options: WriteOptions,
-    bloom_set: Option<Arc<Mutex<HashSet<u64>>>>,
+    bloom_set: Option<Arc<Mutex<BloomFilterBuilder>>>,
 ) -> ParquetResult<Vec<Page>> {
     match (encoding, column_tag) {
         // BOOLEAN is written Optional (column-top rows as def-level=0) on the current schema,
@@ -672,7 +672,7 @@ fn encode_int32_dispatch(
     first_partition_start: usize,
     last_partition_end: usize,
     options: WriteOptions,
-    bloom_set: Option<Arc<Mutex<HashSet<u64>>>>,
+    bloom_set: Option<Arc<Mutex<BloomFilterBuilder>>>,
 ) -> ParquetResult<Vec<Page>> {
     use ColumnTypeTag::*;
     match (encoding, column_tag) {
@@ -1047,7 +1047,7 @@ fn encode_int64_dispatch(
     first_partition_start: usize,
     last_partition_end: usize,
     options: WriteOptions,
-    bloom_set: Option<Arc<Mutex<HashSet<u64>>>>,
+    bloom_set: Option<Arc<Mutex<BloomFilterBuilder>>>,
 ) -> ParquetResult<Vec<Page>> {
     use ColumnTypeTag::*;
     // Designated timestamp columns are NOT NULL — they need the Required
@@ -1208,7 +1208,7 @@ fn encode_float_dispatch(
     first_partition_start: usize,
     last_partition_end: usize,
     options: WriteOptions,
-    bloom_set: Option<Arc<Mutex<HashSet<u64>>>>,
+    bloom_set: Option<Arc<Mutex<BloomFilterBuilder>>>,
 ) -> ParquetResult<Vec<Page>> {
     use ColumnTypeTag::*;
     match (encoding, column_tag) {
@@ -1249,7 +1249,7 @@ fn encode_double_dispatch(
     first_partition_start: usize,
     last_partition_end: usize,
     options: WriteOptions,
-    bloom_set: Option<Arc<Mutex<HashSet<u64>>>>,
+    bloom_set: Option<Arc<Mutex<BloomFilterBuilder>>>,
 ) -> ParquetResult<Vec<Page>> {
     use ColumnTypeTag::*;
     match (encoding, column_tag) {
@@ -1290,7 +1290,7 @@ fn encode_varchar_dispatch(
     first_partition_start: usize,
     last_partition_end: usize,
     options: WriteOptions,
-    bloom_set: Option<Arc<Mutex<HashSet<u64>>>>,
+    bloom_set: Option<Arc<Mutex<BloomFilterBuilder>>>,
     check_ascii: bool,
 ) -> ParquetResult<(Vec<Page>, bool)> {
     let encode = match encoding {
@@ -1319,7 +1319,7 @@ fn encode_byte_array_dispatch(
     first_partition_start: usize,
     last_partition_end: usize,
     options: WriteOptions,
-    bloom_set: Option<Arc<Mutex<HashSet<u64>>>>,
+    bloom_set: Option<Arc<Mutex<BloomFilterBuilder>>>,
 ) -> ParquetResult<Vec<Page>> {
     use ColumnTypeTag::*;
     match (encoding, column_tag) {
@@ -1448,7 +1448,7 @@ fn encode_fixed_len_dispatch(
     first_partition_start: usize,
     last_partition_end: usize,
     options: WriteOptions,
-    bloom_set: Option<Arc<Mutex<HashSet<u64>>>>,
+    bloom_set: Option<Arc<Mutex<BloomFilterBuilder>>>,
 ) -> ParquetResult<Vec<Page>> {
     use ColumnTypeTag::*;
     match (encoding, column_tag) {

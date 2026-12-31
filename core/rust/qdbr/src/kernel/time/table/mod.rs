@@ -186,6 +186,14 @@ impl TableAsofDriver {
             }
             return Ok(MorselOpenStep::new(false, needs_wake));
         }
+        let allocator = self.columns.allocator();
+        if self.spec.has_variable_output()
+            && allocator.query_limit().is_some()
+            && !allocator.has_room(16 << 20)
+        {
+            let needs_wake = self.abort_open_morsel(table);
+            return Ok(MorselOpenStep::new(false, needs_wake));
+        }
         let Some(kind) = SliceKeyKind::from_spec(&self.spec, table) else {
             return Ok(MorselOpenStep::new(false, false));
         };
@@ -339,7 +347,12 @@ impl TableAsofDriver {
     unsafe fn begin_part(&mut self, table: &Table) -> KernelResult<()> {
         let allocator = self.columns.allocator();
         let is_mem_tight = allocator.query_limit().is_some_and(|limit| {
-            let need = (limit / 4).min(16 << 20).max(self.rows.saturating_mul(256));
+            let base = if self.spec.has_variable_output() {
+                16 << 20
+            } else {
+                (limit / 4).min(16 << 20)
+            };
+            let need = base.max(self.rows.saturating_mul(256));
             !allocator.has_room(need)
         });
         let most = if self.pairs.is_none()

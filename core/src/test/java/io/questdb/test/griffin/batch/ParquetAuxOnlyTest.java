@@ -32,11 +32,8 @@ import io.questdb.cairo.CursorPrinter;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.read.ScanReadMode;
 import io.questdb.cairo.sql.ColumnMapping;
-import io.questdb.cairo.sql.PageFrame;
-import io.questdb.cairo.sql.PageFrameCursor;
 import io.questdb.cairo.sql.ParquetColumnResolver;
 import io.questdb.cairo.sql.ParquetFrameBuffers;
-import io.questdb.cairo.sql.PartitionFrameCursorFactory;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
@@ -66,6 +63,8 @@ import org.junit.After;
 import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
+
+import java.nio.charset.StandardCharsets;
 
 /**
  * Verifies Parquet {@code auxOnly} VARCHAR decoding (including {@code LZ4_decompress_safe_partial},
@@ -159,50 +158,19 @@ public class ParquetAuxOnlyTest extends AbstractCairoTest {
                 );
                 engine.execute("ALTER TABLE pq_aux_tbl CONVERT PARTITION TO PARQUET WHERE ts >= '2024-01-04'", context);
 
-                final String[] queries = {
-                        // Pure aux-only predicates & aggregates
-                        "SELECT count() FROM pq_aux_tbl WHERE url IS NULL",
-                        "SELECT count() FROM pq_aux_tbl WHERE url IS NOT NULL",
-                        "SELECT count() FROM pq_aux_tbl WHERE url = ''",
-                        "SELECT count() FROM pq_aux_tbl WHERE url <> ''",
-                        "SELECT count() FROM pq_aux_tbl WHERE url IN ('', NULL)",
-                        "SELECT count(url), count(extra), count() FROM pq_aux_tbl",
-                        "SELECT sum(length_bytes(url)), sum(length_bytes(extra)), count() FROM pq_aux_tbl",
-                        "SELECT counter_id, avg(length_bytes(url)) AS avg_len, count() AS c FROM pq_aux_tbl WHERE url <> '' GROUP BY counter_id ORDER BY counter_id",
-                        // Filtered row-group decode + aux-only VARCHAR
-                        "SELECT sum(length_bytes(url)), count(extra) FROM pq_aux_tbl WHERE counter_id = 7 AND url <> ''",
-                        "SELECT counter_id, length_bytes(url) AS ulen FROM pq_aux_tbl WHERE url <> '' ORDER BY ts DESC LIMIT 25",
-                        // Sparse filter on aux-only VARCHAR (exercises BatchVariableColumnCopy LAYOUT_VARCHAR_SLICE -> LAYOUT_VARCHAR)
-                        "SELECT sum(counter_id), sum(length_bytes(url)), count(url) FROM pq_aux_tbl WHERE length_bytes(url) = 10",
-                        // Non-aux-only operations MUST NOT falsely use aux-only (exact char count & literal equality)
-                        "SELECT sum(length(utf8_col)), sum(length_bytes(utf8_col)) FROM pq_aux_tbl",
-                        "SELECT sum(length(url)), sum(length_bytes(url)) FROM pq_aux_tbl",
-                        "SELECT count() FROM pq_aux_tbl WHERE url = 'abc'",
-                        "SELECT count() FROM pq_aux_tbl WHERE url IN ('', 'abc', 'ééé')",
-                        "SELECT count() FROM pq_aux_tbl WHERE utf8_col = 'café_naïve'",
-                        // Self-aliased projection (same column both aux-only and full text)
-                        "SELECT sum(length_bytes(url)), count() FROM pq_aux_tbl WHERE url = 'abc' OR url <> ''"
-                };
+                final String[][] queryExpectations = buildPqAuxTableExpectations();
 
                 for (ScanReadMode mode : ALL_MODES) {
                     setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, mode.getName());
-                    for (String sql : queries) {
-                        assertExactMatchesLegacy(compiler, context, sql);
+                    for (String[] qe : queryExpectations) {
+                        assertBatchMatchesExpected(compiler, context, qe[0], qe[1]);
                     }
 
                     // Tight memory limit (2 MiB) forces windowed DecodeProgress sharing of partial pages.
                     setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 2L << 20);
                     try {
-                        assertExactMatchesLegacy(
-                                compiler,
-                                context,
-                                "SELECT counter_id, avg(length_bytes(url)) AS avg_len, count() AS c FROM pq_aux_tbl WHERE url <> '' GROUP BY counter_id ORDER BY counter_id"
-                        );
-                        assertExactMatchesLegacy(
-                                compiler,
-                                context,
-                                "SELECT sum(length(utf8_col)), sum(length_bytes(utf8_col)) FROM pq_aux_tbl"
-                        );
+                        assertBatchMatchesExpected(compiler, context, queryExpectations[7][0], queryExpectations[7][1]);
+                        assertBatchMatchesExpected(compiler, context, queryExpectations[11][0], queryExpectations[11][1]);
                     } finally {
                         setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
                     }
@@ -246,6 +214,8 @@ public class ParquetAuxOnlyTest extends AbstractCairoTest {
                 final String[] codecNames = {"uncompressed", "lz4_raw", "zstd", "snappy"};
                 final int[] versions = {ParquetVersion.PARQUET_VERSION_V1, ParquetVersion.PARQUET_VERSION_V2};
 
+                final String[] bigStringsExpected = buildBigStringsExpectations();
+
                 for (int c = 0; c < codecs.length; c++) {
                     for (int ver : versions) {
                         final String file = "aux_only_" + codecNames[c] + "_v" + ver + ".parquet";
@@ -262,14 +232,14 @@ public class ParquetAuxOnlyTest extends AbstractCairoTest {
 
                         for (ScanReadMode mode : ALL_MODES) {
                             setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, mode.getName());
-                            assertExactMatchesLegacy(compiler, context, filteredSql);
-                            assertExactMatchesLegacy(compiler, context, nonAsciiLenSql);
-                            assertExactMatchesLegacy(compiler, context, literalEqSql);
+                            assertBatchMatchesExpected(compiler, context, filteredSql, bigStringsExpected[1]);
+                            assertBatchMatchesExpected(compiler, context, nonAsciiLenSql, bigStringsExpected[2]);
+                            assertBatchMatchesExpected(compiler, context, literalEqSql, bigStringsExpected[3]);
 
                             // Snapshot partial-decompression counters around Q27 aux-only execution.
                             final long decompBefore = ParquetPartitionDecoder.getPartialDecompressedBytes();
                             final long skippedBefore = ParquetPartitionDecoder.getPartialSkippedBytes();
-                            assertExactMatchesLegacy(compiler, context, q27Sql);
+                            assertBatchMatchesExpected(compiler, context, q27Sql, bigStringsExpected[0]);
                             final long decompDelta = ParquetPartitionDecoder.getPartialDecompressedBytes() - decompBefore;
                             final long skippedDelta = ParquetPartitionDecoder.getPartialSkippedBytes() - skippedBefore;
 
@@ -320,9 +290,7 @@ public class ParquetAuxOnlyTest extends AbstractCairoTest {
 
                 final String sql = "SELECT k, sum(length_bytes(url)), count(url) FROM read_parquet('" + file + "', true) "
                         + "WHERE url <> '' GROUP BY k ORDER BY k";
-                final StringSink legacyOut = new StringSink();
-                context.setQueryEngine(QueryEngine.LEGACY);
-                TestUtils.printSql(compiler, context, sql, legacyOut);
+                final String expectedOut = buildPqAuxOomExpected();
 
                 for (ScanReadMode mode : ALL_MODES) {
                     setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, mode.getName());
@@ -335,7 +303,7 @@ public class ParquetAuxOnlyTest extends AbstractCairoTest {
                             try (RecordCursor cursor = factory.getCursor(tightCtx)) {
                                 printCursor(cursor, factory.getMetadata(), out);
                             }
-                            Assert.assertEquals(mode + " limit=" + limitBytes, legacyOut.toString(), out.toString());
+                            Assert.assertEquals(mode + " limit=" + limitBytes, expectedOut, out.toString());
                         } catch (CairoException e) {
                             Assert.assertTrue("expected OOM, got: " + e.getMessage(), e.isOutOfMemory() || e.getMessage().contains("memory"));
                         } finally {
@@ -395,17 +363,13 @@ public class ParquetAuxOnlyTest extends AbstractCairoTest {
             projWithoutQ2.add(0);
             projWithoutQ2.add(1);
 
-            sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
             try (
-                    RecordCursorFactory factory = select("SELECT * FROM pq_alias_src WHERE ts IN '2024-01-01'");
-                    PageFrameCursor pfc = factory.getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC);
+                    TableReader reader = engine.getReader("pq_alias_src");
                     ParquetColumnResolver resolver = new ParquetColumnResolver(configuration);
                     ParquetFrameBuffers buffers = new ParquetFrameBuffers(resolver);
                     ParquetDecodeProgress progress = new ParquetDecodeProgress()
             ) {
-                final PageFrame frame = pfc.next();
-                Assert.assertNotNull(frame);
-                final ParquetPartitionDecoder decoder = (ParquetPartitionDecoder) frame.getParquetDecoder();
+                final ParquetPartitionDecoder decoder = reader.getAndInitParquetPartitionDecoder(0);
                 Assert.assertNotNull(decoder);
                 buffers.reopen(null);
 
@@ -447,30 +411,351 @@ public class ParquetAuxOnlyTest extends AbstractCairoTest {
         });
     }
 
-    private static void assertExactMatchesLegacy(
+    private static void assertBatchMatchesExpected(
             SqlCompiler compiler,
             SqlExecutionContext context,
-            String sql
+            String sql,
+            String expected
     ) throws SqlException {
-        final StringSink legacyOut = new StringSink();
-        context.setQueryEngine(QueryEngine.LEGACY);
-        TestUtils.printSql(compiler, context, sql, legacyOut);
-
+        final QueryEngine prev = context.getQueryEngine();
         context.setQueryEngine(QueryEngine.BATCH);
         try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
             for (int run = 0; run < 2; run++) {
                 final StringSink batchOut = new StringSink();
                 try (RecordCursor cursor = factory.getCursor(context)) {
                     printCursor(cursor, factory.getMetadata(), batchOut);
-                    Assert.assertEquals(sql + " run=" + run, legacyOut.toString(), batchOut.toString());
+                    Assert.assertEquals(sql + " run=" + run, expected, batchOut.toString());
                     cursor.toTop();
                     final StringSink toTopOut = new StringSink();
                     printCursor(cursor, factory.getMetadata(), toTopOut);
-                    Assert.assertEquals(sql + " toTop run=" + run, legacyOut.toString(), toTopOut.toString());
+                    Assert.assertEquals(sql + " toTop run=" + run, expected, toTopOut.toString());
                 }
                 assertZeroTrackedMemory(context);
             }
+        } finally {
+            context.setQueryEngine(prev);
         }
+    }
+
+    private static String[] buildBigStringsExpectations() {
+        final long[] grpSumBytes = new long[32];
+        final long[] grpNonNull = new long[32];
+        final long[] grpCount = new long[32];
+        long filtSumBytes = 0;
+        long filtCount = 0;
+        long allSumChars = 0;
+        long allSumBytes = 0;
+        long litEqCount = 0;
+
+        for (int x = 1; x <= 8_000; x++) {
+            final int counterId = x % 32;
+            final String url;
+            if (x % 50 == 0) {
+                url = null;
+            } else if (x % 50 == 1) {
+                url = "";
+            } else if (x % 50 == 2) {
+                url = "ééé_🚀";
+            } else {
+                url = "https://big-payload.example.com/row/" + x + "/" + lpad(Long.toString(x * 131L), 480, 'a');
+            }
+            final int lenBytes = utf8ByteLen(url);
+            final int lenChars = codePointLen(url);
+
+            allSumChars += lenChars;
+            allSumBytes += lenBytes;
+            if ("ééé_🚀".equals(url)) {
+                litEqCount++;
+            }
+            if (counterId == 5 && url != null) {
+                filtSumBytes += lenBytes;
+                filtCount++;
+            }
+            if (url == null || !url.isEmpty()) {
+                grpSumBytes[counterId] += lenBytes;
+                if (url != null) {
+                    grpNonNull[counterId]++;
+                }
+                grpCount[counterId]++;
+            }
+        }
+
+        final StringSink q27 = new StringSink();
+        q27.put("counter_id\tavg_len\tnon_null\tc\n");
+        for (int cid = 0; cid < 32; cid++) {
+            q27.put(cid).put('\t').put((double) grpSumBytes[cid] / (double) grpCount[cid])
+                    .put('\t').put(grpNonNull[cid]).put('\t').put(grpCount[cid]).put('\n');
+        }
+        final String filtered = "sum\tcount\n" + filtSumBytes + "\t" + filtCount + "\n";
+        final String nonAsciiLen = "sum\tsum1\n" + allSumChars + "\t" + allSumBytes + "\n";
+        final String literalEq = "count\n" + litEqCount + "\n";
+        return new String[]{q27.toString(), filtered, nonAsciiLen, literalEq};
+    }
+
+    private static String buildPqAuxOomExpected() {
+        final long[] sumBytes = new long[16];
+        final long[] nonNullCount = new long[16];
+        for (int x = 1; x <= 8_000; x++) {
+            if (x % 20 == 1) {
+                continue; // url == ''
+            }
+            final int k = x % 16;
+            if (x % 20 == 0) {
+                sumBytes[k] += -1; // length_bytes(NULL) == -1
+            } else {
+                sumBytes[k] += 512;
+                nonNullCount[k]++;
+            }
+        }
+        final StringSink out = new StringSink();
+        out.put("k\tsum\tcount\n");
+        for (int k = 0; k < 16; k++) {
+            out.put(k).put('\t').put(sumBytes[k]).put('\t').put(nonNullCount[k]).put('\n');
+        }
+        return out.toString();
+    }
+
+    private static String[][] buildPqAuxTableExpectations() {
+        long urlNullCnt = 0;
+        long urlNotNullCnt = 0;
+        long urlEmptyCnt = 0;
+        long urlNotEmptyCnt = 0;
+        long urlInEmptyOrNullCnt = 0;
+        long extraNotNullCnt = 0;
+        long totalRows = 0;
+        long sumUrlBytes = 0;
+        long sumExtraBytes = 0;
+        final long[] grpSumUrlBytes = new long[50];
+        final long[] grpCount = new long[50];
+        long cid7SumUrlBytes = 0;
+        long cid7ExtraNotNull = 0;
+        long len10SumCid = 0;
+        long len10SumUrlBytes = 0;
+        long len10UrlNotNull = 0;
+        long sumUtf8Chars = 0;
+        long sumUtf8Bytes = 0;
+        long sumUrlChars = 0;
+        long urlEqAbcCnt = 0;
+        long urlIn3Cnt = 0;
+        long utf8EqCafeCnt = 0;
+        long selfAliasSumUrlBytes = 0;
+        long selfAliasCount = 0;
+
+        // First 12_000 rows (days 1..3), extra is NULL.
+        for (int x = 1; x <= 12_000; x++) {
+            final int cid = x % 50;
+            final String url = switch (x % 12) {
+                case 0 -> null;
+                case 1 -> "";
+                case 2 -> "abc";
+                case 3 -> "123456789";
+                case 4 -> "1234567890";
+                case 5 -> "ééé";
+                case 6 -> "😀😀";
+                default -> "https://example.org/item/" + x + "/" + lpad(Integer.toString(x), 300, 'x');
+            };
+            final String utf8 = switch (x % 6) {
+                case 0 -> null;
+                case 1 -> "";
+                case 2 -> "ascii_only_text";
+                case 3 -> "café_naïve";
+                case 4 -> "日本語テスト";
+                default -> "🚀🎉_" + lpad(Integer.toString(x), 128, 'u');
+            };
+            final int urlBytes = utf8ByteLen(url);
+            final int urlChars = codePointLen(url);
+            final int utf8Bytes = utf8ByteLen(utf8);
+            final int utf8Chars = codePointLen(utf8);
+            final int extraBytes = -1;
+
+            totalRows++;
+            if (url == null) {
+                urlNullCnt++;
+            } else {
+                urlNotNullCnt++;
+            }
+            if ("".equals(url)) {
+                urlEmptyCnt++;
+            } else {
+                urlNotEmptyCnt++;
+                grpSumUrlBytes[cid] += urlBytes;
+                grpCount[cid]++;
+                if (cid == 7) {
+                    cid7SumUrlBytes += urlBytes;
+                }
+            }
+            if (url == null || url.isEmpty()) {
+                urlInEmptyOrNullCnt++;
+            }
+            sumUrlBytes += urlBytes;
+            sumUrlChars += urlChars;
+            sumExtraBytes += extraBytes;
+            if (urlBytes == 10) {
+                len10SumCid += cid;
+                len10SumUrlBytes += urlBytes;
+                if (url != null) {
+                    len10UrlNotNull++;
+                }
+            }
+            sumUtf8Chars += utf8Chars;
+            sumUtf8Bytes += utf8Bytes;
+            if ("abc".equals(url)) {
+                urlEqAbcCnt++;
+            }
+            if ("".equals(url) || "abc".equals(url) || "ééé".equals(url)) {
+                urlIn3Cnt++;
+            }
+            if ("café_naïve".equals(utf8)) {
+                utf8EqCafeCnt++;
+            }
+            if ("abc".equals(url) || !"".equals(url)) {
+                selfAliasSumUrlBytes += urlBytes;
+                selfAliasCount++;
+            }
+        }
+
+        // Next 4_000 rows (day 4).
+        final StringSink top25 = new StringSink();
+        top25.put("counter_id\tulen\n");
+        int top25Count = 0;
+        for (int x = 4_000; x >= 1 && top25Count < 25; x--) {
+            if (x % 7 == 0) {
+                continue; // url == ''
+            }
+            final int ulen = (x % 11 == 0) ? -1 : 400;
+            top25.put(x % 50).put('\t').put(ulen).put('\n');
+            top25Count++;
+        }
+
+        for (int x = 1; x <= 4_000; x++) {
+            final int cid = x % 50;
+            final String url;
+            if (x % 7 == 0) {
+                url = "";
+            } else if (x % 11 == 0) {
+                url = null;
+            } else {
+                url = lpad(Integer.toString(x), 400, 'p');
+            }
+            final String utf8 = (x % 5 == 0) ? "héllo🌍" : lpad(Integer.toString(x), 64, 'a');
+            final String extra;
+            if (x % 9 == 0) {
+                extra = null;
+            } else if (x % 9 == 1) {
+                extra = "";
+            } else {
+                extra = lpad(Integer.toString(x), 256, 'e');
+            }
+
+            final int urlBytes = utf8ByteLen(url);
+            final int urlChars = codePointLen(url);
+            final int utf8Bytes = utf8ByteLen(utf8);
+            final int utf8Chars = codePointLen(utf8);
+            final int extraBytes = utf8ByteLen(extra);
+
+            totalRows++;
+            if (url == null) {
+                urlNullCnt++;
+            } else {
+                urlNotNullCnt++;
+            }
+            if (extra != null) {
+                extraNotNullCnt++;
+            }
+            if ("".equals(url)) {
+                urlEmptyCnt++;
+            } else {
+                urlNotEmptyCnt++;
+                grpSumUrlBytes[cid] += urlBytes;
+                grpCount[cid]++;
+                if (cid == 7) {
+                    cid7SumUrlBytes += urlBytes;
+                    if (extra != null) {
+                        cid7ExtraNotNull++;
+                    }
+                }
+            }
+            if (url == null || url.isEmpty()) {
+                urlInEmptyOrNullCnt++;
+            }
+            sumUrlBytes += urlBytes;
+            sumUrlChars += urlChars;
+            sumExtraBytes += extraBytes;
+            if (urlBytes == 10) {
+                len10SumCid += cid;
+                len10SumUrlBytes += urlBytes;
+                if (url != null) {
+                    len10UrlNotNull++;
+                }
+            }
+            sumUtf8Chars += utf8Chars;
+            sumUtf8Bytes += utf8Bytes;
+            if ("abc".equals(url)) {
+                urlEqAbcCnt++;
+            }
+            if ("".equals(url) || "abc".equals(url) || "ééé".equals(url)) {
+                urlIn3Cnt++;
+            }
+            if ("café_naïve".equals(utf8)) {
+                utf8EqCafeCnt++;
+            }
+            if ("abc".equals(url) || !"".equals(url)) {
+                selfAliasSumUrlBytes += urlBytes;
+                selfAliasCount++;
+            }
+        }
+
+        final StringSink grpOut = new StringSink();
+        grpOut.put("counter_id\tavg_len\tc\n");
+        for (int cid = 0; cid < 50; cid++) {
+            grpOut.put(cid).put('\t').put((double) grpSumUrlBytes[cid] / (double) grpCount[cid])
+                    .put('\t').put(grpCount[cid]).put('\n');
+        }
+
+        return new String[][]{
+                // Pure aux-only predicates & aggregates
+                {"SELECT count() FROM pq_aux_tbl WHERE url IS NULL", "count\n" + urlNullCnt + "\n"},
+                {"SELECT count() FROM pq_aux_tbl WHERE url IS NOT NULL", "count\n" + urlNotNullCnt + "\n"},
+                {"SELECT count() FROM pq_aux_tbl WHERE url = ''", "count\n" + urlEmptyCnt + "\n"},
+                {"SELECT count() FROM pq_aux_tbl WHERE url <> ''", "count\n" + urlNotEmptyCnt + "\n"},
+                {"SELECT count() FROM pq_aux_tbl WHERE url IN ('', NULL)", "count\n" + urlInEmptyOrNullCnt + "\n"},
+                {"SELECT count(url), count(extra), count() FROM pq_aux_tbl", "count\tcount1\tcount2\n" + urlNotNullCnt + "\t" + extraNotNullCnt + "\t" + totalRows + "\n"},
+                {"SELECT sum(length_bytes(url)), sum(length_bytes(extra)), count() FROM pq_aux_tbl", "sum\tsum1\tcount\n" + sumUrlBytes + "\t" + sumExtraBytes + "\t" + totalRows + "\n"},
+                {"SELECT counter_id, avg(length_bytes(url)) AS avg_len, count() AS c FROM pq_aux_tbl WHERE url <> '' GROUP BY counter_id ORDER BY counter_id", grpOut.toString()},
+                // Filtered row-group decode + aux-only VARCHAR
+                {"SELECT sum(length_bytes(url)), count(extra) FROM pq_aux_tbl WHERE counter_id = 7 AND url <> ''", "sum\tcount\n" + cid7SumUrlBytes + "\t" + cid7ExtraNotNull + "\n"},
+                {"SELECT counter_id, length_bytes(url) AS ulen FROM pq_aux_tbl WHERE url <> '' ORDER BY ts DESC LIMIT 25", top25.toString()},
+                // Sparse filter on aux-only VARCHAR (exercises BatchVariableColumnCopy LAYOUT_VARCHAR_SLICE -> LAYOUT_VARCHAR)
+                {"SELECT sum(counter_id), sum(length_bytes(url)), count(url) FROM pq_aux_tbl WHERE length_bytes(url) = 10", "sum\tsum1\tcount\n" + len10SumCid + "\t" + len10SumUrlBytes + "\t" + len10UrlNotNull + "\n"},
+                // Non-aux-only operations MUST NOT falsely use aux-only (exact char count & literal equality)
+                {"SELECT sum(length(utf8_col)), sum(length_bytes(utf8_col)) FROM pq_aux_tbl", "sum\tsum1\n" + sumUtf8Chars + "\t" + sumUtf8Bytes + "\n"},
+                {"SELECT sum(length(url)), sum(length_bytes(url)) FROM pq_aux_tbl", "sum\tsum1\n" + sumUrlChars + "\t" + sumUrlBytes + "\n"},
+                {"SELECT count() FROM pq_aux_tbl WHERE url = 'abc'", "count\n" + urlEqAbcCnt + "\n"},
+                {"SELECT count() FROM pq_aux_tbl WHERE url IN ('', 'abc', 'ééé')", "count\n" + urlIn3Cnt + "\n"},
+                {"SELECT count() FROM pq_aux_tbl WHERE utf8_col = 'café_naïve'", "count\n" + utf8EqCafeCnt + "\n"},
+                // Self-aliased projection (same column both aux-only and full text)
+                {"SELECT sum(length_bytes(url)), count() FROM pq_aux_tbl WHERE url = 'abc' OR url <> ''", "sum\tcount\n" + selfAliasSumUrlBytes + "\t" + selfAliasCount + "\n"},
+        };
+    }
+
+    private static int codePointLen(String s) {
+        return s == null ? -1 : s.codePointCount(0, s.length());
+    }
+
+    private static String lpad(String value, int targetLen, char padChar) {
+        if (value.length() >= targetLen) {
+            return value.substring(0, targetLen);
+        }
+        final StringBuilder sb = new StringBuilder(targetLen);
+        for (int i = value.length(); i < targetLen; i++) {
+            sb.append(padChar);
+        }
+        sb.append(value);
+        return sb.toString();
+    }
+
+    private static int utf8ByteLen(String s) {
+        return s == null ? -1 : s.getBytes(StandardCharsets.UTF_8).length;
     }
 
     private static void assertZeroTrackedMemory(SqlExecutionContext context) {

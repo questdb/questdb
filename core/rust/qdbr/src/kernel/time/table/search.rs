@@ -167,6 +167,10 @@ impl TableSpec {
         !self.keys.parts().is_empty()
     }
 
+    pub(super) fn has_variable_output(&self) -> bool {
+        self.output.iter().any(|(_, ty)| ty.is_variable())
+    }
+
     pub(super) fn is_filtered(&self) -> bool {
         self.is_filtered
     }

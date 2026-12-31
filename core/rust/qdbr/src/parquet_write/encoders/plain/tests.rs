@@ -1,5 +1,6 @@
-use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
+
+use parquet2::bloom_filter::BloomFilterBuilder;
 
 use super::*;
 use crate::parquet::error::ParquetErrorReason;
@@ -953,7 +954,7 @@ fn bytes_to_page_with_column_top_and_nulls() {
 fn bytes_to_page_with_bloom() {
     let data: Vec<[u8; 16]> = (1u128..=3u128).map(|v| v.to_le_bytes()).collect();
     let pt = primitive_type_for(ColumnTypeTag::Long128);
-    let mut bloom = HashSet::new();
+    let mut bloom = BloomFilterBuilder::new();
     let page =
         bytes_to_page::<16>(&data, false, 0, write_options(), pt, Some(&mut bloom)).expect("ok");
     let (num_values, _, _) = v2_header(&page);
@@ -965,7 +966,7 @@ fn bytes_to_page_with_bloom() {
 fn bytes_to_page_reverse_with_bloom() {
     let data: Vec<[u8; 16]> = (1u128..=2u128).map(|v| v.to_le_bytes()).collect();
     let pt = primitive_type_for(ColumnTypeTag::Uuid);
-    let mut bloom = HashSet::new();
+    let mut bloom = BloomFilterBuilder::new();
     let page =
         bytes_to_page::<16>(&data, true, 0, write_options(), pt, Some(&mut bloom)).expect("ok");
     let (num_values, _, _) = v2_header(&page);
@@ -1006,7 +1007,7 @@ fn encode_simd_with_bloom_filter() {
     let data: Vec<i64> = vec![1, 2, 3, i64::MIN, 5];
     let col = make_column_with_top("col", ColumnTypeTag::Long, &data, 0, 0);
     let pt = primitive_type_for(ColumnTypeTag::Long);
-    let bloom = Arc::new(Mutex::new(HashSet::<u64>::new()));
+    let bloom = Arc::new(Mutex::new(BloomFilterBuilder::new()));
     let pages = encode_simd::<i64>(
         &[col],
         0,
@@ -1060,7 +1061,7 @@ fn encode_simd_multi_partition_with_bloom() {
     let col0 = make_column_with_top("col", ColumnTypeTag::Int, &data0, 0, 0);
     let col1 = make_column_with_top("col", ColumnTypeTag::Int, &data1, 0, 0);
     let pt = primitive_type_for(ColumnTypeTag::Int);
-    let bloom = Arc::new(Mutex::new(HashSet::<u64>::new()));
+    let bloom = Arc::new(Mutex::new(BloomFilterBuilder::new()));
     let pages = encode_simd::<i32>(
         &[col0, col1],
         0,
@@ -1162,7 +1163,7 @@ fn encode_int_notnull_with_bloom() {
     let data: Vec<i8> = vec![1, 2, 3];
     let col = make_column_with_top("col", ColumnTypeTag::Byte, &data, 0, 0);
     let pt = primitive_type_for(ColumnTypeTag::Byte);
-    let bloom = Arc::new(Mutex::new(HashSet::<u64>::new()));
+    let bloom = Arc::new(Mutex::new(BloomFilterBuilder::new()));
     let pages = encode_int_nullable::<i8, i32, false>(
         &[col],
         0,
@@ -1194,7 +1195,7 @@ fn encode_int_nullable_with_column_top_and_bloom() {
     let data: Vec<i32> = vec![1, 0, 3];
     let col = make_column_with_top("col", ColumnTypeTag::IPv4, &data, 2, 0);
     let pt = primitive_type_for(ColumnTypeTag::IPv4);
-    let bloom = Arc::new(Mutex::new(HashSet::<u64>::new()));
+    let bloom = Arc::new(Mutex::new(BloomFilterBuilder::new()));
     let pages = encode_int_nullable::<crate::parquet_write::IPv4, i32, true>(
         &[col],
         0,
@@ -1258,7 +1259,7 @@ fn encode_decimal_with_column_top_and_bloom() {
         0,
     )
     .unwrap();
-    let bloom = Arc::new(Mutex::new(HashSet::<u64>::new()));
+    let bloom = Arc::new(Mutex::new(BloomFilterBuilder::new()));
     let pages =
         encode_decimal::<Decimal64>(&[col], 0, 5, &pt, write_options(), Some(bloom.clone()))
             .expect("encode");
@@ -1326,7 +1327,7 @@ fn encode_string_with_column_top_and_bloom() {
     )
     .unwrap();
     let pt = primitive_type_for(ColumnTypeTag::String);
-    let bloom = Arc::new(Mutex::new(HashSet::<u64>::new()));
+    let bloom = Arc::new(Mutex::new(BloomFilterBuilder::new()));
     let pages = encode_string(
         &[col],
         0,
@@ -1366,7 +1367,7 @@ fn encode_binary_with_bloom_and_column_top() {
     )
     .unwrap();
     let pt = primitive_type_for(ColumnTypeTag::Binary);
-    let bloom = Arc::new(Mutex::new(HashSet::<u64>::new()));
+    let bloom = Arc::new(Mutex::new(BloomFilterBuilder::new()));
     let pages = encode_binary(
         &[col0],
         0,
@@ -1409,7 +1410,7 @@ fn encode_varchar_with_bloom_and_column_top() {
     )
     .unwrap();
     let pt = primitive_type_for(ColumnTypeTag::Varchar);
-    let bloom = Arc::new(Mutex::new(HashSet::<u64>::new()));
+    let bloom = Arc::new(Mutex::new(BloomFilterBuilder::new()));
     let (pages, _) = encode_varchar(
         &[col],
         0,
@@ -1463,7 +1464,7 @@ fn encode_binary_with_nulls_and_column_top() {
     )
     .unwrap();
     let pt = primitive_type_for(ColumnTypeTag::Binary);
-    let bloom = Arc::new(Mutex::new(HashSet::<u64>::new()));
+    let bloom = Arc::new(Mutex::new(BloomFilterBuilder::new()));
     let pages = encode_binary(
         &[col],
         0,
@@ -1518,7 +1519,7 @@ fn encode_string_with_nulls_and_column_top() {
     )
     .unwrap();
     let pt = primitive_type_for(ColumnTypeTag::String);
-    let bloom = Arc::new(Mutex::new(HashSet::<u64>::new()));
+    let bloom = Arc::new(Mutex::new(BloomFilterBuilder::new()));
     let pages =
         encode_string(&[col], 0, 3, &pt, write_options(), Some(bloom.clone())).expect("encode");
     assert_eq!(pages.len(), 1);
@@ -1555,7 +1556,7 @@ fn encode_varchar_with_nulls_and_column_top() {
     )
     .unwrap();
     let pt = primitive_type_for(ColumnTypeTag::Varchar);
-    let bloom = Arc::new(Mutex::new(HashSet::<u64>::new()));
+    let bloom = Arc::new(Mutex::new(BloomFilterBuilder::new()));
     let (pages, _) = encode_varchar(
         &[col],
         0,
@@ -1661,7 +1662,7 @@ fn encode_string_plain_and_delta_with_bloom() {
     let (data_buf, offsets) = make_string_aux(&strings);
     let pt = primitive_type_for(ColumnTypeTag::String);
 
-    let bloom_plain = Arc::new(Mutex::new(HashSet::new()));
+    let bloom_plain = Arc::new(Mutex::new(BloomFilterBuilder::new()));
     let col = make_varlen_column(
         ColumnTypeTag::String,
         &data_buf,
@@ -1682,7 +1683,7 @@ fn encode_string_plain_and_delta_with_bloom() {
     assert_eq!(v2_header(&pages[0]), (2, 0, ENC_PLAIN));
     assert_eq!(bloom_plain.lock().unwrap().len(), 2);
 
-    let bloom_delta = Arc::new(Mutex::new(HashSet::new()));
+    let bloom_delta = Arc::new(Mutex::new(BloomFilterBuilder::new()));
     let col = make_varlen_column(
         ColumnTypeTag::String,
         &data_buf,
@@ -1713,7 +1714,7 @@ fn encode_varchar_plain_and_delta_with_bloom() {
     let data: Vec<u8> = Vec::new();
     let pt = primitive_type_for(ColumnTypeTag::Varchar);
 
-    let bloom_plain = Arc::new(Mutex::new(HashSet::new()));
+    let bloom_plain = Arc::new(Mutex::new(BloomFilterBuilder::new()));
     let col = make_varlen_column(
         ColumnTypeTag::Varchar,
         &data,
@@ -1735,7 +1736,7 @@ fn encode_varchar_plain_and_delta_with_bloom() {
     assert_eq!(v2_header(&pages[0]), (2, 0, ENC_PLAIN));
     assert_eq!(bloom_plain.lock().unwrap().len(), 2);
 
-    let bloom_delta = Arc::new(Mutex::new(HashSet::new()));
+    let bloom_delta = Arc::new(Mutex::new(BloomFilterBuilder::new()));
     let col = make_varlen_column(
         ColumnTypeTag::Varchar,
         &data,
@@ -1764,7 +1765,7 @@ fn encode_binary_plain_and_delta_with_bloom_and_all_nulls() {
     let (data_buf, offsets) = make_binary_aux(&bytes);
     let pt = primitive_type_for(ColumnTypeTag::Binary);
 
-    let bloom_plain = Arc::new(Mutex::new(HashSet::new()));
+    let bloom_plain = Arc::new(Mutex::new(BloomFilterBuilder::new()));
     let col = make_varlen_column(
         ColumnTypeTag::Binary,
         &data_buf,
@@ -1785,7 +1786,7 @@ fn encode_binary_plain_and_delta_with_bloom_and_all_nulls() {
     assert_eq!(v2_header(&pages[0]), (2, 0, ENC_PLAIN));
     assert_eq!(bloom_plain.lock().unwrap().len(), 2);
 
-    let bloom_delta = Arc::new(Mutex::new(HashSet::new()));
+    let bloom_delta = Arc::new(Mutex::new(BloomFilterBuilder::new()));
     let col = make_varlen_column(
         ColumnTypeTag::Binary,
         &data_buf,
@@ -1838,7 +1839,7 @@ fn encode_fixed_len_bytes_with_column_top_and_bloom() {
     let data: Vec<[u8; 16]> = (1u128..=3u128).map(|v| v.to_le_bytes()).collect();
     let col = make_column_with_top("col", ColumnTypeTag::Long128, &data, 2, 0);
     let pt = primitive_type_for(ColumnTypeTag::Long128);
-    let bloom = Arc::new(Mutex::new(HashSet::<u64>::new()));
+    let bloom = Arc::new(Mutex::new(BloomFilterBuilder::new()));
     let pages = encode_fixed_len_bytes::<16>(
         &[col],
         0,
@@ -1862,7 +1863,7 @@ fn encode_fixed_len_bytes_reverse_with_bloom() {
     let data: Vec<[u8; 16]> = (1u128..=2u128).map(|v| v.to_le_bytes()).collect();
     let col = make_column_with_top("col", ColumnTypeTag::Uuid, &data, 0, 0);
     let pt = primitive_type_for(ColumnTypeTag::Uuid);
-    let bloom = Arc::new(Mutex::new(HashSet::<u64>::new()));
+    let bloom = Arc::new(Mutex::new(BloomFilterBuilder::new()));
     let pages = encode_fixed_len_bytes::<16>(
         &[col],
         0,

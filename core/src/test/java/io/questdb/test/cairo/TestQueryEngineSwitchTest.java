@@ -27,6 +27,7 @@ package io.questdb.test.cairo;
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.DefaultCairoConfiguration;
+import io.questdb.cairo.read.ScanReadMode;
 import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.test.AbstractCairoTest;
@@ -109,21 +110,31 @@ public class TestQueryEngineSwitchTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testParseTestQueryEngineValidatesValues() {
+    public void testParseTestQueryEngineAndBatchReadModeValidateValues() {
         Assert.assertEquals(QueryEngine.LEGACY, Overrides.parseTestQueryEngine("legacy"));
         Assert.assertEquals(QueryEngine.LEGACY, Overrides.parseTestQueryEngine("LEGACY"));
         Assert.assertEquals(QueryEngine.BATCH, Overrides.parseTestQueryEngine("batch"));
         Assert.assertEquals(QueryEngine.BATCH, Overrides.parseTestQueryEngine("BATCH"));
         Assert.assertEquals(QueryEngine.BATCH, Overrides.parseTestQueryEngine("Batch"));
-        Assert.assertNotNull(Overrides.parseTestQueryEngine("random"));
-        Assert.assertNotNull(Overrides.parseTestQueryEngine("RANDOM"));
 
-        for (String invalid : new String[]{null, "", "unknown", "rust", "both"}) {
+        for (String invalid : new String[]{null, "", "unknown", "random", "rust", "both"}) {
             final IllegalArgumentException e = Assert.assertThrows(
                     IllegalArgumentException.class,
                     () -> Overrides.parseTestQueryEngine(invalid)
             );
-            TestUtils.assertContains(e.getMessage(), "questdb.test.query.engine must name a query engine (legacy, batch, or random)");
+            TestUtils.assertContains(e.getMessage(), "questdb.test.query.engine must name a query engine (legacy or batch)");
+        }
+
+        Assert.assertEquals(ScanReadMode.MMAP, Overrides.parseTestBatchReadMode("mmap"));
+        Assert.assertEquals(ScanReadMode.IO, Overrides.parseTestBatchReadMode("io"));
+        Assert.assertEquals(ScanReadMode.DIRECT_IO, Overrides.parseTestBatchReadMode("direct_io"));
+
+        for (String invalid : new String[]{null, "", "unknown", "random"}) {
+            final IllegalArgumentException e = Assert.assertThrows(
+                    IllegalArgumentException.class,
+                    () -> Overrides.parseTestBatchReadMode(invalid)
+            );
+            TestUtils.assertContains(e.getMessage(), "questdb.test.batch.read.mode must name a read mode (mmap, io, or direct_io)");
         }
     }
 
@@ -160,11 +171,11 @@ public class TestQueryEngineSwitchTest extends AbstractCairoTest {
                 Overrides.TEST_QUERY_ENGINE_EXPLICIT
         );
         Assert.assertEquals(
-                "the suite default query engine is legacy when unset",
-                QueryEngine.LEGACY,
+                "the suite default query engine is batch when unset",
+                QueryEngine.BATCH,
                 Overrides.getTestQueryEngine()
         );
-        Assert.assertFalse(Overrides.isBatchTestEngine());
+        Assert.assertTrue(Overrides.isBatchTestEngine());
     }
 
     @Test

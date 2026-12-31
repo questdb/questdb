@@ -43,7 +43,6 @@ import io.questdb.std.QuietCloseable;
 import io.questdb.std.Rnd;
 import io.questdb.std.Zip;
 import io.questdb.test.cairo.Overrides;
-import io.questdb.test.cairo.TestExecutionMode;
 import io.questdb.test.cutlass.http.HttpQueryTestBuilder;
 import io.questdb.test.cutlass.http.HttpServerConfigurationBuilder;
 import io.questdb.test.tools.TestUtils;
@@ -54,7 +53,6 @@ import org.junit.Before;
 import org.junit.BeforeClass;
 import org.junit.ClassRule;
 import org.junit.Rule;
-import org.junit.internal.AssumptionViolatedException;
 import org.junit.rules.TemporaryFolder;
 import org.junit.rules.TestName;
 import org.junit.rules.TestRule;
@@ -121,31 +119,6 @@ public class AbstractTest {
     private static volatile Thread reportedAbandonedThread;
     private static volatile Thread testThread;
     private static volatile String testThreadName;
-    @Rule
-    public final TestRule executionModeRule = (base, description) -> new Statement() {
-        @Override
-        public void evaluate() throws Throwable {
-            final String testId = description.getClassName() + '#' + description.getMethodName();
-            TestExecutionMode.beginTest(testId);
-            try {
-                base.evaluate();
-            } catch (AssumptionViolatedException e) {
-                throw e;
-            } catch (AssertionError e) {
-                if (TestExecutionMode.isAnyRandomActive()) {
-                    LOG.error().$("test failed under random execution mode ").$(TestExecutionMode.formatContext()).$();
-                }
-                throw TestExecutionMode.annotateFailure(e);
-            } catch (Throwable th) {
-                if (TestExecutionMode.isAnyRandomActive()) {
-                    LOG.error().$("test failed under random execution mode ").$(TestExecutionMode.formatContext()).$();
-                }
-                throw th;
-            } finally {
-                TestExecutionMode.endTest();
-            }
-        }
-    };
     @Rule
     public final TestName testName = new TestName();
     /**

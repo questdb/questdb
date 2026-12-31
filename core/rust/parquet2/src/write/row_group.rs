@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use crate::bloom_filter::BloomFilterBuilder;
 use std::io::Write;
 use std::sync::{Arc, Mutex};
 
@@ -93,7 +93,7 @@ pub fn write_row_group<
     sorting_columns: &Option<Vec<SortingColumn>>,
     ordinal: usize,
     bloom_filter_fpp: f64,
-    bloom_hashes: &[Option<Arc<Mutex<HashSet<u64>>>>],
+    bloom_hashes: &[Option<Arc<Mutex<BloomFilterBuilder>>>],
 ) -> std::result::Result<(RowGroup, Vec<Vec<PageWriteSpec>>, u64, Vec<Option<Vec<u8>>>), E>
 where
     W: Write,
@@ -183,7 +183,7 @@ pub async fn write_row_group_async<
     sorting_columns: &Option<Vec<SortingColumn>>,
     ordinal: usize,
     bloom_filter_fpp: f64,
-    bloom_hashes: &[Option<Arc<Mutex<HashSet<u64>>>>],
+    bloom_hashes: &[Option<Arc<Mutex<BloomFilterBuilder>>>],
 ) -> Result<(RowGroup, Vec<Vec<PageWriteSpec>>, u64)>
 where
     W: AsyncWrite + Unpin + Send,

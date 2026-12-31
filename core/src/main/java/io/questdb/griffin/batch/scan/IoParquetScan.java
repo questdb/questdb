@@ -820,10 +820,6 @@ public final class IoParquetScan extends AbstractTableScan implements ChunkScanH
         return isLateRead;
     }
 
-    boolean isLateReadCollapsed() {
-        return isLateReadCollapsed;
-    }
-
     void recordLateReadSample(
             int rowGroup,
             IntHashSet filterColumns,
@@ -1453,6 +1449,7 @@ public final class IoParquetScan extends AbstractTableScan implements ChunkScanH
         if (hasRf) {
             final int code = decoder.canSkipRowGroupWithRf(rowGroupIndex, null, 0, staticList, staticEnd, rfPageFilters);
             if (code == -1) {
+                ParquetRowGroupFilter.recordRowGroupSkipped();
                 return true;
             }
             if (code >= 0) {
@@ -1482,6 +1479,7 @@ public final class IoParquetScan extends AbstractTableScan implements ChunkScanH
                             rowGroupIndex, tmpCachedBloomMeta, 1, staticList, staticEnd, hasRf ? rfPageFilters : null
                     );
                     if (bloomCode == -1) {
+                        ParquetRowGroupFilter.recordRowGroupSkipped();
                         return true;
                     }
                     if (bloomCode >= 0) {
@@ -1551,6 +1549,7 @@ public final class IoParquetScan extends AbstractTableScan implements ChunkScanH
             indexTask.finish();
         }
         if (bloomCode == -1) {
+            ParquetRowGroupFilter.recordRowGroupSkipped();
             return false;
         }
         if (bloomCode >= 0) {
@@ -1871,6 +1870,7 @@ public final class IoParquetScan extends AbstractTableScan implements ChunkScanH
     private void prefetchNext(IoParquetMorselReader target, ParquetFileDecoder decoder) {
         final FileReadQueue activeQueue = queue;
         if (ioFile == null || activeQueue == null || !activeQueue.isAsync()
+                || activeQueue.isWarmInlineConfirmed()
                 || isSlicingActive || pendingSliceCursor < pendingSlices.size()
                 || target.isBriefConsumer() || rowHi != Long.MAX_VALUE || skipLeft > 0
                 || retainer != null || isMemoryLimited() || isEmptyByRuntimeFilter || isSinkAdmitting) {

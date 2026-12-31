@@ -136,8 +136,8 @@ public class HttpQueryRuntimeHandoffTest extends AbstractBootstrapTest {
             try (TestServerMain main = startDedicated(); TestHttpClient client = new TestHttpClient()) {
                 final var queryHost = main.getWorkerPoolManager().getSharedPoolQuery().getFiberRuntime();
                 final AtomicBoolean isQueryHostExpected = new AtomicBoolean();
-                final AtomicInteger batchRows = new AtomicInteger();
-                final AtomicInteger legacyRows = new AtomicInteger();
+                final AtomicInteger batchRowCount = new AtomicInteger();
+                final AtomicInteger legacyRowCount = new AtomicInteger();
                 final AtomicInteger wrongHost = new AtomicInteger();
                 TestLatchedCounterFunctionFactory.reset(new TestLatchedCounterFunctionFactory.Callback() {
                     @Override
@@ -145,7 +145,7 @@ public class HttpQueryRuntimeHandoffTest extends AbstractBootstrapTest {
                         if (queryHost.isCurrentFiberOwned() != isQueryHostExpected.get()) {
                             wrongHost.incrementAndGet();
                         }
-                        (row instanceof BatchRecord ? batchRows : legacyRows).incrementAndGet();
+                        (row instanceof BatchRecord ? batchRowCount : legacyRowCount).incrementAndGet();
                         return true;
                     }
                 });
@@ -159,8 +159,8 @@ public class HttpQueryRuntimeHandoffTest extends AbstractBootstrapTest {
                         for (String path : new String[]{"/exec", "/exp"}) {
                             final boolean batch = (pass == 0) == path.equals("/exec");
                             isQueryHostExpected.set(batch);
-                            batchRows.set(0);
-                            legacyRows.set(0);
+                            batchRowCount.set(0);
+                            legacyRowCount.set(0);
                             wrongHost.set(0);
                             params.put("query_engine", batch ? "batch" : "legacy");
                             client.toSink0("127.0.0.1", main.getHttpServerPort(), path, sql, out, null, null, null, params, "200");
@@ -181,8 +181,8 @@ public class HttpQueryRuntimeHandoffTest extends AbstractBootstrapTest {
                                 }
                             }
                             Assert.assertEquals(path + " ran on unexpected runtime [batch=" + batch + ']', 0, wrongHost.get());
-                            Assert.assertEquals(batch ? rows : 0, batchRows.get());
-                            Assert.assertEquals(batch ? 0 : rows, legacyRows.get());
+                            Assert.assertEquals(batch ? rows : 0, batchRowCount.get());
+                            Assert.assertEquals(batch ? 0 : rows, legacyRowCount.get());
                         }
                     }
                 } finally {

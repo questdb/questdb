@@ -458,11 +458,6 @@ public class Round2InlineQueryServerTest extends AbstractBootstrapTest {
                         public Map<String, String> getEnv() {
                             return env;
                         }
-
-                        @Override
-                        public ServerConfiguration getServerConfiguration(Bootstrap b) throws Exception {
-                            return newTestServerConfiguration(b, env, overrides, null);
-                        }
                     },
                     getServerMainArgs(root)
             ) {

@@ -190,10 +190,35 @@ public class BatchKernelCompositionTest extends AbstractCairoTest {
             factories.put("twice", new ObjList<>(new FunctionFactoryDescriptor(probe)));
             final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
             try {
-                assertCalls(probe, "select twice(i)+1::long, twice(i)+1::float4, twice(i)+1::double from w", 48);
-                assertCalls(probe, "select twice(i)%twice(d) from w", 31);
-                assertCalls(probe, "select twice(i)::long % twice(d)::long from w", 28);
-                assertCalls(probe, "select round(twice(i), twice(d)) from w", 31);
+                // Row x=1 has i = 1073741824 (2^30), so twice(i) overflows to INT_NULL; rows x=2..16 yield 2*x.
+                final StringSink expectedWidening = new StringSink();
+                expectedWidening.put("column\tcolumn1\tcolumn2\n");
+                final StringSink expectedRem = new StringSink();
+                expectedRem.put("column\n");
+                final StringSink expectedRound = new StringSink();
+                expectedRound.put("round\n");
+                for (int x = 1; x <= 16; x++) {
+                    final int td = 2 * (x % 4);
+                    if (x == 1) {
+                        expectedWidening.put("null\tnull\tnull\n");
+                        expectedRem.put("null\n");
+                        expectedRound.put("null\n");
+                    } else {
+                        final int ti = 2 * x;
+                        final int plus1 = ti + 1;
+                        expectedWidening.put((long) plus1).put('\t').put((float) plus1).put('\t').put((double) plus1).put('\n');
+                        if (td == 0) {
+                            expectedRem.put("null\n");
+                        } else {
+                            expectedRem.put(ti % td).put('\n');
+                        }
+                        expectedRound.put((double) ti).put('\n');
+                    }
+                }
+                assertCalls(probe, "select twice(i)+1::long, twice(i)+1::float4, twice(i)+1::double from w", 48, expectedWidening);
+                assertCalls(probe, "select twice(i)%twice(d) from w", 31, expectedRem);
+                assertCalls(probe, "select twice(i)::long % twice(d)::long from w", 28, expectedRem);
+                assertCalls(probe, "select round(twice(i), twice(d)) from w", 31, expectedRound);
             } finally {
                 factories.remove("twice");
                 sqlExecutionContext.setQueryEngine(previousEngine);
@@ -201,10 +226,7 @@ public class BatchKernelCompositionTest extends AbstractCairoTest {
         });
     }
 
-    private static void assertCalls(Twice probe, String sql, int rows) throws SqlException {
-        final StringSink expected = new StringSink();
-        sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
-        TestUtils.printSql(engine, sqlExecutionContext, sql, expected);
+    private static void assertCalls(Twice probe, String sql, int rows, CharSequence expected) throws SqlException {
         sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
         try (RecordCursorFactory factory = select(sql)) {
             for (int pass = 0; pass < 2; pass++) {

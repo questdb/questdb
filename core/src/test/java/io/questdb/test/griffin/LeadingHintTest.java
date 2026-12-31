@@ -293,10 +293,9 @@ public class LeadingHintTest extends AbstractBatchPlanTest {
                     + " WHERE EXISTS (SELECT /*+ qb_name(sub) */ 1 FROM sr_b b WHERE b.k = a.k AND b.lim < a.secret)"
                     + " ORDER BY a.id";
             assertNotes(existsSql, "");
-            final String expectedExists = rows(QueryEngine.LEGACY,
-                    "SELECT DISTINCT a.id FROM sr_a a JOIN sr_b b ON a.k = b.k WHERE b.lim < a.secret ORDER BY a.id");
-            TestUtils.assertEquals(existsSql, expectedExists, rows(QueryEngine.BATCH, existsSql));
-            TestUtils.assertEquals(existsSql, expectedExists, rows(QueryEngine.BATCH, withoutHints(existsSql)));
+            final String expectedExists = "id\n1\n3\n";
+            TestUtils.assertEquals(existsSql, expectedExists, batchRows(existsSql));
+            TestUtils.assertEquals(existsSql, expectedExists, batchRows(withoutHints(existsSql)));
 
             // Semi-join reduction places a SourceReadPlan targeting the later filtered parquet step f inside the
             // earlier grouped step g (ordered [a, g, f]); SourceReadInlining keeps the SourceReadPlan because parquet
@@ -311,9 +310,14 @@ public class LeadingHintTest extends AbstractBatchPlanTest {
                     + " JOIN (SELECT k, w, extra FROM read_parquet('sr_dim.parquet') WHERE w > 0) f ON f.k = a.k"
                     + " ORDER BY a.id";
             assertNotes(semiReduceSql, "");
-            final String expectedSemiReduce = rows(QueryEngine.LEGACY, withoutHints(semiReduceSql));
-            TestUtils.assertEquals(semiReduceSql, expectedSemiReduce, rows(QueryEngine.BATCH, semiReduceSql));
-            TestUtils.assertEquals(semiReduceSql, expectedSemiReduce, rows(QueryEngine.BATCH, withoutHints(semiReduceSql)));
+            final String expectedSemiReduce = """
+                    id\ts
+                    1\t4950
+                    3\t5050
+                    4\t4950
+                    """;
+            TestUtils.assertEquals(semiReduceSql, expectedSemiReduce, batchRows(semiReduceSql));
+            TestUtils.assertEquals(semiReduceSql, expectedSemiReduce, batchRows(withoutHints(semiReduceSql)));
         });
     }
 
@@ -723,6 +727,14 @@ public class LeadingHintTest extends AbstractBatchPlanTest {
                 }
                 return super.openRO(name);
             }
+
+            @Override
+            public long openRONoCache(LPSZ name) {
+                if (Utf8s.endsWithAscii(name, ".parquet")) {
+                    openCount.incrementAndGet();
+                }
+                return super.openRONoCache(name);
+            }
         };
         assertMemoryLeak(countingFf, () -> {
             createChainTables();
@@ -780,6 +792,7 @@ public class LeadingHintTest extends AbstractBatchPlanTest {
                         // a join opens one cursor over each input wherever the order places it, so that a file which
                         // changes between two opens gives the join the same rows
                         try (RecordCursorFactory factory = select(sql)) {
+                            engine.getParquetFooterCache().clear();
                             openCount.set(0);
                             try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                                 int rowCount = 0;

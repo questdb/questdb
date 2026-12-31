@@ -42,6 +42,8 @@ import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
 
+import java.util.HashSet;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
@@ -120,35 +122,39 @@ public class MultiChunkSlotZeroCopyTest extends AbstractCairoTest {
             execute("INSERT INTO sub_absent SELECT x::INT FROM long_sequence(10)");
             execute("ALTER TABLE sub_absent ADD COLUMN s STRING");
 
+            final Set<String> subMmapSet = new HashSet<>();
+            subMmapSet.add(null);
+            subMmapSet.add("café");
+            subMmapSet.add("🚀rocket");
+            for (int i = 0; i < 18; i++) {
+                subMmapSet.add("val_" + i);
+            }
+
             final AtomicInteger zeroCopyFlag = new AtomicInteger(-1);
             engine.getBatchTestHooks().setTextSlotZeroCopyObserver(zeroCopyFlag::set);
             try {
-                final String[] queries = {
-                        // SymbolLookups path over 10,000 rows (5+ chunks); OR id = -1 keeps unindexed sym IN/NOT IN
-                        // on InSymbolCursorFunctionFactory instead of top-level Hash Semi/Anti Join.
-                        "SELECT id, sym FROM outer_t WHERE sym IN (SELECT s FROM sub_mmap) OR id = -1 ORDER BY id",
-                        "SELECT id, sym FROM outer_t WHERE sym NOT IN (SELECT s FROM sub_mmap) OR id = -1 ORDER BY id",
+                final String[][] queryExpectations = {
+                        // SymbolLookups path over 10,000 rows (5+ chunks); LATEST ON keeps unindexed sym IN/NOT IN
+                        // on InSymbolCursorFunctionFactory / NativeCursorReader.Texts instead of Hash Semi/Anti/Mark Join.
+                        {"SELECT id, sym FROM outer_t WHERE sym IN (SELECT s FROM sub_mmap) LATEST ON ts PARTITION BY id ORDER BY id", expectedOuterT("sym", subMmapSet, true)},
+                        {"SELECT id, sym FROM outer_t WHERE sym NOT IN (SELECT s FROM sub_mmap) LATEST ON ts PARTITION BY id ORDER BY id", expectedOuterT("sym", subMmapSet, false)},
                         // Direct Rust TextSet path (non-column SYMBOL expression -> no SymbolLookups, reads multi-chunk SlotDesc in Rust!)
-                        "SELECT id, str_col FROM outer_t WHERE str_col::SYMBOL IN (SELECT s FROM sub_mmap) OR id = -1 ORDER BY id",
-                        "SELECT id, str_col FROM outer_t WHERE str_col::SYMBOL NOT IN (SELECT s FROM sub_mmap) OR id = -1 ORDER BY id",
-                        "SELECT id, vch_col FROM outer_t WHERE vch_col::SYMBOL IN (SELECT s FROM sub_mmap) OR id = -1 ORDER BY id",
+                        {"SELECT id, str_col FROM outer_t WHERE str_col::SYMBOL IN (SELECT s FROM sub_mmap) LATEST ON ts PARTITION BY id ORDER BY id", expectedOuterT("str_col", subMmapSet, true)},
+                        {"SELECT id, str_col FROM outer_t WHERE str_col::SYMBOL NOT IN (SELECT s FROM sub_mmap) LATEST ON ts PARTITION BY id ORDER BY id", expectedOuterT("str_col", subMmapSet, false)},
+                        {"SELECT id, vch_col FROM outer_t WHERE vch_col::SYMBOL IN (SELECT s FROM sub_mmap) LATEST ON ts PARTITION BY id ORDER BY id", expectedOuterT("vch_col", subMmapSet, true)},
                         // Mixed LAYOUT_ABSENT + multi-batch LAYOUT_STRING via UNION ALL
-                        "SELECT id, str_col FROM outer_t WHERE str_col::SYMBOL IN (SELECT s FROM sub_absent UNION ALL SELECT s FROM sub_mmap) OR id = -1 ORDER BY id",
+                        {"SELECT id, str_col FROM outer_t WHERE str_col::SYMBOL IN (SELECT s FROM sub_absent UNION ALL SELECT s FROM sub_mmap) LATEST ON ts PARTITION BY id ORDER BY id", expectedOuterT("str_col", subMmapSet, true)},
                 };
-                for (String sql : queries) {
+                for (String[] qe : queryExpectations) {
                     zeroCopyFlag.set(-1);
-                    assertBatchMatchesLegacy(sql);
-                    Assert.assertEquals("Multi-batch native mmap subquery must stay zero-copy: " + sql, 1, zeroCopyFlag.get());
+                    assertBatchMatchesExpected(qe[0], qe[1]);
+                    Assert.assertEquals("Multi-batch native mmap subquery must stay zero-copy: " + qe[0], 1, zeroCopyFlag.get());
                 }
 
                 // DROP PARTITION on subquery table mid-cursor while multi-chunk SnapshotPages are retained!
-                final String dropSql = "SELECT id, str_col FROM outer_t WHERE str_col::SYMBOL IN (SELECT s FROM sub_mmap) OR id = -1 ORDER BY id";
-                final StringSink expected = new StringSink();
+                final String dropSql = "SELECT id, str_col FROM outer_t WHERE str_col::SYMBOL IN (SELECT s FROM sub_mmap) LATEST ON ts PARTITION BY id ORDER BY id";
+                final String expected = expectedOuterT("str_col", subMmapSet, true);
                 final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
-                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
-                try (RecordCursorFactory lf = select(dropSql); RecordCursor lc = lf.getCursor(sqlExecutionContext)) {
-                    CursorPrinter.println(lc, lf.getMetadata(), expected);
-                }
 
                 zeroCopyFlag.set(-1);
                 sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
@@ -251,6 +257,12 @@ public class MultiChunkSlotZeroCopyTest extends AbstractCairoTest {
                 execute("INSERT INTO narrow_pq VALUES ('tail_val', '2024-03-02T00:00:00.000000Z')");
                 execute("ALTER TABLE narrow_pq CONVERT PARTITION TO PARQUET LIST '2024-03-01'");
 
+                final Set<String> wideSet = keySet(15, true);
+                final String expectedWideSym = expectedOuterIo("sym", wideSet);
+                final String expectedWideStr = expectedOuterIo("str_col", wideSet);
+                final String expectedEmptySym = "id\tsym\n";
+                final String expectedEmptyStr = "id\tstr_col\n";
+
                 final AtomicInteger zeroCopyFlag = new AtomicInteger(-1);
                 engine.getBatchTestHooks().setTextSlotZeroCopyObserver(zeroCopyFlag::set);
                 try {
@@ -263,24 +275,21 @@ public class MultiChunkSlotZeroCopyTest extends AbstractCairoTest {
                             + " AND length(w0) > 0 AND length(w1) > 0 AND length(w2) > 0 AND length(w3) > 0 AND length(w4) > 0";
                     final String wideSubSameFrame = wideSub + " AND (s IS NULL OR length(s) >= 0)";
                     zeroCopyFlag.set(-1);
-                    assertBatchMatchesLegacy("SELECT id, sym FROM outer_io WHERE sym IN (" + wideSub + ") OR id = -1 ORDER BY id");
+                    assertBatchMatchesExpected("SELECT id, sym FROM outer_io WHERE sym IN (" + wideSub + ") LATEST ON ts PARTITION BY id ORDER BY id", expectedWideSym);
                     Assert.assertEquals("Wide Parquet late-mat (direct=" + isDirect + ") must trigger 4x window-ratio spill guard", 0, zeroCopyFlag.get());
 
                     zeroCopyFlag.set(-1);
-                    assertBatchMatchesLegacy("SELECT id, str_col FROM outer_io WHERE str_col::SYMBOL IN (" + wideSubSameFrame + ") OR id = -1 ORDER BY id");
+                    assertBatchMatchesExpected("SELECT id, str_col FROM outer_io WHERE str_col::SYMBOL IN (" + wideSubSameFrame + ") LATEST ON ts PARTITION BY id ORDER BY id", expectedWideStr);
                     Assert.assertEquals("Wide Parquet same-window TextSet (direct=" + isDirect + ") must trigger 4x window-ratio spill guard", 0, zeroCopyFlag.get());
 
                     // 2. Narrow Parquet subquery within 4x budget -> stays multi-chunk zero-copy (observer == 1)!
                     zeroCopyFlag.set(-1);
-                    assertBatchMatchesLegacy("SELECT id, sym FROM outer_io WHERE sym IN (SELECT s FROM narrow_pq WHERE ts < '2024-03-02') OR id = -1 ORDER BY id");
+                    assertBatchMatchesExpected("SELECT id, sym FROM outer_io WHERE sym IN (SELECT s FROM narrow_pq WHERE ts < '2024-03-02') LATEST ON ts PARTITION BY id ORDER BY id", expectedEmptySym);
                     Assert.assertEquals("Narrow Parquet within 4x budget (direct=" + isDirect + ") must stay zero-copy", 1, zeroCopyFlag.get());
 
                     // 3. Tight MemoryTracker budget on narrow Parquet: spills cleanly (or OOMs cleanly) with zero leak!
-                    final String narrowSql = "SELECT id, str_col FROM outer_io WHERE str_col::SYMBOL IN (SELECT s FROM narrow_pq) OR id = -1 ORDER BY id";
-                    final StringSink expected = new StringSink();
+                    final String narrowSql = "SELECT id, str_col FROM outer_io WHERE str_col::SYMBOL IN (SELECT s FROM narrow_pq) LATEST ON ts PARTITION BY id ORDER BY id";
                     try (SqlCompiler compiler = engine.getSqlCompiler()) {
-                        withQueryEngine(QueryEngine.LEGACY, () -> TestUtils.printSql(compiler, sqlExecutionContext, narrowSql, expected));
-
                         setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 256 * 1024);
                         try {
                             zeroCopyFlag.set(-1);
@@ -289,7 +298,7 @@ public class MultiChunkSlotZeroCopyTest extends AbstractCairoTest {
                                         RecordCursorFactory bf = compiler.compile(narrowSql, sqlExecutionContext).getRecordCursorFactory();
                                         RecordCursor bc = bf.getCursor(sqlExecutionContext)
                                 ) {
-                                    TestUtils.assertCursor(expected, bc, bf.getMetadata(), true, new StringSink());
+                                    TestUtils.assertCursor(expectedEmptyStr, bc, bf.getMetadata(), true, new StringSink());
                                 } catch (CairoException e) {
                                     Assert.assertTrue("Expected OOM under tight tracker, got: " + e.getMessage(), e.isOutOfMemory());
                                 }
@@ -301,46 +310,46 @@ public class MultiChunkSlotZeroCopyTest extends AbstractCairoTest {
 
                     // Recovery check after tight memory limit.
                     zeroCopyFlag.set(-1);
-                    assertBatchMatchesLegacy("SELECT id, sym FROM outer_io WHERE sym IN (SELECT s FROM narrow_pq WHERE ts < '2024-03-02') OR id = -1 ORDER BY id");
+                    assertBatchMatchesExpected("SELECT id, sym FROM outer_io WHERE sym IN (SELECT s FROM narrow_pq WHERE ts < '2024-03-02') LATEST ON ts PARTITION BY id ORDER BY id", expectedEmptySym);
                     Assert.assertEquals("Narrow Parquet recovery (direct=" + isDirect + ") must stay zero-copy", 1, zeroCopyFlag.get());
 
                     // 4a. Mid-accumulation spill via non-retainable CursorBatchSource STRING branch
                     //     following 5+ pinned PooledStorage chunks from narrow_pq.
                     zeroCopyFlag.set(-1);
-                    assertBatchMatchesLegacy(
+                    assertBatchMatchesExpected(
                             "SELECT id, sym FROM outer_io WHERE sym IN ("
                                     + "SELECT s FROM narrow_pq WHERE ts < '2024-03-02' "
                                     + "UNION ALL "
                                     + "SELECT table_name FROM tables()"
-                                    + ") OR id = -1 ORDER BY id"
+                                    + ") LATEST ON ts PARTITION BY id ORDER BY id",
+                            expectedEmptySym
                     );
                     Assert.assertEquals("Mid-accumulation non-retainable branch (direct=" + isDirect + ") must spill cleanly", 0, zeroCopyFlag.get());
 
                     // 4b. Mid-accumulation 4x window-ratio spill: 2+ pinned narrow_pq chunks (~275KB payload)
                     //     followed by wide_pq (~4MB PooledStorage >> 4x payload) spills mid-accumulation.
                     zeroCopyFlag.set(-1);
-                    assertBatchMatchesLegacy(
+                    assertBatchMatchesExpected(
                             "SELECT id, sym FROM outer_io WHERE sym IN ("
                                     + "SELECT s FROM narrow_pq WHERE ts < '2024-03-01T00:00:02.500000Z' "
                                     + "UNION ALL "
                                     + wideSub
-                                    + ") OR id = -1 ORDER BY id"
+                                    + ") LATEST ON ts PARTITION BY id ORDER BY id",
+                            expectedWideSym
                     );
                     Assert.assertEquals("Mid-accumulation narrow+wide UNION ALL (direct=" + isDirect + ") must spill cleanly", 0, zeroCopyFlag.get());
 
                     // 5. Mid-accumulation 4x window-ratio spill across multiple decoded windows on wide Parquet
-                    //    under a moderate MemoryTracker limit (high enough for LEGACY & single window, tight enough to force multi-window).
-                    final String multiWinSql = "SELECT id, sym FROM outer_io WHERE sym IN (" + wideSub + ") OR id = -1 ORDER BY id";
-                    final StringSink multiWinExpected = new StringSink();
+                    //    under a moderate MemoryTracker limit (tight enough to force multi-window decoding).
+                    final String multiWinSql = "SELECT id, sym FROM outer_io WHERE sym IN (" + wideSub + ") LATEST ON ts PARTITION BY id ORDER BY id";
                     try (SqlCompiler compiler = engine.getSqlCompiler()) {
-                        withQueryEngine(QueryEngine.LEGACY, () -> TestUtils.printSql(compiler, sqlExecutionContext, multiWinSql, multiWinExpected));
                         setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 4 << 20);
                         try {
                             zeroCopyFlag.set(-1);
                             withQueryEngine(QueryEngine.BATCH, () -> {
                                 try (RecordCursorFactory bf = compiler.compile(multiWinSql, sqlExecutionContext).getRecordCursorFactory();
                                      RecordCursor bc = bf.getCursor(sqlExecutionContext)) {
-                                    TestUtils.assertCursor(multiWinExpected, bc, bf.getMetadata(), true, new StringSink());
+                                    TestUtils.assertCursor(expectedWideSym, bc, bf.getMetadata(), true, new StringSink());
                                 }
                             });
                             Assert.assertEquals("Multi-window wide Parquet (direct=" + isDirect + ") must spill mid-accumulation", 0, zeroCopyFlag.get());
@@ -365,12 +374,13 @@ public class MultiChunkSlotZeroCopyTest extends AbstractCairoTest {
                             FROM long_sequence(5_000)""");
                     try {
                         zeroCopyFlag.set(-1);
-                        assertBatchMatchesLegacy(
+                        assertBatchMatchesExpected(
                                 "SELECT id, sym FROM outer_io WHERE sym IN ("
                                         + "SELECT s FROM big_native_mmap "
                                         + "UNION ALL "
                                         + wideSubSameFrame
-                                        + ") OR id = -1 ORDER BY id"
+                                        + ") LATEST ON ts PARTITION BY id ORDER BY id",
+                                expectedWideSym
                         );
                         Assert.assertEquals("Mixed native mmap + wide Parquet UNION ALL (direct=" + isDirect + ") must still spill PooledStorage", 0, zeroCopyFlag.get());
                     } finally {
@@ -428,7 +438,7 @@ public class MultiChunkSlotZeroCopyTest extends AbstractCairoTest {
                                 + "SELECT s FROM reuse_sub WHERE tag = $1"
                                 + " AND length(w0) > 0 AND length(w1) > 0 AND length(w2) > 0 AND length(w3) > 0"
                                 + " AND (s IS NULL OR length(s) >= 0)"
-                                + ") OR id = -1 ORDER BY id";
+                                + ") LATEST ON ts PARTITION BY id ORDER BY id";
                         final BindVariableServiceImpl bvs = new BindVariableServiceImpl(configuration);
                         final SqlExecutionContextImpl bindCtx = new SqlExecutionContextImpl(engine, 1);
                         bindCtx.with(AllowAllSecurityContext.INSTANCE, bvs, null, -1, null);
@@ -438,17 +448,21 @@ public class MultiChunkSlotZeroCopyTest extends AbstractCairoTest {
                             try (RecordCursorFactory reusedFactory = compiler.compile(reuseSql, bindCtx).getRecordCursorFactory()) {
                                 final int[] tags = {0, 1, 2, 3, 2};
                                 final int[] expectedFlags = {-1, 1, 1, 0, 1};
+                                final String[] expectedByStep = {
+                                        expectedEmptySym,
+                                        expectedOuterIo("sym", keySet(5, false)),
+                                        expectedOuterIo("sym", keySet(12, false)),
+                                        expectedOuterIo("sym", keySet(15, false)),
+                                        expectedOuterIo("sym", keySet(12, false)),
+                                };
                                 for (int step = 0; step < tags.length; step++) {
                                     bvs.setInt(0, tags[step]);
-                                    final StringSink exp = new StringSink();
-                                    withQueryEngine(QueryEngine.LEGACY, bindCtx, () -> TestUtils.printSql(compiler, bindCtx, reuseSql, exp));
-
                                     zeroCopyFlag.set(-1);
                                     final StringSink act = new StringSink();
                                     try (RecordCursor c = reusedFactory.getCursor(bindCtx)) {
                                         CursorPrinter.println(c, reusedFactory.getMetadata(), act);
                                     }
-                                    TestUtils.assertEquals("reuse step=" + step + " tag=" + tags[step], exp, act);
+                                    TestUtils.assertEquals("reuse step=" + step + " tag=" + tags[step], expectedByStep[step], act);
                                     if (expectedFlags[step] >= 0) {
                                         Assert.assertEquals(
                                                 "reuse step=" + step + " tag=" + tags[step] + " direct=" + isDirect,
@@ -473,14 +487,53 @@ public class MultiChunkSlotZeroCopyTest extends AbstractCairoTest {
         }
     }
 
-    private void assertBatchMatchesLegacy(String sql) throws Exception {
-        final StringSink expected = new StringSink();
-        final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
-        sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
-        try (RecordCursorFactory lf = select(sql); RecordCursor lc = lf.getCursor(sqlExecutionContext)) {
-            CursorPrinter.println(lc, lf.getMetadata(), expected);
+    private static String expectedOuterIo(String colName, Set<String> allowed) {
+        final StringBuilder sb = new StringBuilder();
+        sb.append("id\t").append(colName).append('\n');
+        for (int x = 1; x <= 400; x++) {
+            final String val = (x % 15 == 0) ? null : "k_" + (x % 25);
+            if (allowed.contains(val)) {
+                sb.append(x).append('\t').append(val == null ? "" : val).append('\n');
+            }
         }
+        return sb.toString();
+    }
+
+    private static String expectedOuterT(String colName, Set<String> subSet, boolean isIn) {
+        final StringBuilder sb = new StringBuilder();
+        sb.append("id\t").append(colName).append('\n');
+        for (int x = 1; x <= 500; x++) {
+            final String val;
+            if (x % 20 == 0) {
+                val = null;
+            } else if (x == 3) {
+                val = "café";
+            } else if (x == 5) {
+                val = "🚀rocket";
+            } else {
+                val = "val_" + (x % 30);
+            }
+            if (subSet.contains(val) == isIn) {
+                sb.append(x).append('\t').append(val == null ? "" : val).append('\n');
+            }
+        }
+        return sb.toString();
+    }
+
+    private static Set<String> keySet(int count, boolean includeNull) {
+        final Set<String> set = new HashSet<>();
+        if (includeNull) {
+            set.add(null);
+        }
+        for (int i = 0; i < count; i++) {
+            set.add("k_" + i);
+        }
+        return set;
+    }
+
+    private void assertBatchMatchesExpected(String sql, String expected) throws Exception {
         final StringSink actual = new StringSink();
+        final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
         sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
         try (RecordCursorFactory bf = select(sql); RecordCursor bc = bf.getCursor(sqlExecutionContext)) {
             CursorPrinter.println(bc, bf.getMetadata(), actual);

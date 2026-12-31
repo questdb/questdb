@@ -65,12 +65,17 @@ import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
+import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Map;
+import java.util.TreeMap;
 
 /**
- * Tests BATCH-only common subexpression elimination: verifies plan factoring, exact agreement with
- * LEGACY results, strict preservation of LEGACY plans, and safety against hoisting fallible,
- * guarded, or non-deterministic subtrees.
+ * Tests BATCH-only common subexpression elimination: verifies plan factoring, exact results,
+ * strict preservation of LEGACY plans, and safety against hoisting fallible, guarded, or
+ * non-deterministic subtrees.
  */
 public class CommonSubexpressionEliminationTest extends AbstractBatchPlanTest {
 
@@ -109,7 +114,6 @@ public class CommonSubexpressionEliminationTest extends AbstractBatchPlanTest {
                     6\tfalse\tfalse\tfalse\tfalse\ttrue\ttrue
                     7\tfalse\tfalse\tfalse\tfalse\tfalse\tfalse
                     """;
-            TestUtils.assertEquals(expectedMixed, rows(QueryEngine.LEGACY, mixedSql));
             TestUtils.assertEquals(expectedMixed, rows(QueryEngine.BATCH, mixedSql));
 
             // Shared non-day argument subexpressions inside today(...) still hoist while today(...) stays attached to IN.
@@ -127,7 +131,6 @@ public class CommonSubexpressionEliminationTest extends AbstractBatchPlanTest {
                     6\tfalse\tfalse
                     7\tfalse\tfalse
                     """;
-            TestUtils.assertEquals(expectedArgCse, rows(QueryEngine.LEGACY, argCseSql));
             TestUtils.assertEquals(expectedArgCse, rows(QueryEngine.BATCH, argCseSql));
 
             // Standalone today(z) alongside n IN today(z) must not hoist today(z) and must preserve nanosecond precision.
@@ -144,7 +147,6 @@ public class CommonSubexpressionEliminationTest extends AbstractBatchPlanTest {
                     6\t('2024-02-28T21:00:00.000Z', '2024-02-29T20:59:59.999Z')\tfalse
                     7\t\tfalse
                     """;
-            TestUtils.assertEquals(expectedStandaloneAndIn, rows(QueryEngine.LEGACY, standaloneAndInSql));
             TestUtils.assertEquals(expectedStandaloneAndIn, rows(QueryEngine.BATCH, standaloneAndInSql));
         });
     }
@@ -165,7 +167,6 @@ public class CommonSubexpressionEliminationTest extends AbstractBatchPlanTest {
                     1\tpublic\tpublic
                     2\tpublic\tpublic
                     """;
-            TestUtils.assertEquals(expectedSubscript, rows(QueryEngine.LEGACY, subscriptSql));
             TestUtils.assertEquals(expectedSubscript, rows(QueryEngine.BATCH, subscriptSql));
 
             final String allSql = "SELECT id, 'public' != ALL(current_schemas(b)) AS a1, 'other' != ALL(current_schemas(b)) AS a2 FROM t";
@@ -176,7 +177,6 @@ public class CommonSubexpressionEliminationTest extends AbstractBatchPlanTest {
                     1\tfalse\ttrue
                     2\tfalse\ttrue
                     """;
-            TestUtils.assertEquals(expectedAll, rows(QueryEngine.LEGACY, allSql));
             TestUtils.assertEquals(expectedAll, rows(QueryEngine.BATCH, allSql));
 
             // Non-ARRAY_STRING FOLDED calls also lower directly to constants and must not hoist.
@@ -188,7 +188,6 @@ public class CommonSubexpressionEliminationTest extends AbstractBatchPlanTest {
                     1\t\t\tINT\tINT
                     2\t\t\tINT\tINT
                     """;
-            TestUtils.assertEquals(expectedFolded, rows(QueryEngine.LEGACY, foldedSql));
             TestUtils.assertEquals(expectedFolded, rows(QueryEngine.BATCH, foldedSql));
         });
     }
@@ -216,7 +215,6 @@ public class CommonSubexpressionEliminationTest extends AbstractBatchPlanTest {
             }) {
                 final String plan = explain(QueryEngine.BATCH, sql);
                 Assert.assertFalse("CSE must not hoist simplifiable substring: " + sql + "\n" + plan, plan.contains("AS cse"));
-                TestUtils.assertEquals(sql, expectedSimplifiable, rows(QueryEngine.LEGACY, sql));
                 TestUtils.assertEquals(sql, expectedSimplifiable, rows(QueryEngine.BATCH, sql));
             }
 
@@ -230,7 +228,6 @@ public class CommonSubexpressionEliminationTest extends AbstractBatchPlanTest {
                     2\t\t
                     3\t\t
                     """;
-            TestUtils.assertEquals(expectedNormal, rows(QueryEngine.LEGACY, normalSql));
             TestUtils.assertEquals(expectedNormal, rows(QueryEngine.BATCH, normalSql));
         });
     }
@@ -241,29 +238,10 @@ public class CommonSubexpressionEliminationTest extends AbstractBatchPlanTest {
             execute("CREATE TABLE t (id INT, a DECIMAL(10, 2), b DECIMAL(10, 2))");
             execute("INSERT INTO t VALUES (1, 0.00m, 0.00m), (2, 2.00m, 4.00m)");
 
-            // Column 0 (`1.00 / a`) fails at position 7; column 1 & 2 repeat `1.00 / b`.
-            // CSE must NOT hoist `1.00 / b` ahead of `1.00 / a`.
+            // Column 0 (`1.00m / a`) fails at position 13; column 1 & 2 repeat `1.00m / b`.
+            // CSE must NOT hoist `1.00m / b` ahead of `1.00m / a`.
             final String sql = "SELECT 1.00m / a AS r0, 1.00m / b AS r1, (1.00m / b) + 1.00m AS r2 FROM t";
-            final String batchPlan = explain(QueryEngine.BATCH, sql);
-            Assert.assertFalse("fallible CSE must not be hoisted ahead of earlier fallible\n" + batchPlan, batchPlan.contains("AS cse"));
-
-            // Both LEGACY and BATCH must raise the exact same division-by-zero error!
-            CairoException legacyErr = null;
-            try {
-                rows(QueryEngine.LEGACY, sql);
-            } catch (CairoException e) {
-                legacyErr = e;
-            }
-            Assert.assertNotNull(legacyErr);
-
-            CairoException batchErr = null;
-            try {
-                rows(QueryEngine.BATCH, sql);
-            } catch (CairoException e) {
-                batchErr = e;
-            }
-            Assert.assertNotNull(batchErr);
-            Assert.assertEquals(legacyErr.getPosition(), batchErr.getPosition());
+            assertNotHoistedAndDivisionByZero(sql);
         });
     }
 
@@ -287,7 +265,13 @@ public class CommonSubexpressionEliminationTest extends AbstractBatchPlanTest {
                     FROM t ORDER BY id""";
             final String sharedCondPlan = explain(QueryEngine.BATCH, guardedDivSharedCond);
             Assert.assertFalse("fallible division must stay inside CASE\n" + sharedCondPlan, sharedCondPlan.contains("/ t.d AS cse"));
-            TestUtils.assertEquals(rows(QueryEngine.LEGACY, guardedDivSharedCond), rows(QueryEngine.BATCH, guardedDivSharedCond));
+            TestUtils.assertEquals("""
+                    id\tc1\tc2
+                    1\t0.0000\t0.0000
+                    2\t5.0000\t6.0000
+                    3\t2.5000\t3.5000
+                    4\t\t
+                    """, rows(QueryEngine.BATCH, guardedDivSharedCond));
 
             //    (b) distinct conditions: only the guarded division repeats -> NO CSE at all!
             final String guardedDiv = """
@@ -296,7 +280,13 @@ public class CommonSubexpressionEliminationTest extends AbstractBatchPlanTest {
                         CASE WHEN d > 0.00m THEN (10.00m / d) + 1.00m ELSE 0.00m END AS c2
                     FROM t ORDER BY id""";
             Assert.assertFalse(explain(QueryEngine.BATCH, guardedDiv).contains("AS cse"));
-            TestUtils.assertEquals(rows(QueryEngine.LEGACY, guardedDiv), rows(QueryEngine.BATCH, guardedDiv));
+            TestUtils.assertEquals("""
+                    id\tc1\tc2
+                    1\t0.0000\t0.0000
+                    2\t5.0000\t6.0000
+                    3\t2.5000\t3.5000
+                    4\t\t0.0000
+                    """, rows(QueryEngine.BATCH, guardedDiv));
 
             // 2. Guarded DECIMAL division in aggregate FILTER (WHERE ...)
             final String guardedFilter = """
@@ -305,7 +295,10 @@ public class CommonSubexpressionEliminationTest extends AbstractBatchPlanTest {
                         max(10.00m / d) FILTER (WHERE d > 0.00m) AS s2
                     FROM t""";
             Assert.assertFalse(explain(QueryEngine.BATCH, guardedFilter).contains("AS cse"));
-            TestUtils.assertEquals(rows(QueryEngine.LEGACY, guardedFilter), rows(QueryEngine.BATCH, guardedFilter));
+            TestUtils.assertEquals("""
+                    s1\ts2
+                    7.5000\t5.0000
+                    """, rows(QueryEngine.BATCH, guardedFilter));
 
             // 3. Guarded negative-length SUBSTRING in CASE WHEN
             final String guardedSubstr = """
@@ -314,7 +307,13 @@ public class CommonSubexpressionEliminationTest extends AbstractBatchPlanTest {
                         CASE WHEN len >= 1 THEN length(substring(txt::STRING, 1, len)) ELSE 0 END AS s2
                     FROM t ORDER BY id""";
             Assert.assertFalse(explain(QueryEngine.BATCH, guardedSubstr).contains("AS cse"));
-            TestUtils.assertEquals(rows(QueryEngine.LEGACY, guardedSubstr), rows(QueryEngine.BATCH, guardedSubstr));
+            TestUtils.assertEquals("""
+                    id\ts1\ts2
+                    1\t\t0
+                    2\t123\t3
+                    3\t99\t2
+                    4\t\t0
+                    """, rows(QueryEngine.BATCH, guardedSubstr));
 
             // 4. Guarded fallible CAST in CASE WHEN
             final String guardedCast = """
@@ -323,7 +322,13 @@ public class CommonSubexpressionEliminationTest extends AbstractBatchPlanTest {
                         CASE WHEN is_num AND id > 0 THEN cast(txt AS INT) + 1 ELSE 0 END AS n2
                     FROM t ORDER BY id""";
             Assert.assertFalse(explain(QueryEngine.BATCH, guardedCast).contains("AS cse"));
-            TestUtils.assertEquals(rows(QueryEngine.LEGACY, guardedCast), rows(QueryEngine.BATCH, guardedCast));
+            TestUtils.assertEquals("""
+                    id\tn1\tn2
+                    1\t0\t0
+                    2\t12345\t12346
+                    3\t999\t1000
+                    4\t0\t0
+                    """, rows(QueryEngine.BATCH, guardedCast));
 
             // 5. Short-circuit AND guarding a fallible expression
             final String guardedAnd = """
@@ -332,7 +337,13 @@ public class CommonSubexpressionEliminationTest extends AbstractBatchPlanTest {
                         (d > 0.00m AND (10.00m / d) < 10.00m) AS b2
                     FROM t ORDER BY id""";
             Assert.assertFalse(explain(QueryEngine.BATCH, guardedAnd).contains("AS cse"));
-            TestUtils.assertEquals(rows(QueryEngine.LEGACY, guardedAnd), rows(QueryEngine.BATCH, guardedAnd));
+            TestUtils.assertEquals("""
+                    id\tb1\tb2
+                    1\tfalse\tfalse
+                    2\ttrue\ttrue
+                    3\ttrue\ttrue
+                    4\tfalse\tfalse
+                    """, rows(QueryEngine.BATCH, guardedAnd));
         });
     }
 
@@ -373,7 +384,29 @@ public class CommonSubexpressionEliminationTest extends AbstractBatchPlanTest {
             final String nestedLegacyPlan = explain(QueryEngine.LEGACY, nested);
             TestUtils.assertContains(nestedBatchPlan, "AS cse");
             Assert.assertFalse("LEGACY plan must remain untouched\n" + nestedLegacyPlan, nestedLegacyPlan.contains("AS cse"));
-            TestUtils.assertEquals(sorted(rows(QueryEngine.LEGACY, nested)), sorted(rows(QueryEngine.BATCH, nested)));
+            final StringSink expectedNested = new StringSink();
+            expectedNested.put("id\tv1\tv2\tv3\n");
+            final StringSink expectedText = new StringSink();
+            expectedText.put("id\tt1\tt2\n");
+            final StringSink expectedRegex = new StringSink();
+            expectedRegex.put("id\tr1\tr2\n");
+            final long[] daySum = new long[5];
+            final long[] dayCnt = new long[5];
+            for (int x = 1; x <= 100; x++) {
+                final long a = x * 3L;
+                final long b = x * 7L + 1L;
+                final long c = x % 11L;
+                final long ab = a + b;
+                final long abc = ab * c;
+                expectedNested.put(x).put('\t').put(abc + 1).put('\t').put(abc + 2).put('\t').put(ab + 3).put('\n');
+                final String s = "item_" + x + "_end";
+                expectedText.put(x).put('\t').put(s).put('\t').put(s.length()).put('\n');
+                expectedRegex.put(x).put("\titem_X_end\t10\n");
+                final int day = x / 24;
+                daySum[day] += abc;
+                dayCnt[day]++;
+            }
+            TestUtils.assertEquals(sorted(expectedNested), sorted(rows(QueryEngine.BATCH, nested)));
 
             // Repeated infallible string transformation is hoisted; fallible regexp_replace is not
             // hoisted across sibling projections so per-column error positions remain exact.
@@ -383,7 +416,7 @@ public class CommonSubexpressionEliminationTest extends AbstractBatchPlanTest {
                         length(lower(txt)) AS t2
                     FROM t""";
             TestUtils.assertContains(explain(QueryEngine.BATCH, textCse), "AS cse");
-            TestUtils.assertEquals(sorted(rows(QueryEngine.LEGACY, textCse)), sorted(rows(QueryEngine.BATCH, textCse)));
+            TestUtils.assertEquals(sorted(expectedText), sorted(rows(QueryEngine.BATCH, textCse)));
 
             final String regex = """
                     SELECT id,
@@ -391,7 +424,7 @@ public class CommonSubexpressionEliminationTest extends AbstractBatchPlanTest {
                         length(regexp_replace(txt, '_[0-9]+_', '_X_')) AS r2
                     FROM t ORDER BY id""";
             Assert.assertFalse("fallible regexp_replace must not hoist across sibling outputs", explain(QueryEngine.BATCH, regex).contains("AS cse"));
-            TestUtils.assertEquals(rows(QueryEngine.LEGACY, regex), rows(QueryEngine.BATCH, regex));
+            TestUtils.assertEquals(expectedRegex.toString(), rows(QueryEngine.BATCH, regex));
 
             // Repeated extract & CASE in SELECT and GROUP BY
             final String extract = """
@@ -403,7 +436,10 @@ public class CommonSubexpressionEliminationTest extends AbstractBatchPlanTest {
                     GROUP BY extract(year FROM ts) * 100 + extract(month FROM ts)
                     ORDER BY ym""";
             TestUtils.assertContains(explain(QueryEngine.BATCH, extract), "AS cse");
-            TestUtils.assertEquals(rows(QueryEngine.LEGACY, extract), rows(QueryEngine.BATCH, extract));
+            TestUtils.assertEquals("""
+                    ym\ts1\ts2
+                    202401\t49224\t1001
+                    """, rows(QueryEngine.BATCH, extract));
 
             // SAMPLE BY with repeated aggregate subexpression preserves designated timestamp
             final String sampleBy = """
@@ -414,7 +450,13 @@ public class CommonSubexpressionEliminationTest extends AbstractBatchPlanTest {
                     SAMPLE BY 1d
                     ORDER BY ts""";
             TestUtils.assertContains(explain(QueryEngine.BATCH, sampleBy), "AS cse");
-            TestUtils.assertEquals(rows(QueryEngine.LEGACY, sampleBy), rows(QueryEngine.BATCH, sampleBy));
+            final StringSink expectedSampleBy = new StringSink();
+            expectedSampleBy.put("ts\ts1\ts2\n");
+            for (int d = 0; d < 5; d++) {
+                expectedSampleBy.put("2024-01-0").put(d + 1).put("T00:00:00.000000Z\t")
+                        .put(daySum[d]).put('\t').put((double) daySum[d] / dayCnt[d]).put('\n');
+            }
+            TestUtils.assertEquals(expectedSampleBy.toString(), rows(QueryEngine.BATCH, sampleBy));
         });
     }
 
@@ -466,7 +508,63 @@ public class CommonSubexpressionEliminationTest extends AbstractBatchPlanTest {
                 final String q1LegacyPlan = explain(QueryEngine.LEGACY, q1);
                 TestUtils.assertContains(q1BatchPlan, "AS cse");
                 Assert.assertFalse(q1LegacyPlan.contains("AS cse"));
-                TestUtils.assertEquals(rows(QueryEngine.LEGACY, q1), rows(QueryEngine.BATCH, q1));
+
+                final BigDecimal[] sumQty = new BigDecimal[4];
+                final BigDecimal[] sumBase = new BigDecimal[4];
+                final BigDecimal[] sumDiscPrice = new BigDecimal[4];
+                final BigDecimal[] sumCharge = new BigDecimal[4];
+                final BigDecimal[] sumDisc = new BigDecimal[4];
+                final long[] cntOrder = new long[4];
+                for (int g = 0; g < 4; g++) {
+                    sumQty[g] = BigDecimal.ZERO.setScale(2);
+                    sumBase[g] = BigDecimal.ZERO.setScale(2);
+                    sumDiscPrice[g] = BigDecimal.ZERO.setScale(4);
+                    sumCharge[g] = BigDecimal.ZERO.setScale(6);
+                    sumDisc[g] = BigDecimal.ZERO.setScale(2);
+                }
+                BigDecimal promoSum = BigDecimal.ZERO.setScale(4);
+                BigDecimal totalSum = BigDecimal.ZERO.setScale(4);
+                for (int x = 1; x <= 500; x++) {
+                    final int dayOffset = x % 100;
+                    final BigDecimal qty = BigDecimal.valueOf((1 + x % 10) * 100L, 2);
+                    final BigDecimal ext = BigDecimal.valueOf(x * 137L % 50_000L, 2);
+                    final BigDecimal disc = BigDecimal.valueOf(x % 10L, 2);
+                    final BigDecimal tax = BigDecimal.valueOf(x % 8L, 2);
+                    final BigDecimal discPrice = ext.multiply(BigDecimal.ONE.subtract(disc));
+                    final BigDecimal charge = discPrice.multiply(BigDecimal.ONE.add(tax));
+                    if (dayOffset <= 93) {
+                        final int g = (x % 3 == 0 ? 2 : 0) + (x % 2 == 0 ? 0 : 1);
+                        sumQty[g] = sumQty[g].add(qty);
+                        sumBase[g] = sumBase[g].add(ext);
+                        sumDiscPrice[g] = sumDiscPrice[g].add(discPrice);
+                        sumCharge[g] = sumCharge[g].add(charge);
+                        sumDisc[g] = sumDisc[g].add(disc);
+                        cntOrder[g]++;
+                    }
+                    if (dayOffset < 92) {
+                        final int partKey = 1 + x % 20;
+                        if (partKey % 3 == 0) {
+                            promoSum = promoSum.add(discPrice);
+                        }
+                        totalSum = totalSum.add(discPrice);
+                    }
+                }
+                final String[][] groupLabels = {{"N", "F"}, {"N", "O"}, {"R", "F"}, {"R", "O"}};
+                final StringSink expectedQ1 = new StringSink();
+                expectedQ1.put("l_returnflag\tl_linestatus\tsum_qty\tsum_base_price\tsum_disc_price\tsum_charge\tavg_qty\tavg_price\tavg_disc\tcount_order\n");
+                for (int g = 0; g < 4; g++) {
+                    final BigDecimal c = BigDecimal.valueOf(cntOrder[g]);
+                    expectedQ1.put(groupLabels[g][0]).put('\t').put(groupLabels[g][1]).put('\t')
+                            .put(sumQty[g].toPlainString()).put('\t')
+                            .put(sumBase[g].toPlainString()).put('\t')
+                            .put(sumDiscPrice[g].toPlainString()).put('\t')
+                            .put(sumCharge[g].toPlainString()).put('\t')
+                            .put(sumQty[g].divide(c, 2, RoundingMode.HALF_EVEN).toPlainString()).put('\t')
+                            .put(sumBase[g].divide(c, 2, RoundingMode.HALF_EVEN).toPlainString()).put('\t')
+                            .put(sumDisc[g].divide(c, 2, RoundingMode.HALF_EVEN).toPlainString()).put('\t')
+                            .put(cntOrder[g]).put('\n');
+                }
+                TestUtils.assertEquals(expectedQ1.toString(), rows(QueryEngine.BATCH, q1));
 
                 // TPC-H Q14: `l_extendedprice * (1 - l_discount)` shared between guarded CASE and unconditional sum().
                 final String q14 = """
@@ -481,7 +579,9 @@ public class CommonSubexpressionEliminationTest extends AbstractBatchPlanTest {
                 final String q14LegacyPlan = explain(QueryEngine.LEGACY, q14);
                 TestUtils.assertContains(q14BatchPlan, "AS cse");
                 Assert.assertFalse(q14LegacyPlan.contains("AS cse"));
-                TestUtils.assertEquals(rows(QueryEngine.LEGACY, q14), rows(QueryEngine.BATCH, q14));
+                final BigDecimal expectedQ14 = promoSum.multiply(BigDecimal.valueOf(100))
+                        .divide(totalSum, 8, RoundingMode.HALF_EVEN);
+                TestUtils.assertEquals("promo_revenue\n" + expectedQ14.toPlainString() + "\n", rows(QueryEngine.BATCH, q14));
             });
         } finally {
             ParanoiaState.PLAN_PARANOIA_MODE = prevParanoia;
@@ -506,11 +606,11 @@ public class CommonSubexpressionEliminationTest extends AbstractBatchPlanTest {
             // 1. Empty table
             final String emptySql = "SELECT id, (a + b) * 3 AS x, (a + b) * 3 + 1 AS y FROM t";
             TestUtils.assertContains(explain(QueryEngine.BATCH, emptySql), "AS cse");
-            TestUtils.assertEquals(rows(QueryEngine.LEGACY, emptySql), rows(QueryEngine.BATCH, emptySql));
+            TestUtils.assertEquals("id\tx\ty\n", rows(QueryEngine.BATCH, emptySql));
 
             // 2. Single row with NULLs
             execute("INSERT INTO t VALUES (1, 'g0', NULL, 5, NULL, 0.05m, 0.02m, '2024-01-01T00:00:00.000000Z')");
-            TestUtils.assertEquals(rows(QueryEngine.LEGACY, emptySql), rows(QueryEngine.BATCH, emptySql));
+            TestUtils.assertEquals("id\tx\ty\n1\tnull\tnull\n", rows(QueryEngine.BATCH, emptySql));
 
             // 3. Populate multi-row dataset including all-NULL groups, negative values, and compact decimals
             execute("""
@@ -526,6 +626,31 @@ public class CommonSubexpressionEliminationTest extends AbstractBatchPlanTest {
                         '2024-01-01T00:00:00.000000Z'::TIMESTAMP + x * 60_000_000L
                     FROM long_sequence(120)""");
 
+            final int nRows = 121;
+            final int[] ids = new int[nRows];
+            final int[] grps = new int[nRows];
+            final long[] as = new long[nRows];
+            final long[] bs = new long[nRows];
+            final BigDecimal[] prices = new BigDecimal[nRows];
+            final BigDecimal[] discs = new BigDecimal[nRows];
+            final BigDecimal[] taxes = new BigDecimal[nRows];
+            ids[0] = 1;
+            grps[0] = 0;
+            as[0] = Numbers.LONG_NULL;
+            bs[0] = 5L;
+            prices[0] = null;
+            discs[0] = BigDecimal.valueOf(5, 2);
+            taxes[0] = BigDecimal.valueOf(2, 2);
+            for (int x = 1; x <= 120; x++) {
+                ids[x] = x + 1;
+                grps[x] = x % 4;
+                as[x] = x % 7 == 0 ? Numbers.LONG_NULL : x * 5L - 50L;
+                bs[x] = x % 9 == 0 ? Numbers.LONG_NULL : x * 3L + 11L;
+                prices[x] = x % 11 == 0 ? null : BigDecimal.valueOf(x * 13L % 1000L, 2);
+                discs[x] = BigDecimal.valueOf(x % 5L, 2);
+                taxes[x] = BigDecimal.valueOf(x % 4L, 2);
+            }
+
             // 4. CTE + subquery + computed ORDER BY + negative LIMIT
             final String cteSql = """
                     WITH base AS (
@@ -538,7 +663,30 @@ public class CommonSubexpressionEliminationTest extends AbstractBatchPlanTest {
                     LIMIT -10""";
             TestUtils.assertContains(explain(QueryEngine.BATCH, cteSql), "AS cse");
             Assert.assertFalse(explain(QueryEngine.LEGACY, cteSql).contains("AS cse"));
-            TestUtils.assertEquals(rows(QueryEngine.LEGACY, cteSql), rows(QueryEngine.BATCH, cteSql));
+            final long[] cteS1 = new long[nRows];
+            final Integer[] order = new Integer[nRows];
+            for (int i = 0; i < nRows; i++) {
+                order[i] = i;
+                if (as[i] == Numbers.LONG_NULL || bs[i] == Numbers.LONG_NULL) {
+                    cteS1[i] = Numbers.LONG_NULL;
+                } else {
+                    final long m1 = (as[i] + bs[i]) * 2L;
+                    cteS1[i] = m1 + (m1 + 10L);
+                }
+            }
+            Arrays.sort(order, (i, j) -> {
+                final int cmp = Long.compare(cteS1[i], cteS1[j]);
+                return cmp != 0 ? cmp : Integer.compare(ids[i], ids[j]);
+            });
+            final StringSink expectedCte = new StringSink();
+            expectedCte.put("id\tgrp\ts1\ts2\n");
+            for (int k = nRows - 10; k < nRows; k++) {
+                final int i = order[k];
+                final long s1 = cteS1[i];
+                final long s2 = s1 == Numbers.LONG_NULL ? Numbers.LONG_NULL : s1 * 3L;
+                expectedCte.put(ids[i]).put("\tg").put(grps[i]).put('\t').put(s1).put('\t').put(s2).put('\n');
+            }
+            TestUtils.assertEquals(expectedCte.toString(), rows(QueryEngine.BATCH, cteSql));
 
             // 5. Window function with repeated expression
             final String windowSql = """
@@ -547,7 +695,24 @@ public class CommonSubexpressionEliminationTest extends AbstractBatchPlanTest {
                         avg((a + b) * 2) OVER (PARTITION BY grp ORDER BY ts) AS w2
                     FROM t
                     ORDER BY id""";
-            TestUtils.assertEquals(rows(QueryEngine.LEGACY, windowSql), rows(QueryEngine.BATCH, windowSql));
+            final long[] winSum = new long[4];
+            final long[] winCnt = new long[4];
+            final StringSink expectedWin = new StringSink();
+            expectedWin.put("id\tw1\tw2\n");
+            for (int i = 0; i < nRows; i++) {
+                final int g = grps[i];
+                if (as[i] != Numbers.LONG_NULL && bs[i] != Numbers.LONG_NULL) {
+                    winSum[g] += (as[i] + bs[i]) * 2L;
+                    winCnt[g]++;
+                }
+                expectedWin.put(ids[i]).put('\t');
+                if (winCnt[g] == 0) {
+                    expectedWin.put("null\tnull\n");
+                } else {
+                    expectedWin.put((double) winSum[g]).put('\t').put((double) winSum[g] / winCnt[g]).put('\n');
+                }
+            }
+            TestUtils.assertEquals(expectedWin.toString(), rows(QueryEngine.BATCH, windowSql));
 
             // 6. UNION ALL / EXCEPT / INTERSECT
             final String setSql = """
@@ -556,7 +721,17 @@ public class CommonSubexpressionEliminationTest extends AbstractBatchPlanTest {
                      SELECT id, (a + b) * 2 AS v1, (a + b) * 2 + 1 AS v2 FROM t WHERE id > 90)
                     ORDER BY id""";
             TestUtils.assertContains(explain(QueryEngine.BATCH, setSql), "AS cse");
-            TestUtils.assertEquals(rows(QueryEngine.LEGACY, setSql), rows(QueryEngine.BATCH, setSql));
+            final StringSink expectedSet = new StringSink();
+            expectedSet.put("id\tv1\tv2\n");
+            for (int i = 0; i < nRows; i++) {
+                if (ids[i] <= 30 || ids[i] > 90) {
+                    final long v1 = (as[i] == Numbers.LONG_NULL || bs[i] == Numbers.LONG_NULL)
+                            ? Numbers.LONG_NULL : (as[i] + bs[i]) * 2L;
+                    final long v2 = v1 == Numbers.LONG_NULL ? Numbers.LONG_NULL : v1 + 1L;
+                    expectedSet.put(ids[i]).put('\t').put(v1).put('\t').put(v2).put('\n');
+                }
+            }
+            TestUtils.assertEquals(expectedSet.toString(), rows(QueryEngine.BATCH, setSql));
 
             // 7. Compact decimal CSE feeding GROUP BY + SUM/AVG
             final String decGroupSql = """
@@ -568,14 +743,47 @@ public class CommonSubexpressionEliminationTest extends AbstractBatchPlanTest {
                     GROUP BY grp
                     ORDER BY grp""";
             TestUtils.assertContains(explain(QueryEngine.BATCH, decGroupSql), "AS cse");
-            TestUtils.assertEquals(rows(QueryEngine.LEGACY, decGroupSql), rows(QueryEngine.BATCH, decGroupSql));
+            final BigDecimal[] dgS1 = new BigDecimal[4];
+            final BigDecimal[] dgS2 = new BigDecimal[4];
+            final long[] dgCnt = new long[4];
+            for (int g = 0; g < 4; g++) {
+                dgS1[g] = BigDecimal.ZERO.setScale(4);
+                dgS2[g] = BigDecimal.ZERO.setScale(6);
+            }
+            for (int i = 0; i < nRows; i++) {
+                if (prices[i] != null) {
+                    final int g = grps[i];
+                    final BigDecimal v1 = prices[i].multiply(BigDecimal.ONE.subtract(discs[i]));
+                    dgS1[g] = dgS1[g].add(v1);
+                    dgS2[g] = dgS2[g].add(v1.multiply(BigDecimal.ONE.add(taxes[i])));
+                    dgCnt[g]++;
+                }
+            }
+            final StringSink expectedDecGroup = new StringSink();
+            expectedDecGroup.put("grp\ts1\ta1\ts2\n");
+            for (int g = 0; g < 4; g++) {
+                final BigDecimal a1 = dgS1[g].divide(BigDecimal.valueOf(dgCnt[g]), 4, RoundingMode.HALF_EVEN);
+                expectedDecGroup.put('g').put(g).put('\t')
+                        .put(dgS1[g].toPlainString()).put('\t')
+                        .put(a1.toPlainString()).put('\t')
+                        .put(dgS2[g].toPlainString()).put('\n');
+            }
+            TestUtils.assertEquals(expectedDecGroup.toString(), rows(QueryEngine.BATCH, decGroupSql));
 
             // 8. Bind variables reused across executions with changing values
             final String bindSql = "SELECT id, (a + $1) * b AS p1, (a + $1) * b + $1 AS p2 FROM t ORDER BY id";
             for (long bindVal : new long[]{0L, 7L, -100L, Long.MIN_VALUE}) {
                 bindVariableService.clear();
                 bindVariableService.setLong(0, bindVal);
-                TestUtils.assertEquals(rows(QueryEngine.LEGACY, bindSql), rows(QueryEngine.BATCH, bindSql));
+                final StringSink expectedBind = new StringSink();
+                expectedBind.put("id\tp1\tp2\n");
+                for (int i = 0; i < nRows; i++) {
+                    final long p1 = (bindVal == Numbers.LONG_NULL || as[i] == Numbers.LONG_NULL || bs[i] == Numbers.LONG_NULL)
+                            ? Numbers.LONG_NULL : (as[i] + bindVal) * bs[i];
+                    final long p2 = p1 == Numbers.LONG_NULL ? Numbers.LONG_NULL : p1 + bindVal;
+                    expectedBind.put(ids[i]).put('\t').put(p1).put('\t').put(p2).put('\n');
+                }
+                TestUtils.assertEquals(expectedBind.toString(), rows(QueryEngine.BATCH, bindSql));
             }
         });
     }
@@ -639,10 +847,97 @@ public class CommonSubexpressionEliminationTest extends AbstractBatchPlanTest {
                             ORDER BY ts"""
                     };
 
-                    for (String sql : queries) {
-                        final String legacy = runWith(compiler, context, QueryEngine.LEGACY, sql);
-                        final String batch = runWith(compiler, context, QueryEngine.BATCH, sql);
-                        TestUtils.assertEquals(sql, legacy, batch);
+                    final int[] firstId = new int[5];
+                    final BigDecimal[] g128_1 = new BigDecimal[5];
+                    final BigDecimal[] g128_2 = new BigDecimal[5];
+                    final BigDecimal[] g256_1 = new BigDecimal[5];
+                    final BigDecimal[] g256_2 = new BigDecimal[5];
+                    for (int g = 0; g < 5; g++) {
+                        g128_1[g] = BigDecimal.ZERO.setScale(2);
+                        g128_2[g] = BigDecimal.ZERO.setScale(2);
+                        g256_1[g] = BigDecimal.ZERO.setScale(4);
+                        g256_2[g] = BigDecimal.ZERO.setScale(6);
+                    }
+                    final int[] hFirstId = new int[9];
+                    final BigDecimal[] h128_1 = new BigDecimal[9];
+                    final BigDecimal[] h128_2 = new BigDecimal[9];
+                    final BigDecimal[] h256_1 = new BigDecimal[9];
+                    final BigDecimal[] h256_2 = new BigDecimal[9];
+                    for (int h = 0; h < 9; h++) {
+                        h128_1[h] = BigDecimal.ZERO.setScale(2);
+                        h128_2[h] = BigDecimal.ZERO.setScale(2);
+                        h256_1[h] = BigDecimal.ZERO.setScale(4);
+                        h256_2[h] = BigDecimal.ZERO.setScale(6);
+                    }
+                    final BigDecimal one2 = BigDecimal.valueOf(100, 2);
+                    final BigDecimal two2 = BigDecimal.valueOf(200, 2);
+                    final StringSink expectedProj = new StringSink();
+                    expectedProj.put("id\ta1\ta2\tb1\tb2\tr\n");
+                    for (int x = 1; x <= 500; x++) {
+                        final int g = x % 5;
+                        final int h = x / 60;
+                        if (firstId[g] == 0) {
+                            firstId[g] = x;
+                        }
+                        if (hFirstId[h] == 0) {
+                            hFirstId[h] = x;
+                        }
+                        final BigDecimal p128 = x % 9 == 0 ? null : BigDecimal.valueOf(x * 13L % 5000L, 2);
+                        final BigDecimal d128 = BigDecimal.valueOf(x % 7L, 2);
+                        final BigDecimal p256 = x % 11 == 0 ? null : BigDecimal.valueOf(x * 17L % 5000L, 2);
+                        final BigDecimal d256 = BigDecimal.valueOf(x % 5L, 2);
+                        final BigDecimal tax = BigDecimal.valueOf(x % 4L, 2);
+                        expectedProj.put(x).put('\t');
+                        if (p128 != null) {
+                            final BigDecimal sum128 = p128.add(d128);
+                            final BigDecimal sum128Plus1 = sum128.add(one2);
+                            g128_1[g] = g128_1[g].add(sum128);
+                            g128_2[g] = g128_2[g].add(sum128Plus1);
+                            h128_1[h] = h128_1[h].add(sum128);
+                            h128_2[h] = h128_2[h].add(sum128Plus1);
+                            expectedProj.put(sum128Plus1.toPlainString()).put('\t')
+                                    .put(sum128.add(two2).toPlainString()).put('\t');
+                        } else {
+                            expectedProj.put("\t\t");
+                        }
+                        if (p256 != null) {
+                            final BigDecimal prod256 = p256.multiply(BigDecimal.ONE.subtract(d256));
+                            final BigDecimal prod256Tax = prod256.multiply(BigDecimal.ONE.add(tax));
+                            g256_1[g] = g256_1[g].add(prod256);
+                            g256_2[g] = g256_2[g].add(prod256Tax);
+                            h256_1[h] = h256_1[h].add(prod256);
+                            h256_2[h] = h256_2[h].add(prod256Tax);
+                            expectedProj.put(prod256.add(one2).toPlainString()).put('\t')
+                                    .put(prod256.multiply(two2).toPlainString()).put("\t0\n");
+                        } else {
+                            expectedProj.put("\t\t0\n");
+                        }
+                    }
+                    final StringSink expectedGroup = new StringSink();
+                    expectedGroup.put("grp\tfirst_id\ts128_1\ts128_2\ts256_1\ts256_2\n");
+                    for (int g = 0; g < 5; g++) {
+                        expectedGroup.put('g').put(g).put('\t').put(firstId[g]).put('\t')
+                                .put(g128_1[g].toPlainString()).put('\t')
+                                .put(g128_2[g].toPlainString()).put('\t')
+                                .put(g256_1[g].toPlainString()).put('\t')
+                                .put(g256_2[g].toPlainString()).put('\n');
+                    }
+                    final StringSink expectedSample = new StringSink();
+                    expectedSample.put("ts\tfid\ts128_1\ts128_2\ts256_1\ts256_2\n");
+                    for (int h = 0; h < 9; h++) {
+                        expectedSample.put("2024-01-01T0").put(h).put(":00:00.000000Z\t").put(hFirstId[h]).put('\t')
+                                .put(h128_1[h].toPlainString()).put('\t')
+                                .put(h128_2[h].toPlainString()).put('\t')
+                                .put(h256_1[h].toPlainString()).put('\t')
+                                .put(h256_2[h].toPlainString()).put('\n');
+                    }
+                    final String[] expected = {
+                            expectedGroup.toString(),
+                            expectedProj.toString(),
+                            expectedSample.toString()
+                    };
+                    for (int i = 0; i < queries.length; i++) {
+                        TestUtils.assertEquals(queries[i], expected[i], runWith(compiler, context, QueryEngine.BATCH, queries[i]));
                     }
                 },
                 configuration,
@@ -777,6 +1072,55 @@ public class CommonSubexpressionEliminationTest extends AbstractBatchPlanTest {
                             FROM long_sequence(100)
                         ) TIMESTAMP(ts) PARTITION BY DAY""", context);
 
+                final BigDecimal one2 = BigDecimal.valueOf(100, 2);
+                final StringSink expectedHost = new StringSink();
+                expectedHost.put("id\th1\tn1\th2\tn2\n");
+                final BigDecimal[] hs1 = new BigDecimal[17];
+                final long[] hc1 = new long[17];
+                final BigDecimal[] hs2 = new BigDecimal[17];
+                final long[] hc2 = new long[17];
+                for (int h = 0; h < 17; h++) {
+                    hs1[h] = BigDecimal.ZERO.setScale(2);
+                    hs2[h] = BigDecimal.ZERO.setScale(4);
+                }
+                for (int x = 1; x <= 100; x++) {
+                    final int h = x / 6;
+                    final BigDecimal p128 = x % 7 == 0 ? null : BigDecimal.valueOf(x * 11L % 1000L, 2);
+                    final BigDecimal d128 = BigDecimal.valueOf(x % 5L, 2);
+                    final BigDecimal p256 = x % 9 == 0 ? null : BigDecimal.valueOf(x * 13L % 1000L, 2);
+                    final BigDecimal d256 = BigDecimal.valueOf(x % 4L, 2);
+                    expectedHost.put(x).put('\t');
+                    if (p128 != null) {
+                        final BigDecimal v1 = p128.add(d128);
+                        hs1[h] = hs1[h].add(v1);
+                        hc1[h]++;
+                        expectedHost.put(v1.toPlainString()).put('\t').put(v1.add(one2).toPlainString()).put('\t');
+                    } else {
+                        expectedHost.put("\t\t");
+                    }
+                    if (p256 != null) {
+                        final BigDecimal v2 = p256.multiply(BigDecimal.ONE.subtract(d256));
+                        hs2[h] = hs2[h].add(v2);
+                        hc2[h]++;
+                        expectedHost.put(v2.toPlainString()).put('\t').put(v2.add(one2).toPlainString()).put('\n');
+                    } else {
+                        expectedHost.put("\t\n");
+                    }
+                }
+                final StringSink expectedSample = new StringSink();
+                expectedSample.put("ts\ts1\ta1\ts2\ta2\n");
+                for (int h = 0; h < 17; h++) {
+                    expectedSample.put("2024-01-01T");
+                    if (h < 10) {
+                        expectedSample.put('0');
+                    }
+                    expectedSample.put(h).put(":00:00.000000Z\t")
+                            .put(hs1[h].toPlainString()).put('\t')
+                            .put(hs1[h].divide(BigDecimal.valueOf(hc1[h]), 2, RoundingMode.HALF_EVEN).toPlainString()).put('\t')
+                            .put(hs2[h].toPlainString()).put('\t')
+                            .put(hs2[h].divide(BigDecimal.valueOf(hc2[h]), 4, RoundingMode.HALF_EVEN).toPlainString()).put('\n');
+                }
+
                 final String hostSql = """
                         SELECT id,
                             host_dec128(p128 + d128) AS h1,
@@ -785,10 +1129,7 @@ public class CommonSubexpressionEliminationTest extends AbstractBatchPlanTest {
                             (p256 * (1 - d256)) + 1.00m AS n2
                         FROM t
                         ORDER BY id""";
-                TestUtils.assertEquals(
-                        runWith(compiler, context, QueryEngine.LEGACY, hostSql),
-                        runWith(compiler, context, QueryEngine.BATCH, hostSql)
-                );
+                TestUtils.assertEquals(expectedHost.toString(), runWith(compiler, context, QueryEngine.BATCH, hostSql));
 
                 final String sampleSql = """
                         SELECT ts,
@@ -799,10 +1140,7 @@ public class CommonSubexpressionEliminationTest extends AbstractBatchPlanTest {
                         FROM t
                         SAMPLE BY 1h
                         ORDER BY ts""";
-                TestUtils.assertEquals(
-                        runWith(compiler, context, QueryEngine.LEGACY, sampleSql),
-                        runWith(compiler, context, QueryEngine.BATCH, sampleSql)
-                );
+                TestUtils.assertEquals(expectedSample.toString(), runWith(compiler, context, QueryEngine.BATCH, sampleSql));
             }
         });
     }
@@ -830,7 +1168,7 @@ public class CommonSubexpressionEliminationTest extends AbstractBatchPlanTest {
                     FROM t
                     GROUP BY grp
                     ORDER BY grp""";
-            assertCompactColumns("cse,argument", grouped);
+            assertCompactColumns("cse,argument", "grp\ts1\ta1\ts2\n", grouped);
             // small values, NULLs in each operand, and a group of NULLs alone
             execute("""
                     INSERT INTO t
@@ -841,10 +1179,11 @@ public class CommonSubexpressionEliminationTest extends AbstractBatchPlanTest {
                         CASE WHEN x % 17 = 0 THEN NULL ELSE (x % 9 / 100.0)::DECIMAL(15, 2) END,
                         (x * 60_000_000L)::TIMESTAMP
                     FROM long_sequence(3000)""");
-            assertCompactColumns("cse,argument", grouped);
-            assertCompactColumns("cse,argument", """
+            final CompactDecimalRow[] baseRows = buildCompactDecimalRows(false);
+            assertCompactColumns("cse,argument", expectedCompactGrouped(baseRows), grouped);
+            assertCompactColumns("cse,argument", expectedCompactUngrouped(baseRows), """
                     SELECT sum(price * (1 - disc)) AS s1, sum(price * (1 - disc) * (1 + tax)) AS s2 FROM t""");
-            assertCompactColumns("cse,argument", """
+            assertCompactColumns("cse,argument", expectedCompactSampleBy(baseRows, false), """
                     SELECT ts, sum(price * (1 - disc)) AS s1, sum(price * (1 - disc) * (1 + tax)) AS s2
                     FROM t
                     SAMPLE BY 1h
@@ -864,44 +1203,46 @@ public class CommonSubexpressionEliminationTest extends AbstractBatchPlanTest {
                     SELECT sum(price * (1 - disc)) AS s1, sum(price * (1 - disc) * (1 + tax)) AS s2
                     FROM t
                     WHERE grp = 'big'"""));
-            assertCompactColumns("cse,argument", grouped);
-            assertCompactColumns("argument", """
+            final CompactDecimalRow[] allRows = buildCompactDecimalRows(true);
+            final String expectedAllGrouped = expectedCompactGrouped(allRows);
+            assertCompactColumns("cse,argument", expectedAllGrouped, grouped);
+            assertCompactColumns("argument", expectedCompactGroupByKey(allRows), """
                     SELECT price * (1 - disc) AS k, sum(price * (1 - disc)) AS s1, sum(price * (1 - disc) * (1 + tax)) AS s2
                     FROM t
                     GROUP BY k
                     ORDER BY k""");
-            assertCompactColumns("argument", """
+            assertCompactColumns("argument", expectedCompactMaxByGrp(allRows), """
                     SELECT grp, max(price * (1 - disc)) AS m, sum(price * (1 - disc) * (1 + tax)) AS s2
                     FROM t
                     GROUP BY grp
                     ORDER BY grp""");
             // the fill is an operation of its own over the groups, so the SAMPLE BY reads the projection as without one
-            assertCompactColumns("cse,argument", """
+            assertCompactColumns("cse,argument", expectedCompactSampleBy(allRows, true), """
                     SELECT ts, sum(price * (1 - disc)) AS s1, sum(price * (1 - disc) * (1 + tax)) AS s2
                     FROM t
                     SAMPLE BY 1h FILL(NULL)
                     ORDER BY ts""");
             // groups that end in the order of the timestamp, and a call that parallel plans run on one driver
-            assertCompactColumns("cse,argument", """
+            assertCompactColumns("cse,argument", expectedCompactGroupByTs(allRows), """
                     SELECT ts, sum(price * (1 - disc)) AS s1, sum(price * (1 - disc) * (1 + tax)) AS s2
                     FROM t
                     GROUP BY ts
                     ORDER BY ts""");
-            assertCompactColumns("cse,argument", """
+            assertCompactColumns("cse,argument", expectedCompactFirstByGrp(allRows), """
                     SELECT grp, first(price) AS f, sum(price * (1 - disc)) AS s1, sum(price * (1 - disc) * (1 + tax)) AS s2
                     FROM t
                     GROUP BY grp
                     ORDER BY grp""");
             // the same rows from Parquet, whose pages the projection reads through another layout
             execute("ALTER TABLE t CONVERT PARTITION TO PARQUET WHERE ts < '1970-01-04'");
-            assertCompactColumns("cse,argument", grouped);
+            assertCompactColumns("cse,argument", expectedAllGrouped, grouped);
         });
     }
 
     /**
      * Gap #11: Fallible bind expressions, ColumnExpression.isCast(), and runtime-fallible batch ops
      * (`FROM_BASE64`, `BASE64`, `MATCH`, `TO_TIMEZONE`, `SPLIT_PART`, `ARRAY_SHIFT`, `CONCAT`) must
-     * never be hoisted ahead of earlier errors and must match LEGACY error & position exactly.
+     * never be hoisted ahead of earlier errors and must report exact error types, messages, and positions.
      */
     @Test
     public void testDoesNotHoistFallibleBindsCastsOrRuntimeFallibleOps() throws Exception {
@@ -929,11 +1270,11 @@ public class CommonSubexpressionEliminationTest extends AbstractBatchPlanTest {
             // 1. Bind cast (`x + cast($1 AS LONG)`) and bind division (`x + (10.00m / $1)`)
             bindVariableService.clear();
             bindVariableService.setStr(0, "not_a_long");
-            assertNotHoistedAndErrorMatches("SELECT 1.00m / a AS r0, x + cast($1 AS LONG) AS r1, (x + cast($1 AS LONG)) + 1 AS r2 FROM t");
+            assertNotHoistedAndDivisionByZero("SELECT 1.00m / a AS r0, x + cast($1 AS LONG) AS r1, (x + cast($1 AS LONG)) + 1 AS r2 FROM t");
 
             bindVariableService.clear();
             bindVariableService.setDecimal(0, 0L, 0L, 0L, 0L, ColumnType.getDecimalType(10, 2));
-            assertNotHoistedAndErrorMatches("SELECT 1.00m / a AS r0, x + (10.00m / $1) AS r1, (x + (10.00m / $1)) + 1.00m AS r2 FROM t");
+            assertNotHoistedAndDivisionByZero("SELECT 1.00m / a AS r0, x + (10.00m / $1) AS r1, (x + (10.00m / $1)) + 1.00m AS r2 FROM t");
 
             // 2. Runtime-fallible batch ops: FROM_BASE64, TO_TIMEZONE, ARRAY_SHIFT, ColumnExpression cast
             bindVariableService.clear();
@@ -946,33 +1287,36 @@ public class CommonSubexpressionEliminationTest extends AbstractBatchPlanTest {
                     "SELECT 1.00m / a AS r0, ts_nano < ts_big AS r1, NOT (ts_nano < ts_big) AS r2 FROM t"
             };
             for (String sql : fallibleQueries) {
-                assertNotHoistedAndErrorMatches(sql);
+                assertNotHoistedAndDivisionByZero(sql);
             }
 
             // Coarse-time bind variable widened to TIMESTAMP_NS overflows nanosecond range ('2900-01-01')
             bindVariableService.clear();
             bindVariableService.setTimestamp(0, 29_348_006_400_000_000L);
-            assertNotHoistedAndErrorMatches("SELECT 1.00m / a AS r0, ts_nano < $1 AS r1, NOT (ts_nano < $1) AS r2 FROM t");
+            assertNotHoistedAndDivisionByZero("SELECT 1.00m / a AS r0, ts_nano < $1 AS r1, NOT (ts_nano < $1) AS r2 FROM t");
             bindVariableService.clear();
 
             // Coarse-time literal constant widened to TIMESTAMP_NS in `datediff` overflows nanosecond range;
             // must NOT hoist ahead of `1.00m / a`, so BATCH reports `Division by zero` (not `inconvertible value`).
-            final String datediffCoarseToNano = "SELECT 1.00m / a AS r0, datediff('d', '2900-01-01T00:00:00.000000Z'::TIMESTAMP, ts_nano) AS r1, datediff('d', '2900-01-01T00:00:00.000000Z'::TIMESTAMP, ts_nano) + 1 AS r2 FROM t";
-            final String datediffPlan = explain(QueryEngine.BATCH, datediffCoarseToNano);
-            Assert.assertFalse("coarse-to-nano conversion must not hoist ahead of earlier error\n" + datediffPlan, datediffPlan.contains("AS cse"));
-            final CairoException datediffErr = Assert.assertThrows(CairoException.class, () -> rows(QueryEngine.BATCH, datediffCoarseToNano));
-            Assert.assertEquals(datediffCoarseToNano, 13, datediffErr.getPosition());
-            TestUtils.assertEquals("'/' operation failed: Division by zero", datediffErr.getFlyweightMessage());
+            assertNotHoistedAndDivisionByZero("SELECT 1.00m / a AS r0, datediff('d', '2900-01-01T00:00:00.000000Z'::TIMESTAMP, ts_nano) AS r1, datediff('d', '2900-01-01T00:00:00.000000Z'::TIMESTAMP, ts_nano) + 1 AS r2 FROM t");
 
             // Runtime-fallible SPLIT_PART with bind index 0 (`SPLIT_PART` requires constant or placeholder index)
             bindVariableService.clear();
             bindVariableService.setInt(0, 0);
-            assertNotHoistedAndErrorMatches("SELECT 1.00m / a AS r0, split_part(txt, '_', $1) AS r1, length(split_part(txt, '_', $1)) AS r2 FROM t");
+            final String splitPartSql = "SELECT 1.00m / a AS r0, split_part(txt, '_', $1) AS r1, length(split_part(txt, '_', $1)) AS r2 FROM t";
+            Assert.assertFalse("SPLIT_PART must not hoist\n" + splitPartSql, explain(QueryEngine.BATCH, splitPartSql).contains("AS cse"));
+            final SqlException splitPartErr = Assert.assertThrows(SqlException.class, () -> rows(QueryEngine.BATCH, splitPartSql));
+            Assert.assertEquals(splitPartSql, 45, splitPartErr.getPosition());
+            TestUtils.assertEquals("field position must not be zero", splitPartErr.getFlyweightMessage());
 
             // Runtime-fallible regex bind pattern (`MATCH` / `NOT_MATCH`): must not hoist
             bindVariableService.clear();
             bindVariableService.setStr(0, "[unclosed");
-            assertNotHoistedAndErrorMatches("SELECT 1.00m / a AS r0, txt ~ $1 AS r1, NOT (txt ~ $1) AS r2 FROM t");
+            final String matchSql = "SELECT 1.00m / a AS r0, txt ~ $1 AS r1, NOT (txt ~ $1) AS r2 FROM t";
+            Assert.assertFalse("MATCH must not hoist\n" + matchSql, explain(QueryEngine.BATCH, matchSql).contains("AS cse"));
+            final SqlException matchErr = Assert.assertThrows(SqlException.class, () -> rows(QueryEngine.BATCH, matchSql));
+            Assert.assertEquals(matchSql, 39, matchErr.getPosition());
+            TestUtils.assertContains(matchErr.getFlyweightMessage(), "Unclosed character class near index 8");
             bindVariableService.clear();
 
             // Also verify MATCH, BASE64, and CONCAT are not hoisted (may hit step/buffer limits)
@@ -984,7 +1328,7 @@ public class CommonSubexpressionEliminationTest extends AbstractBatchPlanTest {
 
     /**
      * Gap #12: Deeply nested expression stress test (500+ nested ops) verifying linear O(N) compile
-     * time, no stack overflow, CSE factoring, and exact agreement with LEGACY.
+     * time, no stack overflow, CSE factoring, and exact results.
      */
     @Test
     public void testDeeplyNestedExpressionLinearCompile() throws Exception {
@@ -994,8 +1338,10 @@ public class CommonSubexpressionEliminationTest extends AbstractBatchPlanTest {
             execute("INSERT INTO t SELECT x::INT, x FROM long_sequence(10)");
 
             final StringBuilder expr = new StringBuilder("a");
+            long added = 0;
             for (int i = 1; i <= 510; i++) {
                 expr.insert(0, '(').append(" + ").append(i & 7).append(')');
+                added += (i & 7);
             }
             final String deep = expr.toString();
             final String sql = "SELECT id, " + deep + " + 1 AS v1, " + deep + " + 2 AS v2 FROM t";
@@ -1005,7 +1351,12 @@ public class CommonSubexpressionEliminationTest extends AbstractBatchPlanTest {
             final long elapsedMs = (System.nanoTime() - t0) / 1_000_000L;
             Assert.assertTrue("deeply nested CSE took too long: " + elapsedMs + " ms", elapsedMs < 5_000L);
             TestUtils.assertContains(batchPlan, "AS cse");
-            TestUtils.assertEquals(sorted(rows(QueryEngine.LEGACY, sql)), sorted(rows(QueryEngine.BATCH, sql)));
+            final StringSink expected = new StringSink();
+            expected.put("id\tv1\tv2\n");
+            for (int x = 1; x <= 10; x++) {
+                expected.put(x).put('\t').put(x + added + 1).put('\t').put(x + added + 2).put('\n');
+            }
+            TestUtils.assertEquals(sorted(expected), sorted(rows(QueryEngine.BATCH, sql)));
         });
     }
 
@@ -1041,13 +1392,25 @@ public class CommonSubexpressionEliminationTest extends AbstractBatchPlanTest {
                 } finally {
                     sqlExecutionContext.setQueryEngine(prev);
                 }
-                final String[] queries = {
-                        "SELECT * FROM v_folded",
-                        "SELECT a + 1 AS c1, (a + 1) * 2 AS c2, (s IN (SELECT b FROM u)) AS m1, (a > 0 AND false AND s IN (SELECT b FROM u)) AS m2 FROM t"
-                };
-                for (String sql : queries) {
-                    TestUtils.assertEquals(sorted(rows(QueryEngine.LEGACY, sql)), sorted(rows(QueryEngine.BATCH, sql)));
-                }
+                TestUtils.assertEquals(
+                        sorted("""
+                                c1\tc2\tf1\tf2
+                                2\t4\tfalse\tfalse
+                                3\t6\tfalse\tfalse
+                                4\t8\tfalse\tfalse
+                                """),
+                        sorted(rows(QueryEngine.BATCH, "SELECT * FROM v_folded"))
+                );
+                TestUtils.assertEquals(
+                        sorted("""
+                                c1\tc2\tm1\tm2
+                                2\t4\ttrue\tfalse
+                                3\t6\ttrue\tfalse
+                                4\t8\tfalse\tfalse
+                                null\tnull\tfalse\tfalse
+                                """),
+                        sorted(rows(QueryEngine.BATCH, "SELECT a + 1 AS c1, (a + 1) * 2 AS c2, (s IN (SELECT b FROM u)) AS m1, (a > 0 AND false AND s IN (SELECT b FROM u)) AS m2 FROM t"))
+                );
             });
         } finally {
             ParanoiaState.PLAN_PARANOIA_MODE = prevParanoia;
@@ -1067,12 +1430,26 @@ public class CommonSubexpressionEliminationTest extends AbstractBatchPlanTest {
             execute("CREATE TABLE u (k INT, w LONG)");
             execute("INSERT INTO u SELECT x::INT, x * 11 FROM long_sequence(10)");
 
+            final String expectedScanTopK = """
+                    id\tx\ty
+                    1\t30\t31
+                    2\t60\t61
+                    3\t90\t91
+                    4\t120\t121
+                    5\t150\t151
+                    6\t180\t181
+                    7\t210\t211
+                    8\t240\t241
+                    9\t270\t271
+                    10\t300\t301
+                    """;
+
             // 1. Scan-backed Top-K ORDER BY id LIMIT 10: sortPayload defers projection to 10 rows!
             final String topKScan = "SELECT id, (a + b) * 3 AS x, (a + b) * 3 + 1 AS y FROM t ORDER BY id LIMIT 10";
             final String scanPlan = explain(QueryEngine.BATCH, topKScan);
             TestUtils.assertContains(scanPlan, "computes the rows the sort below it emits");
             Assert.assertFalse("CSE must not run eagerly before Top-K sort\n" + scanPlan, scanPlan.contains("AS cse"));
-            TestUtils.assertEquals(rows(QueryEngine.LEGACY, topKScan), rows(QueryEngine.BATCH, topKScan));
+            TestUtils.assertEquals(expectedScanTopK, rows(QueryEngine.BATCH, topKScan));
 
             // 2. Join-backed Top-K ORDER BY t.id LIMIT 10: sortPayload defers projection to 10 rows!
             final String topKJoin = """
@@ -1083,12 +1460,24 @@ public class CommonSubexpressionEliminationTest extends AbstractBatchPlanTest {
             final String joinPlan = explain(QueryEngine.BATCH, topKJoin);
             TestUtils.assertContains(joinPlan, "computes the rows the sort below it emits");
             Assert.assertFalse("CSE must not defeat join Top-K deferral\n" + joinPlan, joinPlan.contains("AS cse"));
-            TestUtils.assertEquals(rows(QueryEngine.LEGACY, topKJoin), rows(QueryEngine.BATCH, topKJoin));
+            TestUtils.assertEquals("""
+                    id\tx\ty
+                    1\t63\t64
+                    2\t126\t127
+                    3\t189\t190
+                    4\t252\t253
+                    5\t315\t316
+                    6\t378\t379
+                    7\t441\t442
+                    8\t504\t505
+                    9\t567\t568
+                    11\t363\t364
+                    """, rows(QueryEngine.BATCH, topKJoin));
 
             // 3. Sort on computed key `x`: sortPayload cannot defer -> CSE MUST still fire!
             final String sortComputed = "SELECT id, (a + b) * 3 AS x, (a + b) * 3 + 1 AS y FROM t ORDER BY x, id LIMIT 10";
             TestUtils.assertContains(explain(QueryEngine.BATCH, sortComputed), "AS cse");
-            TestUtils.assertEquals(rows(QueryEngine.LEGACY, sortComputed), rows(QueryEngine.BATCH, sortComputed));
+            TestUtils.assertEquals(expectedScanTopK, rows(QueryEngine.BATCH, sortComputed));
         });
     }
 
@@ -1132,6 +1521,73 @@ public class CommonSubexpressionEliminationTest extends AbstractBatchPlanTest {
             execute("CREATE TABLE dim (k INT, mult LONG)");
             execute("INSERT INTO dim VALUES (0, 2), (1, 3), (2, 5), (3, 7), (4, 11)");
 
+            final StringSink expectedDecScales = new StringSink();
+            expectedDecScales.put("id\ta1\ta2\tb1\tb2\n");
+            final StringSink expectedTsPrec = new StringSink();
+            expectedTsPrec.put("id\th_us1\th_us2\th_ns1\th_ns2\n");
+            final StringSink expectedSymCse = new StringSink();
+            expectedSymCse.put("id\ts1\ts2\n");
+            final String[] firstSym = new String[5];
+            final String[] lastSym = new String[5];
+            final long[] filterSum = new long[5];
+            final long[] mults = {2, 3, 5, 7, 11};
+            final long[] winSum = new long[5];
+            final long[] winMax = new long[5];
+            Arrays.fill(winMax, Long.MIN_VALUE);
+            final StringSink expectedJoinWin = new StringSink();
+            expectedJoinWin.put("id\tw1\tw2\n");
+            final StringSink expectedUnionAll = new StringSink();
+            expectedUnionAll.put("id\tu1\tu2\n");
+            final StringSink expectedView = new StringSink();
+            expectedView.put("id\tx\ty\n");
+            final long[] mvSum = new long[14];
+            final long[] mvCnt = new long[14];
+            for (int x = 1; x <= 80; x++) {
+                final int k = x % 5;
+                final long ab = x * 10L + 1L;
+                final int h = x / 6;
+                final String hh = h < 10 ? "0" + h : Integer.toString(h);
+                expectedDecScales.put(x).put('\t')
+                        .put(BigDecimal.valueOf(100L + x, 2).toPlainString()).put('\t')
+                        .put(BigDecimal.valueOf(300L + x, 2).toPlainString()).put('\t')
+                        .put(BigDecimal.valueOf(10_000L + x, 4).toPlainString()).put('\t')
+                        .put(BigDecimal.valueOf(30_000L + x, 4).toPlainString()).put('\n');
+                expectedTsPrec.put(x).put("\t2024-01-01T").put(hh).put(":00:00.000000Z\t").put(h)
+                        .put("\t2024-01-01T").put(hh).put(":00:00.000000000Z\t").put(h).put('\n');
+                final String symChoice = x % 2 == 0 ? "s" + (x % 4) : "q" + (x % 3);
+                expectedSymCse.put(x).put('\t').put(symChoice).put("\t2\n");
+                if (ab > 100) {
+                    if (firstSym[k] == null) {
+                        firstSym[k] = "s" + (x % 4);
+                    }
+                    lastSym[k] = "q" + (x % 3);
+                    filterSum[k] += ab;
+                }
+                final long prod = ab * mults[k];
+                winSum[k] += prod;
+                winMax[k] = Math.max(winMax[k], prod);
+                expectedJoinWin.put(x).put('\t').put((double) winSum[k]).put('\t').put(winMax[k]).put('\n');
+                final long u1 = k < 2 ? ab * 2L : ab * 3L;
+                expectedUnionAll.put(x).put('\t').put(u1).put('\t').put(u1 + 1).put('\n');
+                expectedView.put(x).put('\t').put(ab * 3L).put('\t').put(ab * 3L + 1).put('\n');
+                mvSum[h] += ab * 2L;
+                mvCnt[h]++;
+            }
+            final StringSink expectedFilterFirstSym = new StringSink();
+            expectedFilterFirstSym.put("k\tf1\tf2\ts1\n");
+            for (int k = 0; k < 5; k++) {
+                expectedFilterFirstSym.put(k).put('\t').put(firstSym[k]).put('\t').put(lastSym[k]).put('\t').put(filterSum[k]).put('\n');
+            }
+            final StringSink expectedMv = new StringSink();
+            expectedMv.put("ts\ts1\ta1\n");
+            for (int h = 0; h < 14; h++) {
+                expectedMv.put("2024-01-01T");
+                if (h < 10) {
+                    expectedMv.put('0');
+                }
+                expectedMv.put(h).put(":00:00.000000Z\t").put(mvSum[h]).put('\t').put((double) mvSum[h] / mvCnt[h]).put('\n');
+            }
+
             // 1. Different DECIMAL(p, s) scales must never collide in value numbering
             final String decScales = """
                     SELECT id,
@@ -1139,7 +1595,7 @@ public class CommonSubexpressionEliminationTest extends AbstractBatchPlanTest {
                         (d4 + 1.0000m) AS b1, (d4 + 1.0000m) + 2.0000m AS b2
                     FROM t""";
             TestUtils.assertContains(explain(QueryEngine.BATCH, decScales), "AS cse");
-            TestUtils.assertEquals(sorted(rows(QueryEngine.LEGACY, decScales)), sorted(rows(QueryEngine.BATCH, decScales)));
+            TestUtils.assertEquals(sorted(expectedDecScales), sorted(rows(QueryEngine.BATCH, decScales)));
 
             // 2. TIMESTAMP vs TIMESTAMP_NS must never collide
             final String tsPrecision = """
@@ -1150,7 +1606,7 @@ public class CommonSubexpressionEliminationTest extends AbstractBatchPlanTest {
                         extract(hour FROM date_trunc('hour', tns)) AS h_ns2
                     FROM t""";
             TestUtils.assertContains(explain(QueryEngine.BATCH, tsPrecision), "AS cse");
-            TestUtils.assertEquals(sorted(rows(QueryEngine.LEGACY, tsPrecision)), sorted(rows(QueryEngine.BATCH, tsPrecision)));
+            TestUtils.assertEquals(sorted(expectedTsPrec), sorted(rows(QueryEngine.BATCH, tsPrecision)));
 
             // 3. SYMBOL-returning CSE (`CASE` / `coalesce` of symbols)
             final String symCse = """
@@ -1158,7 +1614,7 @@ public class CommonSubexpressionEliminationTest extends AbstractBatchPlanTest {
                         CASE WHEN flag THEN sym1 ELSE sym2 END AS s1,
                         length(CASE WHEN flag THEN sym1 ELSE sym2 END) AS s2
                     FROM t""";
-            TestUtils.assertEquals(sorted(rows(QueryEngine.LEGACY, symCse)), sorted(rows(QueryEngine.BATCH, symCse)));
+            TestUtils.assertEquals(sorted(expectedSymCse), sorted(rows(QueryEngine.BATCH, symCse)));
 
             // 4. FILTER (WHERE ...) on first(sym) with shared filter subexpression (zero-alloc FilteredAggregateFactory!)
             final String filterFirstSym = """
@@ -1170,7 +1626,7 @@ public class CommonSubexpressionEliminationTest extends AbstractBatchPlanTest {
                     GROUP BY k
                     ORDER BY k""";
             TestUtils.assertContains(explain(QueryEngine.BATCH, filterFirstSym), "AS cse");
-            TestUtils.assertEquals(rows(QueryEngine.LEGACY, filterFirstSym), rows(QueryEngine.BATCH, filterFirstSym));
+            TestUtils.assertEquals(expectedFilterFirstSym.toString(), rows(QueryEngine.BATCH, filterFirstSym));
 
             // 5. JOIN + WINDOW + UNION ALL
             final String joinWindow = """
@@ -1179,22 +1635,19 @@ public class CommonSubexpressionEliminationTest extends AbstractBatchPlanTest {
                         max((t.a + t.b) * dim.mult) OVER (PARTITION BY t.k ORDER BY t.ts) AS w2
                     FROM t JOIN dim ON t.k = dim.k
                     ORDER BY t.id""";
-            TestUtils.assertEquals(rows(QueryEngine.LEGACY, joinWindow), rows(QueryEngine.BATCH, joinWindow));
+            TestUtils.assertEquals(expectedJoinWin.toString(), rows(QueryEngine.BATCH, joinWindow));
 
             final String unionAll = """
                     SELECT id, (a + b) * 2 AS u1, (a + b) * 2 + 1 AS u2 FROM t WHERE k < 2
                     UNION ALL
                     SELECT id, (a + b) * 3 AS u1, (a + b) * 3 + 1 AS u2 FROM t WHERE k >= 2""";
             TestUtils.assertContains(explain(QueryEngine.BATCH, unionAll), "AS cse");
-            TestUtils.assertEquals(sorted(rows(QueryEngine.LEGACY, unionAll)), sorted(rows(QueryEngine.BATCH, unionAll)));
+            TestUtils.assertEquals(sorted(expectedUnionAll), sorted(rows(QueryEngine.BATCH, unionAll)));
 
             // 6. Regular VIEW with CSE
             execute("CREATE VIEW v_cse AS (SELECT id, (a + b) * 3 AS x, (a + b) * 3 + 1 AS y FROM t)");
             TestUtils.assertContains(explain(QueryEngine.BATCH, "SELECT * FROM v_cse"), "AS cse");
-            TestUtils.assertEquals(
-                    sorted(rows(QueryEngine.LEGACY, "SELECT * FROM v_cse")),
-                    sorted(rows(QueryEngine.BATCH, "SELECT * FROM v_cse"))
-            );
+            TestUtils.assertEquals(sorted(expectedView), sorted(rows(QueryEngine.BATCH, "SELECT * FROM v_cse")));
 
             // 7. MATERIALIZED VIEW with CSE (create + full refresh + query on WAL base table)
             execute("CREATE TABLE t_wal (a LONG, b LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
@@ -1215,10 +1668,167 @@ public class CommonSubexpressionEliminationTest extends AbstractBatchPlanTest {
                 sqlExecutionContext.setQueryEngine(prev);
             }
             TestUtils.assertEquals(
-                    rows(QueryEngine.LEGACY, "SELECT ts, sum((a + b) * 2) AS s1, avg((a + b) * 2) AS a1 FROM t_wal SAMPLE BY 1h ORDER BY ts"),
-                    rows(QueryEngine.BATCH, "SELECT * FROM mv_cse ORDER BY ts")
+                    expectedMv.toString(),
+                    rows(QueryEngine.BATCH, "SELECT ts, sum((a + b) * 2) AS s1, avg((a + b) * 2) AS a1 FROM t_wal SAMPLE BY 1h ORDER BY ts")
             );
+            TestUtils.assertEquals(expectedMv.toString(), rows(QueryEngine.BATCH, "SELECT * FROM mv_cse ORDER BY ts"));
         });
+    }
+
+    private static CompactDecimalRow[] buildCompactDecimalRows(boolean includeBig) throws Exception {
+        final int total = includeBig ? 3003 : 3000;
+        final CompactDecimalRow[] rows = new CompactDecimalRow[total];
+        for (int x = 1; x <= 3000; x++) {
+            // SQL evaluates `(x * 13 % 5000 / 100.0 - 20)::DECIMAL(15, 2)` via Numbers.doubleToDecimal(..., lossy = true),
+            // which truncates the shortest (Ryu) decimal representation of the IEEE-754 double to scale 2.
+            final BigDecimal price = (x % 5 == 4 || x % 11 == 0) ? null
+                    : new BigDecimal(Double.toString((x * 13L % 5000L) / 100.0 - 20.0)).setScale(2, RoundingMode.DOWN);
+            final BigDecimal disc = x % 13 == 0 ? null : BigDecimal.valueOf(x % 11L, 2);
+            final BigDecimal tax = x % 17 == 0 ? null : BigDecimal.valueOf(x % 9L, 2);
+            rows[x - 1] = new CompactDecimalRow("g" + (x % 5), price, disc, tax, x * 60_000_000L);
+        }
+        if (includeBig) {
+            final long base = MicrosFormatUtils.parseTimestamp("1970-01-04T00:00:00.000000Z");
+            rows[3000] = new CompactDecimalRow("big", new BigDecimal("9999999999999.99"), new BigDecimal("0.01"), new BigDecimal("9999999999999.99"), base);
+            rows[3001] = new CompactDecimalRow("big", new BigDecimal("-9999999999999.99"), new BigDecimal("9999999999999.99"), new BigDecimal("0.02"), base + 1_000_000L);
+            rows[3002] = new CompactDecimalRow("big", new BigDecimal("0.03"), new BigDecimal("0.01"), new BigDecimal("0.02"), base + 2_000_000L);
+        }
+        return rows;
+    }
+
+    private static String expectedCompactFirstByGrp(CompactDecimalRow[] rows) {
+        final TreeMap<String, CompactGroupAcc> groups = new TreeMap<>();
+        for (CompactDecimalRow r : rows) {
+            groups.computeIfAbsent(r.grp, k -> new CompactGroupAcc()).add(r);
+        }
+        final StringSink sink = new StringSink();
+        sink.put("grp\tf\ts1\ts2\n");
+        for (Map.Entry<String, CompactGroupAcc> e : groups.entrySet()) {
+            final CompactGroupAcc acc = e.getValue();
+            sink.put(e.getKey()).put('\t')
+                    .put(acc.firstPrice == null ? "" : acc.firstPrice.toPlainString()).put('\t')
+                    .put(acc.s1 == null ? "" : acc.s1.toPlainString()).put('\t')
+                    .put(acc.s2 == null ? "" : acc.s2.toPlainString()).put('\n');
+        }
+        return sink.toString();
+    }
+
+    private static String expectedCompactGroupByKey(CompactDecimalRow[] rows) {
+        final CompactGroupAcc nullGroup = new CompactGroupAcc();
+        boolean hasNullGroup = false;
+        final TreeMap<BigDecimal, CompactGroupAcc> groups = new TreeMap<>();
+        for (CompactDecimalRow r : rows) {
+            final BigDecimal k = r.p1();
+            if (k == null) {
+                hasNullGroup = true;
+                nullGroup.add(r);
+            } else {
+                groups.computeIfAbsent(k, ignored -> new CompactGroupAcc()).add(r);
+            }
+        }
+        final StringSink sink = new StringSink();
+        sink.put("k\ts1\ts2\n");
+        if (hasNullGroup) {
+            sink.put('\t')
+                    .put(nullGroup.s1 == null ? "" : nullGroup.s1.toPlainString()).put('\t')
+                    .put(nullGroup.s2 == null ? "" : nullGroup.s2.toPlainString()).put('\n');
+        }
+        for (Map.Entry<BigDecimal, CompactGroupAcc> e : groups.entrySet()) {
+            final CompactGroupAcc acc = e.getValue();
+            sink.put(e.getKey().toPlainString()).put('\t')
+                    .put(acc.s1 == null ? "" : acc.s1.toPlainString()).put('\t')
+                    .put(acc.s2 == null ? "" : acc.s2.toPlainString()).put('\n');
+        }
+        return sink.toString();
+    }
+
+    private static String expectedCompactGroupByTs(CompactDecimalRow[] rows) {
+        final StringSink sink = new StringSink();
+        sink.put("ts\ts1\ts2\n");
+        for (CompactDecimalRow r : rows) {
+            final BigDecimal p1 = r.p1();
+            final BigDecimal p2 = r.p2(p1);
+            MicrosFormatUtils.appendDateTimeUSec(sink, r.ts);
+            sink.put('\t').put(p1 == null ? "" : p1.toPlainString())
+                    .put('\t').put(p2 == null ? "" : p2.toPlainString()).put('\n');
+        }
+        return sink.toString();
+    }
+
+    private static String expectedCompactGrouped(CompactDecimalRow[] rows) {
+        final TreeMap<String, CompactGroupAcc> groups = new TreeMap<>();
+        for (CompactDecimalRow r : rows) {
+            groups.computeIfAbsent(r.grp, k -> new CompactGroupAcc()).add(r);
+        }
+        final StringSink sink = new StringSink();
+        sink.put("grp\ts1\ta1\ts2\n");
+        for (Map.Entry<String, CompactGroupAcc> e : groups.entrySet()) {
+            final CompactGroupAcc acc = e.getValue();
+            sink.put(e.getKey()).put('\t')
+                    .put(acc.s1 == null ? "" : acc.s1.toPlainString()).put('\t')
+                    .put(acc.s1 == null ? "" : acc.s1.divide(BigDecimal.valueOf(acc.cnt1), 4, RoundingMode.HALF_EVEN).toPlainString()).put('\t')
+                    .put(acc.s2 == null ? "" : acc.s2.toPlainString()).put('\n');
+        }
+        return sink.toString();
+    }
+
+    private static String expectedCompactMaxByGrp(CompactDecimalRow[] rows) {
+        final TreeMap<String, CompactGroupAcc> groups = new TreeMap<>();
+        for (CompactDecimalRow r : rows) {
+            groups.computeIfAbsent(r.grp, k -> new CompactGroupAcc()).add(r);
+        }
+        final StringSink sink = new StringSink();
+        sink.put("grp\tm\ts2\n");
+        for (Map.Entry<String, CompactGroupAcc> e : groups.entrySet()) {
+            final CompactGroupAcc acc = e.getValue();
+            sink.put(e.getKey()).put('\t')
+                    .put(acc.max1 == null ? "" : acc.max1.toPlainString()).put('\t')
+                    .put(acc.s2 == null ? "" : acc.s2.toPlainString()).put('\n');
+        }
+        return sink.toString();
+    }
+
+    private static String expectedCompactSampleBy(CompactDecimalRow[] rows, boolean fillNull) {
+        final long hourMicros = 3_600_000_000L;
+        final TreeMap<Long, CompactGroupAcc> buckets = new TreeMap<>();
+        for (CompactDecimalRow r : rows) {
+            final long bucket = (r.ts / hourMicros) * hourMicros;
+            buckets.computeIfAbsent(bucket, k -> new CompactGroupAcc()).add(r);
+        }
+        final StringSink sink = new StringSink();
+        sink.put("ts\ts1\ts2\n");
+        if (fillNull) {
+            final long first = buckets.firstKey();
+            final long last = buckets.lastKey();
+            for (long b = first; b <= last; b += hourMicros) {
+                final CompactGroupAcc acc = buckets.get(b);
+                MicrosFormatUtils.appendDateTimeUSec(sink, b);
+                if (acc == null) {
+                    sink.put("\t\t\n");
+                } else {
+                    sink.put('\t').put(acc.s1 == null ? "" : acc.s1.toPlainString())
+                            .put('\t').put(acc.s2 == null ? "" : acc.s2.toPlainString()).put('\n');
+                }
+            }
+        } else {
+            for (Map.Entry<Long, CompactGroupAcc> e : buckets.entrySet()) {
+                final CompactGroupAcc acc = e.getValue();
+                MicrosFormatUtils.appendDateTimeUSec(sink, e.getKey());
+                sink.put('\t').put(acc.s1 == null ? "" : acc.s1.toPlainString())
+                        .put('\t').put(acc.s2 == null ? "" : acc.s2.toPlainString()).put('\n');
+            }
+        }
+        return sink.toString();
+    }
+
+    private static String expectedCompactUngrouped(CompactDecimalRow[] rows) {
+        final CompactGroupAcc acc = new CompactGroupAcc();
+        for (CompactDecimalRow r : rows) {
+            acc.add(r);
+        }
+        return "s1\ts2\n"
+                + (acc.s1 == null ? "" : acc.s1.toPlainString()) + '\t'
+                + (acc.s2 == null ? "" : acc.s2.toPlainString()) + '\n';
     }
 
     private static void assertCompactMatches(long raw, Decimal128 d128, Decimal256 d256) {
@@ -1239,49 +1849,27 @@ public class CommonSubexpressionEliminationTest extends AbstractBatchPlanTest {
     }
 
     /**
-     * Asserts the computed columns that the plan of {@code sql} hands on as compact decimals, and LEGACY's result.
+     * Asserts the computed columns that the plan of {@code sql} hands on as compact decimals, and the exact result.
      */
-    private void assertCompactColumns(String expected, String sql) throws Exception {
+    private void assertCompactColumns(String expectedCompact, String expectedRows, String sql) throws Exception {
         final QueryEngine previous = sqlExecutionContext.getQueryEngine();
         sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
         try (SqlCompiler compiler = engine.getSqlCompiler();
              RecordCursorFactory factory = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory()) {
-            TestUtils.assertEquals(sql, expected, BatchPlannerTestHooks.compactColumns(factory));
+            TestUtils.assertEquals(sql, expectedCompact, BatchPlannerTestHooks.compactColumns(factory));
         } finally {
             sqlExecutionContext.setQueryEngine(previous);
         }
-        TestUtils.assertEquals(sql, rows(QueryEngine.LEGACY, sql), rows(QueryEngine.BATCH, sql));
+        TestUtils.assertEquals(sql, expectedRows, rows(QueryEngine.BATCH, sql));
     }
 
-    private static void assertNotHoistedAndErrorMatches(String sql) throws SqlException {
+    private static void assertNotHoistedAndDivisionByZero(String sql) throws SqlException {
         final String batchPlan = explain(QueryEngine.BATCH, sql);
         Assert.assertFalse("fallible op must not hoist ahead of earlier error\n" + sql + "\n" + batchPlan, batchPlan.contains("AS cse"));
 
-        Throwable legacyErr = null;
-        try {
-            rows(QueryEngine.LEGACY, sql);
-        } catch (Throwable e) {
-            legacyErr = e;
-        }
-        Assert.assertNotNull("expected LEGACY to fail: " + sql, legacyErr);
-
-        Throwable batchErr = null;
-        try {
-            rows(QueryEngine.BATCH, sql);
-        } catch (Throwable e) {
-            batchErr = e;
-        }
-        Assert.assertNotNull("expected BATCH to fail: " + sql, batchErr);
-        Assert.assertEquals(sql, legacyErr.getClass(), batchErr.getClass());
-        if (legacyErr instanceof CairoException lc && batchErr instanceof CairoException bc) {
-            Assert.assertEquals(sql, lc.getPosition(), bc.getPosition());
-            TestUtils.assertEquals(lc.getFlyweightMessage(), bc.getFlyweightMessage());
-        } else if (legacyErr instanceof SqlException ls && batchErr instanceof SqlException bs) {
-            Assert.assertEquals(sql, ls.getPosition(), bs.getPosition());
-            TestUtils.assertEquals(ls.getFlyweightMessage(), bs.getFlyweightMessage());
-        } else {
-            Assert.assertEquals(sql, legacyErr.getMessage(), batchErr.getMessage());
-        }
+        final CairoException batchErr = Assert.assertThrows(CairoException.class, () -> rows(QueryEngine.BATCH, sql));
+        Assert.assertEquals(sql, 13, batchErr.getPosition());
+        TestUtils.assertEquals("'/' operation failed: Division by zero", batchErr.getFlyweightMessage());
     }
 
     private static String runWith(SqlCompiler compiler, SqlExecutionContext context, QueryEngine engineMode, String sql) throws SqlException {
@@ -1293,6 +1881,44 @@ public class CommonSubexpressionEliminationTest extends AbstractBatchPlanTest {
             return sink.toString();
         } finally {
             context.setQueryEngine(prev);
+        }
+    }
+
+    private record CompactDecimalRow(String grp, BigDecimal price, BigDecimal disc, BigDecimal tax, long ts) {
+        BigDecimal p1() {
+            return price == null || disc == null ? null : price.multiply(BigDecimal.ONE.subtract(disc));
+        }
+
+        BigDecimal p2(BigDecimal p1) {
+            return p1 == null || tax == null ? null : p1.multiply(BigDecimal.ONE.add(tax));
+        }
+    }
+
+    private static final class CompactGroupAcc {
+        long cnt1;
+        BigDecimal firstPrice;
+        boolean hasFirst;
+        BigDecimal max1;
+        BigDecimal s1;
+        BigDecimal s2;
+
+        void add(CompactDecimalRow r) {
+            if (!hasFirst) {
+                hasFirst = true;
+                firstPrice = r.price;
+            }
+            final BigDecimal p1 = r.p1();
+            if (p1 != null) {
+                s1 = s1 == null ? p1 : s1.add(p1);
+                cnt1++;
+                if (max1 == null || p1.compareTo(max1) > 0) {
+                    max1 = p1;
+                }
+                final BigDecimal p2 = r.p2(p1);
+                if (p2 != null) {
+                    s2 = s2 == null ? p2 : s2.add(p2);
+                }
+            }
         }
     }
 

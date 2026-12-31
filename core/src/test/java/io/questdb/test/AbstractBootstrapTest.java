@@ -31,22 +31,15 @@ import io.questdb.PropBootstrapConfiguration;
 import io.questdb.PropServerConfiguration;
 import io.questdb.PropertyKey;
 import io.questdb.ServerConfiguration;
-import io.questdb.cairo.CairoConfiguration;
-import io.questdb.cairo.CairoConfigurationWrapper;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.TableToken;
-import io.questdb.cairo.read.ScanReadMode;
-import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
-import io.questdb.std.FilesFacadeImpl;
 import io.questdb.std.Misc;
 import io.questdb.std.Os;
 import io.questdb.std.str.Path;
 import io.questdb.test.cairo.Overrides;
-import io.questdb.test.cairo.TestExecutionConfig;
-import io.questdb.test.cairo.TestExecutionMode;
 import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
@@ -57,15 +50,11 @@ import org.junit.Rule;
 import org.junit.rules.Timeout;
 import org.postgresql.util.PSQLException;
 
-import java.io.IOException;
 import java.io.PrintWriter;
-import java.nio.charset.StandardCharsets;
-import java.nio.file.Paths;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.SQLException;
 import java.util.HashMap;
-import java.util.List;
 import java.util.Map;
 import java.util.Properties;
 import java.util.concurrent.TimeUnit;
@@ -87,61 +76,11 @@ public abstract class AbstractBootstrapTest extends AbstractTest {
     protected static final int ILP_PORT = 9009 + randomPortOffset;
     protected static final int PG_PORT = 8822 + randomPortOffset;
     protected static final String PG_CONNECTION_URI = getPgConnectionUri(PG_PORT);
-    private static final String DEFAULT_BATCH_READ_MODE_MARKER = "# questdb.test.default.batch.read.mode";
-    private static final String DEFAULT_QUERY_ENGINE_MARKER = "# questdb.test.default.query.engine";
     @Rule
     public Timeout timeout = Timeout.builder()
             .withTimeout(20 * 60 * 1000, TimeUnit.MILLISECONDS)
             .withLookingForStuckThread(true)
             .build();
-
-    public static ServerConfiguration newTestServerConfiguration(
-            Bootstrap bootstrap,
-            Map<String, String> env,
-            @Nullable Map<String, String> explicitEnvs,
-            @Nullable FilesFacade ff
-    ) throws Exception {
-        final Properties props = bootstrap.loadProperties();
-        final ServerConfPins serverConfPins = inspectServerConfPins(bootstrap.getRootDirectory(), props);
-        final boolean isExplicitEnvReadMode = explicitEnvs != null
-                && (explicitEnvs.containsKey(CAIRO_SQL_BATCH_READ_MODE.getEnvVarName())
-                || explicitEnvs.containsKey(CAIRO_SQL_BATCH_READ_DIRECT_IO_ENABLED.getEnvVarName()));
-        final boolean isExplicitEnvQueryEngine = explicitEnvs != null
-                && explicitEnvs.containsKey(CAIRO_SQL_QUERY_ENGINE.getEnvVarName());
-        final boolean isPinnedReadMode = isExplicitEnvReadMode || serverConfPins.isReadModePinned();
-        final boolean isPinnedQueryEngine = isExplicitEnvQueryEngine || serverConfPins.isQueryEnginePinned();
-        final boolean isRandomizeReadMode = TestExecutionMode.isRandomReadMode() && !isPinnedReadMode;
-        final boolean isRandomizeQueryEngine = TestExecutionMode.isRandomEngine() && !isPinnedQueryEngine;
-        final FilesFacade effectiveFf = ff != null ? ff : FilesFacadeImpl.INSTANCE;
-        return new DynamicPropServerConfiguration(
-                bootstrap.getRootDirectory(),
-                props,
-                env,
-                bootstrap.getLog(),
-                bootstrap.getBuildInformation(),
-                effectiveFf,
-                bootstrap.getMicrosecondClock(),
-                FactoryProviderFactoryImpl.INSTANCE
-        ) {
-            private volatile CairoConfiguration wrappedCairoConfig;
-
-            @Override
-            public CairoConfiguration getCairoConfiguration() {
-                CairoConfiguration config = wrappedCairoConfig;
-                if (config == null) {
-                    config = new BootstrapTestCairoConfiguration(
-                            super.getCairoConfiguration(),
-                            isPinnedReadMode,
-                            isPinnedQueryEngine,
-                            isRandomizeReadMode,
-                            isRandomizeQueryEngine
-                    );
-                    wrappedCairoConfig = config;
-                }
-                return config;
-            }
-        };
-    }
 
     @BeforeClass
     public static void setUpStatic() throws Exception {
@@ -302,38 +241,15 @@ public abstract class AbstractBootstrapTest extends AbstractTest {
             // faults nondeterministic. Tests that exercise persistence opt in explicitly.
             writer.println(METRICS_PERSIST_ENABLED + "=false");
             writer.println(MEMORY_USAGE_LOG_ENABLED + "=false");
-            boolean hasExplicitExtraReadMode = false;
-            boolean hasExplicitExtraQueryEngine = false;
-            if (extra != null) {
-                final String readModeKey = CAIRO_SQL_BATCH_READ_MODE.getPropertyPath();
-                final String directIoKey = CAIRO_SQL_BATCH_READ_DIRECT_IO_ENABLED.getPropertyPath();
-                final String engineKey = CAIRO_SQL_QUERY_ENGINE.getPropertyPath();
-                for (String s : extra) {
-                    final String key = extractPropertyKey(s);
-                    if (readModeKey.equals(key) || directIoKey.equals(key)) {
-                        hasExplicitExtraReadMode = true;
-                    } else if (engineKey.equals(key)) {
-                        hasExplicitExtraQueryEngine = true;
-                    }
-                }
-            }
             // The suite's commit mode, or a fuzz test class's own, so the end-to-end suites exercise the same
             // path as everything else. These classes extend AbstractTest rather than AbstractCairoTest, so they
             // never pass through Overrides and would otherwise follow the shipped default.
             // A caller that wants a different mode passes it in `extra`, which is written after this and
             // wins on a repeated key.
             writer.println(PropertyKey.CAIRO_COMMIT_MODE.getPropertyPath() + "=" + Overrides.getTestCommitMode());
-            // For the same reason, the suite's batch read mode, so -Dquestdb.test.batch.read.mode reaches these suites.
-            if (!hasExplicitExtraReadMode) {
-                writer.println(DEFAULT_BATCH_READ_MODE_MARKER);
-            }
             writer.println(PropertyKey.CAIRO_SQL_BATCH_READ_MODE.getPropertyPath() + "=" + Overrides.getBootstrapBatchReadModeName());
             if (Overrides.isBootstrapDirectIoEnabled()) {
                 writer.println(PropertyKey.CAIRO_SQL_BATCH_READ_DIRECT_IO_ENABLED.getPropertyPath() + "=true");
-            }
-            // And the suite's query engine, so -Dquestdb.test.query.engine reaches end-to-end suites.
-            if (!hasExplicitExtraQueryEngine) {
-                writer.println(DEFAULT_QUERY_ENGINE_MARKER);
             }
             writer.println(PropertyKey.CAIRO_SQL_QUERY_ENGINE.getPropertyPath() + "=" + Overrides.getTestQueryEngine().getName());
             writer.println(TELEMETRY_ENABLED + "=" + telemetryEnable);
@@ -448,99 +364,24 @@ public abstract class AbstractBootstrapTest extends AbstractTest {
 
                     @Override
                     public ServerConfiguration getServerConfiguration(Bootstrap bootstrap) throws Exception {
-                        return newTestServerConfiguration(bootstrap, env, envs, ff);
+                        if (ff == null) {
+                            return super.getServerConfiguration(bootstrap);
+                        }
+                        // as PropBootstrapConfiguration, on the given facade
+                        return new DynamicPropServerConfiguration(
+                                bootstrap.getRootDirectory(),
+                                bootstrap.loadProperties(),
+                                getEnv(),
+                                bootstrap.getLog(),
+                                bootstrap.getBuildInformation(),
+                                ff,
+                                bootstrap.getMicrosecondClock(),
+                                FactoryProviderFactoryImpl.INSTANCE
+                        );
                     }
                 },
                 getServerMainArgs(root)
         );
-    }
-
-    private static @Nullable String extractPropertyKey(@Nullable String line) {
-        if (line == null) {
-            return null;
-        }
-        final int len = line.length();
-        int i = 0;
-        while (i < len && isPropertiesWhitespace(line.charAt(i))) {
-            i++;
-        }
-        if (i >= len) {
-            return null;
-        }
-        final char first = line.charAt(i);
-        if (first == '#' || first == '!') {
-            return null;
-        }
-        final StringBuilder key = new StringBuilder();
-        while (i < len) {
-            final char c = line.charAt(i);
-            if (c == '\\' && i + 1 < len) {
-                key.append(line.charAt(i + 1));
-                i += 2;
-                continue;
-            }
-            if (c == '=' || c == ':' || isPropertiesWhitespace(c)) {
-                break;
-            }
-            key.append(c);
-            i++;
-        }
-        return key.isEmpty() ? null : key.toString();
-    }
-
-    private static ServerConfPins inspectServerConfPins(String rootDir, Properties props) {
-        final String readModeKey = CAIRO_SQL_BATCH_READ_MODE.getPropertyPath();
-        final String directIoKey = CAIRO_SQL_BATCH_READ_DIRECT_IO_ENABLED.getPropertyPath();
-        final String engineKey = CAIRO_SQL_QUERY_ENGINE.getPropertyPath();
-        final boolean hasReadModeProp = props.containsKey(readModeKey) || props.containsKey(directIoKey);
-        final boolean hasEngineProp = props.containsKey(engineKey);
-        if (!hasReadModeProp && !hasEngineProp) {
-            return new ServerConfPins(false, false);
-        }
-        final java.nio.file.Path confFile = Paths.get(rootDir, "conf", "server.conf");
-        if (!java.nio.file.Files.isRegularFile(confFile)) {
-            return new ServerConfPins(hasReadModeProp, hasEngineProp);
-        }
-        try {
-            final List<String> lines = java.nio.file.Files.readAllLines(confFile, StandardCharsets.UTF_8);
-            boolean hasDefaultReadModeMarker = false;
-            boolean hasDefaultEngineMarker = false;
-            int readModeEntries = 0;
-            int directIoEntries = 0;
-            int engineEntries = 0;
-            for (int i = 0, n = lines.size(); i < n; i++) {
-                final String line = lines.get(i);
-                final String trimmed = line.trim();
-                if (DEFAULT_BATCH_READ_MODE_MARKER.equals(trimmed)) {
-                    hasDefaultReadModeMarker = true;
-                    continue;
-                }
-                if (DEFAULT_QUERY_ENGINE_MARKER.equals(trimmed)) {
-                    hasDefaultEngineMarker = true;
-                    continue;
-                }
-                final String key = extractPropertyKey(line);
-                if (readModeKey.equals(key)) {
-                    readModeEntries++;
-                } else if (directIoKey.equals(key)) {
-                    directIoEntries++;
-                } else if (engineKey.equals(key)) {
-                    engineEntries++;
-                }
-            }
-            final int expectedDefaultDirectIo = Overrides.isBootstrapDirectIoEnabled() ? 1 : 0;
-            final boolean isReadModePinned = hasReadModeProp
-                    && (!hasDefaultReadModeMarker || readModeEntries > 1 || directIoEntries > expectedDefaultDirectIo);
-            final boolean isQueryEnginePinned = hasEngineProp
-                    && (!hasDefaultEngineMarker || engineEntries > 1);
-            return new ServerConfPins(isReadModePinned, isQueryEnginePinned);
-        } catch (IOException e) {
-            return new ServerConfPins(hasReadModeProp, hasEngineProp);
-        }
-    }
-
-    private static boolean isPropertiesWhitespace(char c) {
-        return c == ' ' || c == '\t' || c == '\f';
     }
 
     private static TestServerMain startWithEnvVariables(
@@ -576,77 +417,6 @@ public abstract class AbstractBootstrapTest extends AbstractTest {
         } catch (Bootstrap.BootstrapException thr) {
             TestUtils.assertContains(thr.getMessage(), message);
         }
-    }
-
-    private static final class BootstrapTestCairoConfiguration extends CairoConfigurationWrapper implements TestExecutionConfig {
-        private final boolean isPinnedQueryEngine;
-        private final boolean isPinnedReadMode;
-        private final boolean isRandomizeQueryEngine;
-        private final boolean isRandomizeReadMode;
-
-        private BootstrapTestCairoConfiguration(
-                CairoConfiguration delegate,
-                boolean isPinnedReadMode,
-                boolean isPinnedQueryEngine,
-                boolean isRandomizeReadMode,
-                boolean isRandomizeQueryEngine
-        ) {
-            super(delegate);
-            this.isPinnedReadMode = isPinnedReadMode;
-            this.isPinnedQueryEngine = isPinnedQueryEngine;
-            this.isRandomizeReadMode = isRandomizeReadMode;
-            this.isRandomizeQueryEngine = isRandomizeQueryEngine;
-        }
-
-        @Override
-        public ScanReadMode getBatchReadMode() {
-            if (isRandomizeReadMode) {
-                return TestExecutionMode.observeTestReadMode();
-            }
-            return super.getBatchReadMode();
-        }
-
-        @Override
-        public QueryEngine getSqlQueryEngine() {
-            if (isRandomizeQueryEngine && !isSqlLegacyPlannerEnabled()) {
-                return TestExecutionMode.getTestQueryEngine();
-            }
-            return super.getSqlQueryEngine();
-        }
-
-        @Override
-        public boolean isBatchReadModePinned() {
-            return isPinnedReadMode;
-        }
-
-        @Override
-        public boolean isQueryEnginePinned() {
-            return isPinnedQueryEngine;
-        }
-
-        @Override
-        public ScanReadMode resolveBatchReadMode() {
-            if (isRandomizeReadMode) {
-                return TestExecutionMode.drawQueryReadMode();
-            }
-            final ScanReadMode mode = super.resolveBatchReadMode();
-            TestExecutionMode.recordActiveReadMode(mode);
-            return mode;
-        }
-
-        @Override
-        public QueryEngine resolveSqlQueryEngine(QueryEngine current) {
-            if (isRandomizeQueryEngine && !isSqlLegacyPlannerEnabled() && !TestExecutionMode.isEnginePinnedOrObserved()) {
-                return TestExecutionMode.drawQueryEngine();
-            }
-            if (TestExecutionMode.isAnyRandomActive()) {
-                TestExecutionMode.beginQueryContext(current);
-            }
-            return current;
-        }
-    }
-
-    private record ServerConfPins(boolean isReadModePinned, boolean isQueryEnginePinned) {
     }
 
     static {

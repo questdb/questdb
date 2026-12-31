@@ -86,6 +86,7 @@ public class CopyExportRequestTask implements Mutable, QuietCloseable {
     private @Nullable PageFrameCursor pageFrameCursor;
     private int parquetVersion;
     private boolean rawArrayEncoding;
+    private long rowGroupMaxBytes = DEFAULT_ROW_GROUP_MAX_BYTES;
     private int rowGroupSize;
     private RecordCursorFactory selectFactory;
     private @Nullable String selectText;
@@ -173,6 +174,7 @@ public class CopyExportRequestTask implements Mutable, QuietCloseable {
         bloomFilterColumns = null;
         bloomFilterColumnsPosition = -1;
         bloomFilterFpp = Double.NaN;
+        rowGroupMaxBytes = DEFAULT_ROW_GROUP_MAX_BYTES;
 
         Throwable cleanupFailure = null;
         try {
@@ -290,6 +292,10 @@ public class CopyExportRequestTask implements Mutable, QuietCloseable {
         return parquetVersion;
     }
 
+    public long getRowGroupMaxBytes() {
+        return rowGroupMaxBytes;
+    }
+
     public int getRowGroupSize() {
         return rowGroupSize;
     }
@@ -378,6 +384,11 @@ public class CopyExportRequestTask implements Mutable, QuietCloseable {
         this.bloomFilterColumns = bloomFilterColumns;
         this.bloomFilterColumnsPosition = bloomFilterColumnsPosition;
         this.bloomFilterFpp = bloomFilterFpp;
+        this.rowGroupMaxBytes = DEFAULT_ROW_GROUP_MAX_BYTES;
+    }
+
+    public void setRowGroupMaxBytes(long rowGroupMaxBytes) {
+        this.rowGroupMaxBytes = rowGroupMaxBytes;
     }
 
     public void setCreateOp(@Nullable CreateTableOperation createOp) {
@@ -820,6 +831,7 @@ public class CopyExportRequestTask implements Mutable, QuietCloseable {
                     statisticsEnabled,
                     rawArrayEncoding,
                     rowGroupSize,
+                    rowGroupMaxBytes,
                     dataPageSize,
                     parquetVersion,
                     bloomFilterIndexesPtr,

@@ -49,6 +49,7 @@ import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
+import java.util.Arrays;
 import java.util.Objects;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -494,11 +495,10 @@ public class ExecutionMemoryTest extends AbstractKeptMemoryTest {
             for (int rows : new int[]{1, 10, 50}) {
                 execute("CREATE TABLE f AS (SELECT x::INT k, x v, x::DOUBLE d, ('s' || x % 3)::SYMBOL s, 'a longer value'::VARCHAR w, timestamp_sequence(0, 1_000_000) ts"
                         + " FROM long_sequence(" + rows + ")) TIMESTAMP(ts) PARTITION BY DAY");
-                for (Object[] query : queries) {
-                    final String sql = (String) query[0];
-                    final int expectedAllocations = (int) query[1];
-                    final StringSink expected = new StringSink();
-                    withQueryEngine(QueryEngine.LEGACY, () -> TestUtils.printSql(engine, sqlExecutionContext, sql, expected));
+                for (int q = 0; q < queries.length; q++) {
+                    final String sql = (String) queries[q][0];
+                    final int expectedAllocations = (int) queries[q][1];
+                    final StringSink expected = expectedFewRows(q, rows);
                     final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
                     sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
                     try (RecordCursorFactory factory = select(sql)) {
@@ -708,12 +708,12 @@ public class ExecutionMemoryTest extends AbstractKeptMemoryTest {
             execute("CREATE TABLE large_g AS (SELECT x::INT k, x v FROM long_sequence(10_000))");
             final String smallSql = "SELECT k, sum(v) s, count() c FROM small_g GROUP BY k ORDER BY k";
             final String largeGroupSql = "SELECT k, sum(v) s FROM large_g GROUP BY k ORDER BY k";
-            final StringSink expectedSmall = new StringSink();
+            final String expectedSmall = "k\ts\tc\n0\t45\t5\n1\t35\t5\n2\t40\t5\n";
             final StringSink expectedLarge = new StringSink();
-            withQueryEngine(QueryEngine.LEGACY, () -> {
-                TestUtils.printSql(engine, sqlExecutionContext, smallSql, expectedSmall);
-                TestUtils.printSql(engine, sqlExecutionContext, largeGroupSql, expectedLarge);
-            });
+            expectedLarge.put("k\ts\n");
+            for (int x = 1; x <= 10_000; x++) {
+                expectedLarge.put(x).put('\t').put(x).put('\n');
+            }
 
             final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
             sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
@@ -836,7 +836,7 @@ public class ExecutionMemoryTest extends AbstractKeptMemoryTest {
                 }
 
                 // 3) Subqueries whose own ExecutionMemory ends while feeding computed variable-width text into outer StoredWindow.
-                for (String subSql : new String[]{
+                final String[] subQueries = {
                         """
                         SELECT s.v, s.p, row_number() OVER (ORDER BY s.v DESC) rn
                         FROM (
@@ -855,13 +855,10 @@ public class ExecutionMemoryTest extends AbstractKeptMemoryTest {
                         FROM (SELECT v, w || '_l' p FROM w_pin) a
                         JOIN (SELECT (v % 10) k, string_agg(w, ',') agg FROM w_pin GROUP BY v % 10) b
                           ON (a.v % 10) = b.k"""
-                }) {
-                    final String expectedSub;
-                    sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
-                    try (RecordCursorFactory leg = select(subSql)) {
-                        expectedSub = rows(leg, sqlExecutionContext);
-                    }
-                    sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+                };
+                for (int q = 0; q < subQueries.length; q++) {
+                    final String subSql = subQueries[q];
+                    final String expectedSub = expectedPinnedSubquery(q);
                     try (RecordCursorFactory batch = select(subSql)) {
                         for (int i = 0; i < 3; i++) {
                             Assert.assertEquals(subSql, expectedSub, rows(batch, sqlExecutionContext));
@@ -1006,6 +1003,136 @@ public class ExecutionMemoryTest extends AbstractKeptMemoryTest {
         for (int i = 0, n = addresses.size(); i < n; i++) {
             Assert.assertEquals(sql, values.getQuick(i), Unsafe.getLong(addresses.getQuick(i)));
         }
+    }
+
+    private static StringSink expectedFewRows(int queryIndex, int rows) {
+        final StringSink sink = new StringSink();
+        final long sum = (long) rows * (rows + 1) / 2;
+        switch (queryIndex) {
+            case 0, 4, 5 -> {
+                sink.put("v\n");
+                for (int x = 1; x <= rows; x++) {
+                    sink.put(x).put('\n');
+                }
+            }
+            case 1 -> sink.put("v\n1\n");
+            case 2, 7 -> {
+                sink.put("a\tb\n");
+                for (int x = 1; x <= rows; x++) {
+                    sink.put(2L * x).put('\t').put((double) x / 3.0).put('\n');
+                }
+            }
+            case 3 -> {
+                sink.put("a\n");
+                for (int x = 1; x <= rows; x++) {
+                    sink.put("a longer value").put(x).put('\n');
+                }
+            }
+            case 6 -> {
+                sink.put("v\tw\n");
+                for (int x = 1; x <= rows; x += 2) {
+                    sink.put(x).put("\ta longer value\n");
+                }
+            }
+            case 8 -> sink.put("c\ts\tm\n").put(rows).put('\t').put(sum).put('\t').put((double) rows).put('\n');
+            case 9 -> sink.put("w\tc\ts\n").put("a longer value\t").put(rows).put('\t').put(sum).put('\n');
+            case 10 -> sink.put("w\na longer value\n");
+            case 11 -> sink.put("c\tt\n").put(rows).put('\t').put(sum).put('\n');
+            case 12 -> sink.put("ts\ts\n1970-01-01T00:00:00.000000Z\t").put(sum).put('\n');
+            case 13 -> {
+                sink.put("k\tv\tw\n");
+                for (int x = rows; x >= 1; x--) {
+                    sink.put(x).put('\t').put(x).put("\ta longer value\n");
+                }
+            }
+            case 14 -> {
+                sink.put("k\tv\tw\n");
+                for (int x = rows; x >= Math.max(1, rows - 4); x--) {
+                    sink.put(x).put('\t').put(x).put("\ta longer value\n");
+                }
+            }
+            case 15 -> {
+                sink.put("s\tv\tw\n");
+                for (int x = Math.max(1, rows - 2); x <= rows; x++) {
+                    sink.put('s').put(x % 3).put('\t').put(x).put("\ta longer value\n");
+                }
+            }
+            case 16 -> {
+                sink.put("k\tv\tw\n");
+                for (int x = 1; x <= rows; x++) {
+                    sink.put(x).put('\t').put(x).put("\ta longer value\n");
+                }
+            }
+            case 17 -> {
+                sink.put("k\ts\n");
+                for (int x = 1; x <= rows; x++) {
+                    sink.put(x).put('\t').put((double) x).put('\n');
+                }
+            }
+            case 18, 19 -> {
+                sink.put("v\tu\n");
+                for (int x = 1; x <= rows; x++) {
+                    sink.put(x).put('\t').put(x).put('\n');
+                }
+            }
+            case 20 -> {
+                sink.put("v\tu\n");
+                for (int x = 1; x <= rows; x++) {
+                    sink.put(x).put('\t');
+                    if (x == 1) {
+                        sink.put("null");
+                    } else {
+                        sink.put(x - 1);
+                    }
+                    sink.put('\n');
+                }
+            }
+            default -> throw new AssertionError("unexpected queryIndex: " + queryIndex);
+        }
+        return sink;
+    }
+
+    private static String expectedPinnedSubquery(int queryIndex) {
+        final String[] w = new String[81];
+        for (int v = 1; v <= 80; v++) {
+            final String prefix = String.valueOf(v % 11);
+            w[v] = prefix + "p".repeat(80 - prefix.length());
+        }
+        final String[] lines = new String[80];
+        switch (queryIndex) {
+            case 0 -> {
+                for (int v = 1; v <= 80; v++) {
+                    lines[v - 1] = v + "\t" + w[v] + (v <= 40 ? "_sub1" : "_sub2") + "\t" + (81 - v);
+                }
+            }
+            case 1 -> {
+                final String sc = w[80] + "_sc";
+                for (int v = 1; v <= 80; v++) {
+                    lines[v - 1] = v + "\t" + w[v] + sc + "\t" + (81 - v);
+                }
+            }
+            case 2 -> {
+                final String[] agg = new String[10];
+                for (int k = 0; k < 10; k++) {
+                    final StringBuilder sb = new StringBuilder();
+                    for (int v = 1; v <= 80; v++) {
+                        if (v % 10 == k) {
+                            if (!sb.isEmpty()) {
+                                sb.append(',');
+                            }
+                            sb.append(w[v]);
+                        }
+                    }
+                    agg[k] = sb.toString();
+                }
+                for (int v = 1; v <= 80; v++) {
+                    lines[v - 1] = v + "\t" + w[v] + "_l\t" + agg[v % 10] + "\t" + (81 - v);
+                }
+            }
+            default -> throw new AssertionError("unexpected queryIndex: " + queryIndex);
+        }
+        Arrays.sort(lines);
+        return String.join("\n", lines);
     }
 
     /**

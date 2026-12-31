@@ -19,10 +19,9 @@
 //! Delta-length-byte-array encoders for byte-array families (String, Binary,
 //! Varchar).
 
-use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
-use parquet2::bloom_filter::hash_byte;
+use parquet2::bloom_filter::{hash_byte, BloomFilterBuilder};
 use parquet2::encoding::{delta_bitpacked, Encoding};
 use parquet2::page::Page;
 use parquet2::schema::types::PrimitiveType;
@@ -152,7 +151,7 @@ impl<'p> DeltaVarlenBuilder<'p> {
     fn push_present(
         &mut self,
         value: &[u8],
-        bloom: &mut Option<&mut HashSet<u64>>,
+        bloom: &mut Option<&mut BloomFilterBuilder>,
     ) -> ParquetResult<()> {
         let row_bytes = 1 + value.len();
         if self.page_rows > 0 && self.page_bytes.saturating_add(row_bytes) > self.max_page_size {
@@ -191,7 +190,7 @@ pub fn encode_string(
     last_partition_end: usize,
     primitive_type: &PrimitiveType,
     options: WriteOptions,
-    bloom_set: Option<Arc<Mutex<HashSet<u64>>>>,
+    bloom_set: Option<Arc<Mutex<BloomFilterBuilder>>>,
 ) -> ParquetResult<Vec<Page>> {
     let num_partitions = columns.len();
     let mut bloom_guard = lock_bloom_set(bloom_set.as_ref())?;
@@ -235,7 +234,7 @@ pub fn encode_binary(
     last_partition_end: usize,
     primitive_type: &PrimitiveType,
     options: WriteOptions,
-    bloom_set: Option<Arc<Mutex<HashSet<u64>>>>,
+    bloom_set: Option<Arc<Mutex<BloomFilterBuilder>>>,
 ) -> ParquetResult<Vec<Page>> {
     let num_partitions = columns.len();
     let mut bloom_guard = lock_bloom_set(bloom_set.as_ref())?;
@@ -276,7 +275,7 @@ pub fn encode_varchar(
     last_partition_end: usize,
     primitive_type: &PrimitiveType,
     options: WriteOptions,
-    bloom_set: Option<Arc<Mutex<HashSet<u64>>>>,
+    bloom_set: Option<Arc<Mutex<BloomFilterBuilder>>>,
     check_ascii: bool,
 ) -> ParquetResult<(Vec<Page>, bool)> {
     let num_partitions = columns.len();
@@ -319,7 +318,6 @@ mod tests {
     use parquet2::schema::types::ParquetType;
     use parquet2::write::Version;
     use qdb_core::col_type::{ColumnType, ColumnTypeTag};
-    use std::collections::HashSet;
     use std::sync::{Arc, Mutex};
 
     fn write_options() -> WriteOptions {
@@ -864,7 +862,7 @@ mod tests {
         let (data_buf, offsets) = make_string_aux(&["alpha", "beta", "gamma"]);
         let col = build_string_column(&data_buf, &offsets);
         let pt = primitive_type_for(ColumnTypeTag::String);
-        let bloom = Arc::new(Mutex::new(HashSet::new()));
+        let bloom = Arc::new(Mutex::new(BloomFilterBuilder::new()));
         let _ = encode_string(
             &[col],
             0,
@@ -883,7 +881,7 @@ mod tests {
         let (data_buf, offsets) = make_binary_aux(&[b"abc", b"def", b"ghi", b"jkl"]);
         let col = build_binary_column(&data_buf, &offsets);
         let pt = primitive_type_for(ColumnTypeTag::Binary);
-        let bloom = Arc::new(Mutex::new(HashSet::new()));
+        let bloom = Arc::new(Mutex::new(BloomFilterBuilder::new()));
         let _ = encode_binary(
             &[col],
             0,

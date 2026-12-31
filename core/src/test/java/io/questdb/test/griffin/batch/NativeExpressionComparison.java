@@ -49,15 +49,19 @@ import io.questdb.griffin.batch.expr.NativeProgramWriter;
 import io.questdb.griffin.batch.expr.NativeSymbolTable;
 import io.questdb.griffin.batch.ResultBatch;
 import io.questdb.griffin.batch.kernel.NativeExpressions;
+import io.questdb.griffin.model.QueryModel;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.BoundExpressionRewriter;
 import io.questdb.griffin.plan.logical.ColumnExpression;
 import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.GroupingPlan;
+import io.questdb.griffin.plan.logical.JoinInput;
+import io.questdb.griffin.plan.logical.JoinPlan;
 import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.PlanNodePools;
 import io.questdb.griffin.plan.logical.ProjectPlan;
+import io.questdb.griffin.plan.logical.Subquery;
 import io.questdb.griffin.plan.logical.TreeWalk;
 import io.questdb.std.BinarySequence;
 import io.questdb.std.Decimal128;
@@ -324,6 +328,23 @@ final class NativeExpressionComparison {
             }
         }
         return null;
+    }
+
+    private static boolean hasExpressionSubqueryJoin(LogicalPlan plan) {
+        if (plan instanceof JoinPlan join) {
+            final ObjList<JoinInput> joinInputs = join.getInputs();
+            for (int i = 0, n = joinInputs.size(); i < n; i++) {
+                if (joinInputs.getQuick(i).isExpressionSubquery()) {
+                    return true;
+                }
+            }
+        }
+        for (int i = 0, n = plan.inputCount(); i < n; i++) {
+            if (hasExpressionSubqueryJoin(plan.inputAt(i))) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static String hex(long... words) {
@@ -709,25 +730,29 @@ final class NativeExpressionComparison {
         try {
             // a second execution finds everything the first left
             for (int execution = 0; execution < (isOrdered ? 1 : 2); execution++) {
-                try (RecordCursorFactory factory = context.getCairoEngine().select("SELECT " + columns + " FROM " + source, context);
-                     RecordCursor cursor = factory.getCursor(context)) {
-                    projected.values.open(cursor, context);
-                    projected.values.openState(projected.state);
-                    final ResultBatch batch = ResultBatch.of(cursor);
-                    Assert.assertNotNull(projection, batch);
-                    int row = 0;
-                    try (ResultBatch.StagedRows rows = batch.new StagedRows(factory.getMetadata(), context.getMemoryTracker())) {
-                        while (batch.ensureRows()) {
-                            final int count = batch.remaining();
-                            rows.prepare(count);
-                            evaluate(projected, batch, rows, count, projection, row, expected, rowFailure);
-                            row += count;
-                            batch.skip(count);
-                            rows.committed();
+                try (RecordCursorFactory ownedFactory = projected.sourceFactory == null
+                        ? context.getCairoEngine().select("SELECT " + columns + " FROM " + source, context)
+                        : null) {
+                    final RecordCursorFactory factory = projected.sourceFactory != null ? projected.sourceFactory : ownedFactory;
+                    try (RecordCursor cursor = factory.getCursor(context)) {
+                        projected.values.open(cursor, context);
+                        projected.values.openState(projected.state);
+                        final ResultBatch batch = ResultBatch.of(cursor);
+                        Assert.assertNotNull(projection, batch);
+                        int row = 0;
+                        try (ResultBatch.StagedRows rows = batch.new StagedRows(factory.getMetadata(), context.getMemoryTracker())) {
+                            while (batch.ensureRows()) {
+                                final int count = batch.remaining();
+                                rows.prepare(count);
+                                evaluate(projected, batch, rows, count, projection, row, expected, rowFailure);
+                                row += count;
+                                batch.skip(count);
+                                rows.committed();
+                            }
                         }
-                    }
-                    if (rowFailure == null && expected.size() > 0) {
-                        Assert.assertEquals(projection, expected.getQuick(0).size(), row);
+                        if (rowFailure == null && expected.size() > 0) {
+                            Assert.assertEquals(projection, expected.getQuick(0).size(), row);
+                        }
                     }
                 }
                 projected.release();
@@ -836,6 +861,11 @@ final class NativeExpressionComparison {
                     Assert.assertEquals(sql, ColumnType.nameOf(factory.getMetadata().getColumnType(i)), ColumnType.nameOf(projected.types.getQuick(i)));
                 }
             }
+            if (projected.hasUnmappedInputs) {
+                try (SourceCompiler sourceCompiler = new SourceCompiler()) {
+                    projected.sourceFactory = sourceCompiler.compile(sql, context).getRecordCursorFactory();
+                }
+            }
         } catch (Exception e) {
             if (isFailure(e) && projected.values != null) {
                 // the batch engine rejects a constant that fails the engine as it opens, or each row
@@ -942,6 +972,36 @@ final class NativeExpressionComparison {
     }
 
     /**
+     * Generates the source input plan underneath the lowered projection when the optimiser lifted scalar subqueries
+     * into a join whose columns are not a subset of {@link #columns}.
+     */
+    private class SourceCompiler extends SqlCompilerImpl {
+        private SourceCompiler() {
+            super(context.getCairoEngine());
+        }
+
+        @Override
+        protected RecordCursorFactory generateSelectOneShot(
+                QueryModel queryModel,
+                Subquery subquery,
+                SqlExecutionContext executionContext,
+                boolean generateProgressLogger
+        ) throws SqlException {
+            if (subquery == null) {
+                final LogicalPlan plan = findProjection(getPlanForTesting());
+                if (plan != null) {
+                    LogicalPlan input = plan.inputAt(0);
+                    while (input instanceof ProjectPlan childProject && childProject.isCse()) {
+                        input = childProject.getChild();
+                    }
+                    return generatePlan(input, executionContext);
+                }
+            }
+            return super.generateSelectOneShot(queryModel, subquery, executionContext, generateProgressLogger);
+        }
+    }
+
+    /**
      * The program of a projection, one state of it, and what an execution gives the state.
      */
     private class NativeProjection implements QuietCloseable {
@@ -953,9 +1013,11 @@ final class NativeExpressionComparison {
         private final IntList types = new IntList();
         // for each expression, the result of its BETWEEN, if it has one, that a bound does not change
         private final ObjList<String> unreadBounds = new ObjList<>();
+        private boolean hasUnmappedInputs;
         private boolean isGrouped;
         private boolean isPlanned;
         private long program;
+        private RecordCursorFactory sourceFactory;
         private long state;
         private NativeExecutionValues values;
 
@@ -964,6 +1026,7 @@ final class NativeExpressionComparison {
             NativeExpressions.destroyState(state);
             NativeExpressions.destroyProgram(program);
             Misc.free(values);
+            Misc.free(sourceFactory);
             Misc.freeObjList(dictionaries);
         }
 
@@ -977,10 +1040,20 @@ final class NativeExpressionComparison {
                 sourceInput = childProject.getChild();
             }
             final OutputSchema input = sourceInput.getOutput();
+            hasUnmappedInputs = hasExpressionSubqueryJoin(sourceInput);
             for (int i = 0, n = input.getColumnCount(); i < n; i++) {
-                inputs.add(columns.indexOf(input.getColumnName(i).toString()));
+                final int columnIndex = columns.indexOf(input.getColumnName(i).toString());
+                if (columnIndex < 0) {
+                    hasUnmappedInputs = true;
+                }
+                inputs.add(columnIndex);
                 inputTypes.add(input.getColumnType(i));
                 dictionaries.add(new NativeDictionary());
+            }
+            if (hasUnmappedInputs) {
+                for (int i = 0, n = inputs.size(); i < n; i++) {
+                    inputs.setQuick(i, i);
+                }
             }
             final PlanNodePools pools = childProjects.size() > 0
                     ? new PlanNodePools(context.getCairoEngine().getConfiguration())

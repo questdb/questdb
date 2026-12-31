@@ -39,6 +39,7 @@ import io.questdb.griffin.engine.functions.bool.GuardedFilterFunctionFactory;
 import io.questdb.std.BitSet;
 import io.questdb.std.IntIntHashMap;
 import io.questdb.std.IntList;
+import io.questdb.std.IntObjHashMap;
 import io.questdb.std.Mutable;
 import io.questdb.std.ObjList;
 import io.questdb.std.ObjectPool;
@@ -146,6 +147,7 @@ public final class BoundExpressionRewriter implements Mutable {
     private final IntList substitutedColumnId = new IntList(1);
     private final ObjList<BoundExpression> substitutedValue = new ObjList<>(1);
     private final ObjectPool<TypeExpression> types;
+    private final IntObjHashMap<Subquery> valueSubqueriesByColumnId = new IntObjHashMap<>();
     private final ExpressionVisitor foldedSubqueryCollector = this::collectFoldedSubquery;
     // the conjuncts other than the one removeConjunct() drops
     private final ConjunctTest otherConjuncts = this::isOtherConjunct;
@@ -222,6 +224,7 @@ public final class BoundExpressionRewriter implements Mutable {
         replacementNodes.clear();
         substitutedColumnId.clear();
         substitutedValue.clear();
+        valueSubqueriesByColumnId.clear();
         foldedSubqueryTarget = null;
         guardedFilterProbe.clear();
         hasOuterColumnMapped = false;
@@ -622,6 +625,10 @@ public final class BoundExpressionRewriter implements Mutable {
         return isDeepened(expression, substituted) ? null : substituted;
     }
 
+    public void recordValueSubqueryColumn(int columnId, Subquery subquery) {
+        valueSubqueriesByColumnId.put(columnId, subquery);
+    }
+
     public boolean isPreservingViewSubqueries() {
         return isPreservingViewSubqueries;
     }
@@ -996,8 +1003,15 @@ public final class BoundExpressionRewriter implements Mutable {
     }
 
     private TreeWalk collectFoldedSubquery(BoundExpression expression) {
-        if (isPreservingViewSubqueries && expression instanceof CursorExpression cursor) {
-            foldedSubqueryTarget.addFoldedSubquery(cursor.getSubquery());
+        if (isPreservingViewSubqueries) {
+            if (expression instanceof CursorExpression cursor) {
+                foldedSubqueryTarget.addFoldedSubquery(cursor.getSubquery());
+            } else if (valueSubqueriesByColumnId.size() > 0 && expression instanceof ColumnExpression column) {
+                final Subquery subquery = valueSubqueriesByColumnId.get(column.getColumnId());
+                if (subquery != null) {
+                    foldedSubqueryTarget.addFoldedSubquery(subquery);
+                }
+            }
         }
         foldedSubqueryTarget.copyFoldedSubqueriesFrom(expression);
         return TreeWalk.CONTINUE;
@@ -1211,6 +1225,12 @@ public final class BoundExpressionRewriter implements Mutable {
             return false;
         }
         if (expression.hasFoldedSubqueries() || isPreservingViewSubqueries && LogicalPlans.hasSubquery(expression)) {
+            return true;
+        }
+        if (isPreservingViewSubqueries
+                && valueSubqueriesByColumnId.size() > 0
+                && expression instanceof ColumnExpression column
+                && valueSubqueriesByColumnId.get(column.getColumnId()) != null) {
             return true;
         }
         if (expression instanceof FunctionExpression call) {

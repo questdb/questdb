@@ -112,6 +112,7 @@ final class AggregateInputOrder {
         switch (plan) {
             case SortPlan sort -> {
                 if (sort.isSharedProducer() || sort.isMaterialized() || sort.isMarkoutHorizon()
+                        || OrderPlanning.isMarkoutHorizonSort(sort)
                         || LogicalPlans.skipProjects(sort.getChild()) instanceof WindowPlan) {
                     return plan;
                 }

@@ -414,6 +414,41 @@ final class WindowFrame {
     }
 
     /**
+     * Maximum number of rows this frame can hold for any row of any partition, or {@link Long#MAX_VALUE} when
+     * unbounded or not row-count bounded (e.g. RANGE or GROUPS frames where arbitrarily many peers can fall in the
+     * frame).
+     */
+    long maxRowCount() {
+        if (isEmpty()) {
+            return 0;
+        }
+        if (frameMode != NativeWindow.FRAME_MODE_ROWS
+                || loKind == NativeWindow.BOUND_UNBOUNDED_PRECEDING
+                || hiKind == NativeWindow.BOUND_UNBOUNDED_FOLLOWING) {
+            return Long.MAX_VALUE;
+        }
+        final long loBefore = loKind == NativeWindow.BOUND_PRECEDING ? loL0 : 0;
+        final long loAfter = loKind == NativeWindow.BOUND_FOLLOWING ? loL0 : 0;
+        final long hiBefore = hiKind == NativeWindow.BOUND_PRECEDING ? hiL0 : 0;
+        final long hiAfter = hiKind == NativeWindow.BOUND_FOLLOWING ? hiL0 : 0;
+        if (loBefore < 0 || loAfter < 0 || hiBefore < 0 || hiAfter < 0) {
+            return Long.MAX_VALUE;
+        }
+        final long beforePart = loBefore - hiBefore;
+        final long afterPart = hiAfter - loAfter;
+        if (beforePart < 0 || afterPart < 0 || beforePart >= Long.MAX_VALUE - afterPart) {
+            return Long.MAX_VALUE;
+        }
+        long count = beforePart + afterPart + 1;
+        if ((exclusion == NativeWindow.EXCLUSION_CURRENT_ROW || exclusion == NativeWindow.EXCLUSION_GROUP)
+                && (loKind != NativeWindow.BOUND_FOLLOWING || loL0 == 0)
+                && (hiKind != NativeWindow.BOUND_PRECEDING || hiL0 == 0)) {
+            count--;
+        }
+        return count;
+    }
+
+    /**
      * Whether this frame holds every row of the partition with no exclusion.
      */
     boolean isUnexcludedWhole() {

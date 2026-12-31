@@ -317,12 +317,29 @@ public class ParquetFrameBuffers implements QuietCloseable {
             @Nullable ParquetDecodeProgress progress,
             boolean allowBorrowedData
     ) {
+        decodePacked(rowGroup, rowLo, rowHi, sortedRowsAddr, sortedRowCount, isCopyingVarchars, progress, allowBorrowedData, null);
+    }
+
+    public void decodePacked(
+            int rowGroup,
+            int rowLo,
+            int rowHi,
+            long sortedRowsAddr,
+            long sortedRowCount,
+            boolean isCopyingVarchars,
+            @Nullable ParquetDecodeProgress progress,
+            boolean allowBorrowedData,
+            @Nullable MmapPrefetchCoordinator prefetchCoordinator
+    ) {
         // This buffer is being repurposed for a new frame; drop the prior frame's pins.
         releaseDecodeResources();
         clearAddresses();
         final DirectIntList parquetColumns = resolver.getParquetColumns();
         if (parquetColumns.size() > 0) {
             final ParquetDecoder decoder = resolver.getActiveDecoder();
+            if (prefetchCoordinator != null && decoder.isMmapBacked()) {
+                prefetchCoordinator.prefetchForSparseDecode(decoder, parquetColumns, rowGroup);
+            }
             final DirectLongList auxOnlyWords = resolver.getAuxOnlyColumnWords();
             final DirectLongList dictWords = resolver.getDictColumnWords();
             if (auxOnlyWords != null) {
@@ -381,11 +398,27 @@ public class ParquetFrameBuffers implements QuietCloseable {
             boolean fillWithNulls,
             boolean allowBorrowedData
     ) {
+        decodeRemainingColumns(filterColumnIndexes, rowGroup, rowLo, rowHi, filteredRows, fillWithNulls, allowBorrowedData, null);
+    }
+
+    public void decodeRemainingColumns(
+            IntHashSet filterColumnIndexes,
+            int rowGroup,
+            int rowLo,
+            int rowHi,
+            DirectLongList filteredRows,
+            boolean fillWithNulls,
+            boolean allowBorrowedData,
+            @Nullable MmapPrefetchCoordinator prefetchCoordinator
+    ) {
         final DirectIntList parquetColumns = resolver.getParquetColumns();
         if (parquetColumns.size() == 0) {
             return;
         }
         final ParquetDecoder decoder = resolver.getActiveDecoder();
+        if (prefetchCoordinator != null && decoder.isMmapBacked()) {
+            prefetchCoordinator.prefetchForSparseDecode(decoder, parquetColumns, rowGroup);
+        }
         final int columnOffset = slotCount;
         final DirectLongList auxOnlyWords = resolver.getAuxOnlyColumnWords();
         final DirectLongList dictWords = resolver.getDictColumnWords();

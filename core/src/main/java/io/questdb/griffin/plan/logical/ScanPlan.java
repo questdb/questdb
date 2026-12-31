@@ -54,6 +54,7 @@ public final class ScanPlan extends LeafPlan {
     public static final int HINT_NO_SYMBOL_PATTERN_INDEX = 8;
     public static final int HINT_PRE_TOUCH = 16;
     private static final int NO_ORIGIN = Integer.MIN_VALUE;
+    private static final int PRUNED_TIMESTAMP_ORIGIN = Integer.MIN_VALUE + 1;
     private final IntList authorizedColumnIndexes = new IntList();
     private final LongList authorizedColumns = new LongList();
     private final IntList authorizedOrigins = new IntList();
@@ -229,7 +230,11 @@ public final class ScanPlan extends LeafPlan {
         }
         for (int i = 0, n = authorizedColumns.size(); i < n; i++) {
             final int origin = authorizedOrigins.getQuick((int) authorizedColumns.getQuick(i));
-            sink.add(origin < 0 ? getOutput().getColumnName(-origin - 1) : referencedColumnNames.getQuick(origin));
+            if (origin == PRUNED_TIMESTAMP_ORIGIN) {
+                sink.add(nativeTimestampColumnName);
+            } else {
+                sink.add(origin < 0 ? getOutput().getColumnName(-origin - 1) : referencedColumnNames.getQuick(origin));
+            }
         }
     }
 
@@ -1116,6 +1121,8 @@ public final class ScanPlan extends LeafPlan {
         visitor.fact("metadataVersion", metadataVersion);
         visitor.fact("minRowCount", minRowCount);
         visitor.columnId("nativeTimestampColumnId", nativeTimestampColumnId);
+        visitor.fact("nativeTimestampColumnName", nativeTimestampColumnName);
+        visitor.fact("nativeTimestampSourceIndex", nativeTimestampSourceIndex);
         visitor.fact("nativeTimestampType", nativeTimestampType);
         visitor.fact("nativeTimestampUpperBound", nativeTimestampUpperBound);
         visitor.fact("qbName", qbName);
@@ -1170,6 +1177,9 @@ public final class ScanPlan extends LeafPlan {
         for (int i = 0, n = sourceColumnIndexes.size(); i < n; i++) {
             columnCount = Math.max(columnCount, sourceColumnIndexes.getQuick(i) + 1);
         }
+        if (nativeTimestampColumnName != null && nativeTimestampSourceIndex >= 0) {
+            columnCount = Math.max(columnCount, nativeTimestampSourceIndex + 1);
+        }
         authorizedOrigins.setAll(columnCount, NO_ORIGIN);
         for (int i = 0, n = referencedColumnIndexes.size(); i < n; i++) {
             final int columnIndex = referencedColumnIndexes.getQuick(i);
@@ -1183,6 +1193,10 @@ public final class ScanPlan extends LeafPlan {
             if (authorizedOrigins.getQuick(columnIndex) < 0) {
                 authorizedOrigins.setQuick(columnIndex, -i - 1);
             }
+        }
+        if (nativeTimestampColumnName != null && nativeTimestampSourceIndex >= 0
+                && authorizedOrigins.getQuick(nativeTimestampSourceIndex) == NO_ORIGIN) {
+            authorizedOrigins.setQuick(nativeTimestampSourceIndex, PRUNED_TIMESTAMP_ORIGIN);
         }
         authorizedColumns.clear();
         for (int columnIndex = 0; columnIndex < columnCount; columnIndex++) {

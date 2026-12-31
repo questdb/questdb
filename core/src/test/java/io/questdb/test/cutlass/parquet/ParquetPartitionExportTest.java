@@ -49,6 +49,7 @@ import io.questdb.cutlass.text.CopyExportContext;
 import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.engine.functions.table.ParquetFooterCache;
 import io.questdb.griffin.engine.table.VirtualRecordCursorFactory;
 import io.questdb.griffin.engine.table.parquet.ParquetDecoder;
 import io.questdb.griffin.engine.table.parquet.ParquetPartitionDecoder;
@@ -2401,13 +2402,12 @@ public class ParquetPartitionExportTest extends AbstractCairoTest {
     // removes its temp directory, then exports it again to fileName_after. The query reads the file
     // fileName_source through read_parquet(), which the helper writes from a table of 3000 rows in row groups
     // of 1000 rows. The export writes row groups of 5000 rows, so it writes its file once it has read all
-    // three row groups. That first write to its temp file makes the next munmap of a read_parquet() file
-    // throw, as MmapCache reports a failed munmap, and leave the file mapped: the munmap of the export's
-    // source cursor, which the export closes once it has written its file. The read_parquet() factory closes
-    // the cursor again when it closes, and unmaps the file. With isWriteFailing, that first write fails too. A
-    // table with Parquet partitions fails to close only when its reader fails to return to the pool, which
-    // leaves the reader busy (https://github.com/questdb/questdb/issues/8627): read_parquet() takes the export
-    // through the same cleanup.
+    // three row groups. That first write to its temp file arms a one-shot failure on the next release of the
+    // read_parquet() cursor's cached resources, leaving them unreleased when the export closes its source cursor
+    // after writing its file. The read_parquet() factory closes the cursor again when it closes, and frees them.
+    // With isWriteFailing, that first write fails too. A table with Parquet partitions fails to close only when
+    // its reader fails to return to the pool, which leaves the reader busy
+    // (https://github.com/questdb/questdb/issues/8627): read_parquet() takes the export through the same cleanup.
     private void assertExportFailsWhenSourceCloseFails(
             String fileName,
             String query,
@@ -2417,19 +2417,10 @@ public class ParquetPartitionExportTest extends AbstractCairoTest {
     ) throws Exception {
         final AtomicLong exportFd = new AtomicLong(-1);
         final AtomicBoolean isWriteArmed = new AtomicBoolean();
-        final AtomicBoolean isMunmapFailing = new AtomicBoolean();
-        final AtomicBoolean hasMunmapFailed = new AtomicBoolean();
+        final AtomicBoolean isCloseFailing = new AtomicBoolean();
+        final AtomicBoolean hasCloseFailed = new AtomicBoolean();
         final AtomicReference<File> failedExportTempDir = new AtomicReference<>();
         final FilesFacade ff = new TestFilesFacadeImpl() {
-            @Override
-            public void munmap(long address, long size, int memoryTag) {
-                if (memoryTag == MemoryTag.MMAP_PARQUET_PARTITION_DECODER && isMunmapFailing.compareAndSet(true, false)) {
-                    hasMunmapFailed.set(true);
-                    throw CairoException.critical(0).put("munmap failed [injected]");
-                }
-                super.munmap(address, size, memoryTag);
-            }
-
             @Override
             public long openRW(LPSZ name, int opts) {
                 final long fd = super.openRW(name, opts);
@@ -2445,7 +2436,7 @@ public class ParquetPartitionExportTest extends AbstractCairoTest {
             @Override
             public long write(long fd, long address, long len, long offset) {
                 if (fd == exportFd.get() && isWriteArmed.compareAndSet(true, false)) {
-                    isMunmapFailing.set(true);
+                    isCloseFailing.set(true);
                     if (isWriteFailing) {
                         return -1;
                     }
@@ -2453,52 +2444,62 @@ public class ParquetPartitionExportTest extends AbstractCairoTest {
                 return super.write(fd, address, len, offset);
             }
         };
-        assertMemoryLeak(ff, () -> {
-            execute("""
-                    CREATE TABLE src AS (
-                        SELECT x::INT i, x / 2.0 db, ('v' || x)::VARCHAR vc, timestamp_sequence('2024-01-01', 1_000_000) ts
-                        FROM long_sequence(3_000)
-                    ) TIMESTAMP(ts) PARTITION BY DAY""");
-            final PerQueryMemoryTrackerProvider trackerProvider = (PerQueryMemoryTrackerProvider) engine.getMemoryTrackerProvider();
-            try (CopyExportRequestJob job = new CopyExportRequestJob(engine)) {
-                runCopy(job, "SELECT * FROM src", DIRECT_PAGE_FRAME, fileName + "_source", " ROW_GROUP_SIZE 1000");
-                assertExportFinished(engine, sqlExecutionContext);
-
-                assertExportMode(engine, sqlExecutionContext, query, expectedMode);
-                final LongList usedAtRelease = new LongList();
-                final long allocationCount = HybridColumnMaterializer.getDecodeBufferAllocationCountForTesting();
-                trackerProvider.setReleaseListener(tracker -> usedAtRelease.add(tracker.getUsed()));
-                try {
-                    isWriteArmed.set(true);
-                    runCopy(engine, sqlExecutionContext, job, query, fileName, " ROW_GROUP_SIZE 5000");
-                } finally {
-                    trackerProvider.setReleaseListener(null);
-                }
-                Assert.assertEquals(expectedDecodeBufferCount, HybridColumnMaterializer.getDecodeBufferAllocationCountForTesting() - allocationCount);
-                Assert.assertTrue("the source cursor must fail to close", hasMunmapFailed.get());
-                // The export's memory tracker goes back to its pool holding no memory.
-                Assert.assertEquals("[0]", usedAtRelease.toString());
-                // The next query takes that tracker.
-                assertQuery("SELECT status, message FROM \"sys.copy_export_log\" LIMIT -1")
-                        .noLeakCheck()
-                        .expectSize()
-                        .returns("status\tmessage\nfailed\tmunmap failed [injected]\n");
-                Assert.assertFalse(exportFileExists(fileName));
-                // The failed export removes the temp directory that held its file.
-                final File exportTempDir = failedExportTempDir.get();
-                Assert.assertNotNull("the export must open its temp file", exportTempDir);
-                Assert.assertFalse("the failed export must remove " + exportTempDir, exportTempDir.exists());
-
-                // The same job exports the query again.
-                final long allocationCountAfter = HybridColumnMaterializer.getDecodeBufferAllocationCountForTesting();
-                runCopy(job, query, expectedMode, fileName + "_after", " ROW_GROUP_SIZE 5000");
-                assertExportFinished(engine, sqlExecutionContext);
-                Assert.assertEquals(expectedDecodeBufferCount, HybridColumnMaterializer.getDecodeBufferAllocationCountForTesting() - allocationCountAfter);
-            }
-            try (SqlCompiler compiler = engine.getSqlCompiler()) {
-                TestUtils.assertEqualsExactOrder(compiler, sqlExecutionContext, query, readParquet(fileName + "_after"));
+        ParquetFooterCache.setFreeHookForTesting(() -> {
+            if (isCloseFailing.compareAndSet(true, false)) {
+                hasCloseFailed.set(true);
+                throw CairoException.critical(0).put("source close failed [injected]");
             }
         });
+        try {
+            assertMemoryLeak(ff, () -> {
+                execute("""
+                        CREATE TABLE src AS (
+                            SELECT x::INT i, x / 2.0 db, ('v' || x)::VARCHAR vc, timestamp_sequence('2024-01-01', 1_000_000) ts
+                            FROM long_sequence(3_000)
+                        ) TIMESTAMP(ts) PARTITION BY DAY""");
+                final PerQueryMemoryTrackerProvider trackerProvider = (PerQueryMemoryTrackerProvider) engine.getMemoryTrackerProvider();
+                try (CopyExportRequestJob job = new CopyExportRequestJob(engine)) {
+                    runCopy(job, "SELECT * FROM src", DIRECT_PAGE_FRAME, fileName + "_source", " ROW_GROUP_SIZE 1000");
+                    assertExportFinished(engine, sqlExecutionContext);
+
+                    assertExportMode(engine, sqlExecutionContext, query, expectedMode);
+                    final LongList usedAtRelease = new LongList();
+                    final long allocationCount = HybridColumnMaterializer.getDecodeBufferAllocationCountForTesting();
+                    trackerProvider.setReleaseListener(tracker -> usedAtRelease.add(tracker.getUsed()));
+                    try {
+                        isWriteArmed.set(true);
+                        runCopy(engine, sqlExecutionContext, job, query, fileName, " ROW_GROUP_SIZE 5000");
+                    } finally {
+                        trackerProvider.setReleaseListener(null);
+                    }
+                    Assert.assertEquals(expectedDecodeBufferCount, HybridColumnMaterializer.getDecodeBufferAllocationCountForTesting() - allocationCount);
+                    Assert.assertTrue("the source cursor must fail to close", hasCloseFailed.get());
+                    // The export's memory tracker goes back to its pool holding no memory.
+                    Assert.assertEquals("[0]", usedAtRelease.toString());
+                    // The next query takes that tracker.
+                    assertQuery("SELECT status, message FROM \"sys.copy_export_log\" LIMIT -1")
+                            .noLeakCheck()
+                            .expectSize()
+                            .returns("status\tmessage\nfailed\tsource close failed [injected]\n");
+                    Assert.assertFalse(exportFileExists(fileName));
+                    // The failed export removes the temp directory that held its file.
+                    final File exportTempDir = failedExportTempDir.get();
+                    Assert.assertNotNull("the export must open its temp file", exportTempDir);
+                    Assert.assertFalse("the failed export must remove " + exportTempDir, exportTempDir.exists());
+
+                    // The same job exports the query again.
+                    final long allocationCountAfter = HybridColumnMaterializer.getDecodeBufferAllocationCountForTesting();
+                    runCopy(job, query, expectedMode, fileName + "_after", " ROW_GROUP_SIZE 5000");
+                    assertExportFinished(engine, sqlExecutionContext);
+                    Assert.assertEquals(expectedDecodeBufferCount, HybridColumnMaterializer.getDecodeBufferAllocationCountForTesting() - allocationCountAfter);
+                }
+                try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                    TestUtils.assertEqualsExactOrder(compiler, sqlExecutionContext, query, readParquet(fileName + "_after"));
+                }
+            });
+        } finally {
+            ParquetFooterCache.setFreeHookForTesting(null);
+        }
     }
 
     private void assertExportFinished(CairoEngine engine, SqlExecutionContext sqlExecutionContext) throws Exception {

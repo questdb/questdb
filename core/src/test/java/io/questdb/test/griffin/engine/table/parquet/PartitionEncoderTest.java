@@ -589,11 +589,12 @@ public class PartitionEncoderTest extends AbstractCairoTest {
                         true,
                         false,
                         100,
+                        0,
                         1024 * 1024,
                         ParquetVersion.PARQUET_VERSION_V1,
                         0,
                         0,
-                        0,
+                        0.0,
                         0.0,
                         false
                 );

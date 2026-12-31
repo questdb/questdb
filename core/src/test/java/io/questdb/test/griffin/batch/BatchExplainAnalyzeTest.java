@@ -39,10 +39,8 @@ import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.mp.WorkerPoolMode;
 import io.questdb.std.FlyweightMessageContainer;
 import io.questdb.std.ObjList;
-import io.questdb.std.QuietCloseable;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
-import io.questdb.test.cairo.TestExecutionMode;
 import io.questdb.test.mp.TestWorkerPool;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
@@ -54,8 +52,7 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * EXPLAIN ANALYZE runs the query and shows the rows each operation put out and the time the threads worked for it. The
- * rows an operation should put out come from a query that counts them on the legacy engine.
+ * EXPLAIN ANALYZE runs the query and shows the rows each operation put out and the time the threads worked for it.
  */
 public class BatchExplainAnalyzeTest extends AbstractCairoTest {
     // the operations that a plan of several threads adds to that of one thread
@@ -64,228 +61,228 @@ public class BatchExplainAnalyzeTest extends AbstractCairoTest {
     private static final Pattern SUMMARY = Pattern.compile(
             "\nCPU Time: ([\\d,]+\\.\\d{1,2}) (us|ms|s), Wall Time: ([\\d,]+\\.\\d{1,2}) (us|ms|s)(?:, Peak Mem: ([\\d,]+(?:\\.\\d)? (?:B|KiB|MiB|GiB|TiB|PiB|EiB)))?\n"
     );
-    private static final String T_GROUPS = "SELECT k FROM t GROUP BY k";
-    // each query with the operations of its plan, and for each a query that has its rows, or null for one that the
-    // operation over it reads other than through batches
+    // each query with the operations of its plan and the exact row count each operation emits over t (20_000 rows,
+    // k = x % 10, s = 's' || x % 7, ts = x * 1s), d (8 rows, k = n = 1..8, ts = x * 1900s) and empty e, or null for
+    // an operation the one above reads other than through batches
     private static final String[][] STEPS = {
             {"SELECT k, x FROM t WHERE x > 5_000",
-                    "Table Scan", "t WHERE x > 5_000"},
+                    "Table Scan", "15000"},
             {"SELECT x + 1 y FROM t WHERE k = 3",
-                    "Projection", "t WHERE k = 3",
-                    "Table Scan", "t WHERE k = 3"},
+                    "Projection", "2000",
+                    "Table Scan", "2000"},
             {"SELECT * FROM t WHERE ts IN '1970-01-01T02'",
-                    "Interval Scan", "t WHERE ts IN '1970-01-01T02'"},
+                    "Interval Scan", "3600"},
             // joins
             {"SELECT t.x, d.n FROM t JOIN d ON t.k = d.k WHERE t.x > 100",
-                    "Projection", "t JOIN d ON t.k = d.k WHERE t.x > 100",
-                    "Hash Join", "t JOIN d ON t.k = d.k WHERE t.x > 100",
-                    "Table Scan", "t WHERE x > 100",
-                    "Hash Build", "d",
-                    "Table Scan", "d"},
+                    "Projection", "15920",
+                    "Hash Join", "15920",
+                    "Table Scan", "19900",
+                    "Hash Build", "8",
+                    "Table Scan", "8"},
             {"SELECT count() FROM t JOIN d ON t.k = d.k",
-                    "Group By", "ONE",
-                    "Hash Join", "t JOIN d ON t.k = d.k",
-                    "Table Scan", "t",
-                    "Hash Build", "d",
-                    "Table Scan", "d"},
+                    "Group By", "1",
+                    "Hash Join", "16000",
+                    "Table Scan", "20000",
+                    "Hash Build", "8",
+                    "Table Scan", "8"},
             {"SELECT t.x, d.n FROM t LEFT JOIN d ON t.k = d.k AND d.n > 3",
-                    "Projection", "t LEFT JOIN d ON t.k = d.k AND d.n > 3",
-                    "Hash Left Join", "t LEFT JOIN d ON t.k = d.k AND d.n > 3",
-                    "Table Scan", "t",
-                    "Hash Build", "d WHERE n > 3",
-                    "Table Scan", "d WHERE n > 3"},
+                    "Projection", "20000",
+                    "Hash Left Join", "20000",
+                    "Table Scan", "20000",
+                    "Hash Build", "5",
+                    "Table Scan", "5"},
             {"SELECT t.x, d.n FROM (SELECT * FROM t WHERE k > 4) t RIGHT JOIN d ON t.k = d.k",
-                    "Projection", "(SELECT * FROM t WHERE k > 4) t RIGHT JOIN d ON t.k = d.k",
-                    "Hash Right Join", "(SELECT * FROM t WHERE k > 4) t RIGHT JOIN d ON t.k = d.k",
-                    "Table Scan", "t WHERE k > 4",
-                    "Hash Build", "d",
-                    "Table Scan", "d"},
+                    "Projection", "8004",
+                    "Hash Right Join", "8004",
+                    "Table Scan", "10000",
+                    "Hash Build", "8",
+                    "Table Scan", "8"},
             {"SELECT t.x, d.n FROM (SELECT * FROM t WHERE k > 4) t FULL JOIN d ON t.k = d.k",
-                    "Projection", "(SELECT * FROM t WHERE k > 4) t FULL JOIN d ON t.k = d.k",
-                    "Hash Full Join", "(SELECT * FROM t WHERE k > 4) t FULL JOIN d ON t.k = d.k",
-                    "Table Scan", "t WHERE k > 4",
-                    "Hash Build", "d",
-                    "Table Scan", "d"},
+                    "Projection", "10004",
+                    "Hash Full Join", "10004",
+                    "Table Scan", "10000",
+                    "Hash Build", "8",
+                    "Table Scan", "8"},
             // the join hands its rows to no one: it counts them, the rows nothing matched included
             {"SELECT count() FROM (SELECT * FROM t WHERE k > 4) t FULL JOIN d ON t.k = d.k",
-                    "Group By", "ONE",
-                    "Hash Full Join", "(SELECT * FROM t WHERE k > 4) t FULL JOIN d ON t.k = d.k",
-                    "Table Scan", "t WHERE k > 4",
-                    "Hash Build", "d",
-                    "Table Scan", "d"},
+                    "Group By", "1",
+                    "Hash Full Join", "10004",
+                    "Table Scan", "10000",
+                    "Hash Build", "8",
+                    "Table Scan", "8"},
             {"SELECT x FROM t WHERE EXISTS (SELECT 1 FROM d WHERE d.k = t.k AND d.n > 5)",
-                    "Projection", "t WHERE k IN (6, 7, 8)",
-                    "Hash Semi Join", "t WHERE k IN (6, 7, 8)",
-                    "Table Scan", "t",
-                    "Hash Build", "d WHERE n > 5",
-                    "Projection", "d WHERE n > 5",
-                    "Table Scan", "d WHERE n > 5"},
+                    "Projection", "6000",
+                    "Hash Semi Join", "6000",
+                    "Table Scan", "20000",
+                    "Hash Build", "3",
+                    "Projection", "3",
+                    "Table Scan", "3"},
             {"SELECT x FROM t WHERE NOT EXISTS (SELECT 1 FROM d WHERE d.k = t.k)",
-                    "Projection", "t WHERE k IN (0, 9)",
-                    "Hash Anti Join", "t WHERE k IN (0, 9)",
-                    "Table Scan", "t",
-                    "Hash Build", "d",
-                    "Projection", "d",
-                    "Table Scan", "d"},
+                    "Projection", "4000",
+                    "Hash Anti Join", "4000",
+                    "Table Scan", "20000",
+                    "Hash Build", "8",
+                    "Projection", "8",
+                    "Table Scan", "8"},
             // a join without a key chooses the input it builds as it executes
             {"SELECT count() FROM t JOIN d ON t.x > d.n",
-                    "Group By", "ONE",
-                    "Filter", "t JOIN d ON t.x > d.n",
-                    "Cross Join", "t CROSS JOIN d",
-                    "Table Scan", "t",
-                    "Table Scan", "d"},
+                    "Group By", "1",
+                    "Filter", "159964",
+                    "Cross Join", "160000",
+                    "Table Scan", "20000",
+                    "Table Scan", "8"},
             // the filter of an input of the join runs in its scan
             {"SELECT count(), sum(t.x + d.n) FROM t CROSS JOIN d WHERE d.n > 6",
-                    "Group By", "ONE",
-                    "Cross Join", "t CROSS JOIN d WHERE d.n > 6",
-                    "Table Scan", "t",
-                    "Table Scan", "d WHERE n > 6"},
+                    "Group By", "1",
+                    "Cross Join", "40000",
+                    "Table Scan", "20000",
+                    "Table Scan", "2"},
             {"SELECT t.x, d1.n, d2.n FROM t JOIN d d1 ON t.k = d1.k JOIN d d2 ON d1.k = d2.k",
-                    "Projection", "t JOIN d d1 ON t.k = d1.k JOIN d d2 ON d1.k = d2.k",
-                    "Hash Join", "t JOIN d d1 ON t.k = d1.k JOIN d d2 ON d1.k = d2.k",
-                    "Hash Join", "t JOIN d d1 ON t.k = d1.k",
-                    "Table Scan", "t",
-                    "Hash Build", "d",
-                    "Table Scan", "d",
-                    "Hash Build", "d",
-                    "Table Scan", "d"},
+                    "Projection", "16000",
+                    "Hash Join", "16000",
+                    "Hash Join", "16000",
+                    "Table Scan", "20000",
+                    "Hash Build", "8",
+                    "Table Scan", "8",
+                    "Hash Build", "8",
+                    "Table Scan", "8"},
             // one thread reads the probing side of a join of several
             {"SELECT a.x, d.n FROM (SELECT k, x FROM t LIMIT 10_000) a JOIN d ON a.k = d.k",
-                    "Projection", "(SELECT k, x FROM t LIMIT 10_000) a JOIN d ON a.k = d.k",
-                    "Hash Join", "(SELECT k, x FROM t LIMIT 10_000) a JOIN d ON a.k = d.k",
-                    "Limit", "t WHERE x <= 10_000",
-                    "Table Scan", "t WHERE x <= 10_000",
-                    "Hash Build", "d",
-                    "Table Scan", "d"},
+                    "Projection", "8000",
+                    "Hash Join", "8000",
+                    "Limit", "10000",
+                    "Table Scan", "10000",
+                    "Hash Build", "8",
+                    "Table Scan", "8"},
             {"SELECT t.x, d.n FROM t ASOF JOIN d",
-                    "Projection", "t",
-                    "Asof Join Frame Lookup", "t",
-                    "Table Scan", "t",
+                    "Projection", "20000",
+                    "Asof Join Frame Lookup", "20000",
+                    "Table Scan", "20000",
                     "Table Scan", null},
             {"SELECT * FROM t LT JOIN d",
-                    "Projection", "t",
-                    "Lt Join Frame Lookup", "t",
-                    "Table Scan", "t",
+                    "Projection", "20000",
+                    "Lt Join Frame Lookup", "20000",
+                    "Table Scan", "20000",
                     "Table Scan", null},
             {"SELECT * FROM t SPLICE JOIN d",
-                    "Projection", "t SPLICE JOIN d",
-                    "Splice Join", "t SPLICE JOIN d",
-                    "Table Scan", "t",
-                    "Table Scan", "d"},
+                    "Projection", "20000",
+                    "Splice Join", "20000",
+                    "Table Scan", "20000",
+                    "Table Scan", "8"},
             {"SELECT t.x, sum(d.n) s FROM t WINDOW JOIN d ON (k) RANGE BETWEEN 1 hour PRECEDING AND 1 hour FOLLOWING",
-                    "Projection", "t",
-                    "Window Join", "t",
-                    "Table Scan", "t",
+                    "Projection", "20000",
+                    "Window Join", "20000",
+                    "Table Scan", "20000",
                     "Table Scan", null},
             // one thread reads the other table through batches, several look its rows up
             {"SELECT t.x, h.offset, d.n FROM t HORIZON JOIN d ON (k) LIST (0s, 1s) AS h",
-                    "Projection", "t CROSS JOIN long_sequence(2)",
-                    "Horizon Join", "t CROSS JOIN long_sequence(2)",
-                    "Table Scan", "t",
+                    "Projection", "40000",
+                    "Horizon Join", "40000",
+                    "Table Scan", "20000",
                     "Table Scan", null},
             // aggregates
             {"SELECT k, s, count() FROM t GROUP BY ROLLUP(k, s)",
-                    "Group By", "SELECT k, s, count() FROM t GROUP BY ROLLUP(k, s)",
-                    "Table Scan", "t"},
+                    "Group By", "81",
+                    "Table Scan", "20000"},
             {"SELECT k, sum(x) FROM t GROUP BY k",
-                    "Group By", T_GROUPS,
-                    "Table Scan", "t"},
+                    "Group By", "10",
+                    "Table Scan", "20000"},
             {"SELECT s, first(x), count_distinct(x) FROM t GROUP BY s",
-                    "Group By", "SELECT DISTINCT s FROM t",
-                    "Table Scan", "t"},
+                    "Group By", "7",
+                    "Table Scan", "20000"},
             {"SELECT s, count() FROM (SELECT k, sum(x) % 3 s FROM t GROUP BY k) GROUP BY s",
-                    "Group By", "SELECT DISTINCT s FROM (SELECT k, sum(x) % 3 s FROM t GROUP BY k)",
-                    "Projection", T_GROUPS,
-                    "Group By", T_GROUPS,
-                    "Table Scan", "t"},
+                    "Group By", "3",
+                    "Projection", "10",
+                    "Group By", "10",
+                    "Table Scan", "20000"},
             {"SELECT k, sum(x) FROM t GROUP BY k HAVING sum(x) > 20_002_000",
-                    "Filter", "(SELECT k, sum(x) v FROM t GROUP BY k) WHERE v > 20_002_000",
-                    "Group By", T_GROUPS,
-                    "Table Scan", "t"},
+                    "Filter", "4",
+                    "Group By", "10",
+                    "Table Scan", "20000"},
             {"SELECT DISTINCT k FROM t WHERE k < 7",
-                    "Group By", "SELECT DISTINCT k FROM t WHERE k < 7",
-                    "Table Scan", "t WHERE k < 7"},
+                    "Group By", "7",
+                    "Table Scan", "14000"},
             // the scan tells the count without reading a row
             {"SELECT count() FROM t",
-                    "Group By", "ONE",
-                    "Table Scan", "NONE"},
+                    "Group By", "1",
+                    "Table Scan", "0"},
             {"SELECT ts, count() FROM t SAMPLE BY 1h",
-                    "Stream Group By", "SELECT ts, count() FROM t SAMPLE BY 1h",
-                    "Table Scan", "t"},
+                    "Stream Group By", "6",
+                    "Table Scan", "20000"},
             {"SELECT ts, count() FROM t WHERE x < 9_000 OR x > 17_000 SAMPLE BY 1h FILL(0)",
-                    "Fill", "SELECT ts, count() FROM t WHERE x < 9_000 OR x > 17_000 SAMPLE BY 1h FILL(0)",
-                    "Stream Group By", "SELECT ts, count() FROM t WHERE x < 9_000 OR x > 17_000 SAMPLE BY 1h",
-                    "Table Scan", "t WHERE x < 9_000 OR x > 17_000"},
+                    "Fill", "6",
+                    "Stream Group By", "5",
+                    "Table Scan", "11999"},
             {"SELECT ts, s, sum(x) FROM t SAMPLE BY 2h FILL(LINEAR)",
-                    "Fill", "SELECT ts, s, sum(x) FROM t SAMPLE BY 2h FILL(LINEAR)",
-                    "Sample By", "SELECT ts, s, sum(x) FROM t SAMPLE BY 2h",
-                    "Table Scan", "t"},
+                    "Fill", "21",
+                    "Sample By", "21",
+                    "Table Scan", "20000"},
             // several stages do the work of the one operation
             {"SELECT ts, sum(x) FROM t SAMPLE BY 1h ALIGN TO FIRST OBSERVATION",
-                    "Sample By", "SELECT ts, sum(x) FROM t SAMPLE BY 1h ALIGN TO FIRST OBSERVATION",
-                    "Table Scan", "t"},
+                    "Sample By", "6",
+                    "Table Scan", "20000"},
             // set operations, shared results and sub-queries
             {"SELECT k, count() FROM (SELECT k, x FROM t UNION ALL SELECT k, n FROM d WHERE n > 2) GROUP BY k",
-                    "Group By", T_GROUPS,
-                    "Union All", "SELECT k FROM t UNION ALL SELECT k FROM d WHERE n > 2",
-                    "Table Scan", "t",
-                    "Projection", "d WHERE n > 2",
-                    "Table Scan", "d WHERE n > 2"},
+                    "Group By", "10",
+                    "Union All", "20006",
+                    "Table Scan", "20000",
+                    "Projection", "6",
+                    "Table Scan", "6"},
             {"SELECT ts, x FROM t UNION ALL SELECT ts, n FROM d ORDER BY ts",
-                    "Merge Union All", "SELECT ts, x FROM t UNION ALL SELECT ts, n FROM d",
-                    "Table Scan", "t",
-                    "Table Scan", "d"},
+                    "Merge Union All", "20008",
+                    "Table Scan", "20000",
+                    "Table Scan", "8"},
             {"WITH g AS (SELECT k, sum(x) s FROM t WHERE k > 2 GROUP BY k) SELECT a.k, b.s FROM g a JOIN g b ON a.k = b.k",
-                    "Projection", "t WHERE k > 2 AND x <= 10",
-                    "Hash Join", "t WHERE k > 2 AND x <= 10",
-                    "Projection", "t WHERE k > 2 AND x <= 10",
-                    "Shared Result #1", "t WHERE k > 2 AND x <= 10",
-                    "Group By", "t WHERE k > 2 AND x <= 10",
-                    "Table Scan", "t WHERE k > 2",
-                    "Hash Build", "t WHERE k > 2 AND x <= 10",
-                    "Shared Read #1", "t WHERE k > 2 AND x <= 10"},
+                    "Projection", "7",
+                    "Hash Join", "7",
+                    "Projection", "7",
+                    "Shared Result #1", "7",
+                    "Group By", "7",
+                    "Table Scan", "14000",
+                    "Hash Build", "7",
+                    "Shared Read #1", "7"},
             {"SELECT count() FROM t WHERE k = (SELECT max(k) FROM d)",
-                    "Group By", "ONE",
-                    "Table Scan", "t WHERE k = 8",
-                    "Subquery #1", "ONE",
-                    "Group By", "ONE",
-                    "Table Scan", "d"},
+                    "Group By", "1",
+                    "Table Scan", "2000",
+                    "Subquery #1", "1",
+                    "Group By", "1",
+                    "Table Scan", "8"},
             // sorts and windows
             {"SELECT k, x, s FROM t ORDER BY s, x",
-                    "Sort", "t",
-                    "Table Scan", "t"},
+                    "Sort", "20000",
+                    "Table Scan", "20000"},
             {"SELECT k, x FROM t ORDER BY x DESC LIMIT 7",
-                    "Top K", "t WHERE x <= 7",
-                    "Table Scan", "t"},
+                    "Top K", "7",
+                    "Table Scan", "20000"},
             {"SELECT k, x, row_number() OVER (PARTITION BY k ORDER BY x) r FROM t",
-                    "Projection", "t",
-                    "Cached Window", "t",
-                    "Table Scan", "t"},
+                    "Projection", "20000",
+                    "Cached Window", "20000",
+                    "Table Scan", "20000"},
             {"SELECT x, sum(x) OVER (ORDER BY ts ROWS BETWEEN 3 PRECEDING AND CURRENT ROW) v FROM t WHERE k > 6",
-                    "Projection", "t WHERE k > 6",
-                    "Window", "t WHERE k > 6",
-                    "Table Scan", "t WHERE k > 6"},
+                    "Projection", "6000",
+                    "Window", "6000",
+                    "Table Scan", "6000"},
             {"SELECT * FROM t LATEST ON ts PARTITION BY k",
-                    "Latest By", T_GROUPS,
-                    "Table Scan", "t"},
+                    "Latest By", "10",
+                    "Table Scan", "20000"},
             // tables without rows; the join reads none of the other table once it finds nothing to match
             {"SELECT * FROM e",
-                    "Table Scan", "e"},
+                    "Table Scan", "0"},
             {"SELECT k, count() FROM e GROUP BY k",
-                    "Group By", "e",
-                    "Table Scan", "e"},
+                    "Group By", "0",
+                    "Table Scan", "0"},
             {"SELECT count(), sum(x) FROM e",
-                    "Group By", "ONE",
-                    "Table Scan", "e"},
+                    "Group By", "1",
+                    "Table Scan", "0"},
             {"SELECT t.k, e.x FROM t JOIN e ON t.k = e.k",
-                    "Projection", "e",
-                    "Hash Join", "e",
-                    "Table Scan", "NONE",
-                    "Hash Build", "e",
-                    "Table Scan", "e"},
+                    "Projection", "0",
+                    "Hash Join", "0",
+                    "Table Scan", "0",
+                    "Hash Build", "0",
+                    "Table Scan", "0"},
             {"SELECT x v FROM long_sequence(3_000)",
-                    "Projection", "long_sequence(3_000)",
-                    "Function Scan", "long_sequence(3_000)"},
+                    "Projection", "3000",
+                    "Function Scan", "3000"},
     };
 
     @Test
@@ -299,11 +296,9 @@ public class BatchExplainAnalyzeTest extends AbstractCairoTest {
                     execute("CREATE TABLE \"analyze\" (a INT)");
                     // EXPLAIN of the implicit SELECT over the table, which runs nothing
                     for (String tail : new String[]{"", " WHERE a = 1", " LIMIT 1", " b", " AS b JOIN x ON b.a = x.a", " UNION ALL x"}) {
-                        try (QuietCloseable ignored = TestExecutionMode.freezeReadMode()) {
-                            final String plan = plan("EXPLAIN SELECT * FROM \"analyze\"" + tail);
-                            for (String name : new String[]{"analyze", "ANALYZE", "\"analyze\"", "/* c */ analyze"}) {
-                                TestUtils.assertEquals(plan, plan("EXPLAIN " + name + tail));
-                            }
+                        final String plan = plan("EXPLAIN SELECT * FROM \"analyze\"" + tail);
+                        for (String name : new String[]{"analyze", "ANALYZE", "\"analyze\"", "/* c */ analyze"}) {
+                            TestUtils.assertEquals(plan, plan("EXPLAIN " + name + tail));
                         }
                     }
                     // what opens a statement follows the keyword, whether the table exists or not
@@ -648,11 +643,8 @@ public class BatchExplainAnalyzeTest extends AbstractCairoTest {
     }
 
     /**
-     * Compares the operations of the plan of each query with {@link #STEPS}, and the rows of each with the rows that the
-     * legacy engine counts.
-     */
-    /**
-     * Checks the rows of each step of the queries, which {@code threads} threads run, the thread of the query included.
+     * Checks the operations and exact row counts of each step of {@link #STEPS}, which {@code threads} threads run,
+     * the thread of the query included.
      */
     private static void assertSteps(SqlCompiler compiler, SqlExecutionContext context, int threads) throws Exception {
         for (String[] expected : STEPS) {
@@ -683,7 +675,7 @@ public class BatchExplainAnalyzeTest extends AbstractCairoTest {
                 Assert.assertTrue(plan, next < expected.length);
                 Assert.assertEquals(plan, expected[next], step.operation);
                 final String rows = expected[next + 1];
-                final long count = rows == null ? -1 : rows.equals("ONE") ? 1 : rows.equals("NONE") ? 0 : count(compiler, context, rows);
+                final long count = rows == null ? -1 : Long.parseLong(rows);
                 Assert.assertEquals(plan + "\noperation " + i, count, step.rows);
                 // the operation that evaluates the sort of a FILL shows its time, and a sub-query's heading does no work
                 if (!step.operation.equals("Sort") && !step.operation.startsWith("Subquery")) {
@@ -697,17 +689,6 @@ public class BatchExplainAnalyzeTest extends AbstractCairoTest {
             Assert.assertTrue(plan, summary.cpuMillis >= 0 && summary.wallMillis >= 0);
             Assert.assertTrue(plan, summary.cpuMillis <= threads * (summary.wallMillis + 0.1) + 0.1 * steps.size());
             Assert.assertTrue(plan, time <= threads * (summary.wallMillis + 0.1) + 0.1 * steps.size());
-        }
-    }
-
-    private static long count(SqlCompiler compiler, SqlExecutionContext context, String rows) throws SqlException {
-        final QueryEngine previousEngine = context.getQueryEngine();
-        context.setQueryEngine(QueryEngine.LEGACY);
-        try {
-            final String result = rows(compiler, context, "SELECT count() FROM (" + (rows.startsWith("SELECT") ? rows : "SELECT * FROM " + rows) + ")");
-            return Long.parseLong(result.substring("count\n".length(), result.length() - 1));
-        } finally {
-            context.setQueryEngine(previousEngine);
         }
     }
 

@@ -115,29 +115,34 @@ public class BatchM2ScanAndParquetTest extends AbstractCairoTest {
                             FROM long_sequence(20_000)
                         ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL""", ctx);
 
-                final String[] queries = {
-                        "SELECT count(), sum(x), sum(d) FROM io_t",
-                        "SELECT count(), sum(x), max(v) FROM io_t WHERE x % 7 = 0",
-                        "SELECT x, d FROM io_t ORDER BY ts DESC LIMIT 25",
-                        "SELECT count(), sum(x) FROM io_t WHERE ts BETWEEN '2024-01-03T00:00:00Z' AND '2024-01-08T00:00:00Z'"
+                final StringSink expectedDesc = new StringSink();
+                expectedDesc.put("x\td\n");
+                for (int x = 20_000; x > 20_000 - 25; x--) {
+                    expectedDesc.put(x).put('\t').put(x * 0.5).put('\n');
+                }
+                final String[][] queryCases = {
+                        {"SELECT count(), sum(x), sum(d) FROM io_t", "count\tsum\tsum1\n20000\t200010000\t1.00005E8\n"},
+                        {"SELECT count(), sum(x), max(v) FROM io_t WHERE x % 7 = 0", "count\tsum\tmax\n2857\t28578571\tv_9996\n"},
+                        {"SELECT x, d FROM io_t ORDER BY ts DESC LIMIT 25", expectedDesc.toString()},
+                        {"SELECT count(), sum(x) FROM io_t WHERE ts BETWEEN '2024-01-03T00:00:00Z' AND '2024-01-08T00:00:00Z'", "count\tsum\n7201\t46669681\n"}
                 };
 
                 // Buffered io mode (warm non-blocking read-first): warm OS cache first so comparison is deterministic
                 setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "io");
-                for (String q : queries) {
-                    assertBatchMatchesLegacy(compiler, ctx, q);
+                for (String[] qc : queryCases) {
+                    assertBatchResult(compiler, ctx, qc[0], qc[1]);
                 }
                 final long locksBeforeBuffered = e.getFileReadPool().getSubmitLockCount();
-                for (String q : queries) {
-                    assertBatchMatchesLegacy(compiler, ctx, q);
+                for (String[] qc : queryCases) {
+                    assertBatchResult(compiler, ctx, qc[0], qc[1]);
                 }
                 final long bufferedLocks = e.getFileReadPool().getSubmitLockCount() - locksBeforeBuffered;
 
                 // direct_io mode (async pool + 2-deep prefetch): exact parity
                 setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "direct_io");
                 final long locksBeforeDirect = e.getFileReadPool().getSubmitLockCount();
-                for (String q : queries) {
-                    assertBatchMatchesLegacy(compiler, ctx, q);
+                for (String[] qc : queryCases) {
+                    assertBatchResult(compiler, ctx, qc[0], qc[1]);
                 }
                 final long directLocks = e.getFileReadPool().getSubmitLockCount() - locksBeforeDirect;
                 Assert.assertTrue(
@@ -582,23 +587,25 @@ public class BatchM2ScanAndParquetTest extends AbstractCairoTest {
 
             // M1: calling intervalSize() mid-iteration returns -1 without clobbering live cursor state
             final String midSql = "SELECT x, ts FROM iv_cb WHERE ts BETWEEN '2024-01-02T06:00:00Z' AND '2024-01-05T18:00:00Z'";
-            try (RecordCursorFactory factory = select(midSql);
-                 io.questdb.cairo.sql.PageFrameCursor pfc = factory.getPageFrameCursor(sqlExecutionContext, io.questdb.cairo.sql.PartitionFrameCursorFactory.ORDER_ASC)) {
-                Assert.assertNotNull(pfc);
-                final io.questdb.cairo.sql.PageFrame first = pfc.next();
-                Assert.assertNotNull(first);
-                long counted = first.getPartitionHi() - first.getPartitionLo();
-                // Mid-iteration intervalSize() must return -1 and leave iteration intact
-                Assert.assertEquals(-1L, pfc.intervalSize());
-                io.questdb.cairo.sql.PageFrame frame;
-                while ((frame = pfc.next()) != null) {
-                    counted += frame.getPartitionHi() - frame.getPartitionLo();
+            withQueryEngine(QueryEngine.LEGACY, () -> {
+                try (RecordCursorFactory factory = select(midSql);
+                     io.questdb.cairo.sql.PageFrameCursor pfc = factory.getPageFrameCursor(sqlExecutionContext, io.questdb.cairo.sql.PartitionFrameCursorFactory.ORDER_ASC)) {
+                    Assert.assertNotNull(pfc);
+                    final io.questdb.cairo.sql.PageFrame first = pfc.next();
+                    Assert.assertNotNull(first);
+                    long counted = first.getPartitionHi() - first.getPartitionLo();
+                    // Mid-iteration intervalSize() must return -1 and leave iteration intact
+                    Assert.assertEquals(-1L, pfc.intervalSize());
+                    io.questdb.cairo.sql.PageFrame frame;
+                    while ((frame = pfc.next()) != null) {
+                        counted += frame.getPartitionHi() - frame.getPartitionLo();
+                    }
+                    Assert.assertEquals(85L, counted);
+                    // After toTop(), intervalSize() computes exact row count cleanly
+                    pfc.toTop();
+                    Assert.assertEquals(85L, pfc.intervalSize());
                 }
-                Assert.assertEquals(85L, counted);
-                // After toTop(), intervalSize() computes exact row count cleanly
-                pfc.toTop();
-                Assert.assertEquals(85L, pfc.intervalSize());
-            }
+            });
         });
     }
 
@@ -725,16 +732,10 @@ public class BatchM2ScanAndParquetTest extends AbstractCairoTest {
         });
     }
 
-    private static void assertBatchMatchesLegacy(SqlCompiler compiler, SqlExecutionContext ctx, String sql) throws Exception {
-        final StringSink expected = new StringSink();
+    private static void assertBatchResult(SqlCompiler compiler, SqlExecutionContext ctx, String sql, CharSequence expected) throws Exception {
         final StringSink actual = new StringSink();
         final QueryEngine prev = ctx.getQueryEngine();
         try {
-            ctx.setQueryEngine(QueryEngine.LEGACY);
-            try (RecordCursorFactory f = compiler.compile(sql, ctx).getRecordCursorFactory();
-                 RecordCursor c = f.getCursor(ctx)) {
-                CursorPrinter.println(c, f.getMetadata(), expected);
-            }
             ctx.setQueryEngine(QueryEngine.BATCH);
             try (RecordCursorFactory f = compiler.compile(sql, ctx).getRecordCursorFactory();
                  RecordCursor c = f.getCursor(ctx)) {

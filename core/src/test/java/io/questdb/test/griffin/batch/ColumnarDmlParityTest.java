@@ -24,12 +24,21 @@
 
 package io.questdb.test.griffin.batch;
 
+import io.questdb.cairo.CairoException;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.CursorPrinter;
+import io.questdb.cairo.NanosTimestampDriver;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlException;
 import io.questdb.std.FilesFacade;
+import io.questdb.std.Numbers;
+import io.questdb.std.NumericException;
+import io.questdb.std.datetime.microtime.Micros;
+import io.questdb.std.datetime.microtime.MicrosFormatUtils;
+import io.questdb.std.datetime.millitime.DateFormatUtils;
 import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8s;
@@ -39,16 +48,23 @@ import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
- * Verifies columnar CTAS and INSERT AS SELECT parity between BATCH and LEGACY across
+ * Verifies columnar CTAS and INSERT AS SELECT correctness on BATCH across
  * WAL and non-WAL tables, partitioned and unpartitioned layouts, multi-partition splits,
  * VARCHAR/STRING offset shifting, symbol remapping, O3 fallback, BATCH commit intervals,
  * and mid-stream error rollback.
  */
 public class ColumnarDmlParityTest extends AbstractCairoTest {
+    private static final String RICH_HEADER =
+            "id\tb\tv_byte\tv_short\tv_char\tv_int\tv_long\tv_flt\tv_dbl\tv_date\tv_ts_ns\ts_sym\ts_var\ts_str\tv_uuid\tv_ipv4\tv_l256\tv_geo\td8\td16\td32\td64\td128\td256\tts\n";
 
     @Test
     public void testAlterTableAddColumnColumnTopParity() throws Exception {
@@ -65,21 +81,16 @@ public class ColumnarDmlParityTest extends AbstractCairoTest {
                         FROM long_sequence(120)
                     ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL""");
 
+            final String expected = expectedAddColumnRows(120, 30);
             for (int mode = 0; mode < 2; mode++) {
                 final boolean isWal = mode == 1;
                 final String suffix = isWal ? "WAL" : "BYPASS WAL";
-                final String tl = isWal ? "top_w_l" : "top_nw_l";
                 final String tb = isWal ? "top_w_b" : "top_nw_b";
 
-                execute("CREATE TABLE " + tl + " (id LONG, vc VARCHAR, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY " + suffix);
                 execute("CREATE TABLE " + tb + " (id LONG, vc VARCHAR, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY " + suffix);
 
                 // Seed rows before ALTER TABLE ADD COLUMN so columnTop > 0 in the active partition.
-                execute("INSERT INTO " + tl + " SELECT id, vc, ts FROM add_src WHERE id <= 30");
                 execute("INSERT INTO " + tb + " SELECT id, vc, ts FROM add_src WHERE id <= 30");
-                execute("ALTER TABLE " + tl + " ADD COLUMN added_int INT");
-                execute("ALTER TABLE " + tl + " ADD COLUMN added_sym SYMBOL");
-                execute("ALTER TABLE " + tl + " ADD COLUMN added_vc VARCHAR");
                 execute("ALTER TABLE " + tb + " ADD COLUMN added_int INT");
                 execute("ALTER TABLE " + tb + " ADD COLUMN added_sym SYMBOL");
                 execute("ALTER TABLE " + tb + " ADD COLUMN added_vc VARCHAR");
@@ -87,12 +98,11 @@ public class ColumnarDmlParityTest extends AbstractCairoTest {
                     drainWalQueue();
                 }
 
-                assertParityDml(
-                        "INSERT INTO " + tl + " (id, vc, ts, added_int, added_sym, added_vc) SELECT id, vc, ts, added_int, added_sym, added_vc FROM add_src WHERE id > 30",
+                assertBatchDml(
                         "INSERT INTO " + tb + " (id, vc, ts, added_int, added_sym, added_vc) SELECT id, vc, ts, added_int, added_sym, added_vc FROM add_src WHERE id > 30",
-                        tl,
                         tb,
-                        isWal
+                        isWal,
+                        expected
                 );
             }
         });
@@ -102,27 +112,25 @@ public class ColumnarDmlParityTest extends AbstractCairoTest {
     public void testCtasAllColumnTypesPartitionedAndUnpartitioned() throws Exception {
         assertMemoryLeak(() -> {
             createRichSourceTable("src", 300);
+            final String expected = expectedRichRows(300);
 
-            assertParityDml(
-                    "CREATE TABLE dst_l AS (SELECT * FROM src) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL",
+            assertBatchDml(
                     "CREATE TABLE dst_b AS (SELECT * FROM src) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL",
-                    "dst_l",
                     "dst_b",
-                    false
+                    false,
+                    expected
             );
-            assertParityDml(
-                    "CREATE TABLE dst_np_l AS (SELECT * FROM src)",
+            assertBatchDml(
                     "CREATE TABLE dst_np_b AS (SELECT * FROM src)",
-                    "dst_np_l",
                     "dst_np_b",
-                    false
+                    false,
+                    expected
             );
-            assertParityDml(
-                    "CREATE TABLE dst_wal_l AS (SELECT * FROM src) TIMESTAMP(ts) PARTITION BY DAY WAL",
+            assertBatchDml(
                     "CREATE TABLE dst_wal_b AS (SELECT * FROM src) TIMESTAMP(ts) PARTITION BY DAY WAL",
-                    "dst_wal_l",
                     "dst_wal_b",
-                    true
+                    true,
+                    expected
             );
         });
     }
@@ -132,34 +140,41 @@ public class ColumnarDmlParityTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             createRichSourceTable("src", 25);
 
-            assertParityDml(
-                    "CREATE TABLE empty_l AS (SELECT * FROM src WHERE id < 0) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL",
+            assertBatchDml(
                     "CREATE TABLE empty_b AS (SELECT * FROM src WHERE id < 0) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL",
-                    "empty_l",
                     "empty_b",
-                    false
+                    false,
+                    RICH_HEADER
             );
-            assertParityDml(
-                    "CREATE TABLE empty_wal_l AS (SELECT * FROM src WHERE id < 0) TIMESTAMP(ts) PARTITION BY DAY WAL",
+            assertBatchDml(
                     "CREATE TABLE empty_wal_b AS (SELECT * FROM src WHERE id < 0) TIMESTAMP(ts) PARTITION BY DAY WAL",
-                    "empty_wal_l",
                     "empty_wal_b",
-                    true
+                    true,
+                    RICH_HEADER
             );
-            assertParityDml(
-                    "CREATE TABLE one_l AS (SELECT * FROM src LIMIT 1) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL",
+            assertBatchDml(
                     "CREATE TABLE one_b AS (SELECT * FROM src LIMIT 1) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL",
-                    "one_l",
                     "one_b",
-                    false
+                    false,
+                    expectedRichRows(1)
             );
-            assertParityDml(
-                    "CREATE TABLE cast_l AS (SELECT id, v_long, s_var, ts FROM src), CAST(v_long AS DOUBLE), CAST(s_var AS STRING) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL",
+            assertBatchDml(
                     "CREATE TABLE cast_b AS (SELECT id, v_long, s_var, ts FROM src), CAST(v_long AS DOUBLE), CAST(s_var AS STRING) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL",
-                    "cast_l",
                     "cast_b",
-                    false
+                    false,
+                    expectedCastRows(25)
             );
+            final QueryEngine prev = sqlExecutionContext.getQueryEngine();
+            sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+            try (RecordCursorFactory factory = select("SELECT * FROM cast_b")) {
+                final RecordMetadata meta = factory.getMetadata();
+                Assert.assertEquals(ColumnType.LONG, meta.getColumnType(0));
+                Assert.assertEquals(ColumnType.DOUBLE, meta.getColumnType(1));
+                Assert.assertEquals(ColumnType.STRING, meta.getColumnType(2));
+                Assert.assertEquals(ColumnType.TIMESTAMP, meta.getColumnType(3));
+            } finally {
+                sqlExecutionContext.setQueryEngine(prev);
+            }
         });
     }
 
@@ -180,30 +195,26 @@ public class ColumnarDmlParityTest extends AbstractCairoTest {
                         FROM long_sequence(5_000)
                     ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL""");
 
-            execute("CREATE TABLE dst_nw_l (id LONG, vc VARCHAR, st STRING, sy SYMBOL, dbl DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            final String expected = expectedShiftedBigRows(17, 5_000);
+
             execute("CREATE TABLE dst_nw_b (id LONG, vc VARCHAR, st STRING, sy SYMBOL, dbl DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
-            // Seed target tables with initial rows so dstDataBase != srcDataStart on the next insert.
-            execute("INSERT INTO dst_nw_l SELECT * FROM src_big LIMIT 17");
+            // Seed target table with initial rows so dstDataBase != srcDataStart on the next insert.
             execute("INSERT INTO dst_nw_b SELECT * FROM src_big LIMIT 17");
-            assertParityDml(
-                    "INSERT BATCH 256 INTO dst_nw_l SELECT id, vc, st, sy, dbl, dateadd('d', 10, ts) FROM src_big",
+            assertBatchDml(
                     "INSERT BATCH 256 INTO dst_nw_b SELECT id, vc, st, sy, dbl, dateadd('d', 10, ts) FROM src_big",
-                    "dst_nw_l",
                     "dst_nw_b",
-                    false
+                    false,
+                    expected
             );
 
-            execute("CREATE TABLE dst_w_l (id LONG, vc VARCHAR, st STRING, sy SYMBOL, dbl DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
             execute("CREATE TABLE dst_w_b (id LONG, vc VARCHAR, st STRING, sy SYMBOL, dbl DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
-            execute("INSERT INTO dst_w_l SELECT * FROM src_big LIMIT 17");
             execute("INSERT INTO dst_w_b SELECT * FROM src_big LIMIT 17");
             drainWalQueue();
-            assertParityDml(
-                    "INSERT BATCH 256 INTO dst_w_l SELECT id, vc, st, sy, dbl, dateadd('d', 10, ts) FROM src_big",
+            assertBatchDml(
                     "INSERT BATCH 256 INTO dst_w_b SELECT id, vc, st, sy, dbl, dateadd('d', 10, ts) FROM src_big",
-                    "dst_w_l",
                     "dst_w_b",
-                    true
+                    true,
+                    expected
             );
         });
     }
@@ -220,36 +231,31 @@ public class ColumnarDmlParityTest extends AbstractCairoTest {
                         FROM long_sequence(80)
                     )""");
 
-            execute("CREATE TABLE err_nw_l (id LONG, vc VARCHAR, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
             execute("CREATE TABLE err_nw_b (id LONG, vc VARCHAR, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
-            execute("INSERT INTO err_nw_l VALUES (0, 'seed', '2024-02-01T00:00:00.000000Z')");
             execute("INSERT INTO err_nw_b VALUES (0, 'seed', '2024-02-01T00:00:00.000000Z')");
 
-            final Throwable legacyErr = runExpectingError(QueryEngine.LEGACY, "INSERT INTO err_nw_l SELECT id, vc, ts FROM err_src");
             final Throwable batchErr = runExpectingError(QueryEngine.BATCH, "INSERT INTO err_nw_b SELECT id, vc, ts FROM err_src");
-            Assert.assertNotNull(legacyErr);
             Assert.assertNotNull(batchErr);
-            Assert.assertEquals(legacyErr.getClass(), batchErr.getClass());
-            TestUtils.assertEquals(dumpTable("err_nw_l"), dumpTable("err_nw_b"));
+            Assert.assertTrue("unexpected error: " + batchErr, batchErr instanceof CairoException);
+            TestUtils.assertContains(((CairoException) batchErr).getFlyweightMessage(), "designated timestamp column cannot be NULL");
+            TestUtils.assertEquals("id\tvc\tts\n0\tseed\t2024-02-01T00:00:00.000000Z\n", dumpTable("err_nw_b"));
 
             // Verify the writer recovered cleanly and accepts subsequent valid inserts.
-            assertParityDml(
-                    "INSERT INTO err_nw_l SELECT id, vc, ts FROM err_src WHERE ts IS NOT NULL",
+            assertBatchDml(
                     "INSERT INTO err_nw_b SELECT id, vc, ts FROM err_src WHERE ts IS NOT NULL",
-                    "err_nw_l",
                     "err_nw_b",
-                    false
+                    false,
+                    expectedErrRecoveryRows()
             );
 
             // WAL table with mid-stream NULL designated timestamp.
-            execute("CREATE TABLE err_w_l (id LONG, vc VARCHAR, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
             execute("CREATE TABLE err_w_b (id LONG, vc VARCHAR, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
-            final Throwable legacyWalErr = runExpectingError(QueryEngine.LEGACY, "INSERT INTO err_w_l SELECT id, vc, ts FROM err_src");
             final Throwable batchWalErr = runExpectingError(QueryEngine.BATCH, "INSERT INTO err_w_b SELECT id, vc, ts FROM err_src");
-            Assert.assertNotNull(legacyWalErr);
             Assert.assertNotNull(batchWalErr);
+            Assert.assertTrue("unexpected error: " + batchWalErr, batchWalErr instanceof CairoException);
+            TestUtils.assertContains(((CairoException) batchWalErr).getFlyweightMessage(), "designated timestamp column cannot be NULL");
             drainWalQueue();
-            TestUtils.assertEquals(dumpTable("err_w_l"), dumpTable("err_w_b"));
+            TestUtils.assertEquals("id\tvc\tts\n", dumpTable("err_w_b"));
         });
     }
 
@@ -272,45 +278,39 @@ public class ColumnarDmlParityTest extends AbstractCairoTest {
                         FROM long_sequence(120)
                     )""");
 
-            execute("CREATE TABLE o3_nw_l (id LONG, vc VARCHAR, sy SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            final String expectedO3 = expectedO3Rows(120);
             execute("CREATE TABLE o3_nw_b (id LONG, vc VARCHAR, sy SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
-            assertParityDml(
-                    "INSERT INTO o3_nw_l SELECT id, vc, sy, ts FROM o3_src",
+            assertBatchDml(
                     "INSERT INTO o3_nw_b SELECT id, vc, sy, ts FROM o3_src",
-                    "o3_nw_l",
                     "o3_nw_b",
-                    false
+                    false,
+                    expectedO3
             );
 
-            execute("CREATE TABLE o3_w_l (id LONG, vc VARCHAR, sy SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
             execute("CREATE TABLE o3_w_b (id LONG, vc VARCHAR, sy SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
-            assertParityDml(
-                    "INSERT INTO o3_w_l SELECT id, vc, sy, ts FROM o3_src",
+            assertBatchDml(
                     "INSERT INTO o3_w_b SELECT id, vc, sy, ts FROM o3_src",
-                    "o3_w_l",
                     "o3_w_b",
-                    true
+                    true,
+                    expectedO3
             );
 
             // Microsecond source into nanosecond designated timestamp target (both non-WAL and WAL).
-            execute("CREATE TABLE ns_nw_l (id LONG, vc VARCHAR, ts TIMESTAMP_NS) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            final String expectedNs = expectedNsRows(50);
             execute("CREATE TABLE ns_nw_b (id LONG, vc VARCHAR, ts TIMESTAMP_NS) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
-            assertParityDml(
-                    "INSERT INTO ns_nw_l SELECT id, vc, ts FROM o3_src WHERE id <= 50",
+            assertBatchDml(
                     "INSERT INTO ns_nw_b SELECT id, vc, ts FROM o3_src WHERE id <= 50",
-                    "ns_nw_l",
                     "ns_nw_b",
-                    false
+                    false,
+                    expectedNs
             );
 
-            execute("CREATE TABLE ns_w_l (id LONG, vc VARCHAR, ts TIMESTAMP_NS) TIMESTAMP(ts) PARTITION BY DAY WAL");
             execute("CREATE TABLE ns_w_b (id LONG, vc VARCHAR, ts TIMESTAMP_NS) TIMESTAMP(ts) PARTITION BY DAY WAL");
-            assertParityDml(
-                    "INSERT INTO ns_w_l SELECT id, vc, ts FROM o3_src WHERE id <= 50",
+            assertBatchDml(
                     "INSERT INTO ns_w_b SELECT id, vc, ts FROM o3_src WHERE id <= 50",
-                    "ns_w_l",
                     "ns_w_b",
-                    true
+                    true,
+                    expectedNs
             );
         });
     }
@@ -334,26 +334,23 @@ public class ColumnarDmlParityTest extends AbstractCairoTest {
                         ts TIMESTAMP
                     ) TIMESTAMP(ts) PARTITION BY DAY %s""";
 
+            final String expected = expectedReorderedRows(150);
             for (int mode = 0; mode < 2; mode++) {
                 final boolean isWal = mode == 1;
                 final String suffix = isWal ? "WAL" : "BYPASS WAL";
-                final String tl = isWal ? "ord_w_l" : "ord_nw_l";
                 final String tb = isWal ? "ord_w_b" : "ord_nw_b";
 
-                execute(String.format(ddl, tl, suffix));
                 execute(String.format(ddl, tb, suffix));
-                execute("INSERT INTO " + tl + " (s_sym, id, ts) VALUES ('sym_9', -2, '2023-12-30T00:00:00.000000Z'), ('sym_0', -1, '2023-12-31T00:00:00.000000Z')");
                 execute("INSERT INTO " + tb + " (s_sym, id, ts) VALUES ('sym_9', -2, '2023-12-30T00:00:00.000000Z'), ('sym_0', -1, '2023-12-31T00:00:00.000000Z')");
                 if (isWal) {
                     drainWalQueue();
                 }
 
-                assertParityDml(
-                        "INSERT INTO " + tl + " (ts, s_var, id, s_str, s_sym) SELECT ts, s_var, id, s_str, s_sym FROM src_ord WHERE id % 2 = 0",
+                assertBatchDml(
                         "INSERT INTO " + tb + " (ts, s_var, id, s_str, s_sym) SELECT ts, s_var, id, s_str, s_sym FROM src_ord WHERE id % 2 = 0",
-                        tl,
                         tb,
-                        isWal
+                        isWal,
+                        expected
                 );
             }
         });
@@ -372,40 +369,38 @@ public class ColumnarDmlParityTest extends AbstractCairoTest {
                         FROM long_sequence(150)
                     )""");
 
+            final String expected80 = expectedNpRows(80);
+            final String expected150 = expectedNpRows(150);
+
             // CTAS into non-partitioned designated-timestamp table.
-            assertParityDml(
-                    "CREATE TABLE np_ctas_l AS (SELECT * FROM np_src WHERE id <= 80) TIMESTAMP(ts) PARTITION BY NONE BYPASS WAL",
+            assertBatchDml(
                     "CREATE TABLE np_ctas_b AS (SELECT * FROM np_src WHERE id <= 80) TIMESTAMP(ts) PARTITION BY NONE BYPASS WAL",
-                    "np_ctas_l",
                     "np_ctas_b",
-                    false
+                    false,
+                    expected80
             );
 
             // In-order INSERT AS SELECT (multiple appends) into non-partitioned designated-timestamp table.
-            execute("CREATE TABLE np_ins_l (id LONG, sy SYMBOL, vc VARCHAR, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY NONE BYPASS WAL");
             execute("CREATE TABLE np_ins_b (id LONG, sy SYMBOL, vc VARCHAR, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY NONE BYPASS WAL");
-            assertParityDml(
-                    "INSERT INTO np_ins_l SELECT id, sy, vc, ts FROM np_src WHERE id <= 80",
+            assertBatchDml(
                     "INSERT INTO np_ins_b SELECT id, sy, vc, ts FROM np_src WHERE id <= 80",
-                    "np_ins_l",
                     "np_ins_b",
-                    false
+                    false,
+                    expected80
             );
-            assertParityDml(
-                    "INSERT INTO np_ins_l SELECT id, sy, vc, ts FROM np_src WHERE id > 80",
+            assertBatchDml(
                     "INSERT INTO np_ins_b SELECT id, sy, vc, ts FROM np_src WHERE id > 80",
-                    "np_ins_l",
                     "np_ins_b",
-                    false
+                    false,
+                    expected150
             );
 
-            // Out-of-order insert into non-partitioned designated-timestamp table must reject identically and leave rows intact.
-            final Throwable legacyO3Err = runExpectingError(QueryEngine.LEGACY, "INSERT INTO np_ins_l SELECT id, sy, vc, ts FROM np_src WHERE id = 1");
+            // Out-of-order insert into non-partitioned designated-timestamp table must reject and leave rows intact.
             final Throwable batchO3Err = runExpectingError(QueryEngine.BATCH, "INSERT INTO np_ins_b SELECT id, sy, vc, ts FROM np_src WHERE id = 1");
-            Assert.assertNotNull(legacyO3Err);
             Assert.assertNotNull(batchO3Err);
-            Assert.assertEquals(legacyO3Err.getClass(), batchO3Err.getClass());
-            TestUtils.assertEquals(dumpTable("np_ins_l"), dumpTable("np_ins_b"));
+            Assert.assertTrue("unexpected error: " + batchO3Err, batchO3Err instanceof CairoException);
+            TestUtils.assertContains(((CairoException) batchO3Err).getFlyweightMessage(), "cannot insert rows out of order to non-partitioned table");
+            TestUtils.assertEquals(expected150, dumpTable("np_ins_b"));
         });
     }
 
@@ -422,24 +417,22 @@ public class ColumnarDmlParityTest extends AbstractCairoTest {
                         FROM long_sequence(400)
                     ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL""");
 
-            execute("CREATE TABLE idx_dst_l (id LONG, sy SYMBOL INDEX, vc VARCHAR, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
             execute("CREATE TABLE idx_dst_b (id LONG, sy SYMBOL INDEX, vc VARCHAR, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
 
-            assertParityDml(
-                    "INSERT INTO idx_dst_l SELECT id, sy, vc, ts FROM idx_src",
+            assertBatchDml(
                     "INSERT INTO idx_dst_b SELECT id, sy, vc, ts FROM idx_src",
-                    "idx_dst_l",
                     "idx_dst_b",
-                    false
+                    false,
+                    expectedIndexedRows(400, 0)
             );
 
-            // Verify symbol index lookups across all partitions match LEGACY exactly.
+            // Verify symbol index lookups across all partitions return exact expected rows.
             TestUtils.assertEquals(
-                    dumpQuery("SELECT id, sy, vc, ts FROM idx_dst_l WHERE sy = 'sym_3' ORDER BY id"),
+                    expectedIndexedRows(400, 1),
                     dumpQuery("SELECT id, sy, vc, ts FROM idx_dst_b WHERE sy = 'sym_3' ORDER BY id")
             );
             TestUtils.assertEquals(
-                    dumpQuery("SELECT id, sy, vc, ts FROM idx_dst_l WHERE sy IS NULL ORDER BY id"),
+                    expectedIndexedRows(400, 2),
                     dumpQuery("SELECT id, sy, vc, ts FROM idx_dst_b WHERE sy IS NULL ORDER BY id")
             );
         });
@@ -560,40 +553,373 @@ public class ColumnarDmlParityTest extends AbstractCairoTest {
                         FROM long_sequence(100)
                     )""");
 
-            execute("CREATE TABLE dedup_l (id LONG, k INT, v VARCHAR, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL DEDUP UPSERT KEYS(ts, k)");
             execute("CREATE TABLE dedup_b (id LONG, k INT, v VARCHAR, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL DEDUP UPSERT KEYS(ts, k)");
 
-            assertParityDml(
-                    "INSERT INTO dedup_l SELECT id, k, v, ts FROM dedup_src",
+            assertBatchDml(
                     "INSERT INTO dedup_b SELECT id, k, v, ts FROM dedup_src",
-                    "dedup_l",
                     "dedup_b",
-                    true
+                    true,
+                    expectedDedupRows(false)
             );
             // Second overlapping insert updates existing (ts, k) keys.
-            assertParityDml(
-                    "INSERT INTO dedup_l SELECT id + 1000, k, 'updated_' || id, ts FROM dedup_src WHERE id % 2 = 0",
+            assertBatchDml(
                     "INSERT INTO dedup_b SELECT id + 1000, k, 'updated_' || id, ts FROM dedup_src WHERE id % 2 = 0",
-                    "dedup_l",
                     "dedup_b",
-                    true
+                    true,
+                    expectedDedupRows(true)
             );
         });
     }
 
-    private void assertParityDml(
-            String legacySql,
+    private static String expectedAddColumnRows(int total, int seededCutoff) throws NumericException {
+        final StringSink sink = new StringSink();
+        sink.putAscii("id\tvc\tts\tadded_int\tadded_sym\tadded_vc\n");
+        final long startTs = MicrosFormatUtils.parseTimestamp("2024-04-01T00:00:00.000000Z");
+        for (int x = 1; x <= total; x++) {
+            sink.put(x).put('\t');
+            if (x % 4 != 0) {
+                sink.putAscii("v_").put(x);
+            }
+            sink.put('\t');
+            MicrosFormatUtils.appendDateTimeUSec(sink, startTs + (x - 1L) * 7_200_000_000L);
+            sink.put('\t');
+            if (x <= seededCutoff) {
+                sink.putAscii("null\t\t\n");
+            } else {
+                if (x % 5 == 0) {
+                    sink.putAscii("null");
+                } else {
+                    sink.put(x * 9);
+                }
+                sink.put('\t');
+                if (x % 3 != 0) {
+                    sink.putAscii("new_sym_").put(x % 6);
+                }
+                sink.put('\t');
+                if (x % 4 != 0) {
+                    sink.putAscii("added_payload_").put(x);
+                }
+                sink.put('\n');
+            }
+        }
+        return sink.toString();
+    }
+
+    private static String expectedCastRows(int rows) throws NumericException {
+        final StringSink sink = new StringSink();
+        sink.putAscii("id\tv_long\ts_var\tts\n");
+        final long startTs = MicrosFormatUtils.parseTimestamp("2024-01-01T00:00:00.000000Z");
+        for (int x = 1; x <= rows; x++) {
+            sink.put(x).put('\t');
+            if (x % 5 == 0) {
+                sink.putAscii("null");
+            } else {
+                Numbers.append(sink, (double) (x * 11L));
+            }
+            sink.put('\t');
+            if (x % 5 == 1) {
+                sink.putAscii("hi");
+            } else if (x % 5 != 0) {
+                sink.putAscii("long_utf8_\\u017elu\\u0165_payload_").put(x);
+            }
+            sink.put('\t');
+            MicrosFormatUtils.appendDateTimeUSec(sink, startTs + (x - 1L) * 10_800_000_000L);
+            sink.put('\n');
+        }
+        return sink.toString();
+    }
+
+    private static String expectedDedupRows(boolean withSecondInsert) throws NumericException {
+        final long baseTs = MicrosFormatUtils.parseTimestamp("2024-07-01T00:00:00.000000Z");
+        record DedupRow(long id, int k, String v, long ts) {
+        }
+        final Map<String, DedupRow> map = new HashMap<>();
+        for (int x = 1; x <= 100; x++) {
+            final long ts = baseTs + (x / 20) * 1_000_000L;
+            final int k = x % 10;
+            map.put(ts + ":" + k, new DedupRow(x, k, "val_" + x, ts));
+        }
+        if (withSecondInsert) {
+            for (int x = 2; x <= 100; x += 2) {
+                final long ts = baseTs + (x / 20) * 1_000_000L;
+                final int k = x % 10;
+                map.put(ts + ":" + k, new DedupRow(x + 1000L, k, "updated_" + x, ts));
+            }
+        }
+        final List<DedupRow> sorted = new ArrayList<>(map.values());
+        sorted.sort(Comparator.comparingLong(DedupRow::ts).thenComparingLong(DedupRow::id));
+        final StringSink sink = new StringSink();
+        sink.putAscii("id\tk\tv\tts\n");
+        for (DedupRow row : sorted) {
+            sink.put(row.id).put('\t').put(row.k).put('\t').put(row.v).put('\t');
+            MicrosFormatUtils.appendDateTimeUSec(sink, row.ts);
+            sink.put('\n');
+        }
+        return sink.toString();
+    }
+
+    private static String expectedErrRecoveryRows() throws NumericException {
+        final StringSink sink = new StringSink();
+        sink.putAscii("id\tvc\tts\n0\tseed\t2024-02-01T00:00:00.000000Z\n");
+        long ts = MicrosFormatUtils.parseTimestamp("2024-03-01T00:00:00.000000Z");
+        for (int x = 1; x <= 80; x++) {
+            if (x == 40) {
+                continue;
+            }
+            sink.put(x).putAscii("\tval_").put(x).put('\t');
+            MicrosFormatUtils.appendDateTimeUSec(sink, ts);
+            sink.put('\n');
+            ts += 1_000_000L;
+        }
+        return sink.toString();
+    }
+
+    private static String expectedIndexedRows(int total, int filterMode) throws NumericException {
+        final StringSink sink = new StringSink();
+        sink.putAscii("id\tsy\tvc\tts\n");
+        final long startTs = MicrosFormatUtils.parseTimestamp("2024-01-01T00:00:00.000000Z");
+        for (int x = 1; x <= total; x++) {
+            final boolean isNull = x % 7 == 0;
+            if (filterMode == 1 && (isNull || x % 11 != 3)) {
+                continue;
+            }
+            if (filterMode == 2 && !isNull) {
+                continue;
+            }
+            sink.put(x).put('\t');
+            if (!isNull) {
+                sink.putAscii("sym_").put(x % 11);
+            }
+            sink.putAscii("\ttext_").put(x).put('\t');
+            MicrosFormatUtils.appendDateTimeUSec(sink, startTs + (x - 1L) * 1_080_000_000L);
+            sink.put('\n');
+        }
+        return sink.toString();
+    }
+
+    private static String expectedNpRows(int rows) throws NumericException {
+        final StringSink sink = new StringSink();
+        sink.putAscii("id\tsy\tvc\tts\n");
+        final long startTs = MicrosFormatUtils.parseTimestamp("2024-02-01T00:00:00.000000Z");
+        for (int x = 1; x <= rows; x++) {
+            sink.put(x).put('\t');
+            if (x % 5 != 0) {
+                sink.putAscii("sym_").put(x % 8);
+            }
+            sink.put('\t');
+            if (x % 4 != 0) {
+                sink.putAscii("long_varchar_payload_").put(x);
+            }
+            sink.put('\t');
+            MicrosFormatUtils.appendDateTimeUSec(sink, startTs + (x - 1L) * 1_000_000L);
+            sink.put('\n');
+        }
+        return sink.toString();
+    }
+
+    private static String expectedNsRows(int rows) throws NumericException {
+        final StringSink sink = new StringSink();
+        sink.putAscii("id\tvc\tts\n");
+        final long baseTs = MicrosFormatUtils.parseTimestamp("2024-01-01T00:00:00.000000Z");
+        for (int x = 1; x <= rows; x++) {
+            sink.put(x).putAscii("\tpayload_long_text_").put(x).put('\t');
+            NanosTimestampDriver.INSTANCE.append(sink, (baseTs + x * 3_600_000_000L) * 1_000L);
+            sink.put('\n');
+        }
+        return sink.toString();
+    }
+
+    private static String expectedO3Rows(int rows) throws NumericException {
+        final long baseTs = MicrosFormatUtils.parseTimestamp("2024-01-01T00:00:00.000000Z");
+        record O3Row(long id, long ts) {
+        }
+        final List<O3Row> list = new ArrayList<>(rows);
+        for (int x = 1; x <= rows; x++) {
+            final long offsetHours = x <= 50 ? x : (x <= 60 ? x - 45 : x);
+            list.add(new O3Row(x, baseTs + offsetHours * 3_600_000_000L));
+        }
+        list.sort(Comparator.comparingLong(O3Row::ts).thenComparingLong(O3Row::id));
+        final StringSink sink = new StringSink();
+        sink.putAscii("id\tvc\tsy\tts\n");
+        for (O3Row row : list) {
+            final long x = row.id;
+            sink.put(x).putAscii("\tpayload_long_text_").put(x).put('\t');
+            if (x % 4 != 0) {
+                sink.putAscii("s").put(x % 7);
+            }
+            sink.put('\t');
+            MicrosFormatUtils.appendDateTimeUSec(sink, row.ts);
+            sink.put('\n');
+        }
+        return sink.toString();
+    }
+
+    private static String expectedReorderedRows(int sourceRows) throws NumericException {
+        final StringSink sink = new StringSink();
+        sink.putAscii("omitted_int\ts_sym\tomitted_vc\tid\ts_var\ts_str\tomitted_sym\tts\n");
+        sink.putAscii("null\tsym_9\t\t-2\t\t\t\t2023-12-30T00:00:00.000000Z\n");
+        sink.putAscii("null\tsym_0\t\t-1\t\t\t\t2023-12-31T00:00:00.000000Z\n");
+        final long startTs = MicrosFormatUtils.parseTimestamp("2024-01-01T00:00:00.000000Z");
+        for (int x = 2; x <= sourceRows; x += 2) {
+            sink.putAscii("null\t");
+            if (x % 5 != 0) {
+                sink.putAscii("sym_").put(x % 12);
+            }
+            sink.putAscii("\t\t").put(x).put('\t');
+            if (x % 5 == 1) {
+                sink.putAscii("hi");
+            } else if (x % 5 != 0) {
+                sink.putAscii("long_utf8_\\u017elu\\u0165_payload_").put(x);
+            }
+            sink.put('\t');
+            if (x % 5 != 0) {
+                sink.putAscii("str_val_").put(x);
+            }
+            sink.putAscii("\t\t");
+            MicrosFormatUtils.appendDateTimeUSec(sink, startTs + (x - 1L) * 10_800_000_000L);
+            sink.put('\n');
+        }
+        return sink.toString();
+    }
+
+    private static String expectedRichRows(int rows) throws NumericException {
+        final StringSink sink = new StringSink();
+        sink.putAscii(RICH_HEADER);
+        final long startTs = MicrosFormatUtils.parseTimestamp("2024-01-01T00:00:00.000000Z");
+        long vTsNs = startTs * 1_000L;
+        for (int x = 1; x <= rows; x++) {
+            sink.put(x).put('\t');
+            sink.put(x % 2 == 0).put('\t');
+            sink.put(x % 100).put('\t');
+            sink.put(x * 3).put('\t');
+            if (x % 5 == 1) {
+                sink.put('A');
+            } else if (x % 5 != 0) {
+                sink.put('z');
+            }
+            sink.put('\t');
+            if (x % 5 == 0) {
+                sink.putAscii("null");
+            } else {
+                sink.put(x * 7);
+            }
+            sink.put('\t');
+            if (x % 5 == 0) {
+                sink.putAscii("null");
+            } else {
+                sink.put(x * 11L);
+            }
+            sink.put('\t');
+            if (x % 6 == 0 || x % 6 == 1) {
+                sink.putAscii("null");
+            } else {
+                Numbers.append(sink, (float) (x * 0.5));
+            }
+            sink.put('\t');
+            if (x % 6 == 0) {
+                sink.putAscii("null");
+            } else if (x % 6 == 1) {
+                Numbers.append(sink, -0.0d);
+            } else {
+                Numbers.append(sink, x * 0.25);
+            }
+            sink.put('\t');
+            if (x % 5 != 0) {
+                DateFormatUtils.appendDateTime(sink, x * 86_400_000L);
+            }
+            sink.put('\t');
+            if (x % 5 != 0) {
+                NanosTimestampDriver.INSTANCE.append(sink, vTsNs);
+                vTsNs += 1_000_000L;
+            }
+            sink.put('\t');
+            if (x % 5 != 0) {
+                sink.putAscii("sym_").put(x % 12);
+            }
+            sink.put('\t');
+            if (x % 5 == 1) {
+                sink.putAscii("hi");
+            } else if (x % 5 != 0) {
+                sink.putAscii("long_utf8_\\u017elu\\u0165_payload_").put(x);
+            }
+            sink.put('\t');
+            if (x % 5 != 0) {
+                sink.putAscii("str_val_").put(x);
+            }
+            sink.put('\t');
+            if (x % 5 != 0) {
+                sink.putAscii("11111111-2222-3333-4444-55555555555").put(x % 9);
+            }
+            sink.put('\t');
+            if (x % 5 != 0) {
+                sink.putAscii("10.0.0.").put(x % 250);
+            }
+            sink.put('\t');
+            sink.putAscii("0x0").put(x % 9).put('\t');
+            sink.putAscii("sp052w92\t");
+            if (x % 5 != 0) {
+                sink.put(x % 9).putAscii(".0");
+            }
+            sink.put('\t');
+            sink.put(x % 90).putAscii(".00\t");
+            sink.put(x).putAscii(".000\t");
+            if (x % 5 != 0) {
+                sink.put(x * 11L).putAscii(".0000");
+            }
+            sink.put('\t');
+            sink.put(x * 13L).putAscii(".00000\t");
+            sink.put(x * 17L).putAscii(".000000\t");
+            MicrosFormatUtils.appendDateTimeUSec(sink, startTs + (x - 1L) * 10_800_000_000L);
+            sink.put('\n');
+        }
+        return sink.toString();
+    }
+
+    private static String expectedShiftedBigRows(int seedRows, int shiftedRows) throws NumericException {
+        final StringSink sink = new StringSink();
+        sink.putAscii("id\tvc\tst\tsy\tdbl\tts\n");
+        final long startTs = MicrosFormatUtils.parseTimestamp("2024-01-01T00:00:00.000000Z");
+        for (int x = 1; x <= seedRows; x++) {
+            appendBigRow(sink, x, startTs + (x - 1L) * 60_000_000L);
+        }
+        final long shiftedStart = startTs + 10L * Micros.DAY_MICROS;
+        for (int x = 1; x <= shiftedRows; x++) {
+            appendBigRow(sink, x, shiftedStart + (x - 1L) * 60_000_000L);
+        }
+        return sink.toString();
+    }
+
+    private static void appendBigRow(StringSink sink, int x, long ts) {
+        sink.put(x).put('\t');
+        if (x % 7 != 0) {
+            sink.putAscii("prefix_").put(x % 13).putAscii("_payload_\\u017elu\\u0165_").put(x);
+        }
+        sink.put('\t');
+        if (x % 5 != 0) {
+            sink.putAscii("str_val_").put(x);
+        }
+        sink.put('\t');
+        if (x % 11 != 0) {
+            sink.putAscii("sym_").put(x % 150);
+        }
+        sink.put('\t');
+        Numbers.append(sink, x * 1.25);
+        sink.put('\t');
+        MicrosFormatUtils.appendDateTimeUSec(sink, ts);
+        sink.put('\n');
+    }
+
+    private void assertBatchDml(
             String batchSql,
-            String legacyTable,
             String batchTable,
-            boolean isWal
+            boolean isWal,
+            String expected
     ) throws Exception {
-        executeWithEngine(QueryEngine.LEGACY, legacySql);
         executeWithEngine(QueryEngine.BATCH, batchSql);
         if (isWal) {
             drainWalQueue();
         }
-        TestUtils.assertEquals(dumpTable(legacyTable), dumpTable(batchTable));
+        TestUtils.assertEquals(expected, dumpTable(batchTable));
     }
 
     private void createRichSourceTable(String name, int rows) throws SqlException {
@@ -632,7 +958,7 @@ public class ColumnarDmlParityTest extends AbstractCairoTest {
     private String dumpQuery(String sql) throws SqlException {
         final StringSink sink = new StringSink();
         final QueryEngine prev = sqlExecutionContext.getQueryEngine();
-        sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+        sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
         try (RecordCursorFactory factory = select(sql);
              RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
             CursorPrinter.println(cursor, factory.getMetadata(), sink);

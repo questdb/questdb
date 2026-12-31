@@ -43,7 +43,7 @@ use std::simd::cmp::{SimdOrd, SimdPartialOrd};
 use std::simd::num::SimdInt;
 use std::simd::{i64x8, u64x8, Select};
 use std::slice;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
@@ -68,13 +68,15 @@ use crate::parquet_write::schema::{
     build_column_infos_from_partition, to_compressions, to_encodings, to_parquet_schema, Column,
     ParquetEncodingConfig, Partition,
 };
-use crate::parquet_write::spill::{
-    ActiveBlockSlice, GroupedPicks, MergeColScratch, RowPick, SpillColKind, SpillColSlice,
-    SpillFileHandle, SpillMergeCursor, SpillRunMeta, SpillWriter, SPILL_MAX_BLOCK_RAW_BYTES,
-};
+use crate::parquet_write::sizing::{compute_spill_chunk_rows, normalize_max_bytes};
 use crate::parquet_write::varchar::{
     HEADER_FLAGS_WIDTH, HEADER_FLAG_ASCII, HEADER_FLAG_INLINED, HEADER_FLAG_NULL,
     LENGTH_LIMIT_BYTES, VARCHAR_MAX_BYTES_FULLY_INLINED, VARCHAR_MAX_COLUMN_SIZE,
+};
+use crate::spill::{
+    ActiveBlockSlice, GroupedPicks, I64AscKey, MergeColScratch, RowPick, SpillColKind,
+    SpillColSlice, SpillError, SpillFileHandle, SpillMergeCursor, SpillRunMeta, SpillWriter,
+    SPILL_MAX_BLOCK_RAW_BYTES,
 };
 use crate::POOL;
 
@@ -1664,8 +1666,96 @@ fn permute_col_buffer(
 // PartitionBuffer & DirectParquetSink
 // ---------------------------------------------------------------------------
 
+/// Writeback cadence (`32 MiB`) for non-blocking `sync_file_range(SYNC_FILE_RANGE_WRITE)`
+/// on Linux during Stage-2 Parquet/Native partition emission.
+#[cfg(target_os = "linux")]
+const SYNC_FILE_RANGE_CHUNK_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Best-effort non-blocking Linux writeback hint for an already-written range on `file`.
+#[inline]
+fn advise_async_writeback(file: &File, offset: u64, len: u64) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd;
+        if len > 0 {
+            // SAFETY: `file.as_raw_fd()` is a live open FD; `SYNC_FILE_RANGE_WRITE` is non-blocking.
+            unsafe {
+                let _ = libc::sync_file_range(
+                    file.as_raw_fd(),
+                    offset as libc::off64_t,
+                    len as libc::off64_t,
+                    libc::SYNC_FILE_RANGE_WRITE,
+                );
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (file, offset, len);
+    }
+}
+
+/// Thin `Write` wrapper around `File` that triggers non-blocking Linux background writeback
+/// every `32 MiB` so multi-GB partition writes overlap disk flushing with CPU encoding.
+struct SyncRangeWriter {
+    file: File,
+    #[cfg(target_os = "linux")]
+    written_bytes: u64,
+    #[cfg(target_os = "linux")]
+    synced_bytes: u64,
+}
+
+impl SyncRangeWriter {
+    #[inline]
+    fn new(file: File) -> Self {
+        Self {
+            file,
+            #[cfg(target_os = "linux")]
+            written_bytes: 0,
+            #[cfg(target_os = "linux")]
+            synced_bytes: 0,
+        }
+    }
+}
+
+impl Write for SyncRangeWriter {
+    #[inline]
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.file.write(buf)?;
+        #[cfg(target_os = "linux")]
+        {
+            self.written_bytes = self.written_bytes.saturating_add(n as u64);
+            if self.written_bytes.saturating_sub(self.synced_bytes) >= SYNC_FILE_RANGE_CHUNK_BYTES {
+                let flush_end = self.written_bytes & !4095u64;
+                let len = flush_end.saturating_sub(self.synced_bytes);
+                if len > 0 {
+                    advise_async_writeback(&self.file, self.synced_bytes, len);
+                    self.synced_bytes = flush_end;
+                }
+            }
+        }
+        Ok(n)
+    }
+
+    #[inline]
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.flush()?;
+        #[cfg(target_os = "linux")]
+        {
+            if self.synced_bytes > 0 {
+                let tail = self.written_bytes.saturating_sub(self.synced_bytes);
+                if tail > 0 {
+                    advise_async_writeback(&self.file, self.synced_bytes, tail);
+                    self.synced_bytes = self.written_bytes;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 struct StreamedPartitionWriter {
-    chunked: ChunkedWriter<File>,
+    chunked: ChunkedWriter<SyncRangeWriter>,
     additional_meta: Vec<KeyValue>,
     sorting_columns: Option<Vec<SortingColumn>>,
     dest_path: String,
@@ -1833,6 +1923,7 @@ pub struct DirectEncodeOptions {
     pub statistics_enabled: bool,
     pub raw_array_encoding: bool,
     pub row_group_size: Option<usize>,
+    pub row_group_max_bytes: Option<usize>,
     pub data_page_size: Option<usize>,
     pub version: i32,
     pub bloom_filter_fpp: f64,
@@ -1863,6 +1954,7 @@ pub struct DirectParquetSink {
     // Bounded-memory LZ4 columnar sorted-run spill state (Mode 3, shared across COPY/CTAS/INSERT).
     spill_dir: Option<PathBuf>,
     spill_threshold_bytes: usize,
+    spill_ram_budget: Option<Arc<AtomicUsize>>,
     spill_worker_id: u32,
     spill_writer: Option<SpillWriter>,
     has_spilled: bool,
@@ -1960,6 +2052,7 @@ impl DirectParquetSink {
             has_any_streamed: false,
             spill_dir: None,
             spill_threshold_bytes: 0,
+            spill_ram_budget: None,
             spill_worker_id: 0,
             spill_writer: None,
             has_spilled: false,
@@ -1969,8 +2062,21 @@ impl DirectParquetSink {
     /// Configures bounded-memory LZ4 columnar run spilling (Mode 3) for unsorted loads
     /// that exceed `threshold_bytes`.
     pub fn configure_spill(&mut self, dir: PathBuf, threshold_bytes: usize, worker_id: u32) {
+        self.configure_spill_with_ram_budget(dir, threshold_bytes, None, worker_id);
+    }
+
+    /// Configures bounded-memory LZ4 columnar run spilling with an optional shared
+    /// RAM-first compressed run pool budget (`ram_budget`).
+    pub fn configure_spill_with_ram_budget(
+        &mut self,
+        dir: PathBuf,
+        threshold_bytes: usize,
+        ram_budget: Option<Arc<AtomicUsize>>,
+        worker_id: u32,
+    ) {
         self.spill_dir = Some(dir);
         self.spill_threshold_bytes = threshold_bytes;
+        self.spill_ram_budget = ram_budget;
         self.spill_worker_id = worker_id;
     }
 
@@ -2026,10 +2132,11 @@ impl DirectParquetSink {
             } else {
                 SPILL_MAX_BLOCK_RAW_BYTES
             };
-            self.spill_writer = Some(SpillWriter::create(
+            self.spill_writer = Some(SpillWriter::create_with_ram_budget(
                 dir,
                 self.spill_worker_id,
                 max_block_raw,
+                self.spill_ram_budget.clone(),
                 self.allocator.clone(),
             )?);
         }
@@ -2067,7 +2174,7 @@ impl DirectParquetSink {
                 let mut col_slices: Vec<SpillColSlice<'_>> = Vec::with_capacity(specs_len);
                 for col in &part.cols {
                     let slice = match col {
-                        ColBuffer::Timestamps(ts) => SpillColSlice::Timestamps(ts.as_slice()),
+                        ColBuffer::Timestamps(ts) => SpillColSlice::from_i64(ts.as_slice()),
                         ColBuffer::Fixed { data, elem_size, .. } => {
                             SpillColSlice::Fixed { data: data.as_slice(), elem_size: *elem_size }
                         }
@@ -2083,10 +2190,9 @@ impl DirectParquetSink {
                     };
                     col_slices.push(slice);
                 }
-                writer.spill_sorted_partition(
+                writer.spill_run(
                     part.partition_ts,
                     part.buffered_rows,
-                    ts_col_idx,
                     &col_slices,
                     sort_order.as_deref(),
                     cancel_flag,
@@ -2805,7 +2911,7 @@ impl DirectParquetSink {
             if let Some((handle, runs)) = self.finish_spill_writer()? {
                 handles.push(handle);
                 for run in runs {
-                    by_part_ts.entry(run.part_ts).or_default().push((0, run));
+                    by_part_ts.entry(run.group_key).or_default().push((0, run));
                 }
             }
             let part_ts_order: Vec<i64> = self.partitions.iter().map(|p| p.partition_ts).collect();
@@ -3319,6 +3425,7 @@ impl DirectParquetSink {
             has_any_streamed: false,
             spill_dir: None,
             spill_threshold_bytes: 0,
+            spill_ram_budget: None,
             spill_worker_id: 0,
             spill_writer: None,
             has_spilled: false,
@@ -3504,7 +3611,7 @@ impl DirectParquetSink {
             let mut cursor = SpillMergeCursor::new(
                 &handles,
                 num_cols,
-                ts_col_idx,
+                I64AscKey { col_idx: ts_col_idx },
                 item.runs,
                 allocator.clone(),
             )?;
@@ -3516,10 +3623,11 @@ impl DirectParquetSink {
                 .iter()
                 .zip(col_kinds.iter())
                 .map(|(s, kind)| match kind {
-                    SpillColKind::Varchar | SpillColKind::String | SpillColKind::Binary => {
-                        Some(item.dest_dir.join(format!("{}.i", s.name)))
-                    }
-                    SpillColKind::Timestamps | SpillColKind::Fixed { .. } => None,
+                    SpillColKind::Varchar
+                    | SpillColKind::String
+                    | SpillColKind::Binary
+                    | SpillColKind::Array => Some(item.dest_dir.join(format!("{}.i", s.name))),
+                    SpillColKind::Fixed { .. } => None,
                 })
                 .collect();
             let mut out_ts = AcVec::new_in(allocator.clone());
@@ -3537,12 +3645,18 @@ impl DirectParquetSink {
 
             loop {
                 let req = remaining.min(part_chunk_rows);
-                let got = cursor.next_chunk(
+                out_ts.clear();
+                out_ts.reserve(req).map_err(|_| oom_err())?;
+                let got = cursor.next_chunk_with(
                     req,
-                    &mut out_ts,
                     &mut picks,
                     &mut active_slices,
                     cancel_flag,
+                    |ts_block, row| {
+                        out_ts
+                            .push(ts_block[row])
+                            .map_err(|_| SpillError::out_of_memory())
+                    },
                 )?;
                 if got == 0 {
                     break;
@@ -3593,7 +3707,11 @@ impl DirectParquetSink {
 
                     let mut df = open_append_or_create(&col_d_paths[c], chunk_idx == 0)?;
                     if !ws.out_data.is_empty() {
+                        let prev_off = *cum_off;
                         df.write_all(&ws.out_data).map_err(ParquetError::from)?;
+                        if ws.out_data.len() >= 16 * 1024 * 1024 {
+                            advise_async_writeback(&df, prev_off, ws.out_data.len() as u64);
+                        }
                     }
                     drop(df);
 
@@ -3654,7 +3772,15 @@ impl DirectParquetSink {
                                     fmt_err!(InvalidLayout, "varlen data offset overflow")
                                 })?;
                         }
-                        SpillColKind::Timestamps | SpillColKind::Fixed { .. } => {}
+                        SpillColKind::Fixed { .. } => {
+                            *cum_off = cum_off.saturating_add(ws.out_data.len() as u64);
+                        }
+                        SpillColKind::Array => {
+                            return Err(fmt_err!(
+                                Unsupported,
+                                "direct native spill does not support Array columns"
+                            ));
+                        }
                     }
                     Ok(())
                 };
@@ -3696,7 +3822,7 @@ impl DirectParquetSink {
 
 fn spill_col_kind_of(spec: &ColSpec) -> SpillColKind {
     if spec.is_designated_timestamp {
-        return SpillColKind::Timestamps;
+        return SpillColKind::Fixed { elem_size: std::mem::size_of::<i64>() };
     }
     match spec.col_type.tag() {
         ColumnTypeTag::Varchar => SpillColKind::Varchar,
@@ -3800,7 +3926,7 @@ fn finalize_workers_to_spill_runs(
             handles.push(handle);
             for run in runs {
                 by_part_ts
-                    .entry(run.part_ts)
+                    .entry(run.group_key)
                     .or_default()
                     .push((file_idx, run));
             }
@@ -3885,10 +4011,11 @@ fn encode_spilled_runs_parquet(
         Some(w) => Some(transpose_worker_sym_remaps(w, num_cols)?),
         None => None,
     };
-    let chunk_rows = opts
+    let max_rg_rows = opts
         .row_group_size
         .unwrap_or(crate::parquet_write::DEFAULT_ROW_GROUP_SIZE)
-        .clamp(4_096, 250_000);
+        .max(1);
+    let max_rg_bytes = normalize_max_bytes(opts.row_group_max_bytes);
     // Enable nested column-level parallelism whenever not under a tight memory budget:
     // Rayon's work-stealing pool naturally keeps outer partitions saturated while lending
     // idle cores to remaining large partitions during a skewed tail (and gives 1-partition
@@ -3903,6 +4030,7 @@ fn encode_spilled_runs_parquet(
         meta_fd: i32,
         runs: Vec<(usize, SpillRunMeta)>,
         total_rows: usize,
+        total_raw_bytes: u64,
     }
 
     let mut work_items: Vec<ParquetSpillWorkItem> = Vec::with_capacity(num_parts);
@@ -3910,6 +4038,9 @@ fn encode_spilled_runs_parquet(
         let (out_pos, dest_path, meta_fd) = target_for_part[p_idx].take().unwrap();
         let runs = by_part_ts.remove(&part_ts).unwrap_or_default();
         let total_rows: usize = runs.iter().map(|(_, r)| r.total_rows).sum();
+        let total_raw_bytes: u64 = runs
+            .iter()
+            .fold(0u64, |acc, (_, r)| acc.saturating_add(r.raw_bytes));
         work_items.push(ParquetSpillWorkItem {
             part_ts,
             out_pos,
@@ -3917,6 +4048,7 @@ fn encode_spilled_runs_parquet(
             meta_fd,
             runs,
             total_rows,
+            total_raw_bytes,
         });
     }
     // LPT (Longest Processing Time first): start heaviest partitions at t=0 to eliminate tail
@@ -3939,9 +4071,10 @@ fn encode_spilled_runs_parquet(
             meta_fd,
             runs,
             total_rows,
+            total_raw_bytes,
         } = item;
-        let min_ts = runs.iter().map(|(_, r)| r.min_ts).min().unwrap_or(i64::MAX);
-        let max_ts = runs.iter().map(|(_, r)| r.max_ts).max().unwrap_or(i64::MIN);
+        let mut min_ts = i64::MAX;
+        let mut max_ts = i64::MIN;
         if total_rows == 0 {
             return Ok((
                 out_pos,
@@ -3955,8 +4088,13 @@ fn encode_spilled_runs_parquet(
             ));
         }
 
-        let mut cursor =
-            SpillMergeCursor::new(handles, num_cols, ts_col_idx, runs, allocator.clone())?;
+        let mut cursor = SpillMergeCursor::new(
+            handles,
+            num_cols,
+            I64AscKey { col_idx: ts_col_idx },
+            runs,
+            allocator.clone(),
+        )?;
         let mut chunk_part = PartitionBuffer::new(part_ts, specs, allocator)?;
         let mut picks: Vec<RowPick> = Vec::new();
         let mut active_slices: Vec<ActiveBlockSlice> = Vec::new();
@@ -3970,6 +4108,8 @@ fn encode_spilled_runs_parquet(
         } else {
             None
         };
+        let chunk_rows =
+            compute_spill_chunk_rows(total_rows, total_raw_bytes, max_rg_rows, max_rg_bytes);
         let part_chunk_rows = total_rows.min(chunk_rows);
         let mut remaining = total_rows;
         let mut sw_opt: Option<StreamedPartitionWriter> = None;
@@ -3979,13 +4119,26 @@ fn encode_spilled_runs_parquet(
                 ColBuffer::Timestamps(v) => std::mem::replace(v, AcVec::new_in(allocator.clone())),
                 _ => unreachable!("designated timestamp column must be ColBuffer::Timestamps"),
             };
-            let got = cursor.next_chunk(
-                remaining.min(part_chunk_rows),
-                &mut out_ts,
+            let req = remaining.min(part_chunk_rows);
+            out_ts.clear();
+            out_ts.reserve(req).map_err(|_| oom_err())?;
+            let got = cursor.next_chunk_with(
+                req,
                 &mut picks,
                 &mut active_slices,
                 cancel_flag,
+                |ts_block, row| {
+                    out_ts
+                        .push(ts_block[row])
+                        .map_err(|_| SpillError::out_of_memory())
+                },
             )?;
+            if got > 0 {
+                if min_ts == i64::MAX {
+                    min_ts = out_ts[0];
+                }
+                max_ts = *out_ts.last().unwrap();
+            }
             if let ColBuffer::Timestamps(v) = &mut chunk_part.cols[ts_col_idx] {
                 *v = out_ts;
             }
@@ -4016,30 +4169,34 @@ fn encode_spilled_runs_parquet(
                 }
                 let remaps_for_col = col_remaps.as_ref().and_then(|cr| cr[c].as_deref());
                 match col_buf {
-                    ColBuffer::Fixed { data, .. } => cursor.materialize_column(
-                        c,
-                        col_kinds[c],
-                        &grouped_picks,
-                        &active_slices,
-                        remaps_for_col,
-                        data,
-                        dummy_aux,
-                        dummy_aux_i64,
-                        scratch,
-                        cancel_flag,
-                    ),
-                    ColBuffer::Varchar { aux, data } => cursor.materialize_column(
-                        c,
-                        col_kinds[c],
-                        &grouped_picks,
-                        &active_slices,
-                        None,
-                        data,
-                        aux,
-                        dummy_aux_i64,
-                        scratch,
-                        cancel_flag,
-                    ),
+                    ColBuffer::Fixed { data, .. } => cursor
+                        .materialize_column(
+                            c,
+                            col_kinds[c],
+                            &grouped_picks,
+                            &active_slices,
+                            remaps_for_col,
+                            data,
+                            dummy_aux,
+                            dummy_aux_i64,
+                            scratch,
+                            cancel_flag,
+                        )
+                        .map_err(ParquetError::from),
+                    ColBuffer::Varchar { aux, data } => cursor
+                        .materialize_column(
+                            c,
+                            col_kinds[c],
+                            &grouped_picks,
+                            &active_slices,
+                            None,
+                            data,
+                            aux,
+                            dummy_aux_i64,
+                            scratch,
+                            cancel_flag,
+                        )
+                        .map_err(ParquetError::from),
                     ColBuffer::String { aux, data } | ColBuffer::Binary { aux, data } => cursor
                         .materialize_column(
                             c,
@@ -4052,7 +4209,8 @@ fn encode_spilled_runs_parquet(
                             aux,
                             scratch,
                             cancel_flag,
-                        ),
+                        )
+                        .map_err(ParquetError::from),
                     ColBuffer::Timestamps(_) => unreachable!(),
                 }
             };
@@ -4431,12 +4589,13 @@ fn open_streamed_partition_writer(
     let sorting_columns = Some(vec![SortingColumn::new(ts_col_idx as i32, false, false)]);
     let seq_txn = SeqTxn::new(opts.seq_txn);
 
-    let writer = ParquetWriter::new(file)
+    let writer = ParquetWriter::new(SyncRangeWriter::new(file))
         .with_version(version)
         .with_compression(compression)
         .with_statistics(opts.statistics_enabled)
         .with_raw_array_encoding(opts.raw_array_encoding)
         .with_row_group_size(opts.row_group_size)
+        .with_row_group_max_bytes(opts.row_group_max_bytes)
         .with_data_page_size(opts.data_page_size)
         .with_sorting_columns(sorting_columns.clone())
         .with_parallel(parallel)
@@ -4615,19 +4774,20 @@ fn write_sorted_partition_parquet(
         remapped_syms,
         false,
     )?;
-    let mut file = File::create(dest_path)
+    let file = File::create(dest_path)
         .map_err(ParquetError::from)
         .with_context(|_| format!("could not create parquet file {}", dest_path.display()))?;
 
     let sorting_columns = Some(vec![SortingColumn::new(ts_col_idx as i32, false, false)]);
     let seq_txn = SeqTxn::new(opts.seq_txn);
 
-    let writer = ParquetWriter::new(&mut file)
+    let writer = ParquetWriter::new(SyncRangeWriter::new(file))
         .with_version(version)
         .with_compression(compression)
         .with_statistics(opts.statistics_enabled)
         .with_raw_array_encoding(opts.raw_array_encoding)
         .with_row_group_size(opts.row_group_size)
+        .with_row_group_max_bytes(opts.row_group_max_bytes)
         .with_data_page_size(opts.data_page_size)
         .with_sorting_columns(sorting_columns.clone())
         .with_parallel(parallel)
@@ -5078,6 +5238,7 @@ mod jni_bridge {
         statistics_enabled: jboolean,
         raw_array_encoding: jboolean,
         row_group_size: jlong,
+        row_group_max_bytes: jlong,
         data_page_size: jlong,
         version: jint,
         bloom_filter_fpp: jdouble,
@@ -5092,6 +5253,7 @@ mod jni_bridge {
             || dest_path_ptr.is_null()
             || dest_path_len <= 0
             || symbol_desc_count < 0
+            || row_group_max_bytes < 0
             || (symbol_desc_count > 0 && symbol_descs_ptr.is_null())
         {
             let mut err = fmt_err!(
@@ -5119,6 +5281,11 @@ mod jni_bridge {
             raw_array_encoding: raw_array_encoding != 0,
             row_group_size: if row_group_size > 0 {
                 Some(row_group_size as usize)
+            } else {
+                None
+            },
+            row_group_max_bytes: if row_group_max_bytes > 0 {
+                Some(row_group_max_bytes as usize)
             } else {
                 None
             },
@@ -5217,6 +5384,7 @@ mod jni_bridge {
         statistics_enabled: jboolean,
         raw_array_encoding: jboolean,
         row_group_size: jlong,
+        row_group_max_bytes: jlong,
         data_page_size: jlong,
         version: jint,
         bloom_filter_fpp: jdouble,
@@ -5228,6 +5396,7 @@ mod jni_bridge {
         if sink_ptr.is_null()
             || target_count < 0
             || symbol_desc_count < 0
+            || row_group_max_bytes < 0
             || (target_count > 0 && targets_ptr.is_null())
             || (symbol_desc_count > 0 && symbol_descs_ptr.is_null())
         {
@@ -5242,6 +5411,11 @@ mod jni_bridge {
             raw_array_encoding: raw_array_encoding != 0,
             row_group_size: if row_group_size > 0 {
                 Some(row_group_size as usize)
+            } else {
+                None
+            },
+            row_group_max_bytes: if row_group_max_bytes > 0 {
+                Some(row_group_max_bytes as usize)
             } else {
                 None
             },
@@ -5328,9 +5502,15 @@ mod jni_bridge {
         dir_ptr: *const u8,
         dir_len: jint,
         threshold_bytes: jlong,
+        ram_spill_budget_bytes: jlong,
     ) {
         let env = &mut env;
-        if sink_ptr.is_null() || dir_ptr.is_null() || dir_len <= 0 || threshold_bytes < 0 {
+        if sink_ptr.is_null()
+            || dir_ptr.is_null()
+            || dir_len <= 0
+            || threshold_bytes < 0
+            || ram_spill_budget_bytes < 0
+        {
             let err = fmt_err!(InvalidLayout, "invalid arguments to nativeConfigureSpill");
             err.into_cairo_exception().throw::<()>(env);
             return;
@@ -5346,9 +5526,19 @@ mod jni_bridge {
                 return;
             }
         };
+        let ram_budget = if ram_spill_budget_bytes > 0 {
+            Some(Arc::new(AtomicUsize::new(ram_spill_budget_bytes as usize)))
+        } else {
+            None
+        };
         // SAFETY: valid sink pointer exclusively owned by caller.
         let sink = unsafe { &mut *sink_ptr };
-        sink.configure_spill(PathBuf::from(dir_str), threshold_bytes as usize, 0);
+        sink.configure_spill_with_ram_budget(
+            PathBuf::from(dir_str),
+            threshold_bytes as usize,
+            ram_budget,
+            0,
+        );
     }
 
     #[no_mangle]
@@ -5825,6 +6015,7 @@ mod tests {
             statistics_enabled: true,
             raw_array_encoding: false,
             row_group_size: Some(100),
+            row_group_max_bytes: None,
             data_page_size: None,
             version: 1,
             bloom_filter_fpp: 0.01,
@@ -6174,6 +6365,7 @@ mod tests {
             statistics_enabled: true,
             raw_array_encoding: false,
             row_group_size: None,
+            row_group_max_bytes: None,
             data_page_size: None,
             version: 1,
             bloom_filter_fpp: 0.01,
@@ -6292,6 +6484,7 @@ mod tests {
             statistics_enabled: true,
             raw_array_encoding: false,
             row_group_size: None,
+            row_group_max_bytes: None,
             data_page_size: None,
             version: 1,
             bloom_filter_fpp: 0.01,
@@ -6416,6 +6609,7 @@ mod tests {
             statistics_enabled: true,
             raw_array_encoding: false,
             row_group_size: None,
+            row_group_max_bytes: None,
             data_page_size: None,
             version: 1,
             bloom_filter_fpp: 0.01,
@@ -6742,6 +6936,7 @@ mod tests {
             statistics_enabled: true,
             raw_array_encoding: false,
             row_group_size: Some(2_000),
+            row_group_max_bytes: None,
             data_page_size: Some(64 * 1024),
             version: 1,
             bloom_filter_fpp: 0.01,
@@ -6842,6 +7037,7 @@ mod tests {
             statistics_enabled: true,
             raw_array_encoding: false,
             row_group_size: Some(1_000),
+            row_group_max_bytes: None,
             data_page_size: Some(64 * 1024),
             version: 1,
             bloom_filter_fpp: 0.01,
@@ -7294,6 +7490,7 @@ mod tests {
             statistics_enabled: true,
             raw_array_encoding: false,
             row_group_size: Some(row_group_size),
+            row_group_max_bytes: None,
             data_page_size: Some(64 * 1024),
             version: 1,
             bloom_filter_fpp: 0.01,
@@ -7496,6 +7693,7 @@ mod tests {
                 statistics_enabled: true,
                 raw_array_encoding: false,
                 row_group_size: Some(4_096),
+                row_group_max_bytes: None,
                 data_page_size: None,
                 version: 1,
                 bloom_filter_fpp: 0.01,
@@ -7660,6 +7858,7 @@ mod tests {
             statistics_enabled: true,
             raw_array_encoding: false,
             row_group_size: Some(100_000),
+            row_group_max_bytes: None,
             data_page_size: None,
             version: 1,
             bloom_filter_fpp: 0.01,

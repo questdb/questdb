@@ -67,6 +67,8 @@ public final class JoinInput implements PlanFactSource {
     private LogicalPlan input;
     private boolean isDecorrelated;
     private boolean isDependent;
+    private boolean isExpressionSubquery;
+    private @Nullable Subquery expressionSubquery;
     private boolean isGroupByPlaced;
     private boolean isMasterNullingReduced;
     private boolean isNullKeyGateJitEligible;
@@ -184,6 +186,8 @@ public final class JoinInput implements PlanFactSource {
         input = null;
         isDecorrelated = false;
         isDependent = false;
+        isExpressionSubquery = false;
+        expressionSubquery = null;
         isGroupByPlaced = false;
         hintedBuildSide = null;
         isMasterNullingReduced = false;
@@ -703,6 +707,14 @@ public final class JoinInput implements PlanFactSource {
         return isNullKeyGateJitEligible;
     }
 
+    public @Nullable Subquery getExpressionSubquery() {
+        return expressionSubquery;
+    }
+
+    public boolean isExpressionSubquery() {
+        return isExpressionSubquery;
+    }
+
     public boolean isSubquery() {
         return isSubquery;
     }
@@ -717,6 +729,8 @@ public final class JoinInput implements PlanFactSource {
 
     public JoinInput of(LogicalPlan input, JoinKind joinType, CharSequence bindingAlias, int position) {
         this.input = Objects.requireNonNull(input);
+        this.isExpressionSubquery = false;
+        this.expressionSubquery = null;
         this.isSubquery = false;
         this.joinType = Objects.requireNonNull(joinType);
         this.bindingAlias = bindingAlias;
@@ -727,6 +741,8 @@ public final class JoinInput implements PlanFactSource {
 
     public JoinInput ofUnnest(UnnestSpec unnest, CharSequence bindingAlias, int position) {
         this.input = null;
+        this.isExpressionSubquery = false;
+        this.expressionSubquery = null;
         this.isSubquery = false;
         this.joinType = JoinKind.UNNEST;
         this.bindingAlias = bindingAlias;
@@ -911,6 +927,16 @@ public final class JoinInput implements PlanFactSource {
         this.slaveNullKeyCheck = slaveNullKeyCheck;
     }
 
+    public void setExpressionSubquery(boolean isExpressionSubquery) {
+        this.isExpressionSubquery = isExpressionSubquery;
+        this.expressionSubquery = null;
+    }
+
+    public void setExpressionSubquery(Subquery expressionSubquery) {
+        this.isExpressionSubquery = true;
+        this.expressionSubquery = Objects.requireNonNull(expressionSubquery);
+    }
+
     public void setSubquery(boolean isSubquery) {
         this.isSubquery = isSubquery;
     }
@@ -950,6 +976,8 @@ public final class JoinInput implements PlanFactSource {
         visitor.fact("hints", hints);
         visitor.fact("isDecorrelated", isDecorrelated);
         visitor.fact("isDependent", isDependent);
+        visitor.fact("expressionSubquery", expressionSubquery);
+        visitor.fact("isExpressionSubquery", isExpressionSubquery);
         visitor.fact("isGroupByPlaced", isGroupByPlaced);
         visitor.fact("hintedBuildSide", hintedBuildSide);
         visitor.fact("isMasterNullingReduced", isMasterNullingReduced);

@@ -26,6 +26,7 @@ package io.questdb.test.griffin.batch;
 
 import io.questdb.PropertyKey;
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.CursorPrinter;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.arr.DirectArray;
 import io.questdb.cairo.arr.DoubleArrayParser;
@@ -719,25 +720,71 @@ public class NativeArrayExpressionTest extends AbstractCairoTest {
                         FROM long_sequence(5_000)
                     )
                     """);
-            final String[] queries = {
-                    "SELECT ARRAY[a], ARRAY[a, b], ARRAY[a, b, c], ARRAY[a, b, c, d] FROM arr_e2e WHERE flag",
-                    "SELECT ARRAY[a, b, c, d, 5.0], ARRAY[]::DOUBLE[], ARRAY[[a, b], [c, d]], ARRAY[[[a], [b]], [[c], [d]]] FROM arr_e2e WHERE a IS NOT NULL",
-                    "SELECT ARRAY[flag, a > 0], CASE WHEN flag THEN ARRAY[a, b, c] END FROM arr_e2e",
-                    "SELECT ARRAY[1.0, 2.0, 3.0], CASE WHEN x % 2 = 0 THEN ARRAY[a, b, c] ELSE ARRAY[c, b, a] END FROM arr_e2e WHERE x <= 500",
-            };
-            for (String sql : queries) {
-                final StringSink expected = new StringSink();
-                final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
-                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
-                TestUtils.printSql(engine, sqlExecutionContext, sql, expected);
-                final StringSink actual = new StringSink();
-                sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
-                try {
-                    TestUtils.printSql(engine, sqlExecutionContext, sql, actual);
-                } finally {
-                    sqlExecutionContext.setQueryEngine(previousEngine);
+            final StringSink expected0 = new StringSink();
+            final StringSink expected1 = new StringSink();
+            final StringSink expected2 = new StringSink();
+            final StringSink expected3 = new StringSink();
+            for (int x = 1; x <= 5_000; x++) {
+                final boolean flag = x % 3 != 0;
+                final String a = x % 7 == 0 ? "null" : Double.toString(x * 1.5);
+                final String b = x % 5 == 0 ? "null" : Double.toString(-x * 0.25);
+                final String c = Double.toString(x % 11);
+                final String d = Double.toString(x % 13);
+                if (flag) {
+                    expected0.put('[').put(a).put("]\t[")
+                            .put(a).put(',').put(b).put("]\t[")
+                            .put(a).put(',').put(b).put(',').put(c).put("]\t[")
+                            .put(a).put(',').put(b).put(',').put(c).put(',').put(d).put("]\n");
                 }
-                TestUtils.assertEquals(sql, expected, actual);
+                if (x % 7 != 0) {
+                    expected1.put('[').put(a).put(',').put(b).put(',').put(c).put(',').put(d).put(",5.0]\t[]\t[[")
+                            .put(a).put(',').put(b).put("],[").put(c).put(',').put(d).put("]]\t[[[")
+                            .put(a).put("],[").put(b).put("]],[[").put(c).put("],[").put(d).put("]]]\n");
+                }
+                expected2.put('[').put(flag ? "1.0" : "0.0").put(',').put(x % 7 != 0 ? "1.0" : "0.0").put("]\t");
+                if (flag) {
+                    expected2.put('[').put(a).put(',').put(b).put(',').put(c).put("]\n");
+                } else {
+                    expected2.put("null\n");
+                }
+                if (x <= 500) {
+                    expected3.put("[1.0,2.0,3.0]\t");
+                    if (x % 2 == 0) {
+                        expected3.put('[').put(a).put(',').put(b).put(',').put(c).put("]\n");
+                    } else {
+                        expected3.put('[').put(c).put(',').put(b).put(',').put(a).put("]\n");
+                    }
+                }
+            }
+            final int d1 = ColumnType.encodeArrayType(ColumnType.DOUBLE, 1);
+            final int d2 = ColumnType.encodeArrayType(ColumnType.DOUBLE, 2);
+            final int d3 = ColumnType.encodeArrayType(ColumnType.DOUBLE, 3);
+            final Object[][] cases = {
+                    {"SELECT ARRAY[a], ARRAY[a, b], ARRAY[a, b, c], ARRAY[a, b, c, d] FROM arr_e2e WHERE flag", expected0, new int[]{d1, d1, d1, d1}},
+                    {"SELECT ARRAY[a, b, c, d, 5.0], ARRAY[]::DOUBLE[], ARRAY[[a, b], [c, d]], ARRAY[[[a], [b]], [[c], [d]]] FROM arr_e2e WHERE a IS NOT NULL", expected1, new int[]{d1, d1, d2, d3}},
+                    {"SELECT ARRAY[flag, a > 0], CASE WHEN flag THEN ARRAY[a, b, c] END FROM arr_e2e", expected2, new int[]{d1, d1}},
+                    {"SELECT ARRAY[1.0, 2.0, 3.0], CASE WHEN x % 2 = 0 THEN ARRAY[a, b, c] ELSE ARRAY[c, b, a] END FROM arr_e2e WHERE x <= 500", expected3, new int[]{d1, d1}},
+            };
+            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
+            sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+            try {
+                final StringSink actual = new StringSink();
+                for (Object[] c : cases) {
+                    final String sql = (String) c[0];
+                    final StringSink expected = (StringSink) c[1];
+                    final int[] expectedTypes = (int[]) c[2];
+                    try (RecordCursorFactory factory = select(sql);
+                         RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        Assert.assertEquals(sql, expectedTypes.length, factory.getMetadata().getColumnCount());
+                        for (int i = 0; i < expectedTypes.length; i++) {
+                            Assert.assertEquals(sql + " col " + i, expectedTypes[i], factory.getMetadata().getColumnType(i));
+                        }
+                        CursorPrinter.println(cursor, factory.getMetadata(), actual, false, false);
+                    }
+                    TestUtils.assertEquals(sql, expected, actual);
+                }
+            } finally {
+                sqlExecutionContext.setQueryEngine(previousEngine);
             }
         });
     }

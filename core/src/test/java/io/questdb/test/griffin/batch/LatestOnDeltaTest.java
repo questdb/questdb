@@ -55,7 +55,7 @@ import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * LATEST ON over a partition with a delta, whose index a single thread at a time reads, so that the driver reads the rows of
- * the keys as it claims a frame. The rows of the table without an index, read by legacy, are the reference.
+ * the keys as it claims a frame.
  */
 public class LatestOnDeltaTest extends AbstractCairoTest {
     private static final int KEYS = 5;
@@ -102,16 +102,16 @@ public class LatestOnDeltaTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testParallelReadMatchesLegacy() throws Exception {
+    public void testParallelRead() throws Exception {
         final TestWorkerPool pool = new TestWorkerPool("latest-delta", 4, Metrics.DISABLED, WorkerPoolMode.FIBER_HOST);
-        assertMemoryLeak(() -> TestUtils.execute(pool, (engine, compiler, context) -> assertMatchesLegacy(engine, compiler, context), configuration, LOG));
+        assertMemoryLeak(() -> TestUtils.execute(pool, (engine, compiler, context) -> assertDeltaReads(engine, compiler, context), configuration, LOG));
     }
 
     @Test
-    public void testSerialReadMatchesLegacy() throws Exception {
+    public void testSerialRead() throws Exception {
         assertMemoryLeak(() -> {
             try (SqlCompiler compiler = engine.getSqlCompiler()) {
-                assertMatchesLegacy(engine, compiler, sqlExecutionContext);
+                assertDeltaReads(engine, compiler, sqlExecutionContext);
             }
         });
     }
@@ -146,29 +146,93 @@ public class LatestOnDeltaTest extends AbstractCairoTest {
         });
     }
 
-    private static void assertMatchesLegacy(CairoEngine engine, SqlCompiler compiler, SqlExecutionContext context) throws Exception {
+    private static void assertDeltaReads(CairoEngine engine, SqlCompiler compiler, SqlExecutionContext context) throws Exception {
         withDelta(engine, context, () -> {
-            for (String filter : new String[]{
-                    "k = 'k3'",
-                    "k IN ('k1', 'k4', 'none')",
-                    "k IN ('k0', 'k1', 'k2', 'k3', 'k4')",
+            final String[][] cases = {
+                    {
+                            "k = 'k3'",
+                            """
+                            x\tk\tv\tts
+                            19998\tk3\tv19999\t1970-01-01T00:00:00.019999Z
+                            """
+                    },
+                    {
+                            "k IN ('k1', 'k4', 'none')",
+                            """
+                            x\tk\tv\tts
+                            19996\tk1\tv19997\t1970-01-01T00:00:00.019997Z
+                            19999\tk4\tv20000\t1970-01-01T00:00:00.020000Z
+                            """
+                    },
+                    {
+                            "k IN ('k0', 'k1', 'k2', 'k3', 'k4')",
+                            """
+                            x\tk\tv\tts
+                            19995\tk0\tv19996\t1970-01-01T00:00:00.019996Z
+                            19996\tk1\tv19997\t1970-01-01T00:00:00.019997Z
+                            19997\tk2\tv19998\t1970-01-01T00:00:00.019998Z
+                            19998\tk3\tv19999\t1970-01-01T00:00:00.019999Z
+                            19999\tk4\tv20000\t1970-01-01T00:00:00.020000Z
+                            """
+                    },
                     // the row that passes is the first one, one of a later run, the last one, or none
-                    "k IN ('k1', 'k4') AND x % 7 = 3",
-                    "k IN ('k1', 'k2', 'k4') AND v LIKE '%77'",
-                    "k IN ('k1', 'k2', 'k4') AND x < 5_000",
-                    "k IN ('k1', 'k2', 'k4') AND x < " + KEYS,
-                    "k IN ('k1', 'k2', 'k4') AND x < 0",
-                    "k IN ('k1', 'k2') AND (k = 'k1' OR x < 0)",
-            }) {
+                    {
+                            "k IN ('k1', 'k4') AND x % 7 = 3",
+                            """
+                            x\tk\tv\tts
+                            19974\tk4\tv19975\t1970-01-01T00:00:00.019975Z
+                            19981\tk1\tv19982\t1970-01-01T00:00:00.019982Z
+                            """
+                    },
+                    {
+                            "k IN ('k1', 'k2', 'k4') AND v LIKE '%77'",
+                            """
+                            x\tk\tv\tts
+                            19976\tk1\tv19977\t1970-01-01T00:00:00.019977Z
+                            """
+                    },
+                    {
+                            "k IN ('k1', 'k2', 'k4') AND x < 5_000",
+                            """
+                            x\tk\tv\tts
+                            4996\tk1\tv4997\t1970-01-01T00:00:00.004997Z
+                            4997\tk2\tv4998\t1970-01-01T00:00:00.004998Z
+                            4999\tk4\tv5000\t1970-01-01T00:00:00.005000Z
+                            """
+                    },
+                    {
+                            "k IN ('k1', 'k2', 'k4') AND x < " + KEYS,
+                            """
+                            x\tk\tv\tts
+                            1\tk1\tv2\t1970-01-01T00:00:00.000002Z
+                            2\tk2\tv3\t1970-01-01T00:00:00.000003Z
+                            4\tk4\tv5\t1970-01-01T00:00:00.000005Z
+                            """
+                    },
+                    {
+                            "k IN ('k1', 'k2', 'k4') AND x < 0",
+                            "x\tk\tv\tts\n"
+                    },
+                    {
+                            "k IN ('k1', 'k2') AND (k = 'k1' OR x < 0)",
+                            """
+                            x\tk\tv\tts
+                            19996\tk1\tv19997\t1970-01-01T00:00:00.019997Z
+                            """
+                    },
+            };
+            for (String[] testCase : cases) {
+                final String filter = testCase[0];
+                final String expected = testCase[1];
                 final String latest = " WHERE " + filter + " LATEST ON ts PARTITION BY k";
-                context.setQueryEngine(QueryEngine.LEGACY);
-                final StringSink expected = new StringSink();
-                TestUtils.printSql(compiler, context, "SELECT * FROM plain" + latest, expected);
-                context.setQueryEngine(QueryEngine.BATCH);
+                final StringSink plainActual = new StringSink();
+                TestUtils.printSql(compiler, context, "SELECT * FROM plain" + latest, plainActual);
+                TestUtils.assertEquals("plain: " + filter, expected, plainActual);
+
                 cursorCount.set(0);
                 final StringSink actual = new StringSink();
                 TestUtils.printSql(compiler, context, "SELECT * FROM d" + latest, actual);
-                TestUtils.assertEquals(filter, expected, actual);
+                TestUtils.assertEquals("delta: " + filter, expected, actual);
                 Assert.assertTrue("no read of the index: " + filter, cursorCount.get() > 0);
             }
         });

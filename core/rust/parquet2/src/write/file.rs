@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use crate::bloom_filter::BloomFilterBuilder;
 use std::io::Write;
 use std::sync::{Arc, Mutex};
 
@@ -569,7 +569,7 @@ impl<W: Write> FileWriter<W> {
     pub fn write<E>(
         &mut self,
         row_group: RowGroupIter<'_, E>,
-        bloom_hashes: &[Option<Arc<Mutex<HashSet<u64>>>>],
+        bloom_hashes: &[Option<Arc<Mutex<BloomFilterBuilder>>>],
     ) -> std::result::Result<(), E>
     where
         E: std::error::Error + From<Error>,
@@ -585,7 +585,7 @@ impl<W: Write> FileWriter<W> {
             expected_cols,
             bloom_hashes.len()
         );
-        let default_bloom: Vec<Option<Arc<Mutex<HashSet<u64>>>>>;
+        let default_bloom: Vec<Option<Arc<Mutex<BloomFilterBuilder>>>>;
         let bloom_hashes = if bloom_hashes.is_empty() {
             default_bloom = vec![None; expected_cols];
             &default_bloom
@@ -853,7 +853,7 @@ impl<W: Write> ParquetFile<W> {
     pub fn write<E>(
         &mut self,
         row_group: RowGroupIter<'_, E>,
-        bloom_hashes: &[Option<Arc<Mutex<HashSet<u64>>>>],
+        bloom_hashes: &[Option<Arc<Mutex<BloomFilterBuilder>>>],
     ) -> std::result::Result<(), E>
     where
         E: std::error::Error + From<Error>,
@@ -871,7 +871,7 @@ impl<W: Write> ParquetFile<W> {
         &mut self,
         row_group: RowGroupIter<E>,
         ordinal: usize,
-        bloom_hashes: &[Option<Arc<Mutex<HashSet<u64>>>>],
+        bloom_hashes: &[Option<Arc<Mutex<BloomFilterBuilder>>>],
     ) -> std::result::Result<(), E>
     where
         E: std::error::Error + From<Error>,
@@ -883,7 +883,7 @@ impl<W: Write> ParquetFile<W> {
             expected_cols,
             bloom_hashes.len()
         );
-        let default_bloom: Vec<Option<Arc<Mutex<HashSet<u64>>>>>;
+        let default_bloom: Vec<Option<Arc<Mutex<BloomFilterBuilder>>>>;
         let bloom_hashes = if bloom_hashes.is_empty() {
             default_bloom = vec![None; expected_cols];
             &default_bloom
@@ -914,7 +914,7 @@ impl<W: Write> ParquetFile<W> {
         &mut self,
         row_group: RowGroupIter<'_, E>,
         ordinal: Option<i32>,
-        bloom_hashes: &[Option<Arc<Mutex<HashSet<u64>>>>],
+        bloom_hashes: &[Option<Arc<Mutex<BloomFilterBuilder>>>],
     ) -> std::result::Result<(), E>
     where
         E: std::error::Error + From<Error>,
@@ -964,7 +964,7 @@ impl<W: Write> ParquetFile<W> {
         &mut self,
         row_group: RowGroupIter<'_, E>,
         position: i32,
-        bloom_hashes: &[Option<Arc<Mutex<HashSet<u64>>>>],
+        bloom_hashes: &[Option<Arc<Mutex<BloomFilterBuilder>>>],
     ) -> std::result::Result<(), E>
     where
         E: std::error::Error + From<Error>,
@@ -1049,7 +1049,7 @@ impl<W: Write> ParquetFile<W> {
     pub fn append<E>(
         &mut self,
         row_group: RowGroupIter<'_, E>,
-        bloom_hashes: &[Option<Arc<Mutex<HashSet<u64>>>>],
+        bloom_hashes: &[Option<Arc<Mutex<BloomFilterBuilder>>>],
     ) -> std::result::Result<(), E>
     where
         E: std::error::Error + From<Error>,

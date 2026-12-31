@@ -64,6 +64,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
+import java.util.TreeMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -153,11 +154,6 @@ public class ReadCsvTest extends AbstractCairoTest {
                 @Override
                 public CharSequence getSqlCopyInputRoot() {
                     return root;
-                }
-
-                @Override
-                public ScanReadMode resolveBatchReadMode() {
-                    return ScanReadMode.IO;
                 }
             };
 
@@ -410,31 +406,120 @@ public class ReadCsvTest extends AbstractCairoTest {
             // Dimension lookup table for JOIN tests
             execute("CREATE TABLE regions AS (SELECT (x - 1)::INT RegionID, ('region_' || (x - 1))::VARCHAR rname FROM long_sequence(17))");
 
-            final String[] queries = {
+            final int clickBenchRows = 5_500;
+            final StringSink q1Expected = new StringSink();
+            q1Expected.put("EventTime\tURL\n");
+            for (int r = 0; r < 20; r++) {
+                q1Expected.put(String.format("2013-07-%02dT%02d:%02d:%02d.000000Z", 1 + (r % 28), r % 24, r % 60, (r * 3) % 60))
+                        .put("\thttp://example.com/news/item/").put(r % 43).put("?row=").put(r).put('\n');
+            }
+            final long[] regCount = new long[17];
+            final double[] regScore = new double[17];
+            final String[] regMinUrl = new String[17];
+            final long[] refreshCount = new long[17];
+            final double[] refreshScore = new double[17];
+            long reg3Count = 0;
+            long reg3WatchSum = 0;
+            for (int r = 0; r < clickBenchRows; r++) {
+                final int reg = r % 17;
+                final double score = r * 0.25;
+                final String url = "http://example.com/news/item/" + (r % 43) + "?row=" + r;
+                regCount[reg]++;
+                regScore[reg] += score;
+                if (regMinUrl[reg] == null || url.compareTo(regMinUrl[reg]) < 0) {
+                    regMinUrl[reg] = url;
+                }
+                if (r % 2 == 0) {
+                    refreshCount[reg]++;
+                    refreshScore[reg] += score;
+                }
+                if (reg == 3) {
+                    reg3Count++;
+                    reg3WatchSum += 1_000_000_000L + r;
+                }
+            }
+            final StringSink q2Expected = new StringSink();
+            q2Expected.put("RegionID\tc\tss\tmu\n");
+            final StringSink q5Expected = new StringSink();
+            q5Expected.put("RegionID\tc\ts\n");
+            final TreeMap<String, Long> regNameCounts = new TreeMap<>();
+            for (int reg = 0; reg < 17; reg++) {
+                q2Expected.put(reg).put('\t').put(regCount[reg]).put('\t').put(regScore[reg]).put('\t').put(regMinUrl[reg]).put('\n');
+                q5Expected.put(reg).put('\t').put(refreshCount[reg]).put('\t').put(refreshScore[reg]).put('\n');
+                regNameCounts.put("region_" + reg, regCount[reg]);
+            }
+            final StringSink q3Expected = new StringSink();
+            q3Expected.put("WatchID\tSearchPhrase\tTitle\n");
+            int q3Seen = 0;
+            for (int r = clickBenchRows - 1; r >= 0; r--) {
+                if (r % 3 != 0 && r % 17 == 5) {
+                    if (q3Seen >= 5 && q3Seen < 15) {
+                        q3Expected.put(1_000_000_000L + r)
+                                .put("\tsearch_phrase_").put(r % 29)
+                                .put("\ttitle_").put(r % 13).put('\n');
+                    }
+                    q3Seen++;
+                }
+            }
+            final StringSink q4Expected = new StringSink();
+            q4Expected.put("WatchID\tCounterID\n");
+            for (int r = clickBenchRows - 10; r < clickBenchRows; r++) {
+                q4Expected.put(1_000_000_000L + r).put('\t').put(100 + (r % 31)).put('\n');
+            }
+            final StringSink joinExpected = new StringSink();
+            joinExpected.put("rname\tc\n");
+            for (var entry : regNameCounts.entrySet()) {
+                joinExpected.put(entry.getKey()).put('\t').put(entry.getValue()).put('\n');
+            }
+            final StringSink winExpected = new StringSink();
+            winExpected.put("WatchID\tRegionID\trn\n");
+            for (int r = 0; r < 50; r++) {
+                winExpected.put(1_000_000_000L + r).put('\t').put(r % 17).put('\t').put((r / 17) + 1).put('\n');
+            }
+            final StringSink unionExpected = new StringSink();
+            unionExpected.put("WatchID\n");
+            for (int r = 0; r < 10; r++) {
+                unionExpected.put(1_000_000_000L + r).put('\n');
+            }
+            for (int r = 5_490; r < clickBenchRows; r++) {
+                unionExpected.put(1_000_000_000L + r).put('\n');
+            }
+            final StringSink intersectExpected = new StringSink();
+            intersectExpected.put("WatchID\n");
+            for (int r = 10; r < 20; r++) {
+                intersectExpected.put(1_000_000_000L + r).put('\n');
+            }
+            final StringSink exceptExpected = new StringSink();
+            exceptExpected.put("WatchID\n");
+            for (int r = 10; r < 15; r++) {
+                exceptExpected.put(1_000_000_000L + r).put('\n');
+            }
+
+            final String[][] queries = {
                     // 0-column projection (pure SIMD row count!)
-                    "SELECT count() c FROM " + src,
+                    {"SELECT count() c FROM " + src, "c\n5500\n"},
                     // 2-column projection pushdown out of 24 columns
-                    "SELECT EventTime, URL FROM " + src + " WHERE WatchID < 1_000_000_020 ORDER BY WatchID",
+                    {"SELECT EventTime, URL FROM " + src + " WHERE WatchID < 1_000_000_020 ORDER BY WatchID", q1Expected.toString()},
                     // Reordered narrow projection + aggregation
-                    "SELECT RegionID, count() c, sum(Score) ss, min(URL) mu FROM " + src + " GROUP BY RegionID ORDER BY RegionID",
+                    {"SELECT RegionID, count() c, sum(Score) ss, min(URL) mu FROM " + src + " GROUP BY RegionID ORDER BY RegionID", q2Expected.toString()},
                     // WHERE + ORDER BY + LIMIT lo, hi and negative LIMIT
-                    "SELECT WatchID, SearchPhrase, Title FROM " + src + " WHERE SearchPhrase IS NOT NULL AND RegionID = 5 ORDER BY WatchID DESC LIMIT 5, 15",
-                    "SELECT WatchID, CounterID FROM " + src + " ORDER BY WatchID LIMIT -10",
+                    {"SELECT WatchID, SearchPhrase, Title FROM " + src + " WHERE SearchPhrase IS NOT NULL AND RegionID = 5 ORDER BY WatchID DESC LIMIT 5, 15", q3Expected.toString()},
+                    {"SELECT WatchID, CounterID FROM " + src + " ORDER BY WatchID LIMIT -10", q4Expected.toString()},
                     // CTE + Subquery
-                    "WITH q AS (SELECT WatchID, RegionID, Score FROM " + src + " WHERE IsRefresh = true) SELECT RegionID, count() c, sum(Score) s FROM q GROUP BY RegionID ORDER BY RegionID",
+                    {"WITH q AS (SELECT WatchID, RegionID, Score FROM " + src + " WHERE IsRefresh = true) SELECT RegionID, count() c, sum(Score) s FROM q GROUP BY RegionID ORDER BY RegionID", q5Expected.toString()},
                     // JOIN with read_csv on left side and right side
-                    "SELECT r.rname, count() c FROM " + src + " h JOIN regions r ON h.RegionID = r.RegionID GROUP BY r.rname ORDER BY r.rname",
-                    "SELECT r.rname, count() c FROM regions r JOIN " + src + " h ON r.RegionID = h.RegionID GROUP BY r.rname ORDER BY r.rname",
+                    {"SELECT r.rname, count() c FROM " + src + " h JOIN regions r ON h.RegionID = r.RegionID GROUP BY r.rname ORDER BY r.rname", joinExpected.toString()},
+                    {"SELECT r.rname, count() c FROM regions r JOIN " + src + " h ON r.RegionID = h.RegionID GROUP BY r.rname ORDER BY r.rname", joinExpected.toString()},
                     // Window function
-                    "SELECT WatchID, RegionID, row_number() OVER (PARTITION BY RegionID ORDER BY WatchID) rn FROM " + src + " WHERE WatchID < 1_000_000_050 ORDER BY WatchID",
+                    {"SELECT WatchID, RegionID, row_number() OVER (PARTITION BY RegionID ORDER BY WatchID) rn FROM " + src + " WHERE WatchID < 1_000_000_050 ORDER BY WatchID", winExpected.toString()},
                     // Set operations
-                    "SELECT WatchID FROM " + src + " WHERE WatchID < 1_000_000_010 UNION ALL SELECT WatchID FROM " + src + " WHERE WatchID >= 1_000_005_490 ORDER BY WatchID",
-                    "SELECT WatchID FROM " + src + " WHERE WatchID < 1_000_000_020 INTERSECT SELECT WatchID FROM " + src + " WHERE WatchID >= 1_000_000_010 AND WatchID < 1_000_000_030 ORDER BY WatchID",
-                    "SELECT WatchID FROM " + src + " WHERE WatchID < 1_000_000_015 EXCEPT SELECT WatchID FROM " + src + " WHERE WatchID < 1_000_000_010 ORDER BY WatchID",
+                    {"SELECT WatchID FROM " + src + " WHERE WatchID < 1_000_000_010 UNION ALL SELECT WatchID FROM " + src + " WHERE WatchID >= 1_000_005_490 ORDER BY WatchID", unionExpected.toString()},
+                    {"SELECT WatchID FROM " + src + " WHERE WatchID < 1_000_000_020 INTERSECT SELECT WatchID FROM " + src + " WHERE WatchID >= 1_000_000_010 AND WatchID < 1_000_000_030 ORDER BY WatchID", intersectExpected.toString()},
+                    {"SELECT WatchID FROM " + src + " WHERE WatchID < 1_000_000_015 EXCEPT SELECT WatchID FROM " + src + " WHERE WatchID < 1_000_000_010 ORDER BY WatchID", exceptExpected.toString()},
             };
 
-            for (String sql : queries) {
-                assertAllModesParity(sql);
+            for (String[] tc : queries) {
+                assertAllModesExact(tc[0], tc[1]);
             }
 
             // CREATE TABLE AS and INSERT INTO SELECT from read_csv()
@@ -457,22 +542,19 @@ public class ReadCsvTest extends AbstractCairoTest {
             }
 
             // Repeated execution of the same compiled factory across explicit modes
+            final String expectedReg3 = "c\ts\n" + reg3Count + "\t" + reg3WatchSum + "\n";
             sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
             try {
                 for (String mode : EXPLICIT_MODES) {
                     setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, mode);
                     final String sql = "SELECT count() c, sum(WatchID) s FROM " + src + " WHERE RegionID = 3";
-                    final StringSink ref = new StringSink();
-                    sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
-                    printSql(sql, ref);
-                    sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
                     try (RecordCursorFactory factory = select(sql)) {
                         for (int run = 0; run < 3; run++) {
                             final StringSink actual = new StringSink();
                             try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                                 CursorPrinter.println(cursor, factory.getMetadata(), actual);
                             }
-                            TestUtils.assertEquals("run " + run + " mode=" + mode, ref, actual);
+                            TestUtils.assertEquals("run " + run + " mode=" + mode, expectedReg3, actual);
                         }
                     }
                 }
@@ -480,21 +562,19 @@ public class ReadCsvTest extends AbstractCairoTest {
                 sqlExecutionContext.setQueryEngine(prev);
             }
 
-            // Bind variables
+            // Bind variables: WatchID in [1_000_001_000, 1_000_002_000) -> 1000 rows
+            final String expectedBind = "c\ts\n1000\t" + (500L * (1_000_001_000L + 1_000_001_999L)) + "\n";
             for (String mode : ALL_MODES) {
                 setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, mode);
                 final String bindSql = "SELECT count() c, sum(WatchID) s FROM " + src + " WHERE WatchID >= $1 AND WatchID < $2";
-                final StringSink expected = new StringSink();
                 final StringSink actual = new StringSink();
                 try {
                     sqlExecutionContext.getBindVariableService().clear();
                     sqlExecutionContext.getBindVariableService().setLong(0, 1_000_001_000L);
                     sqlExecutionContext.getBindVariableService().setLong(1, 1_000_002_000L);
-                    sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
-                    printSql(bindSql, expected);
                     sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
                     printSql(bindSql, actual);
-                    TestUtils.assertEquals(expected, actual);
+                    TestUtils.assertEquals(expectedBind, actual);
                 } finally {
                     sqlExecutionContext.setQueryEngine(prev);
                     sqlExecutionContext.getBindVariableService().clear();
@@ -543,11 +623,6 @@ public class ReadCsvTest extends AbstractCairoTest {
                     @Override
                     public CharSequence getSqlCopyInputRoot() {
                         return root;
-                    }
-
-                    @Override
-                    public ScanReadMode resolveBatchReadMode() {
-                        return ScanReadMode.of(mode);
                     }
                 };
                 try (
@@ -672,9 +747,60 @@ public class ReadCsvTest extends AbstractCairoTest {
             final String schema = "id INT, note VARCHAR, val DOUBLE";
             final String src = "read_csv('" + file + "', ',', true, '" + schema + "')";
 
-            assertAllModesParity("SELECT count() c, sum(id) sid, count(note) cn, sum(val) sv FROM " + src);
-            assertAllModesParity("SELECT id, length(note) ln, val FROM " + src + " WHERE id % 500 = 0 OR id = 12000 ORDER BY id");
-            assertAllModesParity("SELECT id, note FROM " + src + " WHERE id IN (0, 5, 7, 11, 6000, 12000) ORDER BY id");
+            long expectedSid = 0;
+            long expectedCn = 0;
+            double expectedSv = 0.0;
+            final StringSink expectedMod500 = new StringSink();
+            expectedMod500.put("id\tln\tval\n");
+            final StringSink expectedSpot = new StringSink();
+            expectedSpot.put("id\tnote\n");
+            for (int i = 0; i < 12_000; i++) {
+                expectedSid += i;
+                final String note;
+                final double val;
+                if (i % 5 == 0) {
+                    note = "line_a_" + i + "\nline_b,with,commas\r\nand \"escaped\" 🚀 日本語_" + "x".repeat(i % 73);
+                    val = i * 1.5;
+                    expectedCn++;
+                    expectedSv += val;
+                } else if (i % 7 == 0) {
+                    note = "";
+                    val = -0.5;
+                    expectedCn++;
+                    expectedSv += val;
+                } else if (i % 11 == 0) {
+                    note = null;
+                    val = Double.NaN;
+                } else {
+                    note = "plain_note_" + i + "_" + "y".repeat(48);
+                    val = i;
+                    expectedCn++;
+                    expectedSv += val;
+                }
+                if (i % 500 == 0) {
+                    expectedMod500.put(i).put('\t').put(note.codePointCount(0, note.length())).put('\t').put(val).put('\n');
+                }
+                if (i == 0 || i == 5 || i == 7 || i == 11 || i == 6_000) {
+                    expectedSpot.put(i).put('\t');
+                    if (note != null) {
+                        expectedSpot.put(note);
+                    }
+                    expectedSpot.put('\n');
+                }
+            }
+            final String finalNote = "final_row\nwithout_trailing_nl";
+            expectedSid += 12_000;
+            expectedCn++;
+            expectedSv += 42.25;
+            expectedMod500.put(12_000).put('\t').put(finalNote.codePointCount(0, finalNote.length())).put('\t').put(42.25).put('\n');
+            expectedSpot.put(12_000).put('\t').put(finalNote).put('\n');
+            final StringSink expectedSummary = new StringSink();
+            expectedSummary.put("c\tsid\tcn\tsv\n")
+                    .put(12_001).put('\t').put(expectedSid).put('\t').put(expectedCn).put('\t').put(expectedSv).put('\n');
+
+            assertAllModesExact("SELECT count() c, sum(id) sid, count(note) cn, sum(val) sv FROM " + src, expectedSummary.toString());
+            assertAllModesExact("SELECT id, length(note) ln, val FROM " + src + " WHERE id % 500 = 0 OR id = 12000 ORDER BY id", expectedMod500.toString());
+            assertAllModesExact("SELECT id, note FROM " + src + " WHERE id IN (0, 5, 7, 11, 6000, 12000) ORDER BY id", expectedSpot.toString());
         });
     }
 
@@ -1112,21 +1238,71 @@ public class ReadCsvTest extends AbstractCairoTest {
             execute("CREATE TABLE filter_syms (sym VARCHAR, weight INT)");
             execute("INSERT INTO filter_syms VALUES ('sym_2', 20), ('sym_7', 70)");
 
-            final String[] queries = new String[]{
+            final String[][] queries = {
                     // SAMPLE BY over read_csv()
-                    "SELECT ts, count() c, sum(val) sv FROM (SELECT ts, val FROM " + src + " ORDER BY ts) TIMESTAMP(ts) SAMPLE BY 10m ORDER BY ts",
+                    {
+                            "SELECT ts, count() c, sum(val) sv FROM (SELECT ts, val FROM " + src + " ORDER BY ts) TIMESTAMP(ts) SAMPLE BY 10m ORDER BY ts",
+                            """
+                                    ts\tc\tsv
+                                    2024-01-01T00:00:00.000000Z\t600\t89850.0
+                                    2024-01-01T00:10:00.000000Z\t600\t269850.0
+                                    2024-01-01T00:20:00.000000Z\t600\t449850.0
+                                    2024-01-01T00:30:00.000000Z\t600\t629850.0
+                                    2024-01-01T00:40:00.000000Z\t600\t809850.0
+                                    2024-01-01T00:50:00.000000Z\t600\t989850.0
+                                    2024-01-01T01:00:00.000000Z\t400\t759900.0
+                                    """
+                    },
                     // LATEST ON over read_csv()
-                    "SELECT ts, sym, id, val FROM (SELECT ts, sym, id, val FROM " + src + " ORDER BY ts) TIMESTAMP(ts) LATEST ON ts PARTITION BY sym ORDER BY sym",
+                    {
+                            "SELECT ts, sym, id, val FROM (SELECT ts, sym, id, val FROM " + src + " ORDER BY ts) TIMESTAMP(ts) LATEST ON ts PARTITION BY sym ORDER BY sym",
+                            """
+                                    ts\tsym\tid\tval
+                                    2024-01-01T01:06:30.000000Z\tsym_0\t3990\t1995.0
+                                    2024-01-01T01:06:31.000000Z\tsym_1\t3991\t1995.5
+                                    2024-01-01T01:06:32.000000Z\tsym_2\t3992\t1996.0
+                                    2024-01-01T01:06:33.000000Z\tsym_3\t3993\t1996.5
+                                    2024-01-01T01:06:34.000000Z\tsym_4\t3994\t1997.0
+                                    2024-01-01T01:06:35.000000Z\tsym_5\t3995\t1997.5
+                                    2024-01-01T01:06:36.000000Z\tsym_6\t3996\t1998.0
+                                    2024-01-01T01:06:37.000000Z\tsym_7\t3997\t1998.5
+                                    2024-01-01T01:06:38.000000Z\tsym_8\t3998\t1999.0
+                                    2024-01-01T01:06:39.000000Z\tsym_9\t3999\t1999.5
+                                    """
+                    },
                     // ASOF JOIN between native table and read_csv()
-                    "SELECT p.k, e.id, e.sym FROM probes p ASOF JOIN ((SELECT ts, id, sym FROM " + src + " ORDER BY ts) TIMESTAMP(ts)) e ORDER BY p.k",
+                    {
+                            "SELECT p.k, e.id, e.sym FROM probes p ASOF JOIN ((SELECT ts, id, sym FROM " + src + " ORDER BY ts) TIMESTAMP(ts)) e ORDER BY p.k",
+                            """
+                                    k\tid\tsym
+                                    1\t10\tsym_0
+                                    2\t300\tsym_0
+                                    3\t1800\tsym_0
+                                    """
+                    },
                     // M3: Selective HASH JOIN on INT key (runtime filter targets read_csv leaf)
-                    "SELECT f.label, e.id, e.val FROM " + src + " e JOIN filter_ids f ON e.id = f.id ORDER BY e.id",
+                    {
+                            "SELECT f.label, e.id, e.val FROM " + src + " e JOIN filter_ids f ON e.id = f.id ORDER BY e.id",
+                            """
+                                    label\tid\tval
+                                    ten\t10\t5.0
+                                    five_hundred\t500\t250.0
+                                    two_five\t2500\t1250.0
+                                    """
+                    },
                     // M3: Selective HASH JOIN on VARCHAR key (runtime filter targets read_csv leaf where isParquetLeaf == false)
-                    "SELECT f.sym, count() c, sum(f.weight) sw FROM " + src + " e JOIN filter_syms f ON e.sym = f.sym GROUP BY f.sym ORDER BY f.sym",
+                    {
+                            "SELECT f.sym, count() c, sum(f.weight) sw FROM " + src + " e JOIN filter_syms f ON e.sym = f.sym GROUP BY f.sym ORDER BY f.sym",
+                            """
+                                    sym\tc\tsw
+                                    sym_2\t400\t8000
+                                    sym_7\t400\t28000
+                                    """
+                    },
             };
 
-            for (String sql : queries) {
-                assertAllModesParity(sql);
+            for (String[] tc : queries) {
+                assertAllModesExact(tc[0], tc[1]);
             }
 
             // EXPLAIN (FORMAT JSON) + repeated prepared execution with changing bind variables across LEGACY & BATCH.
@@ -1221,23 +1397,35 @@ public class ReadCsvTest extends AbstractCairoTest {
                 sqlExecutionContext.setQueryEngine(prev);
             }
 
-            // P1-47 & P1-48: parity across LEGACY and BATCH (mmap / io / direct_io), including multi-driver wave scan.
-            assertAllModesParity(countSql);
-            assertAllModesParity(aggSql);
-            assertAllModesParity(edgeSql);
+            // P1-47 & P1-48: exact independently derived results across LEGACY and BATCH (mmap / io / direct_io), including multi-driver wave scan.
+            double minVal = Double.POSITIVE_INFINITY;
+            double maxVal = Double.NEGATIVE_INFINITY;
+            final StringSink expectedEdge = new StringSink();
+            expectedEdge.put("id\tval\n");
+            for (int i = 0; i < specialDoubles.length; i++) {
+                final double v = Double.parseDouble(specialDoubles[i]);
+                if (v < minVal) {
+                    minVal = v;
+                }
+                if (v > maxVal) {
+                    maxVal = v;
+                }
+                expectedEdge.put(i).put('\t').put(v).put('\n');
+            }
+            final String expectedCount = "count\n" + totalRows + "\n";
+            final long expectedIdSum = (long) totalRows * (totalRows - 1) / 2L;
+            final StringSink expectedAggSink = new StringSink();
+            expectedAggSink.put("count\tsum\tmin\tmax\tcount1\n")
+                    .put(totalRows).put('\t').put(expectedIdSum).put('\t')
+                    .put(minVal).put('\t').put(maxVal).put('\t').put(totalRows).put('\n');
+            final String expectedAgg = expectedAggSink.toString();
+
+            assertAllModesExact(countSql, expectedCount);
+            assertAllModesExact(aggSql, expectedAgg);
+            assertAllModesExact(edgeSql, expectedEdge.toString());
 
             // Multi-driver 4-worker pool exercises parallel mapped boundary wave scanning (readers.size() == 4),
             // including full scan, cursor.toTop(), and early-stop LIMIT on quoted multiline chunks.
-            final StringSink expectedAgg = new StringSink();
-            final StringSink expectedCount = new StringSink();
-            final QueryEngine prevEngine = sqlExecutionContext.getQueryEngine();
-            try {
-                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
-                printSql(aggSql, expectedAgg);
-                printSql(countSql, expectedCount);
-            } finally {
-                sqlExecutionContext.setQueryEngine(prevEngine);
-            }
             TestUtils.execute(
                     new TestWorkerPool("p1-47-csv-wave", 4, Metrics.DISABLED, WorkerPoolMode.FIBER_HOST),
                     (poolEngine, poolCompiler, poolCtx) -> {
@@ -1356,11 +1544,6 @@ public class ReadCsvTest extends AbstractCairoTest {
                     @Override
                     public CharSequence getSqlCopyInputRoot() {
                         return root;
-                    }
-
-                    @Override
-                    public ScanReadMode resolveBatchReadMode() {
-                        return ScanReadMode.of(mode);
                     }
                 };
                 isReadCsvActive.set(false);
@@ -1904,26 +2087,6 @@ public class ReadCsvTest extends AbstractCairoTest {
                 final StringSink batchOut = new StringSink();
                 printSql(sql, batchOut);
                 TestUtils.assertEquals("BATCH(" + mode + "): " + sql, expected, batchOut);
-            }
-        } finally {
-            setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "mmap");
-            sqlExecutionContext.setQueryEngine(prev);
-        }
-    }
-
-    private void assertAllModesParity(String sql) throws Exception {
-        final QueryEngine prev = sqlExecutionContext.getQueryEngine();
-        try {
-            sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
-            final StringSink legacyOut = new StringSink();
-            printSql(sql, legacyOut);
-
-            sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
-            for (String mode : ALL_MODES) {
-                setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, mode);
-                final StringSink batchOut = new StringSink();
-                printSql(sql, batchOut);
-                TestUtils.assertEquals("BATCH(" + mode + ") vs LEGACY: " + sql, legacyOut, batchOut);
             }
         } finally {
             setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "mmap");

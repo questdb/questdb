@@ -208,15 +208,23 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
             }
             return TreeWalk.CONTINUE;
         };
+        this.positionStack = temporaries.newIntList();
+        this.valueSubqueryColumnIds = temporaries.newIntList();
         this.foldedSubqueryCollector = expression -> {
             if (expression instanceof CursorExpression cursor) {
                 foldedSubqueryTarget.addFoldedSubquery(cursor.getSubquery());
+            } else if (expression instanceof ColumnExpression column) {
+                final int columnId = column.getColumnId();
+                for (int i = valueSubqueryColumnIds.size() - 1; i >= 0; i--) {
+                    if (valueSubqueryColumnIds.getQuick(i) == columnId) {
+                        foldedSubqueryTarget.addFoldedSubquery(valueSubqueries.getQuick(i));
+                        break;
+                    }
+                }
             }
             foldedSubqueryTarget.copyFoldedSubqueriesFrom(expression);
             return TreeWalk.CONTINUE;
         };
-        this.positionStack = temporaries.newIntList();
-        this.valueSubqueryColumnIds = temporaries.newIntList();
         this.temporalLiteralBinder = new TemporalLiteralBinder(this, ctx, resolver, arguments, temporaries);
     }
 
@@ -2582,6 +2590,9 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
         valueSubqueryModels.add(model);
         valueSubqueries.add(subquery);
         valueSubqueryColumnIds.add(columnId);
+        if (columnId > -1 && ctx.expressionRewriter.isPreservingViewSubqueries()) {
+            ctx.expressionRewriter.recordValueSubqueryColumn(columnId, subquery);
+        }
     }
 
     /**

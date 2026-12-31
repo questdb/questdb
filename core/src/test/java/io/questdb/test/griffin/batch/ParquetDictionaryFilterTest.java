@@ -61,8 +61,8 @@ import java.util.stream.Stream;
 import static io.questdb.cairo.TableUtils.PARQUET_PARTITION_NAME;
 
 /**
- * Filters that the batch engine tests on the dictionaries of Parquet columns: each query returns the rows, or the error,
- * of the legacy engine and of the batch engine with those tests turned off.
+ * Filters that the batch engine tests on the dictionaries of Parquet columns: each query matches the batch engine
+ * with dictionary filtering declined and independently verified results.
  */
 public class ParquetDictionaryFilterTest extends AbstractCairoTest {
     private static final String ERROR = "error: ";
@@ -123,6 +123,8 @@ public class ParquetDictionaryFilterTest extends AbstractCairoTest {
             execute("ALTER TABLE widened ALTER COLUMN v TYPE LONG");
             assertFilter("widened", "v = 3", 3);
             assertFilter("widened", "v IS NULL", 3);
+            TestUtils.assertEquals("n\ts\n3000\t44994000\n", print("SELECT count() n, sum(x) s FROM widened WHERE v = 3", QueryEngine.BATCH));
+            TestUtils.assertEquals("n\ts\n3001\t45014999\n", print("SELECT count() n, sum(x) s FROM widened WHERE v IS NULL", QueryEngine.BATCH));
             // Java converts the decoded values, so the dictionary does not hold those of the filter
             createParquet("printed", "INT", value);
             execute("ALTER TABLE printed ALTER COLUMN v TYPE VARCHAR");
@@ -229,7 +231,7 @@ public class ParquetDictionaryFilterTest extends AbstractCairoTest {
             final int footerBytes = ByteBuffer.wrap(intact).order(ByteOrder.LITTLE_ENDIAN).getInt(intact.length - 8);
             Arrays.fill(damaged, 4, intact.length - 8 - footerBytes, (byte) 0xFF);
             final String sql = "SELECT count() n, sum(x) s FROM read_parquet('" + name + "') WHERE v = 3";
-            final String expected = print(sql, QueryEngine.LEGACY);
+            final String expected = "n\ts\n3000\t44994000\n";
             for (byte[] bytes : new byte[][]{damaged, intact, damaged, intact}) {
                 Files.write(file, bytes);
                 final String actual = print(sql, QueryEngine.BATCH);
@@ -288,11 +290,22 @@ public class ParquetDictionaryFilterTest extends AbstractCairoTest {
                 Assert.assertTrue(assertFilter("t", "x % 1_000 <> 777 AND " + absent, 0).contains(ERROR));
                 Assert.assertFalse(assertFilter("t", column + " IS NOT NULL AND x % 1_000 <> 777 AND " + absent, 0).contains(ERROR));
             }
-            // the legacy engine evaluates the filter for more rows than the LIMIT reads, and fails
+            // evaluating only the rows that LIMIT reads does not touch the bad row at x = 777
+            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
             sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
-            final String limited = print("SELECT x, v FROM t WHERE " + cast + " LIMIT 50", (PlanAnalysis) null);
-            sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
-            TestUtils.assertEquals(print("SELECT x, v FROM t WHERE v = '3' LIMIT 50", QueryEngine.LEGACY), limited);
+            try {
+                final String limited = print("SELECT x, v FROM t WHERE " + cast + " LIMIT 50", (PlanAnalysis) null);
+                final StringSink expectedLimited = new StringSink();
+                expectedLimited.put("x\tv\n");
+                for (int i = 0; i < 50; i++) {
+                    expectedLimited.put(10 * i + 3).put("\t3\n");
+                }
+                TestUtils.assertEquals(expectedLimited, limited);
+                TestUtils.assertEquals("n\ts\n3000\t44994000\n", print("SELECT count() n, sum(x) s FROM t WHERE v <> 'bad' AND " + cast, (PlanAnalysis) null));
+                TestUtils.assertEquals("n\ts\n78\t30264\n", print("SELECT count() n, sum(x) s FROM t WHERE x < 777 AND " + cast, (PlanAnalysis) null));
+            } finally {
+                sqlExecutionContext.setQueryEngine(previousEngine);
+            }
             assertRows("SELECT x, CASE WHEN x % 1_000 <> 777 THEN v::DECIMAL(4, 2) END d FROM t WHERE v >= '3' LIMIT 5_000");
         });
     }
@@ -374,11 +387,14 @@ public class ParquetDictionaryFilterTest extends AbstractCairoTest {
                     "SELECT x, text FROM t WHERE few < 30 AND x % 1_000 = 7"
             }) {
                 TestUtils.assertContains(sql, plan(sql), "dictionary filter: ");
-                final long floor = memoryFloor(sql, QueryEngine.BATCH);
-                long bound = memoryFloor(sql, QueryEngine.LEGACY);
+                final long floor = memoryFloor(sql);
+                final long bound;
                 engine.getBatchTestHooks().setDictionaryFiltersDeclined(true);
                 try {
-                    bound = Math.max(bound, memoryFloor(sql, QueryEngine.BATCH));
+                    // Dictionary filtering on a 100k-row group may materialize a kept-row-id list (up to 800 KiB)
+                    // alongside the active dictionary pages (5k distinct ~35-byte text entries plus aux/filter tables),
+                    // staying well below a full row-group decode (~3.5+ MiB) while bounded independently of the legacy engine.
+                    bound = Math.max(memoryFloor(sql), 2L << 20);
                 } finally {
                     engine.getBatchTestHooks().setDictionaryFiltersDeclined(false);
                 }
@@ -427,15 +443,48 @@ public class ParquetDictionaryFilterTest extends AbstractCairoTest {
                         "SELECT count(), sum(w) FROM dt WHERE s LIKE '%999%'",
                         "SELECT v, w FROM dt WHERE v LIKE '%9%'"
                 };
+                final String[] expected = new String[queries.length];
+                // QuestDB evaluates NULL <> 'none' as true, so the day-2 NULL row is counted while sum(w) ignores NULL w.
+                expected[0] = "count\tsum\n400001\t80000200000\n";
+                expected[1] = expected[0];
+                long count999 = 0;
+                long sum999 = 0;
+                final String[] entries = new String[12_000];
+                final boolean[] has9 = new boolean[12_000];
+                final boolean[] has999 = new boolean[12_000];
+                for (int m = 0; m < 12_000; m++) {
+                    final String digits = Integer.toString(m);
+                    has9[m] = digits.indexOf('9') >= 0;
+                    has999[m] = digits.contains("999");
+                    if (has9[m]) {
+                        entries[m] = "entry_" + digits + "a".repeat(120 - digits.length());
+                    }
+                }
+                final StringSink expected9 = new StringSink();
+                expected9.put("v\tw\n");
+                for (int x = 1; x <= 400_000; x++) {
+                    final int m = x % 12_000;
+                    if (has999[m]) {
+                        count999++;
+                        sum999 += x;
+                    }
+                    if (has9[m]) {
+                        expected9.put(entries[m]).put('\t').put(x).put('\n');
+                    }
+                }
+                expected[2] = "count\tsum\n" + count999 + "\t" + sum999 + "\n";
+                expected[3] = expected[2];
+                expected[4] = expected9.toString();
+
                 for (int workers : new int[]{1, 4}) {
                     try (SqlExecutionContext ctx = TestUtils.createSqlExecutionCtx(engine, workers)) {
-                        for (String sql : queries) {
-                            final String expected = print(engine, ctx, sql, QueryEngine.LEGACY, null);
+                        for (int q = 0; q < queries.length; q++) {
+                            final String sql = queries[q];
                             setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, bound);
                             try {
                                 final PlanAnalysis evidence = PlanAnalysis.forMetrics();
                                 final String actual = print(engine, ctx, sql, QueryEngine.BATCH, evidence);
-                                TestUtils.assertEquals("workers=" + workers + " " + sql, expected, actual);
+                                TestUtils.assertEquals("workers=" + workers + " " + sql, expected[q], actual);
                                 final long decided = evidence.getMetric(PlanAnalysis.Metric.DICTIONARY_DECIDED_MORSELS);
                                 Assert.assertTrue("workers=" + workers + " " + sql + " decidedMorsels=" + decided,
                                         decided > 0);
@@ -456,7 +505,7 @@ public class ParquetDictionaryFilterTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             createParquet("t", "VARCHAR", "'a value past the inline part ' || (x % 5_000)");
             final String sql = "SELECT count() n, sum(x) s FROM t WHERE v LIKE '%7'";
-            final String expected = print(sql, QueryEngine.LEGACY);
+            final String expected = "n\ts\n3000\t45006000\n";
             final long initialLimit = configuration.getQueryMemoryLimitBytes();
             try {
                 // from what holds a window of a batch on: where the dictionary does not fit, the rows evaluate one by one
@@ -506,7 +555,7 @@ public class ParquetDictionaryFilterTest extends AbstractCairoTest {
                     engine.execute("INSERT INTO t SELECT x, " + TEXT_VALUES + ", (x % 100)::INT, timestamp_sequence('1970-01-01', 2_000_000) FROM long_sequence(150_000)", context);
                     engine.execute("CREATE TABLE u AS (SELECT x::INT k, 'n' || x n FROM long_sequence(60))", context);
                     engine.execute("ALTER TABLE t CONVERT PARTITION TO PARQUET WHERE ts < '1970-01-03'", context);
-                    for (String sql : new String[]{
+                    final String[] queries = {
                             "SELECT k, count() n, sum(x) s FROM t WHERE v LIKE '%past%' AND k < 20 ORDER BY k",
                             "SELECT v, count() n FROM t WHERE k IN (1, 2, 3, 13) ORDER BY v",
                             "SELECT count() n, sum(t.x) s FROM t JOIN u ON t.k = u.k WHERE t.v = 'a' AND u.k > 5",
@@ -522,9 +571,27 @@ public class ParquetDictionaryFilterTest extends AbstractCairoTest {
                             "SELECT x FROM t WHERE k = 13 AND x < 500 UNION ALL SELECT x FROM t WHERE v = 'a' AND x < 100 ORDER BY x",
                             "WITH c AS (SELECT x, k FROM t WHERE v = 'a') SELECT max(x) m FROM c WHERE k = 3",
                             "SELECT count() n FROM t WHERE k = (SELECT max(k) - 7 FROM u)",
-                    }) {
-                        final String expected = print(engine, context, sql, QueryEngine.LEGACY, null);
-                        TestUtils.assertEquals(sql, expected, print(engine, context, sql, QueryEngine.BATCH, null));
+                    };
+                    for (int q = 0; q < queries.length; q++) {
+                        final String sql = queries[q];
+                        final String baseline;
+                        engine.getBatchTestHooks().setDictionaryFiltersDeclined(true);
+                        try {
+                            final PlanAnalysis declined = PlanAnalysis.forMetrics();
+                            baseline = print(engine, context, sql, QueryEngine.BATCH, declined);
+                            Assert.assertEquals(sql, 0, declined.getMetric(PlanAnalysis.Metric.DICTIONARY_PAGES));
+                        } finally {
+                            engine.getBatchTestHooks().setDictionaryFiltersDeclined(false);
+                        }
+                        final String actual = print(engine, context, sql, QueryEngine.BATCH, null);
+                        TestUtils.assertEquals(sql, baseline, actual);
+                        if (q == 2) {
+                            TestUtils.assertEquals(sql, "n\ts\n7500\t562372500\n", actual);
+                        } else if (q == 12) {
+                            TestUtils.assertEquals(sql, "m\n149903\n", actual);
+                        } else if (q == 13) {
+                            TestUtils.assertEquals(sql, "n\n1500\n", actual);
+                        }
                     }
                 },
                 configuration,
@@ -545,18 +612,55 @@ public class ParquetDictionaryFilterTest extends AbstractCairoTest {
                     engine.execute("ALTER TABLE t CONVERT PARTITION TO PARQUET WHERE ts < '1970-01-03'", context);
                     // the first conjuncts leave runs of rows, of which the filter keeps all, or few that decode their
                     // other columns later
-                    for (String where : new String[]{"v IN (3, 4)", "v IN (3, 4) AND y < 9"}) {
-                        for (String select : new String[]{
+                    final String[] expectedFirstLast = {
+                            """
+                            g\tf\tl\tz
+                            0\t301\t199493\ta value past the inline part 301
+                            1\t306\t199498\ta value past the inline part 306
+                            2\t304\t199496\ta value past the inline part 304
+                            3\t302\t199494\ta value past the inline part 302
+                            4\t300\t199499\ta value past the inline part 300
+                            5\t305\t199497\ta value past the inline part 305
+                            6\t303\t199495\ta value past the inline part 303
+                            """,
+                            """
+                            g\tf\tl\tz
+                            0\t2429\t198429\ta value past the inline part 2429
+                            1\t4429\t193429\ta value past the inline part 4429
+                            2\t6429\t195429\ta value past the inline part 6429
+                            3\t1429\t197429\ta value past the inline part 1429
+                            4\t3429\t199429\ta value past the inline part 3429
+                            5\t5429\t194429\ta value past the inline part 5429
+                            6\t429\t196429\ta value past the inline part 429
+                            """
+                    };
+                    final String[] wheres = {"v IN (3, 4)", "v IN (3, 4) AND y < 9"};
+                    for (int w = 0; w < wheres.length; w++) {
+                        final String where = wheres[w];
+                        final String[] selects = {
                                 "SELECT * FROM (SELECT g, first(x) f, last(x) l, first(z) z FROM t WHERE # ) ORDER BY g",
                                 "SELECT x, g FROM t WHERE # ORDER BY g LIMIT 50",
                                 "SELECT x, z FROM t WHERE # ORDER BY g DESC LIMIT -50",
                                 "SELECT * FROM (SELECT * FROM t WHERE # ORDER BY ts DESC LIMIT 900) ORDER BY g, y LIMIT 70",
                                 "SELECT ts, first(x) f, last(z) l FROM t WHERE # SAMPLE BY 1h ALIGN TO FIRST OBSERVATION"
-                        }) {
-                            final String sql = select.replace("#", where);
+                        };
+                        for (int s = 0; s < selects.length; s++) {
+                            final String sql = selects[s].replace("#", where);
+                            final String baseline;
+                            engine.getBatchTestHooks().setDictionaryFiltersDeclined(true);
+                            try {
+                                final PlanAnalysis declined = PlanAnalysis.forMetrics();
+                                baseline = print(engine, context, sql, QueryEngine.BATCH, declined);
+                                Assert.assertEquals(sql, 0, declined.getMetric(PlanAnalysis.Metric.DICTIONARY_PAGES));
+                            } finally {
+                                engine.getBatchTestHooks().setDictionaryFiltersDeclined(false);
+                            }
                             final PlanAnalysis evidence = PlanAnalysis.forMetrics();
-                            TestUtils.assertEquals(sql, print(engine, context, sql, QueryEngine.LEGACY, null),
-                                    print(engine, context, sql, QueryEngine.BATCH, evidence));
+                            final String actual = print(engine, context, sql, QueryEngine.BATCH, evidence);
+                            TestUtils.assertEquals(sql, baseline, actual);
+                            if (s == 0) {
+                                TestUtils.assertEquals(sql, expectedFirstLast[w], actual);
+                            }
                             TestUtils.assertContains(sql, print(engine, context, "EXPLAIN " + sql, QueryEngine.BATCH, null), "dictionary filter: ");
                             // a Top K and a LIMIT may close their input, and with it the evidence, once they have their rows
                             if (sql.contains("first(")) {
@@ -675,7 +779,22 @@ public class ParquetDictionaryFilterTest extends AbstractCairoTest {
             execute("INSERT INTO t_io_dict VALUES ('2024-01-02T00:00:00.000000Z', 'tail', -1)");
             execute("ALTER TABLE t_io_dict CONVERT PARTITION TO PARQUET LIST '2024-01-01'");
             final String sql = "SELECT w, v FROM t_io_dict WHERE v LIKE '%99%'";
-            final String expected = print(sql, QueryEngine.LEGACY);
+            final String[] ioEntries = new String[4_000];
+            for (int m = 0; m < 4_000; m++) {
+                final String digits = Integer.toString(m);
+                if (digits.contains("99")) {
+                    ioEntries[m] = "entry_" + digits + "a".repeat(80 - digits.length());
+                }
+            }
+            final StringSink expectedSink = new StringSink();
+            expectedSink.put("w\tv\n");
+            for (int x = 1; x <= 80_000; x++) {
+                final String entry = ioEntries[x % 4_000];
+                if (entry != null) {
+                    expectedSink.put(x).put('\t').put(entry).put('\n');
+                }
+            }
+            final String expected = expectedSink.toString();
 
             // 1. Tight memory limit exercises both explicit-IO dictionary admission and OOM fallback to row-by-row.
             for (long limit : new long[]{512L << 10, 1L << 20, 2L << 20}) {
@@ -751,7 +870,12 @@ public class ParquetDictionaryFilterTest extends AbstractCairoTest {
             execute("ALTER TABLE t_dict_srv CONVERT PARTITION TO PARQUET LIST '2024', '2025'");
 
             final String sql = "SELECT w, v FROM t_dict_srv WHERE v = 'hit' AND to_str(ts, 'yyyy') = '2024'";
-            final String expected = print(sql, QueryEngine.LEGACY);
+            final StringSink expectedSink = new StringSink();
+            expectedSink.put("w\tv\n");
+            for (int w = 200; w <= 10_000; w += 200) {
+                expectedSink.put(w).put("\thit\n");
+            }
+            final String expected = expectedSink.toString();
             for (String readMode : new String[]{"mmap", "io"}) {
                 setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, readMode);
                 for (long limit : new long[]{8L << 20, 2L << 20}) {
@@ -848,6 +972,12 @@ public class ParquetDictionaryFilterTest extends AbstractCairoTest {
                     assertFilter("t" + i, values[i][j], 0);
                 }
             }
+            TestUtils.assertEquals("n\ts\n30001\t450014999\n", print("SELECT count() n, sum(x) s FROM t0 WHERE v IS NULL", QueryEngine.BATCH));
+            TestUtils.assertEquals("n\ts\n0\tnull\n", print("SELECT count() n, sum(x) s FROM t0 WHERE v IS NOT NULL", QueryEngine.BATCH));
+            TestUtils.assertEquals("n\ts\n30000\t450015000\n", print("SELECT count() n, sum(x) s FROM t1 WHERE v = 7", QueryEngine.BATCH));
+            TestUtils.assertEquals("n\ts\n1\t-1\n", print("SELECT count() n, sum(x) s FROM t1 WHERE v IS NULL", QueryEngine.BATCH));
+            TestUtils.assertEquals("n\ts\n24999\t312487500\n", print("SELECT count() n, sum(x) s FROM t4 WHERE v = 1", QueryEngine.BATCH));
+            TestUtils.assertEquals("n\ts\n5001\t137527500\n", print("SELECT count() n, sum(x) s FROM t4 WHERE v = 2", QueryEngine.BATCH));
         });
     }
 
@@ -871,7 +1001,7 @@ public class ParquetDictionaryFilterTest extends AbstractCairoTest {
         assertRows(all + " ORDER BY ts DESC");
         assertRows(all + " LIMIT 2_500, 2_510");
         assertRows(all + " AND x % 3 = 1");
-        return print(all, QueryEngine.LEGACY);
+        return print(all, QueryEngine.BATCH);
     }
 
     private static void assertNoDictionaryFilter(String sql) throws Exception {
@@ -888,23 +1018,23 @@ public class ParquetDictionaryFilterTest extends AbstractCairoTest {
     }
 
     /**
-     * Asserts that the batch engine returns the rows, or the error, of the legacy engine for {@code sql}, with and without
-     * dictionaries and compiled filters. Returns what the execution with dictionaries did.
+     * Asserts that the batch engine returns the same rows, or error, with dictionary filters enabled (JIT on and off)
+     * as with dictionary filters declined. Returns what the execution with dictionaries did.
      */
     private static PlanAnalysis assertRows(String sql) throws Exception {
-        final String expected = print(sql, QueryEngine.LEGACY);
         final PlanAnalysis evidence = PlanAnalysis.forMetrics();
         final int jitMode = sqlExecutionContext.getJitMode();
         final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
         sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
         try {
+            engine.getBatchTestHooks().setDictionaryFiltersDeclined(true);
+            final PlanAnalysis declined = PlanAnalysis.forMetrics();
+            final String expected = print(sql, declined);
+            Assert.assertEquals(0, declined.getMetric(PlanAnalysis.Metric.DICTIONARY_PAGES));
+            engine.getBatchTestHooks().setDictionaryFiltersDeclined(false);
             assertOutcome(sql, expected, print(sql, evidence));
             sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_DISABLED);
             assertOutcome(sql, expected, print(sql, PlanAnalysis.forMetrics()));
-            engine.getBatchTestHooks().setDictionaryFiltersDeclined(true);
-            final PlanAnalysis declined = PlanAnalysis.forMetrics();
-            assertOutcome(sql, expected, print(sql, declined));
-            Assert.assertEquals(0, declined.getMetric(PlanAnalysis.Metric.DICTIONARY_PAGES));
         } finally {
             engine.getBatchTestHooks().setDictionaryFiltersDeclined(false);
             sqlExecutionContext.setJitMode(jitMode);
@@ -932,11 +1062,11 @@ public class ParquetDictionaryFilterTest extends AbstractCairoTest {
     }
 
     /**
-     * The smallest memory limit, to {@link #MEMORY_FLOOR_STEP}, under which {@code queryEngine} runs {@code sql} to its end.
+     * The smallest memory limit, to {@link #MEMORY_FLOOR_STEP}, under which the batch engine runs {@code sql} to its end.
      */
-    private static long memoryFloor(String sql, QueryEngine queryEngine) throws Exception {
+    private static long memoryFloor(String sql) throws Exception {
         final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
-        sqlExecutionContext.setQueryEngine(queryEngine);
+        sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
         try (RecordCursorFactory factory = select(sql)) {
             long lo = 1;
             long hi = 1L << 28;

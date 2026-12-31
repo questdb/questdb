@@ -1263,6 +1263,12 @@ public final class BatchPlanGenerator {
                 || bounds.getSkipLast() != 0) {
             return null;
         }
+        final ObjList<FunctionExpression> innerAggs = inner.getAggregates();
+        for (int i = 0, n = innerAggs.size(); i < n; i++) {
+            if (BatchAggregateCompiler.canFinishFail(innerAggs.getQuick(i), inner.getChild())) {
+                return null;
+            }
+        }
         final GroupSpec innerSpec = GroupSpec.of(inner, inputMeta);
         if (!innerSpec.isRetainable()
                 || !innerSpec.hasIdentityNativeColumns()
@@ -1339,6 +1345,12 @@ public final class BatchPlanGenerator {
                 if (!(baseCall.argumentAt(a) instanceof ColumnExpression col && !col.isCast())) {
                     return null;
                 }
+            }
+        }
+        final ObjList<FunctionExpression> innerAggs = inner.getAggregates();
+        for (int i = 0, n = innerAggs.size(); i < n; i++) {
+            if (BatchAggregateCompiler.canFinishFail(innerAggs.getQuick(i), inner.getChild())) {
+                return null;
             }
         }
         final GroupSpec innerSpec = GroupSpec.of(inner, inputMeta);

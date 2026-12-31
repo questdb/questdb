@@ -140,6 +140,9 @@ public final class ParquetFilterState implements QuietCloseable {
         if (hasRfPageFilters()) {
             final int code = evalRowGroupWithRf(rowGroup, metadata);
             if (code == -1) {
+                if (partitionIndex != lastSkippedPartition || rowGroup != lastSkippedRowGroup) {
+                    ParquetRowGroupFilter.recordRowGroupSkipped();
+                }
                 isSkipped = true;
             } else if (code >= 0) {
                 if (isNewDynamicRg && rfPageStatsListener != null && rfPageSourceIndexes != null && code < rfPageSourceIndexes.size()) {

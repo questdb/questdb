@@ -543,6 +543,7 @@ public class PropServerConfiguration implements ServerConfiguration {
     private final long partitionEncoderParquetO3RewriteUnusedMaxBytes;
     private final double partitionEncoderParquetO3RewriteUnusedRatio;
     private final boolean partitionEncoderParquetRawArrayEncoding;
+    private final long partitionEncoderParquetRowGroupMaxBytes;
     private final int partitionEncoderParquetRowGroupSize;
     private final boolean partitionEncoderParquetStatisticsEnabled;
     private final int partitionEncoderParquetVersion;
@@ -2910,7 +2911,8 @@ public class PropServerConfiguration implements ServerConfiguration {
         this.partitionEncoderParquetRawArrayEncoding = getBoolean(properties, env, PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_RAW_ARRAY_ENCODING_ENABLED, true);
         int defaultCompressionLevel = partitionEncoderParquetCompressionCodec == ParquetCompression.COMPRESSION_ZSTD ? 9 : 0;
         this.partitionEncoderParquetCompressionLevel = getInt(properties, env, PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_COMPRESSION_LEVEL, defaultCompressionLevel);
-        this.partitionEncoderParquetRowGroupSize = Math.max(4, getInt(properties, env, PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 100_000));
+        this.partitionEncoderParquetRowGroupSize = Math.max(4, getInt(properties, env, PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 262_144));
+        this.partitionEncoderParquetRowGroupMaxBytes = getLongSize(properties, env, PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_MAX_BYTES, 256L * Numbers.SIZE_1MB, 0L);
         this.partitionEncoderParquetDataPageSize = getInt(properties, env, PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_DATA_PAGE_SIZE, 0);
         if (this.partitionEncoderParquetDataPageSize < 0) {
             throw ServerConfigurationException.forInvalidKey(
@@ -5872,6 +5874,11 @@ public class PropServerConfiguration implements ServerConfiguration {
         @Override
         public double getPartitionEncoderParquetO3RewriteUnusedRatio() {
             return partitionEncoderParquetO3RewriteUnusedRatio;
+        }
+
+        @Override
+        public long getPartitionEncoderParquetRowGroupMaxBytes() {
+            return partitionEncoderParquetRowGroupMaxBytes;
         }
 
         @Override

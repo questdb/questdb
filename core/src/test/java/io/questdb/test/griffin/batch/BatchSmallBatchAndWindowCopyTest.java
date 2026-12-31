@@ -29,6 +29,7 @@ import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoConfigurationWrapper;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.CursorPrinter;
 import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.read.FileWindow;
 import io.questdb.cairo.sql.AtomicBooleanCircuitBreaker;
@@ -36,6 +37,7 @@ import io.questdb.cairo.sql.BindVariableService;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
@@ -47,10 +49,12 @@ import io.questdb.mp.WorkerPoolMode;
 import io.questdb.mp.continuation.FiberRuntime;
 import io.questdb.mp.continuation.TaskWait;
 import io.questdb.std.FilesFacade;
+import io.questdb.std.Interval;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.MemoryTrackerWorkload;
 import io.questdb.std.Os;
 import io.questdb.std.QuietCloseable;
+import io.questdb.std.datetime.microtime.MicrosFormatUtils;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.mp.TestWorkerPool;
@@ -59,6 +63,8 @@ import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
+import java.util.HashMap;
+import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
@@ -80,18 +86,28 @@ public class BatchSmallBatchAndWindowCopyTest extends AbstractCairoTest {
             setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_COMPRESSION_CODEC, "uncompressed");
             final TestWorkerPool pool = new TestWorkerPool("types", 2, engine.getMetrics(), WorkerPoolMode.FIBER_HOST);
             assertMemoryLeak(() -> TestUtils.execute(pool, (engine, compiler, context) -> {
-                createAllTypesParquetTable(engine, context);
+                final Map<Long, String> nativeSnapshot = createAllTypesParquetTable(engine, compiler, context);
                 // 1) Selective Parquet filter forcing WindowCopier to copy every type (including NULLs, arrays, decimals, computed INTERVAL)
-                assertMatchesLegacy(compiler, context,
+                verifyAllTypesQuery(
+                        compiler,
+                        context,
                         "SELECT *, CASE WHEN id % 17 = 4 THEN NULL ELSE interval((id * 1_000_000L)::TIMESTAMP, ((id + 10) * 1_000_000L)::TIMESTAMP) END iv " +
-                                "FROM all_types WHERE (id % 500 = 0 OR id % 500 = 1) AND length(v) >= 0");
+                                "FROM all_types WHERE (id % 500 = 0 OR id % 500 = 1) AND length(v) >= 0",
+                        nativeSnapshot,
+                        false
+                );
                 // 2) Selective join + post-join filter exercising BOTH FewRows (in Rust Pipeline) and WindowCopier
-                assertMatchesLegacy(compiler, context,
+                verifyAllTypesQuery(
+                        compiler,
+                        context,
                         "SELECT /*+ leading(all_types dim) */ all_types.*, " +
                                 "CASE WHEN all_types.id % 17 = 4 THEN NULL ELSE interval((all_types.id * 1_000_000L)::TIMESTAMP, ((all_types.id + 10) * 1_000_000L)::TIMESTAMP) END iv, " +
                                 "dim.label, dim.w " +
                                 "FROM all_types JOIN dim ON all_types.k = dim.id " +
-                                "WHERE all_types.id % 400 = 0 OR (all_types.id % 400 = 1 AND dim.w < 50)");
+                                "WHERE all_types.id % 400 = 0 OR (all_types.id % 400 = 1 AND dim.w < 50)",
+                        nativeSnapshot,
+                        true
+                );
                 engine.execute("DROP TABLE all_types", context);
                 engine.execute("DROP TABLE dim", context);
             }, configuration, LOG));
@@ -150,7 +166,6 @@ public class BatchSmallBatchAndWindowCopyTest extends AbstractCairoTest {
             final TestWorkerPool pool = new TestWorkerPool("errs", 2, engine.getMetrics(), WorkerPoolMode.FIBER_HOST);
             assertMemoryLeak(() -> TestUtils.execute(pool, (engine, compiler, context) -> {
                 createParquetTable(engine, context, 6, 20_000);
-                context.setQueryEngine(QueryEngine.LEGACY);
                 engine.execute("CREATE TABLE dim AS (SELECT (x % 500)::INT id, x w FROM long_sequence(500))", context);
                 context.setQueryEngine(QueryEngine.BATCH);
 
@@ -193,7 +208,6 @@ public class BatchSmallBatchAndWindowCopyTest extends AbstractCairoTest {
                         Assert.assertEquals(mode + " " + sql, 150, count);
                     }
                 }
-                context.setQueryEngine(QueryEngine.LEGACY);
                 context.restoreToDefaultPageFrameSizes();
                 engine.execute("DROP TABLE t", context);
                 engine.execute("DROP TABLE dim", context);
@@ -209,14 +223,21 @@ public class BatchSmallBatchAndWindowCopyTest extends AbstractCairoTest {
             final TestWorkerPool pool = new TestWorkerPool("lim", 2, engine.getMetrics(), WorkerPoolMode.FIBER_HOST);
             assertMemoryLeak(() -> TestUtils.execute(pool, (engine, compiler, context) -> {
                 createParquetTable(engine, context, 8, 20_000);
-                context.setQueryEngine(QueryEngine.LEGACY);
                 engine.execute("CREATE TABLE dim AS (SELECT (x % 200)::INT id, x w FROM long_sequence(200))", context);
-                assertMatchesLegacy(compiler, context,
+                assertBatchEquals(
+                        compiler,
+                        context,
                         "SELECT /*+ leading(t dim) */ t.x, t.n, t.v, dim.w FROM t JOIN dim ON (t.n % 200)::INT = dim.id " +
-                                "WHERE t.n < 30 LIMIT 5");
-                assertMatchesLegacy(compiler, context,
+                                "WHERE t.n < 30 LIMIT 5",
+                        expectedLimitJoinRows(8, 20_000, 200, 30, 5)
+                );
+                assertBatchEquals(
+                        compiler,
+                        context,
                         "SELECT /*+ leading(t dim) */ t.x, t.n, t.v, dim.w FROM t JOIN dim ON (t.n % 200)::INT = dim.id " +
-                                "WHERE t.n < 30 LIMIT 120");
+                                "WHERE t.n < 30 LIMIT 120",
+                        expectedLimitJoinRows(8, 20_000, 200, 30, 120)
+                );
                 engine.execute("DROP TABLE t", context);
                 engine.execute("DROP TABLE dim", context);
             }, configuration, LOG));
@@ -231,7 +252,6 @@ public class BatchSmallBatchAndWindowCopyTest extends AbstractCairoTest {
             final TestWorkerPool pool = new TestWorkerPool("mixed", 2, engine.getMetrics(), WorkerPoolMode.FIBER_HOST);
             assertMemoryLeak(() -> TestUtils.execute(pool, (engine, compiler, context) -> {
                 // Table with alternating Parquet (even days) and native (odd days) partitions, plus computed column.
-                context.setQueryEngine(QueryEngine.LEGACY);
                 engine.execute("CREATE TABLE mixed AS (" +
                         "SELECT x, (x - 1) % 10_000 n, (x % 17)::VARCHAR::SYMBOL s, " +
                         "x || rpad('', 180, '.') v, " +
@@ -239,9 +259,25 @@ public class BatchSmallBatchAndWindowCopyTest extends AbstractCairoTest {
                         "FROM long_sequence(60_000)) TIMESTAMP(ts) PARTITION BY DAY", context);
                 engine.execute("ALTER TABLE mixed CONVERT PARTITION TO PARQUET LIST '1970-01-01', '1970-01-03', '1970-01-05'", context);
                 engine.execute("CREATE TABLE dim AS (SELECT (x % 100)::INT id, 'd' || x tag FROM long_sequence(100))", context);
-                assertMatchesLegacy(compiler, context,
+                final StringSink expected = new StringSink();
+                expected.put("x\ts\tv\ttag\tcalc\n");
+                final String dots180 = ".".repeat(180);
+                for (int day = 0; day < 6; day++) {
+                    for (int n = 0; n < 40; n++) {
+                        final long x = (long) day * 10_000 + n + 1;
+                        final String v = x + dots180;
+                        final int tagNum = (n % 100 == 0) ? 100 : (n % 100);
+                        expected.put(x).put('\t').put(x % 17).put('\t').put(v)
+                                .put("\td").put(tagNum).put('\t').put(x * 3 + v.length()).put('\n');
+                    }
+                }
+                assertBatchEquals(
+                        compiler,
+                        context,
                         "SELECT /*+ leading(mixed dim) */ mixed.x, mixed.s, mixed.v, dim.tag, mixed.x * 3 + length(mixed.v) calc " +
-                                "FROM mixed JOIN dim ON (mixed.n % 100)::INT = dim.id WHERE mixed.n < 40");
+                                "FROM mixed JOIN dim ON (mixed.n % 100)::INT = dim.id WHERE mixed.n < 40",
+                        expected
+                );
                 engine.execute("DROP TABLE mixed", context);
                 engine.execute("DROP TABLE dim", context);
             }, configuration, LOG));
@@ -313,14 +349,21 @@ public class BatchSmallBatchAndWindowCopyTest extends AbstractCairoTest {
             final TestWorkerPool pool = new TestWorkerPool("order", 2, engine.getMetrics(), WorkerPoolMode.FIBER_HOST);
             assertMemoryLeak(() -> TestUtils.execute(pool, (engine, compiler, context) -> {
                 createParquetTable(engine, context, 8, 20_000);
-                context.setQueryEngine(QueryEngine.LEGACY);
                 engine.execute("CREATE TABLE dim AS (SELECT (x % 300)::INT id, x w FROM long_sequence(300))", context);
-                assertMatchesLegacy(compiler, context,
+                assertBatchEquals(
+                        compiler,
+                        context,
                         "SELECT /*+ leading(t dim) */ t.ts, t.x, t.n, t.v, dim.w FROM t JOIN dim ON (t.n % 300)::INT = dim.id " +
-                                "WHERE t.n % 500 = 7 ORDER BY t.ts ASC");
-                assertMatchesLegacy(compiler, context,
+                                "WHERE t.n % 500 = 7 ORDER BY t.ts ASC",
+                        expectedOrderJoinRows(8, 20_000, true)
+                );
+                assertBatchEquals(
+                        compiler,
+                        context,
                         "SELECT /*+ leading(t dim) */ t.ts, t.x, t.n, t.v, dim.w FROM t JOIN dim ON (t.n % 300)::INT = dim.id " +
-                                "WHERE t.n % 500 = 7 ORDER BY t.ts DESC");
+                                "WHERE t.n % 500 = 7 ORDER BY t.ts DESC",
+                        expectedOrderJoinRows(8, 20_000, false)
+                );
                 engine.execute("DROP TABLE t", context);
                 engine.execute("DROP TABLE dim", context);
             }, configuration, LOG));
@@ -398,14 +441,13 @@ public class BatchSmallBatchAndWindowCopyTest extends AbstractCairoTest {
                         "SELECT n, v FROM t WHERE n + length(v) < 4_200",
                         "SELECT n, v FROM t WHERE n < 2_000"
                 };
+                final int[] nUpperBounds = {4_000, 2_000};
                 final long tightLimit = "io".equals(mode) ? (6L << 20) : (2L << 20);
-                for (String sql : queries) {
-                    final StringSink expected = new StringSink();
+                for (int q = 0; q < queries.length; q++) {
+                    final String sql = queries[q];
+                    final StringSink expected = expectedParquetTableRows(6, 20_000, 0, nUpperBounds[q], 0);
                     final StringSink actual = new StringSink();
-                    setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
                     final QueryEngine previousEngine = context.getQueryEngine();
-                    context.setQueryEngine(QueryEngine.LEGACY);
-                    TestUtils.printSql(compiler, context, sql, expected);
                     setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, tightLimit);
                     context.setQueryEngine(QueryEngine.BATCH);
                     try {
@@ -506,13 +548,12 @@ public class BatchSmallBatchAndWindowCopyTest extends AbstractCairoTest {
                         "SELECT n, v FROM t",
                         "SELECT n, v FROM t WHERE n >= 100"
                 };
-                for (String sql : queries) {
-                    final StringSink expected = new StringSink();
+                final int[] nLowerBounds = {0, 100};
+                for (int q = 0; q < queries.length; q++) {
+                    final String sql = queries[q];
+                    final StringSink expected = expectedParquetTableRows(6, 20_000, nLowerBounds[q], 20_000, 0);
                     final StringSink actual = new StringSink();
                     final QueryEngine previousEngine = context.getQueryEngine();
-                    setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
-                    context.setQueryEngine(QueryEngine.LEGACY);
-                    TestUtils.printSql(compiler, context, sql, expected);
                     setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, tightLimit);
                     engine.getBatchTestHooks().setPageWaitObserver(memoryWaits::incrementAndGet);
                     context.setQueryEngine(QueryEngine.BATCH);
@@ -635,13 +676,10 @@ public class BatchSmallBatchAndWindowCopyTest extends AbstractCairoTest {
                         Assert.assertEquals(6 * 20_000, rows);
                     }
                     // Also verify a SYMBOL IN (SELECT ...) subquery reading the Parquet io table through
-                    // NativeCursorReader under the same tight 6 MiB limit matches LEGACY.
+                    // NativeCursorReader under the same tight 6 MiB limit returns the exact expected rows.
                     final String subSql = "SELECT n, v FROM t WHERE (n % 50)::VARCHAR::SYMBOL IN (SELECT (n % 50)::VARCHAR::SYMBOL FROM t WHERE n < 10)";
-                    final StringSink expected = new StringSink();
+                    final StringSink expected = expectedParquetTableRows(6, 20_000, 0, 20_000, 10);
                     final StringSink actual = new StringSink();
-                    setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
-                    context.setQueryEngine(QueryEngine.LEGACY);
-                    TestUtils.printSql(compiler, context, subSql, expected);
                     setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, tightLimit);
                     context.setQueryEngine(QueryEngine.BATCH);
                     TestUtils.printSql(compiler, context, subSql, actual);
@@ -864,7 +902,6 @@ public class BatchSmallBatchAndWindowCopyTest extends AbstractCairoTest {
             setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_COMPRESSION_CODEC, "lz4_raw");
             final TestWorkerPool pool = new TestWorkerPool("map", 2, engine.getMetrics(), WorkerPoolMode.FIBER_HOST);
             assertMemoryLeak(() -> TestUtils.execute(pool, (engine, compiler, context) -> {
-                context.setQueryEngine(QueryEngine.LEGACY);
                 engine.execute("""
                         CREATE TABLE wm (
                             x LONG,
@@ -878,10 +915,34 @@ public class BatchSmallBatchAndWindowCopyTest extends AbstractCairoTest {
                             (((x - 1) / 20_000) * 86_400_000_000L + ((x - 1) % 20_000))::TIMESTAMP
                         FROM long_sequence(120_000)""", context);
                 engine.execute("ALTER TABLE wm CONVERT PARTITION TO PARQUET WHERE ts >= 0", context);
-                assertMatchesLegacy(compiler, context,
-                        "SELECT x, k, v FROM wm WHERE k = 7 AND x % 2 = 1 ORDER BY ts");
-                assertMatchesLegacy(compiler, context,
-                        "SELECT x, k, v FROM wm WHERE k IN (3, 7) AND length(v) >= 0 ORDER BY ts DESC");
+                final StringSink expectedAsc = new StringSink();
+                expectedAsc.put("x\tk\tv\n");
+                for (long x = 1; x <= 120_000; x++) {
+                    final int k = (int) (((x - 1) / 200) % 200);
+                    if (k == 7 && (x % 2 == 1)) {
+                        expectedAsc.put(x).put('\t').put(k).put('\t').put(rpadDot(x, 180)).put('\n');
+                    }
+                }
+                assertBatchEquals(
+                        compiler,
+                        context,
+                        "SELECT x, k, v FROM wm WHERE k = 7 AND x % 2 = 1 ORDER BY ts",
+                        expectedAsc
+                );
+                final StringSink expectedDesc = new StringSink();
+                expectedDesc.put("x\tk\tv\n");
+                for (long x = 120_000; x >= 1; x--) {
+                    final int k = (int) (((x - 1) / 200) % 200);
+                    if (k == 3 || k == 7) {
+                        expectedDesc.put(x).put('\t').put(k).put('\t').put(rpadDot(x, 180)).put('\n');
+                    }
+                }
+                assertBatchEquals(
+                        compiler,
+                        context,
+                        "SELECT x, k, v FROM wm WHERE k IN (3, 7) AND length(v) >= 0 ORDER BY ts DESC",
+                        expectedDesc
+                );
                 engine.execute("DROP TABLE wm", context);
             }, configuration, LOG));
         }
@@ -890,23 +951,32 @@ public class BatchSmallBatchAndWindowCopyTest extends AbstractCairoTest {
     @Test
     public void testFanOutConcurrentWindowCopier() throws Exception {
         // Concurrent FanOutInput consumers sharing PooledStorage windows across 4 workers: verifies race-free
-        // AtomicLong copyState budget accounting in WindowCopier and exact LEGACY results.
+        // AtomicLong copyState budget accounting in WindowCopier and exact results.
         for (String mode : new String[]{"mmap", "io"}) {
             setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, mode);
             setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_COMPRESSION_CODEC, "uncompressed");
             final TestWorkerPool pool = new TestWorkerPool("fanout", 4, engine.getMetrics(), WorkerPoolMode.FIBER_HOST);
             assertMemoryLeak(() -> TestUtils.execute(pool, (engine, compiler, context) -> {
                 createParquetTable(engine, context, 10, 10_000);
-                final String[] queries = {
-                        "WITH f AS (SELECT n, v FROM t WHERE n + length(v) < 250) " +
-                                "SELECT count() c, sum(n) s FROM f UNION ALL SELECT count() c, max(n) s FROM f",
-                        "WITH f AS (SELECT x, n, v FROM t WHERE n < 40) " +
-                                "SELECT a.x, b.n, a.v FROM f a JOIN f b ON a.n = b.n WHERE a.x <= 50_000 ORDER BY a.x, b.n LIMIT 200"
-                };
-                for (String sql : queries) {
-                    for (int run = 0; run < 3; run++) {
-                        assertMatchesLegacy(compiler, context, sql);
+                final String q1 = "WITH f AS (SELECT n, v FROM t WHERE n + length(v) < 250) " +
+                        "SELECT count() c, sum(n) s FROM f UNION ALL SELECT count() c, max(n) s FROM f";
+                final StringSink exp1 = new StringSink();
+                exp1.put("c\ts\n500\t12250\n500\t49\n");
+
+                final String q2 = "WITH f AS (SELECT x, n, v FROM t WHERE n < 40) " +
+                        "SELECT a.x, b.n, a.v FROM f a JOIN f b ON a.n = b.n WHERE a.x <= 50_000 ORDER BY a.x, b.n LIMIT 200";
+                final StringSink exp2 = new StringSink();
+                exp2.put("x\tn\tv\n");
+                for (int x = 1; x <= 20; x++) {
+                    final int n = x - 1;
+                    final String v = rpadDot(x, 200);
+                    for (int rep = 0; rep < 10; rep++) {
+                        exp2.put(x).put('\t').put(n).put('\t').put(v).put('\n');
                     }
+                }
+                for (int run = 0; run < 3; run++) {
+                    assertBatchEquals(compiler, context, q1, exp1);
+                    assertBatchEquals(compiler, context, q2, exp2);
                 }
                 engine.execute("DROP TABLE t", context);
             }, configuration, LOG));
@@ -925,25 +995,52 @@ public class BatchSmallBatchAndWindowCopyTest extends AbstractCairoTest {
             final TestWorkerPool pool = new TestWorkerPool("heur", 2, engine.getMetrics(), WorkerPoolMode.FIBER_HOST);
             assertMemoryLeak(() -> TestUtils.execute(pool, (engine, compiler, context) -> {
                 createParquetTable(engine, context, 6, 20_000);
-                context.setQueryEngine(QueryEngine.LEGACY);
                 engine.execute("CREATE TABLE dup_dim AS (SELECT (x % 5)::INT id, x tag FROM long_sequence(50))", context);
-                assertMatchesLegacy(compiler, context,
-                        "SELECT 42 c, 'const' lbl, n, v FROM t WHERE n + length(v) < 250");
-                assertMatchesLegacy(compiler, context,
+                final StringSink exp1 = new StringSink();
+                exp1.put("c\tlbl\tn\tv\n");
+                for (int day = 0; day < 6; day++) {
+                    for (int n = 0; n < 50; n++) {
+                        final long x = (long) day * 20_000 + n + 1;
+                        exp1.put("42\tconst\t").put(n).put('\t').put(rpadDot(x, 200)).put('\n');
+                    }
+                }
+                assertBatchEquals(
+                        compiler,
+                        context,
+                        "SELECT 42 c, 'const' lbl, n, v FROM t WHERE n + length(v) < 250",
+                        exp1
+                );
+
+                final StringSink exp2 = new StringSink();
+                exp2.put("c\tx\tn\tv\ttag\n");
+                for (int day = 0; day < 6; day++) {
+                    for (int n = 0; n < 15; n++) {
+                        final long x = (long) day * 20_000 + n + 1;
+                        final String v = rpadDot(x, 200);
+                        final int id = n % 5;
+                        for (int tag = 1; tag <= 50; tag++) {
+                            if (tag % 5 == id) {
+                                exp2.put("7\t").put(x).put('\t').put(n).put('\t').put(v).put('\t').put(tag).put('\n');
+                            }
+                        }
+                    }
+                }
+                assertBatchEquals(
+                        compiler,
+                        context,
                         "SELECT /*+ leading(t dup_dim) */ 7 c, t.x, t.n, t.v, dup_dim.tag " +
-                                "FROM t JOIN dup_dim ON (t.n % 5)::INT = dup_dim.id WHERE t.n < 15 ORDER BY t.x, dup_dim.tag");
+                                "FROM t JOIN dup_dim ON (t.n % 5)::INT = dup_dim.id WHERE t.n < 15 ORDER BY t.x, dup_dim.tag",
+                        exp2
+                );
                 engine.execute("DROP TABLE t", context);
                 engine.execute("DROP TABLE dup_dim", context);
             }, configuration, LOG));
         }
     }
 
-    private static void assertMatchesLegacy(SqlCompiler compiler, SqlExecutionContext context, String sql) throws SqlException {
-        final StringSink expected = new StringSink();
+    private static void assertBatchEquals(SqlCompiler compiler, SqlExecutionContext context, String sql, CharSequence expected) throws SqlException {
         final StringSink actual = new StringSink();
         final QueryEngine previousEngine = context.getQueryEngine();
-        context.setQueryEngine(QueryEngine.LEGACY);
-        TestUtils.printSql(compiler, context, sql, expected);
         context.setQueryEngine(QueryEngine.BATCH);
         try {
             TestUtils.printSql(compiler, context, sql, actual);
@@ -951,6 +1048,139 @@ public class BatchSmallBatchAndWindowCopyTest extends AbstractCairoTest {
             context.setQueryEngine(previousEngine);
         }
         TestUtils.assertEquals(sql, expected, actual);
+    }
+
+    private static StringSink expectedLimitJoinRows(int days, int rowsPerDay, int dimSize, int nLimit, int rowLimit) {
+        final StringSink sink = new StringSink();
+        sink.put("x\tn\tv\tw\n");
+        int emitted = 0;
+        for (int day = 0; day < days && emitted < rowLimit; day++) {
+            for (int n = 0; n < nLimit && emitted < rowLimit; n++) {
+                final long x = (long) day * rowsPerDay + n + 1;
+                final int id = n % dimSize;
+                final int w = id == 0 ? dimSize : id;
+                sink.put(x).put('\t').put(n).put('\t').put(rpadDot(x, 200)).put('\t').put(w).put('\n');
+                emitted++;
+            }
+        }
+        return sink;
+    }
+
+    private static StringSink expectedOrderJoinRows(int days, int rowsPerDay, boolean asc) {
+        final StringSink sink = new StringSink();
+        sink.put("ts\tx\tn\tv\tw\n");
+        final int dayStart = asc ? 0 : days - 1;
+        final int dayEnd = asc ? days : -1;
+        final int dayStep = asc ? 1 : -1;
+        for (int day = dayStart; day != dayEnd; day += dayStep) {
+            final int nStart = asc ? 7 : rowsPerDay - 500 + 7;
+            final int nEnd = asc ? rowsPerDay : -1;
+            final int nStep = asc ? 500 : -500;
+            for (int n = nStart; asc ? n < nEnd : n >= 0; n += nStep) {
+                final long x = (long) day * rowsPerDay + n + 1;
+                final long ts = (long) day * 86_400_000_000L + n;
+                final int id = n % 300;
+                final int w = id == 0 ? 300 : id;
+                MicrosFormatUtils.appendDateTimeUSec(sink, ts);
+                sink.put('\t').put(x).put('\t').put(n).put('\t').put(rpadDot(x, 200)).put('\t').put(w).put('\n');
+            }
+        }
+        return sink;
+    }
+
+    private static StringSink expectedParquetTableRows(int days, int rowsPerDay, int nFromInclusive, int nToExclusive, int mod50LessThan) {
+        final StringSink sink = new StringSink();
+        sink.put("n\tv\n");
+        for (int day = 0; day < days; day++) {
+            for (int n = nFromInclusive; n < nToExclusive; n++) {
+                if (mod50LessThan > 0 && (n % 50) >= mod50LessThan) {
+                    continue;
+                }
+                final long x = (long) day * rowsPerDay + n + 1;
+                sink.put(n).put('\t').put(rpadDot(x, 200)).put('\n');
+            }
+        }
+        return sink;
+    }
+
+    private static String rpadDot(long x, int width) {
+        final String s = Long.toString(x);
+        return s.length() >= width ? s.substring(0, width) : s + ".".repeat(width - s.length());
+    }
+
+    private static void verifyAllTypesQuery(
+            SqlCompiler compiler,
+            SqlExecutionContext context,
+            String sql,
+            Map<Long, String> nativeSnapshot,
+            boolean isJoin
+    ) throws SqlException {
+        final QueryEngine previousEngine = context.getQueryEngine();
+        context.setQueryEngine(QueryEngine.BATCH);
+        final StringSink rowSink = new StringSink();
+        try (
+                RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory();
+                RecordCursor cursor = factory.getCursor(context)
+        ) {
+            final RecordMetadata metadata = factory.getMetadata();
+            final int baseCols = 33;
+            long expectedId = 0;
+            int seen = 0;
+            while (cursor.hasNext()) {
+                final Record rec = cursor.getRecord();
+                final long id = rec.getLong(0);
+                // Find the next mathematically matching id in [1..40_000].
+                expectedId++;
+                while (expectedId <= 40_000 && !matchesAllTypesPredicate(expectedId, isJoin)) {
+                    expectedId++;
+                }
+                Assert.assertEquals("unexpected row id order in " + sql, expectedId, id);
+
+                rowSink.clear();
+                for (int c = 0; c < baseCols; c++) {
+                    if (c > 0) {
+                        rowSink.put('\t');
+                    }
+                    CursorPrinter.printColumn(rec, metadata, c, rowSink);
+                }
+                final String expectedBase = nativeSnapshot.get(id);
+                Assert.assertNotNull("missing snapshot for id=" + id, expectedBase);
+                TestUtils.assertEquals("row mismatch for id=" + id + " in " + sql, expectedBase, rowSink);
+
+                final Interval iv = rec.getInterval(baseCols);
+                if (id % 17 == 4) {
+                    Assert.assertEquals("expected NULL interval for id=" + id, Interval.NULL, iv);
+                } else {
+                    Assert.assertEquals("interval lo for id=" + id, id * 1_000_000L, iv.getLo());
+                    Assert.assertEquals("interval hi for id=" + id, (id + 10) * 1_000_000L, iv.getHi());
+                }
+
+                if (isJoin) {
+                    final int k = (int) (id % 50);
+                    final String expectedLabel = "lbl_" + (k + 1);
+                    final long expectedW = ((k + 1L) * 7L) % 100L;
+                    TestUtils.assertEquals("dim.label for id=" + id, expectedLabel, rec.getStrA(baseCols + 1));
+                    Assert.assertEquals("dim.w for id=" + id, expectedW, rec.getLong(baseCols + 2));
+                }
+                seen++;
+            }
+            // Ensure no trailing expected rows were missed.
+            for (long id = expectedId + 1; id <= 40_000; id++) {
+                Assert.assertFalse("missing expected id=" + id + " in " + sql, matchesAllTypesPredicate(id, isJoin));
+            }
+            Assert.assertTrue("expected non-empty result for " + sql, seen > 0);
+        } finally {
+            context.setQueryEngine(previousEngine);
+        }
+    }
+
+    private static boolean matchesAllTypesPredicate(long id, boolean isJoin) {
+        if (!isJoin) {
+            return (id % 500 == 0 || id % 500 == 1) && (id % 11 != 6);
+        }
+        final int k = (int) (id % 50);
+        final long w = ((k + 1L) * 7L) % 100L;
+        return (id % 400 == 0) || (id % 400 == 1 && w < 50);
     }
 
     private static void awaitDriversParked(TestWorkerPool pool) throws InterruptedException {
@@ -981,8 +1211,7 @@ public class BatchSmallBatchAndWindowCopyTest extends AbstractCairoTest {
         return rows;
     }
 
-    private static void createAllTypesParquetTable(CairoEngine engine, SqlExecutionContext context) throws SqlException {
-        context.setQueryEngine(QueryEngine.LEGACY);
+    private static Map<Long, String> createAllTypesParquetTable(CairoEngine engine, SqlCompiler compiler, SqlExecutionContext context) throws SqlException {
         engine.execute("""
                 CREATE TABLE all_types AS (
                     SELECT
@@ -1022,12 +1251,40 @@ public class BatchSmallBatchAndWindowCopyTest extends AbstractCairoTest {
                     FROM long_sequence(40_000)
                 ) TIMESTAMP(ts) PARTITION BY DAY
                 """, context);
+        // Capture ground-truth native row values before converting partitions to Parquet.
+        final Map<Long, String> snapshot = new HashMap<>();
+        final StringSink rowSink = new StringSink();
+        final QueryEngine previousEngine = context.getQueryEngine();
+        context.setQueryEngine(QueryEngine.BATCH);
+        try (
+                RecordCursorFactory factory = compiler.compile("SELECT /*+ parallel(1) */ * FROM all_types", context).getRecordCursorFactory();
+                RecordCursor cursor = factory.getCursor(context)
+        ) {
+            final RecordMetadata metadata = factory.getMetadata();
+            final int colCount = metadata.getColumnCount();
+            while (cursor.hasNext()) {
+                final Record rec = cursor.getRecord();
+                final long id = rec.getLong(0);
+                if (matchesAllTypesPredicate(id, false) || matchesAllTypesPredicate(id, true)) {
+                    rowSink.clear();
+                    for (int c = 0; c < colCount; c++) {
+                        if (c > 0) {
+                            rowSink.put('\t');
+                        }
+                        CursorPrinter.printColumn(rec, metadata, c, rowSink);
+                    }
+                    snapshot.put(id, rowSink.toString());
+                }
+            }
+        } finally {
+            context.setQueryEngine(previousEngine);
+        }
         engine.execute("ALTER TABLE all_types CONVERT PARTITION TO PARQUET WHERE ts >= 0", context);
         engine.execute("CREATE TABLE dim AS (SELECT (x - 1)::INT id, 'lbl_' || x label, (x * 7) % 100 w FROM long_sequence(50))", context);
+        return snapshot;
     }
 
     private static void createParquetTable(CairoEngine engine, SqlExecutionContext context, int days, int rowsPerDay) throws SqlException {
-        context.setQueryEngine(QueryEngine.LEGACY);
         engine.execute("CREATE TABLE t AS (SELECT x, (x - 1) % " + rowsPerDay + " n, " +
                 "rpad(x::VARCHAR, 200, '.')::VARCHAR v, " +
                 "((x - 1) / " + rowsPerDay + " * 86_400_000_000L + (x - 1) % " + rowsPerDay + ")::TIMESTAMP ts " +

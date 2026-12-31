@@ -200,7 +200,7 @@ public abstract class PhysicalTableScan extends PhysicalNode<MorselScan> {
     }
 
     /**
-     * See {@link TableScan#isUpdate()}.
+     * See {@code TableScan.isUpdate()}.
      */
     public abstract boolean isUpdate();
 }

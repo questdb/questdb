@@ -74,6 +74,7 @@ import io.questdb.std.MemoryTag;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
+import io.questdb.std.Os;
 import io.questdb.std.QuietCloseable;
 import io.questdb.std.Unsafe;
 import io.questdb.std.Vect;
@@ -354,7 +355,7 @@ public final class ParquetPartitionSink {
      * <p>
      * If ineligible before consuming any rows, returns {@code -1} with {@code outStaged[0] = null} so
      * the caller runs its standard copy path. If fallback triggers mid-stream (e.g., overlapping
-     * partition on batch N, or unknown-size cursor with fewer than {@link #minInsertRows} rows), drains
+     * partition on batch N, or unknown-size cursor with fewer than {@link #getMinInsertRows()} rows), drains
      * buffered rows into {@code walWriter}, finishes the remaining rows on the SAME {@link ResultBatch},
      * leaves {@code outStaged[0] = null}, and returns total rows written to {@code walWriter} so the
      * caller commits {@code walWriter} normally.
@@ -800,6 +801,26 @@ public final class ParquetPartitionSink {
         return true;
     }
 
+    private static long resolveRamSpillBudgetBytes(long rawSpillBudgetBytes) {
+        // Keep tight test spill caps pure-disk so disk-spill tests stay deterministic.
+        if (spillThresholdOverride > 0 && spillThresholdOverride < 16L * 1024L * 1024L) {
+            return 0L;
+        }
+        final long rssLimit = Unsafe.getRssMemLimit();
+        if (rssLimit > 0) {
+            final long headroom = rssLimit - Unsafe.getRssMemUsed() - rawSpillBudgetBytes;
+            return headroom > 0 ? (headroom * 40L) / 100L : 0L;
+        }
+        final long totalPhys = Os.getMemorySizeFromMXBean();
+        if (totalPhys <= 0) {
+            return 0L;
+        }
+        final long jvmMax = Runtime.getRuntime().maxMemory();
+        final long jvmReserve = (jvmMax > 0 && jvmMax < totalPhys) ? jvmMax : 0L;
+        final long freeEstimate = totalPhys - jvmReserve - Unsafe.getRssMemUsed() - rawSpillBudgetBytes;
+        return freeEstimate > 0 ? (freeEstimate * 45L) / 100L : 0L;
+    }
+
     private static native void nativeAbortStreaming(long sinkPtr) throws CairoException;
 
     private static native int nativeAppendBatch(
@@ -813,7 +834,8 @@ public final class ParquetPartitionSink {
             long sinkPtr,
             long dirPtr,
             int dirLen,
-            long thresholdBytes
+            long thresholdBytes,
+            long ramSpillBudgetBytes
     ) throws CairoException;
 
     private static native long nativeCreate(
@@ -849,6 +871,7 @@ public final class ParquetPartitionSink {
             boolean isStatisticsEnabled,
             boolean isRawArrayEncoding,
             long rowGroupSize,
+            long rowGroupMaxBytes,
             long dataPageSize,
             int version,
             double bloomFilterFpp,
@@ -874,6 +897,7 @@ public final class ParquetPartitionSink {
             boolean isStatisticsEnabled,
             boolean isRawArrayEncoding,
             long rowGroupSize,
+            long rowGroupMaxBytes,
             long dataPageSize,
             int version,
             double bloomFilterFpp,
@@ -1481,6 +1505,7 @@ public final class ParquetPartitionSink {
                         configuration.isPartitionEncoderParquetStatisticsEnabled(),
                         configuration.isPartitionEncoderParquetRawArrayEncoding(),
                         configuration.getPartitionEncoderParquetRowGroupSize(),
+                        configuration.getPartitionEncoderParquetRowGroupMaxBytes(),
                         configuration.getPartitionEncoderParquetDataPageSize(),
                         configuration.getPartitionEncoderParquetVersion(),
                         configuration.getPartitionEncoderParquetBloomFilterFpp(),
@@ -2167,6 +2192,7 @@ public final class ParquetPartitionSink {
                         configuration.isPartitionEncoderParquetStatisticsEnabled(),
                         configuration.isPartitionEncoderParquetRawArrayEncoding(),
                         configuration.getPartitionEncoderParquetRowGroupSize(),
+                        configuration.getPartitionEncoderParquetRowGroupMaxBytes(),
                         configuration.getPartitionEncoderParquetDataPageSize(),
                         configuration.getPartitionEncoderParquetVersion(),
                         configuration.getPartitionEncoderParquetBloomFilterFpp(),
@@ -2353,7 +2379,8 @@ public final class ParquetPartitionSink {
                                 .put("could not create direct parquet spill directory [path=").put(spillPath).put(']');
                     }
                     spillSink.put(spillPath);
-                    nativeConfigureSpill(sinkPtr, spillSink.ptr(), spillSink.size(), hardMemCapBytes);
+                    final long ramSpillBudgetBytes = resolveRamSpillBudgetBytes(hardMemCapBytes);
+                    nativeConfigureSpill(sinkPtr, spillSink.ptr(), spillSink.size(), hardMemCapBytes, ramSpillBudgetBytes);
                 }
                 isSpillConfigured = true;
             }
@@ -2415,6 +2442,7 @@ public final class ParquetPartitionSink {
                         false,
                         configuration.isPartitionEncoderParquetRawArrayEncoding(),
                         configuration.getPartitionEncoderParquetRowGroupSize(),
+                        configuration.getPartitionEncoderParquetRowGroupMaxBytes(),
                         configuration.getPartitionEncoderParquetDataPageSize(),
                         configuration.getPartitionEncoderParquetVersion(),
                         configuration.getPartitionEncoderParquetBloomFilterFpp(),

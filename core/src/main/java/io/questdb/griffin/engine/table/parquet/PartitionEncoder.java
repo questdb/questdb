@@ -42,6 +42,7 @@ import static io.questdb.cairo.SymbolMapWriter.HEADER_SIZE;
 public class PartitionEncoder {
 
     public static final double DEFAULT_BLOOM_FILTER_FPP = 0.01;
+    public static final long DEFAULT_ROW_GROUP_MAX_BYTES = 256L * 1024L * 1024L;
 
     public static native void closeStreamingParquetWriter(
             long writerPtr
@@ -67,6 +68,7 @@ public class PartitionEncoder {
             boolean statisticsEnabled,
             boolean rawArrayEncoding,
             long rowGroupSize,
+            long rowGroupMaxBytes,
             long dataPageSize,
             int version,
             long bloomFilterColumnIndexesPtr,
@@ -145,6 +147,49 @@ public class PartitionEncoder {
                 statisticsEnabled,
                 rawArrayEncoding,
                 rowGroupSize,
+                DEFAULT_ROW_GROUP_MAX_BYTES,
+                dataPageSize,
+                version,
+                bloomFilterColumnIndexesPtr,
+                bloomFilterColumnCount,
+                bloomFilterFpp,
+                minCompressionRatio,
+                parquetMetaFd,
+                squashTracker,
+                seqTxn,
+                ParquetMetaFileReader.DEDUP_SORT_VERSION_UNSET,
+                0,
+                0,
+                false
+        );
+    }
+
+    public static long encodeWithOptions(
+            PartitionDescriptor descriptor,
+            Path destPath,
+            long compressionCodec,
+            boolean statisticsEnabled,
+            boolean rawArrayEncoding,
+            long rowGroupSize,
+            long rowGroupMaxBytes,
+            long dataPageSize,
+            int version,
+            long bloomFilterColumnIndexesPtr,
+            int bloomFilterColumnCount,
+            double bloomFilterFpp,
+            double minCompressionRatio,
+            int parquetMetaFd,
+            long squashTracker,
+            long seqTxn
+    ) {
+        return encodeWithOptions(
+                descriptor,
+                destPath,
+                compressionCodec,
+                statisticsEnabled,
+                rawArrayEncoding,
+                rowGroupSize,
+                rowGroupMaxBytes,
                 dataPageSize,
                 version,
                 bloomFilterColumnIndexesPtr,
@@ -162,8 +207,7 @@ public class PartitionEncoder {
     }
 
     /**
-     * Encodes the partition, see {@link #encodeWithOptions(PartitionDescriptor, Path, long, boolean, boolean, long,
-     * long, int, long, int, double, double, int, long, long)}.
+     * Encodes the partition with dedup sort metadata and default {@link #DEFAULT_ROW_GROUP_MAX_BYTES} cap.
      *
      * @param dedupSortVersion   the dedup version that {@code _pm} records for every row group, see
      *                           {@link ParquetMetaFileReader#getRowGroupDedupSortVersion}: the caller vouches that
@@ -184,6 +228,52 @@ public class PartitionEncoder {
             boolean statisticsEnabled,
             boolean rawArrayEncoding,
             long rowGroupSize,
+            long dataPageSize,
+            int version,
+            long bloomFilterColumnIndexesPtr,
+            int bloomFilterColumnCount,
+            double bloomFilterFpp,
+            double minCompressionRatio,
+            int parquetMetaFd,
+            long squashTracker,
+            long seqTxn,
+            long dedupSortVersion,
+            long dedupKeyIdsPtr,
+            int dedupKeyCount,
+            boolean isDedupSortChecked
+    ) {
+        return encodeWithOptions(
+                descriptor,
+                destPath,
+                compressionCodec,
+                statisticsEnabled,
+                rawArrayEncoding,
+                rowGroupSize,
+                DEFAULT_ROW_GROUP_MAX_BYTES,
+                dataPageSize,
+                version,
+                bloomFilterColumnIndexesPtr,
+                bloomFilterColumnCount,
+                bloomFilterFpp,
+                minCompressionRatio,
+                parquetMetaFd,
+                squashTracker,
+                seqTxn,
+                dedupSortVersion,
+                dedupKeyIdsPtr,
+                dedupKeyCount,
+                isDedupSortChecked
+        );
+    }
+
+    public static long encodeWithOptions(
+            PartitionDescriptor descriptor,
+            Path destPath,
+            long compressionCodec,
+            boolean statisticsEnabled,
+            boolean rawArrayEncoding,
+            long rowGroupSize,
+            long rowGroupMaxBytes,
             long dataPageSize,
             int version,
             long bloomFilterColumnIndexesPtr,
@@ -224,6 +314,7 @@ public class PartitionEncoder {
                     statisticsEnabled,
                     rawArrayEncoding,
                     rowGroupSize,
+                    rowGroupMaxBytes,
                     dataPageSize,
                     version,
                     bloomFilterColumnIndexesPtr,
@@ -443,6 +534,7 @@ public class PartitionEncoder {
             boolean statisticsEnabled,
             boolean rawArrayEncoding,
             long rowGroupSize,
+            long rowGroupMaxBytes,
             long dataPageSize,
             int version,
             long bloomFilterColumnIndexesPtr,

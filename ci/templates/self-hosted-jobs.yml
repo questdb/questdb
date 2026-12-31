@@ -51,16 +51,11 @@ jobs:
       JAVA_HOME: "/usr/lib/jvm/java-25-openjdk-amd64"
       poolName: "hetzner-incus-zfs"
     steps:
-      # Sweeps per-query random engine (legacy/batch) and random batch read mode (mmap/io/direct_io)
-      # across the full master test suite while linux_arm64_jdk25 and linux_x64_graal keep the
-      # deterministic default (legacy/mmap).
       - template: steps.yml
         parameters:
           prebuiltRustArtifact: qdbr-native-linux-x86-64
-          testBatchReadMode: random
           testCommitModeGroup: "linux_arm64_jdk25 linux_x64_zfs_jdk25 linux_x64_graal"
           testCommitModeMember: linux_x64_zfs_jdk25
-          testQueryEngine: random
 
   - job: linux_x64_graal
     workspace:

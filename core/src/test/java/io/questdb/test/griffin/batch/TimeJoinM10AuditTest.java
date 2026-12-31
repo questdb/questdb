@@ -103,7 +103,7 @@ public class TimeJoinM10AuditTest extends AbstractCairoTest {
                             SELECT l.id, l.sym, r.id rid, r.v
                             FROM l
                             SPLICE JOIN (r WHERE sym IN ('k1', 'k3', 'k5') AND v % 2 = 0) r ON (sym)""";
-                    assertMatchesLegacy(compiler, context, spliceSql);
+                    TestUtils.assertEquals("splice parquet=" + isParquet, expectedFilteredSplice(), runBatchSql(compiler, context, spliceSql));
 
                     // H5: Filtered WINDOW JOIN EXCLUDE PREVAILING (right side table -> dictionariesOnly).
                     final String windowSql = """
@@ -111,23 +111,14 @@ public class TimeJoinM10AuditTest extends AbstractCairoTest {
                             FROM l
                             WINDOW JOIN (r WHERE sym IN ('k1', 'k3', 'k5') AND v % 2 = 0) r ON (sym)
                             RANGE BETWEEN 5 SECONDS PRECEDING AND 5 SECONDS FOLLOWING EXCLUDE PREVAILING""";
-                    final String windowLegacySql = """
-                            SELECT l.id,
-                                   count(CASE WHEN r.sym IN ('k1', 'k3', 'k5') AND r.v % 2 = 0 THEN r.id ELSE NULL END) c,
-                                   sum(CASE WHEN r.sym IN ('k1', 'k3', 'k5') AND r.v % 2 = 0 THEN r.v ELSE NULL END) s
-                            FROM l
-                            WINDOW JOIN r ON (sym)
-                            RANGE BETWEEN 5 SECONDS PRECEDING AND 5 SECONDS FOLLOWING EXCLUDE PREVAILING""";
-                    final String expectedWin = runSql(compiler, context, QueryEngine.LEGACY, windowLegacySql);
-                    final String actualWin = runSql(compiler, context, QueryEngine.BATCH, windowSql);
-                    TestUtils.assertEquals("window parquet=" + isParquet, expectedWin, actualWin);
+                    TestUtils.assertEquals("window parquet=" + isParquet, expectedFilteredWindowJoin(), runBatchSql(compiler, context, windowSql));
 
                     // M5: table SPLICE subquery (leftTable != null, leftBuild == null, rightBuild != null).
                     final String tableSpliceSubq = """
                             SELECT l.id, l.sym, s.id sid, s.v
                             FROM l
                             SPLICE JOIN (SELECT id, sym, v + 1 v, ts FROM r WHERE id % 3 = 0) s ON (sym)""";
-                    assertMatchesLegacy(compiler, context, tableSpliceSubq);
+                    TestUtils.assertEquals("table-splice-subq parquet=" + isParquet, expectedTableSpliceSubq(), runBatchSql(compiler, context, tableSpliceSubq));
                 }
             }, configuration, LOG));
         } finally {
@@ -154,6 +145,7 @@ public class TimeJoinM10AuditTest extends AbstractCairoTest {
                         WHERE x < 10 OR (x * 100_000)::DECIMAL(2, 0) > 0
                     ) o
                     ORDER BY t.ts + o.off""";
+            final QueryEngine prev = sqlExecutionContext.getQueryEngine();
             sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
             try {
                 final StringSink plan = new StringSink();
@@ -168,7 +160,7 @@ public class TimeJoinM10AuditTest extends AbstractCairoTest {
                     TestUtils.assertContains(e.getFlyweightMessage(), "inconvertible value");
                 }
             } finally {
-                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                sqlExecutionContext.setQueryEngine(prev);
             }
         });
     }
@@ -297,7 +289,7 @@ public class TimeJoinM10AuditTest extends AbstractCairoTest {
                     };
                     for (String q : unkeyedUsNsQueries) {
                         TestUtils.assertEquals(q + " parquet=" + isParquet, expectedUnkeyedUsNs,
-                                runSql(compiler, context, QueryEngine.BATCH, q));
+                                runBatchSql(compiler, context, q));
                     }
                     final String[] unkeyedNsUsQueries = {
                             "SELECT l.id lid, r.id rid FROM t_ns l SPLICE JOIN (t_us TIMESTAMP(ev)) r",
@@ -306,7 +298,7 @@ public class TimeJoinM10AuditTest extends AbstractCairoTest {
                     };
                     for (String q : unkeyedNsUsQueries) {
                         TestUtils.assertEquals(q + " parquet=" + isParquet, expectedUnkeyedNsUs,
-                                runSql(compiler, context, QueryEngine.BATCH, q));
+                                runBatchSql(compiler, context, q));
                     }
                     final String[] keyedUsNsQueries = {
                             "SELECT l.id lid, r.id rid FROM (t_us TIMESTAMP(ev)) l SPLICE JOIN t_ns r ON (k)",
@@ -315,11 +307,11 @@ public class TimeJoinM10AuditTest extends AbstractCairoTest {
                     };
                     for (String q : keyedUsNsQueries) {
                         TestUtils.assertEquals(q + " parquet=" + isParquet, expectedKeyedUsNs,
-                                runSql(compiler, context, QueryEngine.BATCH, q));
+                                runBatchSql(compiler, context, q));
                     }
                     // Also verify direct designated-timestamp table with post-2262 partitions.
                     TestUtils.assertEquals("designated post-2262 parquet=" + isParquet, expectedPost2262Designated,
-                            runSql(compiler, context, QueryEngine.BATCH, "SELECT l.id lid, r.id rid FROM (t_us WHERE id >= 4) l SPLICE JOIN t_ns r"));
+                            runBatchSql(compiler, context, "SELECT l.id lid, r.id rid FROM (t_us WHERE id >= 4) l SPLICE JOIN t_ns r"));
                 }
 
                 // Multi-range stress: hundreds of rows before 1677 and after 2262 interleaved with in-range
@@ -344,9 +336,10 @@ public class TimeJoinM10AuditTest extends AbstractCairoTest {
                 final String parallelSql = "SELECT l.id lid, r.id rid FROM (big_us TIMESTAMP(ev)) l SPLICE JOIN big_ns r ON (k)";
                 final String serialSql = "SELECT /*+ parallel(1) */ l.id lid, r.id rid FROM (big_us TIMESTAMP(ev)) l SPLICE JOIN big_ns r ON (k)";
                 final String storeSql = "SELECT l.id lid, r.id rid FROM ((SELECT id, k, ev FROM big_us WHERE id > 0) TIMESTAMP(ev)) l SPLICE JOIN (SELECT * FROM big_ns WHERE id > 0) r ON (k)";
-                final String expectedSerial = runSql(compiler, context, QueryEngine.BATCH, serialSql);
-                TestUtils.assertEquals("parallel vs serial big mixed", expectedSerial, runSql(compiler, context, QueryEngine.BATCH, parallelSql));
-                TestUtils.assertEquals("store vs serial big mixed", expectedSerial, runSql(compiler, context, QueryEngine.BATCH, storeSql));
+                final String expectedBigMixed = expectedBigMixedSplice();
+                TestUtils.assertEquals("serial big mixed", expectedBigMixed, runBatchSql(compiler, context, serialSql));
+                TestUtils.assertEquals("parallel big mixed", expectedBigMixed, runBatchSql(compiler, context, parallelSql));
+                TestUtils.assertEquals("store big mixed", expectedBigMixed, runBatchSql(compiler, context, storeSql));
             }, configuration, LOG));
         } finally {
             pool.halt();
@@ -436,8 +429,9 @@ public class TimeJoinM10AuditTest extends AbstractCairoTest {
                         HORIZON JOIN s1 ON (k)
                         HORIZON JOIN s2 ON (k)
                         LIST (-5s, 0s, 5s) AS h""";
-                final String expected = runSql(compiler, context, QueryEngine.LEGACY, sql);
+                final String expected = expectedMultiTableHorizon();
 
+                final QueryEngine prev = context.getQueryEngine();
                 context.setQueryEngine(QueryEngine.BATCH);
                 try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
                     // Repeated executions reuse the shared HorizonSpec cleanly across all 4 drivers.
@@ -467,6 +461,8 @@ public class TimeJoinM10AuditTest extends AbstractCairoTest {
                         setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
                     }
                     TestUtils.assertEquals("recovery after OOM", expected, runFactory(factory, context));
+                } finally {
+                    context.setQueryEngine(prev);
                 }
             }, configuration, LOG));
         } finally {
@@ -505,22 +501,194 @@ public class TimeJoinM10AuditTest extends AbstractCairoTest {
                 final String subqTable = "SELECT l.id lid, r.id rid FROM ((SELECT id, k, ev FROM nl WHERE id > 0) TIMESTAMP(ev)) l SPLICE JOIN (nr TIMESTAMP(ev)) r ON (k)";
                 final String subqSubq = "SELECT l.id lid, r.id rid FROM ((SELECT id, k, ev FROM nl WHERE id > 0) TIMESTAMP(ev)) l SPLICE JOIN ((SELECT id, k, ev FROM nr WHERE id > 0) TIMESTAMP(ev)) r ON (k)";
 
-                final String expected = runSql(compiler, context, QueryEngine.LEGACY, tableTable);
-                TestUtils.assertEquals("table-table", expected, runSql(compiler, context, QueryEngine.BATCH, tableTable));
-                TestUtils.assertEquals("serial", expected, runSql(compiler, context, QueryEngine.BATCH, serialSql));
-                TestUtils.assertEquals("table-subq", expected, runSql(compiler, context, QueryEngine.BATCH, tableSubq));
-                TestUtils.assertEquals("subq-table", expected, runSql(compiler, context, QueryEngine.BATCH, subqTable));
-                TestUtils.assertEquals("subq-subq", expected, runSql(compiler, context, QueryEngine.BATCH, subqSubq));
+                final String expected = expectedSpliceNullAlignment();
+                TestUtils.assertEquals("table-table", expected, runBatchSql(compiler, context, tableTable));
+                TestUtils.assertEquals("serial", expected, runBatchSql(compiler, context, serialSql));
+                TestUtils.assertEquals("table-subq", expected, runBatchSql(compiler, context, tableSubq));
+                TestUtils.assertEquals("subq-table", expected, runBatchSql(compiler, context, subqTable));
+                TestUtils.assertEquals("subq-subq", expected, runBatchSql(compiler, context, subqSubq));
             }, configuration, LOG));
         } finally {
             pool.halt();
         }
     }
 
-    private static void assertMatchesLegacy(SqlCompiler compiler, SqlExecutionContext context, String sql) throws SqlException {
-        final String expected = runSql(compiler, context, QueryEngine.LEGACY, sql);
-        final String actual = runSql(compiler, context, QueryEngine.BATCH, sql);
-        TestUtils.assertEquals(sql, expected, actual);
+    private static String expectedBigMixedSplice() {
+        final StringBuilder sb = new StringBuilder("lid\trid\n");
+        final int[] latestL = new int[5];
+        final int[] latestR = new int[5];
+        // Pre-1677 rows: big_us x=1..400 arrive before any big_ns row.
+        for (int x = 1; x <= 400; x++) {
+            final int k = x % 5;
+            latestL[k] = x;
+            sb.append(x).append("\tnull\n");
+        }
+        // In-range 2024 rows: big_us (400 + t) at t*1s, followed 250ns later by big_ns t.
+        for (int t = 1; t <= 400; t++) {
+            final int lx = 400 + t;
+            final int lk = lx % 5;
+            latestL[lk] = lx;
+            sb.append(lx).append('\t');
+            if (latestR[lk] == 0) {
+                sb.append("null\n");
+            } else {
+                sb.append(latestR[lk]).append('\n');
+            }
+            final int rk = t % 5;
+            latestR[rk] = t;
+            sb.append(latestL[rk]).append('\t').append(t).append('\n');
+        }
+        // Post-2262 rows: big_us x=801..1200 arrive after all big_ns rows.
+        for (int x = 801; x <= 1_200; x++) {
+            final int k = x % 5;
+            sb.append(x).append('\t').append(latestR[k]).append('\n');
+        }
+        return sb.toString();
+    }
+
+    private static String expectedFilteredSplice() {
+        final StringBuilder sb = new StringBuilder("id\tsym\trid\tv\n");
+        final int[] latestL = new int[7];
+        final int[] latestR = new int[7];
+        for (int x = 1; x <= 3_000; x++) {
+            final int k = x % 7;
+            latestL[k] = x;
+            sb.append(x).append("\tk").append(k).append('\t');
+            if (latestR[k] == 0) {
+                sb.append("null\tnull\n");
+            } else {
+                sb.append(latestR[k]).append('\t').append(latestR[k] * 3L).append('\n');
+            }
+            if ((k == 1 || k == 3 || k == 5) && ((x * 3L) % 2L == 0)) {
+                latestR[k] = x;
+                sb.append(latestL[k]).append("\tk").append(k).append('\t')
+                        .append(x).append('\t').append(x * 3L).append('\n');
+            }
+        }
+        return sb.toString();
+    }
+
+    private static String expectedFilteredWindowJoin() {
+        final StringBuilder sb = new StringBuilder("id\tc\ts\n");
+        for (int x = 1; x <= 3_000; x++) {
+            final int k = x % 7;
+            final long tsL = x * 1_000_000L;
+            long count = 0;
+            long sum = 0;
+            final int lo = Math.max(1, x - 6);
+            final int hi = Math.min(3_000, x + 6);
+            for (int rx = lo; rx <= hi; rx++) {
+                final int rk = rx % 7;
+                if (rk == k && (rk == 1 || rk == 3 || rk == 5) && ((rx * 3L) % 2L == 0)) {
+                    final long tsR = rx * 1_000_000L + 500_000L;
+                    if (tsR >= tsL - 5_000_000L && tsR <= tsL + 5_000_000L) {
+                        count++;
+                        sum += rx * 3L;
+                    }
+                }
+            }
+            sb.append(x).append('\t').append(count).append('\t');
+            if (count == 0) {
+                sb.append("null\n");
+            } else {
+                sb.append(sum).append('\n');
+            }
+        }
+        return sb.toString();
+    }
+
+    private static String expectedMultiTableHorizon() {
+        final StringBuilder sb = new StringBuilder("id\toffset\tv1\tv2\n");
+        final long[] offsets = {-5_000_000L, 0L, 5_000_000L};
+        for (int x = 1; x <= 2_000; x++) {
+            final long tsM = x * 1_000_000L;
+            final int k = x % 9;
+            for (long off : offsets) {
+                final long target = tsM + off;
+                // Latest s1 row with same k (rx % 9 == k) and rx * 1_000_000 + 200_000 <= target
+                final int s1 = latestMatchingBefore(target, 200_000L, k, 9, 2_000);
+                // Latest s2 row with same k (rx % 9 == k) and rx * 1_000_000 + 400_000 <= target
+                final int s2 = latestMatchingBefore(target, 400_000L, k, 9, 2_000);
+                sb.append(x).append('\t').append(off).append('\t');
+                if (s1 == 0) {
+                    sb.append("null\t");
+                } else {
+                    sb.append(s1 * 5L).append('\t');
+                }
+                if (s2 == 0) {
+                    sb.append("null\n");
+                } else {
+                    sb.append(s2 * 7L).append('\n');
+                }
+            }
+        }
+        return sb.toString();
+    }
+
+    private static String expectedSpliceNullAlignment() {
+        final StringBuilder sb = new StringBuilder("lid\trid\n");
+        // Leading NULL timestamps (nl rows 1..5, nr rows 1..4) form one equal-timestamp group:
+        // right rows pair 1-to-1 with queued left rows of the same key (k = x % 3), then untaken left rows pair with latest right.
+        sb.append("1\t1\n");
+        sb.append("2\t2\n");
+        sb.append("3\t3\n");
+        sb.append("4\t4\n");
+        sb.append("5\t2\n");
+        final int[] latestL = {3, 4, 5}; // k0 -> 3, k1 -> 4, k2 -> 5
+        final int[] latestR = {3, 4, 2}; // k0 -> 3, k1 -> 4, k2 -> 2
+        // nr row 5 (ts = 5.5s, k = 2) arrives before nl row 6 (ts = 6.0s).
+        latestR[2] = 5;
+        sb.append(latestL[2]).append("\t5\n");
+        for (int x = 6; x <= 600; x++) {
+            final int k = x % 3;
+            latestL[k] = x;
+            sb.append(x).append('\t').append(latestR[k]).append('\n');
+            latestR[k] = x;
+            sb.append(latestL[k]).append('\t').append(x).append('\n');
+        }
+        return sb.toString();
+    }
+
+    private static String expectedTableSpliceSubq() {
+        final StringBuilder sb = new StringBuilder("id\tsym\tsid\tv\n");
+        final int[] latestL = new int[7];
+        final int[] latestS = new int[7];
+        for (int x = 1; x <= 3_000; x++) {
+            final int k = x % 7;
+            latestL[k] = x;
+            sb.append(x).append("\tk").append(k).append('\t');
+            if (latestS[k] == 0) {
+                sb.append("null\tnull\n");
+            } else {
+                sb.append(latestS[k]).append('\t').append(latestS[k] * 3L + 1L).append('\n');
+            }
+            if (x % 3 == 0) {
+                latestS[k] = x;
+                sb.append(latestL[k]).append("\tk").append(k).append('\t')
+                        .append(x).append('\t').append(x * 3L + 1L).append('\n');
+            }
+        }
+        return sb.toString();
+    }
+
+    private static int latestMatchingBefore(long targetMicros, long slaveOffsetMicros, int keyMod, int mod, int maxId) {
+        final long maxX = Math.min(maxId, Math.floorDiv(targetMicros - slaveOffsetMicros, 1_000_000L));
+        if (maxX < 1) {
+            return 0;
+        }
+        final int rem = Math.floorMod((int) maxX - keyMod, mod);
+        final long best = maxX - rem;
+        return best >= 1 ? (int) best : 0;
+    }
+
+    private static String runBatchSql(SqlCompiler compiler, SqlExecutionContext context, String sql) throws SqlException {
+        final QueryEngine prev = context.getQueryEngine();
+        context.setQueryEngine(QueryEngine.BATCH);
+        try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
+            return runFactory(factory, context);
+        } finally {
+            context.setQueryEngine(prev);
+        }
     }
 
     private static String runFactory(RecordCursorFactory factory, SqlExecutionContext context) throws SqlException {
@@ -533,15 +701,5 @@ public class TimeJoinM10AuditTest extends AbstractCairoTest {
         }
         TestUtils.assertEquals("toTop mismatch", pass1, pass2);
         return pass1.toString();
-    }
-
-    private static String runSql(SqlCompiler compiler, SqlExecutionContext context, QueryEngine queryEngine, String sql) throws SqlException {
-        final QueryEngine prev = context.getQueryEngine();
-        context.setQueryEngine(queryEngine);
-        try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
-            return runFactory(factory, context);
-        } finally {
-            context.setQueryEngine(prev);
-        }
     }
 }

@@ -45,9 +45,9 @@ import java.util.concurrent.atomic.AtomicInteger;
 /**
  * The place_group_by hint, {@code place_group_by(t ...)} in the hint comment of a SELECT: the batch engine groups the
  * rows of the tables it names before the join reads them, and the GROUP BY above merges the partial groups. The hint
- * never changes a result, so each query runs on the LEGACY engine without the hint for the expected rows, except where
- * a test computes them by hand, and on the batch engine with the hint; the plan then has a GROUP BY under its join, or
- * a note that says why it has none.
+ * never changes a result, so each query runs on the batch engine without the hint and with the hint (plus explicit
+ * independently computed expectations on representative cases); the plan then has a GROUP BY under its join, or a note
+ * that says why it has none.
  */
 public class PlaceGroupByHintTest extends AbstractBatchPlanTest {
     private static final String AGGREGATES = "count(*) c, count(f.i) ci, sum(f.i) si, sum(f.l) sl, sum(f.f) sf, sum(f.d) sd, sum(f.dc) sdc,"
@@ -221,9 +221,11 @@ public class PlaceGroupByHintTest extends AbstractBatchPlanTest {
         assertMemoryLeak(() -> {
             createTables();
             assertFollowed("f", " " + AGGREGATES + " FROM fact f JOIN dim d ON f.k = d.k WHERE f.id < 0");
-            assertFollowed("f", " d.name, " + AGGREGATES + " FROM fact f JOIN dim d ON f.k = d.k WHERE f.id < 0 ORDER BY d.name");
+            assertFollowed("f", " d.name, " + AGGREGATES + " FROM fact f JOIN dim d ON f.k = d.k WHERE f.id < 0 ORDER BY d.name",
+                    "name\tc\tci\tsi\tsl\tsf\tsd\tsdc\tmind\tmaxl\tminv\tmaxts\tai\tal\taf\tad\n");
             assertFollowed("f", " d.name, " + AGGREGATES + " FROM dim d LEFT JOIN (SELECT * FROM fact WHERE id < 0) f ON f.k = d.k ORDER BY d.name");
-            assertFollowed("f", " count(*) c, count(f.i) ci, sum(f.i) s FROM fact f JOIN dim d ON f.k = d.k WHERE d.w > 1_000");
+            assertFollowed("f", " count(*) c, count(f.i) ci, sum(f.i) s FROM fact f JOIN dim d ON f.k = d.k WHERE d.w > 1_000",
+                    "c\tci\ts\n0\t0\tnull\n");
         });
     }
 
@@ -290,6 +292,14 @@ public class PlaceGroupByHintTest extends AbstractBatchPlanTest {
             assertStatement(hinted + " EXCEPT SELECT" + grouped + " WHERE f.k = 1 ORDER BY name", null, 3);
             execute("CREATE VIEW gv AS (" + hinted + ")");
             assertStatement("SELECT * FROM gv ORDER BY name", null, 1);
+            assertSameBatchRows("SELECT" + grouped + " ORDER BY name", "SELECT * FROM gv ORDER BY name");
+            TestUtils.assertEquals("""
+                    name\ts\tc
+                    \t1626\t39
+                    a\t3044\t78
+                    b\t4770\t117
+                    c\t1135\t27
+                    """, batchRows("SELECT * FROM gv ORDER BY name"));
             // the hint of a SELECT applies to the joins of the SELECTs in it
             assertStatement("SELECT /*+ place_group_by(f) */ * FROM (SELECT" + grouped + ") ORDER BY name", null, 1);
             // a GROUP BY reads the join through the projection and the condition of a derived table
@@ -397,16 +407,23 @@ public class PlaceGroupByHintTest extends AbstractBatchPlanTest {
                 final String select = " d.name, avg(f.i) FILTER (WHERE obs_filter(d.w)) a"
                         + join + " GROUP BY d.name ORDER BY d.name";
                 calls.set(0);
-                final String expected = rows(QueryEngine.LEGACY, "SELECT" + select);
-                final int legacyCalls = calls.get();
-                Assert.assertTrue(legacyCalls > 0);
+                final String expected = batchRows("SELECT" + select);
+                final int plainCalls = calls.get();
+                Assert.assertEquals(261, plainCalls);
+                TestUtils.assertEquals("""
+                        name\ta
+                        \t4.366666666666666
+                        a\t5.913793103448276
+                        b\t6.344827586206897
+                        c\t4.142857142857143
+                        """, expected);
                 assertIgnoredNote("f", select, VOLATILE_INPUT);
                 final String plan = explain(QueryEngine.BATCH, "SELECT /*+ place_group_by(f) */" + select);
                 Assert.assertEquals(plan, 0, groupingsUnderJoins(plan));
                 calls.set(0);
-                final String actual = rows(QueryEngine.BATCH, "SELECT /*+ place_group_by(f) */" + select);
+                final String actual = batchRows("SELECT /*+ place_group_by(f) */" + select);
                 TestUtils.assertEquals(expected, actual);
-                Assert.assertEquals(legacyCalls, calls.get());
+                Assert.assertEquals(plainCalls, calls.get());
             } finally {
                 engine.getFunctionFactoryCache().getFactories().remove("obs_filter");
             }
@@ -451,7 +468,7 @@ public class PlaceGroupByHintTest extends AbstractBatchPlanTest {
 
     private void assertFollowed(String names, String select, String expectedRows) throws Exception {
         assertFollowed(names, select);
-        TestUtils.assertEquals(expectedRows, rows(QueryEngine.BATCH, "SELECT /*+ place_group_by(" + names + ") */" + select));
+        TestUtils.assertEquals(expectedRows, batchRows("SELECT /*+ place_group_by(" + names + ") */" + select));
     }
 
     private void assertHinted(String hint, String select, String note, int groupingCount) throws Exception {
@@ -471,13 +488,11 @@ public class PlaceGroupByHintTest extends AbstractBatchPlanTest {
     }
 
     /**
-     * Asserts that the batch engine returns the rows the LEGACY engine returns for the statement without its hints, and
+     * Asserts that the batch engine returns the same rows for the hinted statement as for the unhinted statement, and
      * that its plan has the note about an ignored hint, none when null, and that many GROUP BYs under joins.
      */
     private void assertStatement(String sql, String note, int groupingCount) throws Exception {
-        // only the batch engine joins the rows of a correlated EXISTS and of NOT IN
-        final QueryEngine reference = sql.contains("EXISTS") || sql.contains(" NOT IN (") ? QueryEngine.BATCH : QueryEngine.LEGACY;
-        final String expected = rows(reference, withoutHints(sql));
+        final String expected = batchRows(withoutHints(sql));
         final String plan = explain(QueryEngine.BATCH, sql);
         if (note == null) {
             Assert.assertFalse(sql + '\n' + plan, plan.contains(" ignored: "));
@@ -485,7 +500,7 @@ public class PlaceGroupByHintTest extends AbstractBatchPlanTest {
             Assert.assertTrue(sql + '\n' + plan, plan.contains(note));
         }
         Assert.assertEquals(sql + '\n' + plan, groupingCount, groupingsUnderJoins(plan));
-        TestUtils.assertEquals(sql, expected, rows(QueryEngine.BATCH, sql));
+        TestUtils.assertEquals(sql, expected, batchRows(sql));
         Assert.assertTrue(sql, expected.indexOf('\n') > 0);
     }
 }

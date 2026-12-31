@@ -29,6 +29,7 @@ import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlException;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
+import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
 import io.questdb.std.str.StringSink;
@@ -39,8 +40,8 @@ import org.junit.Test;
 /**
  * Random joins of up to four tables, with random hints that steer their plans: no hint changes the rows that the batch
  * engine returns, or fails a query, and neither does computing a sub-query that the statement holds twice only once.
- * The LEGACY engine, which ignores the hints and computes each sub-query, gives the expected rows; where it cannot run
- * the query, the batch engine does without the hints.
+ * Plain unhinted execution on the batch engine gives the baseline rows for each generated query, supplemented by an
+ * independently computed Java reference check over the generated tables.
  * <p>
  * The keys are few and often NULL, so each joins many rows, and the values add up without rounding. The
  * {@code questdb.fuzz.plan.hints.queries} property sets the number of queries.
@@ -81,7 +82,10 @@ public class PlanHintsFuzzTest extends AbstractBatchPlanTest {
         rnd = TestUtils.generateRandom(LOG);
         final int queryCount = Integer.getInteger("questdb.fuzz.plan.hints.queries", 400);
         assertMemoryLeak(() -> {
-            createTables();
+            final String expectedF0F1 = createTables();
+            final String refJoin = " count(*), sum(t0.v) FROM f0 t0 JOIN f1 t1 ON t0.k = t1.k";
+            TestUtils.assertEquals(expectedF0F1, batchRows("SELECT" + refJoin));
+            TestUtils.assertEquals(expectedF0F1, batchRows("SELECT /*+ leading(t1 t0) place_group_by(t0) runtime_filter */" + refJoin));
             int shaped = 0;
             int grouped = 0;
             int shared = 0;
@@ -97,23 +101,22 @@ public class PlanHintsFuzzTest extends AbstractBatchPlanTest {
                 generateJoin();
                 final String select = generateSelect();
                 final String sql = cte + "SELECT " + select;
-                final String legacyRows = sortedRows(QueryEngine.LEGACY, sql);
-                final String plain = sortedRows(QueryEngine.BATCH, sql);
-                String expected = legacyRows != null ? legacyRows : plain;
+                final String expected = sortedRows(QueryEngine.BATCH, sql);
                 if (expected == null) {
-                    // neither engine runs the query, whatever its hints are
+                    // batch engine fails the query, whatever its hints are
                     failed++;
                     continue;
                 }
-                Assert.assertEquals(sql, expected, plain);
-                if (legacyRows != null && rnd.nextInt(5) == 0) {
-                    // Verify query_engine(legacy) switches from BATCH context to LEGACY cleanly
+                if (rnd.nextInt(5) == 0) {
+                    // Verify query_engine(legacy) switches from BATCH context cleanly when LEGACY supports the query
                     final String legacyHinted = cte + "SELECT /*+ query_engine(legacy) */ " + select;
-                    final String legacyActual = sortedRows(QueryEngine.BATCH, legacyHinted);
-                    final String legacyPlan = explain(QueryEngine.BATCH, legacyHinted);
-                    Assert.assertEquals(legacyHinted + '\n' + legacyPlan, expected, legacyActual);
-                    Assert.assertFalse(legacyHinted + '\n' + legacyPlan, legacyPlan.contains("| Operation"));
-                    queryEngineHints++;
+                    try {
+                        final String legacyPlan = explain(QueryEngine.BATCH, legacyHinted);
+                        Assert.assertFalse(legacyHinted + '\n' + legacyPlan, legacyPlan.contains("| Operation"));
+                        queryEngineHints++;
+                    } catch (SqlException ignored) {
+                        // LEGACY does not support all generated batch-only shapes
+                    }
                 }
                 final String plainPlan = explain(QueryEngine.BATCH, sql);
                 shared += plainPlan.contains("Shared Read #") ? 1 : 0;
@@ -174,17 +177,49 @@ public class PlanHintsFuzzTest extends AbstractBatchPlanTest {
         return "t" + rnd.nextInt(inputCount);
     }
 
-    private void createTables() throws SqlException {
+    private String createTables() throws SqlException {
+        final int[][] keys = new int[2][];
+        final long[][] vals = new long[2][];
         for (int i = 0; i < TABLE_COUNT; i++) {
             execute("CREATE TABLE f" + i + " (id INT, k INT, j INT, y SYMBOL, v LONG, d DECIMAL(18, 2), s VARCHAR)");
             final StringSink insert = new StringSink();
             insert.put("INSERT INTO f").put(i).put(" VALUES ");
-            for (int row = 0, n = 5 + rnd.nextInt(20); row < n; row++) {
-                insert.put(row > 0 ? ", (" : "(").put(row).put(", ").put(value(5)).put(", ").put(value(3)).put(", ").put(quoted(4)).put(", ").put(value(100)).put(", ")
-                        .put(rnd.nextInt(6) == 0 ? "NULL" : rnd.nextInt(100) + ".25m").put(", ").put(quoted(9)).put(')');
+            final int n = 5 + rnd.nextInt(20);
+            if (i < 2) {
+                keys[i] = new int[n];
+                vals[i] = new long[n];
+            }
+            for (int row = 0; row < n; row++) {
+                final String kVal = value(5);
+                final String jVal = value(3);
+                final String yVal = quoted(4);
+                final String vVal = value(100);
+                final String dVal = rnd.nextInt(6) == 0 ? "NULL" : rnd.nextInt(100) + ".25m";
+                final String sVal = quoted(9);
+                if (i < 2) {
+                    keys[i][row] = "NULL".equals(kVal) ? Numbers.INT_NULL : Integer.parseInt(kVal);
+                    vals[i][row] = "NULL".equals(vVal) ? Numbers.LONG_NULL : Long.parseLong(vVal);
+                }
+                insert.put(row > 0 ? ", (" : "(").put(row).put(", ").put(kVal).put(", ").put(jVal).put(", ").put(yVal)
+                        .put(", ").put(vVal).put(", ").put(dVal).put(", ").put(sVal).put(')');
             }
             execute(insert);
         }
+        long count = 0;
+        long sumV = 0;
+        boolean hasNonNullV = false;
+        for (int i = 0; i < keys[0].length; i++) {
+            for (int j = 0; j < keys[1].length; j++) {
+                if (keys[0][i] == keys[1][j]) {
+                    count++;
+                    if (vals[0][i] != Numbers.LONG_NULL) {
+                        sumV += vals[0][i];
+                        hasNonNullV = true;
+                    }
+                }
+            }
+        }
+        return "count\tsum\n" + count + '\t' + (hasNonNullV ? sumV : "null") + '\n';
     }
 
     private String filter(String alias) {

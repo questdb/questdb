@@ -150,7 +150,7 @@ public class ReadCsvFunctionFactory implements FunctionFactory {
         checkPathIsSafeToRead(path, filePath, argPos.getQuick(0), configuration);
 
         final FilesFacade ff = configuration.getFilesFacade();
-        final ScanReadMode readMode = configuration.resolveBatchReadMode();
+        final ScanReadMode readMode = configuration.getBatchReadMode();
         final boolean isDirect = readMode.isDirectIo();
 
         long fd = -1;

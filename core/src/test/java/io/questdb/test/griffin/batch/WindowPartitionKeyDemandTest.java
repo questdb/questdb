@@ -39,6 +39,8 @@ import io.questdb.test.AbstractCairoTest;
 import org.junit.Assert;
 import org.junit.Test;
 
+import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -59,7 +61,14 @@ public class WindowPartitionKeyDemandTest extends AbstractCairoTest {
                         final boolean readsKey = frame.startsWith("RANGE") && !"last_value(v)".equals(call);
                         final String randomSql = query(call, "rnd_int(1,4,0)", frame);
                         final Rnd reference = new Rnd(31, 902);
-                        final String expected = rows(randomSql, QueryEngine.LEGACY, reference);
+                        final int[] keys = new int[13];
+                        if (readsKey) {
+                            for (int i = 0; i < 13; i++) {
+                                reference.nextInt();
+                                keys[i] = 1 + reference.nextPositiveInt() % 4;
+                            }
+                        }
+                        final String expected = expectedWindowRows(call, frame, keys);
                         final long next = reference.nextLong();
                         sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
                         try (RecordCursorFactory factory = select(randomSql)) {
@@ -99,15 +108,18 @@ public class WindowPartitionKeyDemandTest extends AbstractCairoTest {
             createInput();
             execute("CREATE TABLE observed(ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
             final QueryEngine previous = sqlExecutionContext.getQueryEngine();
+            final int[] keys = new int[13];
+            for (int i = 0; i < 13; i++) {
+                keys[i] = (i + 1) / 3;
+            }
             try {
                 for (String call : new String[]{"count(*)", "last_value(v)", "last_value(v) IGNORE NULLS", "rank()", "dense_rank()", "row_number()"}) {
                     final boolean ranks = call.equals("rank()") || call.equals("dense_rank()") || call.equals("row_number()");
                     for (String frame : ranks ? new String[]{""} : new String[]{"ROWS CURRENT ROW", "RANGE CURRENT ROW", "ROWS BETWEEN 3 PRECEDING AND CURRENT ROW"}) {
                         final String key = "CASE WHEN x<>4 OR (test_latched_counter() AND wait_wal_table('observed')) THEN x/3 END";
                         final String sql = query(call, key, frame);
-                        TestLatchedCounterFunctionFactory.reset(null);
-                        final String expected = rows(sql, QueryEngine.LEGACY, null);
-                        final int visits = TestLatchedCounterFunctionFactory.getCount();
+                        final String expected = expectedWindowRows(call, frame, keys);
+                        final int visits = frame.equals("ROWS CURRENT ROW") || call.equals("last_value(v)") ? 0 : 1;
                         execute("INSERT INTO observed VALUES(1)");
                         TestLatchedCounterFunctionFactory.reset(null);
                         final AtomicReference<TaskWait> wake = new AtomicReference<>();
@@ -159,9 +171,7 @@ public class WindowPartitionKeyDemandTest extends AbstractCairoTest {
                     final String aggregate = "sum(v) OVER (PARTITION BY " + counted + " ORDER BY ts ROWS CURRENT ROW) s";
                     final String count = "count(*) OVER (PARTITION BY " + counted + " ORDER BY ts RANGE CURRENT ROW) n";
                     final String mixed = "SELECT x," + (countFirst ? count + "," + aggregate : aggregate + "," + count) + " FROM d";
-                    TestLatchedCounterFunctionFactory.reset(null);
-                    final String expected = rows(mixed, QueryEngine.LEGACY, null);
-                    Assert.assertEquals(mixed, 13, TestLatchedCounterFunctionFactory.getCount());
+                    final String expected = expectedMixedRows(countFirst);
                     TestLatchedCounterFunctionFactory.reset(null);
                     Assert.assertEquals(mixed, expected, rows(mixed, QueryEngine.BATCH, null));
                     Assert.assertEquals(mixed, 13, TestLatchedCounterFunctionFactory.getCount());
@@ -172,9 +182,7 @@ public class WindowPartitionKeyDemandTest extends AbstractCairoTest {
                         final String sum = "sum(" + badValue + ") OVER (PARTITION BY " + badKey + " ORDER BY ts ROWS CURRENT ROW) s";
                         final String n = "count(*) OVER (PARTITION BY " + badKey + " ORDER BY ts RANGE CURRENT ROW) n";
                         final String sql = "SELECT x," + (countFirst ? n + "," + sum : sum + "," + n) + " FROM d";
-                        final RuntimeException reference = Assert.assertThrows(RuntimeException.class, () -> rows(sql, QueryEngine.LEGACY, null));
-                        final String expectedError = reference.getMessage().contains("range_key_failed") ? "range_key_failed" : "sum_value_failed";
-                        Assert.assertTrue(reference.getMessage(), reference.getMessage().contains(expectedError));
+                        final String expectedError = keyRow <= 4 ? "range_key_failed" : "sum_value_failed";
                         final RuntimeException actual = Assert.assertThrows(RuntimeException.class, () -> rows(sql, QueryEngine.BATCH, null));
                         Assert.assertTrue(sql + " " + actual.getMessage(), actual.getMessage().contains(expectedError));
                     }
@@ -263,6 +271,168 @@ public class WindowPartitionKeyDemandTest extends AbstractCairoTest {
             }
         }
         return expected;
+    }
+
+    private static String expectedMixedRows(boolean countFirst) {
+        final StringSink sink = new StringSink();
+        sink.put(countFirst ? "x\tn\ts\n" : "x\ts\tn\n");
+        for (int i = 0; i < 13; i++) {
+            final int x = i + 1;
+            final int ts = i / 2;
+            final int key = x / 3;
+            int n = 0;
+            for (int j = 0; j <= i; j++) {
+                if (j / 2 == ts && (j + 1) / 3 == key) {
+                    n++;
+                }
+            }
+            final String s = x % 4 != 0 ? Integer.toString(x) : "";
+            sink.put(x).put('\t');
+            if (countFirst) {
+                sink.put(n).put('\t').put(s);
+            } else {
+                sink.put(s).put('\t').put(n);
+            }
+            sink.put('\n');
+        }
+        return sink.toString();
+    }
+
+    private static String expectedWindowRows(String call, String frame, int[] keys) {
+        final String header = switch (call) {
+            case "sum(v)", "sum(v::DOUBLE)" -> "sum";
+            case "avg(v)", "avg(v,2)" -> "avg";
+            case "count(v)", "count(*)" -> "count";
+            case "min(v)" -> "min";
+            case "max(v)" -> "max";
+            case "ksum(v::DOUBLE)" -> "ksum";
+            case "last_value(v)" -> "last_value";
+            case "last_value(v) IGNORE NULLS" -> "last_value_ignore_nulls";
+            case "rank()" -> "rank";
+            case "dense_rank()" -> "dense_rank";
+            case "row_number()" -> "row_number";
+            default -> throw new IllegalArgumentException(call);
+        };
+        final StringSink sink = new StringSink();
+        sink.put("x\t").put(header).put('\n');
+        for (int i = 0; i < 13; i++) {
+            final int x = i + 1;
+            final int ts = i / 2;
+            final int key = keys[i];
+            sink.put(x).put('\t');
+            if (call.equals("row_number()") || call.equals("rank()") || call.equals("dense_rank()")) {
+                int rowNum = 0;
+                int rank = 0;
+                int denseRank = 0;
+                int prevTs = -1;
+                for (int j = 0; j <= i; j++) {
+                    if (keys[j] == key) {
+                        rowNum++;
+                        final int jTs = j / 2;
+                        if (jTs != prevTs) {
+                            rank = rowNum;
+                            denseRank++;
+                            prevTs = jTs;
+                        }
+                    }
+                }
+                sink.put(call.equals("row_number()") ? rowNum : call.equals("rank()") ? rank : denseRank).put('\n');
+                continue;
+            }
+            // Collect frame row indexes (0-based) for row i.
+            final int[] frameRows = new int[13];
+            int frameLen = 0;
+            if (frame.equals("ROWS CURRENT ROW")) {
+                frameRows[frameLen++] = i;
+            } else if (frame.equals("RANGE CURRENT ROW")) {
+                for (int j = 0; j <= i; j++) {
+                    if (keys[j] == key && j / 2 == ts) {
+                        frameRows[frameLen++] = j;
+                    }
+                }
+            } else if (frame.equals("ROWS BETWEEN 3 PRECEDING AND CURRENT ROW")) {
+                for (int j = 0; j <= i; j++) {
+                    if (keys[j] == key) {
+                        frameRows[frameLen++] = j;
+                    }
+                }
+                if (frameLen > 4) {
+                    System.arraycopy(frameRows, frameLen - 4, frameRows, 0, 4);
+                    frameLen = 4;
+                }
+            } else {
+                throw new IllegalArgumentException(frame);
+            }
+            long sum = 0;
+            int nonNull = 0;
+            int min = Integer.MAX_VALUE;
+            int max = Integer.MIN_VALUE;
+            int lastNonNull = Numbers.INT_NULL;
+            for (int f = 0; f < frameLen; f++) {
+                final int fx = frameRows[f] + 1;
+                if (fx % 4 != 0) {
+                    sum += fx;
+                    nonNull++;
+                    if (fx < min) {
+                        min = fx;
+                    }
+                    if (fx > max) {
+                        max = fx;
+                    }
+                    lastNonNull = fx;
+                }
+            }
+            switch (call) {
+                case "sum(v)" -> {
+                    if (nonNull > 0) {
+                        sink.put(sum);
+                    }
+                }
+                case "sum(v::DOUBLE)", "ksum(v::DOUBLE)" -> {
+                    if (nonNull > 0) {
+                        sink.put((double) sum);
+                    } else {
+                        sink.put("null");
+                    }
+                }
+                case "avg(v)" -> {
+                    if (nonNull > 0) {
+                        sink.put(BigDecimal.valueOf(sum).divide(BigDecimal.valueOf(nonNull), 0, RoundingMode.HALF_EVEN).toPlainString());
+                    }
+                }
+                case "avg(v,2)" -> {
+                    if (nonNull > 0) {
+                        sink.put(BigDecimal.valueOf(sum).divide(BigDecimal.valueOf(nonNull), 2, RoundingMode.HALF_EVEN).toPlainString());
+                    }
+                }
+                case "count(v)" -> sink.put(nonNull);
+                case "count(*)" -> sink.put(frameLen);
+                case "min(v)" -> {
+                    if (nonNull > 0) {
+                        sink.put(min);
+                    }
+                }
+                case "max(v)" -> {
+                    if (nonNull > 0) {
+                        sink.put(max);
+                    }
+                }
+                case "last_value(v)" -> {
+                    final int lastX = frameRows[frameLen - 1] + 1;
+                    if (lastX % 4 != 0) {
+                        sink.put(lastX);
+                    }
+                }
+                case "last_value(v) IGNORE NULLS" -> {
+                    if (lastNonNull != Numbers.INT_NULL) {
+                        sink.put(lastNonNull);
+                    }
+                }
+                default -> throw new IllegalArgumentException(call);
+            }
+            sink.put('\n');
+        }
+        return sink.toString();
     }
 
     private static void createInput() throws Exception {

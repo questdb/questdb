@@ -1096,8 +1096,13 @@ public class DefaultCairoConfiguration implements CairoConfiguration {
     }
 
     @Override
+    public long getPartitionEncoderParquetRowGroupMaxBytes() {
+        return 256L * Numbers.SIZE_1MB;
+    }
+
+    @Override
     public int getPartitionEncoderParquetRowGroupSize() {
-        return 0; // use default (512*512) rows
+        return 0; // use default (262_144) rows
     }
 
     @Override

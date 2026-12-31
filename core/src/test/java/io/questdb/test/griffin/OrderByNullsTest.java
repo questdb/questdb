@@ -28,9 +28,7 @@ import io.questdb.PropertyKey;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.QueryEngine;
-import io.questdb.std.QuietCloseable;
 import io.questdb.test.AbstractCairoTest;
-import io.questdb.test.cairo.TestExecutionMode;
 import io.questdb.test.griffin.engine.orderby.SortKeyEncoderNullsTest;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
@@ -876,9 +874,7 @@ public class OrderByNullsTest extends AbstractCairoTest {
     }
 
     private void assertSamePlan(String query, String plainQuery) throws Exception {
-        try (QuietCloseable ignored = TestExecutionMode.freezeReadMode()) {
-            TestUtils.assertEquals(query, planOf(plainQuery), planOf(query));
-        }
+        TestUtils.assertEquals(query, planOf(plainQuery), planOf(query));
     }
 
     private String planOf(String query) throws Exception {

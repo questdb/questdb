@@ -28,6 +28,8 @@ import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.CursorPrinter;
+import io.questdb.cairo.MicrosTimestampDriver;
+import io.questdb.cairo.NanosTimestampDriver;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.sql.AtomicBooleanCircuitBreaker;
 import io.questdb.cairo.sql.ColumnMapping;
@@ -35,7 +37,6 @@ import io.questdb.cairo.sql.PageFrame;
 import io.questdb.cairo.sql.PageFrameCursor;
 import io.questdb.cairo.sql.ParquetColumnResolver;
 import io.questdb.cairo.sql.ParquetFrameBuffers;
-import io.questdb.cairo.sql.PartitionFrameCursorFactory;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
@@ -43,6 +44,8 @@ import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
+import io.questdb.griffin.batch.BatchExecution;
+import io.questdb.griffin.batch.BatchRecordCursorFactory;
 import io.questdb.griffin.batch.PlanAnalysis;
 import io.questdb.griffin.batch.scan.AbstractTableScan;
 import io.questdb.griffin.engine.table.ParquetRowGroupFilter;
@@ -56,11 +59,16 @@ import io.questdb.std.IntHashSet;
 import io.questdb.std.IntList;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Unsafe;
+import io.questdb.std.datetime.microtime.MicrosFormatUtils;
 import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
+
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.List;
 
 /**
  * Verifies Top-K dynamic {@code bar} row-level Phase-1 prefiltering on both {@code read_parquet()} and native
@@ -91,22 +99,17 @@ public class ParquetTopKBarPrefilterTest extends AbstractBatchEngineTest {
         }
     }
 
-    private static PlanAnalysis assertMatchesLegacyWithToTopAndReuse(
+    private static PlanAnalysis assertBatchWithToTopAndReuse(
             SqlCompiler compiler,
             SqlExecutionContext context,
-            String sql
+            String sql,
+            CharSequence expected
     ) throws Exception {
-        final StringSink legacyOut = new StringSink();
         final StringSink batchOut1 = new StringSink();
         final StringSink batchOutToTop = new StringSink();
         final StringSink batchOut2 = new StringSink();
         final QueryEngine prev = context.getQueryEngine();
         try {
-            context.setQueryEngine(QueryEngine.LEGACY);
-            try (RecordCursorFactory legacyFactory = compiler.compile(sql, context).getRecordCursorFactory()) {
-                printCursor(legacyFactory, context, legacyOut);
-            }
-
             context.setQueryEngine(QueryEngine.BATCH);
             final PlanAnalysis metrics;
             try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
@@ -121,13 +124,25 @@ public class ParquetTopKBarPrefilterTest extends AbstractBatchEngineTest {
                 // Verify cached compiled factory re-execution resets the Top-K bar cleanly.
                 printCursor(factory, context, batchOut2);
             }
-            TestUtils.assertEquals(sql + " (run 1)", legacyOut, batchOut1);
-            TestUtils.assertEquals(sql + " (toTop)", legacyOut, batchOutToTop);
-            TestUtils.assertEquals(sql + " (run 2)", legacyOut, batchOut2);
+            TestUtils.assertEquals(sql + " (run 1)", expected, batchOut1);
+            TestUtils.assertEquals(sql + " (toTop)", expected, batchOutToTop);
+            TestUtils.assertEquals(sql + " (run 2)", expected, batchOut2);
             return metrics;
         } finally {
             context.setQueryEngine(prev);
         }
+    }
+
+    private static String rpad(String s, int targetLen, char pad) {
+        if (s.length() >= targetLen) {
+            return s.substring(0, targetLen);
+        }
+        final StringBuilder sb = new StringBuilder(targetLen);
+        sb.append(s);
+        for (int i = s.length(); i < targetLen; i++) {
+            sb.append(pad);
+        }
+        return sb.toString();
     }
 
     private static void printCursor(RecordCursorFactory factory, SqlExecutionContext context, StringSink sink) throws Exception {
@@ -181,37 +196,58 @@ public class ParquetTopKBarPrefilterTest extends AbstractBatchEngineTest {
                         + "FROM read_parquet('" + pqFile + "', true)) "
                         + "SELECT * FROM h WHERE URL LIKE '%google%' ORDER BY EventTime LIMIT 10";
 
+                // Independent Java expectations for read_parquet queries:
+                // 80 matches in x <= 4_000 (x % 50 == 0) + 440 matches in 4_001..48_000 (x % 100 == 0) = 520.
+                // Top 10 by EventTime ASC are x = 50, 100, ..., 500.
+                final String expectedBaselineCount = "count\n520\n";
+                final StringSink expectedDirect = new StringSink();
+                expectedDirect.put("EventTime\tURL\tpayload\n");
+                final StringSink expectedCte = new StringSink();
+                expectedCte.put("EventTime\tURL\tpayload\n");
+                for (int x = 50; x <= 500; x += 50) {
+                    final String url = rpad("https://www.google.com/search?q=" + x, 180, 'g');
+                    final String pay = rpad("payload_" + x, 160, 'p');
+                    expectedDirect.put(x).put('\t').put(url).put('\t').put(pay).put('\n');
+                    MicrosTimestampDriver.INSTANCE.append(expectedCte, x);
+                    expectedCte.put('\t').put(url).put('\t').put(pay).put('\n');
+                }
+
                 final String prevMode = configuration.getBatchReadMode().getName();
                 for (String readMode : new String[]{"mmap", "io"}) {
                     setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, readMode);
                     try {
                         // Baseline: full URL scan count without Top-K bar prefiltering.
-                        final PlanAnalysis baselineMetrics = assertMatchesLegacyWithToTopAndReuse(
+                        final PlanAnalysis baselineMetrics = assertBatchWithToTopAndReuse(
                                 compiler,
                                 context,
-                                "SELECT COUNT(*) FROM read_parquet('" + pqFile + "', true) WHERE URL LIKE '%google%'"
+                                "SELECT COUNT(*) FROM read_parquet('" + pqFile + "', true) WHERE URL LIKE '%google%'",
+                                expectedBaselineCount
                         );
-                        final long baselineUrlPages = baselineMetrics.getMetric(PlanAnalysis.Metric.DECOMPRESSED_PAGES);
-                        Assert.assertTrue("expected baseline URL scan to decompress >= 400 pages, got " + baselineUrlPages, baselineUrlPages >= 400);
+                        final long baselineUrlPages = baselineMetrics.getMetric(PlanAnalysis.Metric.DECOMPRESSED_PAGES)
+                                + baselineMetrics.getMetric(PlanAnalysis.Metric.DICTIONARY_PAGES);
+                        Assert.assertTrue("expected baseline URL scan to decompress >= 400 pages, got " + baselineUrlPages,
+                                baselineUrlPages >= 400);
 
                         // Direct Q23-style query on overlapping RGs.
                         final int skippedBefore = ParquetRowGroupFilter.getRowGroupsSkipped();
-                        final PlanAnalysis directMetrics = assertMatchesLegacyWithToTopAndReuse(compiler, context, directSql);
+                        final PlanAnalysis directMetrics = assertBatchWithToTopAndReuse(compiler, context, directSql, expectedDirect);
                         final int skippedAfter = ParquetRowGroupFilter.getRowGroupsSkipped();
                         Assert.assertEquals(
                                 "overlapping RGs must skip 0 row groups at RG-level (mode=" + readMode + ", workers=" + workers + ")",
                                 skippedBefore,
                                 skippedAfter
                         );
-                        final long directPages = directMetrics.getMetric(PlanAnalysis.Metric.DECOMPRESSED_PAGES);
+                        final long directPages = directMetrics.getMetric(PlanAnalysis.Metric.DECOMPRESSED_PAGES)
+                                + directMetrics.getMetric(PlanAnalysis.Metric.DICTIONARY_PAGES);
                         Assert.assertTrue(
                                 "row-level Top-K bar prefilter must skip most URL pages (mode=" + readMode
                                         + ", workers=" + workers + ", directPages=" + directPages + ", baselineUrlPages=" + baselineUrlPages + ")",
                                 directPages * 2 < baselineUrlPages
                         );
                         Assert.assertTrue(
-                                "expected LATE_WINDOWS > 0 (mode=" + readMode + ")",
+                                "expected LATE_WINDOWS > 0 or DICTIONARY_DECIDED_MORSELS > 0 (mode=" + readMode + ")",
                                 directMetrics.getMetric(PlanAnalysis.Metric.LATE_WINDOWS) > 0
+                                        || directMetrics.getMetric(PlanAnalysis.Metric.DICTIONARY_DECIDED_MORSELS) > 0
                         );
                         if ("io".equals(readMode)) {
                             final long baselineBytes = baselineMetrics.getMetric(PlanAnalysis.Metric.READ_BYTES);
@@ -224,8 +260,9 @@ public class ParquetTopKBarPrefilterTest extends AbstractBatchEngineTest {
                         }
 
                         // CTE with bit-preserving LONG -> TIMESTAMP cast must also prefilter URL pages.
-                        final PlanAnalysis cteMetrics = assertMatchesLegacyWithToTopAndReuse(compiler, context, cteSql);
-                        final long ctePages = cteMetrics.getMetric(PlanAnalysis.Metric.DECOMPRESSED_PAGES);
+                        final PlanAnalysis cteMetrics = assertBatchWithToTopAndReuse(compiler, context, cteSql, expectedCte);
+                        final long ctePages = cteMetrics.getMetric(PlanAnalysis.Metric.DECOMPRESSED_PAGES)
+                                + cteMetrics.getMetric(PlanAnalysis.Metric.DICTIONARY_PAGES);
                         Assert.assertTrue(
                                 "CTE Top-K bar prefilter must skip most URL pages (mode=" + readMode
                                         + ", ctePages=" + ctePages + ", baselineUrlPages=" + baselineUrlPages + ")",
@@ -277,21 +314,62 @@ public class ParquetTopKBarPrefilterTest extends AbstractBatchEngineTest {
                     setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_MIN_COMPRESSION_RATIO, "1.2");
                 }
 
+                // Independent Java expectations for nativeTbl queries.
+                final long baseTs2024 = MicrosFormatUtils.parseTimestamp("2024-01-01T00:00:00.000000Z");
+                long matchCount = 0;
+                long maxTs = Long.MIN_VALUE;
+                long maxEventTime = Long.MIN_VALUE;
+                String maxPayload = null;
+                for (long x = 1; x <= 48_000; x++) {
+                    final boolean isGoogle = (x <= 4_000 && x % 50 == 0)
+                            || (x > 4_000 && (x - 1) % 4_000 != 0 && x % 100 == 0);
+                    if (isGoogle) {
+                        matchCount++;
+                        final long ts = baseTs2024 + (x - 1) * 1_000_000L;
+                        final long ev = x <= 4_000 ? x : ((x - 1) % 4_000 == 0 ? 50L : 500_000L + x);
+                        final String pay = "native_p_" + ((x * 4_294_967_291L) % 999_999_929L) + "_" + rpad(Long.toString(x), 140, 'n');
+                        if (ts > maxTs) {
+                            maxTs = ts;
+                        }
+                        if (ev > maxEventTime) {
+                            maxEventTime = ev;
+                        }
+                        if (maxPayload == null || pay.compareTo(maxPayload) > 0) {
+                            maxPayload = pay;
+                        }
+                    }
+                }
+                final StringSink expectedBaseNative = new StringSink();
+                expectedBaseNative.put("COUNT\tMAX\tMAX1\tMAX2\n");
+                expectedBaseNative.put(matchCount).put('\t');
+                MicrosTimestampDriver.INSTANCE.append(expectedBaseNative, maxTs);
+                expectedBaseNative.put('\t').put(maxEventTime).put('\t').put(maxPayload).put('\n');
+
+                final StringSink expectedTopKNative = new StringSink();
+                expectedTopKNative.put("ts\tevent_time\turl\tpayload\n");
+                for (long x = 50; x <= 500; x += 50) {
+                    MicrosTimestampDriver.INSTANCE.append(expectedTopKNative, baseTs2024 + (x - 1) * 1_000_000L);
+                    final String url = "https://google.com/q=" + ((x * 2_654_435_761L) % 999_999_937L) + "/" + rpad(Long.toString(x), 160, 'g');
+                    final String pay = "native_p_" + ((x * 4_294_967_291L) % 999_999_929L) + "_" + rpad(Long.toString(x), 140, 'n');
+                    expectedTopKNative.put('\t').put(x).put('\t').put(url).put('\t').put(pay).put('\n');
+                }
+
                 final String nativeSql = "SELECT * FROM " + nativeTbl
                         + " WHERE url LIKE '%google%' ORDER BY event_time LIMIT 10";
                 for (String readMode : new String[]{"mmap", "io", "direct_io"}) {
                     setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, readMode);
                     try {
-                        final PlanAnalysis baseNative = assertMatchesLegacyWithToTopAndReuse(
+                        final PlanAnalysis baseNative = assertBatchWithToTopAndReuse(
                                 compiler,
                                 context,
-                                "SELECT COUNT(*), MAX(ts), MAX(event_time), MAX(payload) FROM " + nativeTbl + " WHERE url LIKE '%google%'"
+                                "SELECT COUNT(*), MAX(ts), MAX(event_time), MAX(payload) FROM " + nativeTbl + " WHERE url LIKE '%google%'",
+                                expectedBaseNative
                         );
                         final long baseNativePages = baseNative.getMetric(PlanAnalysis.Metric.DECOMPRESSED_PAGES);
                         Assert.assertTrue("expected multi-page native baseline >= 200, got " + baseNativePages, baseNativePages >= 200);
 
                         final int nativeSkippedBefore = ParquetRowGroupFilter.getRowGroupsSkipped();
-                        final PlanAnalysis topKNative = assertMatchesLegacyWithToTopAndReuse(compiler, context, nativeSql);
+                        final PlanAnalysis topKNative = assertBatchWithToTopAndReuse(compiler, context, nativeSql, expectedTopKNative);
                         final int nativeSkippedAfter = ParquetRowGroupFilter.getRowGroupsSkipped();
                         Assert.assertEquals(
                                 "overlapping native FORMAT PARQUET RGs must skip 0 row groups at RG-level (mode=" + readMode + ")",
@@ -441,12 +519,76 @@ public class ParquetTopKBarPrefilterTest extends AbstractBatchEngineTest {
                     "SELECT k_long, dict_all_a, URL, payload FROM read_parquet('edge_types.parquet', true) WHERE dict_all_a = 'A' AND URL LIKE '%google%' ORDER BY k_long ASC NULLS LAST, payload LIMIT 10",
             };
 
+            // Compute native-table baseline results on BATCH (native scans never run Parquet Top-K bar prefiltering)
+            // and cross-check representative queries against independent Java reference expectations.
+            final String[] expectedPerQuery = new String[queries.length];
             final String prevMode = configuration.getBatchReadMode().getName();
+            setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "mmap");
+            try {
+                for (int i = 0; i < queries.length; i++) {
+                    final String nativeBaselineSql = queries[i].replace("read_parquet('edge_types.parquet', true)", "edge_types");
+                    expectedPerQuery[i] = printRows(compiler, context, nativeBaselineSql, QueryEngine.BATCH);
+                }
+            } finally {
+                setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, prevMode);
+            }
+
+            // Independent Java spot-checks so no shared bug across native and Parquet Top-K can hide:
+            // 1. Tie-breaking on k_tie = 77 across every RG (x = 500, 1000, ..., 16000; k_tie2 = 20_000 - x).
+            final StringSink expectedTieAsc = new StringSink();
+            expectedTieAsc.put("k_tie\tk_tie2\tURL\tpayload\n");
+            for (int x = 16_000; x >= 11_500; x -= 500) {
+                expectedTieAsc.put(77L).put('\t').put(20_000L - x).put('\t')
+                        .put(rpad("https://google.com/p/" + x, 120, 'g')).put('\t')
+                        .put(rpad("pay_" + x, 100, 'p')).put('\n');
+            }
+            TestUtils.assertEquals("k_tie ASC, k_tie2 ASC reference", expectedTieAsc, expectedPerQuery[20]);
+
+            final StringSink expectedTieDesc = new StringSink();
+            expectedTieDesc.put("k_tie\tk_tie2\tURL\tpayload\n");
+            for (int x = 500; x <= 5_000; x += 500) {
+                expectedTieDesc.put(77L).put('\t').put(20_000L - x).put('\t')
+                        .put(rpad("https://google.com/p/" + x, 120, 'g')).put('\t')
+                        .put(rpad("pay_" + x, 100, 'p')).put('\n');
+            }
+            TestUtils.assertEquals("k_tie ASC, k_tie2 DESC reference", expectedTieDesc, expectedPerQuery[21]);
+
+            // 2. LIMIT 0 returns header only.
+            TestUtils.assertEquals("LIMIT 0 reference", "k_long\tURL\n", expectedPerQuery[25]);
+
+            // 3. Unsigned IPv4 DESC NULLS LAST: highest IPv4 is 255.255.255.254 (x % 20 == 0, x % 25 != 0, x % 19 == 0).
+            final List<Integer> maxIpv4Rows = new ArrayList<>();
+            for (int x = 20; x <= 16_000; x += 20) {
+                if (x % 25 != 0 && x % 19 == 0) {
+                    maxIpv4Rows.add(x);
+                }
+            }
+            maxIpv4Rows.sort(Comparator.comparing(x -> rpad("pay_" + x, 100, 'p')));
+            final StringSink expectedIpv4Desc = new StringSink();
+            expectedIpv4Desc.put("k_ipv4\tURL\tpayload\n");
+            for (int i = 0; i < 10; i++) {
+                final int x = maxIpv4Rows.get(i);
+                expectedIpv4Desc.put("255.255.255.254\t")
+                        .put(rpad("https://google.com/p/" + x, 120, 'g')).put('\t')
+                        .put(rpad("pay_" + x, 100, 'p')).put('\n');
+            }
+            TestUtils.assertEquals("k_ipv4 DESC NULLS LAST reference", expectedIpv4Desc, expectedPerQuery[19]);
+
+            // 4. All-NULL key: every row has k_all_null == null, ordered by k_tie2 ASC (x = 16_000 down by 20).
+            final StringSink expectedAllNull = new StringSink();
+            expectedAllNull.put("k_all_null\tk_tie2\tURL\n");
+            for (int x = 16_000; x >= 15_820; x -= 20) {
+                expectedAllNull.put("null\t").put(20_000L - x).put('\t')
+                        .put(rpad("https://google.com/p/" + x, 120, 'g')).put('\n');
+            }
+            TestUtils.assertEquals("k_all_null NULLS FIRST reference", expectedAllNull, expectedPerQuery[23]);
+            TestUtils.assertEquals("k_all_null NULLS LAST reference", expectedAllNull, expectedPerQuery[24]);
+
             for (String readMode : new String[]{"mmap", "io"}) {
                 setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, readMode);
                 try {
-                    for (String q : queries) {
-                        assertMatchesLegacyWithToTopAndReuse(compiler, context, q);
+                    for (int i = 0; i < queries.length; i++) {
+                        assertBatchWithToTopAndReuse(compiler, context, queries[i], expectedPerQuery[i]);
                     }
                 } finally {
                     setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, prevMode);
@@ -484,19 +626,37 @@ public class ParquetTopKBarPrefilterTest extends AbstractBatchEngineTest {
             // Add DOUBLE column after Parquet conversion (absent in existing Parquet partitions).
             engine.execute("ALTER TABLE native_oom ADD COLUMN added_dbl DOUBLE", context);
 
+            // Independent Java expectations: added_dbl is all NULL, and matching google rows are x = 30, 60, ..., 300.
+            final long baseTsApr = MicrosFormatUtils.parseTimestamp("2024-04-01T00:00:00.000000Z");
+            final StringSink expectedAddedDbl = new StringSink();
+            expectedAddedDbl.put("ts\tadded_dbl\tevent_time\turl\n");
+            final StringSink expectedNativeOomAll = new StringSink();
+            expectedNativeOomAll.put("ts\tevent_time\turl\tpayload\tadded_dbl\n");
+            for (long x = 30; x <= 300; x += 30) {
+                final long ts = baseTsApr + (x - 1) * 45_000_000L;
+                final String url = rpad("https://google.com/" + x, 140, 'g');
+                final String pay = rpad("p_" + x, 120, 'p');
+                MicrosTimestampDriver.INSTANCE.append(expectedAddedDbl, ts);
+                expectedAddedDbl.put("\tnull\t").put(x).put('\t').put(url).put('\n');
+                MicrosTimestampDriver.INSTANCE.append(expectedNativeOomAll, ts);
+                expectedNativeOomAll.put('\t').put(x).put('\t').put(url).put('\t').put(pay).put("\tnull\n");
+            }
+
             final String prevMode = configuration.getBatchReadMode().getName();
             for (String readMode : new String[]{"mmap", "io"}) {
                 setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, readMode);
                 try {
-                    assertMatchesLegacyWithToTopAndReuse(
+                    assertBatchWithToTopAndReuse(
                             compiler,
                             context,
-                            "SELECT ts, added_dbl, event_time, url FROM native_oom WHERE url LIKE '%google%' ORDER BY added_dbl ASC NULLS FIRST, event_time ASC LIMIT 10"
+                            "SELECT ts, added_dbl, event_time, url FROM native_oom WHERE url LIKE '%google%' ORDER BY added_dbl ASC NULLS FIRST, event_time ASC LIMIT 10",
+                            expectedAddedDbl
                     );
-                    assertMatchesLegacyWithToTopAndReuse(
+                    assertBatchWithToTopAndReuse(
                             compiler,
                             context,
-                            "SELECT ts, added_dbl, event_time, url FROM native_oom WHERE url LIKE '%google%' ORDER BY added_dbl ASC NULLS LAST, event_time ASC LIMIT 10"
+                            "SELECT ts, added_dbl, event_time, url FROM native_oom WHERE url LIKE '%google%' ORDER BY added_dbl ASC NULLS LAST, event_time ASC LIMIT 10",
+                            expectedAddedDbl
                     );
                 } finally {
                     setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, prevMode);
@@ -544,7 +704,7 @@ public class ParquetTopKBarPrefilterTest extends AbstractBatchEngineTest {
                         Assert.assertNull("memory tracker must be cleared", context.getMemoryTracker());
                     }
                 }
-                assertMatchesLegacyWithToTopAndReuse(compiler, context, sql);
+                assertBatchWithToTopAndReuse(compiler, context, sql, expectedNativeOomAll);
             } finally {
                 setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, prevMode);
                 ((SqlExecutionContextImpl) context).with(prevBreaker);
@@ -612,6 +772,21 @@ public class ParquetTopKBarPrefilterTest extends AbstractBatchEngineTest {
                     setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_MIN_COMPRESSION_RATIO, "1.2");
                 }
 
+                // Independent Java expectation: winners x = 6_051 (10), 6_151 (20), 6_251 (30), then RG0 seeds x = 400..2800 (210..270).
+                final long baseTsNonWin = MicrosFormatUtils.parseTimestamp("2024-01-01T00:00:00.000000Z");
+                final long[] expectedNonWinXs = {6_051, 6_151, 6_251, 400, 800, 1_200, 1_600, 2_000, 2_400, 2_800};
+                final StringSink expectedNonWin = new StringSink();
+                expectedNonWin.put("ts\tevent_time\turl\tpayload\tr\n");
+                for (long x : expectedNonWinXs) {
+                    MicrosTimestampDriver.INSTANCE.append(expectedNonWin, baseTsNonWin + (x - 1) * 1_000_000L);
+                    final long ev = x == 6_051 ? 10L : x == 6_151 ? 20L : x == 6_251 ? 30L : (200L + x / 40);
+                    final String url = x > 4_000
+                            ? "https://google.com/row_gt_zero_winner_" + x + "/" + rpad(Long.toString(x), 150, 'w')
+                            : "https://google.com/rg0_seed_" + x + "/" + rpad(Long.toString(x), 150, 'g');
+                    final String pay = "pay_" + x + "_" + rpad(Long.toString(x), 120, 'p');
+                    expectedNonWin.put('\t').put(ev).put('\t').put(url).put('\t').put(pay).put("\t0\n");
+                }
+
                 final String prevMode = configuration.getBatchReadMode().getName();
                 setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "mmap");
                 setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
@@ -622,7 +797,7 @@ public class ParquetTopKBarPrefilterTest extends AbstractBatchEngineTest {
                             + "FROM " + tbl + " "
                             + "WHERE url LIKE '%google%' AND rnd_int(0, 1, 0) >= 0 "
                             + "ORDER BY event_time ASC, payload ASC LIMIT 10";
-                    final PlanAnalysis nonWinMetrics = assertMatchesLegacyWithToTopAndReuse(compiler, context, nonWinSql);
+                    final PlanAnalysis nonWinMetrics = assertBatchWithToTopAndReuse(compiler, context, nonWinSql, expectedNonWin);
                     Assert.assertEquals(
                             "expected non-windowed mmap execution (DECODE_WINDOWS == 0)",
                             0L,
@@ -636,7 +811,7 @@ public class ParquetTopKBarPrefilterTest extends AbstractBatchEngineTest {
                             + "WHERE (ts < '2024-01-01T01:06:40' OR ts >= '2024-01-01T01:31:40') "
                             + "AND url LIKE '%google%' AND rnd_int(0, 1, 0) >= 0 "
                             + "ORDER BY event_time ASC, payload ASC LIMIT 10";
-                    final PlanAnalysis intervalMetrics = assertMatchesLegacyWithToTopAndReuse(compiler, context, intervalNonWinSql);
+                    final PlanAnalysis intervalMetrics = assertBatchWithToTopAndReuse(compiler, context, intervalNonWinSql, expectedNonWin);
                     Assert.assertEquals(
                             "expected non-windowed mmap execution on multi-interval scan (DECODE_WINDOWS == 0)",
                             0L,
@@ -650,14 +825,16 @@ public class ParquetTopKBarPrefilterTest extends AbstractBatchEngineTest {
                     //    MUST receive frame-relative offsets (row + prefilterRows[i]) in prefilterKeptLongs.
                     if (workers == 1) {
                         final QueryEngine prevEngine = context.getQueryEngine();
-                        context.setQueryEngine(QueryEngine.LEGACY);
+                        context.setQueryEngine(QueryEngine.BATCH);
+                        context.setPageFrameRead(true);
                         try (
                                 RecordCursorFactory f = compiler.compile("SELECT * FROM " + tbl + " WHERE ts < '2025-01-01'", context).getRecordCursorFactory();
-                                PageFrameCursor pfc = f.getPageFrameCursor(context, PartitionFrameCursorFactory.ORDER_ASC);
+                                BatchExecution.Frames frames = ((BatchRecordCursorFactory) f.getBaseFactory()).openFrames(context);
                                 ParquetColumnResolver resolver = new ParquetColumnResolver(configuration);
                                 ParquetFrameBuffers buffers = new ParquetFrameBuffers(resolver);
                                 DirectLongList keptLongs = new DirectLongList(4, MemoryTag.NATIVE_DEFAULT)
                         ) {
+                            final PageFrameCursor pfc = frames.getPageFrameCursor();
                             final PageFrame pf = pfc.next();
                             Assert.assertNotNull(pf);
                             final ParquetPartitionDecoder decoder = (ParquetPartitionDecoder) pf.getParquetDecoder();
@@ -706,6 +883,7 @@ public class ParquetTopKBarPrefilterTest extends AbstractBatchEngineTest {
                             Assert.assertEquals(baseTs + 6_150L * 1_000_000L, Unsafe.getUnsafe().getLong(tsAddr + 8L));
                             Assert.assertEquals(baseTs + 6_250L * 1_000_000L, Unsafe.getUnsafe().getLong(tsAddr + 16L));
                         } finally {
+                            context.setPageFrameRead(false);
                             context.setQueryEngine(prevEngine);
                         }
                     }
@@ -767,24 +945,57 @@ public class ParquetTopKBarPrefilterTest extends AbstractBatchEngineTest {
                 setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_MIN_COMPRESSION_RATIO, "1.2");
             }
 
+            // Independent Java expectations for altered-type Parquet + native partition queries.
+            final long baseTsAlt = MicrosFormatUtils.parseTimestamp("2024-01-01T00:00:00.000000Z");
+            final StringSink expectedAltInt = new StringSink();
+            expectedAltInt.put("ts\tk_int\turl\tpayload\n");
+            expectedAltInt.put("2025-01-02T00:00:00.000000Z\t5\thttps://google.com/native_2025\tnative_winner\n");
+            final StringSink expectedAltTs = new StringSink();
+            expectedAltTs.put("ts\tk_ts\turl\tpayload\n");
+            expectedAltTs.put("2025-01-02T00:00:00.000000Z\t1970-01-01T00:00:00.000500000Z\thttps://google.com/native_2025\tnative_winner\n");
+            for (long x = 40; x <= 360; x += 40) {
+                final long ts = baseTsAlt + (x - 1) * 1_000_000L;
+                final String url = rpad("https://google.com/alt/" + x, 150, 'g');
+                final String pay = rpad("alt_pay_" + x, 120, 'p');
+                MicrosTimestampDriver.INSTANCE.append(expectedAltInt, ts);
+                expectedAltInt.put('\t').put(x).put('\t').put(url).put('\t').put(pay).put('\n');
+                MicrosTimestampDriver.INSTANCE.append(expectedAltTs, ts);
+                expectedAltTs.put('\t');
+                NanosTimestampDriver.INSTANCE.append(expectedAltTs, x * 1_000_000L);
+                expectedAltTs.put('\t').put(url).put('\t').put(pay).put('\n');
+            }
+            final StringSink expectedAltFlt = new StringSink();
+            expectedAltFlt.put("ts\tk_flt\turl\tpayload\n");
+            for (long x = 16_000; x >= 15_640; x -= 40) {
+                final long ts = baseTsAlt + (x - 1) * 1_000_000L;
+                final double fltAsDbl = (float) (200_000.0 + x);
+                final String url = rpad("https://google.com/alt/" + x, 150, 'g');
+                final String pay = rpad("alt_pay_" + x, 120, 'p');
+                MicrosTimestampDriver.INSTANCE.append(expectedAltFlt, ts);
+                expectedAltFlt.put('\t').put(fltAsDbl).put('\t').put(url).put('\t').put(pay).put('\n');
+            }
+
             final String prevMode = configuration.getBatchReadMode().getName();
             for (String readMode : new String[]{"mmap", "io"}) {
                 setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, readMode);
                 try {
-                    assertMatchesLegacyWithToTopAndReuse(
+                    assertBatchWithToTopAndReuse(
                             compiler,
                             context,
-                            "SELECT ts, k_int, url, payload FROM alter_type_pq WHERE url LIKE '%google%' ORDER BY k_int ASC NULLS LAST, payload ASC LIMIT 10"
+                            "SELECT ts, k_int, url, payload FROM alter_type_pq WHERE url LIKE '%google%' ORDER BY k_int ASC NULLS LAST, payload ASC LIMIT 10",
+                            expectedAltInt
                     );
-                    assertMatchesLegacyWithToTopAndReuse(
+                    assertBatchWithToTopAndReuse(
                             compiler,
                             context,
-                            "SELECT ts, k_ts, url, payload FROM alter_type_pq WHERE url LIKE '%google%' ORDER BY k_ts ASC NULLS LAST, payload ASC LIMIT 10"
+                            "SELECT ts, k_ts, url, payload FROM alter_type_pq WHERE url LIKE '%google%' ORDER BY k_ts ASC NULLS LAST, payload ASC LIMIT 10",
+                            expectedAltTs
                     );
-                    assertMatchesLegacyWithToTopAndReuse(
+                    assertBatchWithToTopAndReuse(
                             compiler,
                             context,
-                            "SELECT ts, k_flt, url, payload FROM alter_type_pq WHERE url LIKE '%google%' ORDER BY k_flt DESC NULLS FIRST, payload ASC LIMIT 10"
+                            "SELECT ts, k_flt, url, payload FROM alter_type_pq WHERE url LIKE '%google%' ORDER BY k_flt DESC NULLS FIRST, payload ASC LIMIT 10",
+                            expectedAltFlt
                     );
                 } finally {
                     setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, prevMode);
@@ -852,45 +1063,67 @@ public class ParquetTopKBarPrefilterTest extends AbstractBatchEngineTest {
                     setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_MIN_COMPRESSION_RATIO, "1.2");
                 }
 
-                final String prevMode = configuration.getBatchReadMode().getName();
-                setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "io");
-                try {
-                    // 1. IoParquetScan (read_parquet) with 2 fixed-width columns (computed secondary projection keeps
-                    //    retainer == null while wiring topKOrderBy onto event_time -> exercises copyPrefetchColumns()).
-                    AbstractTableScan.resetGlobalIoRowGroupPrefetches();
-                    final PlanAnalysis pqMetrics = assertMatchesLegacyWithToTopAndReuse(
-                            compiler,
-                            context,
-                            "SELECT event_time, id + 1 AS id1 FROM read_parquet('fixed_two_col.parquet', true) ORDER BY event_time ASC, id1 ASC LIMIT 10"
-                    );
-                    Assert.assertEquals(
-                            "2-fixed-width-column Top-K must stay single-phase (LATE_WINDOWS == 0)",
-                            0L,
-                            pqMetrics.getMetric(PlanAnalysis.Metric.LATE_WINDOWS)
-                    );
-                    Assert.assertTrue(
-                            "IoParquetScan must keep async row-group read-ahead enabled on 2 fixed-width columns",
-                            AbstractTableScan.getGlobalIoRowGroupPrefetches() > 0
-                    );
+                // Independent Java expectations: 16 sentinel rows at x = 1, 2001, ..., 30001 all have event_time = 10;
+                // top 10 ordered by (event_time ASC, id ASC) are x = 1, 2001, ..., 18001.
+                final StringSink expectedPq = new StringSink();
+                expectedPq.put("event_time\tid1\n");
+                final StringSink expectedTbl = new StringSink();
+                expectedTbl.put("event_time\tid\n");
+                for (int rg = 0; rg < 10; rg++) {
+                    final int id = rg * 2_000 + 1;
+                    expectedPq.put(10L).put('\t').put(id + 1).put('\n');
+                    expectedTbl.put(10L).put('\t').put(id).put('\n');
+                }
 
-                    // 2. IoTableScan (native FORMAT PARQUET in io mode) with 2 fixed-width columns.
-                    AbstractTableScan.resetGlobalIoRowGroupPrefetches();
-                    final PlanAnalysis tblMetrics = assertMatchesLegacyWithToTopAndReuse(
-                            compiler,
-                            context,
-                            "SELECT event_time, id FROM fixed_two_col ORDER BY event_time ASC, id ASC LIMIT 10"
-                    );
-                    Assert.assertEquals(
-                            "native 2-fixed-width-column Top-K must stay single-phase (LATE_WINDOWS == 0)",
-                            0L,
-                            tblMetrics.getMetric(PlanAnalysis.Metric.LATE_WINDOWS)
-                    );
-                    Assert.assertTrue(
-                            "IoTableScan must keep async row-group read-ahead enabled on 2 fixed-width columns",
-                            AbstractTableScan.getGlobalIoRowGroupPrefetches() > 0
-                    );
-                } finally {
-                    setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, prevMode);
+                // Warm OS page-cache `io` reads suppress lock-held async prefetchNext (FileReadQueue.isWarmInlineConfirmed()),
+                // so assert getGlobalIoRowGroupPrefetches() > 0 under non-caching `direct_io` and keep warm `io` parity.
+                final String prevMode = configuration.getBatchReadMode().getName();
+                for (String readMode : new String[]{"direct_io", "io"}) {
+                    setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, readMode);
+                    try {
+                        // 1. IoParquetScan (read_parquet) with 2 fixed-width columns (computed secondary projection keeps
+                        //    retainer == null while wiring topKOrderBy onto event_time -> exercises copyPrefetchColumns()).
+                        AbstractTableScan.resetGlobalIoRowGroupPrefetches();
+                        final PlanAnalysis pqMetrics = assertBatchWithToTopAndReuse(
+                                compiler,
+                                context,
+                                "SELECT event_time, id + 1 AS id1 FROM read_parquet('fixed_two_col.parquet', true) ORDER BY event_time ASC, id1 ASC LIMIT 10",
+                                expectedPq
+                        );
+                        Assert.assertEquals(
+                                "2-fixed-width-column Top-K must stay single-phase (LATE_WINDOWS == 0, mode=" + readMode + ")",
+                                0L,
+                                pqMetrics.getMetric(PlanAnalysis.Metric.LATE_WINDOWS)
+                        );
+                        if ("direct_io".equals(readMode)) {
+                            Assert.assertTrue(
+                                    "IoParquetScan must keep async row-group read-ahead enabled on 2 fixed-width columns",
+                                    AbstractTableScan.getGlobalIoRowGroupPrefetches() > 0
+                            );
+                        }
+
+                        // 2. IoTableScan (native FORMAT PARQUET) with 2 fixed-width columns.
+                        AbstractTableScan.resetGlobalIoRowGroupPrefetches();
+                        final PlanAnalysis tblMetrics = assertBatchWithToTopAndReuse(
+                                compiler,
+                                context,
+                                "SELECT event_time, id FROM fixed_two_col ORDER BY event_time ASC, id ASC LIMIT 10",
+                                expectedTbl
+                        );
+                        Assert.assertEquals(
+                                "native 2-fixed-width-column Top-K must stay single-phase (LATE_WINDOWS == 0, mode=" + readMode + ")",
+                                0L,
+                                tblMetrics.getMetric(PlanAnalysis.Metric.LATE_WINDOWS)
+                        );
+                        if ("direct_io".equals(readMode)) {
+                            Assert.assertTrue(
+                                    "IoTableScan must keep async row-group read-ahead enabled on 2 fixed-width columns",
+                                    AbstractTableScan.getGlobalIoRowGroupPrefetches() > 0
+                            );
+                        }
+                    } finally {
+                        setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, prevMode);
+                    }
                 }
             });
         } finally {

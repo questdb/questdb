@@ -1,13 +1,16 @@
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::parquet::error::fmt_err;
-use parquet2::compression::{BrotliLevel, CompressionOptions, GzipLevel, ZstdLevel};
+use parquet2::compression::{
+    compress as compress_page_bytes, BrotliLevel, CompressionOptions, GzipLevel, ZstdLevel,
+};
 use parquet2::encoding::Encoding;
 use parquet2::metadata::{KeyValue, SchemaDescriptor, SortingColumn};
-use parquet2::page::Page;
+use parquet2::page::{DataPage, DataPageHeader, Page};
 use parquet2::schema::types::{ParquetType, PhysicalType};
 use parquet2::write::{
     Compressor, DynIter, DynStreamingIterator, FileWriter, RowGroupIter, Version,
@@ -22,6 +25,8 @@ use crate::parquet_write::encoders::rle_dictionary;
 use crate::parquet_write::schema::{
     encoding_map, to_compressions, to_encodings, to_parquet_schema, Column, Partition,
 };
+use crate::parquet_write::sizing::{next_row_group_end, normalize_max_bytes};
+pub use crate::parquet_write::sizing::{DEFAULT_ROW_GROUP_MAX_BYTES, DEFAULT_ROW_GROUP_SIZE};
 
 use crate::parquet::error::{ParquetError, ParquetResult};
 use crate::POOL;
@@ -29,12 +34,31 @@ use rayon::prelude::*;
 
 pub const DEFAULT_BLOOM_FILTER_FPP: f64 = 0.01;
 
-pub const DEFAULT_ROW_GROUP_SIZE: usize = 100_000;
-
-/// Minimum total uncompressed encoded bytes in a variable-width non-symbol `ByteArray`
-/// (`VARCHAR`, `STRING`, `BINARY`) column chunk for [`WriterCompression::Auto`] to select
-/// `Zstd` over `Lz4Raw`.
+/// Minimum total uncompressed encoded bytes in a column chunk for [`WriterCompression::Auto`]
+/// to select `Zstd` over `Lz4Raw`.
 pub const AUTO_ZSTD_MIN_CHUNK_BYTES: usize = 32 * 1024;
+
+/// Minimum uncompressed payload size of the first `RLE_DICTIONARY` index data page before
+/// [`WriterCompression::Auto`] probes `Zstd` when `Lz4Raw` fails to compress it.
+const AUTO_DICT_ZSTD_MIN_PAGE_BYTES: usize = 4 * 1024;
+
+/// Default `Lz4Raw` ratio floor below which an `RLE_DICTIONARY` index page is considered
+/// incompressible by LZ77 alone (e.g. Zipf-skewed bit-packed dictionary codes).
+const AUTO_DICT_LZ4_FALLBACK_RATIO: f64 = 1.10;
+
+/// Minimum `Zstd` compression ratio (`>= 20%` byte savings) required for [`WriterCompression::Auto`]
+/// to upgrade an `RLE_DICTIONARY` chunk whose `Lz4Raw` probe failed; protects hot-read latency
+/// against paying ZSTD decompression for negligible space savings.
+const AUTO_DICT_ZSTD_MIN_RATIO: f64 = 1.25;
+
+/// Cap the probe prefix to 64 KiB so bit-packed dictionary entropy probing stays fast and
+/// bounds per-thread `AUTO_PROBE_SCRATCH` memory on long-lived Rayon workers.
+const AUTO_DICT_PROBE_MAX_BYTES: usize = 64 * 1024;
+const AUTO_PROBE_SCRATCH_MAX_CAP: usize = 128 * 1024;
+
+thread_local! {
+    static AUTO_PROBE_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
 
 /// Compression policy requested for a file or individual column before resolving
 /// per-ColumnChunk adaptive codecs.
@@ -46,7 +70,12 @@ pub enum WriterCompression {
     /// - Variable-width non-symbol `ByteArray` chunks (`VARCHAR`, `STRING`, `BINARY`)
     ///   with at least [`AUTO_ZSTD_MIN_CHUNK_BYTES`] (32 KiB) of encoded page data
     ///   compress with `Zstd(level)` (default level 1).
-    /// - Fixed-width, `SYMBOL`, `ARRAY`, and small chunks (< 32 KiB) compress with `Lz4Raw`.
+    /// - `RLE_DICTIONARY`-encoded chunks (`>= 32 KiB`) whose bit-packed index stream
+    ///   cannot be compressed by `Lz4Raw` (Zipf-skewed codes where LZ77 fails) upgrade
+    ///   to `Zstd(level)` only when `Zstd` achieves `>= 1.25x` savings (and meets
+    ///   `min_compression_ratio`); well-compressible dictionary chunks stay on `Lz4Raw`
+    ///   and high-entropy chunks fall back to `Uncompressed`.
+    /// - All other fixed-width, `ARRAY`, and small chunks (`< 32 KiB`) use `Lz4Raw`.
     Auto(ZstdLevel),
 }
 
@@ -73,6 +102,86 @@ fn is_auto_zstd_eligible_column(column_type: &ParquetType, column_tag: ColumnTyp
     )
 }
 
+/// Returns the uncompressed payload bytes that Parquet compresses for a data page
+/// (the full buffer for V1, or the post-levels slice for V2).
+#[inline]
+fn data_page_compressible_slice(dp: &DataPage) -> &[u8] {
+    match &dp.header {
+        DataPageHeader::V1(_) => &dp.buffer,
+        DataPageHeader::V2(header) => {
+            let levels_len = (header.repetition_levels_byte_length
+                + header.definition_levels_byte_length) as usize;
+            if levels_len <= dp.buffer.len() {
+                &dp.buffer[levels_len..]
+            } else {
+                &dp.buffer
+            }
+        }
+    }
+}
+
+/// Probes whether a `RLE_DICTIONARY`-encoded column chunk whose bit-packed index stream
+/// defeats `Lz4Raw` (LZ77-only) benefits substantially (`>= 1.25x`) from `Zstd` entropy coding.
+fn should_upgrade_dict_chunk_to_zstd(
+    pages: &[Page],
+    zstd_level: ZstdLevel,
+    min_compression_ratio: f64,
+) -> bool {
+    if !matches!(pages.first(), Some(Page::Dict(_))) {
+        return false;
+    }
+    let Some(full_sample) = pages.iter().find_map(|p| match p {
+        Page::Data(dp) => {
+            let slice = data_page_compressible_slice(dp);
+            (slice.len() >= AUTO_DICT_ZSTD_MIN_PAGE_BYTES).then_some(slice)
+        }
+        Page::Dict(_) => None,
+    }) else {
+        return false;
+    };
+    let sample = &full_sample[..full_sample.len().min(AUTO_DICT_PROBE_MAX_BYTES)];
+
+    let lz4_floor = if min_compression_ratio > 1.0 {
+        min_compression_ratio
+    } else {
+        AUTO_DICT_LZ4_FALLBACK_RATIO
+    };
+    let zstd_floor = AUTO_DICT_ZSTD_MIN_RATIO.max(min_compression_ratio);
+
+    AUTO_PROBE_SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        scratch.clear();
+        let upgrade = (|| {
+            if compress_page_bytes(CompressionOptions::Lz4Raw, sample, &mut scratch).is_err() {
+                return false;
+            }
+            let lz4_len = scratch.len();
+            if lz4_len > 0 && (sample.len() as f64) >= (lz4_len as f64) * lz4_floor {
+                // LZ4 already compresses this dictionary chunk well: keep LZ4_RAW for max read speed.
+                return false;
+            }
+
+            scratch.clear();
+            if compress_page_bytes(
+                CompressionOptions::Zstd(Some(zstd_level)),
+                sample,
+                &mut scratch,
+            )
+            .is_err()
+            {
+                return false;
+            }
+            let zstd_len = scratch.len();
+            zstd_len > 0 && (sample.len() as f64) >= (zstd_len as f64) * zstd_floor
+        })();
+        if scratch.capacity() > AUTO_PROBE_SCRATCH_MAX_CAP {
+            scratch.clear();
+            scratch.shrink_to(AUTO_PROBE_SCRATCH_MAX_CAP);
+        }
+        upgrade
+    })
+}
+
 /// Resolves the concrete pre-encoding [`CompressionOptions`] passed into column encoders
 /// (used for `BYTE_STREAM_SPLIT` probing on `Float`/`Double` and V2 `DataPageHeaderV2.is_compressed`).
 #[inline]
@@ -84,20 +193,18 @@ pub(crate) fn pre_encode_compression(policy: WriterCompression) -> CompressionOp
 }
 
 /// Resolves the final per-ColumnChunk [`CompressionOptions`] from `policy`, column type,
-/// and the exact uncompressed byte size of the encoded pages.
+/// and the exact uncompressed encoded pages.
 #[inline]
 pub(crate) fn resolve_column_chunk_compression(
     policy: WriterCompression,
     column_type: &ParquetType,
     column_tag: ColumnTypeTag,
     pages: &[Page],
+    min_compression_ratio: f64,
 ) -> CompressionOptions {
     match policy {
         WriterCompression::Explicit(opts) => opts,
         WriterCompression::Auto(zstd_level) => {
-            if !is_auto_zstd_eligible_column(column_type, column_tag) {
-                return CompressionOptions::Lz4Raw;
-            }
             let total_bytes: usize = pages
                 .iter()
                 .map(|p| match p {
@@ -105,11 +212,16 @@ pub(crate) fn resolve_column_chunk_compression(
                     Page::Dict(dp) => dp.buffer.len(),
                 })
                 .sum();
-            if total_bytes >= AUTO_ZSTD_MIN_CHUNK_BYTES {
-                CompressionOptions::Zstd(Some(zstd_level))
-            } else {
-                CompressionOptions::Lz4Raw
+            if total_bytes < AUTO_ZSTD_MIN_CHUNK_BYTES {
+                return CompressionOptions::Lz4Raw;
             }
+            if is_auto_zstd_eligible_column(column_type, column_tag) {
+                return CompressionOptions::Zstd(Some(zstd_level));
+            }
+            if should_upgrade_dict_chunk_to_zstd(pages, zstd_level, min_compression_ratio) {
+                return CompressionOptions::Zstd(Some(zstd_level));
+            }
+            CompressionOptions::Lz4Raw
         }
     }
 }
@@ -220,8 +332,10 @@ pub struct ParquetWriter<W: Write> {
     statistics: bool,
     /// Encode arrays in native QDB format instead of nested lists.
     raw_array_encoding: bool,
-    /// If `None` will be all written to a single row group.
+    /// If `None`, defaults to [`DEFAULT_ROW_GROUP_SIZE`] rows.
     row_group_size: Option<usize>,
+    /// Maximum uncompressed payload bytes per row group (`None` disables the byte ceiling).
+    row_group_max_bytes: Option<usize>,
     /// if `None` will be DEFAULT_PAGE_SIZE bytes
     data_page_size: Option<usize>,
     version: Version,
@@ -257,6 +371,7 @@ impl<W: Write> ParquetWriter<W> {
             statistics: true,
             raw_array_encoding: false,
             row_group_size: None,
+            row_group_max_bytes: Some(DEFAULT_ROW_GROUP_MAX_BYTES),
             data_page_size: None,
             sorting_columns: None,
             version: Version::V1,
@@ -292,6 +407,12 @@ impl<W: Write> ParquetWriter<W> {
     /// writing performance.
     pub fn with_row_group_size(mut self, size: Option<usize>) -> Self {
         self.row_group_size = size;
+        self
+    }
+
+    /// Set the maximum uncompressed payload bytes per row group (`None` or `Some(0)` disables the byte cap).
+    pub fn with_row_group_max_bytes(mut self, limit: Option<usize>) -> Self {
+        self.row_group_max_bytes = normalize_max_bytes(limit);
         self
     }
 
@@ -408,6 +529,7 @@ impl<W: Write> ParquetWriter<W> {
             parquet_schema,
             encodings,
             options,
+            row_group_max_bytes: self.row_group_max_bytes,
             global_compression,
             per_column_compressions,
             bloom_filter_columns: self.bloom_filter_columns,
@@ -438,6 +560,7 @@ pub struct ChunkedWriter<W: Write> {
     parquet_schema: SchemaDescriptor,
     encodings: Vec<Encoding>,
     options: WriteOptions,
+    row_group_max_bytes: Option<usize>,
     global_compression: WriterCompression,
     per_column_compressions: Vec<Option<WriterCompression>>,
     bloom_filter_columns: HashSet<usize>,
@@ -476,30 +599,29 @@ impl<W: Write> ChunkedWriter<W> {
         let row_group_size = self
             .options
             .row_group_size
-            .unwrap_or(DEFAULT_ROW_GROUP_SIZE);
+            .unwrap_or(DEFAULT_ROW_GROUP_SIZE)
+            .max(1);
         let partition_length = partition.columns[0].row_count;
-        let row_group_range = (0..partition_length)
-            .step_by(row_group_size)
-            .map(move |offset| {
-                let length = if offset + row_group_size > partition_length {
-                    partition_length - offset
-                } else {
-                    row_group_size
-                };
-                (offset, length)
-            });
         let schema = &self.parquet_schema;
-        for (offset, length) in row_group_range {
+        let mut offset = 0usize;
+        while offset < partition_length {
             if let Some(flag) = cancel_flag {
                 if flag.load(Ordering::Relaxed) {
                     return Err(fmt_err!(Unsupported, "parquet write cancelled"));
                 }
             }
+            let end = next_row_group_end(
+                partition,
+                offset,
+                partition_length,
+                row_group_size,
+                self.row_group_max_bytes,
+            );
             let (row_group, bloom_hashes, is_chunk_ascii) =
                 create_row_group_from_partitions_with_adaptive(
                     &[partition],
                     offset,
-                    offset + length,
+                    end,
                     schema.fields(),
                     &self.encodings,
                     self.options,
@@ -514,6 +636,7 @@ impl<W: Write> ChunkedWriter<W> {
             if let Some(chunk_ascii) = self.chunk_ascii.as_mut() {
                 chunk_ascii.push(is_chunk_ascii);
             }
+            offset = end;
         }
         Ok(())
     }
@@ -581,7 +704,7 @@ impl<W: Write> ChunkedWriter<W> {
     }
 }
 
-pub type BloomHashes = Vec<Option<Arc<Mutex<HashSet<u64>>>>>;
+pub type BloomHashes = Vec<Option<Arc<Mutex<parquet2::bloom_filter::BloomFilterBuilder>>>>;
 
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
@@ -715,13 +838,15 @@ fn create_row_group_from_partitions_with_adaptive(
     }
     let num_columns = partitions[0].columns.len();
 
-    // Collect unique hash values for bloom filter construction.
-    // See comment in create_row_group() for rationale on using HashSet vs direct bloom
-    // filter writing. Memory: ~20 bytes per distinct value, ~20MB for 1M unique values.
+    // Zero-HashSet Split-Block bloom filter builders: dictionary encoders populate the
+    // exact Split-Block bitset directly from unique dictionary entries; non-dictionary
+    // encoders buffer hashes linearly with an L1-resident HyperLogLog NDV estimator.
     let bloom_hashes: BloomHashes = (0..num_columns)
         .map(|col_idx| {
             if bloom_filter_columns.contains(&col_idx) {
-                Some(Arc::new(Mutex::new(HashSet::new())))
+                Some(Arc::new(Mutex::new(
+                    parquet2::bloom_filter::BloomFilterBuilder::new(),
+                )))
             } else {
                 None
             }
@@ -733,7 +858,9 @@ fn create_row_group_from_partitions_with_adaptive(
     // side and handles single- and multi-partition writes uniformly.
     let col_to_iter = |col_idx: usize,
                        options: WriteOptions,
-                       bloom_set: Option<Arc<Mutex<HashSet<u64>>>>|
+                       bloom_set: Option<
+        Arc<Mutex<parquet2::bloom_filter::BloomFilterBuilder>>,
+    >|
      -> ParquetResult<(
         DynStreamingIterator<'static, parquet2::page::CompressedPage, ParquetError>,
         bool,
@@ -802,6 +929,7 @@ fn create_row_group_from_partitions_with_adaptive(
             column_type,
             first_partition_column.data_type.tag(),
             &pages,
+            col_options.min_compression_ratio,
         );
         let compressor = Compressor::new(
             pages.into_iter().map(Ok),
@@ -833,4 +961,161 @@ fn create_row_group_from_partitions_with_adaptive(
         bloom_hashes,
         is_chunk_ascii,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parquet_write::schema::{Column, ParquetEncodingConfig, Partition};
+    use parquet2::compression::Compression;
+    use parquet2::read::read_metadata;
+    use qdb_core::col_type::ColumnType;
+    use std::io::Cursor;
+
+    fn make_long_col(name: &'static str, vals: &[i64]) -> Column {
+        let bytes: &[u8] = unsafe {
+            std::slice::from_raw_parts(vals.as_ptr() as *const u8, std::mem::size_of_val(vals))
+        };
+        Column {
+            id: 0,
+            name,
+            data_type: ColumnType::new(ColumnTypeTag::Long, 0),
+            row_count: vals.len(),
+            column_top: 0,
+            primary_data: unsafe { std::mem::transmute::<&[u8], &'static [u8]>(bytes) },
+            secondary_data: &[],
+            symbol_offsets: &[],
+            designated_timestamp: false,
+            not_null_hint: true,
+            strided_timestamp_16: false,
+            designated_timestamp_ascending: true,
+            parquet_encoding_config: ParquetEncodingConfig::from_raw(0),
+            dense_symbol_dictionary: false,
+        }
+    }
+
+    #[test]
+    fn test_auto_compression_dict_zipf_vs_uniform_vs_compressible_and_explicit() {
+        // 80_000 rows:
+        // - col 0 (`zipf_id`): 2_000 distinct 64-bit hashes with steep Zipf skew (~11-bit packed
+        //   dictionary codes; LZ4 cannot match byte-aligned repeats, ZSTD FSE/Huffman crushes it
+        //   >= 1.25x -> AUTO upgrades to ZSTD!).
+        // - col 1 (`uniform_id`): 4_000 distinct 64-bit hashes sampled uniformly (~12-bit packed
+        //   codes with near-maximal entropy; neither LZ4 nor ZSTD compresses -> AUTO leaves
+        //   UNCOMPRESSED!).
+        // - col 2 (`low_card`): 4 distinct values in runs -> LZ4 compresses easily -> AUTO keeps
+        //   LZ4_RAW for maximum hot-read speed!
+        let n = 80_000usize;
+        let mut rng = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next_u64 = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+
+        let zipf_pool: Vec<i64> = (0..2_000)
+            .map(|_| (next_u64() as i64).max(i64::MIN + 1))
+            .collect();
+        let unif_pool: Vec<i64> = (0..4_000)
+            .map(|_| (next_u64() as i64).max(i64::MIN + 1))
+            .collect();
+
+        let mut zipf_vals = Vec::with_capacity(n);
+        let mut unif_vals = Vec::with_capacity(n);
+        let mut low_vals = Vec::with_capacity(n);
+        for i in 0..n {
+            let r = (next_u64() % 1000) as usize;
+            let z_idx = if r < 600 {
+                // 60% of traffic hits top 8 hot keys (classic Zipf power-law head)
+                (next_u64() % 8) as usize
+            } else if r < 850 {
+                8 + (next_u64() % 64) as usize
+            } else {
+                72 + (next_u64() as usize) % (zipf_pool.len() - 72)
+            };
+            zipf_vals.push(zipf_pool[z_idx]);
+            unif_vals.push(unif_pool[(next_u64() as usize) % unif_pool.len()]);
+            low_vals.push((i / 64 % 4) as i64);
+        }
+
+        let make_part = || Partition {
+            table: "dict_auto".to_string(),
+            columns: vec![
+                make_long_col("zipf_id", &zipf_vals),
+                make_long_col("uniform_id", &unif_vals),
+                make_long_col("low_card", &low_vals),
+            ],
+        };
+
+        // 1. AUTO policy with default min_compression_ratio = 1.2
+        let mut buf_auto = Vec::new();
+        ParquetWriter::new(&mut buf_auto)
+            .with_compression(WriterCompression::Auto(ZstdLevel::try_new(1).unwrap()))
+            .with_row_group_size(Some(n))
+            .with_row_group_max_bytes(None)
+            .with_min_compression_ratio(1.2)
+            .finish(make_part())
+            .unwrap();
+        let meta_auto = read_metadata(&mut Cursor::new(&buf_auto)).unwrap();
+        let cols_auto = meta_auto.row_groups[0].columns();
+        assert_eq!(
+            cols_auto[0].compression(),
+            Compression::Zstd,
+            "Zipf-skewed RLE_DICTIONARY chunk where LZ4 fails must upgrade to ZSTD under AUTO"
+        );
+        assert_eq!(
+            cols_auto[1].compression(),
+            Compression::Uncompressed,
+            "Uniform high-entropy RLE_DICTIONARY chunk must fall back to UNCOMPRESSED"
+        );
+        assert_eq!(
+            cols_auto[2].compression(),
+            Compression::Lz4Raw,
+            "Well-compressible RLE_DICTIONARY chunk must stay on LZ4_RAW for max hot-read speed"
+        );
+
+        // 2. Explicit LZ4_RAW policy must NEVER be overridden to ZSTD even on the Zipf column.
+        let mut buf_lz4 = Vec::new();
+        ParquetWriter::new(&mut buf_lz4)
+            .with_compression(WriterCompression::Explicit(CompressionOptions::Lz4Raw))
+            .with_row_group_size(Some(n))
+            .with_row_group_max_bytes(None)
+            .with_min_compression_ratio(1.2)
+            .finish(make_part())
+            .unwrap();
+        let meta_lz4 = read_metadata(&mut Cursor::new(&buf_lz4)).unwrap();
+        assert_ne!(
+            meta_lz4.row_groups[0].columns()[0].compression(),
+            Compression::Zstd
+        );
+        // Verify ZSTD actually saved substantial space on the Zipf column (dict page + data page combined).
+        assert!(
+            cols_auto[0].compressed_size() * 100
+                <= meta_lz4.row_groups[0].columns()[0].compressed_size() * 85,
+            "ZSTD upgrade should save >= 15% total bytes on Zipf dict column (auto={} vs lz4={})",
+            cols_auto[0].compressed_size(),
+            meta_lz4.row_groups[0].columns()[0].compressed_size()
+        );
+    }
+
+    #[test]
+    fn test_parquet_writer_dual_threshold_row_group_max_bytes() {
+        let n = 1_000usize;
+        let vals: Vec<i64> = (0..n as i64).collect();
+        // 10 LONG columns = 80 bytes/row -> 1_000 rows = 80_000 bytes.
+        // Set row_group_size = 10_000 rows, row_group_max_bytes = 20_000 bytes (250 rows/RG -> 4 RGs).
+        let cols: Vec<Column> = (0..10).map(|_| make_long_col("c", &vals)).collect();
+        let part = Partition { table: "wide_rg".to_string(), columns: cols };
+
+        let mut buf = Vec::new();
+        ParquetWriter::new(&mut buf)
+            .with_row_group_size(Some(10_000))
+            .with_row_group_max_bytes(Some(20_000))
+            .finish(part)
+            .unwrap();
+        let meta = read_metadata(&mut Cursor::new(&buf)).unwrap();
+        let sizes: Vec<usize> = meta.row_groups.iter().map(|rg| rg.num_rows()).collect();
+        assert_eq!(sizes, vec![250, 250, 250, 250]);
+    }
 }

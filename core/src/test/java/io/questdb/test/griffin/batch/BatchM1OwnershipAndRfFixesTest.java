@@ -34,6 +34,7 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.CursorPrinter;
 import io.questdb.cairo.GenericRecordMetadata;
 import io.questdb.cairo.TableColumnMetadata;
+import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.SymbolTable;
@@ -59,12 +60,15 @@ import io.questdb.griffin.batch.StoredInput;
 import io.questdb.griffin.batch.StoredRows;
 import io.questdb.griffin.engine.functions.bind.BindVariableServiceImpl;
 import io.questdb.mp.WorkerPoolMode;
+import io.questdb.std.BinarySequence;
+import io.questdb.std.Chars;
 import io.questdb.std.IntList;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.MemoryTrackerWorkload;
 import io.questdb.std.ObjList;
 import io.questdb.std.Unsafe;
+import io.questdb.std.datetime.microtime.MicrosFormatUtils;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.mp.TestWorkerPool;
@@ -73,7 +77,13 @@ import org.jetbrains.annotations.Nullable;
 import org.junit.Assert;
 import org.junit.Test;
 
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.regex.Matcher;
@@ -193,7 +203,7 @@ public class BatchM1OwnershipAndRfFixesTest extends AbstractCairoTest {
         assertMemoryLeak(() -> TestUtils.execute(
                 new TestWorkerPool("m1-c2-mixed", 3, Metrics.DISABLED, WorkerPoolMode.FIBER_HOST),
                 (engine, compiler, context) -> {
-                    context.setQueryEngine(QueryEngine.LEGACY);
+                    context.setQueryEngine(QueryEngine.BATCH);
                     engine.execute(
                             "CREATE TABLE c2_mixed (id INT, k LONG, s VARCHAR, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY",
                             context
@@ -218,7 +228,7 @@ public class BatchM1OwnershipAndRfFixesTest extends AbstractCairoTest {
                             + "UNION ALL "
                             + "SELECT id + 100_000 id, k, s, ts FROM c2_mixed WHERE id % 5 != 0"
                             + ") ORDER BY ts, id";
-                    final String expected = rows(sql, QueryEngine.LEGACY, compiler, context);
+                    final String expected = expectedC2MixedRows();
 
                     int successes = 0;
                     try {
@@ -227,7 +237,7 @@ public class BatchM1OwnershipAndRfFixesTest extends AbstractCairoTest {
                             final MemoryTracker tracker = engine.getMemoryTrackerProvider().acquire(context.getSecurityContext(), 110L, MemoryTrackerWorkload.QUERY);
                             try {
                                 final SqlExecutionContextImpl ctx = newLimitedContext(engine, context, tracker);
-                                final String actual = rows(sql, QueryEngine.BATCH, compiler, ctx);
+                                final String actual = rows(sql, compiler, ctx);
                                 TestUtils.assertEquals("mismatch at limit=" + limit, expected, actual);
                                 successes++;
                             } catch (CairoException e) {
@@ -252,7 +262,7 @@ public class BatchM1OwnershipAndRfFixesTest extends AbstractCairoTest {
         assertMemoryLeak(() -> TestUtils.execute(
                 new TestWorkerPool("m1-fill-own", 3, Metrics.DISABLED, WorkerPoolMode.FIBER_HOST),
                 (engine, compiler, context) -> {
-                    context.setQueryEngine(QueryEngine.LEGACY);
+                    context.setQueryEngine(QueryEngine.BATCH);
                     engine.execute(
                             "CREATE TABLE fill_nf ("
                                     + "ts TIMESTAMP, sym SYMBOL, vc VARCHAR, str STRING, bin BINARY, arr DOUBLE[]"
@@ -273,31 +283,73 @@ public class BatchM1OwnershipAndRfFixesTest extends AbstractCairoTest {
 
                     // Exercise both BatchFill (unkeyed, serial and parallel) and KeyedFill (keyed) with all non-fixed
                     // types (VARCHAR, STRING, ARRAY, and BINARY key) including projecting ONLY a single non-fixed column.
-                    final String[] queries = {
-                            "SELECT /*+ parallel(1) */ ts, first(vc) vc, first(str) str, first(arr) arr FROM fill_nf SAMPLE BY 1s FILL(PREV)",
-                            "SELECT /*+ parallel(1) */ ts, first(vc) vc, first(str) str, first(arr) arr FROM fill_nf SAMPLE BY 1s FILL(NULL)",
-                            "SELECT /*+ parallel(1) */ ts, first(vc) vc, first(str) str FROM fill_nf SAMPLE BY 1s FILL('const_vc_0123456789abcdef', 'const_str')",
-                            "SELECT vc FROM (SELECT /*+ parallel(1) */ ts, first(vc) vc FROM fill_nf SAMPLE BY 1s FILL(PREV))",
-                            "SELECT str FROM (SELECT /*+ parallel(1) */ ts, first(str) str FROM fill_nf SAMPLE BY 1s FILL(PREV))",
-                            "SELECT arr FROM (SELECT /*+ parallel(1) */ ts, first(arr) arr FROM fill_nf SAMPLE BY 1s FILL(PREV))",
-                            "SELECT ts, first(vc) vc, first(str) str, first(arr) arr FROM fill_nf SAMPLE BY 1s FILL(PREV)",
-                            "SELECT ts, first(vc) vc, first(str) str, first(arr) arr FROM fill_nf SAMPLE BY 1s FILL(NULL)",
-                            "SELECT ts, first(vc) vc, first(str) str FROM fill_nf SAMPLE BY 1s FILL('const_vc_0123456789abcdef', 'const_str')",
-                            "SELECT vc FROM (SELECT ts, first(vc) vc FROM fill_nf SAMPLE BY 1s FILL(PREV))",
-                            "SELECT str FROM (SELECT ts, first(str) str FROM fill_nf SAMPLE BY 1s FILL(PREV))",
-                            "SELECT arr FROM (SELECT ts, first(arr) arr FROM fill_nf SAMPLE BY 1s FILL(PREV))",
-                            "SELECT ts, sym, first(vc) vc, first(str) str, first(arr) arr FROM fill_nf SAMPLE BY 1s FILL(PREV)",
-                            "SELECT ts, sym, first(vc) vc, first(str) str, first(arr) arr FROM fill_nf SAMPLE BY 1s FILL(NULL)",
-                            "SELECT ts, sym, first(vc) vc, first(str) str FROM fill_nf SAMPLE BY 1s FILL('const_vc_0123456789abcdef', 'const_str')",
-                            "SELECT vc FROM (SELECT ts, sym, first(vc) vc FROM fill_nf SAMPLE BY 1s FILL(PREV))",
-                            "SELECT str FROM (SELECT ts, sym, first(str) str FROM fill_nf SAMPLE BY 1s FILL(PREV))",
-                            "SELECT arr FROM (SELECT ts, sym, first(arr) arr FROM fill_nf SAMPLE BY 1s FILL(PREV))",
-                            "SELECT bin FROM (SELECT ts, bin, count() c FROM fill_nf WHERE ts < '2025-01-01T00:02:00.000000Z' SAMPLE BY 1s FILL(NULL))",
+                    final String expUnkeyedPrev = expectedFillUnkeyed("PREV", "all");
+                    final String expUnkeyedNull = expectedFillUnkeyed("NULL", "all");
+                    final String expUnkeyedConst = expectedFillUnkeyed("CONST", "all");
+                    final String expUnkeyedVc = expectedFillUnkeyed("PREV", "vc");
+                    final String expUnkeyedStr = expectedFillUnkeyed("PREV", "str");
+                    final String expUnkeyedArr = expectedFillUnkeyed("PREV", "arr");
+                    final String[][] unkeyedCases = {
+                            {"SELECT /*+ parallel(1) */ ts, first(vc) vc, first(str) str, first(arr) arr FROM fill_nf SAMPLE BY 1s FILL(PREV)", expUnkeyedPrev},
+                            {"SELECT /*+ parallel(1) */ ts, first(vc) vc, first(str) str, first(arr) arr FROM fill_nf SAMPLE BY 1s FILL(NULL)", expUnkeyedNull},
+                            {"SELECT /*+ parallel(1) */ ts, first(vc) vc, first(str) str FROM fill_nf SAMPLE BY 1s FILL('const_vc_0123456789abcdef', 'const_str')", expUnkeyedConst},
+                            {"SELECT vc FROM (SELECT /*+ parallel(1) */ ts, first(vc) vc FROM fill_nf SAMPLE BY 1s FILL(PREV))", expUnkeyedVc},
+                            {"SELECT str FROM (SELECT /*+ parallel(1) */ ts, first(str) str FROM fill_nf SAMPLE BY 1s FILL(PREV))", expUnkeyedStr},
+                            {"SELECT arr FROM (SELECT /*+ parallel(1) */ ts, first(arr) arr FROM fill_nf SAMPLE BY 1s FILL(PREV))", expUnkeyedArr},
+                            {"SELECT ts, first(vc) vc, first(str) str, first(arr) arr FROM fill_nf SAMPLE BY 1s FILL(PREV)", expUnkeyedPrev},
+                            {"SELECT ts, first(vc) vc, first(str) str, first(arr) arr FROM fill_nf SAMPLE BY 1s FILL(NULL)", expUnkeyedNull},
+                            {"SELECT ts, first(vc) vc, first(str) str FROM fill_nf SAMPLE BY 1s FILL('const_vc_0123456789abcdef', 'const_str')", expUnkeyedConst},
+                            {"SELECT vc FROM (SELECT ts, first(vc) vc FROM fill_nf SAMPLE BY 1s FILL(PREV))", expUnkeyedVc},
+                            {"SELECT str FROM (SELECT ts, first(str) str FROM fill_nf SAMPLE BY 1s FILL(PREV))", expUnkeyedStr},
+                            {"SELECT arr FROM (SELECT ts, first(arr) arr FROM fill_nf SAMPLE BY 1s FILL(PREV))", expUnkeyedArr},
                     };
-                    for (String sql : queries) {
-                        final String expected = rows(sql, QueryEngine.LEGACY, compiler, context);
-                        final String actual = rows(sql, QueryEngine.BATCH, compiler, context);
-                        TestUtils.assertEquals("fill mismatch for: " + sql, expected, actual);
+                    for (String[] tc : unkeyedCases) {
+                        TestUtils.assertEquals("fill mismatch for: " + tc[0], tc[1], rows(tc[0], compiler, context));
+                    }
+
+                    final String[][] keyedCases = {
+                            {"SELECT ts, sym, first(vc) vc, first(str) str, first(arr) arr FROM fill_nf SAMPLE BY 1s FILL(PREV)", expectedFillKeyedSorted("PREV", "all")},
+                            {"SELECT ts, sym, first(vc) vc, first(str) str, first(arr) arr FROM fill_nf SAMPLE BY 1s FILL(NULL)", expectedFillKeyedSorted("NULL", "all")},
+                            {"SELECT ts, sym, first(vc) vc, first(str) str FROM fill_nf SAMPLE BY 1s FILL('const_vc_0123456789abcdef', 'const_str')", expectedFillKeyedSorted("CONST", "all")},
+                            {"SELECT vc FROM (SELECT ts, sym, first(vc) vc FROM fill_nf SAMPLE BY 1s FILL(PREV))", expectedFillKeyedSorted("PREV", "vc")},
+                            {"SELECT str FROM (SELECT ts, sym, first(str) str FROM fill_nf SAMPLE BY 1s FILL(PREV))", expectedFillKeyedSorted("PREV", "str")},
+                            {"SELECT arr FROM (SELECT ts, sym, first(arr) arr FROM fill_nf SAMPLE BY 1s FILL(PREV))", expectedFillKeyedSorted("PREV", "arr")},
+                    };
+                    for (String[] tc : keyedCases) {
+                        Assert.assertArrayEquals("fill mismatch for: " + tc[0], splitRows(tc[1]), sortedRows(tc[0], compiler, context));
+                    }
+
+                    // BINARY key under FILL(NULL): 39 input rows span 00:00:03..00:01:57 (115 1s buckets), so every
+                    // distinct BINARY key from those 39 rows (including NULL) must appear exactly 115 times.
+                    final Set<String> distinctBins = new HashSet<>();
+                    final StringSink binSink = new StringSink();
+                    try (RecordCursorFactory factory = compiler.compile(
+                            "SELECT bin FROM fill_nf WHERE ts < '2025-01-01T00:02:00.000000Z'",
+                            context
+                    ).getRecordCursorFactory();
+                         RecordCursor cursor = factory.getCursor(context)) {
+                        final Record rec = cursor.getRecord();
+                        int scanned = 0;
+                        while (cursor.hasNext()) {
+                            distinctBins.add(formatBinary(rec.getBin(0), binSink));
+                            scanned++;
+                        }
+                        Assert.assertEquals(39, scanned);
+                    }
+                    Assert.assertTrue("expected NULL binary key in fixture", distinctBins.contains(""));
+                    final Map<String, Integer> binCounts = new HashMap<>();
+                    final String binFillSql = "SELECT bin FROM (SELECT ts, bin, count() c FROM fill_nf WHERE ts < '2025-01-01T00:02:00.000000Z' SAMPLE BY 1s FILL(NULL))";
+                    try (RecordCursorFactory factory = compiler.compile(binFillSql, context).getRecordCursorFactory();
+                         RecordCursor cursor = factory.getCursor(context)) {
+                        final Record rec = cursor.getRecord();
+                        while (cursor.hasNext()) {
+                            final String key = formatBinary(rec.getBin(0), binSink);
+                            binCounts.merge(key, 1, Integer::sum);
+                        }
+                    }
+                    Assert.assertEquals("binary key set mismatch", distinctBins, binCounts.keySet());
+                    for (Map.Entry<String, Integer> entry : binCounts.entrySet()) {
+                        Assert.assertEquals("unexpected bucket count for binary key", Integer.valueOf(115), entry.getValue());
                     }
                 },
                 configuration,
@@ -310,7 +362,7 @@ public class BatchM1OwnershipAndRfFixesTest extends AbstractCairoTest {
         assertMemoryLeak(() -> TestUtils.execute(
                 new TestWorkerPool("m1-latest-own", 3, Metrics.DISABLED, WorkerPoolMode.FIBER_HOST),
                 (engine, compiler, context) -> {
-                    context.setQueryEngine(QueryEngine.LEGACY);
+                    context.setQueryEngine(QueryEngine.BATCH);
                     engine.execute(
                             "CREATE TABLE latest_nf ("
                                     + "ts TIMESTAMP, sym SYMBOL, vc VARCHAR, str STRING, bin BINARY, arr DOUBLE[]"
@@ -329,6 +381,26 @@ public class BatchM1OwnershipAndRfFixesTest extends AbstractCairoTest {
                             context
                     );
 
+                    // Winning rows for each sym = k(x % 3000) are x = 6_001..9_000 (ts > 00:01:00.000000Z) in ascending ts order.
+                    // Read the generated random BINARY payloads for x = 6_001..9_000 directly via a base table scan.
+                    final String[] winningBins = new String[3_000];
+                    final StringSink binSink = new StringSink();
+                    try (RecordCursorFactory factory = compiler.compile(
+                            "SELECT bin FROM latest_nf WHERE ts > '2025-01-01T00:01:00.000000Z'",
+                            context
+                    ).getRecordCursorFactory();
+                         RecordCursor cursor = factory.getCursor(context)) {
+                        final Record rec = cursor.getRecord();
+                        int idx = 0;
+                        while (cursor.hasNext()) {
+                            final int x = 6_001 + idx;
+                            final BinarySequence bin = rec.getBin(0);
+                            Assert.assertEquals("null binary mismatch at x=" + x, x % 23 == 0, bin == null);
+                            winningBins[idx++] = formatBinary(bin, binSink);
+                        }
+                        Assert.assertEquals(3_000, idx);
+                    }
+
                     // Project all non-fixed columns AND project ONLY a single non-fixed column across > 2,048 keys
                     // over both a direct scan and a UNION ALL / computed subquery (where scanRows == null so all 4
                     // non-fixed types flow through LatestOn.publishCopied() and retain outputs.allocation on BatchLease).
@@ -337,23 +409,31 @@ public class BatchM1OwnershipAndRfFixesTest extends AbstractCairoTest {
                             + "UNION ALL "
                             + "SELECT ts, sym, vc, str, bin, arr FROM latest_nf WHERE ts >= '2025-01-01T00:00:45.000000Z'"
                             + ") ";
-                    final String[] queries = {
-                            "SELECT sym, vc, str, bin, arr FROM latest_nf LATEST ON ts PARTITION BY sym",
-                            "SELECT vc FROM latest_nf LATEST ON ts PARTITION BY sym",
-                            unionCte + "SELECT sym, vc, str, bin, arr FROM u LATEST ON ts PARTITION BY sym",
-                            unionCte + "SELECT vc FROM u LATEST ON ts PARTITION BY sym",
-                            unionCte + "SELECT str FROM u LATEST ON ts PARTITION BY sym",
-                            unionCte + "SELECT bin FROM u LATEST ON ts PARTITION BY sym",
-                            unionCte + "SELECT arr FROM u LATEST ON ts PARTITION BY sym",
-                            unionCte + "SELECT vc FROM u LATEST ON ts PARTITION BY sym ORDER BY vc LIMIT 100",
-                            unionCte + "SELECT vc FROM (SELECT sym, vc FROM u LATEST ON ts PARTITION BY sym) WHERE vc IS NOT NULL",
-                            "SELECT vc FROM (SELECT ts, sym, CASE WHEN vc IS NULL THEN NULL ELSE vc || '_c' END vc FROM latest_nf) LATEST ON ts PARTITION BY sym",
-                            "SELECT str FROM (SELECT ts, sym, CASE WHEN str IS NULL THEN NULL ELSE str || '_c' END str FROM latest_nf) LATEST ON ts PARTITION BY sym",
+                    final String expAll = expectedLatestOnRows("all", winningBins);
+                    final String expVc = expectedLatestOnRows("vc", winningBins);
+                    final String expStr = expectedLatestOnRows("str", winningBins);
+                    final String expBin = expectedLatestOnRows("bin", winningBins);
+                    final String expArr = expectedLatestOnRows("arr", winningBins);
+                    // 177 winning rows in 6_001..9_000 have x % 17 == 0 (NULL vc), which sort first under ASC.
+                    final String expVcLimit100 = "vc\n" + "\n".repeat(100);
+                    final String expVcNotNull = expectedLatestOnRows("vc_notnull", winningBins);
+                    final String expVcComputed = expectedLatestOnRows("vc_c", winningBins);
+                    final String expStrComputed = expectedLatestOnRows("str_c", winningBins);
+                    final String[][] cases = {
+                            {"SELECT sym, vc, str, bin, arr FROM latest_nf LATEST ON ts PARTITION BY sym", expAll},
+                            {"SELECT vc FROM latest_nf LATEST ON ts PARTITION BY sym", expVc},
+                            {unionCte + "SELECT sym, vc, str, bin, arr FROM u LATEST ON ts PARTITION BY sym", expAll},
+                            {unionCte + "SELECT vc FROM u LATEST ON ts PARTITION BY sym", expVc},
+                            {unionCte + "SELECT str FROM u LATEST ON ts PARTITION BY sym", expStr},
+                            {unionCte + "SELECT bin FROM u LATEST ON ts PARTITION BY sym", expBin},
+                            {unionCte + "SELECT arr FROM u LATEST ON ts PARTITION BY sym", expArr},
+                            {unionCte + "SELECT vc FROM u LATEST ON ts PARTITION BY sym ORDER BY vc LIMIT 100", expVcLimit100},
+                            {unionCte + "SELECT vc FROM (SELECT sym, vc FROM u LATEST ON ts PARTITION BY sym) WHERE vc IS NOT NULL", expVcNotNull},
+                            {"SELECT vc FROM (SELECT ts, sym, CASE WHEN vc IS NULL THEN NULL ELSE vc || '_c' END vc FROM latest_nf) LATEST ON ts PARTITION BY sym", expVcComputed},
+                            {"SELECT str FROM (SELECT ts, sym, CASE WHEN str IS NULL THEN NULL ELSE str || '_c' END str FROM latest_nf) LATEST ON ts PARTITION BY sym", expStrComputed},
                     };
-                    for (String sql : queries) {
-                        final String expected = rows(sql, QueryEngine.LEGACY, compiler, context);
-                        final String actual = rows(sql, QueryEngine.BATCH, compiler, context);
-                        TestUtils.assertEquals("latest on mismatch for: " + sql, expected, actual);
+                    for (String[] tc : cases) {
+                        TestUtils.assertEquals("latest on mismatch for: " + tc[0], tc[1], rows(tc[0], compiler, context));
                     }
                 },
                 configuration,
@@ -366,7 +446,7 @@ public class BatchM1OwnershipAndRfFixesTest extends AbstractCairoTest {
         assertMemoryLeak(() -> TestUtils.execute(
                 new TestWorkerPool("m1-stored-rowids", 3, Metrics.DISABLED, WorkerPoolMode.FIBER_HOST),
                 (engine, compiler, context) -> {
-                    context.setQueryEngine(QueryEngine.LEGACY);
+                    context.setQueryEngine(QueryEngine.BATCH);
                     engine.execute(
                             "CREATE TABLE sr_ids ("
                                     + "id INT, k SYMBOL, v LONG, vc VARCHAR, str STRING, p1 VARCHAR, p2 VARCHAR, ts TIMESTAMP"
@@ -390,13 +470,18 @@ public class BatchM1OwnershipAndRfFixesTest extends AbstractCairoTest {
                                     + "UNION ALL "
                                     + "SELECT k, id, s, vc, str FROM g WHERE s = (SELECT min(s) FROM g)",
                     };
-                    for (String sql : queries) {
-                        final String plan = explain("EXPLAIN " + sql, QueryEngine.BATCH, compiler, context);
+                    final String[][] expectedStored = {
+                            expectedStoredRowsQuery0(),
+                            expectedStoredRowsQuery1(),
+                    };
+                    for (int i = 0; i < queries.length; i++) {
+                        final String sql = queries[i];
+                        final String plan = explain("EXPLAIN " + sql, compiler, context);
                         TestUtils.assertContains(plan, "stored for");
-                        TestUtils.assertEquals(
+                        Assert.assertArrayEquals(
                                 "stored rows mismatch for: " + sql,
-                                Arrays.toString(sortedRows(sql, QueryEngine.LEGACY, compiler, context)),
-                                Arrays.toString(sortedRows(sql, QueryEngine.BATCH, compiler, context))
+                                expectedStored[i],
+                                sortedRows(sql, compiler, context)
                         );
                     }
 
@@ -501,7 +586,7 @@ public class BatchM1OwnershipAndRfFixesTest extends AbstractCairoTest {
                     // 1. un2049 shape with smallDataShared = true across tight 0.75-1.2 MB limits
                     engine.getBatchTestHooks().setSmallDataShared(true);
                     try {
-                        context.setQueryEngine(QueryEngine.LEGACY);
+                        context.setQueryEngine(QueryEngine.BATCH);
                         engine.execute(
                                 "CREATE TABLE t2049 AS ("
                                         + "SELECT ('2024-01-01'::TIMESTAMP::LONG + x * 60_000_000)::TIMESTAMP ts,"
@@ -532,7 +617,7 @@ public class BatchM1OwnershipAndRfFixesTest extends AbstractCairoTest {
                                 + "SELECT ts, id, s, vc, v FROM t2049 WHERE s IN ('S1','S2') AND i < 100"
                                 + " UNION ALL SELECT ts, id, s, vc, v FROM c2049"
                                 + ") ORDER BY ts DESC)";
-                        final String[] expected2049 = sortedRows(sql2049, QueryEngine.LEGACY, compiler, context);
+                        final String[] expected2049 = expectedOrderedUnionRows(2_049);
 
                         int successes2049 = 0;
                         int ooms2049 = 0;
@@ -546,7 +631,7 @@ public class BatchM1OwnershipAndRfFixesTest extends AbstractCairoTest {
                                 );
                                 try {
                                     final SqlExecutionContextImpl ctx = newLimitedContext(engine, context, tracker);
-                                    final String[] actual = sortedRows(sql2049, QueryEngine.BATCH, compiler, ctx);
+                                    final String[] actual = sortedRows(sql2049, compiler, ctx);
                                     Assert.assertArrayEquals("un2049 mismatch at limit=" + limit + " run=" + run, expected2049, actual);
                                     successes2049++;
                                 } catch (CairoException e) {
@@ -566,7 +651,7 @@ public class BatchM1OwnershipAndRfFixesTest extends AbstractCairoTest {
                     }
 
                     // 2. un60000 shape across 4.4-5.6 MB limits (previously crashed JVM with SIGSEGV 3/3)
-                    context.setQueryEngine(QueryEngine.LEGACY);
+                    context.setQueryEngine(QueryEngine.BATCH);
                     engine.execute(
                             "CREATE TABLE t60k AS ("
                                     + "SELECT ('2024-01-01'::TIMESTAMP::LONG + x * 60_000_000)::TIMESTAMP ts,"
@@ -597,7 +682,7 @@ public class BatchM1OwnershipAndRfFixesTest extends AbstractCairoTest {
                             + "SELECT ts, id, s, vc, v FROM t60k WHERE s IN ('S1','S2') AND i < 100"
                             + " UNION ALL SELECT ts, id, s, vc, v FROM c60k"
                             + ") ORDER BY ts DESC)";
-                    final String[] expected60k = sortedRows(sql60k, QueryEngine.LEGACY, compiler, context);
+                    final String[] expected60k = expectedOrderedUnionRows(60_000);
 
                     int successes60k = 0;
                     int ooms60k = 0;
@@ -612,7 +697,7 @@ public class BatchM1OwnershipAndRfFixesTest extends AbstractCairoTest {
                                 );
                                 try {
                                     final SqlExecutionContextImpl ctx = newLimitedContext(engine, context, tracker);
-                                    final String[] actual = sortedRows(sql60k, QueryEngine.BATCH, compiler, ctx);
+                                    final String[] actual = sortedRows(sql60k, compiler, ctx);
                                     Assert.assertArrayEquals("un60000 mismatch at limit=" + limit + " run=" + run, expected60k, actual);
                                     successes60k++;
                                 } catch (CairoException e) {
@@ -648,18 +733,21 @@ public class BatchM1OwnershipAndRfFixesTest extends AbstractCairoTest {
             assertMemoryLeak(() -> TestUtils.execute(
                     new TestWorkerPool("m1-h2-" + workers, workers, Metrics.DISABLED, WorkerPoolMode.FIBER_HOST),
                     (engine, compiler, context) -> {
-                        context.setQueryEngine(QueryEngine.LEGACY);
+                        context.setQueryEngine(QueryEngine.BATCH);
                         engine.execute("CREATE TABLE big AS (SELECT x v, (x % 1_000)::INT k FROM long_sequence(80_000))", context);
                         engine.execute("CREATE TABLE many AS (SELECT x w, (x % 1_000)::INT k FROM long_sequence(8_000))", context);
                         engine.execute("CREATE TABLE few AS (SELECT (x * 7)::INT k FROM long_sequence(20))", context);
 
+                        // All 1_000 keys exist in both big (80 rows/key) and many (8 rows/key), so all 3 join kinds match
+                        // the same 20 keys k=7,14,...,140: n = 20 * 80 * 8 = 12_800, s = 506_540_800.
+                        final String expected = "n\ts\n12800\t506540800\n";
                         for (String joinKind : new String[]{"LEFT JOIN", "INNER JOIN", "FULL OUTER JOIN"}) {
                             final String sql = "SELECT /*+ runtime_filter */ count() n, sum(y.v) s FROM ("
                                     + "SELECT x1.k, x0.v FROM big x0 " + joinKind + " many x1 ON x0.k = x1.k"
                                     + ") y JOIN few z ON y.k = z.k";
-                            final String expected = rows(stripRfHint(sql), QueryEngine.LEGACY, compiler, context);
+                            TestUtils.assertEquals("plain workers=" + workers + " join=" + joinKind, expected, rows(stripRfHint(sql), compiler, context));
                             for (int run = 0; run < 3; run++) {
-                                final String actual = rows(sql, QueryEngine.BATCH, compiler, context);
+                                final String actual = rows(sql, compiler, context);
                                 TestUtils.assertEquals("workers=" + workers + " join=" + joinKind + " run=" + run, expected, actual);
                             }
                         }
@@ -668,7 +756,6 @@ public class BatchM1OwnershipAndRfFixesTest extends AbstractCairoTest {
                         final String textKeySql = "SELECT /*+ runtime_filter */ count() n, sum(y.v) s FROM ("
                                 + "SELECT x1.k, x0.v, (x1.k::STRING) ks FROM big x0 LEFT JOIN many x1 ON x0.k = x1.k"
                                 + ") y JOIN few z ON y.k = z.k";
-                        final String expectedText = rows(stripRfHint(textKeySql), QueryEngine.LEGACY, compiler, context);
                         setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 8_000_000L);
                         final MemoryTracker tracker = engine.getMemoryTrackerProvider().acquire(
                                 context.getSecurityContext(),
@@ -677,8 +764,8 @@ public class BatchM1OwnershipAndRfFixesTest extends AbstractCairoTest {
                         );
                         try {
                             final SqlExecutionContextImpl ctx = newLimitedContext(engine, context, tracker);
-                            final String actualText = rows(textKeySql, QueryEngine.BATCH, compiler, ctx);
-                            TestUtils.assertEquals("sliced computed text key workers=" + workers, expectedText, actualText);
+                            final String actualText = rows(textKeySql, compiler, ctx);
+                            TestUtils.assertEquals("sliced computed text key workers=" + workers, expected, actualText);
                         } finally {
                             Assert.assertEquals(0L, tracker.getUsed());
                             tracker.close();
@@ -698,7 +785,7 @@ public class BatchM1OwnershipAndRfFixesTest extends AbstractCairoTest {
                 (engine, compiler, context) -> {
                     setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_DATA_PAGE_SIZE, 4_096);
                     try {
-                        context.setQueryEngine(QueryEngine.LEGACY);
+                        context.setQueryEngine(QueryEngine.BATCH);
                         engine.execute(
                                 "CREATE TABLE d1 AS ("
                                         + "SELECT ('k' || (x * 9 % 97))::SYMBOL k,"
@@ -725,18 +812,19 @@ public class BatchM1OwnershipAndRfFixesTest extends AbstractCairoTest {
                         engine.execute("ALTER TABLE w ALTER COLUMN v SET PARQUET(PLAIN)", context);
                         engine.execute("ALTER TABLE w CONVERT PARTITION TO PARQUET WHERE ts < '2029-01-01'", context);
 
+                        final String expected = expectedH3Rows();
                         for (String keyCol : new String[]{"k", "t", "i", "l"}) {
                             final String sql = "SELECT /*+ runtime_filter leading(x y) */ x.v FROM w x JOIN d1 y ON x." + keyCol + " = y." + keyCol + " ORDER BY v";
-                            final String expected = rows(stripRfHint(sql), QueryEngine.LEGACY, compiler, context);
+                            TestUtils.assertEquals("plain keyCol=" + keyCol, expected, rows(stripRfHint(sql), compiler, context));
                             for (int run = 0; run < 3; run++) {
-                                final String actual = rows(sql, QueryEngine.BATCH, compiler, context);
+                                final String actual = rows(sql, compiler, context);
                                 TestUtils.assertEquals("keyCol=" + keyCol + " run=" + run, expected, actual);
                             }
                         }
 
                         // Confirm SYMBOL page pruning actually pruned pages while still producing exact rows.
                         final String symSql = "SELECT /*+ runtime_filter leading(x y) */ x.v FROM w x JOIN d1 y ON x.k = y.k ORDER BY v";
-                        final String analyze = explain("EXPLAIN ANALYZE " + symSql, QueryEngine.BATCH, compiler, context);
+                        final String analyze = explain("EXPLAIN ANALYZE " + symSql, compiler, context);
                         final Matcher m = PRUNED_PAGES_PATTERN.matcher(analyze);
                         Assert.assertTrue("expected SYMBOL Parquet page pruning stats in:\n" + analyze, m.find());
                         Assert.assertTrue("expected pruned pages > 0 in:\n" + analyze, Long.parseLong(m.group(1)) > 0);
@@ -754,7 +842,7 @@ public class BatchM1OwnershipAndRfFixesTest extends AbstractCairoTest {
         assertMemoryLeak(() -> TestUtils.execute(
                 new TestWorkerPool("m1-m2", 3, Metrics.DISABLED, WorkerPoolMode.FIBER_HOST),
                 (engine, compiler, context) -> {
-                    context.setQueryEngine(QueryEngine.LEGACY);
+                    context.setQueryEngine(QueryEngine.BATCH);
                     engine.execute(
                             "CREATE TABLE m2a AS ("
                                     + "SELECT ('2024-01-01'::TIMESTAMP::LONG + x * 60_000_000)::TIMESTAMP ts,"
@@ -792,7 +880,7 @@ public class BatchM1OwnershipAndRfFixesTest extends AbstractCairoTest {
                                 );
                                 try {
                                     final SqlExecutionContextImpl ctx = newLimitedContext(engine, context, tracker);
-                                    rows(limitOomSql, QueryEngine.BATCH, compiler, ctx);
+                                    rows(limitOomSql, compiler, ctx);
                                 } catch (CairoException e) {
                                     Assert.assertFalse("must never report kernel defect (-121): " + e.getMessage(), e.isKernelDefect());
                                     Assert.assertTrue("expected OOM error, got: " + e.getMessage(), e.isOutOfMemory());
@@ -816,8 +904,8 @@ public class BatchM1OwnershipAndRfFixesTest extends AbstractCairoTest {
                             context
                     );
                     final String rowErrSql = "SELECT id, s::INT v FROM m2_rowerr LIMIT 10";
-                    final String expectedRowErr = rows(rowErrSql, QueryEngine.LEGACY, compiler, context);
-                    final String actualRowErr = rows(rowErrSql, QueryEngine.BATCH, compiler, context);
+                    final String expectedRowErr = "id\tv\n1\t1\n2\t2\n3\t3\n4\t4\n5\t5\n6\t6\n7\t7\n8\t8\n9\t9\n10\t10\n";
+                    final String actualRowErr = rows(rowErrSql, compiler, context);
                     TestUtils.assertEquals(expectedRowErr, actualRowErr);
                 },
                 configuration,
@@ -830,7 +918,7 @@ public class BatchM1OwnershipAndRfFixesTest extends AbstractCairoTest {
         assertMemoryLeak(() -> TestUtils.execute(
                 new TestWorkerPool("m1-m3", 3, Metrics.DISABLED, WorkerPoolMode.FIBER_HOST),
                 (engine, compiler, context) -> {
-                    context.setQueryEngine(QueryEngine.LEGACY);
+                    context.setQueryEngine(QueryEngine.BATCH);
                     engine.execute(
                             "CREATE TABLE q1 AS ("
                                     + "SELECT (x * 1_000)::TIMESTAMP ts, (x % 50)::LONG k, (x % 50)::LONG k2, (x % 20)::INT j, x v"
@@ -862,9 +950,10 @@ public class BatchM1OwnershipAndRfFixesTest extends AbstractCairoTest {
                             + " RIGHT JOIN (SELECT k::LONG k, j, v FROM u17) y1 ON x0.j = y1.j AND x0.k = y1.k"
                             + " JOIN b1 z5 ON z5.j = x0.j AND x0.v % 5 = z5.v % 5"
                             + " WHERE x0.v % 10 < 7";
-                    final String expected = rows(stripRfHint(sql), QueryEngine.LEGACY, compiler, context);
-                    final String actual = rows(sql, QueryEngine.BATCH, compiler, context);
-                    TestUtils.assertEquals(expected, actual);
+                    // 17_500 q1 rows have v%10<7; each matches 1 row in u17 and 2 rows in b1 => n=35_000, avg(j)=8 => d=280_000.
+                    final String expected = "n\td\te\n35000\t280000\t35000\n";
+                    TestUtils.assertEquals(expected, rows(stripRfHint(sql), compiler, context));
+                    TestUtils.assertEquals(expected, rows(sql, compiler, context));
                 },
                 configuration,
                 LOG
@@ -910,7 +999,7 @@ public class BatchM1OwnershipAndRfFixesTest extends AbstractCairoTest {
         assertMemoryLeak(() -> TestUtils.execute(
                 new TestWorkerPool("m1-rf5", 2, Metrics.DISABLED, WorkerPoolMode.FIBER_HOST),
                 (engine, compiler, context) -> {
-                    context.setQueryEngine(QueryEngine.LEGACY);
+                    context.setQueryEngine(QueryEngine.BATCH);
                     engine.execute(
                             "CREATE TABLE rf5_fact AS (SELECT x v, (x % 10_000)::INT k FROM long_sequence(100_000))",
                             context
@@ -922,11 +1011,11 @@ public class BatchM1OwnershipAndRfFixesTest extends AbstractCairoTest {
 
                     final String sql = "SELECT /*+ leading(f d) runtime_filter */ count(), sum(f.v)"
                             + " FROM rf5_fact f JOIN rf5_dim d ON f.k = d.k WHERE f.v <= 1_000";
-                    final String expected = rows(stripRfHint(sql), QueryEngine.LEGACY, compiler, context);
-                    final String actual = rows(sql, QueryEngine.BATCH, compiler, context);
-                    TestUtils.assertEquals(expected, actual);
+                    final String expected = "count\tsum\n50\t8925\n";
+                    TestUtils.assertEquals(expected, rows(stripRfHint(sql), compiler, context));
+                    TestUtils.assertEquals(expected, rows(sql, compiler, context));
 
-                    final String analyze = explain("EXPLAIN ANALYZE " + sql, QueryEngine.BATCH, compiler, context);
+                    final String analyze = explain("EXPLAIN ANALYZE " + sql, compiler, context);
                     final Matcher m = KEPT_ROWS_PATTERN.matcher(analyze);
                     Assert.assertTrue("expected RF kept/tested row stats in:\n" + analyze, m.find());
                     final long tested = Long.parseLong(m.group(2));
@@ -945,7 +1034,7 @@ public class BatchM1OwnershipAndRfFixesTest extends AbstractCairoTest {
         assertMemoryLeak(() -> TestUtils.execute(
                 new TestWorkerPool("m1-rf6", 2, Metrics.DISABLED, WorkerPoolMode.FIBER_HOST),
                 (engine, compiler, context) -> {
-                    context.setQueryEngine(QueryEngine.LEGACY);
+                    context.setQueryEngine(QueryEngine.BATCH);
                     engine.execute(
                             "CREATE TABLE rf6_native AS ("
                                     + "SELECT (x * 1_000)::TIMESTAMP ts, x id, ('v_' || (x % 500))::VARCHAR vc, ('s_' || (x % 500))::STRING st"
@@ -965,19 +1054,20 @@ public class BatchM1OwnershipAndRfFixesTest extends AbstractCairoTest {
                             context
                     );
 
+                    final String expected = "count\n200\n";
                     final String vcNativeSql = "SELECT /*+ leading(f d) runtime_filter */ count() FROM rf6_native f JOIN rf6_dim d ON f.vc = d.vc";
-                    TestUtils.assertEquals(rows(stripRfHint(vcNativeSql), QueryEngine.LEGACY, compiler, context), rows(vcNativeSql, QueryEngine.BATCH, compiler, context));
-                    final String vcNativePlan = explain("EXPLAIN " + vcNativeSql, QueryEngine.BATCH, compiler, context);
+                    TestUtils.assertEquals(expected, rows(vcNativeSql, compiler, context));
+                    final String vcNativePlan = explain("EXPLAIN " + vcNativeSql, compiler, context);
                     TestUtils.assertNotContains(vcNativePlan, "dynamic filter");
 
                     final String strNativeSql = "SELECT /*+ leading(f d) runtime_filter */ count() FROM rf6_native f JOIN rf6_dim d ON f.st = d.st";
-                    TestUtils.assertEquals(rows(stripRfHint(strNativeSql), QueryEngine.LEGACY, compiler, context), rows(strNativeSql, QueryEngine.BATCH, compiler, context));
-                    final String strNativePlan = explain("EXPLAIN " + strNativeSql, QueryEngine.BATCH, compiler, context);
+                    TestUtils.assertEquals(expected, rows(strNativeSql, compiler, context));
+                    final String strNativePlan = explain("EXPLAIN " + strNativeSql, compiler, context);
                     TestUtils.assertNotContains(strNativePlan, "dynamic filter");
 
                     final String vcPqSql = "SELECT /*+ leading(f d) runtime_filter */ count() FROM rf6_pq f JOIN rf6_dim d ON f.vc = d.vc";
-                    TestUtils.assertEquals(rows(stripRfHint(vcPqSql), QueryEngine.LEGACY, compiler, context), rows(vcPqSql, QueryEngine.BATCH, compiler, context));
-                    final String vcPqPlan = explain("EXPLAIN " + vcPqSql, QueryEngine.BATCH, compiler, context);
+                    TestUtils.assertEquals(expected, rows(vcPqSql, compiler, context));
+                    final String vcPqPlan = explain("EXPLAIN " + vcPqSql, compiler, context);
                     TestUtils.assertContains(vcPqPlan, "dynamic filter");
                 },
                 configuration,
@@ -990,14 +1080,14 @@ public class BatchM1OwnershipAndRfFixesTest extends AbstractCairoTest {
         assertMemoryLeak(() -> TestUtils.execute(
                 new TestWorkerPool("m1-rf7", 2, Metrics.DISABLED, WorkerPoolMode.FIBER_HOST),
                 (engine, compiler, context) -> {
-                    context.setQueryEngine(QueryEngine.LEGACY);
+                    context.setQueryEngine(QueryEngine.BATCH);
                     engine.execute("CREATE TABLE rf7_small_probe AS (SELECT (x % 5_000)::INT k FROM long_sequence(5_000))", context);
                     engine.execute("CREATE TABLE rf7_big_build AS (SELECT (x % 5_000)::INT k FROM long_sequence(10_000))", context);
 
                     // 1. build >= probe -> bypassed: cost
                     final String biggerBuildSql = "SELECT /*+ leading(f d) runtime_filter */ count() FROM rf7_small_probe f JOIN rf7_big_build d ON f.k = d.k";
-                    TestUtils.assertEquals(rows(stripRfHint(biggerBuildSql), QueryEngine.LEGACY, compiler, context), rows(biggerBuildSql, QueryEngine.BATCH, compiler, context));
-                    final String biggerAnalyze = explain("EXPLAIN ANALYZE " + biggerBuildSql, QueryEngine.BATCH, compiler, context);
+                    TestUtils.assertEquals("count\n10000\n", rows(biggerBuildSql, compiler, context));
+                    final String biggerAnalyze = explain("EXPLAIN ANALYZE " + biggerBuildSql, compiler, context);
                     TestUtils.assertContains(biggerAnalyze, "bypassed: cost");
 
                     // 2. Large unfiltered build (>= 65_536 rows) -> bypassed: cost, while filtered build still builds filter.
@@ -1005,13 +1095,13 @@ public class BatchM1OwnershipAndRfFixesTest extends AbstractCairoTest {
                     engine.execute("CREATE TABLE rf7_unfilt70k AS (SELECT x::INT k, (x % 10)::INT g FROM long_sequence(70_000))", context);
 
                     final String unfiltSql = "SELECT /*+ leading(f d) runtime_filter */ count() FROM rf7_probe100k f JOIN rf7_unfilt70k d ON f.k = d.k";
-                    TestUtils.assertEquals(rows(stripRfHint(unfiltSql), QueryEngine.LEGACY, compiler, context), rows(unfiltSql, QueryEngine.BATCH, compiler, context));
-                    final String unfiltAnalyze = explain("EXPLAIN ANALYZE " + unfiltSql, QueryEngine.BATCH, compiler, context);
+                    TestUtils.assertEquals("count\n90000\n", rows(unfiltSql, compiler, context));
+                    final String unfiltAnalyze = explain("EXPLAIN ANALYZE " + unfiltSql, compiler, context);
                     TestUtils.assertContains(unfiltAnalyze, "bypassed: cost");
 
                     final String filtSql = "SELECT /*+ leading(f d) runtime_filter */ count() FROM rf7_probe100k f JOIN (SELECT k FROM rf7_unfilt70k WHERE g = 1) d ON f.k = d.k";
-                    TestUtils.assertEquals(rows(stripRfHint(filtSql), QueryEngine.LEGACY, compiler, context), rows(filtSql, QueryEngine.BATCH, compiler, context));
-                    final String filtAnalyze = explain("EXPLAIN ANALYZE " + filtSql, QueryEngine.BATCH, compiler, context);
+                    TestUtils.assertEquals("count\n9000\n", rows(filtSql, compiler, context));
+                    final String filtAnalyze = explain("EXPLAIN ANALYZE " + filtSql, compiler, context);
                     TestUtils.assertNotContains(filtAnalyze, "bypassed: cost");
                 },
                 configuration,
@@ -1024,17 +1114,17 @@ public class BatchM1OwnershipAndRfFixesTest extends AbstractCairoTest {
         assertMemoryLeak(() -> TestUtils.execute(
                 new TestWorkerPool("m1-rf8", 1, Metrics.DISABLED, WorkerPoolMode.FIBER_HOST),
                 (engine, compiler, context) -> {
-                    context.setQueryEngine(QueryEngine.LEGACY);
+                    context.setQueryEngine(QueryEngine.BATCH);
                     // 1. 65% pass rate (above 50% new threshold, below old 90% threshold) must bypass!
                     engine.execute("CREATE TABLE rf8_fact65 AS (SELECT (x % 100)::INT k FROM long_sequence(100_000))", context);
                     engine.execute("CREATE TABLE rf8_dim65 AS (SELECT (x - 1)::INT k FROM long_sequence(65))", context);
 
                     final String sql65 = "SELECT /*+ leading(f d) runtime_filter */ count() FROM rf8_fact65 f JOIN rf8_dim65 d ON f.k = d.k";
-                    final String expected65 = rows(stripRfHint(sql65), QueryEngine.LEGACY, compiler, context);
+                    final String expected65 = "count\n65000\n";
                     final AtomicLong bypassed65 = new AtomicLong();
                     engine.getBatchTestHooks().setRuntimeFilterAdaptiveBypass(false, 4, 8_192, bypassed65::addAndGet);
                     try {
-                        TestUtils.assertEquals(expected65, rows(sql65, QueryEngine.BATCH, compiler, context));
+                        TestUtils.assertEquals(expected65, rows(sql65, compiler, context));
                         Assert.assertTrue("expected 65% pass rate to trigger adaptive bypass, got " + bypassed65.get(), bypassed65.get() > 0);
                     } finally {
                         engine.getBatchTestHooks().setRuntimeFilterAdaptiveBypass(false, 0, 0, null);
@@ -1051,13 +1141,13 @@ public class BatchM1OwnershipAndRfFixesTest extends AbstractCairoTest {
                     engine.execute("CREATE TABLE rf8_dim5 AS (SELECT (x - 1)::INT k FROM long_sequence(5))", context);
 
                     final String sqlSkew = "SELECT /*+ leading(f d) runtime_filter */ count() FROM rf8_skew f JOIN rf8_dim5 d ON f.k = d.k";
-                    final String expectedSkew = rows(stripRfHint(sqlSkew), QueryEngine.LEGACY, compiler, context);
+                    final String expectedSkew = "count\n657500\n";
                     final AtomicLong bypassedSkew = new AtomicLong();
                     engine.getBatchTestHooks().setRuntimeFilterAdaptiveBypass(false, 4, 8_192, bypassedSkew::addAndGet);
                     try {
-                        TestUtils.assertEquals(expectedSkew, rows(sqlSkew, QueryEngine.BATCH, compiler, context));
+                        TestUtils.assertEquals(expectedSkew, rows(sqlSkew, compiler, context));
                         if (bypassedSkew.get() == 0) {
-                            final String analyzeSkew = explain("EXPLAIN ANALYZE " + sqlSkew, QueryEngine.BATCH, compiler, context);
+                            final String analyzeSkew = explain("EXPLAIN ANALYZE " + sqlSkew, compiler, context);
                             Assert.fail("expected periodic re-probe to bypass non-selective tail, got 0\n" + analyzeSkew);
                         }
                     } finally {
@@ -1074,14 +1164,15 @@ public class BatchM1OwnershipAndRfFixesTest extends AbstractCairoTest {
         assertMemoryLeak(() -> TestUtils.execute(
                 new TestWorkerPool("m1-rf9", 2, Metrics.DISABLED, WorkerPoolMode.FIBER_HOST),
                 (engine, compiler, context) -> {
-                    context.setQueryEngine(QueryEngine.LEGACY);
+                    context.setQueryEngine(QueryEngine.BATCH);
                     engine.execute("CREATE TABLE rf9_fact AS (SELECT (x % 500)::INT k1, (x % 300)::INT k2 FROM long_sequence(20_000))", context);
                     engine.execute("CREATE TABLE rf9_dim AS (SELECT (x % 50)::INT k1, (x % 30)::INT k2 FROM long_sequence(50))", context);
 
                     final String multiKeySql = "SELECT /*+ leading(f d) runtime_filter */ count()"
                             + " FROM rf9_fact f JOIN rf9_dim d ON f.k1 = d.k1 AND f.k2 = d.k2";
-                    TestUtils.assertEquals(rows(stripRfHint(multiKeySql), QueryEngine.LEGACY, compiler, context), rows(multiKeySql, QueryEngine.BATCH, compiler, context));
-                    final String analyze = explain("EXPLAIN ANALYZE " + multiKeySql, QueryEngine.BATCH, compiler, context);
+                    // Matching pairs are (m, m) for m=1..29 at x % 1500 == m across x=1..20_000: 14 * 29 = 406.
+                    TestUtils.assertEquals("count\n406\n", rows(multiKeySql, compiler, context));
+                    final String analyze = explain("EXPLAIN ANALYZE " + multiKeySql, compiler, context);
                     TestUtils.assertContains(analyze, "rf#1+rf#2:");
                     TestUtils.assertNotContains(analyze, "kept 0/0 rows");
                     TestUtils.assertNotContains(analyze, "rf#1: ");
@@ -1101,8 +1192,8 @@ public class BatchM1OwnershipAndRfFixesTest extends AbstractCairoTest {
                     engine.execute("CREATE TABLE rf9_idx_dim AS (SELECT x::INT k FROM long_sequence(5))", context);
                     final String idxSql = "SELECT /*+ leading(f d) runtime_filter */ count()"
                             + " FROM rf9_idx f JOIN rf9_idx_dim d ON f.k = d.k WHERE f.sym = 's1'";
-                    TestUtils.assertEquals(rows(stripRfHint(idxSql), QueryEngine.LEGACY, compiler, context), rows(idxSql, QueryEngine.BATCH, compiler, context));
-                    final String idxPlan = explain("EXPLAIN " + idxSql, QueryEngine.BATCH, compiler, context);
+                    TestUtils.assertEquals("count\n10\n", rows(idxSql, compiler, context));
+                    final String idxPlan = explain("EXPLAIN " + idxSql, compiler, context);
                     TestUtils.assertContains(idxPlan, "Index Scan");
                     TestUtils.assertNotContains(idxPlan, "dynamic filter");
                 },
@@ -1116,7 +1207,7 @@ public class BatchM1OwnershipAndRfFixesTest extends AbstractCairoTest {
         assertMemoryLeak(() -> TestUtils.execute(
                 new TestWorkerPool("m1-rf10", 2, Metrics.DISABLED, WorkerPoolMode.FIBER_HOST),
                 (engine, compiler, context) -> {
-                    context.setQueryEngine(QueryEngine.LEGACY);
+                    context.setQueryEngine(QueryEngine.BATCH);
                     engine.execute(
                             "CREATE TABLE rf10_probe AS ("
                                     + "SELECT ((x % 200) * 1_000_003)::INT k1,"
@@ -1141,7 +1232,8 @@ public class BatchM1OwnershipAndRfFixesTest extends AbstractCairoTest {
                             + " JOIN (SELECT k1, k2, k3, k4 FROM rf10_dim WHERE k1 >= 0) d"
                             + " ON f.k1 = d.k1 AND f.k2 = d.k2 AND f.k3 = d.k3 AND f.k4 = d.k4";
                     final String plainSql = stripRfHint(rfSql);
-                    final String expected = rows(plainSql, QueryEngine.LEGACY, compiler, context);
+                    // 200 keys, 800 rows/key in probe x 600 rows/key in dim = 96_000_000.
+                    final String expected = "count\n96000000\n";
                     // Pin mmap so explicit I/O read buffers on rf10_probe do not inflate plain min above
                     // the hash build + optional RF allocation peak this test brackets.
                     final String previousReadMode = configuration.getBatchReadMode().getName();
@@ -1160,7 +1252,7 @@ public class BatchM1OwnershipAndRfFixesTest extends AbstractCairoTest {
                                 ctx.with(context.getSecurityContext(), context.getBindVariableService(), null);
                                 ctx.setMemoryTracker(t);
                                 ctx.setQueryEngine(QueryEngine.BATCH);
-                                explain("EXPLAIN ANALYZE " + plainSql, QueryEngine.BATCH, compiler, ctx);
+                                explain("EXPLAIN ANALYZE " + plainSql, compiler, ctx);
                                 isOk = true;
                             } catch (CairoException e) {
                                 Assert.assertTrue(e.isOutOfMemory());
@@ -1188,9 +1280,9 @@ public class BatchM1OwnershipAndRfFixesTest extends AbstractCairoTest {
                                     ctx.with(context.getSecurityContext(), context.getBindVariableService(), null);
                                     ctx.setMemoryTracker(rfTracker);
                                     ctx.setQueryEngine(QueryEngine.BATCH);
-                                    final String analyze = explain("EXPLAIN ANALYZE " + rfSql, QueryEngine.BATCH, compiler, ctx);
+                                    final String analyze = explain("EXPLAIN ANALYZE " + rfSql, compiler, ctx);
                                     if (analyze.contains("bypassed: oom")) {
-                                        final String actual = rows(rfSql, QueryEngine.BATCH, compiler, ctx);
+                                        final String actual = rows(rfSql, compiler, ctx);
                                         TestUtils.assertEquals(expected, actual);
                                         hasBypassedOom = true;
                                     }
@@ -1214,13 +1306,308 @@ public class BatchM1OwnershipAndRfFixesTest extends AbstractCairoTest {
         ));
     }
 
-    private static String explain(String sql, QueryEngine engineMode, SqlCompiler compiler, SqlExecutionContext context) throws Exception {
-        context.setQueryEngine(engineMode);
+    private static String expectedC2MixedRows() throws Exception {
+        final long day0Base = MicrosFormatUtils.parseTimestamp("2025-01-01T00:00:00.000000Z");
+        final long day1Base = MicrosFormatUtils.parseTimestamp("2025-01-02T00:00:00.000000Z");
+        final StringSink sink = new StringSink();
+        sink.put("id\tk\ts\tts\n");
+        for (int day = 0; day < 2; day++) {
+            final long baseTs = day == 0 ? day0Base : day1Base;
+            final int idOffset = day == 0 ? 0 : 10_000;
+            final String prefix = day == 0 ? "day0_val_" : "day1_val_";
+            final int mod = day == 0 ? 37 : 41;
+            for (int x = 1; x <= 10_000; x++) {
+                final int id = idOffset + x;
+                final long k = (long) id * 7L;
+                final long ts = baseTs + (long) x * 1_000_000L;
+                if (id % 3 != 0) {
+                    sink.put(id).put('\t').put(k).put('\t').put(prefix).put(x).put('_').put(x % mod).put('\t');
+                    MicrosFormatUtils.appendDateTimeUSec(sink, ts);
+                    sink.put('\n');
+                }
+                if (id % 5 != 0) {
+                    sink.put(id + 100_000).put('\t').put(k).put('\t').put(prefix).put(x).put('_').put(x % mod).put('\t');
+                    MicrosFormatUtils.appendDateTimeUSec(sink, ts);
+                    sink.put('\n');
+                }
+            }
+        }
+        return sink.toString();
+    }
+
+    private static String expectedFillKeyedSorted(String fillMode, String projection) throws Exception {
+        final long base = MicrosFormatUtils.parseTimestamp("2025-01-01T00:00:00.000000Z");
+        final String[] prevVc = {"", "", "", ""};
+        final String[] prevStr = {"", "", "", ""};
+        final String[] prevArr = {"null", "null", "null", "null"};
+        final List<String> lines = new ArrayList<>(3_598 * 4);
+        final StringSink row = new StringSink();
+        final StringSink arrSink = new StringSink();
+        for (int sec = 3; sec <= 3_600; sec++) {
+            final long ts = base + (long) sec * 1_000_000L;
+            final int dataX = sec % 3 == 0 ? sec / 3 : -1;
+            final int dataKey = dataX > 0 ? dataX % 4 : -1;
+            for (int k = 0; k < 4; k++) {
+                final String vc;
+                final String str;
+                final String arr;
+                if (k == dataKey) {
+                    vc = dataX % 7 == 0 ? "" : "long_varchar_payload_" + dataX + "_0123456789abcdef";
+                    str = dataX % 9 == 0 ? "" : "string_payload_" + dataX;
+                    arr = dataX % 13 == 0 ? "null" : formatPair(dataX, dataX + 1, arrSink);
+                    prevVc[k] = vc;
+                    prevStr[k] = str;
+                    prevArr[k] = arr;
+                } else {
+                    switch (fillMode) {
+                        case "PREV" -> {
+                            vc = prevVc[k];
+                            str = prevStr[k];
+                            arr = prevArr[k];
+                        }
+                        case "NULL" -> {
+                            vc = "";
+                            str = "";
+                            arr = "null";
+                        }
+                        case "CONST" -> {
+                            vc = "const_vc_0123456789abcdef";
+                            str = "const_str";
+                            arr = "null";
+                        }
+                        default -> throw new IllegalArgumentException(fillMode);
+                    }
+                }
+                row.clear();
+                switch (projection) {
+                    case "all" -> {
+                        MicrosFormatUtils.appendDateTimeUSec(row, ts);
+                        row.put("\ts").put(k).put('\t').put(vc).put('\t').put(str);
+                        if (!"CONST".equals(fillMode)) {
+                            row.put('\t').put(arr);
+                        }
+                    }
+                    case "vc" -> row.put(vc);
+                    case "str" -> row.put(str);
+                    case "arr" -> row.put(arr);
+                    default -> throw new IllegalArgumentException(projection);
+                }
+                lines.add(row.toString());
+            }
+        }
+        lines.sort(String::compareTo);
+        final StringSink out = new StringSink();
+        switch (projection) {
+            case "all" -> out.put("CONST".equals(fillMode) ? "ts\tsym\tvc\tstr\n" : "ts\tsym\tvc\tstr\tarr\n");
+            case "vc" -> out.put("vc\n");
+            case "str" -> out.put("str\n");
+            case "arr" -> out.put("arr\n");
+            default -> throw new IllegalArgumentException(projection);
+        }
+        for (int i = 0, n = lines.size(); i < n; i++) {
+            out.put(lines.get(i)).put('\n');
+        }
+        return out.toString();
+    }
+
+    private static String expectedFillUnkeyed(String fillMode, String projection) throws Exception {
+        final long base = MicrosFormatUtils.parseTimestamp("2025-01-01T00:00:00.000000Z");
+        final StringSink sink = new StringSink();
+        final StringSink arrSink = new StringSink();
+        switch (projection) {
+            case "all" -> sink.put("CONST".equals(fillMode) ? "ts\tvc\tstr\n" : "ts\tvc\tstr\tarr\n");
+            case "vc" -> sink.put("vc\n");
+            case "str" -> sink.put("str\n");
+            case "arr" -> sink.put("arr\n");
+            default -> throw new IllegalArgumentException(projection);
+        }
+        String prevVc = "";
+        String prevStr = "";
+        String prevArr = "null";
+        for (int sec = 3; sec <= 3_600; sec++) {
+            final long ts = base + (long) sec * 1_000_000L;
+            final String vc;
+            final String str;
+            final String arr;
+            if (sec % 3 == 0) {
+                final int x = sec / 3;
+                vc = x % 7 == 0 ? "" : "long_varchar_payload_" + x + "_0123456789abcdef";
+                str = x % 9 == 0 ? "" : "string_payload_" + x;
+                arr = x % 13 == 0 ? "null" : formatPair(x, x + 1, arrSink);
+                prevVc = vc;
+                prevStr = str;
+                prevArr = arr;
+            } else {
+                switch (fillMode) {
+                    case "PREV" -> {
+                        vc = prevVc;
+                        str = prevStr;
+                        arr = prevArr;
+                    }
+                    case "NULL" -> {
+                        vc = "";
+                        str = "";
+                        arr = "null";
+                    }
+                    case "CONST" -> {
+                        vc = "const_vc_0123456789abcdef";
+                        str = "const_str";
+                        arr = "null";
+                    }
+                    default -> throw new IllegalArgumentException(fillMode);
+                }
+            }
+            switch (projection) {
+                case "all" -> {
+                    MicrosFormatUtils.appendDateTimeUSec(sink, ts);
+                    sink.put('\t').put(vc).put('\t').put(str);
+                    if (!"CONST".equals(fillMode)) {
+                        sink.put('\t').put(arr);
+                    }
+                    sink.put('\n');
+                }
+                case "vc" -> sink.put(vc).put('\n');
+                case "str" -> sink.put(str).put('\n');
+                case "arr" -> sink.put(arr).put('\n');
+                default -> throw new IllegalArgumentException(projection);
+            }
+        }
+        return sink.toString();
+    }
+
+    private static String expectedH3Rows() {
+        final StringSink sink = new StringSink();
+        sink.put("v\n");
+        for (int x = 1; x <= 50_000; x++) {
+            final int m = ((x - 1) / 100) % 97;
+            if (m == 9 || m == 18 || m == 27 || m == 36 || m == 45 || m == 54 || m == 63 || m == 72) {
+                sink.put(x).put('\n');
+            }
+        }
+        return sink.toString();
+    }
+
+    private static String expectedLatestOnRows(String mode, String[] winningBins) {
+        final StringSink sink = new StringSink();
+        final StringSink arrSink = new StringSink();
+        switch (mode) {
+            case "all" -> sink.put("sym\tvc\tstr\tbin\tarr\n");
+            case "vc", "vc_notnull", "vc_c" -> sink.put("vc\n");
+            case "str", "str_c" -> sink.put("str\n");
+            case "bin" -> sink.put("bin\n");
+            case "arr" -> sink.put("arr\n");
+            default -> throw new IllegalArgumentException(mode);
+        }
+        for (int x = 6_001; x <= 9_000; x++) {
+            final String vc = x % 17 == 0 ? "" : "latest_varchar_payload_" + x + "_0123456789abcdef";
+            final String str = x % 19 == 0 ? "" : "latest_str_" + x;
+            final String bin = winningBins[x - 6_001];
+            final String arr = x % 29 == 0 ? "null" : formatPair(x, x * 2, arrSink);
+            switch (mode) {
+                case "all" -> sink.put('k').put(x % 3_000).put('\t').put(vc).put('\t').put(str).put('\t').put(bin).put('\t').put(arr).put('\n');
+                case "vc" -> sink.put(vc).put('\n');
+                case "vc_notnull" -> {
+                    if (!vc.isEmpty()) {
+                        sink.put(vc).put('\n');
+                    }
+                }
+                case "vc_c" -> {
+                    if (!vc.isEmpty()) {
+                        sink.put(vc).put("_c");
+                    }
+                    sink.put('\n');
+                }
+                case "str" -> sink.put(str).put('\n');
+                case "str_c" -> {
+                    if (!str.isEmpty()) {
+                        sink.put(str).put("_c");
+                    }
+                    sink.put('\n');
+                }
+                case "bin" -> sink.put(bin).put('\n');
+                case "arr" -> sink.put(arr).put('\n');
+                default -> throw new IllegalArgumentException(mode);
+            }
+        }
+        return sink.toString();
+    }
+
+    private static String[] expectedOrderedUnionRows(int n) throws Exception {
+        final long base = MicrosFormatUtils.parseTimestamp("2024-01-01T00:00:00.000000Z");
+        final List<String> lines = new ArrayList<>(n * 2 + 1);
+        lines.add("ts\tid\ts\tvc\tv");
+        final StringSink row = new StringSink();
+        for (int x = 1; x <= n; x++) {
+            final int sMod = x % 5;
+            if ((sMod == 1 || sMod == 2) && (x % 120 < 100)) {
+                row.clear();
+                MicrosFormatUtils.appendDateTimeUSec(row, base + (long) x * 60_000_000L);
+                row.put('\t').put(x).put("\tS").put(sMod).put("\ttext of some length ").put(x).put('\t').put((long) x * 3L);
+                lines.add(row.toString());
+            }
+            row.clear();
+            MicrosFormatUtils.appendDateTimeUSec(row, base + (long) x * 60_000_000L + 7L);
+            row.put('\t').put(x + 1_000_000L).put("\tS").put(sMod).put("\ttext of some length ").put(x).put('\t').put((long) x * 5L);
+            lines.add(row.toString());
+        }
+        final String[] result = lines.toArray(new String[0]);
+        Arrays.sort(result, 1, result.length);
+        return result;
+    }
+
+    private static String[] expectedStoredRowsQuery0() {
+        final List<String> lines = new ArrayList<>(13);
+        lines.add("k\tid\ts\tvc\tstr\tp1\tp2");
+        for (int x = 499; x <= 6_000; x += 500) {
+            lines.add("k" + (x % 64) + '\t' + x + "\t499\tv_" + x + "_0123456789abcdef\ts_" + x + "\tp1_" + x + "\tp2_" + x);
+        }
+        final String[] result = lines.toArray(new String[0]);
+        Arrays.sort(result, 1, result.length);
+        return result;
+    }
+
+    private static String[] expectedStoredRowsQuery1() {
+        final List<String> lines = new ArrayList<>(63);
+        lines.add("k\tid\ts\tvc\tstr");
+        // Top 50 by s DESC, id ASC: all 12 rows for each s in 499..496 (48 rows) + first 2 rows of s=495 (495, 995).
+        int added = 0;
+        for (int s = 499; s >= 0 && added < 50; s--) {
+            for (int x = s; x <= 6_000 && added < 50; x += 500) {
+                lines.add("k" + (x % 64) + '\t' + x + '\t' + s + "\tv_" + x + "_0123456789abcdef\ts_" + x);
+                added++;
+            }
+        }
+        // Branch 2: s == min(s) == 0 (x = 500, 1000, ..., 6000)
+        for (int x = 500; x <= 6_000; x += 500) {
+            lines.add("k" + (x % 64) + '\t' + x + "\t0\tv_" + x + "_0123456789abcdef\ts_" + x);
+        }
+        final String[] result = lines.toArray(new String[0]);
+        Arrays.sort(result, 1, result.length);
+        return result;
+    }
+
+    private static String explain(String sql, SqlCompiler compiler, SqlExecutionContext context) throws Exception {
+        context.setQueryEngine(QueryEngine.BATCH);
         final StringSink sink = new StringSink();
         try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory();
              RecordCursor cursor = factory.getCursor(context)) {
             CursorPrinter.println(cursor, factory.getMetadata(), sink);
         }
+        return sink.toString();
+    }
+
+    private static String formatBinary(@Nullable BinarySequence bin, StringSink sink) {
+        if (bin == null) {
+            return "";
+        }
+        sink.clear();
+        Chars.toSink(bin, sink);
+        return sink.toString();
+    }
+
+    private static String formatPair(int a, int b, StringSink sink) {
+        sink.clear();
+        sink.put('[').put((double) a).put(',').put((double) b).put(']');
         return sink.toString();
     }
 
@@ -1236,8 +1623,8 @@ public class BatchM1OwnershipAndRfFixesTest extends AbstractCairoTest {
         return ctx;
     }
 
-    private static String rows(String sql, QueryEngine engineMode, SqlCompiler compiler, SqlExecutionContext context) throws Exception {
-        context.setQueryEngine(engineMode);
+    private static String rows(String sql, SqlCompiler compiler, SqlExecutionContext context) throws Exception {
+        context.setQueryEngine(QueryEngine.BATCH);
         final StringSink sink = new StringSink();
         try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory();
              RecordCursor cursor = factory.getCursor(context)) {
@@ -1246,12 +1633,17 @@ public class BatchM1OwnershipAndRfFixesTest extends AbstractCairoTest {
         return sink.toString();
     }
 
-    private static String[] sortedRows(String sql, QueryEngine engineMode, SqlCompiler compiler, SqlExecutionContext context) throws Exception {
-        final String[] lines = rows(sql, engineMode, compiler, context).split("\n");
+    private static String[] sortedRows(String sql, SqlCompiler compiler, SqlExecutionContext context) throws Exception {
+        final String[] lines = splitRows(rows(sql, compiler, context));
         if (lines.length > 2) {
             Arrays.sort(lines, 1, lines.length);
         }
         return lines;
+    }
+
+    private static String[] splitRows(String output) {
+        Assert.assertTrue("expected trailing newline", output.endsWith("\n"));
+        return output.substring(0, output.length() - 1).split("\n", -1);
     }
 
     private static String stripRfHint(String sql) {

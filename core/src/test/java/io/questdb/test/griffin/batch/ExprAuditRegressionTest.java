@@ -77,7 +77,31 @@ public class ExprAuditRegressionTest extends AbstractCairoTest {
                         timestamp_sequence('2024-01-01T00:50:00.000000Z', 2_000_000L)
                     FROM long_sequence(500)""");
 
-            assertBatchMatchesLegacy("""
+            final StringSink expected = new StringSink();
+            expected.put("id\tv1\tv2\ts_up\tsym_pass\tsym_comp\n");
+            for (int x = 1; x <= 5_000; x++) {
+                expected.put(x).put('\t');
+                int matchedY = -1;
+                if (x % 2 == 0) {
+                    final int leftSec = x - 1;
+                    if (leftSec >= 3_004) {
+                        final int maxY = Math.min(500, (leftSec - 3_000) / 2 + 1);
+                        matchedY = (maxY / 3) * 3;
+                    }
+                }
+                if (matchedY > 0) {
+                    final long v = matchedY * 10L;
+                    expected.put(v + 1).put('\t')
+                            .put(v * 2).put('\t')
+                            .put("STR_").put(matchedY % 7).put('\t')
+                            .put("sym_").put(matchedY % 5).put('\t')
+                            .put("sym_").put(matchedY % 5).put("_x\n");
+                } else {
+                    expected.put("null\tnull\t\t\t_x\n");
+                }
+            }
+
+            assertBatch("""
                     SELECT
                         l.id,
                         r.v + 1 AS v1,
@@ -87,7 +111,7 @@ public class ExprAuditRegressionTest extends AbstractCairoTest {
                         concat(r.sym, '_x')::SYMBOL AS sym_comp
                     FROM left_t l
                     ASOF JOIN right_t r ON (k)
-                    ORDER BY l.id""");
+                    ORDER BY l.id""", expected.toString());
         });
     }
 
@@ -105,7 +129,7 @@ public class ExprAuditRegressionTest extends AbstractCairoTest {
                         (6, -9223372036854775807m, -1m, -9223372036854775807m, -1m),
                         (7, NULL, 8000000000000000000m, 8000000000000000000m, NULL)""");
 
-            assertBatchMatchesLegacy("""
+            assertBatch("""
                     SELECT
                         id,
                         a + b AS s128,
@@ -113,7 +137,16 @@ public class ExprAuditRegressionTest extends AbstractCairoTest {
                         c + d AS s256,
                         c - d AS d256
                     FROM dec_t
-                    ORDER BY id""");
+                    ORDER BY id""", """
+                    id\ts128\td128\ts256\td256
+                    1\t16000000000000000000\t0\t16000000000000000000\t0
+                    2\t-16000000000000000000\t0\t-16000000000000000000\t0
+                    3\t0\t16000000000000000000\t0\t16000000000000000000
+                    4\t-9223372036854775808\t0\t-9223372036854775808\t0
+                    5\t9223372036854775808\t9223372036854775806\t9223372036854775808\t9223372036854775806
+                    6\t-9223372036854775808\t-9223372036854775806\t-9223372036854775808\t-9223372036854775806
+                    7\t\t\t\t
+                    """);
         });
     }
 
@@ -133,7 +166,42 @@ public class ExprAuditRegressionTest extends AbstractCairoTest {
                         x * 60
                     FROM long_sequence(137)""");
 
-            assertBatchMatchesLegacy("""
+            final StringSink expected = new StringSink();
+            expected.put("id\tc6_else\tc4_no_else\tcoal6\tcoal3\n");
+            for (int x = 1; x <= 137; x++) {
+                final long a = x % 2 == 0 ? Numbers.LONG_NULL : x * 10L;
+                final long b = x % 3 == 0 ? Numbers.LONG_NULL : x * 20L;
+                final long c = x % 5 == 0 ? Numbers.LONG_NULL : x * 30L;
+                final long d = x % 7 == 0 ? Numbers.LONG_NULL : x * 40L;
+                final long e = x % 11 == 0 ? Numbers.LONG_NULL : x * 50L;
+                final long f = x * 60L;
+                final long c6 = switch (x % 7) {
+                    case 0 -> a;
+                    case 1 -> b;
+                    case 2 -> c;
+                    case 3 -> d;
+                    case 4 -> e;
+                    case 5 -> f;
+                    default -> -1L;
+                };
+                final long c4 = switch (x % 5) {
+                    case 0 -> a;
+                    case 1 -> b;
+                    case 2 -> c;
+                    case 3 -> d;
+                    default -> Numbers.LONG_NULL;
+                };
+                final long coal3 = a != Numbers.LONG_NULL ? a : (b != Numbers.LONG_NULL ? b : c);
+                final long coal6 = coal3 != Numbers.LONG_NULL ? coal3
+                        : (d != Numbers.LONG_NULL ? d : (e != Numbers.LONG_NULL ? e : f));
+                expected.put(x).put('\t')
+                        .put(c6).put('\t')
+                        .put(c4).put('\t')
+                        .put(coal6).put('\t')
+                        .put(coal3).put('\n');
+            }
+
+            assertBatch("""
                     SELECT
                         id,
                         CASE
@@ -154,7 +222,7 @@ public class ExprAuditRegressionTest extends AbstractCairoTest {
                         coalesce(a, b, c, d, e, f) AS coal6,
                         coalesce(a, b, c) AS coal3
                     FROM blend_t
-                    ORDER BY id""");
+                    ORDER BY id""", expected.toString());
         });
     }
 
@@ -172,7 +240,7 @@ public class ExprAuditRegressionTest extends AbstractCairoTest {
                         (6, -1, -1, -1, NULL),
                         (7, 1234567, 1234, 42, 7L)""");
 
-            assertBatchMatchesLegacy("""
+            assertBatch("""
                     SELECT
                         id,
                         i / 2L AS d2,
@@ -187,7 +255,16 @@ public class ExprAuditRegressionTest extends AbstractCairoTest {
                         s / 3L AS s3,
                         b / 5L AS b5
                     FROM div_t
-                    ORDER BY id""");
+                    ORDER BY id""", """
+                    id\td2\tdm2\td10\tdm10\td1\tdm1\td0\tdnull\tdcol\ts3\tb5
+                    1\tnull\tnull\tnull\tnull\tnull\tnull\tnull\tnull\tnull\t0\t0
+                    2\t-1073741823\t1073741823\t-214748364\t214748364\t-2147483647\t2147483647\tnull\tnull\t1073741823\t-10922\t-25
+                    3\t1073741823\t-1073741823\t214748364\t-214748364\t2147483647\t-2147483647\tnull\tnull\t214748364\t10922\t25
+                    4\t-500\t500\t-100\t100\t-1000\t1000\tnull\tnull\t100\t-33\t-2
+                    5\t0\t0\t0\t0\t0\t0\tnull\tnull\tnull\t0\t0
+                    6\t0\t0\t0\t0\t-1\t1\tnull\tnull\tnull\t0\t0
+                    7\t617283\t-617283\t123456\t-123456\t1234567\t-1234567\tnull\tnull\t176366\t411\t8
+                    """);
         });
     }
 
@@ -289,32 +366,118 @@ public class ExprAuditRegressionTest extends AbstractCairoTest {
                     FROM long_sequence(5000)""");
             execute("ALTER TABLE pq_dict CONVERT PARTITION TO PARQUET WHERE ts >= '2024-06-01'");
 
-            final String[] queries = {
-                    // 100%-selectivity passthrough filter
-                    "SELECT count(), sum(l) FROM pq_dict WHERE id >= 0",
-                    // 0%-selectivity conjunct + expensive conjunct (adaptive sample flush)
-                    "SELECT count() FROM pq_dict WHERE id < 5000 AND id < 0 AND v LIKE '%tail%'",
-                    // Per-dict_id cached VARCHAR predicates and load_nulls (count(v))
-                    "SELECT count(v) FROM pq_dict",
-                    "SELECT count() FROM pq_dict WHERE v IS NULL",
-                    "SELECT count() FROM pq_dict WHERE v IS NOT NULL",
-                    "SELECT count() FROM pq_dict WHERE v IN ('alpha', 'caf\u00e9')",
-                    "SELECT count() FROM pq_dict WHERE v LIKE '%a%'",
-                    "SELECT count() FROM pq_dict WHERE NOT (v LIKE '%a%')",
-                    "SELECT count() FROM pq_dict WHERE v ILIKE 'delta'",
-                    "SELECT count() FROM pq_dict WHERE starts_with(v, 'gam')",
-                    "SELECT count() FROM pq_dict WHERE v ~ '^gam.*tail$'",
-                    "SELECT sum(length(v)), sum(length_bytes(v)) FROM pq_dict",
-                    // DictKeyTable expressions over VARCHAR and fixed-width LONG dict columns
-                    "SELECT count() FROM pq_dict WHERE v < 'gamma'",
-                    "SELECT count() FROM pq_dict WHERE upper(v) = 'BETA'",
-                    "SELECT count() FROM pq_dict WHERE l * 2 + 1 > 100",
-                    // GROUP BY over LAYOUT_DICT with filter
-                    "SELECT v, count(), sum(l) FROM pq_dict WHERE l IS NOT NULL AND v LIKE '%a%' GROUP BY v ORDER BY v"
-            };
-            for (String sql : queries) {
-                assertBatchMatchesLegacy(sql);
+            long sumL = 0;
+            long nonNullV = 0;
+            long nullV = 0;
+            long inAlphaCafe = 0;
+            long likeA = 0;
+            long notLikeA = 0;
+            long ilikeDelta = 0;
+            long startsGam = 0;
+            long regexGamTail = 0;
+            long sumLen = 0;
+            long sumLenBytes = 0;
+            long ltGamma = 0;
+            long upperBeta = 0;
+            long lExpr = 0;
+            // groups for WHERE l IS NOT NULL AND v LIKE '%a%': alpha, beta, café, gamma_tail
+            final String[] groupNames = {"alpha", "beta", "caf\u00e9", "gamma_tail"};
+            final long[] groupCounts = new long[4];
+            final long[] groupSums = new long[4];
+            for (int x = 1; x <= 5_000; x++) {
+                final String v;
+                if (x % 17 == 0) {
+                    v = null;
+                } else {
+                    v = switch (x % 5) {
+                        case 0 -> "alpha";
+                        case 1 -> "beta";
+                        case 2 -> "gamma_tail";
+                        case 3 -> "caf\u00e9";
+                        default -> "DELTA";
+                    };
+                }
+                final boolean lNotNull = x % 13 != 0;
+                final long l = lNotNull ? (x % 7) * 20L : Numbers.LONG_NULL;
+                if (lNotNull) {
+                    sumL += l;
+                    if (l * 2 + 1 > 100) {
+                        lExpr++;
+                    }
+                }
+                if (v == null) {
+                    nullV++;
+                    notLikeA++;
+                    // In QuestDB length(NULL) and length_bytes(NULL) return -1 (TableUtils.NULL_LEN).
+                    sumLen--;
+                    sumLenBytes--;
+                } else {
+                    nonNullV++;
+                    if (v.equals("alpha") || v.equals("caf\u00e9")) {
+                        inAlphaCafe++;
+                    }
+                    final boolean hasA = v.indexOf('a') >= 0;
+                    if (hasA) {
+                        likeA++;
+                        if (lNotNull) {
+                            final int gi = switch (v) {
+                                case "alpha" -> 0;
+                                case "beta" -> 1;
+                                case "caf\u00e9" -> 2;
+                                default -> 3;
+                            };
+                            groupCounts[gi]++;
+                            groupSums[gi] += l;
+                        }
+                    } else {
+                        notLikeA++;
+                    }
+                    if (v.equalsIgnoreCase("delta")) {
+                        ilikeDelta++;
+                    }
+                    if (v.startsWith("gam")) {
+                        startsGam++;
+                    }
+                    if (v.startsWith("gam") && v.endsWith("tail")) {
+                        regexGamTail++;
+                    }
+                    sumLen += v.length();
+                    sumLenBytes += v.equals("caf\u00e9") ? 5 : v.length();
+                    if (v.compareTo("gamma") < 0) {
+                        ltGamma++;
+                    }
+                    if (v.equalsIgnoreCase("beta")) {
+                        upperBeta++;
+                    }
+                }
             }
+            final StringSink groupExpected = new StringSink();
+            groupExpected.put("v\tcount\tsum\n");
+            for (int i = 0; i < groupNames.length; i++) {
+                groupExpected.put(groupNames[i]).put('\t').put(groupCounts[i]).put('\t').put(groupSums[i]).put('\n');
+            }
+
+            // 100%-selectivity passthrough filter
+            assertBatch("SELECT count(), sum(l) FROM pq_dict WHERE id >= 0", "count\tsum\n5000\t" + sumL + "\n");
+            // 0%-selectivity conjunct + expensive conjunct (adaptive sample flush)
+            assertBatch("SELECT count() FROM pq_dict WHERE id < 5000 AND id < 0 AND v LIKE '%tail%'", "count\n0\n");
+            // Per-dict_id cached VARCHAR predicates and load_nulls (count(v))
+            assertBatch("SELECT count(v) FROM pq_dict", "count\n" + nonNullV + "\n");
+            assertBatch("SELECT count() FROM pq_dict WHERE v IS NULL", "count\n" + nullV + "\n");
+            assertBatch("SELECT count() FROM pq_dict WHERE v IS NOT NULL", "count\n" + nonNullV + "\n");
+            assertBatch("SELECT count() FROM pq_dict WHERE v IN ('alpha', 'caf\u00e9')", "count\n" + inAlphaCafe + "\n");
+            assertBatch("SELECT count() FROM pq_dict WHERE v LIKE '%a%'", "count\n" + likeA + "\n");
+            assertBatch("SELECT count() FROM pq_dict WHERE NOT (v LIKE '%a%')", "count\n" + notLikeA + "\n");
+            assertBatch("SELECT count() FROM pq_dict WHERE v ILIKE 'delta'", "count\n" + ilikeDelta + "\n");
+            assertBatch("SELECT count() FROM pq_dict WHERE starts_with(v, 'gam')", "count\n" + startsGam + "\n");
+            assertBatch("SELECT count() FROM pq_dict WHERE v ~ '^gam.*tail$'", "count\n" + regexGamTail + "\n");
+            assertBatch("SELECT sum(length(v)), sum(length_bytes(v)) FROM pq_dict", "sum\tsum1\n" + sumLen + "\t" + sumLenBytes + "\n");
+            // DictKeyTable expressions over VARCHAR and fixed-width LONG dict columns
+            assertBatch("SELECT count() FROM pq_dict WHERE v < 'gamma'", "count\n" + ltGamma + "\n");
+            assertBatch("SELECT count() FROM pq_dict WHERE upper(v) = 'BETA'", "count\n" + upperBeta + "\n");
+            assertBatch("SELECT count() FROM pq_dict WHERE l * 2 + 1 > 100", "count\n" + lExpr + "\n");
+            // GROUP BY over LAYOUT_DICT with filter
+            assertBatch("SELECT v, count(), sum(l) FROM pq_dict WHERE l IS NOT NULL AND v LIKE '%a%' GROUP BY v ORDER BY v", groupExpected.toString());
         });
     }
 
@@ -388,19 +551,13 @@ public class ExprAuditRegressionTest extends AbstractCairoTest {
         });
     }
 
-    private static void assertBatchMatchesLegacy(String sql) throws SqlException {
-        final String legacy = runWithEngine(QueryEngine.LEGACY, sql);
-        final String batch = runWithEngine(QueryEngine.BATCH, sql);
-        TestUtils.assertEquals(sql, legacy, batch);
-    }
-
-    private static String runWithEngine(QueryEngine engine, String sql) throws SqlException {
+    private static void assertBatch(String sql, String expected) throws SqlException {
         final QueryEngine prev = sqlExecutionContext.getQueryEngine();
-        sqlExecutionContext.setQueryEngine(engine);
+        sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
         try {
-            final StringSink sink = new StringSink();
-            printSql(sql, sink);
-            return sink.toString();
+            final StringSink actual = new StringSink();
+            printSql(sql, actual);
+            TestUtils.assertEquals(sql, expected, actual);
         } finally {
             sqlExecutionContext.setQueryEngine(prev);
         }

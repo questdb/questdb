@@ -1,11 +1,10 @@
-use std::collections::HashSet;
 use std::fmt::Debug;
 use std::hash::Hash;
 use std::simd::cmp::SimdPartialEq;
 use std::simd::{u16x32, u32x16, u32x8, u64x8, u8x64};
 use std::sync::{Arc, Mutex};
 
-use parquet2::bloom_filter::{hash_byte, hash_native};
+use parquet2::bloom_filter::{hash_byte, hash_native, BloomFilterBuilder};
 use parquet2::encoding::hybrid_rle::encode_u32;
 use parquet2::encoding::Encoding;
 use parquet2::page::{DictPage, Page};
@@ -377,7 +376,7 @@ pub fn encode_designated_timestamp_strided(
     columns: &[Column],
     primitive_type: &PrimitiveType,
     options: WriteOptions,
-    bloom_set: Option<Arc<Mutex<HashSet<u64>>>>,
+    bloom_set: Option<Arc<Mutex<BloomFilterBuilder>>>,
 ) -> ParquetResult<Vec<Page>> {
     debug_assert_eq!(columns.len(), 1);
     let column = &columns[0];
@@ -418,15 +417,15 @@ pub fn encode_designated_timestamp_strided(
 
     let dict_entry_count = dict_entries.len();
     let mut dict_buffer = Vec::with_capacity(dict_entry_count * std::mem::size_of::<i64>());
-    {
-        let mut bloom_guard = lock_bloom_set(bloom_set.as_ref())?;
-        let mut bloom = bloom_guard.as_deref_mut();
-        for &entry in &dict_entries {
-            dict_buffer.extend_from_slice(&entry.to_le_bytes());
-            if let Some(ref mut h) = bloom {
-                h.insert(hash_native(entry));
-            }
-        }
+    for &entry in &dict_entries {
+        dict_buffer.extend_from_slice(&entry.to_le_bytes());
+    }
+    if let Some(mut bloom_guard) = lock_bloom_set(bloom_set.as_ref())? {
+        bloom_guard.build_from_unique(
+            dict_entry_count,
+            options.bloom_filter_fpp,
+            dict_entries.iter().map(|&entry| hash_native(entry)),
+        );
     }
 
     let dict_page = build_dict_page(dict_buffer, dict_entry_count);
@@ -475,7 +474,7 @@ pub(super) fn encode_primitive<T, P, F, G, const UNSIGNED_STATS: bool>(
     last_partition_end: usize,
     primitive_type: &PrimitiveType,
     options: WriteOptions,
-    bloom_set: Option<Arc<Mutex<HashSet<u64>>>>,
+    bloom_set: Option<Arc<Mutex<BloomFilterBuilder>>>,
     repetition: Repetition,
     column_top_default: Option<P>,
     transmuter: impl Fn(&Column) -> ParquetResult<&[T]>,
@@ -642,15 +641,15 @@ where
     }
 
     let mut dict_buffer = Vec::with_capacity(dict_bytes);
-    {
-        let mut bloom_guard = lock_bloom_set(bloom_set.as_ref())?;
-        let mut bloom = bloom_guard.as_deref_mut();
-        for entry in &dict_entries {
-            dict_buffer.extend_from_slice(entry.to_bytes().as_ref());
-            if let Some(ref mut h) = bloom {
-                h.insert(hash_native_bloom(*entry));
-            }
-        }
+    for entry in &dict_entries {
+        dict_buffer.extend_from_slice(entry.to_bytes().as_ref());
+    }
+    if let Some(mut bloom_guard) = lock_bloom_set(bloom_set.as_ref())? {
+        bloom_guard.build_from_unique(
+            dict_entry_count,
+            options.bloom_filter_fpp,
+            dict_entries.iter().map(|&entry| hash_native_bloom(entry)),
+        );
     }
 
     let dict_page = build_dict_page(dict_buffer, dict_entry_count);
@@ -982,22 +981,22 @@ pub(super) fn build_varlen_dict_pages(
     total_dict_bytes: usize,
     row_keys: &[u32],
     total_null_count: usize,
-    bloom_set: Option<&Arc<Mutex<HashSet<u64>>>>,
+    bloom_set: Option<&Arc<Mutex<BloomFilterBuilder>>>,
     primitive_type: &PrimitiveType,
     options: WriteOptions,
 ) -> ParquetResult<Vec<Page>> {
     let dict_entry_count = dict_entries.len();
     let mut dict_buffer = Vec::with_capacity(total_dict_bytes);
-    {
-        let mut bloom_guard = lock_bloom_set(bloom_set)?;
-        let mut bloom = bloom_guard.as_deref_mut();
-        for &entry in dict_entries {
-            dict_buffer.extend_from_slice(&(entry.len() as u32).to_le_bytes());
-            dict_buffer.extend_from_slice(entry);
-            if let Some(ref mut h) = bloom {
-                h.insert(hash_byte(entry));
-            }
-        }
+    for &entry in dict_entries {
+        dict_buffer.extend_from_slice(&(entry.len() as u32).to_le_bytes());
+        dict_buffer.extend_from_slice(entry);
+    }
+    if let Some(mut bloom_guard) = lock_bloom_set(bloom_set)? {
+        bloom_guard.build_from_unique(
+            dict_entry_count,
+            options.bloom_filter_fpp,
+            dict_entries.iter().map(|&entry| hash_byte(entry)),
+        );
     }
     let dict_page = build_dict_page(dict_buffer, dict_entry_count);
     emit_dict_data_pages(

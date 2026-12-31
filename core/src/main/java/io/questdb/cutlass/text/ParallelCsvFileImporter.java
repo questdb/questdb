@@ -952,6 +952,7 @@ public class ParallelCsvFileImporter implements Closeable, Mutable {
         final boolean isStatisticsEnabled = configuration.isPartitionEncoderParquetStatisticsEnabled();
         final boolean isRawArrayEncoding = configuration.isPartitionEncoderParquetRawArrayEncoding();
         final int rowGroupSize = configuration.getPartitionEncoderParquetRowGroupSize();
+        final long rowGroupMaxBytes = configuration.getPartitionEncoderParquetRowGroupMaxBytes();
         final int dataPageSize = configuration.getPartitionEncoderParquetDataPageSize();
         final int parquetVersion = configuration.getPartitionEncoderParquetVersion();
         final double bloomFilterFpp = configuration.getPartitionEncoderParquetBloomFilterFpp();
@@ -1102,6 +1103,7 @@ public class ParallelCsvFileImporter implements Closeable, Mutable {
                                 isStatisticsEnabled,
                                 isRawArrayEncoding,
                                 rowGroupSize,
+                                rowGroupMaxBytes,
                                 dataPageSize,
                                 parquetVersion,
                                 bloomPtr,

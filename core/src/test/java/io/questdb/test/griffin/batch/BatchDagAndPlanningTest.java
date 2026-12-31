@@ -27,6 +27,7 @@ package io.questdb.test.griffin.batch;
 import io.questdb.Metrics;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CursorPrinter;
+import io.questdb.cairo.MicrosTimestampDriver;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.QueryEngine;
@@ -106,11 +107,79 @@ public class BatchDagAndPlanningTest extends AbstractCairoTest {
                     SELECT shop, s FROM (SELECT shop, s FROM totals WHERE s > 0 ORDER BY shop LIMIT 3)
                     ORDER BY 1, 2""",
             };
-            for (String sql : queries) {
-                final String expected = rows(compiler, context, QueryEngine.LEGACY, sql);
-                TestUtils.assertEquals(sql, expected, rows(compiler, context, QueryEngine.BATCH, sql));
+            // Compute exact expected results independently from sales (x=1..500) and shops (x=1..10).
+            final double[] totalByShop = new double[10];
+            final double[] avgByShop = new double[10];
+            final double[] aboveAvgByShop = new double[10];
+            final double[] aboveMinQuotaByShop = new double[10];
+            for (int x = 1; x <= 500; x++) {
+                final int shop = x % 10;
+                totalByShop[shop] += x;
+                if (x > 10) {
+                    aboveMinQuotaByShop[shop] += x;
+                }
+            }
+            double totalSumAll = 0;
+            for (int s = 0; s < 10; s++) {
+                avgByShop[s] = totalByShop[s] / 50.0;
+                totalSumAll += totalByShop[s];
+            }
+            final double avgTotal = totalSumAll / 10.0;
+            for (int x = 1; x <= 500; x++) {
+                final int shop = x % 10;
+                if (x > avgByShop[shop]) {
+                    aboveAvgByShop[shop] += x;
+                }
+            }
+
+            final StringSink exp0 = new StringSink();
+
+            exp0.put("shop\ts\n");
+            final StringSink exp1 = new StringSink();
+            exp1.put("shop\ts\n");
+            final StringSink exp2 = new StringSink();
+            exp2.put("shop\ts\ts2\n");
+            for (int s = 0; s < 10; s++) {
+                exp0.put(s).put('\t').put(totalByShop[s]).put('\n');
+                exp0.put(s).put('\t').put(totalByShop[s]).put('\n');
+                exp1.put(s).put('\t').put(aboveAvgByShop[s]).put('\n');
+                exp2.put(s).put('\t').put(aboveMinQuotaByShop[s]).put('\t').put(aboveMinQuotaByShop[s]).put('\n');
+            }
+            final StringSink exp3 = new StringSink();
+            exp3.put("shop\ts\n");
+            for (int s : new int[]{1, 4, 7}) {
+                exp3.put(s).put('\t').put(totalByShop[s]).put('\n');
+            }
+            final StringSink exp4 = new StringSink();
+            exp4.put("shop\ts\n");
+            final int[] q5Shops = new int[7];
+            int p = 0;
+            for (int s = 0; s < 10 && p < 4; s++) {
+                if (totalByShop[s] > avgTotal) {
+                    q5Shops[p++] = s;
+                }
+            }
+            for (int s = 0; s < 3; s++) {
+                q5Shops[p++] = s;
+            }
+            Arrays.sort(q5Shops);
+            for (int s : q5Shops) {
+                exp4.put(s).put('\t').put(totalByShop[s]).put('\n');
+            }
+            final String[] expectedResults = {
+                    exp0.toString(),
+                    exp1.toString(),
+                    exp2.toString(),
+                    exp3.toString(),
+                    exp4.toString(),
+            };
+
+            for (int i = 0; i < queries.length; i++) {
+                final String sql = queries[i];
+                final String expected = expectedResults[i];
+                TestUtils.assertEquals(sql, expected, rows(compiler, context, sql));
                 final String serialSql = "SELECT /*+ parallel(1) */ * FROM (" + sql + ")";
-                TestUtils.assertEquals(serialSql, expected, rows(compiler, context, QueryEngine.BATCH, serialSql));
+                TestUtils.assertEquals(serialSql, expected, rows(compiler, context, serialSql));
             }
         });
     }
@@ -126,6 +195,12 @@ public class BatchDagAndPlanningTest extends AbstractCairoTest {
             engine.execute("CREATE TABLE t AS (SELECT (x % 20)::INT k, x v, timestamp_sequence('2024-01-01', 1_000_000) ts FROM long_sequence(20_000)) TIMESTAMP(ts) PARTITION BY DAY", context);
             engine.execute("CREATE TABLE d AS (SELECT x::INT k, x w FROM long_sequence(20))", context);
 
+            // Precompute exact sums of v per key k (0..19) for t (x=1..20_000).
+            final long[] sumByKey = new long[20];
+            for (int x = 1; x <= 20_000; x++) {
+                sumByKey[x % 20] += x;
+            }
+
             // 1A) Genuinely shared ordered JoinPlan (t JOIN d -> OutputOrder.TOTAL) read FIRST by an unordered
             // aggregate (GROUP BY k with LONG sum) and SECOND by an ordered single-group aggregate (DOUBLE sum):
             // DeliveryPlanning follows ReadPlan.getTarget() and upgrades the producer across its fixpoint loop.
@@ -133,17 +208,23 @@ public class BatchDagAndPlanningTest extends AbstractCairoTest {
                     SELECT k, s FROM (SELECT t.k, sum(t.v) s FROM t JOIN d ON t.k = d.k GROUP BY t.k)
                     WHERE s > (SELECT sum(t.v / 7.0) * 0.01 FROM t JOIN d ON t.k = d.k)
                     ORDER BY k""";
-            final String orderedPlan = rows(compiler, context, QueryEngine.BATCH, "EXPLAIN " + orderedSecondSql);
+            final String orderedPlan = rows(compiler, context, "EXPLAIN " + orderedSecondSql);
             TestUtils.assertContains("expected genuine subplan sharing:\n" + orderedPlan, orderedPlan, "Shared Result");
             TestUtils.assertContains("expected ordered morsel merge for second reader:\n" + orderedPlan,
                     orderedPlan, "merges the partial states of the morsels in scan order");
-            final String expectedOrdered = rows(compiler, context, QueryEngine.BATCH,
-                    "SELECT /*+ parallel(1) */ * FROM (" + orderedSecondSql + ")");
+            final StringSink expectedOrderedSink = new StringSink();
+            expectedOrderedSink.put("k\ts\n");
+            for (int k = 1; k < 20; k++) {
+                expectedOrderedSink.put(k).put('\t').put(sumByKey[k]).put('\n');
+            }
+            final String expectedOrdered = expectedOrderedSink.toString();
+            TestUtils.assertEquals("serial", expectedOrdered,
+                    rows(compiler, context, "SELECT /*+ parallel(1) */ * FROM (" + orderedSecondSql + ")"));
             for (boolean shareSmall : new boolean[]{false, true}) {
                 engine.getBatchTestHooks().setSmallDataShared(shareSmall);
                 try {
                     TestUtils.assertEquals("shareSmall=" + shareSmall,
-                            expectedOrdered, rows(compiler, context, QueryEngine.BATCH, orderedSecondSql));
+                            expectedOrdered, rows(compiler, context, orderedSecondSql));
                 } finally {
                     engine.getBatchTestHooks().setSmallDataShared(false);
                 }
@@ -155,16 +236,29 @@ public class BatchDagAndPlanningTest extends AbstractCairoTest {
                     SELECT g.ts, g.k, g.v, l.c, row_number() OVER () r
                     FROM (SELECT t.ts, t.k, t.v FROM t JOIN d ON t.k = d.k WHERE t.v <= 200) g
                     JOIN LATERAL (SELECT count() c FROM d WHERE d.k <= g.k) l ON true""";
-            final String sourceReadPlan = rows(compiler, context, QueryEngine.BATCH, "EXPLAIN " + orderedSourceReadSql);
+            final String sourceReadPlan = rows(compiler, context, "EXPLAIN " + orderedSourceReadSql);
             TestUtils.assertContains("expected genuine subplan sharing:\n" + sourceReadPlan, sourceReadPlan, "Shared Result");
             TestUtils.assertContains("expected Ordered Gather for ordered shared consumer:\n" + sourceReadPlan,
                     sourceReadPlan, "Ordered Gather");
-            final String expectedSourceRead = rows(compiler, context, QueryEngine.LEGACY, orderedSourceReadSql);
+            final long baseTs = MicrosTimestampDriver.INSTANCE.parseFloorLiteral("2024-01-01");
+            final StringSink expectedSourceReadSink = new StringSink();
+            expectedSourceReadSink.put("ts\tk\tv\tc\tr\n");
+            long rowNum = 0;
+            for (int x = 1; x <= 200; x++) {
+                final int k = x % 20;
+                if (k == 0) {
+                    continue;
+                }
+                rowNum++;
+                MicrosTimestampDriver.INSTANCE.append(expectedSourceReadSink, baseTs + (x - 1L) * 1_000_000L);
+                expectedSourceReadSink.put('\t').put(k).put('\t').put(x).put('\t').put(k).put('\t').put(rowNum).put('\n');
+            }
+            final String expectedSourceRead = expectedSourceReadSink.toString();
             for (boolean shareSmall : new boolean[]{false, true}) {
                 engine.getBatchTestHooks().setSmallDataShared(shareSmall);
                 try {
                     TestUtils.assertEquals("sourceRead shareSmall=" + shareSmall,
-                            expectedSourceRead, rows(compiler, context, QueryEngine.BATCH, orderedSourceReadSql));
+                            expectedSourceRead, rows(compiler, context, orderedSourceReadSql));
                 } finally {
                     engine.getBatchTestHooks().setSmallDataShared(false);
                 }
@@ -175,13 +269,18 @@ public class BatchDagAndPlanningTest extends AbstractCairoTest {
             final String unorderedSharedSql = """
                     WITH g AS (SELECT k, sum(v) s FROM t GROUP BY k)
                     SELECT a.k, a.s, b.s s2 FROM g a JOIN g b ON a.k = b.k""";
-            final String plan = rows(compiler, context, QueryEngine.BATCH, "EXPLAIN " + unorderedSharedSql);
+            final String plan = rows(compiler, context, "EXPLAIN " + unorderedSharedSql);
             Assert.assertFalse("spurious Ordered Gather for unordered shared GROUP BY:\n" + plan,
                     plan.contains("Ordered Gather"));
             TestUtils.assertContains(plan, "| Gather");
+            final StringSink expectedUnordered = new StringSink();
+            expectedUnordered.put("k\ts\ts2\n");
+            for (int k = 0; k < 20; k++) {
+                expectedUnordered.put(k).put('\t').put(sumByKey[k]).put('\t').put(sumByKey[k]).put('\n');
+            }
             TestUtils.assertEquals(
-                    sortedLines(rows(compiler, context, QueryEngine.LEGACY, unorderedSharedSql)),
-                    sortedLines(rows(compiler, context, QueryEngine.BATCH, unorderedSharedSql))
+                    sortedLines(expectedUnordered.toString()),
+                    sortedLines(rows(compiler, context, unorderedSharedSql))
             );
             // Also verify UNION ALL over unordered shared GROUP BY avoids Ordered Gather
             final String unionSharedSql = """
@@ -189,12 +288,18 @@ public class BatchDagAndPlanningTest extends AbstractCairoTest {
                     SELECT k, s FROM g
                     UNION ALL
                     SELECT k, s + 1 FROM g""";
-            final String unionPlan = rows(compiler, context, QueryEngine.BATCH, "EXPLAIN " + unionSharedSql);
+            final String unionPlan = rows(compiler, context, "EXPLAIN " + unionSharedSql);
             Assert.assertFalse("spurious Ordered Gather for union over unordered shared GROUP BY:\n" + unionPlan,
                     unionPlan.contains("Ordered Gather"));
+            final StringSink expectedUnion = new StringSink();
+            expectedUnion.put("k\ts\n");
+            for (int k = 0; k < 20; k++) {
+                expectedUnion.put(k).put('\t').put(sumByKey[k]).put('\n');
+                expectedUnion.put(k).put('\t').put(sumByKey[k] + 1).put('\n');
+            }
             TestUtils.assertEquals(
-                    sortedLines(rows(compiler, context, QueryEngine.LEGACY, unionSharedSql)),
-                    sortedLines(rows(compiler, context, QueryEngine.BATCH, unionSharedSql))
+                    sortedLines(expectedUnion.toString()),
+                    sortedLines(rows(compiler, context, unionSharedSql))
             );
         });
     }
@@ -218,7 +323,7 @@ public class BatchDagAndPlanningTest extends AbstractCairoTest {
                 }
             }
             final String query = expr + " ORDER BY k";
-            final String actual = rows(compiler, context, QueryEngine.BATCH, query);
+            final String actual = rows(compiler, context, query);
             TestUtils.assertEquals("k\tv\n1\t1\n", actual);
         });
     }
@@ -230,8 +335,8 @@ public class BatchDagAndPlanningTest extends AbstractCairoTest {
         });
     }
 
-    private static String rows(SqlCompiler compiler, SqlExecutionContext context, QueryEngine engine, String sql) throws SqlException {
-        context.setQueryEngine(engine);
+    private static String rows(SqlCompiler compiler, SqlExecutionContext context, String sql) throws SqlException {
+        context.setQueryEngine(QueryEngine.BATCH);
         final StringSink sink = new StringSink();
         try (
                 RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory();

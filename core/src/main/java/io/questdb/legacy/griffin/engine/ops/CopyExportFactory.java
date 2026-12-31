@@ -303,6 +303,9 @@ public class CopyExportFactory extends AbstractRecordCursorFactory {
                         bloomFilterFpp,
                         bindVariableSnapshot
                 );
+                task.setRowGroupMaxBytes(
+                        executionContext.getCairoEngine().getConfiguration().getPartitionEncoderParquetRowGroupMaxBytes()
+                );
                 task.setSelectFactory(selectFactory);
                 selectFactory = null;
                 createOp = null; // ownership transferred to queue task

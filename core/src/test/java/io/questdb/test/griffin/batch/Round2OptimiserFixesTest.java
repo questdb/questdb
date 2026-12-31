@@ -39,6 +39,10 @@ import org.junit.Assert;
 import org.junit.Test;
 
 import java.util.Arrays;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Map;
+import java.util.Set;
 
 /**
  * Deterministic regression tests for Round-2 optimiser, binder, and plan-verifier fixes.
@@ -63,16 +67,28 @@ public class Round2OptimiserFixesTest extends AbstractCairoTest {
                 execute("INSERT INTO t4 VALUES (0, 0, 2, 14, 4.5, 93.25m, NULL, 'e1', false, 1600000000000000::TIMESTAMP), (1, NULL, 2, 26, 1.0, 261.25m, 'y1', 'a1', false, 1600046800000000::TIMESTAMP), (2, 3, -1, 15, 9.0, 182.25m, 'y3', 'a1', true, 1600046800000000::TIMESTAMP), (3, 5, 2, 16, -2.0, NULL, 'y1', 'c2', true, 1600086400000000::TIMESTAMP), (4, 0, 2, NULL, 0.5, 263.25m, 'y1', 'e2', false, 1600151200000000::TIMESTAMP), (5, 5, -1, 27, 9.75, 174.25m, 'y4', 'e1', false, 1600216000000000::TIMESTAMP), (6, -2, 1, NULL, 1.5, 129.25m, 'y4', '', true, 1600216000000000::TIMESTAMP), (7, 2, NULL, -6, 3.5, 74.25m, 'y0', 'a2', true, 1600262800000000::TIMESTAMP), (8, 4, -1, 0, -3.75, 102.25m, 'y2', 'd0', true, 1600270000000000::TIMESTAMP), (9, 5, NULL, NULL, 5.5, 173.25m, NULL, 'e2', false, 1600280800000000::TIMESTAMP), (10, NULL, 0, NULL, NULL, 155.25m, 'y1', 'a1', false, 1600349200000000::TIMESTAMP), (11, 0, 2, NULL, 2.75, 128.25m, NULL, 'b0', true, 1600388800000000::TIMESTAMP), (12, 5, NULL, 9, -3.5, 4.25m, 'y1', 'b2', false, 1600403200000000::TIMESTAMP), (13, -2, -1, 20, NULL, NULL, 'y1', 'b1', true, 1600450000000000::TIMESTAMP), (14, NULL, 1, NULL, -3.0, 140.25m, 'y3', 'a1', false, 1600450000000000::TIMESTAMP), (15, NULL, 0, 7, 0.75, -13.25m, 'y3', 'c1', false, 1600450000000000::TIMESTAMP), (16, NULL, -1, -6, 1.75, 131.25m, 'y0', 'd2', false, 1600468000000000::TIMESTAMP), (17, 2, NULL, 4, -1.25, 242.25m, 'y4', NULL, false, 1600493200000000::TIMESTAMP), (18, -2, -1, 16, 8.75, 122.25m, 'y2', 'e1', true, 1600525600000000::TIMESTAMP), (19, -1, 1, 16, -1.25, NULL, 'y1', 'b0', true, 1600525600000000::TIMESTAMP), (20, NULL, 1, 23, 4.0, 325.25m, 'y3', 'd2', true, 1600529200000000::TIMESTAMP), (21, 2, 1, -6, 1.75, NULL, 'y1', 'e0', false, 1600529200000000::TIMESTAMP), (22, -1, 2, 5, -1.0, 349.25m, 'y2', '', false, 1600532800000000::TIMESTAMP), (23, -1, NULL, -1, 2.0, 133.25m, 'y2', '', true, 1600586800000000::TIMESTAMP), (24, NULL, 1, 21, NULL, -31.25m, NULL, 'a2', false, 1600626400000000::TIMESTAMP)");
                 execute("INSERT INTO t5 VALUES (0, 0, NULL, NULL, -3.75, -23.25m, 'y2', 'e1', false, 1600061200000000::TIMESTAMP), (1, -1, 2, 1, 8.25, 91.25m, 'y0', 'd0', false, 1600061200000000::TIMESTAMP), (2, 1, -1, 28, -1.5, 9.25m, 'y3', NULL, true, 1600061200000000::TIMESTAMP), (3, 5, NULL, 8, NULL, 271.25m, NULL, 'c0', false, 1600061200000000::TIMESTAMP), (4, -2, -1, NULL, NULL, 255.25m, 'y3', 'a2', true, 1600061200000000::TIMESTAMP), (5, NULL, NULL, 23, -3.25, -10.25m, 'y4', NULL, false, 1600086400000000::TIMESTAMP), (6, 4, NULL, 22, -0.75, 103.25m, 'y3', 'c1', false, 1600086400000000::TIMESTAMP), (7, NULL, 0, -7, 0.75, 65.25m, 'y1', 'b1', true, 1600129600000000::TIMESTAMP), (8, 5, 2, 18, 4.5, 91.25m, NULL, NULL, true, 1600162000000000::TIMESTAMP), (9, 3, 2, NULL, -4.25, -49.25m, 'y2', 'b0', true, 1600162000000000::TIMESTAMP), (10, 2, 1, 4, -3.75, 247.25m, 'y2', 'd0', false, 1600187200000000::TIMESTAMP), (11, 2, -1, -7, 0.75, 222.25m, 'y3', 'c2', false, 1600187200000000::TIMESTAMP), (12, 5, 2, 21, 6.5, 325.25m, 'y4', 'd1', true, 1600212400000000::TIMESTAMP), (13, 2, 0, 29, 7.0, 262.25m, 'y0', 'e1', true, 1600252000000000::TIMESTAMP), (14, 2, 0, 26, 4.0, 104.25m, 'y2', 'c2', false, 1600252000000000::TIMESTAMP), (15, 4, 0, 18, 0.75, 218.25m, 'y0', 'b2', true, 1600291600000000::TIMESTAMP), (16, 4, 1, 9, NULL, 91.25m, 'y4', NULL, true, 1600313200000000::TIMESTAMP), (17, NULL, 2, 5, 5.0, 161.25m, 'y2', NULL, true, 1600381600000000::TIMESTAMP), (18, -2, 1, 1, 6.0, NULL, NULL, '', true, 1600442800000000::TIMESTAMP), (19, -1, -1, 23, -1.5, 276.25m, 'y3', NULL, true, 1600457200000000::TIMESTAMP), (20, 4, -1, -9, 0.25, 25.25m, 'y2', '', true, 1600475200000000::TIMESTAMP), (21, 4, NULL, NULL, 9.0, 0.25m, 'y4', NULL, false, 1600475200000000::TIMESTAMP), (22, NULL, 0, 19, NULL, 68.25m, 'y0', 'b2', false, 1600543600000000::TIMESTAMP), (23, -2, 0, 27, 9.0, -2.25m, 'y3', 'b2', true, 1600601200000000::TIMESTAMP), (24, NULL, 1, -1, -1.75, 136.25m, 'y3', 'c0', true, 1600619200000000::TIMESTAMP), (25, -1, 0, -1, 8.0, 6.25m, 'y1', 'e1', true, 1600619200000000::TIMESTAMP), (26, 2, 2, 27, 6.5, NULL, 'y0', 'a2', true, 1600658800000000::TIMESTAMP), (27, 4, -1, -1, 5.0, NULL, 'y1', 'd0', false, 1600666000000000::TIMESTAMP), (28, -2, 2, 2, 7.0, 84.25m, NULL, 'b1', true, 1600694800000000::TIMESTAMP), (29, -2, NULL, -6, 0.75, 42.25m, NULL, 'd0', true, 1600694800000000::TIMESTAMP), (30, 5, 0, 22, -0.5, -29.25m, 'y1', 'b2', true, 1600712800000000::TIMESTAMP), (31, 1, 1, 23, NULL, 16.25m, NULL, 'e1', false, 1600745200000000::TIMESTAMP), (32, 4, -1, 25, NULL, -23.25m, 'y4', 'a0', false, 1600745200000000::TIMESTAMP), (33, 4, 2, 14, 0.25, 347.25m, 'y1', 'e1', true, 1600745200000000::TIMESTAMP), (34, 0, 0, 24, -3.0, 33.25m, NULL, 'b1', false, 1600802800000000::TIMESTAMP), (35, NULL, 1, -3, 5.25, 137.25m, 'y0', 'e1', false, 1600806400000000::TIMESTAMP), (36, 5, 0, 14, 1.25, 193.25m, 'y4', NULL, true, 1600867600000000::TIMESTAMP), (37, -2, 0, NULL, NULL, 60.25m, 'y1', 'c0', true, 1600910800000000::TIMESTAMP), (38, 0, NULL, 6, -3.25, 136.25m, 'y3', 'c0', false, 1600925200000000::TIMESTAMP), (39, 4, 1, NULL, 6.25, 24.25m, 'y1', 'a0', false, 1600925200000000::TIMESTAMP)");
 
-                final String[] queries = {
-                        "SELECT x0.e c2, x0.e c3, (x0.id - x0.a) c4 FROM t5 x0 WHERE (x0.e >= (SELECT min(z1.e) v FROM t3 z1 WHERE (x0.ts = z1.ts) AND (x0.b < z1.id) AND (z1.y IS NOT NULL)))",
-                        "WITH w0 AS (SELECT x5.y, max((4)) g20 FROM (t3) x5) SELECT c31 FROM (SELECT CASE WHEN (x21.g20 < 7) THEN x21.g20 END c31 FROM w0 x21 WHERE (4.25 < (SELECT sum(3.25) FROM (w0 CROSS JOIN t5))))",
-                        "WITH w0 AS (SELECT x0.ts k1, sum(x0.c) g2 FROM t4 x0) SELECT c21 FROM (SELECT x18.c16 c21 FROM (SELECT 43.25m c16, 0.25m c17 FROM (w0 x4 FULL JOIN w0 x5 ON (x4.g2 = x5.g2))) x18 RIGHT JOIN w0 x19 ON (CASE WHEN (x18.c17 > x18.c16) THEN x19.k1 END = '2020-09-25T02:00:00.000000Z'))"
+                // Q0: no t5.ts matches any t3.ts, so correlated min(z1.e) is NULL for every row;
+                // in QuestDB NULL >= NULL is true, matching the 3 rows of t5 where e IS NULL (id=18,a=-2 -> 20; id=26,a=2 -> 24; id=27,a=4 -> 23).
+                // Q1: w0 has 5 distinct t3.y groups (including NULL), each with g20 = 4; sum(3.25) over 5 * 40 rows = 650 > 4.25 -> 5 rows of 4.
+                // Q2: w0 has 19 distinct t4.ts groups; 0.25m > 43.25m is always false, so RIGHT JOIN yields 19 NULL-extended rows (empty DECIMAL).
+                final String[][] cases = {
+                        {
+                                "SELECT x0.e c2, x0.e c3, (x0.id - x0.a) c4 FROM t5 x0 WHERE (x0.e >= (SELECT min(z1.e) v FROM t3 z1 WHERE (x0.ts = z1.ts) AND (x0.b < z1.id) AND (z1.y IS NOT NULL)))",
+                                "c2\tc3\tc4\n\t\t20\n\t\t23\n\t\t24\n"
+                        },
+                        {
+                                "WITH w0 AS (SELECT x5.y, max((4)) g20 FROM (t3) x5) SELECT c31 FROM (SELECT CASE WHEN (x21.g20 < 7) THEN x21.g20 END c31 FROM w0 x21 WHERE (4.25 < (SELECT sum(3.25) FROM (w0 CROSS JOIN t5))))",
+                                "c31\n4\n4\n4\n4\n4\n"
+                        },
+                        {
+                                "WITH w0 AS (SELECT x0.ts k1, sum(x0.c) g2 FROM t4 x0) SELECT c21 FROM (SELECT x18.c16 c21 FROM (SELECT 43.25m c16, 0.25m c17 FROM (w0 x4 FULL JOIN w0 x5 ON (x4.g2 = x5.g2))) x18 RIGHT JOIN w0 x19 ON (CASE WHEN (x18.c17 > x18.c16) THEN x19.k1 END = '2020-09-25T02:00:00.000000Z'))",
+                                "c21\n" + "\n".repeat(19)
+                        }
                 };
 
-                for (int i = 0; i < queries.length; i++) {
-                    final String legacy = runSql(QueryEngine.LEGACY, queries[i]);
-                    final String batch = runSql(QueryEngine.BATCH, queries[i]);
-                    TestUtils.assertEquals("query #" + i, sortLines(legacy), sortLines(batch));
+                for (int i = 0; i < cases.length; i++) {
+                    final String batch = runSql(QueryEngine.BATCH, cases[i][0]);
+                    TestUtils.assertEquals("query #" + i, sortLines(cases[i][1]), sortLines(batch));
                 }
             });
         } finally {
@@ -87,37 +103,67 @@ public class Round2OptimiserFixesTest extends AbstractCairoTest {
         try {
             assertMemoryLeak(() -> {
                 execute("CREATE TABLE t AS (SELECT x::INT a, (x % 3)::INT k, (x % 2)::INT g, x::DOUBLE p FROM long_sequence(30))");
-                final String[] queries = {
-                        "SELECT k, sum(a) s, rank() OVER (ORDER BY sum(a)) r FROM t GROUP BY k ORDER BY k",
-                        "SELECT k, sum(a) * 100.0 / sum(sum(a)) OVER () r FROM t GROUP BY k ORDER BY k",
-                        "SELECT g, k, sum(a) s, avg(sum(a)) OVER (PARTITION BY g) avg_s, rank() OVER (PARTITION BY g ORDER BY sum(a) DESC) r FROM t GROUP BY g, k ORDER BY g, k",
-                        "SELECT k, sum(a) s, rank() OVER (ORDER BY s DESC) r FROM t GROUP BY k HAVING sum(a) > 100 ORDER BY k",
-                        "SELECT g, k, grouping(g) + grouping(k) lochierarchy, sum(a) s, rank() OVER (PARTITION BY grouping(g) + grouping(k), CASE WHEN grouping(k) = 0 THEN g END ORDER BY sum(a) DESC) r FROM t GROUP BY ROLLUP(g, k) ORDER BY lochierarchy DESC, CASE WHEN grouping(g) + grouping(k) = 0 THEN g END, r, k"
+                // Independent arithmetic over x = 1..30:
+                // k=0: 165, k=1: 145, k=2: 155, total = 465.
+                // (g, k): (0,0)=90, (0,1)=80, (0,2)=70 (g=0 sum=240, avg=80.0);
+                //         (1,0)=75, (1,1)=65, (1,2)=85 (g=1 sum=225, avg=75.0).
+                final String[][] cases = {
+                        {
+                                "SELECT k, sum(a) s, rank() OVER (ORDER BY sum(a)) r FROM t GROUP BY k ORDER BY k",
+                                """
+                                        k\ts\tr
+                                        0\t165\t3
+                                        1\t145\t1
+                                        2\t155\t2
+                                        """
+                        },
+                        {
+                                "SELECT k, sum(a) * 100.0 / sum(sum(a)) OVER () r FROM t GROUP BY k ORDER BY k",
+                                "k\tr\n"
+                                        + "0\t" + (165 * 100.0 / 465) + "\n"
+                                        + "1\t" + (145 * 100.0 / 465) + "\n"
+                                        + "2\t" + (155 * 100.0 / 465) + "\n"
+                        },
+                        {
+                                "SELECT g, k, sum(a) s, avg(sum(a)) OVER (PARTITION BY g) avg_s, rank() OVER (PARTITION BY g ORDER BY sum(a) DESC) r FROM t GROUP BY g, k ORDER BY g, k",
+                                """
+                                        g\tk\ts\tavg_s\tr
+                                        0\t0\t90\t80.0\t1
+                                        0\t1\t80\t80.0\t2
+                                        0\t2\t70\t80.0\t3
+                                        1\t0\t75\t75.0\t2
+                                        1\t1\t65\t75.0\t3
+                                        1\t2\t85\t75.0\t1
+                                        """
+                        },
+                        {
+                                "SELECT k, sum(a) s, rank() OVER (ORDER BY s DESC) r FROM t GROUP BY k HAVING sum(a) > 100 ORDER BY k",
+                                """
+                                        k\ts\tr
+                                        0\t165\t1
+                                        1\t145\t3
+                                        2\t155\t2
+                                        """
+                        },
+                        {
+                                "SELECT g, k, grouping(g) + grouping(k) lochierarchy, sum(a) s, rank() OVER (PARTITION BY grouping(g) + grouping(k), CASE WHEN grouping(k) = 0 THEN g END ORDER BY sum(a) DESC) r FROM t GROUP BY ROLLUP(g, k) ORDER BY lochierarchy DESC, CASE WHEN grouping(g) + grouping(k) = 0 THEN g END, r, k",
+                                """
+                                        g\tk\tlochierarchy\ts\tr
+                                        null\tnull\t2\t465\t1
+                                        0\tnull\t1\t240\t1
+                                        1\tnull\t1\t225\t2
+                                        0\t0\t0\t90\t1
+                                        0\t1\t0\t80\t2
+                                        0\t2\t0\t70\t3
+                                        1\t2\t0\t85\t1
+                                        1\t0\t0\t75\t2
+                                        1\t1\t0\t65\t3
+                                        """
+                        }
                 };
-                for (int i = 0; i < queries.length; i++) {
-                    final String legacy = runSql(QueryEngine.LEGACY, queries[i]);
-                    final String batch = runSql(QueryEngine.BATCH, queries[i]);
-                    TestUtils.assertEquals("window-over-agg #" + i, legacy, batch);
+                for (int i = 0; i < cases.length; i++) {
+                    TestUtils.assertEquals("window-over-agg #" + i, cases[i][1], runSql(QueryEngine.BATCH, cases[i][0]));
                 }
-                // Verify exact values for the first two queries from independent arithmetic:
-                // k=0: 3+6+...+30 = 165 (rank 3); k=1: 1+4+...+28 = 145 (rank 1); k=2: 2+5+...+29 = 155 (rank 2)
-                TestUtils.assertEquals(
-                        """
-                                k\ts\tr
-                                0\t165\t3
-                                1\t145\t1
-                                2\t155\t2
-                                """,
-                        runSql(QueryEngine.BATCH, queries[0])
-                );
-                // Total sum = 465; 165*100/465, 145*100/465, 155*100/465
-                TestUtils.assertEquals(
-                        "k\tr\n"
-                                + "0\t" + (165 * 100.0 / 465) + "\n"
-                                + "1\t" + (145 * 100.0 / 465) + "\n"
-                                + "2\t" + (155 * 100.0 / 465) + "\n",
-                        runSql(QueryEngine.BATCH, queries[1])
-                );
             });
         } finally {
             ParanoiaState.PLAN_PARANOIA_MODE = prevParanoia;
@@ -215,24 +261,75 @@ public class Round2OptimiserFixesTest extends AbstractCairoTest {
                 execute("CREATE TABLE w AS (SELECT ('s' || (x % 4))::SYMBOL s, (x * 10)::DOUBLE p, timestamp_sequence('2024-01-01', 60_000_000) ts FROM long_sequence(20)) TIMESTAMP(ts) PARTITION BY DAY");
 
                 // Exact failing forms from Round-2 H1 + hint & differing readers (columns, ORDER BY, LIMIT, WHERE, twap)
-                final String[] parityQueries = {
-                        "WITH c AS MATERIALIZED (SELECT ts, a FROM t LIMIT 10) SELECT * FROM c UNION ALL SELECT * FROM c",
-                        "WITH c AS MATERIALIZED (SELECT ts, a FROM t ORDER BY ts, a) SELECT * FROM (SELECT * FROM c LIMIT -5) UNION ALL SELECT * FROM c",
-                        "WITH c AS MATERIALIZED (SELECT * FROM t ORDER BY a, ts) SELECT count() FROM (SELECT * FROM c LIMIT 3) y JOIN c x ON x.ts = y.ts",
-                        "WITH c AS MATERIALIZED (SELECT s, sum(p) t, sum(p) / count() q FROM w GROUP BY s) SELECT s, q FROM (SELECT * FROM c ORDER BY t DESC LIMIT 2) UNION ALL SELECT s, q FROM c",
-                        "WITH c AS (SELECT ts, a, b FROM t) SELECT /*+ materialize(c) */ a FROM (SELECT a FROM c WHERE b = 0 ORDER BY a DESC LIMIT 3) UNION ALL SELECT b FROM c WHERE a <= 4",
-                        "WITH c AS MATERIALIZED (SELECT ts, p FROM w) SELECT twap(p, ts) tw FROM c UNION ALL SELECT twap(p, ts) tw FROM c",
+                final StringBuilder cte0 = new StringBuilder("ts\ta\n");
+                for (int pass = 0; pass < 2; pass++) {
+                    for (int x = 1; x <= 10; x++) {
+                        cte0.append(String.format("2024-01-01T00:%02d:00.000000Z\t%d\n", x - 1, x));
+                    }
+                }
+                final StringBuilder cte1 = new StringBuilder("ts\ta\n");
+                for (int x = 36; x <= 40; x++) {
+                    cte1.append(String.format("2024-01-01T00:%02d:00.000000Z\t%d\n", x - 1, x));
+                }
+                for (int x = 1; x <= 40; x++) {
+                    cte1.append(String.format("2024-01-01T00:%02d:00.000000Z\t%d\n", x - 1, x));
+                }
+                final StringBuilder cte8 = new StringBuilder("ts\ta\n");
+                for (int x = 1; x <= 5; x++) {
+                    cte8.append(String.format("2024-01-01T00:%02d:00.000000Z\t%d\n", x - 1, x));
+                }
+                for (int pass = 0; pass < 2; pass++) {
+                    for (int x = 1; x <= 3; x++) {
+                        cte8.append(String.format("2024-01-01T00:%02d:00.000000Z\t%d\n", x - 1, x));
+                    }
+                }
+                final String[][] cteCases = {
+                        {
+                                "WITH c AS MATERIALIZED (SELECT ts, a FROM t LIMIT 10) SELECT * FROM c UNION ALL SELECT * FROM c",
+                                cte0.toString()
+                        },
+                        {
+                                "WITH c AS MATERIALIZED (SELECT ts, a FROM t ORDER BY ts, a) SELECT * FROM (SELECT * FROM c LIMIT -5) UNION ALL SELECT * FROM c",
+                                cte1.toString()
+                        },
+                        {
+                                "WITH c AS MATERIALIZED (SELECT * FROM t ORDER BY a, ts) SELECT count() FROM (SELECT * FROM c LIMIT 3) y JOIN c x ON x.ts = y.ts",
+                                "count\n3\n"
+                        },
+                        {
+                                // s0: 600/5=120, s3: 550/5=110, s2: 500/5=100, s1: 450/5=90 -> top 2 are s0, s3
+                                "WITH c AS MATERIALIZED (SELECT s, sum(p) t, sum(p) / count() q FROM w GROUP BY s) SELECT s, q FROM (SELECT * FROM c ORDER BY t DESC LIMIT 2) UNION ALL SELECT s, q FROM c",
+                                "s\tq\ns0\t120.0\ns0\t120.0\ns1\t90.0\ns2\t100.0\ns3\t110.0\ns3\t110.0\n"
+                        },
+                        {
+                                // b=0 top 3 DESC: 40, 36, 32; a<=4 -> b in {1, 2, 3, 0}
+                                "WITH c AS (SELECT ts, a, b FROM t) SELECT /*+ materialize(c) */ a FROM (SELECT a FROM c WHERE b = 0 ORDER BY a DESC LIMIT 3) UNION ALL SELECT b FROM c WHERE a <= 4",
+                                "a\n0\n1\n2\n3\n32\n36\n40\n"
+                        },
+                        {
+                                // 20 observations 1m apart, p = 10..200: sum_{i=1..19}(10*i)/19 = 100.0
+                                "WITH c AS MATERIALIZED (SELECT ts, p FROM w) SELECT twap(p, ts) tw FROM c UNION ALL SELECT twap(p, ts) tw FROM c",
+                                "tw\n100.0\n100.0\n"
+                        },
                         // L3: AS NOT MATERIALIZED respected even when body ends in HAVING, ORDER BY, LIMIT, DISTINCT
-                        "WITH c AS NOT MATERIALIZED (SELECT s, sum(p) sp FROM w GROUP BY s HAVING sum(p) > 0) SELECT * FROM c UNION ALL SELECT * FROM c",
-                        "WITH c AS NOT MATERIALIZED (SELECT DISTINCT s FROM w ORDER BY s LIMIT 3) SELECT * FROM c UNION ALL SELECT * FROM c",
+                        {
+                                "WITH c AS NOT MATERIALIZED (SELECT s, sum(p) sp FROM w GROUP BY s HAVING sum(p) > 0) SELECT * FROM c UNION ALL SELECT * FROM c",
+                                "s\tsp\ns0\t600.0\ns0\t600.0\ns1\t450.0\ns1\t450.0\ns2\t500.0\ns2\t500.0\ns3\t550.0\ns3\t550.0\n"
+                        },
+                        {
+                                "WITH c AS NOT MATERIALIZED (SELECT DISTINCT s FROM w ORDER BY s LIMIT 3) SELECT * FROM c UNION ALL SELECT * FROM c",
+                                "s\ns0\ns0\ns1\ns1\ns2\ns2\n"
+                        },
                         // L4: outer materialize(a) preserves inner materialize(b)
-                        "WITH a AS (SELECT ts, a FROM t LIMIT 5), b AS (SELECT ts, a FROM t LIMIT 3) SELECT /*+ materialize(a) */ * FROM a UNION ALL SELECT /*+ materialize(b) */ * FROM b UNION ALL SELECT * FROM b"
+                        {
+                                "WITH a AS (SELECT ts, a FROM t LIMIT 5), b AS (SELECT ts, a FROM t LIMIT 3) SELECT /*+ materialize(a) */ * FROM a UNION ALL SELECT /*+ materialize(b) */ * FROM b UNION ALL SELECT * FROM b",
+                                cte8.toString()
+                        }
                 };
 
-                for (int i = 0; i < parityQueries.length; i++) {
-                    final String legacy = runSql(QueryEngine.LEGACY, parityQueries[i]);
-                    final String batch = runSql(QueryEngine.BATCH, parityQueries[i]);
-                    TestUtils.assertEquals("H1/L3/L4 query #" + i, sortLines(legacy), sortLines(batch));
+                for (int i = 0; i < cteCases.length; i++) {
+                    final String batch = runSql(QueryEngine.BATCH, cteCases[i][0]);
+                    TestUtils.assertEquals("H1/L3/L4 query #" + i, sortLines(cteCases[i][1]), sortLines(batch));
                 }
 
                 // Exact row counts for the two ISSUES.md queries (10+10=20 rows, 5+40=45 rows)
@@ -310,7 +407,14 @@ public class Round2OptimiserFixesTest extends AbstractCairoTest {
                 TestUtils.assertEquals(expectedNegLimit, runSql(QueryEngine.BATCH, negLimitSql));
 
                 final String havSql = "SELECT ts, round(haversine_dist_deg(lat, lon, ts), 4) d FROM a SAMPLE BY 1h ORDER BY ts DESC";
-                TestUtils.assertEquals(runSql(QueryEngine.LEGACY, havSql), runSql(QueryEngine.BATCH, havSql));
+                final String expectedHav = """
+                        ts\td
+                        2024-01-01T03:00:00.000000Z\t222.3929
+                        2024-01-01T02:00:00.000000Z\t536.8721
+                        2024-01-01T01:00:00.000000Z\t222.376
+                        2024-01-01T00:00:00.000000Z\t222.3929
+                        """;
+                TestUtils.assertEquals(expectedHav, runSql(QueryEngine.BATCH, havSql));
             });
         } finally {
             ParanoiaState.PLAN_PARANOIA_MODE = prevParanoia;
@@ -333,26 +437,29 @@ public class Round2OptimiserFixesTest extends AbstractCairoTest {
                 execute("INSERT INTO small VALUES ('k1'), ('k2')");
 
                 // H2: indexed SYMBOL behind subquery/view/join stays on index scan (not Hash Semi Join)
+                // ix: x in 1..200 with x % 50 in {1, 2} -> {1, 2, 51, 52, 101, 102, 151, 152}, sum = 612
                 final String behindSubquery = "SELECT sum(v) s FROM (SELECT * FROM ix) WHERE s IN (SELECT s FROM small)";
                 final String behindSubPlan = explainSql(QueryEngine.BATCH, behindSubquery);
                 TestUtils.assertContains(behindSubPlan, "Index");
                 Assert.assertFalse("expected index scan, not Hash Semi Join:\n" + behindSubPlan, behindSubPlan.contains("Hash Semi Join"));
-                TestUtils.assertEquals(runSql(QueryEngine.LEGACY, behindSubquery), runSql(QueryEngine.BATCH, behindSubquery));
+                TestUtils.assertEquals("s\n612\n", runSql(QueryEngine.BATCH, behindSubquery));
 
+                // ix ASOF JOIN q: x <= 100 matches q.r = 10*x; x > 100 matches last q.r = 1000 -> 612 + 10*(1+2+51+52) + 4*1000 = 5672
                 final String behindJoin = "SELECT sum(ix.v + q.r) s FROM ix ASOF JOIN q WHERE ix.s IN (SELECT s FROM small)";
                 final String behindJoinPlan = explainSql(QueryEngine.BATCH, behindJoin);
                 TestUtils.assertContains(behindJoinPlan, "Index");
-                TestUtils.assertEquals(runSql(QueryEngine.LEGACY, behindJoin), runSql(QueryEngine.BATCH, behindJoin));
+                TestUtils.assertEquals("s\n5672\n", runSql(QueryEngine.BATCH, behindJoin));
 
                 // H2: non-indexed SYMBOL semi-join over ASOF/LT/LEFT pushes semi-join below outer/temporal join
+                // a: x in 1..100 with x % 20 in {1, 2} -> 10 rows summing to 415; a.v + q.r = 11*x -> 4565
                 final String asofSemi = "SELECT sum(a.v + q.r) s FROM a ASOF JOIN q WHERE a.s IN (SELECT s FROM small)";
                 final String asofPlan = explainSql(QueryEngine.BATCH, asofSemi);
                 Assert.assertTrue("expected Hash Semi Join below ASOF Join:\n" + asofPlan,
                         asofPlan.indexOf("AsOf Join") < asofPlan.indexOf("Hash Semi Join"));
-                TestUtils.assertEquals(runSql(QueryEngine.LEGACY, asofSemi), runSql(QueryEngine.BATCH, asofSemi));
+                TestUtils.assertEquals("s\n4565\n", runSql(QueryEngine.BATCH, asofSemi));
 
                 final String leftSemi = "SELECT count() c FROM a LEFT JOIN q ON a.v = q.r WHERE a.s IN (SELECT s FROM small)";
-                TestUtils.assertEquals(runSql(QueryEngine.LEGACY, leftSemi), runSql(QueryEngine.BATCH, leftSemi));
+                TestUtils.assertEquals("c\n10\n", runSql(QueryEngine.BATCH, leftSemi));
 
                 // M5: duplicate SYMBOL IN subquery deduplicates to a single Hash Semi Join
                 final String dupSemi = "SELECT sum(v) s FROM a WHERE s IN (SELECT s FROM small) AND s IN (SELECT s FROM small)";
@@ -360,7 +467,7 @@ public class Round2OptimiserFixesTest extends AbstractCairoTest {
                 final int firstIdx = dupPlan.indexOf("Hash Semi Join");
                 Assert.assertTrue("expected Hash Semi Join:\n" + dupPlan, firstIdx >= 0);
                 Assert.assertEquals("expected single Hash Semi Join:\n" + dupPlan, -1, dupPlan.indexOf("Hash Semi Join", firstIdx + 1));
-                TestUtils.assertEquals(runSql(QueryEngine.LEGACY, dupSemi), runSql(QueryEngine.BATCH, dupSemi));
+                TestUtils.assertEquals("s\n415\n", runSql(QueryEngine.BATCH, dupSemi));
             });
         } finally {
             ParanoiaState.PLAN_PARANOIA_MODE = prevParanoia;
@@ -430,16 +537,16 @@ public class Round2OptimiserFixesTest extends AbstractCairoTest {
                     sqlExecutionContext.setQueryEngine(prev);
                 }
 
-                // M1: twap, sparkline, first, last preserve time order (top 4 by p DESC are 15, 11, 8, 4 -> in ts order: 11, 4, 15, 8)
-                final String[] queries = {
-                        "SELECT twap(p, ts) tw FROM (SELECT ts, p, row_number() OVER (ORDER BY p DESC) rn FROM t) WHERE rn <= 4",
-                        "SELECT sparkline(p) sp FROM (SELECT ts, p, row_number() OVER (ORDER BY p DESC) rn FROM t) WHERE rn <= 4",
-                        "SELECT first(p) f, last(p) l FROM (SELECT ts, p, row_number() OVER (ORDER BY p DESC) rn FROM t) WHERE rn <= 4"
+                // M1: twap, sparkline, first, last preserve time order (top 4 by p DESC are 15, 11, 8, 4 -> in ts order: (0m,11), (1m,4), (2m,15), (4m,8))
+                // twap = (11*1 + 4*1 + 15*2) / 4 = 11.25; sparkline bins [4, 0, 7, 2] -> ▅▁█▃
+                final String[][] m1Cases = {
+                        {"SELECT twap(p, ts) tw FROM (SELECT ts, p, row_number() OVER (ORDER BY p DESC) rn FROM t) WHERE rn <= 4", "tw\n11.25\n"},
+                        {"SELECT sparkline(p) sp FROM (SELECT ts, p, row_number() OVER (ORDER BY p DESC) rn FROM t) WHERE rn <= 4", "sp\n▅▁█▃\n"},
+                        {"SELECT first(p) f, last(p) l FROM (SELECT ts, p, row_number() OVER (ORDER BY p DESC) rn FROM t) WHERE rn <= 4", "f\tl\n11.0\t8.0\n"}
                 };
-                for (int i = 0; i < queries.length; i++) {
-                    TestUtils.assertEquals("M1 query #" + i, runSql(QueryEngine.LEGACY, queries[i]), runSql(QueryEngine.BATCH, queries[i]));
+                for (int i = 0; i < m1Cases.length; i++) {
+                    TestUtils.assertEquals("M1 query #" + i, m1Cases[i][1], runSql(QueryEngine.BATCH, m1Cases[i][0]));
                 }
-                TestUtils.assertEquals("f\tl\n11.0\t8.0\n", runSql(QueryEngine.BATCH, queries[2]));
             });
         } finally {
             ParanoiaState.PLAN_PARANOIA_MODE = prevParanoia;
@@ -541,11 +648,11 @@ public class Round2OptimiserFixesTest extends AbstractCairoTest {
                 final int firstInterval = fromDerivedPlan.indexOf("Interval Scan");
                 Assert.assertTrue("expected two Interval Scans:\n" + fromDerivedPlan,
                         firstInterval >= 0 && fromDerivedPlan.indexOf("Interval Scan", firstInterval + 1) > firstInterval);
-                TestUtils.assertEquals(runSql(QueryEngine.LEGACY, fromDerived), runSql(QueryEngine.BATCH, fromDerived));
+                TestUtils.assertEquals("a\n46\n47\n48\n", runSql(QueryEngine.BATCH, fromDerived));
 
                 // M6: LEFT JOIN preserves outer NULL semantics when pushing range onto slave
                 final String leftRange = "SELECT t.a, u.a ua FROM t LEFT JOIN u ON t.a = u.a WHERE t.a > 45 ORDER BY t.a";
-                TestUtils.assertEquals(runSql(QueryEngine.LEGACY, leftRange), runSql(QueryEngine.BATCH, leftRange));
+                TestUtils.assertEquals("a\tua\n46\t46\n47\t47\n48\t48\n", runSql(QueryEngine.BATCH, leftRange));
 
                 // L0: duplicate range on both sides of a join does not duplicate the filter on t
                 final String dupRange = "SELECT t.a FROM t JOIN u ON t.a = u.a WHERE t.a > 45 AND u.a > 45 ORDER BY t.a";
@@ -624,11 +731,11 @@ public class Round2OptimiserFixesTest extends AbstractCairoTest {
                 final String sortBelowGroupPlan = explainSql(QueryEngine.BATCH, sortBelowGroup);
                 Assert.assertEquals("expected only final Sort:\n" + sortBelowGroupPlan,
                         sortBelowGroupPlan.indexOf("Sort"), sortBelowGroupPlan.lastIndexOf("Sort"));
-                TestUtils.assertEquals(runSql(QueryEngine.LEGACY, sortBelowGroup), runSql(QueryEngine.BATCH, sortBelowGroup));
+                TestUtils.assertEquals("a\tc\nnull\t1\n5\t1\n10\t1\n15\t1\n", runSql(QueryEngine.BATCH, sortBelowGroup));
 
                 final String sortBelowJoinCount = "SELECT count() c FROM (SELECT id FROM d ORDER BY id DESC) x JOIN u ON x.id = u.k";
                 Assert.assertFalse(explainSql(QueryEngine.BATCH, sortBelowJoinCount).contains("Sort"));
-                TestUtils.assertEquals(runSql(QueryEngine.LEGACY, sortBelowJoinCount), runSql(QueryEngine.BATCH, sortBelowJoinCount));
+                TestUtils.assertEquals("c\n3\n", runSql(QueryEngine.BATCH, sortBelowJoinCount));
 
                 final String sortInSemi = "SELECT id FROM d WHERE id IN (SELECT k FROM u ORDER BY y DESC) ORDER BY id";
                 final String sortInSemiPlan = explainSql(QueryEngine.BATCH, sortInSemi);
@@ -651,11 +758,11 @@ public class Round2OptimiserFixesTest extends AbstractCairoTest {
                 // section 4: ts < X OR ts > Y and ts BETWEEN A AND B OR ts > C use Interval Scan
                 final String tsDisjunction = "SELECT count() c FROM ts_t WHERE ts < '2024-01-01T03:00:00.000000Z' OR ts > '2024-01-02T20:00:00.000000Z'";
                 TestUtils.assertContains(explainSql(QueryEngine.BATCH, tsDisjunction), "Interval Scan");
-                TestUtils.assertEquals(runSql(QueryEngine.LEGACY, tsDisjunction), runSql(QueryEngine.BATCH, tsDisjunction));
+                TestUtils.assertEquals("c\n6\n", runSql(QueryEngine.BATCH, tsDisjunction));
 
                 final String tsBetweenOr = "SELECT count() c FROM ts_t WHERE ts BETWEEN '2024-01-01T01:00:00.000000Z' AND '2024-01-01T03:00:00.000000Z' OR ts > '2024-01-02T21:00:00.000000Z'";
                 TestUtils.assertContains(explainSql(QueryEngine.BATCH, tsBetweenOr), "Interval Scan");
-                TestUtils.assertEquals(runSql(QueryEngine.LEGACY, tsBetweenOr), runSql(QueryEngine.BATCH, tsBetweenOr));
+                TestUtils.assertEquals("c\n5\n", runSql(QueryEngine.BATCH, tsBetweenOr));
             });
         } finally {
             ParanoiaState.PLAN_PARANOIA_MODE = prevParanoia;
@@ -760,11 +867,15 @@ public class Round2OptimiserFixesTest extends AbstractCairoTest {
                 assertSqlError(QueryEngine.BATCH, "SELECT rank() OVER w1 FROM t GROUP BY k WINDOW w1 AS (w2), w2 AS (w1)", "window 'w2' is not defined");
 
                 // #3/#4: Chained named-window inheritance over aggregate (OVER w2 where w2 inherits w1)
+                final String expectedPartitionedWin = """
+                        g\tk\ts\tr
+                        0\t0\t15\t2
+                        0\t1\t20\t1
+                        1\t0\t30\t2
+                        1\t1\t40\t1
+                        """;
                 final String chainedWinOverAgg = "SELECT g, k, sum(a) s, rank() OVER w2 r FROM t GROUP BY g, k WINDOW w1 AS (PARTITION BY g), w2 AS (w1 ORDER BY sum(a) DESC) ORDER BY g, k";
-                TestUtils.assertEquals(
-                        runSql(QueryEngine.LEGACY, chainedWinOverAgg),
-                        runSql(QueryEngine.BATCH, chainedWinOverAgg)
-                );
+                TestUtils.assertEquals(expectedPartitionedWin, runSql(QueryEngine.BATCH, chainedWinOverAgg));
 
                 // #4: Window-over-aggregate using named window OVER w and derived table without outer ORDER BY
                 final String namedWinOverAgg = "SELECT k, sum(a) s, rank() OVER w r FROM t GROUP BY k WINDOW w AS (ORDER BY sum(a) DESC) ORDER BY k";
@@ -774,10 +885,7 @@ public class Round2OptimiserFixesTest extends AbstractCairoTest {
                 TestUtils.assertEquals(expectedNamedWin, runSql(QueryEngine.BATCH, namedWinOverAgg));
 
                 final String baseNamedWinOverAgg = "SELECT g, k, sum(a) s, rank() OVER (w ORDER BY sum(a) DESC) r FROM t GROUP BY g, k WINDOW w AS (PARTITION BY g) ORDER BY g, k";
-                TestUtils.assertEquals(
-                        runSql(QueryEngine.LEGACY, baseNamedWinOverAgg),
-                        runSql(QueryEngine.BATCH, baseNamedWinOverAgg)
-                );
+                TestUtils.assertEquals(expectedPartitionedWin, runSql(QueryEngine.BATCH, baseNamedWinOverAgg));
 
                 final String derivedNamedWin = "SELECT * FROM (SELECT k, sum(a) s, rank() OVER w r FROM t GROUP BY k WINDOW w AS (ORDER BY sum(a) DESC)) ORDER BY k";
                 TestUtils.assertEquals(expectedNamedWin, runSql(QueryEngine.LEGACY, derivedNamedWin));
@@ -889,14 +997,16 @@ public class Round2OptimiserFixesTest extends AbstractCairoTest {
                     sqlExecutionContext.setQueryEngine(prevEngine);
                 }
                 TestUtils.assertEquals(
-                        runSql(QueryEngine.LEGACY, distinctSampleBy),
+                        """
+                                ts\tc
+                                2024-01-01T00:00:00.000000Z\t1
+                                2024-01-02T00:00:00.000000Z\t2
+                                """,
                         runSql(QueryEngine.BATCH, distinctSampleBy)
                 );
+                // Sorted raw_ts: (1, 0h), (1, 2h), (3, 24h), (2, 25h) -> (1*2 + 1*22 + 3*1) / 25 = 27 / 25 = 1.08
                 final String twapOrdered = "SELECT twap(a::DOUBLE, ts) tw FROM (SELECT a, ts FROM raw_ts ORDER BY ts) TIMESTAMP(ts)";
-                TestUtils.assertEquals(
-                        runSql(QueryEngine.LEGACY, twapOrdered),
-                        runSql(QueryEngine.BATCH, twapOrdered)
-                );
+                TestUtils.assertEquals("tw\n1.08\n", runSql(QueryEngine.BATCH, twapOrdered));
 
                 // #9: Materialized CTE whose first consumer is pruned away reattaches surviving read as root cleanly
                 final String rootSurvivingCte = "WITH c AS MATERIALIZED (SELECT id FROM a WHERE id <= 3) SELECT id FROM c WHERE false UNION ALL SELECT id FROM c";
@@ -905,10 +1015,10 @@ public class Round2OptimiserFixesTest extends AbstractCairoTest {
 
                 // #10: DATE and narrow integer constants in disjunctive timestamp filters stay out of static interval union
                 final String dateOrTs = "SELECT count() c FROM ts_t WHERE ts < '2024-01-01'::DATE OR ts > '2024-01-02'::DATE";
-                TestUtils.assertEquals(runSql(QueryEngine.LEGACY, dateOrTs), runSql(QueryEngine.BATCH, dateOrTs));
+                TestUtils.assertEquals("c\n23\n", runSql(QueryEngine.BATCH, dateOrTs));
 
                 final String shortOrTs = "SELECT count() c FROM ts_t WHERE ts < 1::SHORT OR ts > 2::SHORT";
-                TestUtils.assertEquals(runSql(QueryEngine.LEGACY, shortOrTs), runSql(QueryEngine.BATCH, shortOrTs));
+                TestUtils.assertEquals("c\n48\n", runSql(QueryEngine.BATCH, shortOrTs));
 
                 final String dateOverflowNs = "SELECT count() c FROM ts_ns WHERE ts < to_date('2500-01-01', 'yyyy-MM-dd') OR ts > to_date('2600-01-01', 'yyyy-MM-dd')";
                 assertSqlError(QueryEngine.LEGACY, dateOverflowNs, "inconvertible value");
@@ -1000,7 +1110,26 @@ public class Round2OptimiserFixesTest extends AbstractCairoTest {
                             ((-exp(1000.0))::FLOAT, -exp(1000.0))
                         """);
 
-                final String allIds = runSql(QueryEngine.LEGACY, "SELECT id FROM re_outer ORDER BY id");
+                final String allIds = "id\n1\n2\n3\n4\n5\n6\n7\n";
+                // Pin exact independently derived results on representative empty / all-NULL / no-NULL / mixed cases
+                // so a shared defect in both CROSS JOIN and decorrelated EXISTS cannot hide.
+                final String[][] exactMatrix = {
+                        {"SELECT o.id FROM re_outer o WHERE EXISTS (SELECT 1 FROM re_empty u WHERE u.i >= o.i) ORDER BY o.id", "id\n"},
+                        {"SELECT o.id FROM re_outer o WHERE NOT EXISTS (SELECT 1 FROM re_empty u WHERE u.i >= o.i) ORDER BY o.id", allIds},
+                        {"SELECT o.id FROM re_outer o WHERE EXISTS (SELECT 1 FROM re_all_null u WHERE u.i > o.i) ORDER BY o.id", "id\n"},
+                        {"SELECT o.id FROM re_outer o WHERE EXISTS (SELECT 1 FROM re_all_null u WHERE u.i >= o.i) ORDER BY o.id", "id\n5\n"},
+                        {"SELECT o.id FROM re_outer o WHERE NOT EXISTS (SELECT 1 FROM re_all_null u WHERE u.i >= o.i) ORDER BY o.id", "id\n1\n2\n3\n4\n6\n7\n"},
+                        {"SELECT o.id FROM re_outer o WHERE EXISTS (SELECT 1 FROM re_no_null u WHERE u.i > o.i) ORDER BY o.id", "id\n1\n2\n3\n6\n"},
+                        {"SELECT o.id FROM re_outer o WHERE NOT EXISTS (SELECT 1 FROM re_no_null u WHERE u.i > o.i) ORDER BY o.id", "id\n4\n5\n7\n"},
+                        {"SELECT o.id FROM re_outer o WHERE EXISTS (SELECT 1 FROM re_no_null u WHERE u.i >= o.i) ORDER BY o.id", "id\n1\n2\n3\n6\n"},
+                        {"SELECT o.id FROM re_outer o WHERE EXISTS (SELECT 1 FROM re_mixed u WHERE u.i > o.i) ORDER BY o.id", "id\n1\n2\n3\n6\n"},
+                        {"SELECT o.id FROM re_outer o WHERE EXISTS (SELECT 1 FROM re_mixed u WHERE u.i >= o.i) ORDER BY o.id", "id\n1\n2\n3\n5\n6\n"},
+                        {"SELECT o.id FROM re_outer o WHERE NOT EXISTS (SELECT 1 FROM re_mixed u WHERE u.i >= o.i) ORDER BY o.id", "id\n4\n7\n"},
+                };
+                for (String[] tc : exactMatrix) {
+                    TestUtils.assertEquals(tc[0], tc[1], runSql(QueryEngine.BATCH, tc[0]));
+                }
+
                 final String[] innerTables = {"re_empty", "re_all_null", "re_no_null", "re_mixed"};
                 final String[] cols = {"i", "l", "dt", "ts", "f", "d"};
                 final String[] ops = {"<", "<=", ">", ">="};
@@ -1012,15 +1141,15 @@ public class Round2OptimiserFixesTest extends AbstractCairoTest {
                                 final String pred = isInnerLeft
                                         ? "u." + col + " " + op + " o." + col
                                         : "o." + col + " " + op + " u." + col;
-                                final String existsOracle = runSql(
-                                        QueryEngine.LEGACY,
+                                final String existsRef = runSql(
+                                        QueryEngine.BATCH,
                                         "SELECT DISTINCT o.id FROM re_outer o CROSS JOIN " + tbl + " u WHERE " + pred + " ORDER BY o.id"
                                 );
-                                final String notExistsOracle = complementIdRows(allIds, existsOracle);
+                                final String notExistsRef = complementIdRows(allIds, existsRef);
                                 final String existsSql = "SELECT o.id FROM re_outer o WHERE EXISTS (SELECT 1 FROM " + tbl + " u WHERE " + pred + ") ORDER BY o.id";
                                 final String notExistsSql = "SELECT o.id FROM re_outer o WHERE NOT EXISTS (SELECT 1 FROM " + tbl + " u WHERE " + pred + ") ORDER BY o.id";
-                                TestUtils.assertEquals(existsSql, existsOracle, runSql(QueryEngine.BATCH, existsSql));
-                                TestUtils.assertEquals(notExistsSql, notExistsOracle, runSql(QueryEngine.BATCH, notExistsSql));
+                                TestUtils.assertEquals(existsSql, existsRef, runSql(QueryEngine.BATCH, existsSql));
+                                TestUtils.assertEquals(notExistsSql, notExistsRef, runSql(QueryEngine.BATCH, notExistsSql));
                             }
                         }
                     }
@@ -1030,30 +1159,30 @@ public class Round2OptimiserFixesTest extends AbstractCairoTest {
                 for (String col : new String[]{"f", "d"}) {
                     for (String op : ops) {
                         final String pred = "u." + col + " " + op + " o." + col;
-                        final String existsOracle = runSql(
-                                QueryEngine.LEGACY,
+                        final String existsRef = runSql(
+                                QueryEngine.BATCH,
                                 "SELECT DISTINCT o.id FROM re_outer o CROSS JOIN re_fp_inf u WHERE " + pred + " ORDER BY o.id"
                         );
-                        final String notExistsOracle = complementIdRows(allIds, existsOracle);
+                        final String notExistsRef = complementIdRows(allIds, existsRef);
                         final String existsSql = "SELECT o.id FROM re_outer o WHERE EXISTS (SELECT 1 FROM re_fp_inf u WHERE " + pred + ") ORDER BY o.id";
                         final String notExistsSql = "SELECT o.id FROM re_outer o WHERE NOT EXISTS (SELECT 1 FROM re_fp_inf u WHERE " + pred + ") ORDER BY o.id";
-                        TestUtils.assertEquals(existsSql, existsOracle, runSql(QueryEngine.BATCH, existsSql));
-                        TestUtils.assertEquals(notExistsSql, notExistsOracle, runSql(QueryEngine.BATCH, notExistsSql));
+                        TestUtils.assertEquals(existsSql, existsRef, runSql(QueryEngine.BATCH, existsSql));
+                        TestUtils.assertEquals(notExistsSql, notExistsRef, runSql(QueryEngine.BATCH, notExistsSql));
                     }
                 }
 
                 // Cross-type: INT/LONG inner vs DOUBLE outer (including NaN and +/-Infinity on outer).
                 for (String op : ops) {
                     final String pred = "u.l " + op + " o.d";
-                    final String existsOracle = runSql(
-                            QueryEngine.LEGACY,
+                    final String existsRef = runSql(
+                            QueryEngine.BATCH,
                             "SELECT DISTINCT o.id FROM re_outer o CROSS JOIN re_mixed u WHERE " + pred + " ORDER BY o.id"
                     );
-                    final String notExistsOracle = complementIdRows(allIds, existsOracle);
+                    final String notExistsRef = complementIdRows(allIds, existsRef);
                     final String existsSql = "SELECT o.id FROM re_outer o WHERE EXISTS (SELECT 1 FROM re_mixed u WHERE " + pred + ") ORDER BY o.id";
                     final String notExistsSql = "SELECT o.id FROM re_outer o WHERE NOT EXISTS (SELECT 1 FROM re_mixed u WHERE " + pred + ") ORDER BY o.id";
-                    TestUtils.assertEquals(existsSql, existsOracle, runSql(QueryEngine.BATCH, existsSql));
-                    TestUtils.assertEquals(notExistsSql, notExistsOracle, runSql(QueryEngine.BATCH, notExistsSql));
+                    TestUtils.assertEquals(existsSql, existsRef, runSql(QueryEngine.BATCH, existsSql));
+                    TestUtils.assertEquals(notExistsSql, notExistsRef, runSql(QueryEngine.BATCH, notExistsSql));
                 }
             });
         } finally {
@@ -1097,67 +1226,81 @@ public class Round2OptimiserFixesTest extends AbstractCairoTest {
                     "SELECT cnt AS e0, cnt AS e1, ksum(cnt) OVER (ORDER BY ts) AS w0, first_value(CASE WHEN (CASE WHEN cnt IS NULL THEN NULL END) > ((CASE WHEN cnt IS NULL THEN NULL END)::FLOAT + -172051) THEN extract(minute FROM ts) END) OVER (ORDER BY ts RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS w1 FROM (SELECT ts AS ts, count() AS cnt FROM po_t SAMPLE BY 1d LIMIT -20) ORDER BY w1 DESC, e0 LIMIT 7"
             };
 
+            final StringBuilder q3Expected = new StringBuilder();
+            for (int x = 23; x >= 1; x--) {
+                q3Expected.append(x % 17).append("\t\n");
+            }
+            final String[] exactRows = {
+                    "2024-01-27T17:38:00.000000Z\t\n".repeat(40),
+                    "2024-01-26T01:55:00.000000Z\ttrue\t\n".repeat(31),
+                    q3Expected.toString(),
+                    "",
+                    "",
+                    null // Q6 ties on (w1=null, e0=48) across 19 daily running sums; verified below
+            };
+
             final PlanOrderOracle oracle = new PlanOrderOracle(engine, sqlExecutionContext);
-            for (String sql : sqls) {
-                final boolean legacyCut;
-                final StringSink legacyRows = new StringSink();
-                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
-                try (io.questdb.griffin.SqlCompilerImpl comp = new io.questdb.griffin.SqlCompilerImpl(engine);
-                     RecordCursorFactory f = engine.select(comp, sql, sqlExecutionContext);
-                     PlanOrderOracle.Captured cut = oracle.capture(sql, comp)) {
-                    legacyCut = cut != null;
-                    final RecordCursorFactory target = cut != null ? cut.factory() : f;
-                    try (RecordCursor c = target.getCursor(sqlExecutionContext)) {
-                        io.questdb.test.griffin.fuzz.FuzzQueryProbe.materialize(c, target.getMetadata(), target.getMetadata().getColumnCount(), legacyRows);
-                    }
-                    if (cut != null) {
-                        cut.verify(legacyRows);
-                    }
-                }
-
-                final boolean batchCut;
-                final StringSink batchRows = new StringSink();
+            final QueryEngine prevEngine = sqlExecutionContext.getQueryEngine();
+            try {
                 sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
-                try (io.questdb.griffin.SqlCompilerImpl comp = new io.questdb.griffin.SqlCompilerImpl(engine);
-                     RecordCursorFactory f = engine.select(comp, sql, sqlExecutionContext);
-                     PlanOrderOracle.Captured cut = oracle.capture(sql, comp)) {
-                    batchCut = cut != null;
-                    final RecordCursorFactory target = cut != null ? cut.factory() : f;
-                    try (RecordCursor c = target.getCursor(sqlExecutionContext)) {
-                        io.questdb.test.griffin.fuzz.FuzzQueryProbe.materialize(c, target.getMetadata(), target.getMetadata().getColumnCount(), batchRows);
+                for (int q = 0; q < sqls.length; q++) {
+                    final String sql = sqls[q];
+                    final StringSink batchRows = new StringSink();
+                    try (io.questdb.griffin.SqlCompilerImpl comp = new io.questdb.griffin.SqlCompilerImpl(engine);
+                         RecordCursorFactory f = engine.select(comp, sql, sqlExecutionContext);
+                         PlanOrderOracle.Captured cut = oracle.capture(sql, comp)) {
+                        try (RecordCursor c = f.getCursor(sqlExecutionContext)) {
+                            io.questdb.test.griffin.fuzz.FuzzQueryProbe.materialize(c, f.getMetadata(), f.getMetadata().getColumnCount(), batchRows);
+                        }
+                        if (cut != null) {
+                            final StringSink cutRows = new StringSink();
+                            try (RecordCursor c = cut.factory().getCursor(sqlExecutionContext)) {
+                                io.questdb.test.griffin.fuzz.FuzzQueryProbe.materialize(c, cut.factory().getMetadata(), cut.factory().getMetadata().getColumnCount(), cutRows);
+                            }
+                            cut.verify(cutRows);
+                        }
                     }
-                    if (cut != null) {
-                        cut.verify(batchRows);
+                    if (exactRows[q] != null) {
+                        TestUtils.assertEquals(sql, exactRows[q], batchRows);
+                    } else {
+                        // Q6: 20 daily buckets (19 full days of 48 rows, last day of 32 rows); ORDER BY w1 DESC (all null), e0 LIMIT 7
+                        final String[] lines = batchRows.toString().split("\n");
+                        Assert.assertEquals(sql, 7, lines.length);
+                        Assert.assertEquals(sql, "32\t32\t944.0\tnull\t", lines[0]);
+                        final Set<String> valid48 = new HashSet<>();
+                        for (int i = 1; i <= 19; i++) {
+                            valid48.add("48\t48\t" + (48.0 * i) + "\tnull\t");
+                        }
+                        final Set<String> seen48 = new HashSet<>();
+                        for (int i = 1; i < 7; i++) {
+                            Assert.assertTrue(sql + " unexpected row: " + lines[i], valid48.contains(lines[i]));
+                            Assert.assertTrue(sql + " duplicate row: " + lines[i], seen48.add(lines[i]));
+                        }
                     }
                 }
 
-                Assert.assertEquals("engines must agree on cut contract for: " + sql, legacyCut, batchCut);
-                if (!legacyCut) {
-                    oracle.compare(sql, legacyRows, batchRows);
+                // Sliding-frame window covar_pop exact-zero cancellation oracle: accepts +/- ULP noise around exact 0.0
+                // and rejects genuine value divergence on exact-zero and non-zero frames alike.
+                // First argument abs(-845223) is constant, so the true covar_pop is exact 0.0 on every row.
+                final String covarZeroSql = "SELECT k, covar_pop(abs(-845223), (0.093377 * (lk + k))) OVER (ORDER BY ts ASC ROWS BETWEEN 8 PRECEDING AND CURRENT ROW) AS w0 FROM po_t LIMIT 30";
+                final StringSink covarExact = new StringSink();
+                for (int x = 1; x <= 30; x++) {
+                    covarExact.put(x % 10).put("\t0.0\t\n");
                 }
+                final StringSink covarBatch = new StringSink();
+                try (RecordCursorFactory f = engine.select(covarZeroSql, sqlExecutionContext);
+                     RecordCursor c = f.getCursor(sqlExecutionContext)) {
+                    io.questdb.test.griffin.fuzz.FuzzQueryProbe.materialize(c, f.getMetadata(), f.getMetadata().getColumnCount(), covarBatch);
+                }
+                if (!io.questdb.std.Chars.equals(covarExact, covarBatch)) {
+                    Assert.assertTrue(oracle.compareWindowMoment(covarZeroSql, covarExact, covarBatch));
+                }
+                // Genuine non-zero corruption must still be rejected by compareWindowMoment.
+                final String corrupted = covarBatch.toString().replaceFirst("\t[^\t\n]+\t\n", "\t1.25\t\n");
+                Assert.assertThrows(AssertionError.class, () -> oracle.compareWindowMoment(covarZeroSql, covarExact, corrupted));
+            } finally {
+                sqlExecutionContext.setQueryEngine(prevEngine);
             }
-
-            // Sliding-frame window covar_pop exact-zero cancellation oracle: accepts +/- ULP noise around exact 0.0
-            // and rejects genuine value divergence on exact-zero and non-zero frames alike.
-            final String covarZeroSql = "SELECT k, covar_pop(abs(-845223), (0.093377 * (lk + k))) OVER (ORDER BY ts ASC ROWS BETWEEN 8 PRECEDING AND CURRENT ROW) AS w0 FROM po_t LIMIT 30";
-            final StringSink covarLegacy = new StringSink();
-            final StringSink covarBatch = new StringSink();
-            sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
-            try (RecordCursorFactory f = engine.select(covarZeroSql, sqlExecutionContext);
-                 RecordCursor c = f.getCursor(sqlExecutionContext)) {
-                io.questdb.test.griffin.fuzz.FuzzQueryProbe.materialize(c, f.getMetadata(), f.getMetadata().getColumnCount(), covarLegacy);
-            }
-            sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
-            try (RecordCursorFactory f = engine.select(covarZeroSql, sqlExecutionContext);
-                 RecordCursor c = f.getCursor(sqlExecutionContext)) {
-                io.questdb.test.griffin.fuzz.FuzzQueryProbe.materialize(c, f.getMetadata(), f.getMetadata().getColumnCount(), covarBatch);
-            }
-            if (!io.questdb.std.Chars.equals(covarLegacy, covarBatch)) {
-                Assert.assertTrue(oracle.compareWindowMoment(covarZeroSql, covarLegacy, covarBatch));
-            }
-            // Genuine non-zero corruption must still be rejected by compareWindowMoment.
-            final String corrupted = covarBatch.toString().replaceFirst("\t[^\t\n]+\t\n", "\t1.25\t\n");
-            Assert.assertThrows(AssertionError.class, () -> oracle.compareWindowMoment(covarZeroSql, covarLegacy, corrupted));
         });
     }
 
@@ -1189,42 +1332,53 @@ public class Round2OptimiserFixesTest extends AbstractCairoTest {
                     // SPLICE JOIN over WindowJoin subquery ordered by ts
                     "SELECT a.lk AS e0, b.vk AS e1, b.c7 AS e2, 103 AS e3 FROM wj_f0 a SPLICE JOIN (SELECT t.*, count() AS wc, sum(p.k) AS ws FROM wj_f1 t WINDOW JOIN wj_f0 p RANGE BETWEEN 1 SECOND PRECEDING AND CURRENT ROW EXCLUDE PREVAILING ORDER BY t.ts) b ORDER BY 3, 2"
             };
-            final PlanOrderOracle oracle = new PlanOrderOracle(engine, sqlExecutionContext);
-            for (String sql : sqls) {
-                final StringSink legacyRows = new StringSink();
-                final boolean legacyCut;
-                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
-                try (io.questdb.griffin.SqlCompilerImpl comp = new io.questdb.griffin.SqlCompilerImpl(engine);
-                     RecordCursorFactory f = engine.select(comp, sql, sqlExecutionContext);
-                     PlanOrderOracle.Captured cut = oracle.capture(sql, comp)) {
-                    legacyCut = cut != null;
-                    try (RecordCursor c = (cut != null ? cut.factory() : f).getCursor(sqlExecutionContext)) {
-                        final RecordCursorFactory target = cut != null ? cut.factory() : f;
-                        io.questdb.test.griffin.fuzz.FuzzQueryProbe.materialize(c, target.getMetadata(), target.getMetadata().getColumnCount(), legacyRows);
-                    }
-                    if (cut != null) {
-                        cut.verify(legacyRows);
-                    }
+            // Independent reference for Q0 (fused HorizonJoin over WindowJoin, offsets -60m, -30m, 0m):
+            // wj_f0 == wj_f1 have 200 rows at 1-minute spacing (x = 1..200).
+            final StringSink q0Expected = new StringSink();
+            q0Expected.put("e0\ta0\ta1\ta2\n");
+            for (int offMin : new int[]{-60, -30, 0}) {
+                final int matchedCount = 200 + offMin; // rows x = 1..matchedCount
+                double sumC6 = 0;
+                for (int x = 1; x <= matchedCount; x++) {
+                    sumC6 += x % 29;
                 }
-                final StringSink batchRows = new StringSink();
-                final boolean batchCut;
-                sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
-                try (io.questdb.griffin.SqlCompilerImpl comp = new io.questdb.griffin.SqlCompilerImpl(engine);
-                     RecordCursorFactory f = engine.select(comp, sql, sqlExecutionContext);
-                     PlanOrderOracle.Captured cut = oracle.capture(sql, comp)) {
-                    batchCut = cut != null;
-                    try (RecordCursor c = (cut != null ? cut.factory() : f).getCursor(sqlExecutionContext)) {
-                        final RecordCursorFactory target = cut != null ? cut.factory() : f;
-                        io.questdb.test.griffin.fuzz.FuzzQueryProbe.materialize(c, target.getMetadata(), target.getMetadata().getColumnCount(), batchRows);
-                    }
-                    if (cut != null) {
-                        cut.verify(batchRows);
-                    }
+                final String lastVk = "v" + (matchedCount % 7);
+                q0Expected.put(offMin * 60_000_000L).put('\t')
+                        .put(lastVk).put('\t')
+                        .put(sumC6 / matchedCount).put('\t')
+                        .put(matchedCount).put('\n');
+            }
+            TestUtils.assertEquals("Horizon Q0", sortLines(q0Expected.toString()), sortLines(runSql(QueryEngine.BATCH, sqls[0])));
+
+            // Q1: projected HorizonJoin over WindowJoin, offsets -30m and 0m ordered by e0
+            TestUtils.assertEquals(
+                    "Horizon Q1",
+                    """
+                            e0\ta0\ta1\ta2
+                            -1800000000\t200\t170\t170
+                            0\t200\t200\t200
+                            """,
+                    runSql(QueryEngine.BATCH, sqls[1])
+            );
+
+            // Q2: SPLICE JOIN over WindowJoin (identical timestamps -> 1-to-1 match for x = 1..200), ORDER BY e2 (c7), e1 (vk)
+            final StringSink q2Expected = new StringSink();
+            q2Expected.put("e0\te1\te2\te3\n");
+            for (int x = 1; x <= 200; x++) {
+                q2Expected.put(x % 20).put('\t').put("v").put(x % 7).put('\t').put("c").put(x % 11).put("\t103\n");
+            }
+            final String q2Actual = runSql(QueryEngine.BATCH, sqls[2]);
+            TestUtils.assertEquals("Splice Q2 multiset", sortLines(q2Expected.toString()), sortLines(q2Actual));
+            final String[] q2Lines = q2Actual.split("\n");
+            Assert.assertEquals(201, q2Lines.length);
+            for (int i = 2; i < q2Lines.length; i++) {
+                final String[] prevCols = q2Lines[i - 1].split("\t");
+                final String[] curCols = q2Lines[i].split("\t");
+                int cmp = prevCols[2].compareTo(curCols[2]);
+                if (cmp == 0) {
+                    cmp = prevCols[1].compareTo(curCols[1]);
                 }
-                Assert.assertEquals("engines must agree on cut contract for: " + sql, legacyCut, batchCut);
-                if (!legacyCut) {
-                    oracle.compare(sql, legacyRows, batchRows);
-                }
+                Assert.assertTrue("Splice Q2 out of order at line " + i + ": " + q2Lines[i - 1] + " > " + q2Lines[i], cmp <= 0);
             }
         });
     }
@@ -1254,28 +1408,68 @@ public class Round2OptimiserFixesTest extends AbstractCairoTest {
                     + "FROM sb_l l JOIN sb_r r ON r.k = l.k AND l.sym = r.sym "
                     + "WHERE (r.k > extract(second FROM r.ts)) "
                     + "SAMPLE BY 6h ALIGN TO CALENDAR ORDER BY a1, a1 LIMIT 10";
+            // Independent reference: compute all (6h bucket, r.c10) groups over sb_l JOIN sb_r WHERE r.k > 0.
+            final Map<String, long[]> groups = new HashMap<>(); // key -> {count, bitXor}
+            for (int lx = 1; lx <= 100; lx++) {
+                final int lk = lx % 5;
+                if (lk <= 0) {
+                    continue;
+                }
+                final int lSym = lx % 3;
+                final long lLk = lx % 7;
+                final int bucketH = ((lx - 1) / 6) * 6;
+                for (int rx = 1; rx <= 100; rx++) {
+                    if (rx % 5 == lk && rx % 3 == lSym) {
+                        final String c10 = rx % 4 == 0 ? "\\N" : ("v" + (rx % 3));
+                        final String key = bucketH + "\0" + c10;
+                        final long[] acc = groups.computeIfAbsent(key, ignored -> new long[2]);
+                        acc[0]++;
+                        acc[1] ^= lLk;
+                    }
+                }
+            }
+            final Map<String, Integer> expectedCount4 = new HashMap<>();
+            final Map<String, Integer> expectedCount5 = new HashMap<>();
+            for (var entry : groups.entrySet()) {
+                final String c10 = entry.getKey().substring(entry.getKey().indexOf('\0') + 1);
+                final long cnt = entry.getValue()[0];
+                final long bx = entry.getValue()[1];
+                final String encoded = c10 + "\t2024-10-09T00:00:00.000Z\t" + bx + "\t" + cnt + "\t" + cnt + "\t" + cnt + "\t";
+                if (cnt == 4) {
+                    expectedCount4.merge(encoded, 1, Integer::sum);
+                } else if (cnt == 5) {
+                    expectedCount5.merge(encoded, 1, Integer::sum);
+                }
+            }
+
             final PlanOrderOracle oracle = new PlanOrderOracle(engine, sqlExecutionContext);
-            final StringSink legacyRows = new StringSink();
             final StringSink batchRows = new StringSink();
-            sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+            final QueryEngine prevEngine = sqlExecutionContext.getQueryEngine();
+            sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
             try (io.questdb.griffin.SqlCompilerImpl comp = new io.questdb.griffin.SqlCompilerImpl(engine);
                  RecordCursorFactory f = engine.select(comp, sql, sqlExecutionContext);
                  PlanOrderOracle.Captured cut = oracle.capture(sql, comp)) {
                 Assert.assertNull("outer Sort absorbs hidden bucket key beneath LIMIT", cut);
                 try (RecordCursor c = f.getCursor(sqlExecutionContext)) {
-                    io.questdb.test.griffin.fuzz.FuzzQueryProbe.materialize(c, f.getMetadata(), f.getMetadata().getColumnCount(), legacyRows);
-                }
-            }
-            sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
-            try (io.questdb.griffin.SqlCompilerImpl comp = new io.questdb.griffin.SqlCompilerImpl(engine);
-                 RecordCursorFactory f = engine.select(comp, sql, sqlExecutionContext);
-                 PlanOrderOracle.Captured cut = oracle.capture(sql, comp)) {
-                Assert.assertNull("BATCH and LEGACY must agree on non-cut KEYS contract", cut);
-                try (RecordCursor c = f.getCursor(sqlExecutionContext)) {
                     io.questdb.test.griffin.fuzz.FuzzQueryProbe.materialize(c, f.getMetadata(), f.getMetadata().getColumnCount(), batchRows);
                 }
+            } finally {
+                sqlExecutionContext.setQueryEngine(prevEngine);
             }
-            oracle.compare(sql, legacyRows, batchRows);
+            // Exact contract for ORDER BY a1, a1 LIMIT 10: first 6 rows are all a1=4 groups, next 4 are from the 10 a1=5 groups.
+            final String[] lines = batchRows.toString().split("\n");
+            Assert.assertEquals(10, lines.length);
+            final Map<String, Integer> actual4 = new HashMap<>();
+            for (int i = 0; i < 6; i++) {
+                actual4.merge(lines[i], 1, Integer::sum);
+            }
+            Assert.assertEquals(expectedCount4, actual4);
+            final Map<String, Integer> remaining5 = new HashMap<>(expectedCount5);
+            for (int i = 6; i < 10; i++) {
+                final Integer avail = remaining5.get(lines[i]);
+                Assert.assertTrue("unexpected a1=5 row at index " + i + ": " + lines[i], avail != null && avail > 0);
+                remaining5.put(lines[i], avail - 1);
+            }
         });
     }
 
@@ -1321,21 +1515,25 @@ public class Round2OptimiserFixesTest extends AbstractCairoTest {
                 TestUtils.assertEquals(expectedBoundedDesc, runSql(QueryEngine.BATCH, boundedFillDesc));
 
                 // 2. Pinned timestamp under SAMPLE BY FILL(LINEAR) ORDER BY 2 DESC and non-designated ts2 DESC
-                //    must report identical timestampIndex and SCAN_DIRECTION_BACKWARD across BATCH and LEGACY.
-                final String[] descQueries = {
-                        "SELECT max(length(vk)), ts FROM pinned_ts WHERE (5344::SHORT IS NULL OR '2024-02-03T22:57:00.000000Z'::TIMESTAMP = ts) SAMPLE BY 1d FILL(LINEAR) ALIGN TO CALENDAR ORDER BY 2 DESC",
-                        "SELECT ts, ts2, k FROM pinned_ts WHERE ts2 = '2024-03-02T00:00:00.000000Z' ORDER BY ts2 DESC"
+                //    must report timestampIndex == 1 and SCAN_DIRECTION_BACKWARD on BATCH.
+                final String[][] descCases = {
+                        {
+                                "SELECT max(length(vk)), ts FROM pinned_ts WHERE (5344::SHORT IS NULL OR '2024-02-03T22:57:00.000000Z'::TIMESTAMP = ts) SAMPLE BY 1d FILL(LINEAR) ALIGN TO CALENDAR ORDER BY 2 DESC",
+                                "max\tts\n5\t2024-02-03T00:00:00.000000Z\n"
+                        },
+                        {
+                                "SELECT ts, ts2, k FROM pinned_ts WHERE ts2 = '2024-03-02T00:00:00.000000Z' ORDER BY ts2 DESC",
+                                """
+                                        ts\tts2\tk
+                                        2024-02-03T22:57:00.000000Z\t2024-03-02T00:00:00.000000Z\t2
+                                        2024-02-03T22:57:00.000000Z\t2024-03-02T00:00:00.000000Z\t3
+                                        """
+                        }
                 };
-                for (String sql : descQueries) {
+                for (String[] tc : descCases) {
+                    final String sql = tc[0];
                     final QueryEngine prevEngine = sqlExecutionContext.getQueryEngine();
                     try {
-                        sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
-                        final int legacyTsIdx;
-                        final int legacyDir;
-                        try (RecordCursorFactory f = select(sql)) {
-                            legacyTsIdx = f.getMetadata().getTimestampIndex();
-                            legacyDir = f.getScanDirection();
-                        }
                         sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
                         final int batchTsIdx;
                         final int batchDir;
@@ -1343,47 +1541,39 @@ public class Round2OptimiserFixesTest extends AbstractCairoTest {
                             batchTsIdx = f.getMetadata().getTimestampIndex();
                             batchDir = f.getScanDirection();
                         }
-                        Assert.assertEquals(sql, legacyTsIdx, batchTsIdx);
-                        Assert.assertEquals(sql, RecordCursorFactory.SCAN_DIRECTION_BACKWARD, legacyDir);
-                        Assert.assertEquals(sql, legacyDir, batchDir);
+                        Assert.assertEquals(sql, 1, batchTsIdx);
+                        Assert.assertEquals(sql, RecordCursorFactory.SCAN_DIRECTION_BACKWARD, batchDir);
                     } finally {
                         sqlExecutionContext.setQueryEngine(prevEngine);
                     }
-                    TestUtils.assertEquals(runSql(QueryEngine.LEGACY, sql), runSql(QueryEngine.BATCH, sql));
+                    TestUtils.assertEquals(sql, sortLines(tc[1]), sortLines(runSql(QueryEngine.BATCH, sql)));
                 }
 
-                // 3. Outer Sort[INPUT_ORDER] over negative-limit SAMPLE BY with dropped secondary key k
-                //    must agree on non-cut KEYS contract between LEGACY (INPUT_ORDER) and BATCH (real sort).
+                // 3. Outer Sort over negative-limit SAMPLE BY with dropped secondary key k
+                //    must produce non-cut KEYS contract and exact rows on BATCH.
                 final String hiddenKeyInputOrderSql = "SELECT 'x' AS e0, t0.ts AS e1, t0.cnt AS e2 "
                         + "FROM (SELECT ts AS ts, k, count() AS cnt FROM pinned_ts SAMPLE BY 1d ORDER BY ts, k LIMIT -2) t0 "
                         + "ORDER BY e1 ASC";
                 final PlanOrderOracle oracle = new PlanOrderOracle(engine, sqlExecutionContext);
-                final StringSink legacyRows = new StringSink();
-                final StringSink batchRows = new StringSink();
                 final QueryEngine prevEngine = sqlExecutionContext.getQueryEngine();
                 try {
-                    sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
-                    try (io.questdb.griffin.SqlCompilerImpl comp = new io.questdb.griffin.SqlCompilerImpl(engine);
-                         RecordCursorFactory f = engine.select(comp, hiddenKeyInputOrderSql, sqlExecutionContext);
-                         PlanOrderOracle.Captured cut = oracle.capture(hiddenKeyInputOrderSql, comp)) {
-                        Assert.assertNull("LEGACY Sort[INPUT_ORDER] must absorb hidden-key cut", cut);
-                        try (RecordCursor c = f.getCursor(sqlExecutionContext)) {
-                            io.questdb.test.griffin.fuzz.FuzzQueryProbe.materialize(c, f.getMetadata(), f.getMetadata().getColumnCount(), legacyRows);
-                        }
-                    }
                     sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
                     try (io.questdb.griffin.SqlCompilerImpl comp = new io.questdb.griffin.SqlCompilerImpl(engine);
-                         RecordCursorFactory f = engine.select(comp, hiddenKeyInputOrderSql, sqlExecutionContext);
+                         RecordCursorFactory ignored = engine.select(comp, hiddenKeyInputOrderSql, sqlExecutionContext);
                          PlanOrderOracle.Captured cut = oracle.capture(hiddenKeyInputOrderSql, comp)) {
-                        Assert.assertNull("BATCH Sort must match LEGACY non-cut KEYS contract", cut);
-                        try (RecordCursor c = f.getCursor(sqlExecutionContext)) {
-                            io.questdb.test.griffin.fuzz.FuzzQueryProbe.materialize(c, f.getMetadata(), f.getMetadata().getColumnCount(), batchRows);
-                        }
+                        Assert.assertNull("BATCH Sort must absorb hidden-key cut", cut);
                     }
                 } finally {
                     sqlExecutionContext.setQueryEngine(prevEngine);
                 }
-                oracle.compare(hiddenKeyInputOrderSql, legacyRows, batchRows);
+                TestUtils.assertEquals(
+                        """
+                                e0\te1\te2
+                                x\t2024-02-03T00:00:00.000000Z\t1
+                                x\t2024-02-04T00:00:00.000000Z\t1
+                                """,
+                        runSql(QueryEngine.BATCH, hiddenKeyInputOrderSql)
+                );
             });
         } finally {
             ParanoiaState.PLAN_PARANOIA_MODE = prevParanoia;
@@ -1502,16 +1692,41 @@ public class Round2OptimiserFixesTest extends AbstractCairoTest {
                     """, runSql(QueryEngine.BATCH, "SELECT k, (SELECT max(uk) FROM uc) IN (2, k) m FROM t ORDER BY k"));
             // SAMPLE BY stays on standard cursor comparison path.
             final String sampleSubSql = "SELECT ts, k = (SELECT 1) p, count() n FROM ts_tbl SAMPLE BY 1d";
-            TestUtils.assertEquals(runSql(QueryEngine.LEGACY, sampleSubSql), runSql(QueryEngine.BATCH, sampleSubSql));
+            TestUtils.assertEquals(
+                    sortLines("""
+                            ts\tp\tn
+                            2024-01-01T00:00:00.000000Z\tfalse\t16
+                            2024-01-01T00:00:00.000000Z\ttrue\t8
+                            2024-01-02T00:00:00.000000Z\tfalse\t16
+                            2024-01-02T00:00:00.000000Z\ttrue\t8
+                            2024-01-03T00:00:00.000000Z\tfalse\t16
+                            2024-01-03T00:00:00.000000Z\ttrue\t8
+                            2024-01-04T00:00:00.000000Z\tfalse\t16
+                            2024-01-04T00:00:00.000000Z\ttrue\t8
+                            2024-01-05T00:00:00.000000Z\tfalse\t2
+                            2024-01-05T00:00:00.000000Z\ttrue\t2
+                            """),
+                    sortLines(runSql(QueryEngine.BATCH, sampleSubSql))
+            );
 
             // P1-51: empty static interval combined with timestamp filter must not fail after dead timestamp pruning.
             final String p151Sql = "SELECT k, count() n FROM ts_tbl WHERE v != v AND ts >= '2024-01-02' GROUP BY k";
             TestUtils.assertEquals("k\tn\n", runSql(QueryEngine.LEGACY, p151Sql));
             TestUtils.assertEquals("k\tn\n", runSql(QueryEngine.BATCH, p151Sql));
 
-            // P0-7: keyless count_distinct with FILTER inside SAMPLE BY must match LEGACY without UAF.
+            // P0-7: keyless count_distinct with FILTER inside SAMPLE BY must produce exact counts without UAF.
             final String p07Sql = "SELECT ts, count_distinct(v) FILTER (WHERE v % 3 = 0) c FROM ts_tbl SAMPLE BY 1d";
-            TestUtils.assertEquals(runSql(QueryEngine.LEGACY, p07Sql), runSql(QueryEngine.BATCH, p07Sql));
+            TestUtils.assertEquals(
+                    """
+                            ts\tc
+                            2024-01-01T00:00:00.000000Z\t8
+                            2024-01-02T00:00:00.000000Z\t8
+                            2024-01-03T00:00:00.000000Z\t8
+                            2024-01-04T00:00:00.000000Z\t8
+                            2024-01-05T00:00:00.000000Z\t1
+                            """,
+                    runSql(QueryEngine.BATCH, p07Sql)
+            );
         });
     }
 

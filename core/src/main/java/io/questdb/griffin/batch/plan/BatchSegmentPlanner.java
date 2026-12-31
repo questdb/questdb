@@ -523,7 +523,7 @@ final class BatchSegmentPlanner {
             if (hasEarlyLateRf) {
                 if (isParquetScan && isFilterRead) {
                     final @Nullable IntHashSet rfKeyCols = lateRf instanceof PhysicalDynamicFilter pdf ? pdf.collectKeyColumns() : null;
-                    stageFilterReads = PhysicalFilter.DriverReads.secondaryParquet(downstreamConsumed, rfKeyCols, described.isRowBackward());
+                    stageFilterReads = PhysicalFilter.DriverReads.secondaryParquet(downstreamConsumed, rfKeyCols, described.isRowBackward(), false);
                 } else {
                     stageFilterReads = PhysicalFilter.DriverReads.NONE;
                 }
@@ -531,7 +531,7 @@ final class BatchSegmentPlanner {
             } else {
                 stageFilterReads = filterReads;
                 if (lateFilterSplit != null && isParquetScan && isFilterRead && isPureAndInfallible(leaf, lateFilterSplit.parallel())) {
-                    lateSplitFilterReads = PhysicalFilter.DriverReads.secondaryParquet(downstreamConsumed, filterColumns, described.isRowBackward());
+                    lateSplitFilterReads = PhysicalFilter.DriverReads.secondaryParquet(downstreamConsumed, filterColumns, described.isRowBackward(), true);
                 } else {
                     lateSplitFilterReads = PhysicalFilter.DriverReads.NONE;
                 }

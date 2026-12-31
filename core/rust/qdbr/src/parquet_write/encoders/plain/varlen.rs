@@ -1,7 +1,6 @@
-use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
-use parquet2::bloom_filter::hash_byte;
+use parquet2::bloom_filter::{hash_byte, BloomFilterBuilder};
 use parquet2::encoding::Encoding;
 use parquet2::page::Page;
 use parquet2::schema::types::PrimitiveType;
@@ -111,7 +110,7 @@ impl<'p, 'd> PlainVarlenBuilder<'p, 'd> {
     fn push_present(
         &mut self,
         value: &[u8],
-        bloom: &mut Option<&mut HashSet<u64>>,
+        bloom: &mut Option<&mut BloomFilterBuilder>,
     ) -> ParquetResult<()> {
         let row_bytes = 4 + value.len();
         if self.page_rows > 0 && self.page_bytes.saturating_add(row_bytes) > self.max_page_size {
@@ -136,7 +135,7 @@ impl<'p, 'd> PlainVarlenBuilder<'p, 'd> {
     fn push_present_borrowed(
         &mut self,
         value: &'d [u8],
-        bloom: &mut Option<&mut HashSet<u64>>,
+        bloom: &mut Option<&mut BloomFilterBuilder>,
     ) -> ParquetResult<()> {
         self.push_present(value, bloom)?;
         if self.is_ascii {
@@ -171,7 +170,7 @@ pub fn encode_string(
     last_partition_end: usize,
     primitive_type: &PrimitiveType,
     options: WriteOptions,
-    bloom_set: Option<Arc<Mutex<HashSet<u64>>>>,
+    bloom_set: Option<Arc<Mutex<BloomFilterBuilder>>>,
 ) -> ParquetResult<Vec<Page>> {
     let segments = collect_varlen_segments(
         columns,
@@ -212,7 +211,7 @@ pub fn encode_binary(
     last_partition_end: usize,
     primitive_type: &PrimitiveType,
     options: WriteOptions,
-    bloom_set: Option<Arc<Mutex<HashSet<u64>>>>,
+    bloom_set: Option<Arc<Mutex<BloomFilterBuilder>>>,
 ) -> ParquetResult<Vec<Page>> {
     let segments = collect_varlen_segments(
         columns,
@@ -249,7 +248,7 @@ pub fn encode_varchar(
     last_partition_end: usize,
     primitive_type: &PrimitiveType,
     options: WriteOptions,
-    bloom_set: Option<Arc<Mutex<HashSet<u64>>>>,
+    bloom_set: Option<Arc<Mutex<BloomFilterBuilder>>>,
     check_ascii: bool,
 ) -> ParquetResult<(Vec<Page>, bool)> {
     let segments = collect_varlen_segments(
@@ -285,7 +284,7 @@ type VarlenEncodeFn = fn(
     usize,
     &PrimitiveType,
     WriteOptions,
-    Option<Arc<Mutex<HashSet<u64>>>>,
+    Option<Arc<Mutex<BloomFilterBuilder>>>,
 ) -> ParquetResult<Vec<Page>>;
 
 /// Thin single-page adapter for benchmarks delegating to the production multi-page encoders.
@@ -300,7 +299,7 @@ fn encode_single_varlen_page(
     options: WriteOptions,
     primitive_type: PrimitiveType,
     encoding: Encoding,
-    bloom_hashes: Option<&mut HashSet<u64>>,
+    bloom_hashes: Option<&mut BloomFilterBuilder>,
     encode_plain: VarlenEncodeFn,
     encode_delta: VarlenEncodeFn,
 ) -> ParquetResult<Page> {
@@ -324,7 +323,7 @@ fn encode_single_varlen_page(
     let single_page_opts = WriteOptions { data_page_size: Some(usize::MAX), ..options };
     let bloom_arc = bloom_hashes
         .as_ref()
-        .map(|_| Arc::new(Mutex::new(HashSet::new())));
+        .map(|_| Arc::new(Mutex::new(BloomFilterBuilder::new())));
     let pages = match encoding {
         Encoding::Plain => encode_plain(
             &[col],
@@ -350,7 +349,7 @@ fn encode_single_varlen_page(
         }
     };
     if let (Some(dst), Some(src)) = (bloom_hashes, bloom_arc) {
-        dst.extend(src.lock().expect("bloom mutex").iter().copied());
+        dst.merge_from(&mut src.lock().expect("bloom mutex"));
     }
     if let Some(page) = pages.into_iter().next() {
         return Ok(page);
@@ -386,7 +385,7 @@ pub fn binary_to_page(
     options: WriteOptions,
     primitive_type: PrimitiveType,
     encoding: Encoding,
-    bloom_hashes: Option<&mut HashSet<u64>>,
+    bloom_hashes: Option<&mut BloomFilterBuilder>,
 ) -> ParquetResult<Page> {
     encode_single_varlen_page(
         ColumnTypeTag::Binary,
@@ -412,7 +411,7 @@ pub fn string_to_page(
     options: WriteOptions,
     primitive_type: PrimitiveType,
     encoding: Encoding,
-    bloom_hashes: Option<&mut HashSet<u64>>,
+    bloom_hashes: Option<&mut BloomFilterBuilder>,
 ) -> ParquetResult<Page> {
     encode_single_varlen_page(
         ColumnTypeTag::String,
@@ -438,7 +437,7 @@ pub fn varchar_to_page(
     options: WriteOptions,
     primitive_type: PrimitiveType,
     encoding: Encoding,
-    bloom_hashes: Option<&mut HashSet<u64>>,
+    bloom_hashes: Option<&mut BloomFilterBuilder>,
 ) -> ParquetResult<Page> {
     encode_single_varlen_page(
         ColumnTypeTag::Varchar,

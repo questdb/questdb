@@ -33,6 +33,8 @@ import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.mp.WorkerPoolMode;
+import io.questdb.std.Numbers;
+import io.questdb.std.Uuid;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.mp.TestWorkerPool;
@@ -40,10 +42,16 @@ import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.List;
+import java.util.Map;
+import java.util.TreeMap;
+
 /**
  * A GROUP BY over groups whose keys its own keys contain aggregates each part of them in one driver, without partial
- * states and a merge. Each query states how many of its GROUP BYs do; the rows come from legacy, which runs the third
- * element of a query that it does not support.
+ * states and a merge. Each query states how many of its GROUP BYs do, and its output is checked against an
+ * independent plain-Java reference model over the generated tables.
  */
 public class RowPartitioningTest extends AbstractCairoTest {
     private static final String WHOLE_GROUPS_NOTE = "finds each group in one part of its input";
@@ -66,10 +74,8 @@ public class RowPartitioningTest extends AbstractCairoTest {
             {1, "SELECT k, n, sum(s) z FROM (SELECT a, sum(v) s FROM t GROUP BY a) JOIN r ON a = k GROUP BY k, n ORDER BY k, n"},
             {1, "SELECT rw, count(*) c FROM (SELECT s, sum(v) z FROM t GROUP BY s) q JOIN (SELECT w rw, n FROM r) ON q.s = rw GROUP BY rw ORDER BY rw"},
             {1, "SELECT a, n, sum(s) z FROM (SELECT a, sum(v) s FROM t GROUP BY a) LEFT JOIN r ON a = k GROUP BY a, n ORDER BY a, n"},
-            {1, "SELECT a, m, count(*) c FROM (SELECT a, max(b) m FROM t GROUP BY a) WHERE a IN (SELECT k FROM r) GROUP BY a, m ORDER BY a",
-                    "SELECT a, max(b) m, 1L c FROM t JOIN (SELECT DISTINCT k FROM r) ON a = k ORDER BY a"},
-            {1, "SELECT a, m, count(*) c FROM (SELECT a, max(b) m FROM t GROUP BY a) q WHERE NOT EXISTS (SELECT 1 FROM r WHERE r.k = q.a) GROUP BY a, m ORDER BY a",
-                    "SELECT a, max(b) m, 1L c FROM t LEFT JOIN (SELECT DISTINCT k, 1 one FROM r) ON a = k WHERE one IS NULL ORDER BY a"},
+            {1, "SELECT a, m, count(*) c FROM (SELECT a, max(b) m FROM t GROUP BY a) WHERE a IN (SELECT k FROM r) GROUP BY a, m ORDER BY a"},
+            {1, "SELECT a, m, count(*) c FROM (SELECT a, max(b) m FROM t GROUP BY a) q WHERE NOT EXISTS (SELECT 1 FROM r WHERE r.k = q.a) GROUP BY a, m ORDER BY a"},
             // the step after it aggregates again by a key of its own
             {1, "SELECT n, sum(z) y FROM (SELECT k, n, sum(s) z FROM (SELECT a, sum(v) s FROM t GROUP BY a) JOIN r ON a = k GROUP BY k, n) GROUP BY n ORDER BY n"},
             // a key is missing
@@ -94,9 +100,15 @@ public class RowPartitioningTest extends AbstractCairoTest {
     public void testGroupsOfManyBatchesInEachPart() throws Exception {
         // too few groups to partition them, so a morsel is a share of them that takes several batches
         final String sql = "SELECT x, m, count(*) c, sum(m) s FROM (SELECT v % 50_000 x, max(v) m FROM t GROUP BY v % 50_000) GROUP BY x, m ORDER BY x";
-        assertOnWorkers((compiler, context) -> {
+        final StringSink expected = new StringSink();
+        expected.put("x\tm\tc\ts\n");
+        for (int x = 0; x < 50_000; x++) {
+            final long m = x == 0 ? 50_000L : (x <= 10_000 ? x + 50_000L : x);
+            expected.put(x).put('\t').put(m).put("\t1\t").put(m).put('\n');
+        }
+        assertOnWorkers((compiler, context, model) -> {
             assertWholeGroups(1, sql, compiler, context);
-            assertRows(sql, sql, compiler, context);
+            assertRows(sql, expected, compiler, context);
         }, 60_000, 997);
     }
 
@@ -115,9 +127,9 @@ public class RowPartitioningTest extends AbstractCairoTest {
     @Test
     public void testNoRows() throws Exception {
         // a join may build the side without rows, whose parts are then not those of its output
-        assertOnWorkers((compiler, context) -> {
-            for (Object[] query : QUERIES) {
-                assertRows((String) query[1], (String) query[query.length - 1], compiler, context);
+        assertOnWorkers((compiler, context, model) -> {
+            for (int i = 0; i < QUERIES.length; i++) {
+                assertRows((String) QUERIES[i][1], model.expected(i), compiler, context);
             }
         }, 0, 997);
     }
@@ -137,25 +149,24 @@ public class RowPartitioningTest extends AbstractCairoTest {
                         + " FROM long_sequence(" + rows + "))", context);
                 engine.execute("CREATE TABLE r AS (SELECT CASE WHEN x % 23 = 0 THEN NULL ELSE (x % 1_500)::INT END k, x % 9 n,"
                         + " (x % 6)::VARCHAR w FROM long_sequence(3_000))", context);
-                queries.run(compiler, context);
+                queries.run(compiler, context, new ReferenceModel(rows, keys));
             }, configuration, LOG);
         });
     }
 
-    private static void assertQueries(SqlCompiler compiler, SqlExecutionContext context) throws Exception {
-        for (Object[] query : QUERIES) {
-            assertWholeGroups((int) query[0], (String) query[1], compiler, context);
-            assertRows((String) query[1], (String) query[query.length - 1], compiler, context);
+    private static void assertQueries(SqlCompiler compiler, SqlExecutionContext context, ReferenceModel model) throws Exception {
+        for (int i = 0; i < QUERIES.length; i++) {
+            final String sql = (String) QUERIES[i][1];
+            assertWholeGroups((int) QUERIES[i][0], sql, compiler, context);
+            assertRows(sql, model.expected(i), compiler, context);
         }
     }
 
     /**
-     * Checks that two executions of one plan of {@code sql} return the rows of {@code reference} on legacy.
+     * Checks that two executions of one plan of {@code sql} return {@code expected}.
      */
-    private static void assertRows(String sql, String reference, SqlCompiler compiler, SqlExecutionContext context) throws Exception {
-        final StringSink expected = new StringSink();
-        context.setQueryEngine(QueryEngine.LEGACY);
-        TestUtils.printSql(compiler, context, reference, expected);
+    private static void assertRows(String sql, CharSequence expected, SqlCompiler compiler, SqlExecutionContext context) throws Exception {
+        final QueryEngine previousEngine = context.getQueryEngine();
         context.setQueryEngine(QueryEngine.BATCH);
         final StringSink rows = new StringSink();
         try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
@@ -165,6 +176,8 @@ public class RowPartitioningTest extends AbstractCairoTest {
                     TestUtils.assertEquals(sql, expected, rows);
                 }
             }
+        } finally {
+            context.setQueryEngine(previousEngine);
         }
     }
 
@@ -173,14 +186,487 @@ public class RowPartitioningTest extends AbstractCairoTest {
      */
     private static void assertWholeGroups(int count, String sql, SqlCompiler compiler, SqlExecutionContext context) throws Exception {
         final StringSink sink = new StringSink();
+        final QueryEngine previousEngine = context.getQueryEngine();
         context.setQueryEngine(QueryEngine.BATCH);
-        TestUtils.printSql(compiler, context, "EXPLAIN " + sql, sink);
+        try {
+            TestUtils.printSql(compiler, context, "EXPLAIN " + sql, sink);
+        } finally {
+            context.setQueryEngine(previousEngine);
+        }
         final String plan = sink.toString();
         Assert.assertEquals(sql + '\n' + plan, count, plan.lines().filter(line -> line.endsWith(WHOLE_GROUPS_NOTE)).count());
     }
 
     @FunctionalInterface
     private interface Queries {
-        void run(SqlCompiler compiler, SqlExecutionContext context) throws Exception;
+        void run(SqlCompiler compiler, SqlExecutionContext context, ReferenceModel model) throws Exception;
+    }
+
+    /**
+     * Independent plain-Java model computing the exact output of every query in {@link #QUERIES}
+     * directly from the deterministic generators of {@code t} and {@code r}.
+     */
+    private static final class ReferenceModel {
+        private final TreeMap<Integer, long[]> byA = new TreeMap<>();
+        private final TreeMap<Long, long[]> byAB = new TreeMap<>();
+        private final TreeMap<Long, Long> sumVByABMod2 = new TreeMap<>();
+        private final TreeMap<Integer, Long> maxVByAWhereB2 = new TreeMap<>();
+        private final boolean[] hasS = new boolean[6];
+        private final long[] maxVByS = new long[6];
+        private final TreeMap<String, Long> maxVByW = new TreeMap<>(Comparator.nullsFirst(Comparator.naturalOrder()));
+        private final TreeMap<Double, Long> maxVByD = new TreeMap<>((a, b) -> {
+            final boolean na = Double.isNaN(a);
+            final boolean nb = Double.isNaN(b);
+            if (na && nb) {
+                return 0;
+            }
+            if (na) {
+                return -1;
+            }
+            if (nb) {
+                return 1;
+            }
+            return Double.compare(a, b);
+        });
+        private final boolean[] hasU = new boolean[101];
+        private final long[] maxVByU = new long[101];
+        private final int[] cntRByK = new int[1_500];
+        private final int[][] cntRByKN = new int[1_500][9];
+        private final int[] cntRByKNGt3 = new int[1_500];
+        private final int[] cntRByW = new int[6];
+        private final int[] cntRByN = new int[9];
+        private final int[] cntRNullByN = new int[9];
+        private final int cntRNullK;
+        private final int cntRNullNGt3;
+        private final int rows;
+        private final long totalSumV;
+
+        private ReferenceModel(int rows, int keys) {
+            this.rows = rows;
+            long sumAll = 0;
+            for (int x = 1; x <= rows; x++) {
+                final int a = (x % 11 == 0) ? Numbers.INT_NULL : (x % keys);
+                final int b = x % 7;
+                final long v = x;
+                sumAll += v;
+
+                final long[] aggA = byA.get(a);
+                if (aggA == null) {
+                    byA.put(a, new long[]{b, v, 1L});
+                } else {
+                    if (b > aggA[0]) {
+                        aggA[0] = b;
+                    }
+                    aggA[1] += v;
+                    aggA[2]++;
+                }
+
+                final long abKey = (((long) a) << 32) | (b & 0xFFFFFFFFL);
+                final long[] aggAB = byAB.get(abKey);
+                if (aggAB == null) {
+                    byAB.put(abKey, new long[]{v, v, 1L});
+                } else {
+                    if (v > aggAB[0]) {
+                        aggAB[0] = v;
+                    }
+                    aggAB[1] += v;
+                    aggAB[2]++;
+                }
+
+                if (b == 2) {
+                    maxVByAWhereB2.put(a, v);
+                }
+
+                final long amKey = (((long) a) << 32) | (b & 1L);
+                sumVByABMod2.merge(amKey, v, Long::sum);
+
+                final int sIdx = (x % 13 == 0) ? 0 : (x % 5) + 1;
+                hasS[sIdx] = true;
+                maxVByS[sIdx] = v;
+
+                final String w = (x % 17 == 0) ? null : Integer.toString(x % 401);
+                maxVByW.put(w, v);
+
+                final double d = (x % 19 == 0) ? Double.NaN : (x % 301) / 2.0;
+                maxVByD.put(d, v);
+
+                final int uLo = x % 101;
+                hasU[uLo] = true;
+                maxVByU[uLo] = v;
+            }
+            this.totalSumV = sumAll;
+
+            int nullK = 0;
+            int nullNGt3 = 0;
+            for (int x = 1; x <= 3_000; x++) {
+                final int n = x % 9;
+                cntRByW[x % 6]++;
+                cntRByN[n]++;
+                if (x % 23 == 0) {
+                    nullK++;
+                    cntRNullByN[n]++;
+                    if (n > 3) {
+                        nullNGt3++;
+                    }
+                } else {
+                    final int k = x % 1_500;
+                    cntRByK[k]++;
+                    cntRByKN[k][n]++;
+                    if (n > 3) {
+                        cntRByKNGt3[k]++;
+                    }
+                }
+            }
+            this.cntRNullK = nullK;
+            this.cntRNullNGt3 = nullNGt3;
+        }
+
+        private int countR(int a) {
+            if (a == Numbers.INT_NULL) {
+                return cntRNullK;
+            }
+            return a >= 0 && a < 1_500 ? cntRByK[a] : 0;
+        }
+
+        private int[] countRByN(int a) {
+            if (a == Numbers.INT_NULL) {
+                return cntRNullByN;
+            }
+            return a >= 0 && a < 1_500 ? cntRByKN[a] : null;
+        }
+
+        private int countRNGt3(int a) {
+            if (a == Numbers.INT_NULL) {
+                return cntRNullNGt3;
+            }
+            return a >= 0 && a < 1_500 ? cntRByKNGt3[a] : 0;
+        }
+
+        private StringSink expected(int q) {
+            final StringSink sink = new StringSink();
+            switch (q) {
+                case 0 -> {
+                    sink.put("a\tm\tc\n");
+                    for (Map.Entry<Integer, long[]> e : byA.entrySet()) {
+                        sink.put(e.getKey().intValue()).put('\t').put(e.getValue()[0]).put("\t1\n");
+                    }
+                }
+                case 1 -> {
+                    sink.put("m\ta\tz\tv\n");
+                    final List<long[]> list = new ArrayList<>(byAB.size());
+                    for (Map.Entry<Long, long[]> e : byAB.entrySet()) {
+                        final int a = (int) (e.getKey() >> 32);
+                        list.add(new long[]{a, e.getValue()[0], e.getValue()[1]});
+                    }
+                    list.sort((x, y) -> {
+                        int cmp = Integer.compare((int) x[0], (int) y[0]);
+                        if (cmp != 0) {
+                            return cmp;
+                        }
+                        cmp = Long.compare(x[1], y[1]);
+                        return cmp != 0 ? cmp : Long.compare(x[2], y[2]);
+                    });
+                    for (long[] row : list) {
+                        sink.put(row[1]).put('\t').put((int) row[0]).put('\t').put(row[2]).put('\t').put((double) row[2]).put('\n');
+                    }
+                }
+                case 2 -> {
+                    sink.put("a\tm\tc\tg\n");
+                    for (Map.Entry<Integer, Long> e : maxVByAWhereB2.entrySet()) {
+                        sink.put(e.getKey().intValue()).put('\t').put(e.getValue() % 3).put("\t1\t2\n");
+                    }
+                }
+                case 3 -> {
+                    sink.put("a\tm\tn\tc\n");
+                    for (Map.Entry<Long, Long> e : sumVByABMod2.entrySet()) {
+                        final int a = (int) (e.getKey() >> 32);
+                        final int m = (int) (e.getKey() & 1L);
+                        sink.put(a).put('\t').put(m).put('\t').put(e.getValue().longValue()).put("\t1\n");
+                    }
+                }
+                case 4 -> {
+                    sink.put("x\ty\tz\n");
+                    for (Map.Entry<Long, long[]> e : byAB.entrySet()) {
+                        final long cnt = e.getValue()[2];
+                        if (cnt > 1) {
+                            final int a = (int) (e.getKey() >> 32);
+                            final int b = (int) (long) e.getKey();
+                            final int xVal = a == Numbers.INT_NULL ? Numbers.INT_NULL : a + 1;
+                            sink.put(xVal).put('\t').put(b).put('\t').put(cnt).put('\n');
+                        }
+                    }
+                }
+                case 5 -> {
+                    sink.put("s\tm\tc\n");
+                    for (int i = 0; i < 6; i++) {
+                        if (hasS[i]) {
+                            if (i > 0) {
+                                sink.put(i - 1);
+                            }
+                            sink.put('\t').put(maxVByS[i]).put("\t1\n");
+                        }
+                    }
+                }
+                case 6 -> {
+                    sink.put("w\tm\tc\n");
+                    for (Map.Entry<String, Long> e : maxVByW.entrySet()) {
+                        if (e.getKey() != null) {
+                            sink.put(e.getKey());
+                        }
+                        sink.put('\t').put(e.getValue().longValue()).put("\t1\n");
+                    }
+                }
+                case 7 -> {
+                    sink.put("d\tm\tc\n");
+                    for (Map.Entry<Double, Long> e : maxVByD.entrySet()) {
+                        final double d = e.getKey();
+                        if (Numbers.isFinite(d)) {
+                            sink.put(d);
+                        } else {
+                            sink.put("null");
+                        }
+                        sink.put('\t').put(e.getValue().longValue()).put("\t1\n");
+                    }
+                }
+                case 8 -> {
+                    sink.put("u\tm\tc\n");
+                    final List<long[]> list = new ArrayList<>();
+                    for (int u = 0; u < 101; u++) {
+                        if (hasU[u]) {
+                            list.add(new long[]{u, maxVByU[u]});
+                        }
+                    }
+                    list.sort(Comparator.comparingLong(row -> row[1]));
+                    for (long[] row : list) {
+                        new Uuid(row[0], 1).toSink(sink);
+                        sink.put('\t').put(row[1]).put("\t1\n");
+                    }
+                }
+                case 9, 10 -> {
+                    sink.put(q == 9 ? "a\tn\tz\n" : "k\tn\tz\n");
+                    for (Map.Entry<Integer, long[]> e : byA.entrySet()) {
+                        final int a = e.getKey();
+                        final int[] byN = countRByN(a);
+                        if (byN != null) {
+                            final long sumV = e.getValue()[1];
+                            for (int n = 0; n < 9; n++) {
+                                if (byN[n] > 0) {
+                                    sink.put(a).put('\t').put(n).put('\t').put(sumV * byN[n]).put('\n');
+                                }
+                            }
+                        }
+                    }
+                }
+                case 11 -> {
+                    sink.put("rw\tc\n");
+                    for (int sv = 0; sv < 5; sv++) {
+                        if (hasS[sv + 1]) {
+                            sink.put(sv).put('\t').put(cntRByW[sv]).put('\n');
+                        }
+                    }
+                }
+                case 12 -> {
+                    sink.put("a\tn\tz\n");
+                    for (Map.Entry<Integer, long[]> e : byA.entrySet()) {
+                        final int a = e.getKey();
+                        final long sumV = e.getValue()[1];
+                        final int[] byN = countRByN(a);
+                        if (byN == null || countR(a) == 0) {
+                            sink.put(a).put("\tnull\t").put(sumV).put('\n');
+                        } else {
+                            for (int n = 0; n < 9; n++) {
+                                if (byN[n] > 0) {
+                                    sink.put(a).put('\t').put(n).put('\t').put(sumV * byN[n]).put('\n');
+                                }
+                            }
+                        }
+                    }
+                }
+                case 13 -> {
+                    sink.put("a\tm\tc\n");
+                    for (Map.Entry<Integer, long[]> e : byA.entrySet()) {
+                        final int a = e.getKey();
+                        if (countR(a) > 0) {
+                            sink.put(a).put('\t').put(e.getValue()[0]).put("\t1\n");
+                        }
+                    }
+                }
+                case 14 -> {
+                    sink.put("a\tm\tc\n");
+                    for (Map.Entry<Integer, long[]> e : byA.entrySet()) {
+                        final int a = e.getKey();
+                        if (countR(a) == 0) {
+                            sink.put(a).put('\t').put(e.getValue()[0]).put("\t1\n");
+                        }
+                    }
+                }
+                case 15 -> {
+                    sink.put("n\ty\n");
+                    final long[] yByN = new long[9];
+                    final boolean[] hasN = new boolean[9];
+                    for (Map.Entry<Integer, long[]> e : byA.entrySet()) {
+                        final int[] byN = countRByN(e.getKey());
+                        if (byN != null) {
+                            final long sumV = e.getValue()[1];
+                            for (int n = 0; n < 9; n++) {
+                                if (byN[n] > 0) {
+                                    yByN[n] += sumV * byN[n];
+                                    hasN[n] = true;
+                                }
+                            }
+                        }
+                    }
+                    for (int n = 0; n < 9; n++) {
+                        if (hasN[n]) {
+                            sink.put(n).put('\t').put(yByN[n]).put('\n');
+                        }
+                    }
+                }
+                case 16 -> {
+                    sink.put("m\tc\n");
+                    final long[] cntByM = new long[7];
+                    for (long[] agg : byA.values()) {
+                        cntByM[(int) agg[0]]++;
+                    }
+                    for (int m = 0; m < 7; m++) {
+                        if (cntByM[m] > 0) {
+                            sink.put(m).put('\t').put(cntByM[m]).put('\n');
+                        }
+                    }
+                }
+                case 17 -> {
+                    sink.put("a\tz\n");
+                    for (Map.Entry<Integer, long[]> e : byA.entrySet()) {
+                        sink.put(e.getKey().intValue()).put('\t').put(e.getValue()[1]).put('\n');
+                    }
+                }
+                case 18 -> {
+                    sink.put("z\tc\n");
+                    if (rows == 0) {
+                        sink.put("null\t0\n");
+                    } else {
+                        sink.put(totalSumV).put('\t').put(byA.size()).put('\n');
+                    }
+                }
+                case 19 -> {
+                    sink.put("x\tc\n");
+                    long nullCnt = 0;
+                    final long[] cntByMod = new long[10];
+                    for (Integer aObj : byA.keySet()) {
+                        final int a = aObj;
+                        if (a == Numbers.INT_NULL) {
+                            nullCnt++;
+                        } else {
+                            cntByMod[a % 10]++;
+                        }
+                    }
+                    if (nullCnt > 0) {
+                        sink.put("null\t").put(nullCnt).put('\n');
+                    }
+                    for (int m = 0; m < 10; m++) {
+                        if (cntByMod[m] > 0) {
+                            sink.put(m).put('\t').put(cntByMod[m]).put('\n');
+                        }
+                    }
+                }
+                case 20 -> {
+                    sink.put("x\tc\n");
+                    for (Integer aObj : byA.keySet()) {
+                        sink.put(aObj.intValue()).put("\t1\n");
+                    }
+                }
+                case 21 -> {
+                    sink.put("k\tz\n");
+                    long nullSum = 0;
+                    boolean hasNull = false;
+                    for (Map.Entry<Integer, long[]> e : byA.entrySet()) {
+                        final int a = e.getKey();
+                        final int matches = countR(a);
+                        if (a == Numbers.INT_NULL) {
+                            nullSum += e.getValue()[1] * (matches > 0 ? matches : 1L);
+                            hasNull = true;
+                        } else if (matches == 0) {
+                            nullSum += e.getValue()[1];
+                            hasNull = true;
+                        }
+                    }
+                    if (hasNull) {
+                        sink.put("null\t").put(nullSum).put('\n');
+                    }
+                    for (Map.Entry<Integer, long[]> e : byA.entrySet()) {
+                        final int a = e.getKey();
+                        if (a != Numbers.INT_NULL) {
+                            final int matches = countR(a);
+                            if (matches > 0) {
+                                sink.put(a).put('\t').put(e.getValue()[1] * matches).put('\n');
+                            }
+                        }
+                    }
+                }
+                case 22 -> {
+                    sink.put("a\tz\tc\n");
+                    long unmatchedRight = 0;
+                    for (int k = 0; k < 1_500; k++) {
+                        if (cntRByK[k] > 0 && !byA.containsKey(k)) {
+                            unmatchedRight += cntRByK[k];
+                        }
+                    }
+                    final long[] nullA = byA.get(Numbers.INT_NULL);
+                    if (nullA != null) {
+                        final long matchedNullCnt = cntRNullK > 0 ? cntRNullK : 1L;
+                        sink.put("null\t").put(nullA[1] * matchedNullCnt).put('\t').put(matchedNullCnt + unmatchedRight).put('\n');
+                    } else if (cntRNullK + unmatchedRight > 0) {
+                        sink.put("null\tnull\t").put(cntRNullK + unmatchedRight).put('\n');
+                    }
+                    for (Map.Entry<Integer, long[]> e : byA.entrySet()) {
+                        final int a = e.getKey();
+                        if (a == Numbers.INT_NULL) {
+                            continue;
+                        }
+                        final int matches = countR(a);
+                        final long cnt = matches > 0 ? matches : 1L;
+                        sink.put(a).put('\t').put(e.getValue()[1] * cnt).put('\t').put(cnt).put('\n');
+                    }
+                }
+                case 23 -> {
+                    sink.put("a\tz\tc\n");
+                    for (Map.Entry<Integer, long[]> e : byA.entrySet()) {
+                        final int a = e.getKey();
+                        final int matches = countRNGt3(a);
+                        final long cnt = matches > 0 ? matches : 1L;
+                        sink.put(a).put('\t').put(e.getValue()[1] * cnt).put('\t').put(cnt).put('\n');
+                    }
+                }
+                case 24 -> {
+                    sink.put("e\tc\n");
+                    for (int n = 0; n < 9; n++) {
+                        final double e = n / 2.0;
+                        if (maxVByD.containsKey(e)) {
+                            sink.put(e).put('\t').put(cntRByN[n]).put('\n');
+                        }
+                    }
+                }
+                case 25 -> {
+                    sink.put("a\tz\n");
+                    final TreeMap<Integer, Long> unionSum = new TreeMap<>();
+                    for (Map.Entry<Integer, long[]> e : byA.entrySet()) {
+                        unionSum.merge(e.getKey(), e.getValue()[1], Long::sum);
+                    }
+                    if (cntRNullK > 0) {
+                        unionSum.merge(Numbers.INT_NULL, (long) cntRNullK, Long::sum);
+                    }
+                    for (int k = 0; k < 1_500; k++) {
+                        if (cntRByK[k] > 0) {
+                            unionSum.merge(k, (long) cntRByK[k], Long::sum);
+                        }
+                    }
+                    for (Map.Entry<Integer, Long> e : unionSum.entrySet()) {
+                        sink.put(e.getKey().intValue()).put('\t').put(e.getValue().longValue()).put('\n');
+                    }
+                }
+                default -> throw new IllegalArgumentException("unknown query index: " + q);
+            }
+            return sink;
+        }
     }
 }

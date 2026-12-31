@@ -68,6 +68,10 @@ import org.junit.runners.Parameterized;
 import java.io.File;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.HashSet;
+import java.util.Map;
+import java.util.Set;
+import java.util.TreeMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.regex.Matcher;
@@ -168,16 +172,93 @@ public class ParquetUniversalDictAndRfPushdownTest extends AbstractCairoTest {
             );
 
             for (String src : new String[]{"udict_s1", "read_parquet('" + pqFile + "')"}) {
+                final boolean hasTail = "udict_s1".equals(src);
+                long chainedCnt = 0;
+                long chainedSumId = 0;
+                long chainedSumPad = 0;
+                final StringBuilder rfWhereBuf = new StringBuilder("id\tpad\tlbl\n");
+                long partialCnt = 0;
+                long partialSumId = 0;
+                long symNotNullCnt = 0;
+                long symNotNullSum = 0;
+                long symNullCnt = 0;
+                long symNullSum = 0;
+                long plainLikeCnt = 0;
+                long plainLikeSum = 0;
+                long plainNeqCnt = 0;
+                long plainNeqSum = 0;
+                final Map<String, Long> groupHostCounts = new TreeMap<>();
+
+                for (long x = 1; x <= 16_000; x++) {
+                    final int k = (int) (x % 50);
+                    final int a = (int) (x % 100);
+                    final int b = (int) ((x * 7) % 100);
+                    final boolean symNull = x % 11 == 0;
+                    final String url;
+                    if (x % 19 == 0) {
+                        url = null;
+                    } else if (x % 97 == 0) {
+                        url = "https://host_7/needle/path";
+                    } else if (x % 101 == 0) {
+                        url = "https://caf\u00e9_" + (x % 3) + "/needle";
+                    } else {
+                        url = "https://host_" + (x % 12) + "/other_" + (x % 4);
+                    }
+                    final String plainUrl = "plain_row_" + x + (x % 23 == 0 ? "_needle" : "_other");
+                    final boolean urlHasNeedle = url != null && url.contains("needle");
+                    if (k < 25 && urlHasNeedle) {
+                        chainedCnt++;
+                        chainedSumId += x;
+                        chainedSumPad += 96;
+                    }
+                    if (k < 10 && urlHasNeedle) {
+                        rfWhereBuf.append(x).append('\t').append(rpad("payload_" + x, 96, '.'))
+                                .append("\tlbl_").append(k + 1).append('\n');
+                    }
+                    if (urlHasNeedle && (a + b) > 120) {
+                        partialCnt++;
+                        partialSumId += x;
+                    }
+                    if (!symNull && urlHasNeedle) {
+                        symNotNullCnt++;
+                        symNotNullSum += x;
+                    }
+                    if (symNull && urlHasNeedle) {
+                        symNullCnt++;
+                        symNullSum += x;
+                    }
+                    if (plainUrl.contains("needle")) {
+                        plainLikeCnt++;
+                        plainLikeSum += x;
+                    }
+                    if (!plainUrl.equals("plain_row_1_other")) {
+                        plainNeqCnt++;
+                        plainNeqSum += x;
+                    }
+                    if (url != null && url.contains("host_")) {
+                        groupHostCounts.merge(url, 1L, Long::sum);
+                    }
+                }
+                if (hasTail) {
+                    // Tail row has plain_url = NULL; in QuestDB NULL <> 'plain_row_1_other' is TRUE.
+                    plainNeqCnt++;
+                    plainNeqSum += 999_999L;
+                }
+                final StringBuilder groupHostBuf = new StringBuilder("url\tc\n");
+                for (Map.Entry<String, Long> e : groupHostCounts.entrySet()) {
+                    groupHostBuf.append(e.getKey()).append('\t').append(e.getValue()).append('\n');
+                }
+
                 // A. Chained Stage-1 dict pushdown after Stage-0 fixed filter (lateFilterSplit)
                 final String chainedCount = "SELECT count() c FROM " + src + " WHERE k < 25 AND url LIKE '%needle%'";
-                assertBatchMatchesLegacy(chainedCount, chainedCount, compiler, context);
+                assertBatchMatchesExpected(chainedCount, "c\n" + chainedCnt + "\n", compiler, context);
                 final PlanAnalysis chainedCountEv = runWithEvidence(chainedCount, compiler, context);
                 Assert.assertTrue("expected dict dropped rows for " + chainedCount,
                         chainedCountEv.getMetric(PlanAnalysis.Metric.DICTIONARY_DROPPED_ROWS) > 0);
 
                 final String chainedSelect = "SELECT count() c, sum(id) s, sum(length(pad)) lp FROM " + src
                         + " WHERE k < 25 AND url LIKE '%needle%'";
-                assertBatchMatchesLegacy(chainedSelect, chainedSelect, compiler, context);
+                assertBatchMatchesExpected(chainedSelect, "c\ts\tlp\n" + chainedCnt + '\t' + chainedSumId + '\t' + chainedSumPad + '\n', compiler, context);
                 final PlanAnalysis chainedDictOn = runWithEvidence(chainedSelect, compiler, context);
                 final PlanAnalysis chainedDictOff = runWithEvidenceDictDisabled(engine, chainedSelect, compiler, context);
                 Assert.assertTrue("chained Stage-1 dict must drop rows on " + src,
@@ -192,7 +273,7 @@ public class ParquetUniversalDictAndRfPushdownTest extends AbstractCairoTest {
                 final String rfAndWhere = "SELECT /*+ leading(f d) runtime_filter */ f.id, f.pad, d.lbl"
                         + " FROM " + src + " f JOIN udict_dim d ON f.k = d.k"
                         + " WHERE f.url LIKE '%needle%'";
-                assertBatchMatchesLegacyBothParallelism(rfAndWhere, stripRfHint(rfAndWhere), compiler, context);
+                assertBatchMatchesExpectedBothParallelism(rfAndWhere, sortLinesWithHeader(rfWhereBuf.toString()), compiler, context);
                 final PlanAnalysis rfWhereEv = runWithEvidence(rfAndWhere, compiler, context);
                 Assert.assertTrue("Stage-1 static dict filter must drop rows after Stage-0 RF on " + src,
                         rfWhereEv.getMetric(PlanAnalysis.Metric.DICTIONARY_DROPPED_ROWS) > 0);
@@ -200,7 +281,7 @@ public class ParquetUniversalDictAndRfPushdownTest extends AbstractCairoTest {
                 // C. Partial-proof unprojected column discard (url proven & discarded while a + b > 120 stays unproven)
                 final String partialProof = "SELECT count() c, sum(id) s FROM " + src
                         + " WHERE url LIKE '%needle%' AND (a + b) > 120";
-                assertBatchMatchesLegacy(partialProof, partialProof, compiler, context);
+                assertBatchMatchesExpected(partialProof, countSumExpected(partialCnt, partialSumId), compiler, context);
                 final PlanAnalysis partialOn = runWithEvidence(partialProof, compiler, context);
                 final PlanAnalysis partialOff = runWithEvidenceDictDisabled(engine, partialProof, compiler, context);
                 Assert.assertTrue("partial proof must drop rows on " + src,
@@ -214,25 +295,25 @@ public class ParquetUniversalDictAndRfPushdownTest extends AbstractCairoTest {
                 // D. SYMBOL IS NOT NULL / IS NULL must NOT block subsequent testable dict conjunct
                 final String symNotNullAndUrl = "SELECT count() c, sum(id) s FROM " + src
                         + " WHERE sym IS NOT NULL AND url LIKE '%needle%'";
-                assertBatchMatchesLegacy(symNotNullAndUrl, symNotNullAndUrl, compiler, context);
+                assertBatchMatchesExpected(symNotNullAndUrl, countSumExpected(symNotNullCnt, symNotNullSum), compiler, context);
                 final PlanAnalysis symEv = runWithEvidence(symNotNullAndUrl, compiler, context);
                 Assert.assertTrue("SYMBOL IS NOT NULL must not block url dict pushdown on " + src,
                         symEv.getMetric(PlanAnalysis.Metric.DICTIONARY_DROPPED_ROWS) > 0);
 
                 final String symNullAndUrl = "SELECT count() c, sum(id) s FROM " + src
                         + " WHERE sym IS NULL AND url LIKE '%needle%'";
-                assertBatchMatchesLegacy(symNullAndUrl, symNullAndUrl, compiler, context);
+                assertBatchMatchesExpected(symNullAndUrl, countSumExpected(symNullCnt, symNullSum), compiler, context);
 
                 // E. PLAIN-only column: LIKE '%needle%' uses page-level SIMD text prefiltering while non-pattern
                 // predicates take the zero-I/O PLAIN short-circuit (has_dictionary == false).
                 final String plainLike = "SELECT count() c, sum(id) s FROM " + src + " WHERE plain_url LIKE '%needle%'";
-                assertBatchMatchesLegacy(plainLike, plainLike, compiler, context);
+                assertBatchMatchesExpected(plainLike, countSumExpected(plainLikeCnt, plainLikeSum), compiler, context);
                 final PlanAnalysis plainLikeEv = runWithEvidence(plainLike, compiler, context);
                 Assert.assertTrue("PLAIN-only LIKE must drop rows via page-level text prefilter on " + src,
                         plainLikeEv.getMetric(PlanAnalysis.Metric.DICTIONARY_DROPPED_ROWS) > 0);
 
                 final String plainNeq = "SELECT count() c, sum(id) s FROM " + src + " WHERE plain_url <> 'plain_row_1_other'";
-                assertBatchMatchesLegacy(plainNeq, plainNeq, compiler, context);
+                assertBatchMatchesExpected(plainNeq, countSumExpected(plainNeqCnt, plainNeqSum), compiler, context);
                 final PlanAnalysis plainNeqEv = runWithEvidence(plainNeq, compiler, context);
                 Assert.assertEquals("PLAIN-only non-pattern predicate must not read dictionary pages on " + src,
                         0L, plainNeqEv.getMetric(PlanAnalysis.Metric.DICTIONARY_PAGES));
@@ -243,7 +324,7 @@ public class ParquetUniversalDictAndRfPushdownTest extends AbstractCairoTest {
 
                 // F. LAYOUT_DICT propagation on driver-filtered VARCHAR
                 final String groupFiltered = "SELECT url, count() c FROM " + src + " WHERE url LIKE '%host_%' GROUP BY url";
-                assertBatchMatchesLegacy(groupFiltered, groupFiltered, compiler, context);
+                assertBatchMatchesExpected(groupFiltered, sortLinesWithHeader(groupHostBuf.toString()), compiler, context);
                 final PlanAnalysis dictLayoutEv = runWithEvidence(groupFiltered, compiler, context);
                 Assert.assertTrue("LAYOUT_DICT must stay active on filtered VARCHAR GROUP BY on " + src,
                         dictLayoutEv.getMetric(PlanAnalysis.Metric.DICT_ENCODED_COLUMNS) > 0);
@@ -337,55 +418,76 @@ public class ParquetUniversalDictAndRfPushdownTest extends AbstractCairoTest {
             engine.execute("INSERT INTO udict_all (id, ts) VALUES (999_999, '2024-02-02T00:00:00.000000Z')", context);
             engine.execute("ALTER TABLE udict_all CONVERT PARTITION TO PARQUET LIST '2024-02-01'", context);
 
-            final String[] predicates = {
+            // {predicate, bitmask of matching x % 10 residues (bits 0..9), whether NULL tail row (id=999_999) matches}
+            final Object[][] predicateSpecs = {
                     // String / VARCHAR predicates
-                    "url LIKE '%needle%'",
-                    "url LIKE 'https://host_2%'",
-                    "url LIKE '%/target'",
-                    "url ILIKE '%caf\u00e9%'",
-                    "url ~ '^https://host_[23]/.*'",
-                    "starts_with(url, 'https://host_2')",
-                    "right(url, 7) = '/target'",
-                    "strpos(url, 'needle') > 0",
-                    "length(url) > 21",
-                    "lower(url) = 'https://host_2/target'",
-                    "url != 'https://host_6/other'",
-                    "url IN ('https://host_2/target', '')",
-                    "url NOT IN ('https://host_6/other', 'https://host_7/other')",
-                    "url IS NULL",
-                    "url IS NOT NULL",
-                    "(url LIKE '%target%' OR url = '') AND url NOT LIKE '%music%'",
-                    "NOT (url LIKE '%other%')",
-                    "txt LIKE '%needle%'",
+                    {"url LIKE '%needle%'", residueMask(3, 4), false},
+                    {"url LIKE 'https://host_2%'", residueMask(2), false},
+                    {"url LIKE '%/target'", residueMask(2, 5), false},
+                    {"url ILIKE '%caf\u00e9%'", residueMask(4), false},
+                    {"url ~ '^https://host_[23]/.*'", residueMask(2, 3), false},
+                    {"starts_with(url, 'https://host_2')", residueMask(2), false},
+                    {"right(url, 7) = '/target'", residueMask(2, 5), false},
+                    {"strpos(url, 'needle') > 0", residueMask(3, 4), false},
+                    {"length(url) > 21", residueMask(3, 5), false},
+                    {"lower(url) = 'https://host_2/target'", residueMask(2), false},
+                    {"url != 'https://host_6/other'", residueMask(0, 1, 2, 3, 4, 5, 7, 8, 9), true},
+                    {"url IN ('https://host_2/target', '')", residueMask(1, 2), false},
+                    {"url NOT IN ('https://host_6/other', 'https://host_7/other')", residueMask(0, 1, 2, 3, 4, 5, 8, 9), true},
+                    {"url IS NULL", residueMask(0), true},
+                    {"url IS NOT NULL", residueMask(1, 2, 3, 4, 5, 6, 7, 8, 9), false},
+                    {"(url LIKE '%target%' OR url = '') AND url NOT LIKE '%music%'", residueMask(1, 2), false},
+                    {"NOT (url LIKE '%other%')", residueMask(0, 1, 2, 3, 4, 5), true},
+                    {"txt LIKE '%needle%'", residueMask(2), false},
                     // Numeric / temporal / UUID / IPv4 / DECIMAL / GEOHASH / CHAR predicates
-                    "i < 0",
-                    "i >= 2",
-                    "i BETWEEN -2 AND 2",
-                    "i != 1",
-                    "i IN (-4, 0, 3)",
-                    "i * 2 + 1 > 5",
-                    "i::LONG = 3L",
-                    "l BETWEEN -1 AND 2",
-                    "s > 0",
-                    "b < 0",
-                    "d = 0.0",
-                    "d IS NULL",
-                    "d > 5.0",
-                    "f = 0.0",
-                    "dt >= '1970-01-02'",
-                    "ts_col < '1970-01-01'",
-                    "tns >= '1970-01-01'",
-                    "u = to_uuid(3, 1)",
-                    "ip >= '128.0.0.1'::IPv4",
-                    "dec >= 2.00m",
-                    "geo = 3::GEOHASH(6c)",
-                    "ch = 'D'"
+                    {"i < 0", residueMask(1, 2, 3, 4), false},
+                    {"i >= 2", residueMask(7, 8, 9), false},
+                    {"i BETWEEN -2 AND 2", residueMask(3, 4, 5, 6, 7), false},
+                    {"i != 1", residueMask(0, 1, 2, 3, 4, 5, 7, 8, 9), true},
+                    {"i IN (-4, 0, 3)", residueMask(1, 5, 8), false},
+                    {"i * 2 + 1 > 5", residueMask(8, 9), false},
+                    {"i::LONG = 3L", residueMask(8), false},
+                    {"l BETWEEN -1 AND 2", residueMask(4, 5, 6, 7), false},
+                    {"s > 0", residueMask(6, 7, 8, 9), false},
+                    {"b < 0", residueMask(0, 1, 2, 3, 4), false},
+                    {"d = 0.0", residueMask(1, 2), false},
+                    {"d IS NULL", residueMask(0, 3, 4), true},
+                    {"d > 5.0", residueMask(5, 6, 7, 8, 9), false},
+                    {"f = 0.0", residueMask(1), false},
+                    {"dt >= '1970-01-02'", residueMask(6, 7, 8, 9), false},
+                    {"ts_col < '1970-01-01'", residueMask(1, 2, 3, 4), false},
+                    {"tns >= '1970-01-01'", residueMask(5, 6, 7, 8, 9), false},
+                    {"u = to_uuid(3, 1)", residueMask(3), false},
+                    {"ip >= '128.0.0.1'::IPv4", residueMask(2, 3, 4, 5, 6, 7, 8, 9), false},
+                    {"dec >= 2.00m", residueMask(5, 6, 7, 8, 9), false},
+                    {"geo = 3::GEOHASH(6c)", residueMask(3), false},
+                    {"ch = 'D'", residueMask(4), false}
             };
+            final long[] residueSum = new long[10];
+            for (long x = 1; x <= 12_000; x++) {
+                residueSum[(int) (x % 10)] += x;
+            }
 
             for (String src : new String[]{"udict_all", "read_parquet('" + pqFile + "')"}) {
-                for (String pred : predicates) {
+                final boolean hasTail = "udict_all".equals(src);
+                for (Object[] spec : predicateSpecs) {
+                    final String pred = (String) spec[0];
+                    final int mask = (Integer) spec[1];
+                    final boolean tailMatches = (Boolean) spec[2];
+                    long expectedCount = 0;
+                    long expectedSum = 0;
+                    for (int r = 0; r < 10; r++) {
+                        if ((mask & (1 << r)) != 0) {
+                            expectedCount += 1_200;
+                            expectedSum += residueSum[r];
+                        }
+                    }
+                    if (hasTail && tailMatches) {
+                        expectedCount++;
+                        expectedSum += 999_999L;
+                    }
                     final String sql = "SELECT count() c, sum(id) s FROM " + src + " WHERE " + pred;
-                    assertBatchMatchesLegacy(sql, sql, compiler, context);
+                    assertBatchMatchesExpected(sql, countSumExpected(expectedCount, expectedSum), compiler, context);
                     final PlanAnalysis ev = runWithEvidence(sql, compiler, context);
                     Assert.assertTrue(
                             "expected dictionary pushdown dropped rows > 0 for [" + sql + "], got "
@@ -469,19 +571,74 @@ public class ParquetUniversalDictAndRfPushdownTest extends AbstractCairoTest {
             engine.execute("ALTER TABLE udict_mixed CONVERT PARTITION TO PARQUET LIST '2024-04-02'", context);
             engine.execute("ALTER TABLE udict_mixed CONVERT PARTITION TO PARQUET LIST '2024-04-03'", context);
 
-            // Exact SQL 3VL semantics across non-null dict + nullable PLAIN + all-NULL partitions
-            for (String pred : new String[]{
-                    "d IS NULL",
-                    "d IS NOT NULL",
-                    "f IS NULL",
-                    "ch IS NULL",
-                    "url IS NULL",
-                    "url LIKE '%/2'",
-                    "NOT (url LIKE '%/2')",
-                    "d != 2.5"
-            }) {
-                final String sql = "SELECT count() c, sum(id) s FROM udict_mixed WHERE " + pred;
-                assertBatchMatchesLegacy(sql, sql, compiler, context);
+            // Exact SQL semantics across non-null dict + nullable PLAIN + all-NULL partitions
+            long nullCnt = 0;
+            long nullSum = 0;
+            long notNullCnt = 0;
+            long notNullSum = 0;
+            long like2Cnt = 0;
+            long like2Sum = 0;
+            long notLike2Cnt = 0;
+            long notLike2Sum = 0;
+            for (long x = 1; x <= 4_000; x++) {
+                // Partition 1: all non-null
+                notNullCnt++;
+                notNullSum += x;
+                if (x % 5 == 2) {
+                    like2Cnt++;
+                    like2Sum += x;
+                } else {
+                    notLike2Cnt++;
+                    notLike2Sum += x;
+                }
+                // Partition 2: NULL when x % 7 == 0
+                final long id2 = 4_000 + x;
+                if (x % 7 == 0) {
+                    nullCnt++;
+                    nullSum += id2;
+                    notLike2Cnt++;
+                    notLike2Sum += id2;
+                } else {
+                    notNullCnt++;
+                    notNullSum += id2;
+                    if (x % 5 == 2) {
+                        like2Cnt++;
+                        like2Sum += id2;
+                    } else {
+                        notLike2Cnt++;
+                        notLike2Sum += id2;
+                    }
+                }
+                // Partition 3: all NULL
+                final long id3 = 8_000 + x;
+                nullCnt++;
+                nullSum += id3;
+                notLike2Cnt++;
+                notLike2Sum += id3;
+            }
+            // Tail row: id = 999_999, all NULL
+            nullCnt++;
+            nullSum += 999_999L;
+            notLike2Cnt++;
+            notLike2Sum += 999_999L;
+
+            final String expectedNull = countSumExpected(nullCnt, nullSum);
+            final String expectedNotNull = countSumExpected(notNullCnt, notNullSum);
+            final String expectedLike2 = countSumExpected(like2Cnt, like2Sum);
+            final String expectedNotLike2 = countSumExpected(notLike2Cnt, notLike2Sum);
+            final String[][] mixedPreds = {
+                    {"d IS NULL", expectedNull},
+                    {"d IS NOT NULL", expectedNotNull},
+                    {"f IS NULL", expectedNull},
+                    {"ch IS NULL", expectedNull},
+                    {"url IS NULL", expectedNull},
+                    {"url LIKE '%/2'", expectedLike2},
+                    {"NOT (url LIKE '%/2')", expectedNotLike2},
+                    {"d != 2.5", expectedNotLike2}
+            };
+            for (String[] mp : mixedPreds) {
+                final String sql = "SELECT count() c, sum(id) s FROM udict_mixed WHERE " + mp[0];
+                assertBatchMatchesExpected(sql, mp[1], compiler, context);
             }
 
             // Volatile / non-deterministic functions MUST NOT be placed in the dictionary filter!
@@ -547,10 +704,19 @@ public class ParquetUniversalDictAndRfPushdownTest extends AbstractCairoTest {
                     context
             );
 
+            final StringBuilder expectedSingBuf = new StringBuilder("id\tdid\n");
+            for (long x = 1; x <= 2_000; x++) {
+                expectedSingBuf.append(x).append("\t1\n");
+            }
+            for (long x = 22_001; x <= 24_000; x++) {
+                expectedSingBuf.append(x).append("\t2\n");
+            }
+            final String expectedSing = sortLinesWithHeader(expectedSingBuf.toString());
+
             for (String src : new String[]{"rf_sing_fact", "read_parquet('" + singFile + "')"}) {
                 final String singSql = "SELECT /*+ leading(f d) runtime_filter */ f.id, d.did"
                         + " FROM " + src + " f JOIN rf_sing_dim d ON f.k_const = d.k";
-                assertBatchMatchesLegacyBothParallelism(singSql, stripRfHint(singSql), compiler, context);
+                assertBatchMatchesExpectedBothParallelism(singSql, expectedSing, compiler, context);
                 final String analyze = explain("EXPLAIN ANALYZE " + singSql, QueryEngine.BATCH, compiler, context);
                 assertPrunedRatioAtLeast(PRUNED_ROW_GROUPS_PATTERN, analyze, 10, "singleton RG >64 keys on " + src);
             }
@@ -611,16 +777,35 @@ public class ParquetUniversalDictAndRfPushdownTest extends AbstractCairoTest {
                     context
             );
 
+            final Set<Long> bloomLongTargets = new HashSet<>();
+            final Set<String> bloomStrTargets = new HashSet<>();
+            for (long x : new long[]{14_010L, 14_020L, 14_030L}) {
+                bloomLongTargets.add(bloomFactLongKey(x));
+                bloomStrTargets.add(bloomFactStrKey(x));
+            }
+            final StringBuilder expectedLongBloomBuf = new StringBuilder("id\tdid\n");
+            final StringBuilder expectedStrBloomBuf = new StringBuilder("id\tdid\n");
+            for (long x = 1; x <= 20_000; x++) {
+                if (bloomLongTargets.contains(bloomFactLongKey(x))) {
+                    expectedLongBloomBuf.append(x).append("\t1\n");
+                }
+                if (bloomStrTargets.contains(bloomFactStrKey(x))) {
+                    expectedStrBloomBuf.append(x).append("\t1\n");
+                }
+            }
+            final String expectedLongBloom = sortLinesWithHeader(expectedLongBloomBuf.toString());
+            final String expectedStrBloom = sortLinesWithHeader(expectedStrBloomBuf.toString());
+
             for (String src : new String[]{"rf_bloom_fact", "read_parquet('" + bloomFile + "')"}) {
                 final String longBloomSql = "SELECT /*+ leading(f d) runtime_filter */ f.id, d.did"
                         + " FROM " + src + " f JOIN rf_bloom_dim_long d ON f.k_bloom = d.k";
-                assertBatchMatchesLegacyBothParallelism(longBloomSql, stripRfHint(longBloomSql), compiler, context);
+                assertBatchMatchesExpectedBothParallelism(longBloomSql, expectedLongBloom, compiler, context);
                 final String longAnalyze = explain("EXPLAIN ANALYZE " + longBloomSql, QueryEngine.BATCH, compiler, context);
                 assertPrunedRatioAtLeast(PRUNED_ROW_GROUPS_PATTERN, longAnalyze, 7, "LONG Bloom RG pruning on " + src);
 
                 final String strBloomSql = "SELECT /*+ leading(f d) runtime_filter */ f.id, d.did"
                         + " FROM " + src + " f JOIN rf_bloom_dim_str d ON f.v_bloom = d.v";
-                assertBatchMatchesLegacyBothParallelism(strBloomSql, stripRfHint(strBloomSql), compiler, context);
+                assertBatchMatchesExpectedBothParallelism(strBloomSql, expectedStrBloom, compiler, context);
                 final String strAnalyze = explain("EXPLAIN ANALYZE " + strBloomSql, QueryEngine.BATCH, compiler, context);
                 assertPrunedRatioAtLeast(PRUNED_ROW_GROUPS_PATTERN, strAnalyze, 7, "VARCHAR Bloom RG pruning on " + src);
             }
@@ -678,24 +863,38 @@ public class ParquetUniversalDictAndRfPushdownTest extends AbstractCairoTest {
             );
 
             // read_parquet() range + constant-page PageIndex pruning
+            final StringBuilder expectedRpMono = new StringBuilder("id\tdid\n");
+            for (long x = 1; x <= 40; x++) {
+                expectedRpMono.append(10_000L + x).append('\t').append(x).append('\n');
+            }
             final String rpMonoSql = "SELECT /*+ leading(p d) runtime_filter */ p.id, d.did"
                     + " FROM read_parquet('" + piFile + "') p JOIN rf_pi_d_mono d ON p.k_mono = d.k";
-            assertBatchMatchesLegacyBothParallelism(rpMonoSql, stripRfHint(rpMonoSql), compiler, context);
+            assertBatchMatchesExpectedBothParallelism(rpMonoSql, sortLinesWithHeader(expectedRpMono.toString()), compiler, context);
             assertPrunedRatioAtLeast(PRUNED_PAGES_PATTERN,
                     explain("EXPLAIN ANALYZE " + rpMonoSql, QueryEngine.BATCH, compiler, context),
                     1, "read_parquet PageIndex range pruning");
 
+            final StringBuilder expectedRpConst = new StringBuilder("id\tpad\tdid\n");
+            for (long x = 1; x <= 500; x++) {
+                expectedRpConst.append(x).append('\t').append(rpad("pi_" + x, 64, '.')).append("\t1\n");
+            }
+            for (long x = 19_501; x <= 20_000; x++) {
+                expectedRpConst.append(x).append('\t').append(rpad("pi_" + x, 64, '.')).append("\t2\n");
+            }
             final String rpConstSql = "SELECT /*+ leading(p d) runtime_filter */ p.id, p.pad, d.did"
                     + " FROM read_parquet('" + piFile + "') p JOIN rf_pi_d_const d ON p.k_step = d.k";
-            assertBatchMatchesLegacyBothParallelism(rpConstSql, stripRfHint(rpConstSql), compiler, context);
+            assertBatchMatchesExpectedBothParallelism(rpConstSql, sortLinesWithHeader(expectedRpConst.toString()), compiler, context);
             assertPrunedRatioAtLeast(PRUNED_PAGES_PATTERN,
                     explain("EXPLAIN ANALYZE " + rpConstSql, QueryEngine.BATCH, compiler, context),
                     1, "read_parquet PageIndex constant-page pruning");
 
             // Designated timestamp join key PageIndex pruning on FORMAT PARQUET table
+            final String expectedTs = sortLinesWithHeader("id\tpad\tdid\n"
+                    + "10\t" + rpad("pi_10", 64, '.') + "\t10\n"
+                    + "19990\t" + rpad("pi_19990", 64, '.') + "\t19990\n");
             final String tsSql = "SELECT /*+ leading(f d) runtime_filter */ f.id, f.pad, d.did"
                     + " FROM rf_pi_src f JOIN rf_pi_d_ts d ON f.ts = d.ts";
-            assertBatchMatchesLegacyBothParallelism(tsSql, stripRfHint(tsSql), compiler, context);
+            assertBatchMatchesExpectedBothParallelism(tsSql, expectedTs, compiler, context);
             assertPrunedRatioAtLeast(PRUNED_PAGES_PATTERN,
                     explain("EXPLAIN ANALYZE " + tsSql, QueryEngine.BATCH, compiler, context),
                     1, "designated timestamp PageIndex pruning");
@@ -827,80 +1026,120 @@ public class ParquetUniversalDictAndRfPushdownTest extends AbstractCairoTest {
             );
             engine.execute("CREATE TABLE rf_types_empty (i INT, l LONG, v VARCHAR)", context);
 
-            final String[] keyPairs = {
-                    "f.by = d.by",
-                    "f.sh = d.sh",
-                    "f.i = d.i",
-                    "f.l = d.l",
-                    "f.fl = d.fl",
-                    "f.db = d.db",
-                    "f.bo = d.bo",
-                    "f.dt = d.dt",
-                    "f.ts_col = d.ts_col",
-                    "f.tns = d.tns",
-                    "f.v = d.v",
-                    "f.s = d.s",
-                    "f.sym = d.sym",
-                    "f.u = d.u",
-                    "f.ip = d.ip",
-                    "f.dec = d.dec",
-                    "f.geo = d.geo",
+            long mod5Cnt = 0;
+            long mod5Sum = 0;
+            long mod10Cnt = 0;
+            long mod10Sum = 0;
+            long mod20Cnt = 0;
+            long mod20Sum = 0;
+            long boCnt = 0;
+            long boSum = 0;
+            long all12kSum = 0;
+            for (long x = 1; x <= 12_000; x++) {
+                all12kSum += x;
+                final long rg = (x - 1) / 2_000;
+                if (rg >= 4) {
+                    boCnt++;
+                    boSum += x;
+                }
+                if (rg == 4) {
+                    if (x % 5 == 2) {
+                        mod5Cnt++;
+                        mod5Sum += x;
+                    }
+                    if (x % 10 == 2) {
+                        mod10Cnt++;
+                        mod10Sum += x;
+                    }
+                    if (x % 20 == 2) {
+                        mod20Cnt++;
+                        mod20Sum += x;
+                    }
+                }
+            }
+            final String expMod5 = countSumExpected(mod5Cnt, mod5Sum);
+            final String expMod10 = countSumExpected(mod10Cnt, mod10Sum);
+            final String expMod20 = countSumExpected(mod20Cnt, mod20Sum);
+            // QuestDB hash-join keys compare FLOAT/DOUBLE bitwise, so -0.0 does not match +0.0.
+            final String expNegZero = countSumExpected(0, 0L);
+            final String expBo = countSumExpected(boCnt, boSum);
+
+            final String[][] keyPairSpecs = {
+                    {"f.by = d.by", expMod5},
+                    {"f.sh = d.sh", expMod10},
+                    {"f.i = d.i", expMod20},
+                    {"f.l = d.l", expMod20},
+                    {"f.fl = d.fl", expNegZero},
+                    {"f.db = d.db", expNegZero},
+                    {"f.bo = d.bo", expBo},
+                    {"f.dt = d.dt", expMod5},
+                    {"f.ts_col = d.ts_col", expMod5},
+                    {"f.tns = d.tns", expMod5},
+                    {"f.v = d.v", expMod10},
+                    {"f.s = d.s", expMod10},
+                    {"f.sym = d.sym", expMod10},
+                    {"f.u = d.u", expMod10},
+                    {"f.ip = d.ip", expMod10},
+                    {"f.dec = d.dec", expMod10},
+                    {"f.geo = d.geo", expMod5},
                     // Cross-type joins supported natively in QuestDB (TIMESTAMP <-> TIMESTAMP_NS, SYMBOL <-> VARCHAR/STRING)
-                    "f.ts_col = d.tns",
-                    "f.tns = d.ts_col",
-                    "f.sym = d.v",
-                    "f.sym = d.s",
-                    "f.v = d.s"
+                    {"f.ts_col = d.tns", expMod5},
+                    {"f.tns = d.ts_col", expMod5},
+                    {"f.sym = d.v", expMod10},
+                    {"f.sym = d.s", expMod10},
+                    {"f.v = d.s", expMod10}
             };
 
             for (String src : new String[]{"rf_types_fact", "read_parquet('" + typesFile + "')"}) {
-                for (String cond : keyPairs) {
+                final boolean hasTail = "rf_types_fact".equals(src);
+                final long totalRows = hasTail ? 12_001L : 12_000L;
+                final long totalSum = hasTail ? all12kSum + 999_999L : all12kSum;
+                for (String[] pair : keyPairSpecs) {
                     final String sql = "SELECT /*+ leading(f d) runtime_filter */ count() c, sum(f.id) s"
-                            + " FROM " + src + " f JOIN rf_types_dim d ON " + cond;
-                    assertBatchMatchesLegacy(sql, stripRfHint(sql), compiler, context);
+                            + " FROM " + src + " f JOIN rf_types_dim d ON " + pair[0];
+                    assertBatchMatchesExpected(sql, pair[1], compiler, context);
                 }
 
                 // Empty build side -> 0 rows immediately, all RGs pruned!
                 final String emptySql = "SELECT /*+ leading(f d) runtime_filter */ f.id, d.i"
                         + " FROM " + src + " f JOIN rf_types_empty d ON f.i = d.i";
-                assertBatchMatchesLegacyBothParallelism(emptySql, stripRfHint(emptySql), compiler, context);
-                TestUtils.assertEquals("id\ti\n", rows(emptySql, QueryEngine.BATCH, compiler, context));
+                assertBatchMatchesExpectedBothParallelism(emptySql, "id\ti\n", compiler, context);
 
                 // LEFT / RIGHT / SEMI / ANTI joins & NULL-safe INTERSECT must preserve exact SQL semantics!
                 final String leftSql = "SELECT /*+ leading(f d) runtime_filter */ count() c, count(d.did) matched"
                         + " FROM " + src + " f LEFT JOIN rf_types_dim d ON f.i = d.i";
-                assertBatchMatchesLegacy(leftSql, stripRfHint(leftSql), compiler, context);
+                assertBatchMatchesExpected(leftSql, "c\tmatched\n" + totalRows + '\t' + mod20Cnt + '\n', compiler, context);
 
                 final String rightSql = "SELECT /*+ leading(f d) runtime_filter */ count() c, sum(f.id) s"
                         + " FROM " + src + " f RIGHT JOIN rf_types_dim d ON f.i = d.i";
-                assertBatchMatchesLegacy(rightSql, stripRfHint(rightSql), compiler, context);
+                assertBatchMatchesExpected(rightSql, expMod20, compiler, context);
 
                 final String semiSql = "SELECT /*+ runtime_filter */ count() c, sum(f.id) s"
                         + " FROM " + src + " f WHERE EXISTS (SELECT 1 FROM rf_types_dim d WHERE d.i = f.i)";
-                final String semiOracle = "SELECT count() c, sum(f.id) s"
-                        + " FROM " + src + " f JOIN (SELECT DISTINCT i FROM rf_types_dim) d ON f.i = d.i";
-                assertBatchMatchesLegacy(semiSql, semiOracle, compiler, context);
+                assertBatchMatchesExpected(semiSql, expMod20, compiler, context);
 
                 final String antiSql = "SELECT /*+ runtime_filter */ count() c, sum(f.id) s"
                         + " FROM " + src + " f WHERE NOT EXISTS (SELECT 1 FROM rf_types_dim d WHERE d.i = f.i)";
-                final String antiOracle = "SELECT count() c, sum(f.id) s"
-                        + " FROM " + src + " f LEFT JOIN (SELECT DISTINCT i, 1 marker FROM rf_types_dim) d ON f.i = d.i"
-                        + " WHERE d.marker IS NULL";
-                assertBatchMatchesLegacy(antiSql, antiOracle, compiler, context);
+                assertBatchMatchesExpected(antiSql, countSumExpected(totalRows - mod20Cnt, totalSum - mod20Sum), compiler, context);
 
                 final String intersectNullSql = "SELECT /*+ runtime_filter */ i FROM " + src
                         + " INTERSECT (SELECT i FROM rf_types_dim UNION ALL SELECT NULL::INT)";
-                assertBatchMatchesLegacy(intersectNullSql, stripRfHint(intersectNullSql), compiler, context);
+                assertBatchMatchesExpected(intersectNullSql, "i\n4002\nnull\n", compiler, context);
             }
 
             // Parquet schema widening via ALTER COLUMN TYPE (physical Parquet INT/SHORT/TIMESTAMP -> logical LONG/TIMESTAMP_NS)
             engine.execute("ALTER TABLE rf_types_fact ALTER COLUMN i TYPE LONG", context);
             engine.execute("ALTER TABLE rf_types_fact ALTER COLUMN sh TYPE LONG", context);
             engine.execute("ALTER TABLE rf_types_fact ALTER COLUMN ts_col TYPE TIMESTAMP_NS", context);
-            for (String cond : new String[]{"f.i = d.l", "f.sh = d.l", "f.ts_col = d.tns"}) {
+            final String[][] widenedCases = {
+                    {"f.i = d.l", expMod20},
+                    {"f.sh = d.l", "c\ts\n0\tnull\n"},
+                    {"f.ts_col = d.tns", expMod5}
+            };
+            for (String[] wc : widenedCases) {
                 final String widenedSql = "SELECT /*+ leading(f d) runtime_filter */ count() c, sum(f.id) s"
-                        + " FROM rf_types_fact f JOIN rf_types_dim d ON " + cond;
-                assertBatchMatchesLegacy(widenedSql, stripRfHint(widenedSql), compiler, context);
+                        + " FROM rf_types_fact f JOIN rf_types_dim d ON " + wc[0];
+                assertBatchMatchesExpected(widenedSql, wc[1], compiler, context);
             }
         });
     }
@@ -968,15 +1207,14 @@ public class ParquetUniversalDictAndRfPushdownTest extends AbstractCairoTest {
                                 (1, ('2024-07-01'::TIMESTAMP + 20_000L), ('2024-07-03'::TIMESTAMP)::DATE)""",
                     context
             );
+            final String expectedNarrow = countSumExpected(2_000, 10_001_000L);
             final String narrowNsSql = "SELECT /*+ leading(f d) runtime_filter */ count() c, sum(f.id) s"
                     + " FROM l3_narrow_fact f JOIN l3_narrow_dim d ON f.t_ns = d.t_us";
-            assertBatchMatchesLegacyBothParallelism(narrowNsSql, stripRfHint(narrowNsSql), compiler, context);
-            Assert.assertFalse(rows(narrowNsSql, QueryEngine.BATCH, compiler, context).contains("\n0\t"));
+            assertBatchMatchesExpectedBothParallelism(narrowNsSql, expectedNarrow, compiler, context);
 
             final String narrowUsSql = "SELECT /*+ leading(f d) runtime_filter */ count() c, sum(f.id) s"
                     + " FROM l3_narrow_fact f JOIN l3_narrow_dim d ON f.t_us = d.d_dt";
-            assertBatchMatchesLegacyBothParallelism(narrowUsSql, stripRfHint(narrowUsSql), compiler, context);
-            Assert.assertFalse(rows(narrowUsSql, QueryEngine.BATCH, compiler, context).contains("\n0\t"));
+            assertBatchMatchesExpectedBothParallelism(narrowUsSql, expectedNarrow, compiler, context);
 
             // R1: Widening ALTER COLUMN (TIMESTAMP -> TIMESTAMP_NS) wraps values past 2262 via wrapping_mul
             //     on decode ('2500-01-01'::TIMESTAMP -> -1_721_518_473_709_551_616), so RF stats pruning must
@@ -1012,8 +1250,7 @@ public class ParquetUniversalDictAndRfPushdownTest extends AbstractCairoTest {
 
             final String wrapNsSql = "SELECT /*+ leading(f d) runtime_filter */ count() c, sum(f.id) s"
                     + " FROM l3_wrap_fact f JOIN l3_wrap_dim d ON f.t_us = d.tns";
-            assertBatchMatchesLegacyBothParallelism(wrapNsSql, stripRfHint(wrapNsSql), compiler, context);
-            Assert.assertFalse(rows(wrapNsSql, QueryEngine.BATCH, compiler, context).contains("\n0\t"));
+            assertBatchMatchesExpectedBothParallelism(wrapNsSql, countSumExpected(2_000, 2_001_000L), compiler, context);
 
             // C2/R3: Widening SHORT/BYTE -> LONG/INT on a Parquet partition where RG 0 has parquetColIdx >= 0,
             //        parquetColType = SHORT/BYTE, and 100% def_level == 0 column-top NULLs (is_all_null == true)
@@ -1054,19 +1291,11 @@ public class ParquetUniversalDictAndRfPushdownTest extends AbstractCairoTest {
 
             final String wideShortIntersect = "SELECT /*+ runtime_filter */ sh FROM l3_wide_null"
                     + " INTERSECT SELECT sh FROM l3_wide_null_dim";
-            assertBatchMatchesLegacy(wideShortIntersect, stripRfHint(wideShortIntersect), compiler, context);
-            Assert.assertTrue(
-                    "expected NULL row in widened SHORT -> LONG INTERSECT",
-                    rows(wideShortIntersect, QueryEngine.BATCH, compiler, context).contains("null")
-            );
+            assertBatchMatchesExpected(wideShortIntersect, "sh\nnull\n", compiler, context);
 
             final String wideByteIntersect = "SELECT /*+ runtime_filter */ by FROM l3_wide_null"
                     + " INTERSECT SELECT by FROM l3_wide_null_dim";
-            assertBatchMatchesLegacy(wideByteIntersect, stripRfHint(wideByteIntersect), compiler, context);
-            Assert.assertTrue(
-                    "expected NULL row in widened BYTE -> INT INTERSECT",
-                    rows(wideByteIntersect, QueryEngine.BATCH, compiler, context).contains("null")
-            );
+            assertBatchMatchesExpected(wideByteIntersect, "by\nnull\n", compiler, context);
 
             // C3: Float/Double Bloom filter containing ONLY -0.0 inside [-1.0, 1.0] RGs must NOT be skipped
             //     when build side contains +0.0!
@@ -1120,22 +1349,20 @@ public class ParquetUniversalDictAndRfPushdownTest extends AbstractCairoTest {
                 // -0.0 build key probing RG whose Bloom filter hashed -0.0 must NEVER be falsely skipped!
                 final String f32NegSql = "SELECT /*+ leading(f d) runtime_filter */ f.id, d.did"
                         + " FROM " + src + " f JOIN l3_negzero_dim d ON f.fl = d.fl";
-                assertBatchMatchesLegacyBothParallelism(f32NegSql, stripRfHint(f32NegSql), compiler, context);
-                TestUtils.assertEquals("id\tdid\n4010\t1\n", rows(f32NegSql, QueryEngine.BATCH, compiler, context));
+                assertBatchMatchesExpectedBothParallelism(f32NegSql, "id\tdid\n4010\t1\n", compiler, context);
 
                 final String f64NegSql = "SELECT /*+ leading(f d) runtime_filter */ f.id, d.did"
                         + " FROM " + src + " f JOIN l3_negzero_dim d ON f.db = d.db";
-                assertBatchMatchesLegacyBothParallelism(f64NegSql, stripRfHint(f64NegSql), compiler, context);
-                TestUtils.assertEquals("id\tdid\n4010\t1\n", rows(f64NegSql, QueryEngine.BATCH, compiler, context));
+                assertBatchMatchesExpectedBothParallelism(f64NegSql, "id\tdid\n4010\t1\n", compiler, context);
 
-                // +0.0 build key against -0.0 RG must match LEGACY semantics cleanly.
+                // QuestDB hash-join keys compare FLOAT/DOUBLE bitwise, so +0.0 build key does not match -0.0 in fact RG.
                 final String f32PosSql = "SELECT /*+ leading(f d) runtime_filter */ f.id, d.did"
                         + " FROM " + src + " f JOIN l3_poszero_dim d ON f.fl = d.fl";
-                assertBatchMatchesLegacyBothParallelism(f32PosSql, stripRfHint(f32PosSql), compiler, context);
+                assertBatchMatchesExpectedBothParallelism(f32PosSql, "id\tdid\n", compiler, context);
 
                 final String f64PosSql = "SELECT /*+ leading(f d) runtime_filter */ f.id, d.did"
                         + " FROM " + src + " f JOIN l3_poszero_dim d ON f.db = d.db";
-                assertBatchMatchesLegacyBothParallelism(f64PosSql, stripRfHint(f64PosSql), compiler, context);
+                assertBatchMatchesExpectedBothParallelism(f64PosSql, "id\tdid\n", compiler, context);
             }
         });
     }
@@ -1246,8 +1473,16 @@ public class ParquetUniversalDictAndRfPushdownTest extends AbstractCairoTest {
 
                         // url NOT LIKE '%rare%' keeps 90% (> 50% MAX_SECONDARY_LISTED_PERCENT) in scattered runs
                         // while Stage 0 (k < 25) is non-dict -> secondary is forgotten and must not inflate metrics.
+                        long m2Cnt = 0;
+                        long m2Sum = 0;
+                        for (long x = 1; x <= 8_000; x++) {
+                            if ((x % 50) < 25 && (x % 10) != 0) {
+                                m2Cnt++;
+                                m2Sum += x;
+                            }
+                        }
                         final String m2Sql = "SELECT count() c, sum(id) s FROM l3_m2 WHERE k < 25 AND url NOT LIKE '%rare%'";
-                        assertBatchMatchesLegacy(m2Sql, m2Sql, compiler, context);
+                        assertBatchMatchesExpected(m2Sql, countSumExpected(m2Cnt, m2Sum), compiler, context);
                         final PlanAnalysis m2Ev = runWithEvidence(m2Sql, compiler, context);
                         Assert.assertEquals(
                                 "discarded secondary dict filter must not inflate DICTIONARY_DROPPED_ROWS",
@@ -1330,9 +1565,31 @@ public class ParquetUniversalDictAndRfPushdownTest extends AbstractCairoTest {
                         // H2/R2: Static range filter (WHERE k_bloom > 10) must NOT submit any Bloom filter preads
                         //        in io/direct_io, while a positive control (WHERE k_bloom = 999_999L) MUST hit
                         //        tracked Bloom ranges, proving spyFf intercepts openRONoCache/openRODirect & reads.
+                        long rangeCnt = 0;
+                        long rangeSum = 0;
+                        long eqCnt = 0;
+                        long eqSum = 0;
+                        final Set<Long> l3JoinTargets = new HashSet<>();
+                        l3JoinTargets.add(bloomFactLongKey(14_010L));
+                        l3JoinTargets.add(bloomFactLongKey(14_020L));
+                        final StringBuilder expectedL3JoinBuf = new StringBuilder("id\tdid\n");
+                        for (long x = 1; x <= 20_000; x++) {
+                            final long kb = bloomFactLongKey(x);
+                            if (kb > 10L) {
+                                rangeCnt++;
+                                rangeSum += x;
+                            }
+                            if (kb == 999_999L) {
+                                eqCnt++;
+                                eqSum += x;
+                            }
+                            if (l3JoinTargets.contains(kb)) {
+                                expectedL3JoinBuf.append(x).append("\t1\n");
+                            }
+                        }
                         if (!"mmap".equals(readMode)) {
                             final String rangeSql = "SELECT count() c, sum(id) s FROM read_parquet('" + bloomFileName + "') WHERE k_bloom > 10";
-                            final String expectedRange = sortedRows(rangeSql, QueryEngine.LEGACY, compiler, context);
+                            final String expectedRange = countSumExpected(rangeCnt, rangeSum);
                             trackedFd.set(-1);
                             bloomRangeReadHits.set(0);
                             isTrackingBloomReads.set(true);
@@ -1362,7 +1619,7 @@ public class ParquetUniversalDictAndRfPushdownTest extends AbstractCairoTest {
 
                             // Positive control: OP_EQ static filter inside [0, 1_000_000] triggers async Bloom preads.
                             final String eqSql = "SELECT count() c, sum(id) s FROM read_parquet('" + bloomFileName + "') WHERE k_bloom = 999_999L";
-                            final String expectedEq = sortedRows(eqSql, QueryEngine.LEGACY, compiler, context);
+                            final String expectedEq = countSumExpected(eqCnt, eqSum);
                             trackedFd.set(-1);
                             bloomRangeReadHits.set(0);
                             isTrackingBloomReads.set(true);
@@ -1397,7 +1654,7 @@ public class ParquetUniversalDictAndRfPushdownTest extends AbstractCairoTest {
                         );
                         final String bloomJoinSql = "SELECT /*+ leading(f d) runtime_filter */ f.id, d.did"
                                 + " FROM read_parquet('" + bloomFileName + "') f JOIN l3_bloom_dim d ON f.k_bloom = d.k";
-                        final String expectedJoin = sortedRows(stripRfHint(bloomJoinSql), QueryEngine.LEGACY, compiler, context);
+                        final String expectedJoin = sortLinesWithHeader(expectedL3JoinBuf.toString());
                         final QueryEngine prev = context.getQueryEngine();
                         context.setQueryEngine(QueryEngine.BATCH);
                         try {
@@ -1416,7 +1673,7 @@ public class ParquetUniversalDictAndRfPushdownTest extends AbstractCairoTest {
                             }
                             // After OOM, unlimited execution on the same engine must succeed cleanly.
                             setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
-                            assertBatchMatchesLegacy(bloomJoinSql, stripRfHint(bloomJoinSql), compiler, context);
+                            assertBatchMatchesExpected(bloomJoinSql, expectedJoin, compiler, context);
                         } finally {
                             setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
                             context.setQueryEngine(prev);
@@ -1428,13 +1685,12 @@ public class ParquetUniversalDictAndRfPushdownTest extends AbstractCairoTest {
         });
     }
 
-    private static void assertBatchMatchesLegacy(
+    private static void assertBatchMatchesExpected(
             String batchSql,
-            String legacySql,
+            CharSequence expected,
             SqlCompiler compiler,
             SqlExecutionContext context
     ) throws Exception {
-        final String expected = sortedRows(legacySql, QueryEngine.LEGACY, compiler, context);
         final QueryEngine prev = context.getQueryEngine();
         context.setQueryEngine(QueryEngine.BATCH);
         try (RecordCursorFactory factory = compiler.compile(batchSql, context).getRecordCursorFactory()) {
@@ -1448,15 +1704,66 @@ public class ParquetUniversalDictAndRfPushdownTest extends AbstractCairoTest {
         }
     }
 
-    private static void assertBatchMatchesLegacyBothParallelism(
+    private static void assertBatchMatchesExpectedBothParallelism(
             String batchSql,
-            String legacySql,
+            CharSequence expected,
             SqlCompiler compiler,
             SqlExecutionContext context
     ) throws Exception {
-        assertBatchMatchesLegacy(batchSql, legacySql, compiler, context);
+        assertBatchMatchesExpected(batchSql, expected, compiler, context);
         final String serialSql = batchSql.replace("/*+", "/*+ parallel(1)");
-        assertBatchMatchesLegacy(serialSql, legacySql, compiler, context);
+        assertBatchMatchesExpected(serialSql, expected, compiler, context);
+    }
+
+    private static long bloomFactLongKey(long x) {
+        final long rem = (x - 1) % 2_000;
+        if (rem == 0) {
+            return 0L;
+        }
+        if (rem == 1) {
+            return 1_000_000L;
+        }
+        return ((x - 1) / 2_000) * 50_000L + 1_000L + ((x * 2654435761L) % 20_000L);
+    }
+
+    private static String bloomFactStrKey(long x) {
+        final long rem = (x - 1) % 2_000;
+        if (rem == 0) {
+            return "aaa_min";
+        }
+        if (rem == 1) {
+            return "zzz_max";
+        }
+        return "rg_" + ((x - 1) / 2_000) + "_key_" + (x % 500);
+    }
+
+    private static String countSumExpected(long count, long sum) {
+        return "c\ts\n" + count + '\t' + (count == 0 ? "null" : Long.toString(sum)) + '\n';
+    }
+
+    private static int residueMask(int... residues) {
+        int mask = 0;
+        for (int r : residues) {
+            mask |= 1 << r;
+        }
+        return mask;
+    }
+
+    private static String rpad(String value, int length, char pad) {
+        return value.length() >= length ? value.substring(0, length) : value + String.valueOf(pad).repeat(length - value.length());
+    }
+
+    private static String sortLinesWithHeader(String text) {
+        final String[] lines = text.split("\n");
+        if (lines.length <= 2) {
+            return text;
+        }
+        Arrays.sort(lines, 1, lines.length);
+        final StringBuilder sb = new StringBuilder(text.length());
+        for (String line : lines) {
+            sb.append(line).append('\n');
+        }
+        return sb.toString();
     }
 
     private static void assertPrunedRatioAtLeast(Pattern pattern, String analyze, long minPruned, String label) {
@@ -1590,35 +1897,10 @@ public class ParquetUniversalDictAndRfPushdownTest extends AbstractCairoTest {
         }
     }
 
-    private static String sortedRows(String sql, QueryEngine qe, SqlCompiler compiler, SqlExecutionContext context) throws Exception {
-        final QueryEngine prev = context.getQueryEngine();
-        context.setQueryEngine(qe);
-        try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
-            try (RecordCursor cursor = factory.getCursor(context)) {
-                return sortedRows(cursor, factory);
-            }
-        } finally {
-            context.setQueryEngine(prev);
-        }
-    }
-
     private static String sortedRows(RecordCursor cursor, RecordCursorFactory factory) {
         final StringSink sink = new StringSink();
         CursorPrinter.println(cursor, factory.getMetadata(), sink);
-        final String[] lines = sink.toString().split("\n");
-        if (lines.length <= 2) {
-            return sink.toString();
-        }
-        Arrays.sort(lines, 1, lines.length);
-        final StringBuilder sb = new StringBuilder(sink.length());
-        for (String line : lines) {
-            sb.append(line).append('\n');
-        }
-        return sb.toString();
-    }
-
-    private static String stripRfHint(String sql) {
-        return sql.replace(" runtime_filter", "").replace("/*+ runtime_filter */ ", "");
+        return sortLinesWithHeader(sink.toString());
     }
 
     private void assertOnWorkers(WorkerTestBody body) throws Exception {

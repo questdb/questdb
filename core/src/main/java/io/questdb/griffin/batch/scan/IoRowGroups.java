@@ -409,7 +409,8 @@ final class IoRowGroups implements FileWindow.Listener, QuietCloseable {
     void prefetchNext(IoMorselReader target) {
         if (ahead != null || metadata == null || partition == null
                 || filterState.hasFilterList() || isSlicingActive || hasPendingSlices()
-                || target.isBriefConsumer() || scan.isMemoryLimited() || !scan.getQueue().isAsync()) {
+                || target.isBriefConsumer() || scan.isMemoryLimited()
+                || !scan.getQueue().isAsync() || scan.getQueue().isWarmInlineConfirmed()) {
             return;
         }
         final int mode = scan.copyPrefetchColumns(partition.getPartitionIndex(), metadata, aheadColumns);

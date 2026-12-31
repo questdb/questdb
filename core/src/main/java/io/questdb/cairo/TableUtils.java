@@ -2905,6 +2905,7 @@ public final class TableUtils {
                 final int compressionCodec = configuration.getPartitionEncoderParquetCompressionCodec();
                 final int compressionLevel = configuration.getPartitionEncoderParquetCompressionLevel();
                 final int rowGroupSize = configuration.getPartitionEncoderParquetRowGroupSize();
+                final long rowGroupMaxBytes = configuration.getPartitionEncoderParquetRowGroupMaxBytes();
                 final int dataPageSize = configuration.getPartitionEncoderParquetDataPageSize();
                 final boolean statisticsEnabled = configuration.isPartitionEncoderParquetStatisticsEnabled();
                 final boolean rawArrayEncoding = configuration.isPartitionEncoderParquetRawArrayEncoding();
@@ -2946,6 +2947,7 @@ public final class TableUtils {
                             statisticsEnabled,
                             rawArrayEncoding,
                             rowGroupSize,
+                            rowGroupMaxBytes,
                             dataPageSize,
                             parquetVersion,
                             bloomFilterColumnIndexesPtr,

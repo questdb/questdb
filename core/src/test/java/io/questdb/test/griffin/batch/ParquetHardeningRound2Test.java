@@ -60,6 +60,7 @@ import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Arrays;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -114,7 +115,7 @@ public class ParquetHardeningRound2Test extends AbstractBatchEngineTest {
                         "SELECT * FROM read_parquet('" + file + "') WHERE x = 5"
                 };
                 for (String sql : queries) {
-                    assertQueryFailsAcrossAllEnginesAndModes(compiler, ctx, sql, null);
+                    assertQueryFailsAcrossAllModes(compiler, ctx, sql, null);
                 }
             }
 
@@ -140,7 +141,7 @@ public class ParquetHardeningRound2Test extends AbstractBatchEngineTest {
             Files.write(Path.of(inputRoot, hostileFile), hostileBytes);
 
             final String sql = "SELECT * FROM read_parquet('" + hostileFile + "')";
-            assertQueryFailsAcrossAllEnginesAndModes(compiler, ctx, sql, "nesting depth");
+            assertQueryFailsAcrossAllModes(compiler, ctx, sql, "nesting depth");
 
             // Confirm engine still reads normal Parquet files after rejecting hostile schema
             eng.execute("CREATE TABLE p0_10_ok AS (SELECT x::INT id FROM long_sequence(500))", ctx);
@@ -256,30 +257,20 @@ public class ParquetHardeningRound2Test extends AbstractBatchEngineTest {
                     final String sql = "SELECT count() c, sum(id) s FROM read_parquet('" + file + "')";
 
                     // 1. All external read_parquet() paths must do ZERO mmap calls.
-                    final StringSink expectedV1 = new StringSink();
+                    final String expectedV1 = "c\ts\n4000\t8002000\n";
+                    ctx.setQueryEngine(QueryEngine.BATCH);
                     for (boolean parallel : new boolean[]{false, true}) {
                         setProperty(PropertyKey.CAIRO_SQL_PARALLEL_READ_PARQUET_ENABLED, String.valueOf(parallel));
-                        ctx.setQueryEngine(QueryEngine.LEGACY);
-                        final StringSink out = new StringSink();
-                        try (RecordCursorFactory factory = compiler.compile(sql, ctx).getRecordCursorFactory()) {
-                            printCursor(factory, ctx, out);
-                        }
-                        if (expectedV1.length() == 0) {
-                            expectedV1.put(out);
-                        } else {
-                            TestUtils.assertEquals("legacy parallel=" + parallel, expectedV1, out);
+                        for (String mode : BATCH_MODES) {
+                            setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, mode);
+                            final StringSink out = new StringSink();
+                            try (RecordCursorFactory factory = compiler.compile(sql, ctx).getRecordCursorFactory()) {
+                                printCursor(factory, ctx, out);
+                            }
+                            TestUtils.assertEquals("batch parallel=" + parallel + " mode=" + mode, expectedV1, out);
                         }
                     }
-
-                    ctx.setQueryEngine(QueryEngine.BATCH);
-                    for (String mode : BATCH_MODES) {
-                        setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, mode);
-                        final StringSink out = new StringSink();
-                        try (RecordCursorFactory factory = compiler.compile(sql, ctx).getRecordCursorFactory()) {
-                            printCursor(factory, ctx, out);
-                        }
-                        TestUtils.assertEquals("batch mode=" + mode, expectedV1, out);
-                    }
+                    setProperty(PropertyKey.CAIRO_SQL_PARALLEL_READ_PARQUET_ENABLED, "true");
                     Assert.assertEquals("external read_parquet() must never call mmap", 0, mmapCalls.get());
 
                     // 2. Truncate the file mid-read in both default and io modes: must fail cleanly (no SIGBUS, no leak).
@@ -360,6 +351,12 @@ public class ParquetHardeningRound2Test extends AbstractBatchEngineTest {
 
             final ParquetFooterCache cache = eng.getParquetFooterCache();
             final String filteredSql = "SELECT id, grp, s FROM read_parquet('" + file + "') WHERE id >= 400 AND id <= 600 ORDER BY id";
+            final StringSink expectedFiltered = new StringSink();
+            expectedFiltered.put("id\tgrp\ts\n");
+            for (int x = 400; x <= 600; x++) {
+                expectedFiltered.put(x).put('\t').put(x % 17).put("\trow_").put(x).put('\n');
+            }
+            final String expectedFilteredStr = expectedFiltered.toString();
 
             for (String mode : new String[]{"io", "direct_io"}) {
                 setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, mode);
@@ -368,13 +365,13 @@ public class ParquetHardeningRound2Test extends AbstractBatchEngineTest {
                 final long hitsBefore = cache.getHits();
 
                 // First execution warms ParquetFooterCache in IoParquetFile.open() (M1)
-                assertMatchesLegacy(compiler, ctx, filteredSql);
+                assertMatchesExpectedWithMetrics(compiler, ctx, filteredSql, expectedFilteredStr);
                 final long missesAfterFirst = cache.getMisses();
                 Assert.assertTrue("expected footer cache miss on first open in " + mode, missesAfterFirst > missesBefore);
 
                 // Second execution must hit ParquetFooterCache with zero additional misses
                 final long hitsBeforeSecond = cache.getHits();
-                assertMatchesLegacy(compiler, ctx, filteredSql);
+                assertMatchesExpectedWithMetrics(compiler, ctx, filteredSql, expectedFilteredStr);
                 Assert.assertEquals("repeat query in " + mode + " must incur 0 new footer misses",
                         missesAfterFirst, cache.getMisses());
                 Assert.assertTrue("repeat query in " + mode + " must record footer cache hits",
@@ -410,6 +407,9 @@ public class ParquetHardeningRound2Test extends AbstractBatchEngineTest {
                 eng.execute(createWideTableSql(monoTbl, 48_000, true), ctx);
                 writeCompressedParquet(eng, monoTbl, monoFile, 4_000, 16_384);
 
+                final String expectedShufTopK = expectedWideTopK(32_000, false, true, 10);
+                final String expectedMonoLimitOne = expectedWideTopK(48_000, true, false, 1);
+
                 for (String mode : new String[]{"io", "direct_io"}) {
                     setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, mode);
 
@@ -426,7 +426,7 @@ public class ParquetHardeningRound2Test extends AbstractBatchEngineTest {
                     // 1. Wide filtered Top-K in io/direct_io: must use late materialization (P1-35)
                     final String wideFilteredTopK = "SELECT * FROM read_parquet('" + shufFile + "', true) "
                             + "WHERE URL LIKE '%google%' ORDER BY EventTime LIMIT 10";
-                    final PlanAnalysis topKMetrics = assertMatchesLegacyWithMetrics(compiler, ctx, wideFilteredTopK);
+                    final PlanAnalysis topKMetrics = assertMatchesExpectedWithMetrics(compiler, ctx, wideFilteredTopK, expectedShufTopK);
                     Assert.assertTrue(
                             "expected late FETCH_DECODES > 0 in mode=" + mode + ", workers=" + workers,
                             topKMetrics.getMetric(PlanAnalysis.Metric.FETCH_DECODES) > 0
@@ -447,7 +447,7 @@ public class ParquetHardeningRound2Test extends AbstractBatchEngineTest {
                     final String wideLimitOne = "SELECT * FROM read_parquet('" + monoFile + "', true) "
                             + "ORDER BY EventTime LIMIT 1";
                     final int skippedBefore = ParquetRowGroupFilter.getRowGroupsSkipped();
-                    final PlanAnalysis limitOneMetrics = assertMatchesLegacyWithMetrics(compiler, ctx, wideLimitOne);
+                    final PlanAnalysis limitOneMetrics = assertMatchesExpectedWithMetrics(compiler, ctx, wideLimitOne, expectedMonoLimitOne);
                     final int skippedAfter = ParquetRowGroupFilter.getRowGroupsSkipped();
                     Assert.assertTrue(
                             "expected late FETCH_DECODES > 0 on LIMIT 1 in mode=" + mode,
@@ -597,7 +597,7 @@ public class ParquetHardeningRound2Test extends AbstractBatchEngineTest {
                     }
 
                     // (b) Above-cap file: count(), LIMIT 5, WHERE, and full scan work with bounded reads
-                    // across BOTH BATCH (mmap, io) and LEGACY (parallel=true, parallel=false).
+                    // across BATCH mmap, io, and direct_io (both parallel=false and parallel=true).
                     final String countSql = "SELECT count() c FROM read_parquet('" + file + "')";
                     final String limitSql = "SELECT id, val FROM read_parquet('" + file + "') LIMIT 5";
                     final String filterSql = "SELECT count() c, sum(id) s FROM read_parquet('" + file + "') WHERE id >= 30_500 AND id <= 31_500";
@@ -608,116 +608,67 @@ public class ParquetHardeningRound2Test extends AbstractBatchEngineTest {
                     final String expectedFull = "c\ts\tp\n32000\t512016000\t5120000\n";
                     final StringSink out = new StringSink();
 
-                    // LEGACY parallel=false and parallel=true (both stream per-row-group extents when > cap)
-                    ctx.setQueryEngine(QueryEngine.LEGACY);
+                    // BATCH mmap, io, and direct_io (use IoParquetScan with bounded per-RG ChunkWindow extents)
+                    ctx.setQueryEngine(QueryEngine.BATCH);
                     for (boolean parallel : new boolean[]{false, true}) {
                         setProperty(PropertyKey.CAIRO_SQL_PARALLEL_READ_PARQUET_ENABLED, String.valueOf(parallel));
+                        for (String mode : BATCH_MODES) {
+                            setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, mode);
 
-                        totalReadBytes.set(0);
-                        try (RecordCursorFactory f = compiler.compile(countSql, ctx).getRecordCursorFactory()) {
-                            printCursor(f, ctx, out);
-                        }
-                        TestUtils.assertEquals("legacy count parallel=" + parallel, expectedCount, out);
-                        Assert.assertTrue(
-                                "legacy count() must not read full file [read=" + totalReadBytes.get() + ", size=" + fileSize + "]",
-                                totalReadBytes.get() < fileSize / 2
-                        );
+                            totalReadBytes.set(0);
+                            try (RecordCursorFactory f = compiler.compile(countSql, ctx).getRecordCursorFactory()) {
+                                printCursor(f, ctx, out);
+                            }
+                            TestUtils.assertEquals("batch count parallel=" + parallel + " mode=" + mode, expectedCount, out);
+                            Assert.assertTrue(
+                                    "batch count() in " + mode + " must not read full file [read=" + totalReadBytes.get() + ", size=" + fileSize + "]",
+                                    totalReadBytes.get() < fileSize / 2
+                            );
 
-                        totalReadBytes.set(0);
-                        try (RecordCursorFactory f = compiler.compile(limitSql, ctx).getRecordCursorFactory()) {
-                            printCursor(f, ctx, out);
-                        }
-                        TestUtils.assertEquals("legacy limit parallel=" + parallel, expectedLimit, out);
-                        Assert.assertTrue(
-                                "legacy LIMIT 5 must stream only early row group [read=" + totalReadBytes.get() + ", size=" + fileSize + "]",
-                                totalReadBytes.get() < fileSize / 2
-                        );
+                            totalReadBytes.set(0);
+                            try (RecordCursorFactory f = compiler.compile(limitSql, ctx).getRecordCursorFactory()) {
+                                printCursor(f, ctx, out);
+                            }
+                            TestUtils.assertEquals("batch limit parallel=" + parallel + " mode=" + mode, expectedLimit, out);
+                            Assert.assertTrue(
+                                    "batch LIMIT 5 in " + mode + " must not read full file [read=" + totalReadBytes.get() + ", size=" + fileSize + "]",
+                                    totalReadBytes.get() < fileSize / 2
+                            );
 
-                        try (RecordCursorFactory f = compiler.compile(filterSql, ctx).getRecordCursorFactory()) {
-                            printCursor(f, ctx, out);
-                        }
-                        TestUtils.assertEquals("legacy filter parallel=" + parallel, expectedFilter, out);
+                            try (RecordCursorFactory f = compiler.compile(filterSql, ctx).getRecordCursorFactory()) {
+                                printCursor(f, ctx, out);
+                            }
+                            TestUtils.assertEquals("batch filter parallel=" + parallel + " mode=" + mode, expectedFilter, out);
 
-                        try (RecordCursorFactory f = compiler.compile(fullSql, ctx).getRecordCursorFactory()) {
-                            printCursor(f, ctx, out);
+                            try (RecordCursorFactory f = compiler.compile(fullSql, ctx).getRecordCursorFactory()) {
+                                printCursor(f, ctx, out);
+                            }
+                            TestUtils.assertEquals("batch full parallel=" + parallel + " mode=" + mode, expectedFull, out);
+                            Assert.assertTrue(eng.getParquetFooterCache().getCachedDataBytes() < fileSize);
                         }
-                        TestUtils.assertEquals("legacy full parallel=" + parallel, expectedFull, out);
-                        Assert.assertTrue(eng.getParquetFooterCache().getCachedDataBytes() < fileSize);
                     }
+                    setProperty(PropertyKey.CAIRO_SQL_PARALLEL_READ_PARQUET_ENABLED, "true");
 
-                    // BATCH mmap and io (both use IoParquetScan with bounded per-RG ChunkWindow extents)
+                    // (c) Concurrent truncation mid-scan on >cap file fails cleanly in BATCH (zero SIGBUS, zero leak).
                     ctx.setQueryEngine(QueryEngine.BATCH);
                     for (String mode : new String[]{"mmap", "io"}) {
                         setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, mode);
-
-                        totalReadBytes.set(0);
-                        try (RecordCursorFactory f = compiler.compile(countSql, ctx).getRecordCursorFactory()) {
-                            printCursor(f, ctx, out);
-                        }
-                        TestUtils.assertEquals("batch count mode=" + mode, expectedCount, out);
-                        Assert.assertTrue(
-                                "batch count() in " + mode + " must not read full file [read=" + totalReadBytes.get() + ", size=" + fileSize + "]",
-                                totalReadBytes.get() < fileSize / 2
-                        );
-
-                        totalReadBytes.set(0);
-                        try (RecordCursorFactory f = compiler.compile(limitSql, ctx).getRecordCursorFactory()) {
-                            printCursor(f, ctx, out);
-                        }
-                        TestUtils.assertEquals("batch limit mode=" + mode, expectedLimit, out);
-                        Assert.assertTrue(
-                                "batch LIMIT 5 in " + mode + " must not read full file [read=" + totalReadBytes.get() + ", size=" + fileSize + "]",
-                                totalReadBytes.get() < fileSize / 2
-                        );
-
-                        try (RecordCursorFactory f = compiler.compile(filterSql, ctx).getRecordCursorFactory()) {
-                            printCursor(f, ctx, out);
-                        }
-                        TestUtils.assertEquals("batch filter mode=" + mode, expectedFilter, out);
-
-                        try (RecordCursorFactory f = compiler.compile(fullSql, ctx).getRecordCursorFactory()) {
-                            printCursor(f, ctx, out);
-                        }
-                        TestUtils.assertEquals("batch full mode=" + mode, expectedFull, out);
-                        Assert.assertTrue(eng.getParquetFooterCache().getCachedDataBytes() < fileSize);
-                    }
-
-                    // (c) Concurrent truncation mid-scan on >cap file fails cleanly in both BATCH and LEGACY (zero SIGBUS, zero leak).
-                    for (QueryEngine qe : new QueryEngine[]{QueryEngine.LEGACY, QueryEngine.BATCH}) {
-                        ctx.setQueryEngine(qe);
-                        for (String mode : qe == QueryEngine.BATCH ? new String[]{"mmap", "io"} : new String[]{"mmap"}) {
-                            setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, mode);
-                            Files.write(filePath, originalBytes);
-                            eng.getParquetFooterCache().clear();
-                            boolean sawCleanError = false;
-                            try (RecordCursorFactory f = compiler.compile("SELECT id, payload FROM read_parquet('" + file + "')", ctx).getRecordCursorFactory()) {
-                                truncateOnNextRead.set(true);
-                                try (RecordCursor c = f.getCursor(ctx)) {
-                                    while (c.hasNext()) {
-                                        c.getRecord().getInt(0);
-                                    }
+                        Files.write(filePath, originalBytes);
+                        eng.getParquetFooterCache().clear();
+                        boolean sawCleanError = false;
+                        try (RecordCursorFactory f = compiler.compile("SELECT id, payload FROM read_parquet('" + file + "')", ctx).getRecordCursorFactory()) {
+                            truncateOnNextRead.set(true);
+                            try (RecordCursor c = f.getCursor(ctx)) {
+                                while (c.hasNext()) {
+                                    c.getRecord().getInt(0);
                                 }
-                            } catch (CairoException | SqlException expected) {
-                                sawCleanError = true;
-                            } finally {
-                                truncateOnNextRead.set(false);
                             }
-                            Assert.assertTrue("expected clean truncation failure in " + qe + " mode=" + mode, sawCleanError);
+                        } catch (CairoException | SqlException expected) {
+                            sawCleanError = true;
+                        } finally {
+                            truncateOnNextRead.set(false);
                         }
-                    }
-
-                    // (d) File growing above snapshot cap after LEGACY parallel compile triggers TableReferenceOutOfDateException cleanly.
-                    Files.write(filePath, originalBytes);
-                    setProperty(PropertyKey.CAIRO_SQL_PARALLEL_READ_PARQUET_ENABLED, "true");
-                    ctx.setQueryEngine(QueryEngine.LEGACY);
-                    ParquetFooterCache.setMaxSnapshotFileBytesForTest(fileSize + 1024L);
-                    try (RecordCursorFactory f = compiler.compile("SELECT id FROM read_parquet('" + file + "')", ctx).getRecordCursorFactory()) {
-                        ParquetFooterCache.setMaxSnapshotFileBytesForTest(snapshotCap);
-                        try (RecordCursor ignored = f.getCursor(ctx)) {
-                            Assert.fail("expected TableReferenceOutOfDateException when file exceeds snapshot cap at open time");
-                        } catch (TableReferenceOutOfDateException expected) {
-                            // Expected recompile trigger onto streaming cursor
-                        }
+                        Assert.assertTrue("expected clean truncation failure in BATCH mode=" + mode, sawCleanError);
                     }
 
                     Assert.assertEquals("external read_parquet() must never call mmap", 0, mmapCalls.get());
@@ -1074,7 +1025,7 @@ public class ParquetHardeningRound2Test extends AbstractBatchEngineTest {
         });
     }
 
-    private static void assertQueryFailsAcrossAllEnginesAndModes(
+    private static void assertQueryFailsAcrossAllModes(
             SqlCompiler compiler,
             SqlExecutionContext ctx,
             String sql,
@@ -1082,17 +1033,13 @@ public class ParquetHardeningRound2Test extends AbstractBatchEngineTest {
     ) throws Exception {
         final QueryEngine prevEngine = ctx.getQueryEngine();
         try {
-            // LEGACY serial & parallel
+            ctx.setQueryEngine(QueryEngine.BATCH);
             for (boolean parallel : new boolean[]{false, true}) {
                 setProperty(PropertyKey.CAIRO_SQL_PARALLEL_READ_PARQUET_ENABLED, String.valueOf(parallel));
-                ctx.setQueryEngine(QueryEngine.LEGACY);
-                assertFailsCleanly(compiler, ctx, sql, expectedSubstring, "LEGACY parallel=" + parallel);
-            }
-            // BATCH mmap, io, direct_io
-            ctx.setQueryEngine(QueryEngine.BATCH);
-            for (String mode : BATCH_MODES) {
-                setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, mode);
-                assertFailsCleanly(compiler, ctx, sql, expectedSubstring, "BATCH mode=" + mode);
+                for (String mode : BATCH_MODES) {
+                    setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, mode);
+                    assertFailsCleanly(compiler, ctx, sql, expectedSubstring, "BATCH parallel=" + parallel + " mode=" + mode);
+                }
             }
         } finally {
             setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "mmap");
@@ -1125,29 +1072,16 @@ public class ParquetHardeningRound2Test extends AbstractBatchEngineTest {
         }
     }
 
-    private static void assertMatchesLegacy(
+    private static PlanAnalysis assertMatchesExpectedWithMetrics(
             SqlCompiler compiler,
             SqlExecutionContext context,
-            String sql
+            String sql,
+            String expected
     ) throws Exception {
-        assertMatchesLegacyWithMetrics(compiler, context, sql);
-    }
-
-    private static PlanAnalysis assertMatchesLegacyWithMetrics(
-            SqlCompiler compiler,
-            SqlExecutionContext context,
-            String sql
-    ) throws Exception {
-        final StringSink legacyOut = new StringSink();
         final StringSink batchOut1 = new StringSink();
         final StringSink batchOut2 = new StringSink();
         final QueryEngine prev = context.getQueryEngine();
         try {
-            context.setQueryEngine(QueryEngine.LEGACY);
-            try (RecordCursorFactory legacyFactory = compiler.compile(sql, context).getRecordCursorFactory()) {
-                printCursor(legacyFactory, context, legacyOut);
-            }
-
             context.setQueryEngine(QueryEngine.BATCH);
             final PlanAnalysis metrics;
             try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
@@ -1158,12 +1092,70 @@ public class ParquetHardeningRound2Test extends AbstractBatchEngineTest {
                 // Second execution on the same compiled factory checks renew() & retained-row reset
                 printCursor(factory, context, batchOut2);
             }
-            TestUtils.assertEquals(sql + " (run 1)", legacyOut, batchOut1);
-            TestUtils.assertEquals(sql + " (run 2)", legacyOut, batchOut2);
+            TestUtils.assertEquals(sql + " (run 1)", expected, batchOut1);
+            TestUtils.assertEquals(sql + " (run 2)", expected, batchOut2);
             return metrics;
         } finally {
             context.setQueryEngine(prev);
         }
+    }
+
+    private static String expectedWideTopK(int rows, boolean isMonotonicTime, boolean filterGoogle, int limit) {
+        final long[][] candidates = new long[filterGoogle ? (rows / 50) : rows][];
+        int count = 0;
+        for (int x = 1; x <= rows; x++) {
+            if (filterGoogle && x % 50 != 0) {
+                continue;
+            }
+            final long eventTime = isMonotonicTime
+                    ? (1_372_636_800L + (x / 100L) * 1_000L + ((x * 37L) % 97L))
+                    : ((((long) x * 2_654_435_761L) % 1_000_000_000L) + 1_372_636_800L);
+            candidates[count++] = new long[]{eventTime, x};
+        }
+        Arrays.sort(candidates, 0, count, (a, b) -> {
+            final int cmp = Long.compare(a[0], b[0]);
+            return cmp != 0 ? cmp : Long.compare(a[1], b[1]);
+        });
+        final StringSink sink = new StringSink();
+        sink.put("EventTime\tEventDate\tURL\tSearchPhrase");
+        for (int i = 0; i < 20; i++) {
+            sink.put("\tp").put(i);
+        }
+        sink.put('\n');
+        final int take = Math.min(limit, count);
+        for (int r = 0; r < take; r++) {
+            final long eventTime = candidates[r][0];
+            final long x = candidates[r][1];
+            sink.put(eventTime).put('\t');
+            sink.put((short) (15_887 + (x % 15))).put('\t');
+            if (x % 50 == 0) {
+                sink.put("https://www.google.com/search?q=").put(x);
+            } else {
+                sink.put("https://example.org/page/").put(x);
+            }
+            sink.put('\t');
+            if (x % 5 == 0) {
+                // NULL VARCHAR prints empty
+            } else if (x % 10 == 1) {
+                // empty string
+            } else {
+                sink.put("phrase_").put(x % 1000);
+            }
+            for (int i = 0; i < 20; i++) {
+                sink.put('\t');
+                if (i % 2 == 0) {
+                    final String prefix = "payload_" + i + "_" + x;
+                    sink.put(prefix);
+                    for (int pad = prefix.length(); pad < 200; pad++) {
+                        sink.put('x');
+                    }
+                } else {
+                    sink.put(x + i);
+                }
+            }
+            sink.put('\n');
+        }
+        return sink.toString();
     }
 
     private static PlanAnalysis runBatchMetrics(

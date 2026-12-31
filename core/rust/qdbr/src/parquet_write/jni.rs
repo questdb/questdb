@@ -779,6 +779,7 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_PartitionEnc
     statistics_enabled: jboolean,
     raw_array_encoding: jboolean,
     row_group_size: jlong,
+    row_group_max_bytes: jlong,
     data_page_size: jlong,
     version: jint,
     bloom_filter_column_indexes: *const jint,
@@ -825,6 +826,17 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_PartitionEnc
         } else {
             None
         };
+        if row_group_max_bytes < 0 {
+            return Err(fmt_err!(
+                InvalidLayout,
+                "row_group_max_bytes must be non-negative: {row_group_max_bytes}"
+            ));
+        }
+        let row_group_max_bytes = if row_group_max_bytes > 0 {
+            Some(row_group_max_bytes as usize)
+        } else {
+            None
+        };
         let data_page_size = if data_page_size > 0 {
             Some(data_page_size as usize)
         } else {
@@ -861,6 +873,7 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_PartitionEnc
             .with_statistics(statistics_enabled)
             .with_raw_array_encoding(raw_array_encoding)
             .with_row_group_size(row_group_size)
+            .with_row_group_max_bytes(row_group_max_bytes)
             .with_data_page_size(data_page_size)
             .with_sorting_columns(sorting_columns.clone())
             .with_bloom_filter_columns(bloom_filter_cols)
@@ -1315,6 +1328,7 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_PartitionEnc
     statistics_enabled: jboolean,
     raw_array_encoding: jboolean,
     row_group_size: jlong,
+    row_group_max_bytes: jlong,
     data_page_size: jlong,
     version: jint,
     bloom_filter_column_indexes: *const jint,
@@ -1346,6 +1360,17 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_PartitionEnc
             writer_compression_from_i64(compression_codec).context("CompressionCodec")?;
         let row_group_size_opt = if row_group_size > 0 {
             Some(row_group_size as usize)
+        } else {
+            None
+        };
+        if row_group_max_bytes < 0 {
+            return Err(fmt_err!(
+                InvalidLayout,
+                "row_group_max_bytes must be non-negative: {row_group_max_bytes}"
+            ));
+        }
+        let row_group_max_bytes_opt = if row_group_max_bytes > 0 {
+            Some(row_group_max_bytes as usize)
         } else {
             None
         };
@@ -1404,6 +1429,7 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_PartitionEnc
             .with_statistics(statistics_enabled != 0)
             .with_raw_array_encoding(raw_array_encoding != 0)
             .with_row_group_size(row_group_size_opt)
+            .with_row_group_max_bytes(row_group_max_bytes_opt)
             .with_data_page_size(data_page_size_opt)
             .with_sorting_columns(sorting_columns.clone())
             .with_bloom_filter_columns(bloom_filter_cols)
@@ -1422,7 +1448,10 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_PartitionEnc
             current_buffer,
             chunked_writer,
             additional_data,
-            frames: FrameAccumulator::new(effective_row_group_size),
+            frames: FrameAccumulator::new_with_max_bytes(
+                effective_row_group_size,
+                row_group_max_bytes_opt,
+            ),
         })
     };
 
@@ -1601,6 +1630,7 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_PartitionFra
     statistics_enabled: jboolean,
     raw_array_encoding: jboolean,
     row_group_size: jlong,
+    row_group_max_bytes: jlong,
     data_page_size: jlong,
     version: jint,
     bloom_filter_column_indexes: *const jint,
@@ -1636,6 +1666,17 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_PartitionFra
             writer_compression_from_i64(compression_codec).context("CompressionCodec")?;
         let row_group_size = if row_group_size > 0 {
             Some(row_group_size as usize)
+        } else {
+            None
+        };
+        if row_group_max_bytes < 0 {
+            return Err(fmt_err!(
+                InvalidLayout,
+                "row_group_max_bytes must be non-negative: {row_group_max_bytes}"
+            ));
+        }
+        let row_group_max_bytes = if row_group_max_bytes > 0 {
+            Some(row_group_max_bytes as usize)
         } else {
             None
         };
@@ -1682,6 +1723,7 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_PartitionFra
             .with_statistics(statistics_enabled != 0)
             .with_raw_array_encoding(raw_array_encoding != 0)
             .with_row_group_size(row_group_size)
+            .with_row_group_max_bytes(row_group_max_bytes)
             .with_data_page_size(data_page_size)
             .with_sorting_columns(sorting_columns.clone())
             .with_bloom_filter_columns(bloom_filter_cols)
@@ -1697,6 +1739,7 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_PartitionFra
             chunked_writer,
             additional_meta,
             row_group_size.unwrap_or(DEFAULT_ROW_GROUP_SIZE),
+            row_group_max_bytes,
             sorting_columns,
             parquet_meta_fd,
             squash_tracker,

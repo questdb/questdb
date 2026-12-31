@@ -46,6 +46,16 @@ pub(crate) const DEFAULT_READ_WINDOW_BYTES: usize = 8 * 1024 * 1024;
 /// Maximum growth cap for a single CSV line carrying across windows (`256 MiB`).
 const MAX_SINGLE_ROW_BYTES: usize = 256 * 1024 * 1024;
 
+/// Minimum CSV file length (`256 MiB`) before completed sequential worker chunks issue
+/// `POSIX_FADV_DONTNEED` on Linux (only when RAM-first spill is active), preventing multi-GB
+/// one-shot CSV imports from bloating cgroup v2 page cache while leaving smaller files warm.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) const PAGE_CACHE_EVICT_MIN_FILE_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Minimum completed bytes accumulated before issuing a page-aligned `POSIX_FADV_DONTNEED` batch.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const PAGE_CACHE_EVICT_BATCH_BYTES: u64 = 16 * 1024 * 1024;
+
 /// Chunk size used when locating the first `\n` after a speculative worker split offset.
 const SPECULATIVE_SCAN_CHUNK_BYTES: usize = 64 * 1024;
 
@@ -157,6 +167,38 @@ impl<'a> CsvInputSource<'a> {
         self.read_exact_at(&mut b, offset)?;
         Ok(b[0])
     }
+
+    /// Best-effort advisory hint to drop already-consumed clean pages strictly inside
+    /// `[start, end)` from the Linux page cache (aligned inward to OS page boundaries so
+    /// neighboring workers' boundary pages are never evicted). No-op on non-Linux or `Memory`.
+    #[inline]
+    pub(crate) fn advise_dontneed(&self, start: u64, end: u64) {
+        #[cfg(target_os = "linux")]
+        {
+            if let CsvInputSource::File { file, .. } = self {
+                use std::os::unix::io::AsRawFd;
+                const PAGE_MASK: u64 = 4096 - 1;
+                let aligned_start = (start.saturating_add(PAGE_MASK)) & !PAGE_MASK;
+                let aligned_end = end & !PAGE_MASK;
+                if aligned_end > aligned_start {
+                    let len = aligned_end - aligned_start;
+                    // SAFETY: `file.as_raw_fd()` is a live open FD; `posix_fadvise` is advisory.
+                    unsafe {
+                        let _ = libc::posix_fadvise(
+                            file.as_raw_fd(),
+                            aligned_start as libc::off_t,
+                            len as libc::off_t,
+                            libc::POSIX_FADV_DONTNEED,
+                        );
+                    }
+                }
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (start, end);
+        }
+    }
 }
 
 /// Scans forward from `raw_lo` to find the first `\n`, returning `Some(nl_pos + 1)`
@@ -229,9 +271,13 @@ pub(crate) struct CsvSliceReader<'a> {
     buf: Vec<u8>,
     window_cap: usize,
     is_finished: bool,
+    evict_page_cache: bool,
+    evict_cursor: u64,
 }
 
 impl<'a> CsvSliceReader<'a> {
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         source: &'a CsvInputSource<'a>,
         start_offset: u64,
@@ -240,6 +286,29 @@ impl<'a> CsvSliceReader<'a> {
         delimiter: u8,
         window_cap: usize,
         tier: Tier,
+    ) -> CsvResult<Self> {
+        Self::new_with_cache_eviction(
+            source,
+            start_offset,
+            raw_hi,
+            data_start,
+            delimiter,
+            window_cap,
+            tier,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_with_cache_eviction(
+        source: &'a CsvInputSource<'a>,
+        start_offset: u64,
+        raw_hi: u64,
+        data_start: u64,
+        delimiter: u8,
+        window_cap: usize,
+        tier: Tier,
+        evict_page_cache: bool,
     ) -> CsvResult<Self> {
         let total_len = source.len();
         let clamped_start = start_offset.min(total_len);
@@ -287,6 +356,8 @@ impl<'a> CsvSliceReader<'a> {
             buf: Vec::new(),
             window_cap: cap,
             is_finished: clamped_start >= total_len,
+            evict_page_cache: evict_page_cache && total_len >= PAGE_CACHE_EVICT_MIN_FILE_BYTES,
+            evict_cursor: clamped_start,
         })
     }
 
@@ -365,6 +436,17 @@ impl<'a> CsvSliceReader<'a> {
             self.valid_len = rem;
             self.scanned_len = self.scanned_len.saturating_sub(self.emitted_len);
             self.emitted_len = 0;
+
+            if self.evict_page_cache
+                && self.buf_abs_base.saturating_sub(self.evict_cursor)
+                    >= PAGE_CACHE_EVICT_BATCH_BYTES
+            {
+                let evict_end = self.buf_abs_base.min(self.raw_hi);
+                if evict_end > self.evict_cursor {
+                    self.source.advise_dontneed(self.evict_cursor, evict_end);
+                    self.evict_cursor = evict_end;
+                }
+            }
         }
 
         loop {

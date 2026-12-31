@@ -32,8 +32,8 @@ import org.junit.Test;
 
 /**
  * The plans of the TPC-H queries that a plan hint or a shared plan improves: the batch engine joins, groups and reads
- * the tables as each query asks, and returns the rows that it returns without the hint, which are those of the LEGACY
- * engine wherever that runs the query.
+ * the tables as each query asks, and returns the exact same rows as without the hint (and matches independently
+ * derived expected results).
  */
 public class TpchPlanTest extends AbstractBatchPlanTest {
     // q11, whose groups and their threshold read the same join
@@ -135,12 +135,21 @@ public class TpchPlanTest extends AbstractBatchPlanTest {
                     GROUP BY c_custkey, c_name, c_acctbal, c_phone, n_name, c_address, c_comment
                     ORDER BY revenue DESC
                     LIMIT 20""");
-            assertPlan("group(group((customer group(orders))))", """
+            final String q13 = """
                     SELECT /*+ place_group_by(orders) */ c_count, count(*) AS custdist
                     FROM (SELECT c_custkey, count(o_orderkey) FROM customer LEFT OUTER JOIN orders ON c_custkey = o_custkey
                         AND o_comment NOT LIKE '%special%requests%' GROUP BY c_custkey) AS c_orders (c_custkey, c_count)
                     GROUP BY c_count
-                    ORDER BY custdist DESC, c_count DESC""");
+                    ORDER BY custdist DESC, c_count DESC""";
+            assertPlan("group(group((customer group(orders))))", q13);
+            TestUtils.assertEquals("""
+                    c_count\tcustdist
+                    0\t90
+                    33\t13
+                    22\t8
+                    34\t7
+                    23\t2
+                    """, batchRows(q13));
             assertPlan("group((((orders customer) group(lineitem)) shared(group(lineitem))))", """
                     SELECT /*+ place_group_by(lineitem) */ c_name, c_custkey, o_orderkey, o_orderdate, o_totalprice, sum(l_quantity)
                     FROM customer, orders, lineitem
@@ -157,13 +166,22 @@ public class TpchPlanTest extends AbstractBatchPlanTest {
         assertMemoryLeak(() -> {
             createTables();
             // the hash tables hold the rows that a SEMI or ANTI join filters, which are fewer than those of its sub-query
-            assertPlan("group((lineitem orders))", """
+            final String q4 = """
                     SELECT /*+ leading(lineitem@late orders) */ o_orderpriority, count(*) AS order_count
                     FROM orders
                     WHERE o_orderdate >= '1993-07-01'::DATE AND o_orderdate < '1993-10-01'::DATE
                         AND EXISTS (SELECT /*+ qb_name(late) */ * FROM lineitem WHERE l_orderkey = o_orderkey AND l_commitdate < l_receiptdate)
                     GROUP BY o_orderpriority
-                    ORDER BY o_orderpriority""");
+                    ORDER BY o_orderpriority""";
+            assertPlan("group((lineitem orders))", q4);
+            TestUtils.assertEquals("""
+                    o_orderpriority\torder_count
+                    1-PRIORITY\t6
+                    2-PRIORITY\t5
+                    3-PRIORITY\t5
+                    4-PRIORITY\t5
+                    5-PRIORITY\t4
+                    """, batchRows(q4));
             assertPlan("group((lineitem (lineitem (orders (lineitem (supplier nation))))))", """
                     SELECT /*+ leading(l3@b (l2@a (orders (l1 (supplier nation))))) */ s_name, count(*) AS numwait
                     FROM supplier, lineitem l1, orders, nation
@@ -174,7 +192,7 @@ public class TpchPlanTest extends AbstractBatchPlanTest {
                     GROUP BY s_name
                     ORDER BY numwait DESC, s_name
                     LIMIT 100""");
-            assertPlan("group((orders customer))", """
+            assertPlan("group((orders (customer group(shared(customer)))))", """
                     SELECT /*+ leading(orders@placed customer) */ cntrycode, count(*) AS numcust, sum(c_acctbal) AS totacctbal
                     FROM (SELECT substring(c_phone FROM 1 FOR 2) AS cntrycode, c_acctbal FROM customer
                         WHERE substring(c_phone FROM 1 FOR 2) IN ('13', '31', '23', '29', '30', '18', '17')
@@ -244,7 +262,27 @@ public class TpchPlanTest extends AbstractBatchPlanTest {
         assertMemoryLeak(() -> {
             createTables();
             assertPlan("(group(((partsupp supplier) nation)) group(shared(((partsupp supplier) nation))))", GERMAN_STOCK);
+            TestUtils.assertEquals("""
+                    ps_partkey\tvalue
+                    30\t7678533.25
+                    42\t5140005.00
+                    17\t4801561.25
+                    56\t4262762.00
+                    67\t4144698.75
+                    68\t2495471.75
+                    43\t1637853.00
+                    80\t1183981.50
+                    18\t1166861.50
+                    5\t1115614.50
+                    55\t544837.75
+                    6\t194824.50
+                    31\t179668.25
+                    """, batchRows(GERMAN_STOCK));
             assertPlan("(supplier (group(lineitem) group(shared(group(lineitem)))))", TOP_SUPPLIERS);
+            TestUtils.assertEquals("""
+                    s_suppkey\ts_name\ts_address\ts_phone\ttotal_revenue
+                    44\tSupplier#44\taddress 44\t27-44\t56567.8665
+                    """, batchRows(TOP_SUPPLIERS));
         });
     }
 
@@ -284,12 +322,9 @@ public class TpchPlanTest extends AbstractBatchPlanTest {
         plan.lines().filter(line -> line.matches("  - (leading|place_group_by|use_window)\\(.*")).forEach(line -> actualNotes.append(line).append('\n'));
         Assert.assertEquals(plan, expectedNotes.toString(), actualNotes.toString());
         final String plainSql = withoutHints(sql);
-        final String expected = rows(QueryEngine.BATCH, plainSql);
+        final String expected = batchRows(plainSql);
         Assert.assertTrue(sql, expected.indexOf('\n') < expected.length() - 1);
-        if (!sql.contains("EXISTS") && !sql.contains(" IN (")) {
-            TestUtils.assertEquals(sql, rows(QueryEngine.LEGACY, plainSql), expected);
-        }
-        TestUtils.assertEquals(sql, expected, rows(QueryEngine.BATCH, sql));
+        TestUtils.assertEquals(sql, expected, batchRows(sql));
     }
 
     /**

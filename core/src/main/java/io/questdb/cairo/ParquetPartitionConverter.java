@@ -155,6 +155,7 @@ final class ParquetPartitionConverter implements QuietCloseable {
                     configuration.isPartitionEncoderParquetStatisticsEnabled(),
                     configuration.isPartitionEncoderParquetRawArrayEncoding(),
                     configuration.getPartitionEncoderParquetRowGroupSize(),
+                    configuration.getPartitionEncoderParquetRowGroupMaxBytes(),
                     configuration.getPartitionEncoderParquetDataPageSize(),
                     configuration.getPartitionEncoderParquetVersion(),
                     bloomFilterIndexes.size() > 0 ? bloomFilterIndexes.getAddress() : 0,

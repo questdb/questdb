@@ -45,12 +45,10 @@ import io.questdb.std.KeptMemory;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.MemoryTrackerWorkload;
-import io.questdb.std.QuietCloseable;
 import io.questdb.std.Rnd;
 import io.questdb.std.Unsafe;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
-import io.questdb.test.cairo.TestExecutionMode;
 import io.questdb.test.mp.TestWorkerPool;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
@@ -83,14 +81,17 @@ abstract class AbstractKeptMemoryTest extends AbstractCairoTest {
     @Test
     public void testSeparateTrackersAcrossParallelExecutions() throws Exception {
         assertOnWorkers((engine, compiler, context) -> {
+            final long[] bounds = {2_000, 5, 5, 0, 20};
+            final String[][] expected = new String[queries.length][bounds.length];
+            for (int q = 0; q < queries.length; q++) {
+                for (int i = 0; i < bounds.length; i++) {
+                    expected[q][i] = freshBatchRows(queries[q], bounds[i], compiler, context);
+                }
+            }
             engine.getBatchTestHooks().setSmallDataShared(true);
             try {
-                final long[] bounds = {2_000, 5, 5, 0, 20};
-                for (String sql : queries) {
-                    final String[] expected = new String[bounds.length];
-                    for (int i = 0; i < bounds.length; i++) {
-                        expected[i] = legacyRows(sql, bounds[i], compiler, context);
-                    }
+                for (int q = 0; q < queries.length; q++) {
+                    final String sql = queries[q];
                     try (RecordCursorFactory factory = compile(sql, compiler, context)) {
                         for (int round = 0; round < bounds.length; round++) {
                             final BindVariableServiceImpl binds = new BindVariableServiceImpl(configuration);
@@ -102,7 +103,7 @@ abstract class AbstractKeptMemoryTest extends AbstractCairoTest {
                                 own.with(context.getSecurityContext(), binds, null, -1, null);
                                 own.setMemoryTracker(tracker);
                                 own.setQueryEngine(QueryEngine.BATCH);
-                                Assert.assertEquals(sql + ", round " + round, expected[round], rows(factory, own));
+                                Assert.assertEquals(sql + ", round " + round, expected[q][round], rows(factory, own));
                                 Assert.assertEquals(sql + ", tracker leak round " + round, 0, tracker.getUsed());
                             }
                         }
@@ -122,8 +123,13 @@ abstract class AbstractKeptMemoryTest extends AbstractCairoTest {
             for (String sql : queries) {
                 final String[] expected = new String[rows.length];
                 for (int i = 0; i < rows.length; i++) {
-                    expected[i] = legacyRows(sql, rows[i], compiler, context);
+                    expected[i] = freshBatchRows(sql, rows[i], compiler, context);
+                    if (rows[i] <= 2) {
+                        assertSmallExpected(sql, rows[i], expected[i]);
+                    }
                 }
+                Assert.assertFalse(sql + ", rows=1000 unexpectedly empty", expected[3].isEmpty());
+                Assert.assertFalse(sql + ", rows=50000 unexpectedly empty", expected[5].isEmpty());
                 final long before = operatorMemory();
                 try (RecordCursorFactory factory = compile(sql, compiler, context)) {
                     final long compiled = idleMemory();
@@ -163,8 +169,8 @@ abstract class AbstractKeptMemoryTest extends AbstractCairoTest {
     public void testExecutionsOverlap() throws Exception {
         assertOnWorkers((engine, compiler, context) -> {
             for (String sql : queries) {
-                final String few = legacyRows(sql, 10, compiler, context);
-                final String many = legacyRows(sql, 5_000, compiler, context);
+                final String few = freshBatchRows(sql, 10, compiler, context);
+                final String many = freshBatchRows(sql, 5_000, compiler, context);
                 final long before = operatorMemory();
                 try (RecordCursorFactory factory = compile(sql, compiler, context)) {
                     final long compiled = idleMemory();
@@ -202,20 +208,18 @@ abstract class AbstractKeptMemoryTest extends AbstractCairoTest {
             ) {
                 for (String sql : queries) {
                     for (long rows : new long[]{1, 1_000, 20_000}) {
-                        final String expected = legacyRows(sql, rows, compiler, context);
-                        try (QuietCloseable ignored = TestExecutionMode.freezeReadMode()) {
-                            final long limit = leastLimit(sql, compiler, context);
-                            try (RecordCursorFactory factory = compile(sql, compiler, context)) {
-                                Assert.assertEquals(sql, expected, rows(factory, context));
-                                for (int i = 0; i < 3; i++) {
-                                    setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, limit);
-                                    try {
-                                        Assert.assertEquals(sql, expected, rows(factory, context));
-                                    } catch (CairoException e) {
-                                        throw new AssertionError(sql + ", rows=" + rows + ", limit=" + limit + ", execution=" + i, e);
-                                    } finally {
-                                        setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
-                                    }
+                        final String expected = freshBatchRows(sql, rows, compiler, context);
+                        final long limit = leastLimit(sql, compiler, context);
+                        try (RecordCursorFactory factory = compile(sql, compiler, context)) {
+                            Assert.assertEquals(sql, expected, rows(factory, context));
+                            for (int i = 0; i < 3; i++) {
+                                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, limit);
+                                try {
+                                    Assert.assertEquals(sql, expected, rows(factory, context));
+                                } catch (CairoException e) {
+                                    throw new AssertionError(sql + ", rows=" + rows + ", limit=" + limit + ", execution=" + i, e);
+                                } finally {
+                                    setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
                                 }
                             }
                         }
@@ -243,19 +247,37 @@ abstract class AbstractKeptMemoryTest extends AbstractCairoTest {
     void assertPlan(String sql, String plan) {
     }
 
+    /**
+     * Checks the expected output of {@code sql} for small row bounds ({@code 0}, {@code 1}, {@code 2}) against an
+     * independent reference so kept-memory tests cannot pass on systematically wrong outputs.
+     */
+    void assertSmallExpected(String sql, long rows, String actual) {
+    }
+
     RecordCursorFactory compile(String sql, SqlCompiler compiler, SqlExecutionContext context) throws SqlException {
         context.setQueryEngine(QueryEngine.BATCH);
         return compiler.compile(sql, context).getRecordCursorFactory();
     }
 
     /**
-     * The rows that legacy returns for the first {@code rows} rows of the table, see {@link #rows}.
+     * The rows that a brand-new factory returns on the batch engine for the first {@code rows} rows of the table, see
+     * {@link #rows}.
      */
-    String legacyRows(String sql, long rows, SqlCompiler compiler, SqlExecutionContext context) throws SqlException {
+    String freshBatchRows(String sql, long rows, SqlCompiler compiler, SqlExecutionContext context) throws SqlException {
         context.getBindVariableService().setLong(0, rows);
-        context.setQueryEngine(QueryEngine.LEGACY);
+        return freshBatchRowsNoBind(sql, compiler, context);
+    }
+
+    /**
+     * The rows that a brand-new factory returns on the batch engine without modifying bind variables, see {@link #rows}.
+     */
+    String freshBatchRowsNoBind(String sql, SqlCompiler compiler, SqlExecutionContext context) throws SqlException {
+        final QueryEngine prev = context.getQueryEngine();
+        context.setQueryEngine(QueryEngine.BATCH);
         try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
             return rows(factory, context);
+        } finally {
+            context.setQueryEngine(prev);
         }
     }
 

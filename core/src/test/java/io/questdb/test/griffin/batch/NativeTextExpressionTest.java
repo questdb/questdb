@@ -27,6 +27,7 @@ package io.questdb.test.griffin.batch;
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.CursorPrinter;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.arr.DirectArray;
 import io.questdb.cairo.sql.Function;
@@ -54,6 +55,9 @@ import io.questdb.test.griffin.engine.TestBinarySequence;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
+
+import java.nio.charset.StandardCharsets;
+import java.util.Locale;
 
 /**
  * Compares the Rust expression engine with LEGACY's functions over values that vary in size. Each case is a
@@ -889,21 +893,22 @@ public class NativeTextExpressionTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE empty_txt (v VARCHAR, s STRING)");
             execute("CREATE TABLE txt (ts TIMESTAMP, flag BOOLEAN, v VARCHAR, s STRING, b BINARY) TIMESTAMP(ts) PARTITION BY DAY");
+            final String[] samples = {
+                    null, "", "a", "ab", "text", "text ", "text 9", "TEXT 9", "text 99999",
+                    "TEXT 99999", "text 89999", "caf\u00e9 long tail", "CAF\u00c9 LONG TAIL",
+                    "\ud83d\ude00text 9", "prefix_mid_suffix"
+            };
+            final int totalRows = samples.length * 4;
             try (TableWriter writer = getWriter("txt")) {
-                final String[] samples = {
-                        null, "", "a", "ab", "text", "text ", "text 9", "TEXT 9", "text 99999",
-                        "TEXT 99999", "text 89999", "caf\u00e9 long tail", "CAF\u00c9 LONG TAIL",
-                        "\ud83d\ude00text 9", "prefix_mid_suffix"
-                };
                 final TestBinarySequence bin = new TestBinarySequence();
-                for (int i = 0; i < samples.length * 4; i++) {
+                for (int i = 0; i < totalRows; i++) {
                     final String text = samples[i % samples.length];
                     final TableWriter.Row row = writer.newRow(i * 1_000_000L);
                     row.putBool(1, i % 3 != 0);
                     if (text != null) {
                         row.putVarchar(2, new Utf8String(text));
                         row.putStr(3, text);
-                        row.putBin(4, bin.of(text.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+                        row.putBin(4, bin.of(text.getBytes(StandardCharsets.UTF_8)));
                     }
                     row.append();
                 }
@@ -920,92 +925,170 @@ public class NativeTextExpressionTest extends AbstractCairoTest {
                     // Computed VARCHAR_SLICE from subquery projection feeding direct-column LENGTH/STARTS_WITH/LIKE/ILIKE/GLOB
                     "SELECT length(v2), length_bytes(v2), starts_with(v2, 'TEXT 9'), v2 LIKE 'TEXT 9%', v2 ILIKE 'text 9%', glob(v2, 'TEXT 9*') FROM (SELECT flag, upper(v) v2 FROM txt) WHERE flag",
             };
-            for (String sql : queries) {
-                final StringSink expected = new StringSink();
-                final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
-                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
-                TestUtils.printSql(engine, sqlExecutionContext, sql, expected);
-                sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
-                try (RecordCursorFactory factory = select(sql)) {
-                    for (int run = 0; run < 2; run++) {
-                        final StringSink actual = new StringSink();
-                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                            println(factory.getMetadata(), cursor, actual);
+            final int[] expectedCols = {4, 7, 6, 7, 6};
+            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
+            sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+            try {
+                for (int q = 0; q < queries.length; q++) {
+                    final String sql = queries[q];
+                    final StringSink expected = expectedDirectColumnText(q, samples, totalRows);
+                    try (RecordCursorFactory factory = select(sql)) {
+                        Assert.assertEquals(sql, expectedCols[q], factory.getMetadata().getColumnCount());
+                        for (int run = 0; run < 2; run++) {
+                            final StringSink actual = new StringSink();
+                            try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                                CursorPrinter.println(cursor, factory.getMetadata(), actual, false, false);
+                            }
+                            TestUtils.assertEquals(sql + " (run " + run + ")", expected, actual);
                         }
-                        TestUtils.assertEquals(sql + " (run " + run + ")", expected, actual);
                     }
-                } finally {
-                    sqlExecutionContext.setQueryEngine(previousEngine);
                 }
-            }
 
-            // 2. Bind variable STARTS_WITH (non-NULL, empty, NULL) reused across executions.
-            for (String sql : new String[]{"SELECT starts_with(v, $1) FROM txt WHERE flag", "SELECT starts_with(s, $1) FROM txt WHERE flag"}) {
-                for (String prefix : new String[]{"text 9", "", null, "caf\u00e9", "nomatch"}) {
-                    bindVariableService.clear();
-                    if (sql.contains("(v,")) {
-                        bindVariableService.setVarchar(0, prefix == null ? null : new Utf8String(prefix));
-                    } else {
-                        bindVariableService.setStr(0, prefix);
-                    }
-                    final StringSink expected = new StringSink();
-                    final QueryEngine previousEngine2 = sqlExecutionContext.getQueryEngine();
-                    sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
-                    TestUtils.printSql(engine, sqlExecutionContext, sql, expected);
-                    final StringSink actual = new StringSink();
-                    sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
-                    try {
+                // 2. Bind variable STARTS_WITH (non-NULL, empty, NULL) reused across executions.
+                for (String sql : new String[]{"SELECT starts_with(v, $1) FROM txt WHERE flag", "SELECT starts_with(s, $1) FROM txt WHERE flag"}) {
+                    for (String prefix : new String[]{"text 9", "", null, "caf\u00e9", "nomatch"}) {
+                        bindVariableService.clear();
+                        if (sql.contains("(v,")) {
+                            bindVariableService.setVarchar(0, prefix == null ? null : new Utf8String(prefix));
+                        } else {
+                            bindVariableService.setStr(0, prefix);
+                        }
+                        final StringSink expected = new StringSink();
+                        expected.put("starts_with\n");
+                        for (int i = 0; i < totalRows; i++) {
+                            if (i % 3 != 0) {
+                                final String text = samples[i % samples.length];
+                                expected.put(text != null && prefix != null && text.startsWith(prefix)).put('\n');
+                            }
+                        }
+                        final StringSink actual = new StringSink();
                         TestUtils.printSql(engine, sqlExecutionContext, sql, actual);
-                    } finally {
-                        sqlExecutionContext.setQueryEngine(previousEngine2);
+                        TestUtils.assertEquals(sql + " prefix=" + prefix, expected, actual);
                     }
-                    TestUtils.assertEquals(sql + " prefix=" + prefix, expected, actual);
                 }
-            }
 
-            // 3. H1: fallible execution-scoped arg 1 ($1::DECIMAL(18,2)::VARCHAR/STRING) on empty table,
-            //    WHERE false, CASE WHEN false, and arg-0-vs-arg-1 error precedence for VARCHAR and STRING.
-            bindVariableService.clear();
-            bindVariableService.setVarchar(0, new Utf8String("bad1"));
-            final String[] h1NoFailQueries = {
-                    "SELECT starts_with(v, ($1::DECIMAL(18, 2))::VARCHAR) FROM empty_txt",
-                    "SELECT starts_with(s, ($1::DECIMAL(18, 2))::STRING) FROM empty_txt",
-                    "SELECT starts_with(v, ($1::DECIMAL(18, 2))::VARCHAR) FROM txt WHERE false",
-                    "SELECT starts_with(s, ($1::DECIMAL(18, 2))::STRING) FROM txt WHERE false",
-                    "SELECT CASE WHEN false THEN starts_with(v, ($1::DECIMAL(18, 2))::VARCHAR) ELSE false END FROM txt",
-                    "SELECT CASE WHEN false THEN starts_with(s, ($1::DECIMAL(18, 2))::STRING) ELSE false END FROM txt",
-            };
-            for (String sql : h1NoFailQueries) {
-                final StringSink expected = new StringSink();
-                final QueryEngine previousEngine3 = sqlExecutionContext.getQueryEngine();
-                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
-                TestUtils.printSql(engine, sqlExecutionContext, sql, expected);
-                final StringSink actual = new StringSink();
-                sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
-                try {
-                    TestUtils.printSql(engine, sqlExecutionContext, sql, actual);
-                } finally {
-                    sqlExecutionContext.setQueryEngine(previousEngine3);
+                // 3. H1: fallible execution-scoped arg 1 ($1::DECIMAL(18,2)::VARCHAR/STRING) on empty table,
+                //    WHERE false, CASE WHEN false, and arg-0-vs-arg-1 error precedence for VARCHAR and STRING.
+                bindVariableService.clear();
+                bindVariableService.setVarchar(0, new Utf8String("bad1"));
+                final String[] h1NoFailQueries = {
+                        "SELECT starts_with(v, ($1::DECIMAL(18, 2))::VARCHAR) FROM empty_txt",
+                        "SELECT starts_with(s, ($1::DECIMAL(18, 2))::STRING) FROM empty_txt",
+                        "SELECT starts_with(v, ($1::DECIMAL(18, 2))::VARCHAR) FROM txt WHERE false",
+                        "SELECT starts_with(s, ($1::DECIMAL(18, 2))::STRING) FROM txt WHERE false",
+                        "SELECT CASE WHEN false THEN starts_with(v, ($1::DECIMAL(18, 2))::VARCHAR) ELSE false END FROM txt",
+                        "SELECT CASE WHEN false THEN starts_with(s, ($1::DECIMAL(18, 2))::STRING) ELSE false END FROM txt",
+                };
+                final String allFalse = "false\n".repeat(totalRows);
+                for (int q = 0; q < h1NoFailQueries.length; q++) {
+                    final String sql = h1NoFailQueries[q];
+                    final StringSink actual = new StringSink();
+                    try (RecordCursorFactory factory = select(sql); RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        CursorPrinter.println(cursor, factory.getMetadata(), actual, false, false);
+                    }
+                    TestUtils.assertEquals(sql, q < 4 ? "" : allFalse, actual);
                 }
-                TestUtils.assertEquals(sql, expected, actual);
-            }
 
-            for (String sql : new String[]{
-                    "SELECT starts_with((coalesce(v, '') || 'bad0')::DECIMAL(9, 2)::VARCHAR, ($1::DECIMAL(18, 2))::VARCHAR) FROM txt",
-                    "SELECT starts_with((coalesce(s, '') || 'bad0')::DECIMAL(9, 2)::STRING, ($1::DECIMAL(18, 2))::STRING) FROM txt",
-            }) {
-                final String legacyErr = runAndCaptureError(sql, QueryEngine.LEGACY);
-                final String batchErr = runAndCaptureError(sql, QueryEngine.BATCH);
-                Assert.assertNotNull(sql + " expected error", legacyErr);
-                Assert.assertTrue(sql + " expected arg-0 error, got " + legacyErr, legacyErr.contains("bad0"));
-                Assert.assertEquals(sql, legacyErr, batchErr);
+                for (String sql : new String[]{
+                        "SELECT starts_with((coalesce(v, '') || 'bad0')::DECIMAL(9, 2)::VARCHAR, ($1::DECIMAL(18, 2))::VARCHAR) FROM txt",
+                        "SELECT starts_with((coalesce(s, '') || 'bad0')::DECIMAL(9, 2)::STRING, ($1::DECIMAL(18, 2))::STRING) FROM txt",
+                }) {
+                    final String batchErr = runAndCaptureBatchError(sql);
+                    Assert.assertNotNull(sql + " expected error", batchErr);
+                    Assert.assertTrue(
+                            sql + " expected arg-0 ImplicitCastException for bad0, got: " + batchErr,
+                            batchErr.startsWith("io.questdb.cairo.ImplicitCastException: inconvertible value: `bad0` [")
+                                    && batchErr.endsWith(" -> DECIMAL(9,2)]")
+                    );
+                }
+            } finally {
+                sqlExecutionContext.setQueryEngine(previousEngine);
             }
         });
     }
 
-    private String runAndCaptureError(String sql, QueryEngine targetEngine) throws Exception {
+    private static StringSink expectedDirectColumnText(int queryIndex, String[] samples, int totalRows) {
+        final StringSink sink = new StringSink();
+        for (int i = 0; i < totalRows; i++) {
+            final boolean isFlag = i % 3 != 0;
+            final String text = samples[i % samples.length];
+            switch (queryIndex) {
+                case 0 -> {
+                    if (!isFlag) {
+                        continue;
+                    }
+                    if (text == null) {
+                        sink.put("-1\t-1\t-1\t-1\n");
+                    } else {
+                        final int utf8Bytes = text.getBytes(StandardCharsets.UTF_8).length;
+                        sink.put(text.codePointCount(0, text.length())).put('\t')
+                                .put(utf8Bytes).put('\t')
+                                .put(text.length()).put('\t')
+                                .put(utf8Bytes).put('\n');
+                    }
+                }
+                case 1 -> {
+                    if (!isFlag) {
+                        continue;
+                    }
+                    sink.put(text != null).put('\t')
+                            .put(text != null && text.startsWith("a")).put('\t')
+                            .put(text != null && text.startsWith("text")).put('\t')
+                            .put(text != null && text.startsWith("text ")).put('\t')
+                            .put(text != null && text.startsWith("text 9")).put('\t')
+                            .put(text != null && text.startsWith("text 999")).put('\t')
+                            .put(text != null && text.startsWith("caf\u00e9")).put('\n');
+                }
+                case 2 -> sink.put(text != null).put('\t')
+                        .put(text != null && text.startsWith("a")).put('\t')
+                        .put(text != null && text.startsWith("text")).put('\t')
+                        .put(text != null && text.startsWith("text 9")).put('\t')
+                        .put(text != null && text.startsWith("text 999")).put('\t')
+                        .put(text != null && text.startsWith("caf\u00e9")).put('\n');
+                case 3 -> {
+                    if (!isFlag) {
+                        continue;
+                    }
+                    final String lower = text == null ? null : text.toLowerCase(Locale.ROOT);
+                    final boolean startsText9 = text != null && text.startsWith("text 9");
+                    final boolean iStartsText9 = lower != null && lower.startsWith("text 9");
+                    final boolean iStartsCafe = lower != null && lower.startsWith("caf\u00e9");
+                    final boolean containsMid = text != null && text.contains("mid");
+                    sink.put(startsText9).put('\t')
+                            .put(iStartsText9).put('\t')
+                            .put(iStartsCafe).put('\t')
+                            .put(startsText9).put('\t')
+                            .put(startsText9).put('\t')
+                            .put(iStartsCafe).put('\t')
+                            .put(containsMid).put('\n');
+                }
+                case 4 -> {
+                    if (!isFlag) {
+                        continue;
+                    }
+                    if (text == null) {
+                        sink.put("-1\t-1\tfalse\tfalse\tfalse\tfalse\n");
+                    } else {
+                        final String upper = text.toUpperCase(Locale.ROOT);
+                        final boolean startsUpperText9 = upper.startsWith("TEXT 9");
+                        // upper(v) returns STRING, so length(v2) measures UTF-16 code units while length_bytes(v2) measures UTF-8 bytes.
+                        sink.put(upper.length()).put('\t')
+                                .put(upper.getBytes(StandardCharsets.UTF_8).length).put('\t')
+                                .put(startsUpperText9).put('\t')
+                                .put(startsUpperText9).put('\t')
+                                .put(startsUpperText9).put('\t')
+                                .put(startsUpperText9).put('\n');
+                    }
+                }
+                default -> throw new AssertionError("unexpected queryIndex: " + queryIndex);
+            }
+        }
+        return sink;
+    }
+
+    private String runAndCaptureBatchError(String sql) throws Exception {
         final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
-        sqlExecutionContext.setQueryEngine(targetEngine);
+        sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
         try (RecordCursorFactory factory = select(sql); RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
             final StringSink sink = new StringSink();
             println(factory.getMetadata(), cursor, sink);

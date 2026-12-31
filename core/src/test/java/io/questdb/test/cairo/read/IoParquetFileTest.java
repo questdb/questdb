@@ -324,11 +324,6 @@ public class IoParquetFileTest extends AbstractCairoTest {
                     public CharSequence getSqlCopyInputRoot() {
                         return root;
                     }
-
-                    @Override
-                    public ScanReadMode resolveBatchReadMode() {
-                        return mode;
-                    }
                 };
                 try (
                         CairoEngine eng = new CairoEngine(cfg);

@@ -27,6 +27,7 @@ package io.questdb.test.griffin.batch;
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.CursorPrinter;
+import io.questdb.cairo.MicrosTimestampDriver;
 import io.questdb.cairo.sql.AtomicBooleanCircuitBreaker;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
@@ -41,12 +42,22 @@ import io.questdb.griffin.engine.functions.bind.BindVariableServiceImpl;
 import io.questdb.mp.WorkerPool;
 import io.questdb.mp.WorkerPoolMode;
 import io.questdb.std.MemoryTracker;
+import io.questdb.std.datetime.microtime.MicrosFormatUtils;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.mp.TestWorkerPool;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
+
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.TreeMap;
 
 /**
  * Exhaustive tests for Wave 3 HashGroups and distinct optimizations:
@@ -110,14 +121,15 @@ public class BatchDistinctWave3Test extends AbstractCairoTest {
                         "SELECT sv FROM (SELECT ts, vc, sum(v) sv FROM t GROUP BY ts, vc) ORDER BY ts DESC LIMIT 20"
                 };
 
-                for (String sql : queries) {
-                    assertBatchMatchesLegacy(compiler, context, sql);
+                final String[] expected = expectedPart3A();
+                for (int i = 0; i < queries.length; i++) {
+                    assertBatchReturns(compiler, context, queries[i], expected[i]);
                 }
 
                 // Verify cursor.toTop() on unread-key paths (4 workers and 1 worker)
                 final SqlExecutionContext serialCtx = TestUtils.createSqlExecutionCtx(engine, 1);
-                assertBatchToTopMatchesLegacy(compiler, context, "SELECT sum(sv) total FROM (SELECT vc, s, sum(v) sv FROM t GROUP BY vc, s)");
-                assertBatchToTopMatchesLegacy(compiler, serialCtx, "SELECT sv FROM (SELECT vc, sum(v) sv FROM t GROUP BY vc) ORDER BY sv DESC LIMIT 15");
+                assertBatchToTopReturns(compiler, context, queries[0], expected[0]);
+                assertBatchToTopReturns(compiler, serialCtx, queries[1], expected[1]);
 
                 // OOM cleanup on unread-key path under tight per-query memory limit
                 final long savedLimit = configuration.getQueryMemoryLimitBytes();
@@ -141,17 +153,17 @@ public class BatchDistinctWave3Test extends AbstractCairoTest {
                 } finally {
                     setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, savedLimit);
                 }
-                assertBatchMatchesLegacy(compiler, context, queries[0]);
+                assertBatchReturns(compiler, context, queries[0], expected[0]);
 
                 // Also verify with Parquet partitions
                 engine.execute("ALTER TABLE t CONVERT PARTITION TO PARQUET WHERE ts >= 0", context);
-                for (String sql : queries) {
-                    assertBatchMatchesLegacy(compiler, context, sql);
+                for (int i = 0; i < queries.length; i++) {
+                    assertBatchReturns(compiler, context, queries[i], expected[i]);
                 }
 
                 // Verify single-worker execution too
-                for (String sql : queries) {
-                    assertBatchMatchesLegacy(compiler, serialCtx, sql);
+                for (int i = 0; i < queries.length; i++) {
+                    assertBatchReturns(compiler, serialCtx, queries[i], expected[i]);
                 }
             } finally {
                 engine.getBatchTestHooks().setSmallDataShared(false);
@@ -210,71 +222,71 @@ public class BatchDistinctWave3Test extends AbstractCairoTest {
                     Assert.assertFalse("expected 2-segment plan without S2 for: " + sql + "\n" + plan, plan.contains("| S2 "));
                 }
 
-                // Exact parity against LEGACY across empty, 1-row, all-NULL, mixed NULLs, count() vs count(col)
-                final String[] queries = {
+                // Exact expected outputs across empty, 1-row, all-NULL, mixed NULLs, count() vs count(col)
+                final String[][] cases = {
                         // Empty table
-                        "SELECT count_distinct(k) FROM empty_t",
-                        "SELECT count_distinct(vc) FROM empty_t",
-                        "SELECT count() FROM (SELECT k FROM empty_t GROUP BY k)",
-                        "SELECT count() FROM (SELECT DISTINCT vc FROM empty_t)",
-                        "SELECT count(k) FROM (SELECT k FROM empty_t GROUP BY k)",
-                        "SELECT count() FROM (SELECT null FROM empty_t GROUP BY null)",
+                        {"SELECT count_distinct(k) FROM empty_t", "count_distinct\n0\n"},
+                        {"SELECT count_distinct(vc) FROM empty_t", "count_distinct\n0\n"},
+                        {"SELECT count() FROM (SELECT k FROM empty_t GROUP BY k)", "count\n0\n"},
+                        {"SELECT count() FROM (SELECT DISTINCT vc FROM empty_t)", "count\n0\n"},
+                        {"SELECT count(k) FROM (SELECT k FROM empty_t GROUP BY k)", "count\n0\n"},
+                        {"SELECT count() FROM (SELECT null FROM empty_t GROUP BY null)", "count\n0\n"},
                         // Single row (non-null and NULL)
-                        "SELECT count_distinct(k) FROM one_row",
-                        "SELECT count_distinct(kn) FROM one_row",
-                        "SELECT count_distinct(vc) FROM one_row",
-                        "SELECT count_distinct(vcn) FROM one_row",
-                        "SELECT count() FROM (SELECT kn FROM one_row GROUP BY kn)",
-                        "SELECT count(kn) FROM (SELECT kn FROM one_row GROUP BY kn)",
+                        {"SELECT count_distinct(k) FROM one_row", "count_distinct\n1\n"},
+                        {"SELECT count_distinct(kn) FROM one_row", "count_distinct\n0\n"},
+                        {"SELECT count_distinct(vc) FROM one_row", "count_distinct\n1\n"},
+                        {"SELECT count_distinct(vcn) FROM one_row", "count_distinct\n0\n"},
+                        {"SELECT count() FROM (SELECT kn FROM one_row GROUP BY kn)", "count\n1\n"},
+                        {"SELECT count(kn) FROM (SELECT kn FROM one_row GROUP BY kn)", "count\n0\n"},
                         // All-NULL table: count_distinct = 0, count() over GROUP BY = 1, count(col) over GROUP BY = 0!
-                        "SELECT count_distinct(k) FROM all_nulls",
-                        "SELECT count_distinct(vc) FROM all_nulls",
-                        "SELECT count() FROM (SELECT k FROM all_nulls GROUP BY k)",
-                        "SELECT count() FROM (SELECT vc FROM all_nulls GROUP BY vc)",
-                        "SELECT count() FROM (SELECT DISTINCT vc FROM all_nulls)",
-                        "SELECT count(k) FROM (SELECT k FROM all_nulls GROUP BY k)",
-                        "SELECT count(vc) FROM (SELECT vc FROM all_nulls GROUP BY vc)",
+                        {"SELECT count_distinct(k) FROM all_nulls", "count_distinct\n0\n"},
+                        {"SELECT count_distinct(vc) FROM all_nulls", "count_distinct\n0\n"},
+                        {"SELECT count() FROM (SELECT k FROM all_nulls GROUP BY k)", "count\n1\n"},
+                        {"SELECT count() FROM (SELECT vc FROM all_nulls GROUP BY vc)", "count\n1\n"},
+                        {"SELECT count() FROM (SELECT DISTINCT vc FROM all_nulls)", "count\n1\n"},
+                        {"SELECT count(k) FROM (SELECT k FROM all_nulls GROUP BY k)", "count\n0\n"},
+                        {"SELECT count(vc) FROM (SELECT vc FROM all_nulls GROUP BY vc)", "count\n0\n"},
                         // Mixed NULLs + empty string + 4-byte UTF-8 + MIN+1 / MAX bounds
-                        "SELECT count_distinct(k) FROM nulls_t",
-                        "SELECT count_distinct(l) FROM nulls_t",
-                        "SELECT count_distinct(vc) FROM nulls_t",
-                        "SELECT count_distinct(s) FROM nulls_t",
-                        "SELECT count() FROM (SELECT k FROM nulls_t GROUP BY k)",
-                        "SELECT count(k) FROM (SELECT k FROM nulls_t GROUP BY k)",
-                        "SELECT count() FROM (SELECT vc FROM nulls_t GROUP BY vc)",
-                        "SELECT count(vc) FROM (SELECT vc FROM nulls_t GROUP BY vc)",
-                        "SELECT count() FROM (SELECT DISTINCT vc FROM nulls_t)",
-                        "SELECT count() FROM (SELECT k, vc FROM nulls_t GROUP BY k, vc)",
-                        "SELECT count(k), count(vc), count() FROM (SELECT k, vc FROM nulls_t GROUP BY k, vc)",
-                        "SELECT count(), count(*) FROM (SELECT k, l, vc FROM nulls_t GROUP BY k, l, vc)",
-                        "SELECT count() FROM (SELECT null FROM nulls_t GROUP BY null)",
+                        {"SELECT count_distinct(k) FROM nulls_t", "count_distinct\n4\n"},
+                        {"SELECT count_distinct(l) FROM nulls_t", "count_distinct\n5\n"},
+                        {"SELECT count_distinct(vc) FROM nulls_t", "count_distinct\n4\n"},
+                        {"SELECT count_distinct(s) FROM nulls_t", "count_distinct\n4\n"},
+                        {"SELECT count() FROM (SELECT k FROM nulls_t GROUP BY k)", "count\n5\n"},
+                        {"SELECT count(k) FROM (SELECT k FROM nulls_t GROUP BY k)", "count\n4\n"},
+                        {"SELECT count() FROM (SELECT vc FROM nulls_t GROUP BY vc)", "count\n5\n"},
+                        {"SELECT count(vc) FROM (SELECT vc FROM nulls_t GROUP BY vc)", "count\n4\n"},
+                        {"SELECT count() FROM (SELECT DISTINCT vc FROM nulls_t)", "count\n5\n"},
+                        {"SELECT count() FROM (SELECT k, vc FROM nulls_t GROUP BY k, vc)", "count\n7\n"},
+                        {"SELECT count(k), count(vc), count() FROM (SELECT k, vc FROM nulls_t GROUP BY k, vc)", "count\tcount1\tcount2\n5\t5\t7\n"},
+                        {"SELECT count(), count(*) FROM (SELECT k, l, vc FROM nulls_t GROUP BY k, l, vc)", "count\tcount1\n7\t7\n"},
+                        {"SELECT count() FROM (SELECT null FROM nulls_t GROUP BY null)", "count\n1\n"},
                         // Ungrouped count_distinct with WHERE, subquery, CTE
-                        "SELECT count_distinct(vc) FROM nulls_t WHERE k IS NOT NULL",
-                        "SELECT count_distinct(l) FROM (SELECT l FROM nulls_t WHERE l > 0)",
-                        "WITH cte AS (SELECT vc FROM nulls_t) SELECT count_distinct(vc) FROM cte",
+                        {"SELECT count_distinct(vc) FROM nulls_t WHERE k IS NOT NULL", "count_distinct\n3\n"},
+                        {"SELECT count_distinct(l) FROM (SELECT l FROM nulls_t WHERE l > 0)", "count_distinct\n4\n"},
+                        {"WITH cte AS (SELECT vc FROM nulls_t) SELECT count_distinct(vc) FROM cte", "count_distinct\n4\n"},
                         // H1: uppercase COUNT() and duplicate unaliased expressions on S0 RowCount metadata
-                        "SELECT COUNT() FROM (SELECT k FROM nulls_t GROUP BY k)",
-                        "SELECT count(), count() FROM (SELECT k FROM nulls_t GROUP BY k)",
-                        "SELECT COUNT(), COUNT() FROM (SELECT k FROM nulls_t GROUP BY k)",
+                        {"SELECT COUNT() FROM (SELECT k FROM nulls_t GROUP BY k)", "count\n5\n"},
+                        {"SELECT count(), count() FROM (SELECT k FROM nulls_t GROUP BY k)", "count\tcount1\n5\t5\n"},
+                        {"SELECT COUNT(), COUNT() FROM (SELECT k FROM nulls_t GROUP BY k)", "COUNT\tCOUNT1\n5\t5\n"},
                         // HAVING / outer filters > 0 and = 0 on count-only HashGroups
-                        "SELECT count() c FROM (SELECT vc FROM nulls_t GROUP BY vc) HAVING count() > 0",
-                        "SELECT count() c FROM (SELECT vc FROM nulls_t GROUP BY vc) HAVING count() = 0",
-                        "SELECT count() c FROM (SELECT vc FROM empty_t GROUP BY vc) HAVING count() = 0",
-                        "SELECT count() c FROM (SELECT vc FROM empty_t GROUP BY vc) HAVING count() > 0",
-                        "SELECT c FROM (SELECT count() c FROM (SELECT vc FROM nulls_t GROUP BY vc)) WHERE c > 0",
-                        "SELECT c FROM (SELECT count() c FROM (SELECT vc FROM nulls_t GROUP BY vc)) WHERE c = 0",
+                        {"SELECT count() c FROM (SELECT vc FROM nulls_t GROUP BY vc) HAVING count() > 0", "c\n5\n"},
+                        {"SELECT count() c FROM (SELECT vc FROM nulls_t GROUP BY vc) HAVING count() = 0", "c\n"},
+                        {"SELECT count() c FROM (SELECT vc FROM empty_t GROUP BY vc) HAVING count() = 0", "c\n0\n"},
+                        {"SELECT count() c FROM (SELECT vc FROM empty_t GROUP BY vc) HAVING count() > 0", "c\n"},
+                        {"SELECT c FROM (SELECT count() c FROM (SELECT vc FROM nulls_t GROUP BY vc)) WHERE c > 0", "c\n5\n"},
+                        {"SELECT c FROM (SELECT count() c FROM (SELECT vc FROM nulls_t GROUP BY vc)) WHERE c = 0", "c\n"},
                         // LIMIT 0 on count-only queries
-                        "SELECT count_distinct(vc) FROM nulls_t LIMIT 0",
-                        "SELECT count() FROM (SELECT vc FROM nulls_t GROUP BY vc) LIMIT 0"
+                        {"SELECT count_distinct(vc) FROM nulls_t LIMIT 0", "count_distinct\n"},
+                        {"SELECT count() FROM (SELECT vc FROM nulls_t GROUP BY vc) LIMIT 0", "count\n"}
                 };
 
                 final SqlExecutionContext serialCtx = TestUtils.createSqlExecutionCtx(engine, 1);
-                for (String sql : queries) {
-                    assertBatchMatchesLegacy(compiler, context, sql);
-                    assertBatchMatchesLegacy(compiler, serialCtx, sql);
+                for (String[] entry : cases) {
+                    assertBatchReturns(compiler, context, entry[0], entry[1]);
+                    assertBatchReturns(compiler, serialCtx, entry[0], entry[1]);
                 }
 
-                // Explicit metadata assertions for H1 (uppercase COUNT() normalizes to "count" matching LEGACY, and duplicate names deduplicate)
+                // Explicit metadata assertions for H1 (uppercase COUNT() normalizes to "count", and duplicate names deduplicate)
                 try (RecordCursorFactory f = compileWithEngine(compiler, context, QueryEngine.BATCH, "SELECT COUNT() FROM (SELECT k FROM nulls_t GROUP BY k)")) {
                     Assert.assertEquals("count", f.getMetadata().getColumnName(0));
                 }
@@ -288,10 +300,10 @@ public class BatchDistinctWave3Test extends AbstractCairoTest {
                 }
 
                 // cursor.toTop() on S0 RowCount over count-only HashGroups (parallel and serial)
-                assertBatchToTopMatchesLegacy(compiler, context, "SELECT count_distinct(vc) FROM nulls_t");
-                assertBatchToTopMatchesLegacy(compiler, serialCtx, "SELECT count_distinct(vc) FROM nulls_t");
-                assertBatchToTopMatchesLegacy(compiler, context, "SELECT count() FROM (SELECT vc FROM nulls_t GROUP BY vc)");
-                assertBatchToTopMatchesLegacy(compiler, serialCtx, "SELECT count() FROM (SELECT vc FROM nulls_t GROUP BY vc)");
+                assertBatchToTopReturns(compiler, context, "SELECT count_distinct(vc) FROM nulls_t", "count_distinct\n4\n");
+                assertBatchToTopReturns(compiler, serialCtx, "SELECT count_distinct(vc) FROM nulls_t", "count_distinct\n4\n");
+                assertBatchToTopReturns(compiler, context, "SELECT count() FROM (SELECT vc FROM nulls_t GROUP BY vc)", "count\n5\n");
+                assertBatchToTopReturns(compiler, serialCtx, "SELECT count() FROM (SELECT vc FROM nulls_t GROUP BY vc)", "count\n5\n");
             } finally {
                 engine.getBatchTestHooks().setSmallDataShared(false);
                 pool.haltAndAssertCleanForTest(WorkerPool.DEFAULT_HALT_TIMEOUT_NANOS);
@@ -318,18 +330,9 @@ public class BatchDistinctWave3Test extends AbstractCairoTest {
                         ) TIMESTAMP(ts) PARTITION BY YEAR
                         """, context);
 
-                final String[] bigQueries = {
-                        "SELECT count_distinct(u) FROM big",
-                        "SELECT count_distinct(vc) FROM big",
-                        "SELECT count() FROM (SELECT vc FROM big GROUP BY vc)",
-                        "SELECT count() FROM (SELECT u, vc FROM big GROUP BY u, vc)",
-                        // Non-lasting computed VARCHAR key forces driver text arenas + parallel cleanup
-                        "SELECT count() FROM (SELECT concat(vc, '_sfx') c FROM big GROUP BY c)",
-                        // Ungrouped count_distinct with WHERE over >100k keys
-                        "SELECT count_distinct(vc) FROM big WHERE x > 1_000"
-                };
-                for (String sql : bigQueries) {
-                    assertBatchMatchesLegacy(compiler, context, sql);
+                final String[][] bigCases = expectedPart3BBig();
+                for (String[] entry : bigCases) {
+                    assertBatchReturns(compiler, context, entry[0], entry[1]);
                 }
 
                 // Factory reuse with changing bind variable sizes: 0 -> 10 -> 250k -> 0 -> 50k
@@ -342,7 +345,7 @@ public class BatchDistinctWave3Test extends AbstractCairoTest {
                 try (RecordCursorFactory factory = compiler.compile(reuseSql, reuseCtx).getRecordCursorFactory()) {
                     for (long limit : limits) {
                         bind.setLong(0, limit);
-                        final String expected = runSql(compiler, reuseCtx, QueryEngine.LEGACY, reuseSql);
+                        final String expected = "count\n" + expectedBigVcGroupCount(limit) + '\n';
                         reuseCtx.setQueryEngine(QueryEngine.BATCH);
                         final String actual = printFactory(factory, reuseCtx);
                         Assert.assertEquals("limit=" + limit, expected, actual);
@@ -392,7 +395,7 @@ public class BatchDistinctWave3Test extends AbstractCairoTest {
                 }
 
                 // Subsequent normal query still works after cancel and OOM
-                assertBatchMatchesLegacy(compiler, context, "SELECT count_distinct(u) FROM big");
+                assertBatchReturns(compiler, context, bigCases[0][0], bigCases[0][1]);
             } finally {
                 engine.getBatchTestHooks().setSmallDataShared(false);
                 pool.haltAndAssertCleanForTest(WorkerPool.DEFAULT_HALT_TIMEOUT_NANOS);
@@ -465,7 +468,7 @@ public class BatchDistinctWave3Test extends AbstractCairoTest {
                         """, context);
 
                 // Verify EXPLAIN keeps fixed-width single-word grouped count_distinct single-stage (radix-partitioned kernel),
-                // rewrites variable-width distinct arguments to two-stage, and leaves LEGACY / multi-distinct / mixed untouched
+                // rewrites variable-width distinct arguments to two-stage, and leaves multi-distinct / mixed untouched
                 final String singleStagePlan = explainBatch(compiler, context, "SELECT k, count_distinct(l) cd FROM g GROUP BY k");
                 TestUtils.assertContains(singleStagePlan, "count_distinct(l)");
                 Assert.assertFalse(singleStagePlan, singleStagePlan.contains("distinct_arg"));
@@ -484,71 +487,21 @@ public class BatchDistinctWave3Test extends AbstractCairoTest {
                 TestUtils.assertContains(mixedPlan, "sum(v)");
                 Assert.assertFalse(mixedPlan, mixedPlan.contains("distinct_arg"));
 
-                final String legacyPlan = explainLegacy(compiler, context, "SELECT k, count_distinct(l) cd FROM g GROUP BY k");
-                Assert.assertFalse(legacyPlan, legacyPlan.contains("distinct_arg"));
-
                 // Variable-width outer grouping key stays 1-stage to avoid duplicating/re-hashing wide texts
                 final String varKeyPlan = explainBatch(compiler, context, "SELECT k2, count_distinct(l) cd FROM g GROUP BY k2");
                 TestUtils.assertContains(varKeyPlan, "count_distinct(l)");
                 Assert.assertFalse(varKeyPlan, varKeyPlan.contains("distinct_arg"));
 
-                final String[] queries = {
-                        // Empty table -> 0 rows
-                        "SELECT k, count_distinct(a) FROM empty_g GROUP BY k",
-                        "SELECT k, count_distinct(vc) FROM empty_g GROUP BY k",
-                        // NULL key with all-NULL distinct arg MUST emit (NULL, 0) and (1, 0)
-                        "SELECT k, count_distinct(a) FROM null_key_all_null GROUP BY k ORDER BY k",
-                        // Every supported type (plus BOOLEAN, BYTE, computed SYMBOL)
-                        "SELECT k, count_distinct(sh) FROM g GROUP BY k ORDER BY k",
-                        "SELECT k, count_distinct(i) FROM g GROUP BY k ORDER BY k",
-                        "SELECT k, count_distinct(l) FROM g GROUP BY k ORDER BY k",
-                        "SELECT k, count_distinct(ip) FROM g GROUP BY k ORDER BY k",
-                        "SELECT k, count_distinct(dt) FROM g GROUP BY k ORDER BY k",
-                        "SELECT k, count_distinct(ts_col) FROM g GROUP BY k ORDER BY k",
-                        "SELECT k, count_distinct(u) FROM g GROUP BY k ORDER BY k",
-                        "SELECT k, count_distinct(l256) FROM g GROUP BY k ORDER BY k",
-                        "SELECT k, count_distinct(st) FROM g GROUP BY k ORDER BY k",
-                        "SELECT k, count_distinct(vc) FROM g GROUP BY k ORDER BY k",
-                        "SELECT k, count_distinct(sym) FROM g GROUP BY k ORDER BY k",
-                        "SELECT k, count_distinct(b) FROM g GROUP BY k ORDER BY k",
-                        "SELECT k, count_distinct(by) FROM g GROUP BY k ORDER BY k",
-                        "SELECT k, count_distinct(vc::SYMBOL) FROM g GROUP BY k ORDER BY k",
-                        // Composite keys, duplicate count_distinct on same column, count_distinct on own key
-                        "SELECT k, k2, count_distinct(vc) FROM g GROUP BY k, k2 ORDER BY k, k2",
-                        "SELECT k, count_distinct(l) c1, count_distinct(l) c2 FROM g GROUP BY k ORDER BY k",
-                        "SELECT k, count_distinct(k) FROM g GROUP BY k ORDER BY k",
-                        // Expression as distinct argument
-                        "SELECT k, count_distinct(l + 1) FROM g GROUP BY k ORDER BY k",
-                        // Untouched patterns: multiple distinct columns, mixed aggregates, FILTER, GROUPING SETS
-                        "SELECT k, count_distinct(i) ci, count_distinct(l) cl FROM g GROUP BY k ORDER BY k",
-                        "SELECT k, count_distinct(l) cd, sum(v) sv, count() cnt, min(i) mi, max(i) ma FROM g GROUP BY k ORDER BY k",
-                        "SELECT k, count_distinct(l) FILTER (WHERE v > 5) FROM g GROUP BY k ORDER BY k",
-                        "SELECT k, k2, count_distinct(l) FROM g GROUP BY GROUPING SETS ((k), (k2), ()) ORDER BY k, k2",
-                        // SQL contexts: HAVING (including = 0 for all-NULL group!), ORDER BY, LIMIT, negative LIMIT
-                        "SELECT k, count_distinct(l) cd FROM g GROUP BY k HAVING count_distinct(l) = 0 ORDER BY k",
-                        "SELECT k, count_distinct(l) cd FROM g GROUP BY k HAVING count_distinct(l) >= 1 ORDER BY cd DESC, k ASC LIMIT 2",
-                        "SELECT k, count_distinct(l) cd FROM g GROUP BY k ORDER BY k LIMIT -2",
-                        // Subquery, CTE, JOIN, UNION / EXCEPT / INTERSECT, Window, Stream-ordered ts, View
-                        "SELECT * FROM (SELECT k, count_distinct(vc) cd FROM g GROUP BY k) ORDER BY k",
-                        "WITH cte AS (SELECT k, count_distinct(l) cd FROM g GROUP BY k) SELECT a.k, a.cd, b.cd FROM cte a JOIN cte b ON a.k = b.k ORDER BY a.k",
-                        "SELECT k, count_distinct(l) cd FROM g GROUP BY k UNION ALL SELECT k, count_distinct(i) cd FROM g GROUP BY k ORDER BY k, cd",
-                        "SELECT k, cd, sum(cd) OVER (ORDER BY k) running FROM (SELECT k, count_distinct(l) cd FROM g GROUP BY k) ORDER BY k",
-                        "SELECT ts, count_distinct(l) FROM g GROUP BY ts ORDER BY ts",
-                        "SELECT ts, count_distinct(l) FROM g SAMPLE BY 1d ORDER BY ts",
-                        "SELECT ts, count_distinct(sym) FROM g SAMPLE BY 1d ORDER BY ts",
-                        // Larger parallel dataset including all-NULL groups (k=0 for u, k=1 for sp)
-                        "SELECT k, count_distinct(u) cd FROM g_big GROUP BY k ORDER BY cd DESC, k ASC LIMIT 15",
-                        "SELECT k, count_distinct(sp) cd FROM g_big GROUP BY k ORDER BY cd DESC, k ASC LIMIT 15",
-                        "SELECT k, count_distinct(u) cd FROM g_big GROUP BY k HAVING count_distinct(u) = 0 ORDER BY k",
-                        "SELECT k, count_distinct(sp) cd FROM g_big GROUP BY k HAVING count_distinct(sp) = 0 ORDER BY k",
-                        // Unread grouping key on outer of 3C rewrite (3A + 3C combined!)
-                        "SELECT sum(cd) FROM (SELECT sp, count_distinct(u) cd FROM g_big GROUP BY sp)"
-                };
-
+                final String[][] part3CCases = expectedPart3CQueries();
                 final SqlExecutionContext serialCtx = TestUtils.createSqlExecutionCtx(engine, 1);
-                for (String sql : queries) {
-                    assertBatchMatchesLegacy(compiler, context, sql);
-                    assertBatchMatchesLegacy(compiler, serialCtx, sql);
+                for (String[] entry : part3CCases) {
+                    if ("unordered_ties".equals(entry[2])) {
+                        assertBatchMatchesMultiset(compiler, context, entry[0], entry[1]);
+                        assertBatchMatchesMultiset(compiler, serialCtx, entry[0], entry[1]);
+                    } else {
+                        assertBatchReturns(compiler, context, entry[0], entry[1]);
+                        assertBatchReturns(compiler, serialCtx, entry[0], entry[1]);
+                    }
                 }
 
                 // Bind variable reuse check (execute twice with different bind values)
@@ -559,7 +512,7 @@ public class BatchDistinctWave3Test extends AbstractCairoTest {
                 try (RecordCursorFactory factory = compileWithEngine(compiler, bindCtx, QueryEngine.BATCH, bindSql)) {
                     for (long threshold : new long[]{0, 3, 9}) {
                         bind.setLong(0, threshold);
-                        final String expected = runSql(compiler, bindCtx, QueryEngine.LEGACY, bindSql);
+                        final String expected = expectedGBigBindThreshold(threshold);
                         bindCtx.setQueryEngine(QueryEngine.BATCH);
                         Assert.assertEquals("threshold=" + threshold, expected, printFactory(factory, bindCtx));
                         assertZeroTrackedMemory(bindCtx);
@@ -593,26 +546,15 @@ public class BatchDistinctWave3Test extends AbstractCairoTest {
                 engine.execute("CREATE TABLE g_set1 AS (SELECT CASE WHEN x % 7 = 0 THEN NULL ELSE (x % 30)::LONG END x FROM long_sequence(200))", context);
                 engine.execute("CREATE TABLE g_set2 AS (SELECT CASE WHEN x % 9 = 0 THEN NULL ELSE ((x + 15) % 30)::LONG END x FROM long_sequence(200))", context);
 
-                final String[] extraQueries = {
-                        "SELECT k, count_distinct(tns) FROM g_extra GROUP BY k ORDER BY k",
-                        "SELECT tns, count_distinct(k) FROM g_extra GROUP BY tns ORDER BY tns",
-                        // DOUBLE / FLOAT special values (NULL/NaN, -0.0, +0.0, +/-Infinity, smallest positive), DECIMAL, CHAR
-                        "SELECT d, count_distinct(k) FROM g_extra GROUP BY d ORDER BY d",
-                        "SELECT f, count_distinct(k) FROM g_extra GROUP BY f ORDER BY f",
-                        "SELECT dec, count_distinct(k) FROM g_extra GROUP BY dec ORDER BY dec",
-                        "SELECT ch, count_distinct(k) FROM g_extra GROUP BY ch ORDER BY ch",
-                        "SELECT count_distinct(tns) FROM g_extra",
-                        // Fallible expression guarded by WHERE v != 0 must not trigger divide-by-zero
-                        "SELECT k, count_distinct(10 / v) FROM g_extra WHERE v != 0 GROUP BY k ORDER BY k",
-                        // Ungrouped count_distinct over EXCEPT, INTERSECT, and LIMIT
-                        "SELECT count_distinct(x) FROM (SELECT x FROM g_set1 EXCEPT SELECT x FROM g_set2)",
-                        "SELECT count_distinct(x) FROM (SELECT x FROM g_set1 INTERSECT SELECT x FROM g_set2)",
-                        "SELECT count_distinct(x) FROM (SELECT x FROM g_set1 ORDER BY x LIMIT 50)",
-                        "SELECT count_distinct(x) FROM g_set1 LIMIT 0"
-                };
-                for (String sql : extraQueries) {
-                    assertBatchMatchesLegacy(compiler, context, sql);
-                    assertBatchMatchesLegacy(compiler, serialCtx, sql);
+                final String[][] extraCases = expectedPart3CExtraQueries();
+                for (String[] entry : extraCases) {
+                    if ("unordered_ties".equals(entry[2])) {
+                        assertBatchMatchesMultiset(compiler, context, entry[0], entry[1]);
+                        assertBatchMatchesMultiset(compiler, serialCtx, entry[0], entry[1]);
+                    } else {
+                        assertBatchReturns(compiler, context, entry[0], entry[1]);
+                        assertBatchReturns(compiler, serialCtx, entry[0], entry[1]);
+                    }
                 }
             } finally {
                 engine.getBatchTestHooks().setSmallDataShared(false);
@@ -670,20 +612,21 @@ public class BatchDistinctWave3Test extends AbstractCairoTest {
                         "SELECT DISTINCT * FROM (SELECT vc, id FROM t_set_a INTERSECT SELECT vc, id FROM t_set_b) ORDER BY id, vc"
                 };
 
+                final String[] expectedC1 = expectedC1Queries();
                 final SqlExecutionContext parallelCtx = context;
                 final SqlExecutionContext serialCtx = TestUtils.createSqlExecutionCtx(engine, 1);
 
                 // Pass 1: native partitions (both 4 workers and 1 worker, 3 runs each)
-                for (String sql : queries) {
-                    assertBatchMatchesLegacyRuns(compiler, parallelCtx, sql, 3);
-                    assertBatchMatchesLegacyRuns(compiler, serialCtx, sql, 3);
+                for (int i = 0; i < queries.length; i++) {
+                    assertBatchReturnsRuns(compiler, parallelCtx, queries[i], expectedC1[i], 3);
+                    assertBatchReturnsRuns(compiler, serialCtx, queries[i], expectedC1[i], 3);
                 }
 
                 // Pass 2: convert partitions to Parquet and re-verify (both 4 workers and 1 worker)
                 engine.execute("ALTER TABLE t_c1 CONVERT PARTITION TO PARQUET WHERE ts >= 0", context);
                 for (int i = 0; i < 3; i++) {
-                    assertBatchMatchesLegacyRuns(compiler, parallelCtx, queries[i], 2);
-                    assertBatchMatchesLegacyRuns(compiler, serialCtx, queries[i], 2);
+                    assertBatchReturnsRuns(compiler, parallelCtx, queries[i], expectedC1[i], 2);
+                    assertBatchReturnsRuns(compiler, serialCtx, queries[i], expectedC1[i], 2);
                 }
 
                 // Pass 3: first/last/min/max of VARCHAR, plus STRING, BINARY, DOUBLE[], edge-case VARCHARs (>64KB), and toTop()
@@ -739,14 +682,18 @@ public class BatchDistinctWave3Test extends AbstractCairoTest {
                         "SELECT DISTINCT * FROM (SELECT ts, id, first(vc) fvc, last(vc) lvc FROM t_c1_huge GROUP BY ts, id) ORDER BY ts, id",
                         "SELECT id, min(vc) mivc, max(vc) mavc FROM (SELECT ts, id, vc, count() c FROM t_c1_huge GROUP BY ts, id, vc) GROUP BY id ORDER BY id"
                 };
-                for (String sql : extraMorselQueries) {
-                    assertBatchMatchesLegacyRuns(compiler, parallelCtx, sql, 2);
-                    assertBatchMatchesLegacyRuns(compiler, serialCtx, sql, 2);
+                final String[] binById = readBinDim(compiler, parallelCtx);
+                final String[] expectedExtra = expectedC1ExtraQueries(binById);
+                for (int i = 0; i < extraMorselQueries.length; i++) {
+                    assertBatchReturnsRuns(compiler, parallelCtx, extraMorselQueries[i], expectedExtra[i], 2);
+                    assertBatchReturnsRuns(compiler, serialCtx, extraMorselQueries[i], expectedExtra[i], 2);
                 }
 
                 // cursor.toTop() on per-morsel HashGroupBy
-                assertBatchToTopMatchesLegacy(compiler, parallelCtx, "SELECT DISTINCT * FROM (SELECT vc, id, sum(i) c FROM t_c1 GROUP BY vc, id) ORDER BY id, vc LIMIT 50");
-                assertBatchToTopMatchesLegacy(compiler, serialCtx, "SELECT DISTINCT * FROM (SELECT id, first(vc) fvc, last(vc) lvc FROM t_c1_types GROUP BY id) ORDER BY id LIMIT 50");
+                assertBatchToTopReturns(compiler, parallelCtx, "SELECT DISTINCT * FROM (SELECT vc, id, sum(i) c FROM t_c1 GROUP BY vc, id) ORDER BY id, vc LIMIT 50",
+                        firstNLines(expectedC1[0], 50));
+                assertBatchToTopReturns(compiler, serialCtx, "SELECT DISTINCT * FROM (SELECT id, first(vc) fvc, last(vc) lvc FROM t_c1_types GROUP BY id) ORDER BY id LIMIT 50",
+                        expectedC1TypesFirstLast50());
             } finally {
                 pool.haltAndAssertCleanForTest(WorkerPool.DEFAULT_HALT_TIMEOUT_NANOS);
             }
@@ -765,23 +712,35 @@ public class BatchDistinctWave3Test extends AbstractCairoTest {
                 engine.execute("CREATE TABLE sh_grp (k INT, a LONG)", context);
                 engine.execute("INSERT INTO sh_grp VALUES (1, NULL), (1, 10), (1, 10), (2, NULL), (2, NULL), (3, 20), (NULL, NULL)", context);
 
-                final String[] queries = {
+                final String[][] cases = {
                         // Shared LEFT JOIN: pushing null != val into joined would turn LEFT JOIN into INNER JOIN and break count()!
-                        "WITH joined AS (SELECT a.id, b.val FROM sh_left a LEFT JOIN sh_right b ON a.id = b.id) "
-                                + "SELECT count_distinct(val) c FROM joined UNION ALL SELECT count() c FROM joined",
+                        {
+                                "WITH joined AS (SELECT a.id, b.val FROM sh_left a LEFT JOIN sh_right b ON a.id = b.id) "
+                                        + "SELECT count_distinct(val) c FROM joined UNION ALL SELECT count() c FROM joined",
+                                "c\n1\n5\n"
+                        },
                         // Shared GROUP BY: pushing null != a into g would drop NULL groups and break count()!
-                        "WITH g AS (SELECT k, a FROM sh_grp GROUP BY k, a) "
-                                + "SELECT count_distinct(a) c FROM g UNION ALL SELECT count() c FROM g",
+                        {
+                                "WITH g AS (SELECT k, a FROM sh_grp GROUP BY k, a) "
+                                        + "SELECT count_distinct(a) c FROM g UNION ALL SELECT count() c FROM g",
+                                "c\n2\n5\n"
+                        },
                         // Shared ungrouped and grouped count_distinct CTE read twice
-                        "WITH c AS (SELECT count_distinct(a) cd FROM sh_grp) SELECT cd FROM c UNION ALL SELECT cd FROM c",
-                        "WITH c AS (SELECT k, count_distinct(a) cd FROM sh_grp GROUP BY k) "
-                                + "SELECT k, cd FROM c UNION ALL SELECT k, cd FROM c ORDER BY k, cd"
+                        {
+                                "WITH c AS (SELECT count_distinct(a) cd FROM sh_grp) SELECT cd FROM c UNION ALL SELECT cd FROM c",
+                                "cd\n2\n2\n"
+                        },
+                        {
+                                "WITH c AS (SELECT k, count_distinct(a) cd FROM sh_grp GROUP BY k) "
+                                        + "SELECT k, cd FROM c UNION ALL SELECT k, cd FROM c ORDER BY k, cd",
+                                "k\tcd\nnull\t0\nnull\t0\n1\t1\n1\t1\n2\t0\n2\t0\n3\t1\n3\t1\n"
+                        }
                 };
 
                 final SqlExecutionContext serialCtx = TestUtils.createSqlExecutionCtx(engine, 1);
-                for (String sql : queries) {
-                    assertBatchMatchesLegacy(compiler, context, sql);
-                    assertBatchMatchesLegacy(compiler, serialCtx, sql);
+                for (String[] entry : cases) {
+                    assertBatchReturns(compiler, context, entry[0], entry[1]);
+                    assertBatchReturns(compiler, serialCtx, entry[0], entry[1]);
                 }
             } finally {
                 pool.haltAndAssertCleanForTest(WorkerPool.DEFAULT_HALT_TIMEOUT_NANOS);
@@ -843,36 +802,38 @@ public class BatchDistinctWave3Test extends AbstractCairoTest {
                         FROM long_sequence(10_000)
                         """, context);
 
-                final String[] queries = {
-                        "SELECT count_distinct(s) FROM sym_empty",
-                        "SELECT count_distinct(s) FROM sym_all_null",
-                        "SELECT count_distinct(s8) FROM sym_small",
-                        "SELECT count_distinct(s3k) FROM sym_small",
-                        "SELECT count_distinct(s8), count_distinct(s3k) FROM sym_small",
-                        "SELECT count_distinct(s8) FROM sym_small WHERE v < 5",
-                        "SELECT count_distinct(s8) FROM sym_small WHERE v < 0",
-                        "SELECT count_distinct(s3k) FROM sym_small WHERE v = 42",
-                        "SELECT count_distinct(s) FROM sym_dropped",
-                        "SELECT count_distinct(s) FROM sym_added",
+                final String[][] cases = {
+                        {"SELECT count_distinct(s) FROM sym_empty", "count_distinct\n0\n"},
+                        {"SELECT count_distinct(s) FROM sym_all_null", "count_distinct\n0\n"},
+                        {"SELECT count_distinct(s8) FROM sym_small", "count_distinct\n8\n"},
+                        {"SELECT count_distinct(s3k) FROM sym_small", "count_distinct\n3000\n"},
+                        {"SELECT count_distinct(s8), count_distinct(s3k) FROM sym_small", "count_distinct\tcount_distinct1\n8\t3000\n"},
+                        {"SELECT count_distinct(s8) FROM sym_small WHERE v < 5", "count_distinct\n8\n"},
+                        {"SELECT count_distinct(s8) FROM sym_small WHERE v < 0", "count_distinct\n0\n"},
+                        {"SELECT count_distinct(s3k) FROM sym_small WHERE v = 42", "count_distinct\n30\n"},
+                        {"SELECT count_distinct(s) FROM sym_dropped", "count_distinct\n2\n"},
+                        {"SELECT count_distinct(s) FROM sym_added", "count_distinct\n2\n"},
                         // Non-static symbol (UNION ALL / computed cast) must still return exact results
-                        "SELECT count_distinct(s) FROM (SELECT s8 s FROM sym_small WHERE v = 0 UNION ALL SELECT s3k s FROM sym_small WHERE v = 1)",
-                        "SELECT count_distinct(concat('c', v % 11)::SYMBOL) FROM sym_small WHERE v < 50"
+                        // v=0 -> s8 covers all 8 values {s0..s7} (since 100 % 8 = 4 -> 0,4; wait: x%100==0 => x%4==0 => x%8 in {0,4} -> 2 values!),
+                        // v=1 -> s3k covers {k1, k101, ..., k2901} (30 values), disjoint from {s0, s4} -> 32 total!
+                        {"SELECT count_distinct(s) FROM (SELECT s8 s FROM sym_small WHERE v = 0 UNION ALL SELECT s3k s FROM sym_small WHERE v = 1)", "count_distinct\n32\n"},
+                        {"SELECT count_distinct(concat('c', v % 11)::SYMBOL) FROM sym_small WHERE v < 50", "count_distinct\n11\n"}
                 };
 
                 final SqlExecutionContext parallelCtx = context;
                 final SqlExecutionContext serialCtx = TestUtils.createSqlExecutionCtx(engine, 1);
 
-                for (String sql : queries) {
-                    assertBatchMatchesLegacy(compiler, parallelCtx, sql);
-                    assertBatchMatchesLegacy(compiler, serialCtx, sql);
+                for (String[] entry : cases) {
+                    assertBatchReturns(compiler, parallelCtx, entry[0], entry[1]);
+                    assertBatchReturns(compiler, serialCtx, entry[0], entry[1]);
                 }
 
                 // Parquet partition test
                 engine.execute("ALTER TABLE sym_small CONVERT PARTITION TO PARQUET WHERE ts >= 0", context);
-                assertBatchMatchesLegacy(compiler, parallelCtx, "SELECT count_distinct(s8) FROM sym_small");
-                assertBatchMatchesLegacy(compiler, parallelCtx, "SELECT count_distinct(s3k) FROM sym_small");
-                assertBatchMatchesLegacy(compiler, parallelCtx, "SELECT count_distinct(s8), count_distinct(s3k) FROM sym_small WHERE v < 10");
-                assertBatchMatchesLegacy(compiler, serialCtx, "SELECT count_distinct(s8) FROM sym_small");
+                assertBatchReturns(compiler, parallelCtx, "SELECT count_distinct(s8) FROM sym_small", "count_distinct\n8\n");
+                assertBatchReturns(compiler, parallelCtx, "SELECT count_distinct(s3k) FROM sym_small", "count_distinct\n3000\n");
+                assertBatchReturns(compiler, parallelCtx, "SELECT count_distinct(s8), count_distinct(s3k) FROM sym_small WHERE v < 10", "count_distinct\tcount_distinct1\n8\t300\n");
+                assertBatchReturns(compiler, serialCtx, "SELECT count_distinct(s8) FROM sym_small", "count_distinct\n8\n");
 
                 // Factory reuse + cursor.toTop() + symbol dictionary growth (8 -> 12 symbols)
                 final String growSql = "SELECT count_distinct(s) FROM sym_grow";
@@ -907,8 +868,8 @@ public class BatchDistinctWave3Test extends AbstractCairoTest {
                 TestUtils.assertContains(plan, "count_distinct(s8)");
                 Assert.assertFalse("expected direct CountDistinctSymbol without rewrite filter:\n" + plan, plan.contains("filter: null != s8"));
                 Assert.assertFalse("expected direct CountDistinctSymbol without grouping keys:\n" + plan, plan.contains("keys: [s8]"));
-                assertBatchMatchesLegacy(compiler, parallelCtx, "SELECT count_distinct(s8) FROM sym_small LIMIT 0");
-                assertBatchMatchesLegacy(compiler, serialCtx, "SELECT count_distinct(s8) FROM sym_small LIMIT 0");
+                assertBatchReturns(compiler, parallelCtx, "SELECT count_distinct(s8) FROM sym_small LIMIT 0", "count_distinct\n");
+                assertBatchReturns(compiler, serialCtx, "SELECT count_distinct(s8) FROM sym_small LIMIT 0", "count_distinct\n");
 
                 final SqlExecutionContextImpl cancelCtx = TestUtils.createSqlExecutionCtx(engine, 4);
                 cancelCtx.setQueryEngine(QueryEngine.BATCH);
@@ -926,7 +887,7 @@ public class BatchDistinctWave3Test extends AbstractCairoTest {
                     }
                     assertZeroTrackedMemory(cancelCtx);
                 }
-                assertBatchMatchesLegacy(compiler, parallelCtx, "SELECT count_distinct(s3k) FROM sym_small");
+                assertBatchReturns(compiler, parallelCtx, "SELECT count_distinct(s3k) FROM sym_small", "count_distinct\n3000\n");
             } finally {
                 pool.haltAndAssertCleanForTest(WorkerPool.DEFAULT_HALT_TIMEOUT_NANOS);
             }
@@ -983,20 +944,24 @@ public class BatchDistinctWave3Test extends AbstractCairoTest {
                 final SqlExecutionContextImpl reuseCtx = TestUtils.createSqlExecutionCtx(engine, 4);
                 reuseCtx.with(bind);
                 final String grpSql = "SELECT count_distinct(s) FROM sym_reuse WHERE grp = $1::INT";
+                final int[][] grpCases = {{1, 15}, {2, 2}, {999, 0}, {3, 5}, {2, 2}, {1, 15}};
                 try (RecordCursorFactory factory = compileWithEngine(compiler, reuseCtx, QueryEngine.BATCH, grpSql)) {
-                    for (int grp : new int[]{1, 2, 999, 3, 2, 1}) {
+                    for (int[] c : grpCases) {
+                        final int grp = c[0];
                         bind.setInt(0, grp);
-                        final String expected = runSql(compiler, reuseCtx, QueryEngine.LEGACY, grpSql);
+                        final String expected = "count_distinct\n" + c[1] + '\n';
                         reuseCtx.setQueryEngine(QueryEngine.BATCH);
                         Assert.assertEquals("grp=" + grp, expected, printFactory(factory, reuseCtx));
                         assertZeroTrackedMemory(reuseCtx);
                     }
                 }
                 final String addedSql = "SELECT count_distinct(s_added) FROM sym_reuse WHERE grp <= $1::INT";
+                final int[][] addedCases = {{3, 6}, {1, 0}, {2, 3}, {1, 0}, {3, 6}};
                 try (RecordCursorFactory factory = compileWithEngine(compiler, reuseCtx, QueryEngine.BATCH, addedSql)) {
-                    for (int maxGrp : new int[]{3, 1, 2, 1, 3}) {
+                    for (int[] c : addedCases) {
+                        final int maxGrp = c[0];
                         bind.setInt(0, maxGrp);
-                        final String expected = runSql(compiler, reuseCtx, QueryEngine.LEGACY, addedSql);
+                        final String expected = "count_distinct\n" + c[1] + '\n';
                         reuseCtx.setQueryEngine(QueryEngine.BATCH);
                         Assert.assertEquals("maxGrp=" + maxGrp, expected, printFactory(factory, reuseCtx));
                         assertZeroTrackedMemory(reuseCtx);
@@ -1005,11 +970,11 @@ public class BatchDistinctWave3Test extends AbstractCairoTest {
 
                 // H2: 1-worker execution on LAYOUT_ABSENT first partition (both non-empty and 0-symbol added columns)
                 final SqlExecutionContext serialCtx = TestUtils.createSqlExecutionCtx(engine, 1);
-                assertBatchMatchesLegacy(compiler, serialCtx, "SELECT count_distinct(s_added) FROM sym_reuse");
-                assertBatchMatchesLegacy(compiler, context, "SELECT count_distinct(s_added) FROM sym_reuse");
-                assertBatchMatchesLegacy(compiler, serialCtx, "SELECT count_distinct(s_added) FROM sym_reuse WHERE grp >= 1");
-                assertBatchMatchesLegacy(compiler, serialCtx, "SELECT count_distinct(s) FROM sym_added_zero");
-                assertBatchMatchesLegacy(compiler, context, "SELECT count_distinct(s) FROM sym_added_zero");
+                assertBatchReturns(compiler, serialCtx, "SELECT count_distinct(s_added) FROM sym_reuse", "count_distinct\n6\n");
+                assertBatchReturns(compiler, context, "SELECT count_distinct(s_added) FROM sym_reuse", "count_distinct\n6\n");
+                assertBatchReturns(compiler, serialCtx, "SELECT count_distinct(s_added) FROM sym_reuse WHERE grp >= 1", "count_distinct\n6\n");
+                assertBatchReturns(compiler, serialCtx, "SELECT count_distinct(s) FROM sym_added_zero", "count_distinct\n0\n");
+                assertBatchReturns(compiler, context, "SELECT count_distinct(s) FROM sym_added_zero", "count_distinct\n0\n");
 
                 // Indexed vs non-indexed SYMBOL + mixed early-exit (s8 reaches all 8 in batch 0, s_rare never reaches all!)
                 engine.execute("""
@@ -1041,15 +1006,15 @@ public class BatchDistinctWave3Test extends AbstractCairoTest {
                 // Drop day 1 so s_rare dictionary has 13 symbols while data only contains 3 (never early-exits)
                 engine.execute("ALTER TABLE sym_mixed DROP PARTITION LIST '2024-01-01'", context);
 
-                final String[] mixedQueries = {
-                        "SELECT count_distinct(s_idx) FROM sym_mixed",
-                        "SELECT count_distinct(s_plain) FROM sym_mixed",
-                        "SELECT count_distinct(s_idx), count_distinct(s_rare) FROM sym_mixed",
-                        "SELECT count_distinct(s_plain), count_distinct(s_rare) FROM sym_mixed"
+                final String[][] mixedCases = {
+                        {"SELECT count_distinct(s_idx) FROM sym_mixed", "count_distinct\n8\n"},
+                        {"SELECT count_distinct(s_plain) FROM sym_mixed", "count_distinct\n8\n"},
+                        {"SELECT count_distinct(s_idx), count_distinct(s_rare) FROM sym_mixed", "count_distinct\tcount_distinct1\n8\t3\n"},
+                        {"SELECT count_distinct(s_plain), count_distinct(s_rare) FROM sym_mixed", "count_distinct\tcount_distinct1\n8\t3\n"}
                 };
-                for (String sql : mixedQueries) {
-                    assertBatchMatchesLegacy(compiler, context, sql);
-                    assertBatchMatchesLegacy(compiler, serialCtx, sql);
+                for (String[] entry : mixedCases) {
+                    assertBatchReturns(compiler, context, entry[0], entry[1]);
+                    assertBatchReturns(compiler, serialCtx, entry[0], entry[1]);
                 }
 
                 // > 262,144 distinct symbols exercising the reusable IntHashSet fallback path (4 workers & 1 worker)
@@ -1059,9 +1024,9 @@ public class BatchDistinctWave3Test extends AbstractCairoTest {
                         SELECT concat('h', x)::SYMBOL, timestamp_sequence('2024-01-01T00:00:00.000000Z', 100L)
                         FROM long_sequence(265_000)
                         """, context);
-                assertBatchMatchesLegacy(compiler, context, "SELECT count_distinct(s) FROM sym_huge");
-                assertBatchMatchesLegacy(compiler, serialCtx, "SELECT count_distinct(s) FROM sym_huge");
-                assertBatchMatchesLegacy(compiler, context, "SELECT count_distinct(s) FROM sym_huge WHERE ts < '2024-01-01T00:00:15.000000Z'");
+                assertBatchReturns(compiler, context, "SELECT count_distinct(s) FROM sym_huge", "count_distinct\n265000\n");
+                assertBatchReturns(compiler, serialCtx, "SELECT count_distinct(s) FROM sym_huge", "count_distinct\n265000\n");
+                assertBatchReturns(compiler, context, "SELECT count_distinct(s) FROM sym_huge WHERE ts < '2024-01-01T00:00:15.000000Z'", "count_distinct\n150000\n");
             } finally {
                 pool.haltAndAssertCleanForTest(WorkerPool.DEFAULT_HALT_TIMEOUT_NANOS);
             }
@@ -1075,7 +1040,12 @@ public class BatchDistinctWave3Test extends AbstractCairoTest {
             execute("INSERT INTO g_view VALUES (0, NULL), (1, 10), (1, 10), (1, 20), (NULL, NULL), (NULL, 5)");
             execute("CREATE VIEW v_cd AS (SELECT k, count_distinct(l) cd FROM g_view GROUP BY k)");
             try (SqlCompiler compiler = engine.getSqlCompiler()) {
-                assertBatchMatchesLegacy(compiler, sqlExecutionContext, "SELECT * FROM v_cd ORDER BY k");
+                assertBatchReturns(compiler, sqlExecutionContext, "SELECT * FROM v_cd ORDER BY k", """
+                        k\tcd
+                        null\t1
+                        0\t0
+                        1\t2
+                        """);
             }
         });
     }
@@ -1101,8 +1071,627 @@ public class BatchDistinctWave3Test extends AbstractCairoTest {
         return runSql(compiler, context, QueryEngine.BATCH, "EXPLAIN " + sql);
     }
 
-    private static String explainLegacy(SqlCompiler compiler, SqlExecutionContext context, String sql) throws SqlException {
-        return runSql(compiler, context, QueryEngine.LEGACY, "EXPLAIN " + sql);
+    private static String expectedBigVcGroupCount(long limit) {
+        final HashSet<String> set = new HashSet<>();
+        for (long x = 1; x <= limit; x++) {
+            set.add(x % 89 == 0 ? null : "url_key_" + (x % 110_000));
+        }
+        return Integer.toString(set.size());
+    }
+
+    private static String[] expectedC1ExtraQueries(String[] binById) throws Exception {
+        final String[] out = new String[4];
+        final String[] firstVc = new String[4_000];
+        final String[] lastVc = new String[4_000];
+        final boolean[] hasVc = new boolean[4_000];
+        final String[] minVc = new String[4_000];
+        final String[] maxVc = new String[4_000];
+        final Map<Integer, TreeMap<String, String>> byIdS = new TreeMap<>();
+
+        for (int x = 1; x <= 20_000; x++) {
+            final int id = x % 4_000;
+            final String vc = switch (x % 11) {
+                case 0 -> null;
+                case 1 -> "";
+                case 2 -> "short";
+                case 3 -> "wide_vc_key_" + (x % 500) + "_payload_text_over_16b";
+                default -> "vc_val_" + (x % 2_000) + "_long_payload_bytes";
+            };
+            if (!hasVc[id]) {
+                firstVc[id] = vc;
+                hasVc[id] = true;
+            }
+            lastVc[id] = vc;
+            if (vc != null) {
+                if (minVc[id] == null || vc.compareTo(minVc[id]) < 0) {
+                    minVc[id] = vc;
+                }
+                if (maxVc[id] == null || vc.compareTo(maxVc[id]) > 0) {
+                    maxVc[id] = vc;
+                }
+            }
+            if (id < 200) {
+                final String s = x % 7 == 0 ? null : "str_payload_" + (x % 2_000);
+                final String arr = x % 5 == 0 ? "null" : "[" + (double) (x % 50) + "," + (double) ((x + 1) % 50) + "]";
+                final String sKey = s == null ? "" : s;
+                final String row = id + "\t" + sKey + "\t" + binById[id] + "\t" + sKey + "\t" + sKey + "\t" + arr + "\t" + arr + "\n";
+                byIdS.computeIfAbsent(id, _ -> new TreeMap<>()).put(sKey, row);
+            }
+        }
+
+        // 0: first/last/min/max of vc LIMIT 200
+        final StringBuilder sb0 = new StringBuilder("id\tfvc\tlvc\tmivc\tmavc\n");
+        for (int id = 0; id < 200; id++) {
+            sb0.append(id).append('\t')
+                    .append(firstVc[id] == null ? "" : firstVc[id]).append('\t')
+                    .append(lastVc[id] == null ? "" : lastVc[id]).append('\t')
+                    .append(minVc[id] == null ? "" : minVc[id]).append('\t')
+                    .append(maxVc[id] == null ? "" : maxVc[id]).append('\n');
+        }
+        out[0] = sb0.toString();
+
+        // 1: GROUP BY id, s, bin ORDER BY id, s LIMIT 200
+        final StringBuilder sb1 = new StringBuilder("id\ts\tbin\tfs\tls\tfa\tla\n");
+        int emitted = 0;
+        for (TreeMap<String, String> inner : byIdS.values()) {
+            for (String row : inner.values()) {
+                if (emitted++ >= 200) {
+                    break;
+                }
+                sb1.append(row);
+            }
+            if (emitted >= 200) {
+                break;
+            }
+        }
+        out[1] = sb1.toString();
+
+        // 2 & 3: t_c1_huge (60 rows, unique ts per row)
+        final long baseTs = MicrosFormatUtils.parseTimestamp("2024-01-01T00:00:00.000000Z");
+        final StringSink sb2 = new StringSink();
+        sb2.put("ts\tid\tfvc\tlvc\n");
+        final String[] hugeMin = new String[20];
+        final String[] hugeMax = new String[20];
+        final String pad70k = "x".repeat(69_999) + "a";
+        for (int x = 1; x <= 60; x++) {
+            final int id = x % 20;
+            final String vc = switch (x % 5) {
+                case 0 -> null;
+                case 1 -> "";
+                case 2 -> "tiny";
+                case 3 -> "out_of_line_payload_" + x + "_bytes_text";
+                default -> "h" + x + "_" + pad70k;
+            };
+            MicrosTimestampDriver.INSTANCE.append(sb2, baseTs + (x - 1) * 600_000_000L);
+            final String vcStr = vc == null ? "" : vc;
+            sb2.put('\t').put(id).put('\t').put(vcStr).put('\t').put(vcStr).put('\n');
+            if (vc != null) {
+                if (hugeMin[id] == null || vc.compareTo(hugeMin[id]) < 0) {
+                    hugeMin[id] = vc;
+                }
+                if (hugeMax[id] == null || vc.compareTo(hugeMax[id]) > 0) {
+                    hugeMax[id] = vc;
+                }
+            }
+        }
+        out[2] = sb2.toString();
+
+        final StringBuilder sb3 = new StringBuilder("id\tmivc\tmavc\n");
+        for (int id = 0; id < 20; id++) {
+            sb3.append(id).append('\t')
+                    .append(hugeMin[id] == null ? "" : hugeMin[id]).append('\t')
+                    .append(hugeMax[id] == null ? "" : hugeMax[id]).append('\n');
+        }
+        out[3] = sb3.toString();
+        return out;
+    }
+
+    private static String[] expectedC1Queries() throws Exception {
+        final long[] sumI = new long[30_000];
+        for (int x = 1; x <= 100_000; x++) {
+            sumI[x % 30_000] += x % 17;
+        }
+        final StringBuilder sb0 = new StringBuilder("vc\tid\tc\n");
+        final StringBuilder sb1 = new StringBuilder("vc\tid\tmc\n");
+        for (int id = 0; id < 30_000; id++) {
+            final String vc = "wide_varchar_key_payload_" + id + "_suffix_text";
+            sb0.append(vc).append('\t').append(id).append('\t').append(sumI[id]).append('\n');
+            sb1.append(vc).append('\t').append(id).append('\t').append(sumI[id]).append('\n');
+        }
+
+        // 2: SAMPLE BY 1m, GROUP BY ts, vc ORDER BY ts, vc LIMIT 200
+        final long baseTs = MicrosFormatUtils.parseTimestamp("2024-01-01T00:00:00.000000Z");
+        final StringSink sb2 = new StringSink();
+        sb2.put("ts\tvc\tcount\n");
+        int emitted = 0;
+        for (int minute = 0; emitted < 200; minute++) {
+            final long bucketTs = baseTs + minute * 60_000_000L;
+            final List<String> vcs = new ArrayList<>(60);
+            for (int sec = 0; sec < 60; sec++) {
+                final int x = minute * 60 + sec + 1;
+                vcs.add("wide_varchar_key_payload_" + (x % 30_000) + "_suffix_text");
+            }
+            vcs.sort(Comparator.naturalOrder());
+            for (String vc : vcs) {
+                if (emitted++ >= 200) {
+                    break;
+                }
+                MicrosTimestampDriver.INSTANCE.append(sb2, bucketTs);
+                sb2.put('\t').put(vc).put("\t1\n");
+            }
+        }
+
+        // 3: string_agg(vc, ',') ORDER BY id LIMIT 200
+        final StringBuilder sb3 = new StringBuilder("id\tsa\n");
+        for (int id = 0; id < 200; id++) {
+            sb3.append(id).append("\twide_varchar_key_payload_").append(id).append("_suffix_text\n");
+        }
+
+        // 4: t_set_a EXCEPT t_set_b (both cover all 0..7999 -> empty!)
+        final String sb4 = "vc\tid\n";
+
+        // 5: t_set_a INTERSECT t_set_b (all 0..7999)
+        final StringBuilder sb5 = new StringBuilder("vc\tid\n");
+        for (int id = 0; id < 8_000; id++) {
+            sb5.append("set_op_wide_varchar_value_").append(id).append("_payload\t").append(id).append('\n');
+        }
+
+        return new String[]{sb0.toString(), sb1.toString(), sb2.toString(), sb3.toString(), sb4, sb5.toString()};
+    }
+
+    private static String expectedC1TypesFirstLast50() {
+        final String[] firstVc = new String[50];
+        final String[] lastVc = new String[50];
+        final boolean[] hasVc = new boolean[50];
+        for (int x = 1; x <= 20_000; x++) {
+            final int id = x % 4_000;
+            if (id < 50) {
+                final String vc = switch (x % 11) {
+                    case 0 -> null;
+                    case 1 -> "";
+                    case 2 -> "short";
+                    case 3 -> "wide_vc_key_" + (x % 500) + "_payload_text_over_16b";
+                    default -> "vc_val_" + (x % 2_000) + "_long_payload_bytes";
+                };
+                if (!hasVc[id]) {
+                    firstVc[id] = vc;
+                    hasVc[id] = true;
+                }
+                lastVc[id] = vc;
+            }
+        }
+        final StringBuilder sb = new StringBuilder("id\tfvc\tlvc\n");
+        for (int id = 0; id < 50; id++) {
+            sb.append(id).append('\t')
+                    .append(firstVc[id] == null ? "" : firstVc[id]).append('\t')
+                    .append(lastVc[id] == null ? "" : lastVc[id]).append('\n');
+        }
+        return sb.toString();
+    }
+
+    private static String expectedGBigBindThreshold(long threshold) {
+        final Map<Integer, HashSet<Long>> byK = new TreeMap<>();
+        for (int x = 1; x <= 40_000; x++) {
+            final long v = x % 10;
+            if (v <= threshold) {
+                final int k = x % 200;
+                final HashSet<Long> set = byK.computeIfAbsent(k, _ -> new HashSet<>());
+                if (x % 200 != 0) {
+                    set.add((long) (x % 5_000));
+                }
+            }
+        }
+        final StringBuilder sb = new StringBuilder("k\tcd\n");
+        for (Map.Entry<Integer, HashSet<Long>> e : byK.entrySet()) {
+            sb.append(e.getKey()).append('\t').append(e.getValue().size()).append('\n');
+        }
+        return sb.toString();
+    }
+
+    private static String[] expectedPart3A() {
+        final Map<String, Long> vcSum = new HashMap<>();
+        final Map<String, Long> vcSSum = new HashMap<>();
+        final Map<String, Long> vcKSum = new HashMap<>();
+        final long[] kSum = new long[500];
+        final long[] kMaxV = new long[500];
+        Arrays.fill(kMaxV, Long.MIN_VALUE);
+        long totalV = 0;
+        for (int x = 1; x <= 25_000; x++) {
+            final int k = x % 500;
+            final String vc = x % 17 == 0 ? null : "phrase_" + (x % 2_000) + "_padding_payload_text";
+            final String s = x % 19 == 0 ? null : "str_" + (x % 1_500);
+            final long v = x % 100;
+            totalV += v;
+            kSum[k] += v;
+            if (v > kMaxV[k]) {
+                kMaxV[k] = v;
+            }
+            vcSum.merge(vc, v, Long::sum);
+            vcSSum.merge((vc == null ? "\0" : vc) + '\1' + (s == null ? "\0" : s), v, Long::sum);
+            vcKSum.merge((vc == null ? "\0" : vc) + '\1' + k, v, Long::sum);
+        }
+
+        final String[] out = new String[12];
+        // 0
+        out[0] = "total\n" + totalV + '\n';
+        // 1: top 15 sv DESC
+        final List<Long> vcSums = new ArrayList<>(vcSum.values());
+        vcSums.sort(Comparator.reverseOrder());
+        final StringBuilder sb1 = new StringBuilder("sv\n");
+        for (int i = 0; i < 15; i++) {
+            sb1.append(vcSums.get(i)).append('\n');
+        }
+        out[1] = sb1.toString();
+        // 2: distinct vc count (including null)
+        out[2] = "c\n" + vcSum.size() + '\n';
+        // 3: k=0..19 sum(v)
+        final StringBuilder sb3 = new StringBuilder("k\ttotal\n");
+        for (int k = 0; k < 20; k++) {
+            sb3.append(k).append('\t').append(kSum[k]).append('\n');
+        }
+        out[3] = sb3.toString();
+        // 4: d JOIN (vc, k) ORDER BY d.k, g.sv LIMIT 25
+        final List<long[]> joined = new ArrayList<>();
+        for (Map.Entry<String, Long> e : vcKSum.entrySet()) {
+            final int sep = e.getKey().indexOf('\1');
+            final int k = Integer.parseInt(e.getKey().substring(sep + 1));
+            if (k >= 1 && k <= 500) {
+                joined.add(new long[]{k, e.getValue()});
+            }
+        }
+        joined.sort(Comparator.comparingLong((long[] a) -> a[0]).thenComparingLong(a -> a[1]));
+        final StringBuilder sb4 = new StringBuilder("k\tsv\n");
+        for (int i = 0; i < 25; i++) {
+            sb4.append(joined.get(i)[0]).append('\t').append(joined.get(i)[1]).append('\n');
+        }
+        out[4] = sb4.toString();
+        // 5: GROUPING SETS ((vc), (k), ())
+        out[5] = "total\tgroups\n" + (3 * totalV) + '\t' + (vcSum.size() + 500 + 1) + '\n';
+        // 6: shared CTE
+        out[6] = "s1\ts2\n" + totalV + "\t25000\n";
+        // 7: LATERAL max(v) for k=1..20
+        final StringBuilder sb7 = new StringBuilder("k\tmx\n");
+        for (int k = 1; k <= 20; k++) {
+            sb7.append(k).append('\t').append(kMaxV[k]).append('\n');
+        }
+        out[7] = sb7.toString();
+        // 8: min(sv), max(sv), count() over (vc, s)
+        long minSv = Long.MAX_VALUE;
+        long maxSv = Long.MIN_VALUE;
+        for (long sv : vcSSum.values()) {
+            if (sv < minSv) {
+                minSv = sv;
+            }
+            if (sv > maxSv) {
+                maxSv = sv;
+            }
+        }
+        out[8] = "min\tmax\tcount\n" + minSv + '\t' + maxSv + '\t' + vcSSum.size() + '\n';
+        // 9: SELECT 1 FROM (SELECT vc, k FROM t GROUP BY vc, k)
+        out[9] = "1\n" + "1\n".repeat(vcKSum.size());
+        // 10: ORDER BY ts LIMIT 20
+        final StringBuilder sb10 = new StringBuilder("sv\n");
+        for (int x = 1; x <= 20; x++) {
+            sb10.append(x % 100).append('\n');
+        }
+        out[10] = sb10.toString();
+        // 11: ORDER BY ts DESC LIMIT 20
+        final StringBuilder sb11 = new StringBuilder("sv\n");
+        for (int x = 25_000; x > 24_980; x--) {
+            sb11.append(x % 100).append('\n');
+        }
+        out[11] = sb11.toString();
+        return out;
+    }
+
+    private static String[][] expectedPart3BBig() {
+        final HashSet<Long> uNonNull = new HashSet<>();
+        final HashSet<String> vcNonNull = new HashSet<>();
+        final HashSet<String> vcAll = new HashSet<>();
+        final HashSet<String> uVcAll = new HashSet<>();
+        final HashSet<String> vcGt1k = new HashSet<>();
+        for (int x = 1; x <= 250_000; x++) {
+            final Long u = x % 97 == 0 ? null : (long) (x % 120_000);
+            final String vc = x % 89 == 0 ? null : "url_key_" + (x % 110_000);
+            if (u != null) {
+                uNonNull.add(u);
+            }
+            if (vc != null) {
+                vcNonNull.add(vc);
+                if (x > 1_000) {
+                    vcGt1k.add(vc);
+                }
+            }
+            vcAll.add(vc);
+            uVcAll.add((u == null ? "N" : u) + "|" + (vc == null ? "N" : vc));
+        }
+        return new String[][]{
+                {"SELECT count_distinct(u) FROM big", "count_distinct\n" + uNonNull.size() + '\n'},
+                {"SELECT count_distinct(vc) FROM big", "count_distinct\n" + vcNonNull.size() + '\n'},
+                {"SELECT count() FROM (SELECT vc FROM big GROUP BY vc)", "count\n" + vcAll.size() + '\n'},
+                {"SELECT count() FROM (SELECT u, vc FROM big GROUP BY u, vc)", "count\n" + uVcAll.size() + '\n'},
+                // concat(NULL, '_sfx') -> '_sfx' (non-null, distinct from 'url_key_*_sfx') so distinct count equals vcAll.size()
+                {"SELECT count() FROM (SELECT concat(vc, '_sfx') c FROM big GROUP BY c)", "count\n" + vcAll.size() + '\n'},
+                {"SELECT count_distinct(vc) FROM big WHERE x > 1_000", "count_distinct\n" + vcGt1k.size() + '\n'}
+        };
+    }
+
+    private static String[][] expectedPart3CExtraQueries() {
+        final HashSet<Long> set1 = new HashSet<>();
+        final HashSet<Long> set2 = new HashSet<>();
+        final List<Long> s1Sorted = new ArrayList<>(200);
+        for (int x = 1; x <= 200; x++) {
+            final Long v1 = x % 7 == 0 ? null : (long) (x % 30);
+            final Long v2 = x % 9 == 0 ? null : (long) ((x + 15) % 30);
+            if (v1 != null) {
+                set1.add(v1);
+            }
+            if (v2 != null) {
+                set2.add(v2);
+            }
+            s1Sorted.add(v1);
+        }
+        final HashSet<Long> except = new HashSet<>(set1);
+        except.removeAll(set2);
+        final HashSet<Long> intersect = new HashSet<>(set1);
+        intersect.retainAll(set2);
+        s1Sorted.sort(Comparator.nullsFirst(Comparator.naturalOrder()));
+        final HashSet<Long> first50 = new HashSet<>();
+        for (int i = 0; i < 50; i++) {
+            if (s1Sorted.get(i) != null) {
+                first50.add(s1Sorted.get(i));
+            }
+        }
+        return new String[][]{
+                {
+                        "SELECT k, count_distinct(tns) FROM g_extra GROUP BY k ORDER BY k",
+                        "k\tcount_distinct\n0\t0\n1\t2\n2\t2\n",
+                        "exact"
+                },
+                {
+                        "SELECT tns, count_distinct(k) FROM g_extra GROUP BY tns ORDER BY tns",
+                        """
+                        tns\tcount_distinct
+                        \t2
+                        1965-01-01T00:00:00.123456789Z\t1
+                        2024-06-15T12:00:00.000000001Z\t1
+                        2024-06-15T12:00:00.000000002Z\t1
+                        2099-12-31T23:59:59.999999999Z\t1
+                        """,
+                        "exact"
+                },
+                {
+                        "SELECT d, count_distinct(k) FROM g_extra GROUP BY d ORDER BY d",
+                        "d\tcount_distinct\nnull\t2\n-0.0\t1\n0.0\t1\n5.0E-324\t1\n1.0\t1\n",
+                        "unordered_ties"
+                },
+                {
+                        "SELECT f, count_distinct(k) FROM g_extra GROUP BY f ORDER BY f",
+                        "f\tcount_distinct\nnull\t2\n-0.0\t1\n0.0\t1\n1.4E-45\t1\n1.0\t1\n",
+                        "unordered_ties"
+                },
+                {
+                        "SELECT dec, count_distinct(k) FROM g_extra GROUP BY dec ORDER BY dec",
+                        """
+                        dec\tcount_distinct
+                        \t2
+                        -12345.6789\t1
+                        0.0000\t1
+                        0.0001\t1
+                        12345.6789\t1
+                        """,
+                        "exact"
+                },
+                {
+                        "SELECT ch, count_distinct(k) FROM g_extra GROUP BY ch ORDER BY ch",
+                        "ch\tcount_distinct\na\t2\nb\t1\nc\t1\nz\t1\n",
+                        "exact"
+                },
+                {
+                        "SELECT count_distinct(tns) FROM g_extra",
+                        "count_distinct\n4\n",
+                        "exact"
+                },
+                {
+                        "SELECT k, count_distinct(10 / v) FROM g_extra WHERE v != 0 GROUP BY k ORDER BY k",
+                        "k\tcount_distinct\n1\t2\n2\t1\n",
+                        "exact"
+                },
+                {
+                        "SELECT count_distinct(x) FROM (SELECT x FROM g_set1 EXCEPT SELECT x FROM g_set2)",
+                        "count_distinct\n" + except.size() + '\n',
+                        "exact"
+                },
+                {
+                        "SELECT count_distinct(x) FROM (SELECT x FROM g_set1 INTERSECT SELECT x FROM g_set2)",
+                        "count_distinct\n" + intersect.size() + '\n',
+                        "exact"
+                },
+                {
+                        "SELECT count_distinct(x) FROM (SELECT x FROM g_set1 ORDER BY x LIMIT 50)",
+                        "count_distinct\n" + first50.size() + '\n',
+                        "exact"
+                },
+                {
+                        "SELECT count_distinct(x) FROM g_set1 LIMIT 0",
+                        "count_distinct\n",
+                        "exact"
+                }
+        };
+    }
+
+    private static String[][] expectedPart3CQueries() {
+        // Compute g_big expectations directly from x = 1..40_000
+        final Map<Integer, HashSet<Long>> bigUByK = new HashMap<>();
+        final Map<Integer, HashSet<String>> bigSpByK = new HashMap<>();
+        final Map<String, HashSet<Long>> bigUBySp = new HashMap<>();
+        for (int x = 1; x <= 40_000; x++) {
+            final int k = x % 200;
+            final Long u = x % 200 == 0 ? null : (long) (x % 5_000);
+            final String sp = x % 200 == 1 ? null : "sp_" + (x % 3_000);
+            final HashSet<Long> uSet = bigUByK.computeIfAbsent(k, _ -> new HashSet<>());
+            if (u != null) {
+                uSet.add(u);
+            }
+            final HashSet<String> spSet = bigSpByK.computeIfAbsent(k, _ -> new HashSet<>());
+            if (sp != null) {
+                spSet.add(sp);
+            }
+            final HashSet<Long> uBySpSet = bigUBySp.computeIfAbsent(sp, _ -> new HashSet<>());
+            if (u != null) {
+                uBySpSet.add(u);
+            }
+        }
+        final List<int[]> bigUList = new ArrayList<>(200);
+        final List<int[]> bigSpList = new ArrayList<>(200);
+        for (int k = 0; k < 200; k++) {
+            bigUList.add(new int[]{k, bigUByK.get(k).size()});
+            bigSpList.add(new int[]{k, bigSpByK.get(k).size()});
+        }
+        final Comparator<int[]> byCdDescKAsc = Comparator.comparingInt((int[] a) -> a[1]).reversed().thenComparingInt(a -> a[0]);
+        bigUList.sort(byCdDescKAsc);
+        bigSpList.sort(byCdDescKAsc);
+        final StringBuilder bigUTop15 = new StringBuilder("k\tcd\n");
+        final StringBuilder bigSpTop15 = new StringBuilder("k\tcd\n");
+        for (int i = 0; i < 15; i++) {
+            bigUTop15.append(bigUList.get(i)[0]).append('\t').append(bigUList.get(i)[1]).append('\n');
+            bigSpTop15.append(bigSpList.get(i)[0]).append('\t').append(bigSpList.get(i)[1]).append('\n');
+        }
+        long sumCdBySp = 0;
+        for (HashSet<Long> s : bigUBySp.values()) {
+            sumCdBySp += s.size();
+        }
+
+        final String gStandard = "k\tcount_distinct\nnull\t1\n0\t0\n1\t2\n2\t1\n";
+        return new String[][]{
+                {"SELECT k, count_distinct(a) FROM empty_g GROUP BY k", "k\tcount_distinct\n", "exact"},
+                {"SELECT k, count_distinct(vc) FROM empty_g GROUP BY k", "k\tcount_distinct\n", "exact"},
+                {"SELECT k, count_distinct(a) FROM null_key_all_null GROUP BY k ORDER BY k", "k\tcount_distinct\nnull\t0\n1\t0\n2\t1\n", "exact"},
+                {"SELECT k, count_distinct(sh) FROM g GROUP BY k ORDER BY k", "k\tcount_distinct\nnull\t1\n0\t1\n1\t3\n2\t1\n", "exact"},
+                {"SELECT k, count_distinct(i) FROM g GROUP BY k ORDER BY k", gStandard, "exact"},
+                {"SELECT k, count_distinct(l) FROM g GROUP BY k ORDER BY k", gStandard, "exact"},
+                {"SELECT k, count_distinct(ip) FROM g GROUP BY k ORDER BY k", gStandard, "exact"},
+                {"SELECT k, count_distinct(dt) FROM g GROUP BY k ORDER BY k", gStandard, "exact"},
+                {"SELECT k, count_distinct(ts_col) FROM g GROUP BY k ORDER BY k", gStandard, "exact"},
+                {"SELECT k, count_distinct(u) FROM g GROUP BY k ORDER BY k", gStandard, "exact"},
+                {"SELECT k, count_distinct(l256) FROM g GROUP BY k ORDER BY k", gStandard, "exact"},
+                {"SELECT k, count_distinct(st) FROM g GROUP BY k ORDER BY k", gStandard, "exact"},
+                {"SELECT k, count_distinct(vc) FROM g GROUP BY k ORDER BY k", gStandard, "exact"},
+                {"SELECT k, count_distinct(sym) FROM g GROUP BY k ORDER BY k", gStandard, "exact"},
+                {"SELECT k, count_distinct(b) FROM g GROUP BY k ORDER BY k", "k\tcount_distinct\nnull\t2\n0\t1\n1\t2\n2\t1\n", "exact"},
+                {"SELECT k, count_distinct(by) FROM g GROUP BY k ORDER BY k", "k\tcount_distinct\nnull\t1\n0\t1\n1\t3\n2\t1\n", "exact"},
+                {"SELECT k, count_distinct(vc::SYMBOL) FROM g GROUP BY k ORDER BY k", gStandard, "exact"},
+                {"SELECT k, k2, count_distinct(vc) FROM g GROUP BY k, k2 ORDER BY k, k2", "k\tk2\tcount_distinct\nnull\t\t1\n0\tall_null\t0\n1\tg1\t2\n2\tg2\t1\n", "exact"},
+                {"SELECT k, count_distinct(l) c1, count_distinct(l) c2 FROM g GROUP BY k ORDER BY k", "k\tc1\tc2\nnull\t1\t1\n0\t0\t0\n1\t2\t2\n2\t1\t1\n", "exact"},
+                {"SELECT k, count_distinct(k) FROM g GROUP BY k ORDER BY k", "k\tcount_distinct\nnull\t0\n0\t1\n1\t1\n2\t1\n", "exact"},
+                // For k = 1, Long.MAX_VALUE + 1L wraps to Long.MIN_VALUE (Numbers.LONG_NULL), leaving only -9223372036854775806L.
+                {"SELECT k, count_distinct(l + 1) FROM g GROUP BY k ORDER BY k", "k\tcount_distinct\nnull\t1\n0\t0\n1\t1\n2\t1\n", "exact"},
+                {"SELECT k, count_distinct(i) ci, count_distinct(l) cl FROM g GROUP BY k ORDER BY k", "k\tci\tcl\nnull\t1\t1\n0\t0\t0\n1\t2\t2\n2\t1\t1\n", "exact"},
+                {
+                        "SELECT k, count_distinct(l) cd, sum(v) sv, count() cnt, min(i) mi, max(i) ma FROM g GROUP BY k ORDER BY k",
+                        """
+                        k\tcd\tsv\tcnt\tmi\tma
+                        null\t1\t12\t2\t10\t10
+                        0\t0\t30\t2\tnull\tnull
+                        1\t2\t10\t4\t-2147483647\t2147483647
+                        2\t1\t300\t2\t5\t5
+                        """,
+                        "exact"
+                },
+                {"SELECT k, count_distinct(l) FILTER (WHERE v > 5) FROM g GROUP BY k ORDER BY k", "k\tcount_distinct\nnull\t0\n0\t0\n1\t0\n2\t1\n", "exact"},
+                {
+                        "SELECT k, k2, count_distinct(l) FROM g GROUP BY GROUPING SETS ((k), (k2), ()) ORDER BY k, k2",
+                        """
+                        k\tk2\tcount_distinct
+                        null\t\t1
+                        null\t\t1
+                        null\t\t4
+                        null\tall_null\t0
+                        null\tg1\t2
+                        null\tg2\t1
+                        0\t\t0
+                        1\t\t2
+                        2\t\t1
+                        """,
+                        "unordered_ties"
+                },
+                {"SELECT k, count_distinct(l) cd FROM g GROUP BY k HAVING count_distinct(l) = 0 ORDER BY k", "k\tcd\n0\t0\n", "exact"},
+                {"SELECT k, count_distinct(l) cd FROM g GROUP BY k HAVING count_distinct(l) >= 1 ORDER BY cd DESC, k ASC LIMIT 2", "k\tcd\n1\t2\nnull\t1\n", "exact"},
+                {"SELECT k, count_distinct(l) cd FROM g GROUP BY k ORDER BY k LIMIT -2", "k\tcd\n1\t2\n2\t1\n", "exact"},
+                {"SELECT * FROM (SELECT k, count_distinct(vc) cd FROM g GROUP BY k) ORDER BY k", "k\tcd\nnull\t1\n0\t0\n1\t2\n2\t1\n", "exact"},
+                {"WITH cte AS (SELECT k, count_distinct(l) cd FROM g GROUP BY k) SELECT a.k, a.cd, b.cd FROM cte a JOIN cte b ON a.k = b.k ORDER BY a.k", "k\tcd\tcd1\nnull\t1\t1\n0\t0\t0\n1\t2\t2\n2\t1\t1\n", "exact"},
+                {
+                        "SELECT k, count_distinct(l) cd FROM g GROUP BY k UNION ALL SELECT k, count_distinct(i) cd FROM g GROUP BY k ORDER BY k, cd",
+                        "k\tcd\nnull\t1\nnull\t1\n0\t0\n0\t0\n1\t2\n1\t2\n2\t1\n2\t1\n",
+                        "exact"
+                },
+                {
+                        "SELECT k, cd, sum(cd) OVER (ORDER BY k) running FROM (SELECT k, count_distinct(l) cd FROM g GROUP BY k) ORDER BY k",
+                        "k\tcd\trunning\nnull\t1\t1.0\n0\t0\t1.0\n1\t2\t3.0\n2\t1\t4.0\n",
+                        "exact"
+                },
+                {
+                        "SELECT ts, count_distinct(l) FROM g GROUP BY ts ORDER BY ts",
+                        """
+                        ts\tcount_distinct
+                        2024-01-01T00:00:00.000000Z\t0
+                        2024-01-01T00:00:01.000000Z\t0
+                        2024-01-01T00:00:02.000000Z\t1
+                        2024-01-01T00:00:03.000000Z\t0
+                        2024-01-01T00:00:04.000000Z\t1
+                        2024-01-01T00:00:05.000000Z\t1
+                        2024-01-01T00:00:06.000000Z\t1
+                        2024-01-01T00:00:07.000000Z\t0
+                        2024-01-02T00:00:00.000000Z\t1
+                        2024-01-02T00:00:01.000000Z\t1
+                        """,
+                        "exact"
+                },
+                {
+                        "SELECT ts, count_distinct(l) FROM g SAMPLE BY 1d ORDER BY ts",
+                        "ts\tcount_distinct\n2024-01-01T00:00:00.000000Z\t3\n2024-01-02T00:00:00.000000Z\t1\n",
+                        "exact"
+                },
+                {
+                        "SELECT ts, count_distinct(sym) FROM g SAMPLE BY 1d ORDER BY ts",
+                        "ts\tcount_distinct\n2024-01-01T00:00:00.000000Z\t2\n2024-01-02T00:00:00.000000Z\t1\n",
+                        "exact"
+                },
+                {"SELECT k, count_distinct(u) cd FROM g_big GROUP BY k ORDER BY cd DESC, k ASC LIMIT 15", bigUTop15.toString(), "exact"},
+                {"SELECT k, count_distinct(sp) cd FROM g_big GROUP BY k ORDER BY cd DESC, k ASC LIMIT 15", bigSpTop15.toString(), "exact"},
+                {"SELECT k, count_distinct(u) cd FROM g_big GROUP BY k HAVING count_distinct(u) = 0 ORDER BY k", "k\tcd\n0\t0\n", "exact"},
+                {"SELECT k, count_distinct(sp) cd FROM g_big GROUP BY k HAVING count_distinct(sp) = 0 ORDER BY k", "k\tcd\n1\t0\n", "exact"},
+                {"SELECT sum(cd) FROM (SELECT sp, count_distinct(u) cd FROM g_big GROUP BY sp)", "sum\n" + sumCdBySp + '\n', "exact"}
+        };
+    }
+
+    private static String firstNLines(String full, int dataLines) {
+        final String[] lines = full.split("\n", -1);
+        final StringBuilder sb = new StringBuilder();
+        for (int i = 0; i <= dataLines && i < lines.length; i++) {
+            sb.append(lines[i]).append('\n');
+        }
+        return sb.toString();
+    }
+
+    private static String[] readBinDim(SqlCompiler compiler, SqlExecutionContext context) throws SqlException {
+        final String[] bins = new String[4_000];
+        final StringSink colSink = new StringSink();
+        context.setQueryEngine(QueryEngine.BATCH);
+        try (
+                RecordCursorFactory factory = compiler.compile("SELECT id, bin FROM t_bin_dim", context).getRecordCursorFactory();
+                RecordCursor cursor = factory.getCursor(context)
+        ) {
+            final RecordMetadata meta = factory.getMetadata();
+            final Record rec = cursor.getRecord();
+            while (cursor.hasNext()) {
+                final int id = rec.getInt(0);
+                colSink.clear();
+                CursorPrinter.printColumn(rec, meta, 1, colSink);
+                bins[id] = colSink.toString();
+            }
+        }
+        return bins;
     }
 
     private static String printCursor(RecordCursor cursor, RecordMetadata metadata) {
@@ -1128,44 +1717,77 @@ public class BatchDistinctWave3Test extends AbstractCairoTest {
         return out.toString();
     }
 
-    private void assertBatchMatchesLegacy(
-            SqlCompiler compiler,
-            SqlExecutionContext context,
-            String sql
-    ) throws SqlException {
-        assertBatchMatchesLegacyRuns(compiler, context, sql, 2);
+    private static String sortBodyLines(String tableText) {
+        final int nl = tableText.indexOf('\n');
+        if (nl < 0) {
+            return tableText;
+        }
+        final String header = tableText.substring(0, nl + 1);
+        final String body = tableText.substring(nl + 1);
+        if (body.isEmpty()) {
+            return header;
+        }
+        final String[] rows = body.split("\n");
+        Arrays.sort(rows);
+        return header + String.join("\n", rows) + '\n';
     }
 
-    private void assertBatchMatchesLegacyRuns(
+    private void assertBatchMatchesMultiset(
             SqlCompiler compiler,
             SqlExecutionContext context,
             String sql,
-            int runs
+            String expected
     ) throws SqlException {
-        final String legacy = runSql(compiler, context, QueryEngine.LEGACY, sql);
+        final String expectedSorted = sortBodyLines(expected);
         context.setQueryEngine(QueryEngine.BATCH);
         try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
-            for (int run = 0; run < runs; run++) {
+            for (int run = 0; run < 2; run++) {
                 final String actual = printFactory(factory, context);
-                Assert.assertEquals(sql + " (run " + run + ")", legacy, actual);
+                Assert.assertEquals(sql + " (run " + run + ")", expectedSorted, sortBodyLines(actual));
                 assertZeroTrackedMemory(context);
             }
         }
     }
 
-    private void assertBatchToTopMatchesLegacy(
+    private void assertBatchReturns(
             SqlCompiler compiler,
             SqlExecutionContext context,
-            String sql
+            String sql,
+            String expected
     ) throws SqlException {
-        final String legacy = runSql(compiler, context, QueryEngine.LEGACY, sql);
+        assertBatchReturnsRuns(compiler, context, sql, expected, 2);
+    }
+
+    private void assertBatchReturnsRuns(
+            SqlCompiler compiler,
+            SqlExecutionContext context,
+            String sql,
+            String expected,
+            int runs
+    ) throws SqlException {
+        context.setQueryEngine(QueryEngine.BATCH);
+        try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
+            for (int run = 0; run < runs; run++) {
+                final String actual = printFactory(factory, context);
+                Assert.assertEquals(sql + " (run " + run + ")", expected, actual);
+                assertZeroTrackedMemory(context);
+            }
+        }
+    }
+
+    private void assertBatchToTopReturns(
+            SqlCompiler compiler,
+            SqlExecutionContext context,
+            String sql,
+            String expected
+    ) throws SqlException {
         context.setQueryEngine(QueryEngine.BATCH);
         try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
             try (RecordCursor cursor = factory.getCursor(context)) {
                 final RecordMetadata metadata = factory.getMetadata();
-                Assert.assertEquals(sql + " (pass 1)", legacy, printCursor(cursor, metadata));
+                Assert.assertEquals(sql + " (pass 1)", expected, printCursor(cursor, metadata));
                 cursor.toTop();
-                Assert.assertEquals(sql + " (after toTop)", legacy, printCursor(cursor, metadata));
+                Assert.assertEquals(sql + " (after toTop)", expected, printCursor(cursor, metadata));
             }
             assertZeroTrackedMemory(context);
         }

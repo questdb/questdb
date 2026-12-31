@@ -4858,7 +4858,8 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
         if (th instanceof Sinkable sinkable) {
             sinkable.toSink(errorMsgSink);
         } else {
-            errorMsgSink.put(th.getMessage());
+            final String msg = th.getMessage();
+            errorMsgSink.put(msg != null ? msg : th.toString());
         }
         rangeRefreshFailState(viewState, prevRefreshStartTimestamp, errorMsgSink);
     }
@@ -4884,7 +4885,8 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
         if (th instanceof Sinkable sinkable) {
             sinkable.toSink(errorMsgSink);
         } else {
-            errorMsgSink.put(th.getMessage());
+            final String msg = th.getMessage();
+            errorMsgSink.put(msg != null ? msg : th.toString());
         }
         refreshFailState(viewDefinition, viewState, walWriter, errorMsgSink);
     }

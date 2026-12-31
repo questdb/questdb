@@ -154,22 +154,26 @@ public class BatchWave4ATest extends AbstractCairoTest {
                 for (SqlExecutionContext ctx : new SqlExecutionContext[]{context, serialCtx}) {
                     // Known rowBound() on multi-driver HashGroupBy / HashGroupsInput (INT and LONG keys)
                     // plus count-only HashGroups (`SELECT count_distinct(...)`).
-                    final String[] queries = {
-                            "SELECT count(*) c, sum(s) total FROM (SELECT ik, sum(v) s FROM t_gb GROUP BY ik)",
-                            "SELECT count(*) c, sum(s) total FROM (SELECT lk, sum(v) s FROM t_gb GROUP BY lk)",
-                            "SELECT count_distinct(ik) FROM t_gb",
+                    final String[][] queries = {
+                            {"SELECT count(*) c, sum(s) total FROM (SELECT ik, sum(v) s FROM t_gb GROUP BY ik)", "c\ttotal\n80000\t720000\n"},
+                            {"SELECT count(*) c, sum(s) total FROM (SELECT lk, sum(v) s FROM t_gb GROUP BY lk)", "c\ttotal\n80000\t720000\n"},
+                            {"SELECT count_distinct(ik) FROM t_gb", "count_distinct\n80000\n"},
                             // Filtered input + UNION ALL exercises unknown/negative rowBound clamped to 0.
-                            "SELECT count(*) c, sum(s) total FROM ("
-                                    + "SELECT ik, sum(v) s FROM ("
-                                    + "SELECT ik, v FROM t_gb WHERE v < 5 "
-                                    + "UNION ALL "
-                                    + "SELECT ik, v FROM t_gb WHERE v >= 5"
-                                    + ") GROUP BY ik)"
+                            {
+                                    "SELECT count(*) c, sum(s) total FROM ("
+                                            + "SELECT ik, sum(v) s FROM ("
+                                            + "SELECT ik, v FROM t_gb WHERE v < 5 "
+                                            + "UNION ALL "
+                                            + "SELECT ik, v FROM t_gb WHERE v >= 5"
+                                            + ") GROUP BY ik)",
+                                    "c\ttotal\n80000\t720000\n"
+                            }
                     };
 
-                    for (String sql : queries) {
-                        final String expected = runSql(compiler, ctx, QueryEngine.LEGACY, sql);
-                        ctx.setQueryEngine(QueryEngine.BATCH);
+                    ctx.setQueryEngine(QueryEngine.BATCH);
+                    for (String[] query : queries) {
+                        final String sql = query[0];
+                        final String expected = query[1];
                         assertQuery(sql).noLeakCheck().noRandomAccess().expectSize().withEngine(engine).withContext(ctx).returns(expected);
                         // Reopen after renew() via explicit toTop() across passes on the same factory.
                         assertToTopMatches(compiler, ctx, sql, expected);
@@ -261,18 +265,6 @@ public class BatchWave4ATest extends AbstractCairoTest {
         while (cursor.hasNext()) {
             TestUtils.println(record, metadata, out);
         }
-        return out.toString();
-    }
-
-    private static String runSql(
-            SqlCompiler compiler,
-            SqlExecutionContext ctx,
-            QueryEngine engineMode,
-            String sql
-    ) throws SqlException {
-        ctx.setQueryEngine(engineMode);
-        final StringSink out = new StringSink();
-        TestUtils.printSql(compiler, ctx, sql, out);
         return out.toString();
     }
 }

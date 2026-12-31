@@ -249,7 +249,7 @@ final class PlanOrder {
                 mode = Mode.UNORDERED;
             }
         } else if (node instanceof SortPlan sort) {
-            if (isUniqueGroupingSort(sort)) {
+            if (isUniqueGroupingSort(sort, output, tolerance)) {
                 mode = Mode.SEQUENCE;
                 keys = null;
             } else if (mode != Mode.SEQUENCE || isLegacyOrder && hasOpenTieOrder(sort)) {
@@ -491,8 +491,16 @@ final class PlanOrder {
         return input;
     }
 
-    private static boolean isUniqueGroupingSort(SortPlan sort) {
+    private static boolean isUniqueGroupingSort(SortPlan sort, OutputSchema output, double[] tolerance) {
         final IntList sortIds = sort.getColumnIds();
+        // A tolerant sort key (e.g. AVG(double) whose partial sums may differ within floating-point tolerance)
+        // leaves ties within tolerance open, so later keys cannot fix a strict sequence order across engines.
+        for (int s = 0, sn = sortIds.size(); s < sn; s++) {
+            final int colIdx = output.getColumnIndexById(sortIds.getQuick(s));
+            if (colIdx >= 0 && tolerance[colIdx] > 0) {
+                return false;
+            }
+        }
         for (LogicalPlan source = sort.getChild(); source != null; source = source.inputAt(0)) {
             if (source instanceof GroupingPlan group) {
                 if (group instanceof AggregatePlan agg && agg.hasGroupingSets()) {

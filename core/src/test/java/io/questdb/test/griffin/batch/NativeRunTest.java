@@ -29,6 +29,7 @@ import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.CursorPrinter;
+import io.questdb.cairo.MicrosTimestampDriver;
 import io.questdb.cairo.sql.AtomicBooleanCircuitBreaker;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
@@ -38,7 +39,9 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.batch.PlanAnalysis;
 import io.questdb.griffin.batch.PlanAnalysis.Metric;
+import io.questdb.griffin.batch.ResultBatch;
 import io.questdb.mp.WorkerPoolMode;
+import io.questdb.std.LongList;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.mp.TestWorkerPool;
@@ -46,11 +49,14 @@ import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Objects;
 import java.util.stream.Collectors;
 
 /**
  * Neighbouring filters, projections and probes, which the Rust engine takes a batch through in one call. Each query runs
- * so and stage by stage, in the drivers of 4 workers and on the thread of the query, and its rows come from legacy.
+ * so and stage by stage, in the drivers of 4 workers and on the thread of the query.
  */
 public class NativeRunTest extends AbstractCairoTest {
 
@@ -66,7 +72,18 @@ public class NativeRunTest extends AbstractCairoTest {
             final AtomicBooleanCircuitBreaker breaker = new AtomicBooleanCircuitBreaker(engine);
             ((SqlExecutionContextImpl) context).with(breaker);
             final String sql = "SELECT p.id + b.v s FROM p JOIN b ON p.k = b.k WHERE p.id % 3 <> 0";
-            final String expected = rows(sql, QueryEngine.LEGACY, compiler, context);
+            final List<String> expectedLines = new ArrayList<>();
+            for (int id = 1; id <= 4_500; id++) {
+                if (id % 3 == 0 || id % 50 == 0) {
+                    continue;
+                }
+                final int k = id % 40;
+                final int firstV = k == 0 ? 50 : k;
+                for (int v = firstV; v <= 150; v += 50) {
+                    expectedLines.add(Integer.toString(id + v));
+                }
+            }
+            final String expected = sortedRows("s", expectedLines);
             context.setQueryEngine(QueryEngine.BATCH);
             try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
                 for (int i = 0; i < 2; i++) {
@@ -105,6 +122,16 @@ public class NativeRunTest extends AbstractCairoTest {
                     assertRuns("SELECT p.id, b.v + p.id w FROM p JOIN b ON p.k = b.k WHERE p." + filter.replace(" k ", " p.k ").replace("AND id", "AND p.id"), compiler, context);
                 }
                 assertRows("SELECT id + 1 i FROM p WHERE id > 700 ORDER BY ts DESC LIMIT 900", compiler, context);
+                // The 900 latest rows in p are original rows id=3_601..4_500 (ts >= 16:00:00Z, well after the O3 insert at 05:30Z).
+                final List<String> expectedTop900 = new ArrayList<>(900);
+                for (int id = 3_601; id <= 4_500; id++) {
+                    expectedTop900.add(Integer.toString(id + 1));
+                }
+                TestUtils.assertEquals(
+                        format + " top 900",
+                        sortedRows("i", expectedTop900),
+                        rows("SELECT id + 1 i FROM p WHERE id > 700 ORDER BY ts DESC LIMIT 900", compiler, context)
+                );
             }
         });
     }
@@ -117,17 +144,24 @@ public class NativeRunTest extends AbstractCairoTest {
                     + "FROM long_sequence(3_000)) TIMESTAMP(ts) PARTITION BY HOUR", context);
             final String failing = "SELECT id + 1 i, 10::DECIMAL(4, 0) / z r FROM q WHERE id > 100";
             assertRuns(failing + " AND id <> 1_500", compiler, context);
+            final List<String> expectedFiltered = new ArrayList<>(2_899);
+            for (int id = 101; id <= 3_000; id++) {
+                if (id != 1_500) {
+                    expectedFiltered.add((id + 1) + "\t10");
+                }
+            }
+            TestUtils.assertEquals(sortedRows("i\tr", expectedFiltered), rows(failing + " AND id <> 1_500", compiler, context));
             assertRuns("SELECT q.id, 10::DECIMAL(4, 0) / q.z r, b.v FROM q JOIN b ON q.k = b.k WHERE q.k <> 20", compiler, context);
             for (boolean isDeclined : new boolean[]{false, true}) {
                 engine.getBatchTestHooks().setStageRunsDeclined(isDeclined);
                 for (String sql : new String[]{failing, "SELECT q.id, 10::DECIMAL(4, 0) / q.z r, b.v FROM q JOIN b ON q.k = b.k"}) {
                     for (String hinted : new String[]{sql, serial(sql)}) {
-                        final CairoException e = Assert.assertThrows(hinted, CairoException.class, () -> rows(hinted, QueryEngine.BATCH, compiler, context));
+                        final CairoException e = Assert.assertThrows(hinted, CairoException.class, () -> rows(hinted, compiler, context));
                         TestUtils.assertContains(e.getFlyweightMessage(), "Division by zero");
                     }
                 }
                 // the rows before the failing one go out first
-                TestUtils.assertEquals("i\tr\n102\t10", rows(serial(failing) + " LIMIT 1", QueryEngine.BATCH, compiler, context));
+                TestUtils.assertEquals("i\tr\n102\t10", rows(serial(failing) + " LIMIT 1", compiler, context));
             }
             engine.getBatchTestHooks().setStageRunsDeclined(false);
         });
@@ -167,8 +201,26 @@ public class NativeRunTest extends AbstractCairoTest {
             // few rows, none, those of one place, most and all of them, by a compiled filter and by a program
             for (String filter : new String[]{"m = 7", "id < 0", "id > 149_990", "id BETWEEN 70_000 AND 70_010", "m <> 7", "d > 0", "late > 8_000", "s = 'c'", "u IS NOT NULL",
                     "t = 't77'", "t LIKE '%99'", "sqrt(d) < 12", "m = 7 AND length(t) = 5"}) {
-                assertRuns("SELECT id FROM big WHERE " + filter, compiler, context);
-                assertRuns("SELECT id + 1 i, t, u, late FROM big WHERE " + filter + " AND ts > '1970-01-01T01:10:11'", compiler, context);
+                final String q1 = "SELECT id FROM big WHERE " + filter;
+                final String q2 = "SELECT id + 1 i, t, u, late FROM big WHERE " + filter + " AND ts > '1970-01-01T01:10:11'";
+                // Native mmap two-phase late materialization splits filter from projection on large tables when
+                // unreferenced varlen columns are projected or a conjunct splits on a varlen column. Verify both
+                // late-materialization correctness and fused NativeRun execution with late materialization off.
+                if ("m = 7 AND length(t) = 5".equals(filter)) {
+                    assertRows(q1, compiler, context);
+                } else {
+                    assertRuns(q1, compiler, context);
+                }
+                assertRows(q2, compiler, context);
+                setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_LATE_MATERIALIZATION_ENABLED, "false");
+                try {
+                    if ("m = 7 AND length(t) = 5".equals(filter)) {
+                        assertRuns(q1, compiler, context);
+                    }
+                    assertRuns(q2, compiler, context);
+                } finally {
+                    setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_LATE_MATERIALIZATION_ENABLED, "true");
+                }
                 assertRows("SELECT id, s, d FROM big WHERE " + filter + " ORDER BY ts DESC LIMIT 3_000", compiler, context);
                 assertRows("SELECT count() c, sum(id) i, max(t) t FROM big WHERE " + filter, compiler, context);
                 assertRows("SELECT p.id, big.id FROM big JOIN p ON big.id = p.id WHERE " + filter.replaceAll("\\b(id|d|m|s|t|u|late)\\b", "big.$1"), compiler, context);
@@ -194,19 +246,74 @@ public class NativeRunTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testLongBatchesMidBatchDemandFlip() throws Exception {
+        // Exercises both mid-batch readsLongBatches() flip directions on a > 2048-row batch:
+        // 1) true -> false: consumer starts with demand = 10 (< 2048) so BatchFilter keeps the long batch
+        //    unsliced and pauses at row >= 2048, then switches to ensureRows() (demand = Long.MAX_VALUE),
+        //    matching HTTP /exec?limit=0,10&count=true and PGWire portal fetches.
+        // 2) false -> true: LIMIT 3_000 drops demand from 3000 (>= 2048) to < 2048 mid-batch.
+        assertOnWorkers((engine, compiler, context) -> {
+            engine.execute(
+                    "CREATE TABLE sym_flip AS ("
+                            + "SELECT x id, (CASE WHEN x % 300 = 0 THEN 'hit' ELSE 'miss' END)::SYMBOL s "
+                            + "FROM long_sequence(10_000))",
+                    context
+            );
+            final LongList expectedAll = new LongList();
+            for (long x = 300; x <= 10_000; x += 300) {
+                expectedAll.add(x);
+            }
+            final String sql = "SELECT /*+ parallel(1) */ id FROM sym_flip WHERE s = 'hit'";
+            for (boolean declined : new boolean[]{false, true}) {
+                engine.getBatchTestHooks().setStageRunsDeclined(declined);
+                try {
+                    context.setQueryEngine(QueryEngine.BATCH);
+                    try (
+                            RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory();
+                            RecordCursor cursor = factory.getCursor(context)
+                    ) {
+                        final ResultBatch result = Objects.requireNonNull(ResultBatch.of(cursor));
+                        final LongList actual = new LongList();
+                        // Pull 10 rows first (row 3000 >= 2048 inside the 10_000-row batch) with demand < 2048.
+                        while (actual.size() < 10 && result.ensureRows(10 - actual.size())) {
+                            while (result.remaining() > 0 && actual.size() < 10) {
+                                actual.add(result.nextRow().getLong(0));
+                            }
+                        }
+                        Assert.assertEquals("declined=" + declined, 10, actual.size());
+                        // Switch to unbounded demand (Long.MAX_VALUE), flipping readsLongBatches() true -> false mid-batch.
+                        while (result.remaining() > 0) {
+                            actual.add(result.nextRow().getLong(0));
+                        }
+                        while (result.ensureRows()) {
+                            while (result.remaining() > 0) {
+                                actual.add(result.nextRow().getLong(0));
+                            }
+                        }
+                        Assert.assertEquals("declined=" + declined, expectedAll, actual);
+                    }
+                } finally {
+                    engine.getBatchTestHooks().setStageRunsDeclined(false);
+                }
+            }
+            engine.execute("DROP TABLE sym_flip", context);
+        });
+    }
+
+    @Test
     public void testLongBatchesUnderALimit() throws Exception {
         // the filter hands on what it has once the LIMIT has enough: it stops ahead of the row that fails
         assertOnWorkers((engine, compiler, context) -> {
             engine.execute("CREATE TABLE q AS (SELECT x id, x % 100 m, CASE WHEN x = 40_000 THEN 0 ELSE 1 END::DECIMAL(4, 0) z FROM long_sequence(60_000))", context);
             final String sql = "SELECT /*+ parallel(1) */ id FROM q WHERE m = 7 AND 10::DECIMAL(4, 0) / z = 10";
             final String expected = "id\n107\n207\n307\n407\n7";
-            TestUtils.assertEquals(expected, rows(sql + " LIMIT 5", QueryEngine.BATCH, compiler, context));
+            TestUtils.assertEquals(expected, rows(sql + " LIMIT 5", compiler, context));
             engine.execute("UPDATE q SET m = 7 WHERE id = 40_000", context);
-            TestUtils.assertEquals(expected, rows(sql + " LIMIT 5", QueryEngine.BATCH, compiler, context));
+            TestUtils.assertEquals(expected, rows(sql + " LIMIT 5", compiler, context));
             // so it does in a branch, whose pipeline passes on what the LIMIT above the UNION ALL needs
             final String branches = "(" + sql + ") UNION ALL (" + sql + ")";
-            TestUtils.assertEquals(expected, rows("SELECT * FROM (" + branches + ") LIMIT 5", QueryEngine.BATCH, compiler, context));
-            final CairoException e = Assert.assertThrows(CairoException.class, () -> rows(sql, QueryEngine.BATCH, compiler, context));
+            TestUtils.assertEquals(expected, rows("SELECT * FROM (" + branches + ") LIMIT 5", compiler, context));
+            final CairoException e = Assert.assertThrows(CairoException.class, () -> rows(sql, compiler, context));
             TestUtils.assertContains(e.getFlyweightMessage(), "Division by zero");
             engine.execute("DROP TABLE q", context);
         });
@@ -218,6 +325,7 @@ public class NativeRunTest extends AbstractCairoTest {
         assertOnWorkers((engine, compiler, context) -> {
             engine.execute("CREATE TABLE big AS (SELECT x id, (x % 1_000)::INT m, CASE WHEN x % 7 = 0 THEN NULL ELSE 't' || x % 5_000 END::VARCHAR t, timestamp_sequence(0, 1_000_000) ts "
                     + "FROM long_sequence(150_000)) TIMESTAMP(ts) PARTITION BY DAY", context);
+            TestUtils.assertEquals("s\tm\tt\n11250075000\t999\t128572", rows("SELECT sum(id) s, max(m) m, count(t) t FROM big", compiler, context));
             for (String sql : new String[]{
                     "SELECT sum(id) s, max(m) m, count(t) t FROM big",
                     "SELECT m, sum(id) s, max(t) t FROM big GROUP BY m",
@@ -242,7 +350,8 @@ public class NativeRunTest extends AbstractCairoTest {
             // for the texts of the few rows that tell a run how wide they are
             engine.execute("CREATE TABLE w AS (SELECT (x % 4)::INT k, rnd_varchar(40_000, 40_000, 0) t FROM long_sequence(400))", context);
             final String sql = "SELECT p.id + 1 i, w.t || p.t t FROM p JOIN w ON p.k = w.k WHERE p.id < 4";
-            final String expected = rows(sql, QueryEngine.LEGACY, compiler, context);
+            final String expected = rowsBaseline(sql, compiler, context);
+            assertJoinedWideRows(expected, 100, 40_000);
             context.setQueryEngine(QueryEngine.BATCH);
             try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
                 setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 1L << 20);
@@ -266,13 +375,17 @@ public class NativeRunTest extends AbstractCairoTest {
             engine.execute("CREATE TABLE one AS (SELECT 5 k, 1_000::TIMESTAMP ts FROM long_sequence(1))", context);
             engine.execute("CREATE TABLE many AS (SELECT 5 k, x v, (x % 100 = 0)::INT n FROM long_sequence(200_000))", context);
             engine.execute("CREATE TABLE names AS (SELECT (x - 1)::INT n, x * 10 w FROM long_sequence(2))", context);
+            final List<String> expectedLines = new ArrayList<>(2_000);
+            for (int x = 100; x <= 200_000; x += 100) {
+                expectedLines.add(Integer.toString(x + 20));
+            }
+            final String expected = sortedRows("s", expectedLines);
+            Assert.assertEquals(2_001, expected.lines().count());
             for (String probe : new String[]{"one o", "(SELECT k, ts FROM one ORDER BY k) o"}) {
                 final String sql = "SELECT /*+ parallel(1) leading(o m l) */ m.v + l.w s FROM " + probe
                         + " LEFT JOIN many m ON o.k = m.k AND test_timestamp_counter(o.ts + m.n) > o.ts LEFT JOIN names l ON m.n = l.n";
-                final String expected = rows(sql, QueryEngine.LEGACY, compiler, context);
-                Assert.assertEquals(2_001, expected.lines().count());
                 for (String limit : new String[]{"", " LIMIT 100_000"}) {
-                    TestUtils.assertEquals(expected, rows(sql + limit, QueryEngine.BATCH, compiler, context));
+                    TestUtils.assertEquals(expected, rows(sql + limit, compiler, context));
                     // 2,000 pairs pass, some 20 of each batch of them
                     final long batches = readEvidence(sql + limit, compiler, context).getMetric(Metric.NATIVE_RUN_BATCHES);
                     Assert.assertTrue(probe + limit + ": " + batches, batches > 0 && batches <= 4);
@@ -298,7 +411,7 @@ public class NativeRunTest extends AbstractCairoTest {
                 final String sql = "SELECT /*+ parallel(1) leading(a c b) */ a.id, rpad((b.v % 50)::VARCHAR, 256, 'x') p "
                         + "FROM (SELECT id, k FROM probe_a ORDER BY id) a "
                         + "JOIN mid_c c ON a.id = c.id LEFT JOIN build_b b ON a.k = b.k AND (a.id + b.v) % 50 = 1 LIMIT 1";
-                TestUtils.assertEquals(rows(sql, QueryEngine.LEGACY, compiler, context), rows(sql, QueryEngine.BATCH, compiler, context));
+                TestUtils.assertEquals("id\tp\n2500\t1" + "x".repeat(255), rows(sql, compiler, context));
                 setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 128L << 20);
                 final PlanAnalysis evidence;
                 try {
@@ -323,7 +436,8 @@ public class NativeRunTest extends AbstractCairoTest {
             // each row finds 500 others: the texts of a whole batch of pairs take 10 MB
             engine.execute("CREATE TABLE w AS (SELECT (x % 4)::INT k, rnd_varchar(2_000, 2_000, 0) t FROM long_sequence(2_000))", context);
             final String sql = "SELECT p.id + 1 i, w.t || p.t t FROM p JOIN w ON p.k = w.k WHERE p.id < 30";
-            final String expected = rows(sql, QueryEngine.LEGACY, compiler, context);
+            final String expected = rowsBaseline(sql, compiler, context);
+            assertJoinedWideRows(expected, 500, 2_000);
             context.setQueryEngine(QueryEngine.BATCH);
             setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 4L << 20);
             try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
@@ -394,7 +508,12 @@ public class NativeRunTest extends AbstractCairoTest {
                 final String s = condition.replace("#", "s");
                 final String ps = condition.replace("#", "p.s");
                 final String bs = condition.replace("#", "b.s");
-                assertRuns("SELECT id + 1 i, s FROM p WHERE " + s, compiler, context);
+                // Top-level "s = 'zz'" hits BatchFilter's all-missing-symbols fast-empty short circuit (0 rows without NativeRun).
+                if ("# = 'zz'".equals(condition)) {
+                    assertRows("SELECT id + 1 i, s FROM p WHERE " + s, compiler, context);
+                } else {
+                    assertRuns("SELECT id + 1 i, s FROM p WHERE " + s, compiler, context);
+                }
                 assertRuns("SELECT id + 1 i, CASE WHEN " + s + " THEN id WHEN s IN ('b', 'zz') THEN 2 ELSE 3 END c FROM p WHERE id % 3 <> 0", compiler, context);
                 assertRuns("SELECT p.id + b.v i, p.s, b.s t FROM p JOIN b ON p.k = b.k WHERE " + ps + " OR " + bs, compiler, context);
                 assertRows("SELECT p.id, b.v FROM p LEFT JOIN b ON p.k = b.k AND " + bs + " AND " + ps, compiler, context);
@@ -431,10 +550,24 @@ public class NativeRunTest extends AbstractCairoTest {
             context.getBindVariableService().clear();
             context.getBindVariableService().setLong(0, 0);
             context.setQueryEngine(QueryEngine.BATCH);
+            final int[] bKeyCounts = new int[40];
+            for (int v = 1; v <= 150; v++) {
+                final int k = v % 50;
+                if (k < 40) {
+                    bKeyCounts[k]++;
+                }
+            }
             try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
                 for (long bound : new long[]{100, 2_990, 5_000, 0}) {
                     context.getBindVariableService().setLong(0, bound);
-                    final String expected = rows(sql.replace("$1", Long.toString(bound)), QueryEngine.LEGACY, compiler, context);
+                    final String expected = rowsBaseline(sql.replace("$1", Long.toString(bound)), compiler, context);
+                    long expectedCount = 0;
+                    for (int id = (int) Math.max(1, bound + 1); id <= 4_500; id++) {
+                        if (id % 50 != 0) {
+                            expectedCount += bKeyCounts[id % 40];
+                        }
+                    }
+                    Assert.assertEquals("bound=" + bound, expectedCount, expected.lines().skip(1).count());
                     context.setQueryEngine(QueryEngine.BATCH);
                     TestUtils.assertEquals(expected, rows(factory, context));
                     // a cursor that closes in the middle of its rows
@@ -444,6 +577,9 @@ public class NativeRunTest extends AbstractCairoTest {
                         }
                     }
                     engine.execute("INSERT INTO b SELECT x + " + bound + ", (x % 40)::INT, 'n' || x, 'text of ' || x FROM long_sequence(50)", context);
+                    for (int x = 1; x <= 50; x++) {
+                        bKeyCounts[x % 40]++;
+                    }
                 }
             }
         });
@@ -468,16 +604,42 @@ public class NativeRunTest extends AbstractCairoTest {
         ));
     }
 
+    private static void assertJoinedWideRows(String result, int perKeyCount, int randomLen) {
+        final String[] lines = result.split("\n");
+        Assert.assertEquals("i\tt", lines[0]);
+        Assert.assertEquals(1 + 3 * perKeyCount, lines.length);
+        final int[] idCounts = new int[5];
+        for (int idx = 1; idx < lines.length; idx++) {
+            final int tab = lines[idx].indexOf('\t');
+            final int i = Integer.parseInt(lines[idx].substring(0, tab));
+            final String t = lines[idx].substring(tab + 1);
+            Assert.assertTrue("unexpected i=" + i, i >= 2 && i <= 4);
+            idCounts[i]++;
+            final String suffix = "text of " + (i - 1);
+            // rnd_varchar(N, N, 0) generates N Unicode code points, which may exceed N UTF-16 chars.
+            Assert.assertEquals(randomLen + suffix.length(), t.codePointCount(0, t.length()));
+            Assert.assertTrue(t.endsWith(suffix));
+        }
+        for (int i = 2; i <= 4; i++) {
+            Assert.assertEquals("count for i=" + i, perKeyCount, idCounts[i]);
+        }
+    }
+
     /**
-     * Expects the rows of legacy from {@code sql}, in the drivers and on one thread, stage by stage and in runs.
+     * Expects the same rows from {@code sql} across all 4 execution modes (serial/parallel x stage-by-stage/runs),
+     * using single-thread stage-by-stage execution as the baseline.
      */
     private static void assertRows(String sql, SqlCompiler compiler, SqlExecutionContext context) throws Exception {
-        final String expected = rows(sql, QueryEngine.LEGACY, compiler, context);
-        for (String hinted : new String[]{sql, serial(sql)}) {
+        final String serialSql = serial(sql);
+        final String expected = rowsBaseline(serialSql, compiler, context);
+        for (String hinted : new String[]{sql, serialSql}) {
             for (boolean isDeclined : new boolean[]{false, true}) {
+                if (isDeclined && hinted.equals(serialSql)) {
+                    continue;
+                }
                 context.getCairoEngine().getBatchTestHooks().setStageRunsDeclined(isDeclined);
                 try {
-                    TestUtils.assertEquals(hinted + ", declined: " + isDeclined, expected, rows(hinted, QueryEngine.BATCH, compiler, context));
+                    TestUtils.assertEquals(hinted + ", declined: " + isDeclined, expected, rows(hinted, compiler, context));
                 } finally {
                     context.getCairoEngine().getBatchTestHooks().setStageRunsDeclined(false);
                 }
@@ -492,9 +654,21 @@ public class NativeRunTest extends AbstractCairoTest {
             // the small ones as well
             engine.getBatchTestHooks().setSmallDataShared(true);
             for (int[] table : new int[][]{{100, 1, 0}, {2_048, 1, 0}, {2_049, 1, 1}, {100, 4, 3}, {2_049, 3, 3}}) {
+                final long total = (long) table[0] * table[1];
                 engine.execute("CREATE TABLE days AS (SELECT x id, ((x - 1) / " + table[0] + " * 86_400_000_000 + x)::TIMESTAMP ts FROM long_sequence("
-                        + (long) table[0] * table[1] + ")) TIMESTAMP(ts) PARTITION BY DAY", context);
+                        + total + ")) TIMESTAMP(ts) PARTITION BY DAY", context);
                 final String sql = "SELECT /*+ parallel(1) */ id * 3 x, ts FROM days WHERE id % 5 <> 2";
+                final List<String> expectedLines = new ArrayList<>();
+                final StringSink lineSink = new StringSink();
+                for (long id = 1; id <= total; id++) {
+                    if (id % 5 != 2) {
+                        lineSink.clear();
+                        lineSink.put(id * 3).put('\t');
+                        MicrosTimestampDriver.INSTANCE.append(lineSink, (id - 1) / table[0] * 86_400_000_000L + id);
+                        expectedLines.add(lineSink.toString());
+                    }
+                }
+                TestUtils.assertEquals(sortedRows("x\tts", expectedLines), rows(sql, compiler, context));
                 assertRows(sql, compiler, context);
                 Assert.assertEquals(table[0] + " rows, " + table[1] + " days", table[2], readEvidence(sql, compiler, context).getMetric(Metric.NATIVE_RUN_BATCHES));
                 engine.execute("DROP TABLE days", context);
@@ -528,11 +702,11 @@ public class NativeRunTest extends AbstractCairoTest {
     }
 
     /**
-     * The rows of {@code sql} under their header, sorted by their text.
+     * The rows of {@code sql} under their header, sorted by their text, run on BATCH.
      */
-    private static String rows(String sql, QueryEngine engine, SqlCompiler compiler, SqlExecutionContext context) throws Exception {
+    private static String rows(String sql, SqlCompiler compiler, SqlExecutionContext context) throws Exception {
         final QueryEngine previousEngine = context.getQueryEngine();
-        context.setQueryEngine(engine);
+        context.setQueryEngine(QueryEngine.BATCH);
         try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
             return rows(factory, context);
         } finally {
@@ -549,8 +723,24 @@ public class NativeRunTest extends AbstractCairoTest {
         return lines[0] + "\n" + lines[1].lines().sorted().collect(Collectors.joining("\n"));
     }
 
+    /**
+     * Single-thread stage-by-stage baseline execution on BATCH (with NativeRun disabled).
+     */
+    private static String rowsBaseline(String sql, SqlCompiler compiler, SqlExecutionContext context) throws Exception {
+        context.getCairoEngine().getBatchTestHooks().setStageRunsDeclined(true);
+        try {
+            return rows(serial(sql), compiler, context);
+        } finally {
+            context.getCairoEngine().getBatchTestHooks().setStageRunsDeclined(false);
+        }
+    }
+
     private static String serial(String sql) {
-        return sql.replaceFirst("SELECT ", "SELECT /*+ parallel(1) */ ");
+        return sql.contains("parallel(1)") ? sql : sql.replaceFirst("SELECT ", "SELECT /*+ parallel(1) */ ");
+    }
+
+    private static String sortedRows(String header, List<String> rows) {
+        return header + "\n" + rows.stream().sorted().collect(Collectors.joining("\n"));
     }
 
     @FunctionalInterface

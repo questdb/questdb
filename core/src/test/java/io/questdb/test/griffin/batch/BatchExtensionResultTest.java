@@ -28,6 +28,7 @@ import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.CursorPrinter;
+import io.questdb.cairo.MicrosTimestampDriver;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.arr.ArrayView;
 import io.questdb.cairo.arr.SingleElementDoubleArray;
@@ -58,6 +59,7 @@ import io.questdb.std.Long256;
 import io.questdb.std.Long256Impl;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
+import io.questdb.std.Uuid;
 import io.questdb.std.str.CharSink;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8Sequence;
@@ -68,6 +70,7 @@ import org.jetbrains.annotations.NotNull;
 import org.junit.Assert;
 import org.junit.Test;
 
+import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -194,23 +197,16 @@ public class BatchExtensionResultTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             final var reads = new AtomicInteger();
             final String[][] queries = {
-                    // the reads of the results of each function and the same values computed by legacy
                     {"select x, ext_wide_uuid(x) = to_uuid(x, -x) e, ext_wide_uuid(x)::string s, coalesce(ext_wide_uuid(x), to_uuid(0, 0)) c from long_sequence(20)",
-                            "select x, (case when x % 5 = 0 then null else to_uuid(x, -x) end) = to_uuid(x, -x) e,"
-                                    + " (case when x % 5 = 0 then null else to_uuid(x, -x) end)::string s,"
-                                    + " coalesce(case when x % 5 = 0 then null else to_uuid(x, -x) end, to_uuid(0, 0)) c from long_sequence(20)"},
+                            expectedWideUuidRows()},
                     {"select x, ext_wide_long256(x) = to_long256(x, 2 * x, 3 * x, -x) e, ext_wide_long256(x)::double d from long_sequence(20)",
-                            "select x, (case when x % 5 = 0 then null else to_long256(x, 2 * x, 3 * x, -x) end) = to_long256(x, 2 * x, 3 * x, -x) e,"
-                                    + " (case when x % 5 = 0 then null else to_long256(x, 2 * x, 3 * x, -x) end)::double d from long_sequence(20)"},
+                            expectedWideLong256Rows()},
                     {"select x, ext_wide_decimal(x) + 1.50m s, ext_wide_decimal(x) > 10.00m g, ext_wide_decimal(x)::double d from long_sequence(20)",
-                            "select x, (case when x % 5 = 0 then null else (x + 0.25)::decimal(20, 2) end) + 1.50m s,"
-                                    + " (case when x % 5 = 0 then null else (x + 0.25)::decimal(20, 2) end) > 10.00m g,"
-                                    + " (case when x % 5 = 0 then null else (x + 0.25)::decimal(20, 2) end)::double d from long_sequence(20)"},
+                            expectedWideDecimalRows()},
                     {"select x, interval_start(ext_wide_interval(x)) s, interval_end(ext_wide_interval(x)) e from long_sequence(20)",
-                            "select x, interval_start(interval((x * 1_000_000)::timestamp, ((x + 1) * 1_000_000)::timestamp)) s,"
-                                    + " interval_end(interval((x * 1_000_000)::timestamp, ((x + 1) * 1_000_000)::timestamp)) e from long_sequence(20)"},
+                            expectedWideIntervalRows()},
                     {"select x, array_sum(ext_wide_array(x)) s, ext_wide_array(x)[1] f from long_sequence(20)",
-                            "select x, array_sum(array[x::double]) s, array[x::double][1] f from long_sequence(20)"}
+                            expectedWideArrayRows()}
             };
             try (
                     var db = withFactories(
@@ -224,12 +220,7 @@ public class BatchExtensionResultTest extends AbstractCairoTest {
                     var compiler = db.getSqlCompiler()
             ) {
                 for (String[] query : queries) {
-                    final StringSink expected = new StringSink();
-                    context.setQueryEngine(QueryEngine.LEGACY);
-                    try (var factory = CairoEngine.select(compiler, query[1], context); var cursor = factory.getCursor(context)) {
-                        CursorPrinter.println(cursor, factory.getMetadata(), expected, true, false);
-                    }
-                    // legacy calls the functions
+                    // verify both engines produce the independently derived expected output
                     for (QueryEngine queryEngine : new QueryEngine[]{QueryEngine.LEGACY, QueryEngine.BATCH}) {
                         reads.set(0);
                         context.setQueryEngine(queryEngine);
@@ -237,7 +228,7 @@ public class BatchExtensionResultTest extends AbstractCairoTest {
                         try (var factory = CairoEngine.select(compiler, query[0], context); var cursor = factory.getCursor(context)) {
                             CursorPrinter.println(cursor, factory.getMetadata(), actual, true, false);
                         }
-                        TestUtils.assertEquals(query[0], expected, actual);
+                        TestUtils.assertEquals(query[0], query[1], actual);
                     }
                     Assert.assertTrue(query[0], reads.get() > 0);
                 }
@@ -293,6 +284,81 @@ public class BatchExtensionResultTest extends AbstractCairoTest {
                 Assert.assertEquals(opened.get(), closed.get());
             }
         });
+    }
+
+    private static String expectedWideArrayRows() {
+        final StringSink sink = new StringSink();
+        sink.put("x\ts\tf\n");
+        for (long x = 1; x <= 20; x++) {
+            sink.put(x).put('\t').put((double) x).put('\t').put((double) x).put('\n');
+        }
+        return sink.toString();
+    }
+
+    private static String expectedWideDecimalRows() {
+        final StringSink sink = new StringSink();
+        sink.put("x\ts\tg\td\n");
+        for (long x = 1; x <= 20; x++) {
+            sink.put(x).put('\t');
+            if (x % 5 == 0) {
+                sink.put("\tfalse\tnull\n");
+            } else {
+                sink.put(x + 1).put(".75\t").put(x > 10).put('\t').put(x + 0.25).put('\n');
+            }
+        }
+        return sink.toString();
+    }
+
+    private static String expectedWideIntervalRows() {
+        final StringSink sink = new StringSink();
+        sink.put("x\ts\te\n");
+        for (long x = 1; x <= 20; x++) {
+            sink.put(x).put('\t');
+            MicrosTimestampDriver.INSTANCE.append(sink, x * 1_000_000L);
+            sink.put('\t');
+            MicrosTimestampDriver.INSTANCE.append(sink, (x + 1) * 1_000_000L);
+            sink.put('\n');
+        }
+        return sink.toString();
+    }
+
+    private static String expectedWideLong256Rows() {
+        final BigInteger mask64 = BigInteger.ONE.shiftLeft(64).subtract(BigInteger.ONE);
+        final StringSink sink = new StringSink();
+        sink.put("x\te\td\n");
+        for (long x = 1; x <= 20; x++) {
+            sink.put(x).put('\t');
+            if (x % 5 == 0) {
+                sink.put("false\tnull\n");
+            } else {
+                final BigInteger value = BigInteger.valueOf(-x).and(mask64).shiftLeft(192)
+                        .or(BigInteger.valueOf(3 * x).and(mask64).shiftLeft(128))
+                        .or(BigInteger.valueOf(2 * x).and(mask64).shiftLeft(64))
+                        .or(BigInteger.valueOf(x).and(mask64));
+                sink.put("true\t").put(value.doubleValue()).put('\n');
+            }
+        }
+        return sink.toString();
+    }
+
+    private static String expectedWideUuidRows() {
+        final StringSink sink = new StringSink();
+        final Uuid uuid = new Uuid();
+        sink.put("x\te\ts\tc\n");
+        for (long x = 1; x <= 20; x++) {
+            sink.put(x).put('\t');
+            if (x % 5 == 0) {
+                sink.put("false\t\t00000000-0000-0000-0000-000000000000\n");
+            } else {
+                uuid.of(x, -x);
+                sink.put("true\t");
+                uuid.toSink(sink);
+                sink.put('\t');
+                uuid.toSink(sink);
+                sink.put('\n');
+            }
+        }
+        return sink.toString();
     }
 
     private static CairoEngine withFactories(Factory... extra) {

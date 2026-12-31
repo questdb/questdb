@@ -8323,6 +8323,7 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
             final int compressionCodec = configuration.getPartitionEncoderParquetCompressionCodec();
             final int compressionLevel = configuration.getPartitionEncoderParquetCompressionLevel();
             final int rowGroupSize = configuration.getPartitionEncoderParquetRowGroupSize();
+            final long rowGroupMaxBytes = configuration.getPartitionEncoderParquetRowGroupMaxBytes();
             final int dataPageSize = configuration.getPartitionEncoderParquetDataPageSize();
             final boolean statisticsEnabled = configuration.isPartitionEncoderParquetStatisticsEnabled();
             final boolean rawArrayEncoding = configuration.isPartitionEncoderParquetRawArrayEncoding();
@@ -8354,6 +8355,7 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                     statisticsEnabled,
                     rawArrayEncoding,
                     rowGroupSize,
+                    rowGroupMaxBytes,
                     dataPageSize,
                     parquetVersion,
                     bloomFilterColumnIndexesPtr,

@@ -227,11 +227,56 @@ public class BatchM3SchedulerFixesTest extends AbstractCairoTest {
                         "SELECT k, array_sum(a) s FROM (SELECT k, ARRAY[v, v + 1.0] a FROM sf)",
                 };
 
-                for (String sql : queries) {
-                    final String expected = rows(QueryEngine.LEGACY, sql);
-                    final String actual = rows(QueryEngine.BATCH, sql);
-                    TestUtils.assertEquals("rowCount=" + rowCount + " sql=" + sql, expected, actual);
+                final long[] counts = new long[17];
+                final double[] sums = new double[17];
+                for (int x = 1; x <= rowCount; x++) {
+                    final int k = x % 17;
+                    counts[k]++;
+                    sums[k] += 2.0 * x + 1.0;
                 }
+                final StringSink expected = new StringSink();
+
+                // Array projection feeding GROUP BY (LocalSinks)
+                expected.put("k\tcount\tsum\n");
+                for (int k = 0; k < 17; k++) {
+                    if (counts[k] > 0) {
+                        expected.put(k).put('\t').put(counts[k]).put('\t').put(sums[k]).put('\n');
+                    }
+                }
+                TestUtils.assertEquals("rowCount=" + rowCount + " sql=" + queries[0], expected, rows(queries[0]));
+
+                // Array projection feeding unkeyed GROUP BY (LocalSinks)
+                expected.clear();
+                expected.put("count\tsum\n")
+                        .put(rowCount).put('\t')
+                        .put(3.0 * rowCount * (rowCount + 1) / 2.0).put('\n');
+                TestUtils.assertEquals("rowCount=" + rowCount + " sql=" + queries[1], expected, rows(queries[1]));
+
+                // Array projection feeding ORDER BY (LocalSinks)
+                expected.clear();
+                expected.put("k\ts\n");
+                for (int x = rowCount, lo = Math.max(1, rowCount - 39); x >= lo; x--) {
+                    expected.put(x % 17).put('\t').put(2.0 * x + 1.0).put('\n');
+                }
+                TestUtils.assertEquals("rowCount=" + rowCount + " sql=" + queries[2], expected, rows(queries[2]));
+
+                // Array projection feeding DISTINCT (LocalSinks)
+                expected.clear();
+                expected.put("k\ts\n");
+                for (int k = 0; k < 17; k++) {
+                    if (counts[k] > 0) {
+                        expected.put(k).put('\t').put(2.0 * k + 1.0).put('\n');
+                    }
+                }
+                TestUtils.assertEquals("rowCount=" + rowCount + " sql=" + queries[3], expected, rows(queries[3]));
+
+                // Non-local single-frame array projection
+                expected.clear();
+                expected.put("k\ts\n");
+                for (int x = 1; x <= rowCount; x++) {
+                    expected.put(x % 17).put('\t').put(2.0 * x + 1.0).put('\n');
+                }
+                TestUtils.assertEquals("rowCount=" + rowCount + " sql=" + queries[4], expected, rows(queries[4]));
             }
         });
     }
@@ -251,14 +296,38 @@ public class BatchM3SchedulerFixesTest extends AbstractCairoTest {
                     "SELECT k, length(s) l FROM (SELECT k, rpad('v' || v, 2048, 'a')::VARCHAR s FROM sfw) ORDER BY k, l LIMIT 50",
                     "SELECT DISTINCT k, length(s) l FROM (SELECT k, rpad('k' || k, 2048, 'b')::VARCHAR s FROM sfw) ORDER BY k, l",
             };
-            final String[] expected = new String[queries.length];
-            for (int i = 0; i < queries.length; i++) {
-                expected[i] = rows(QueryEngine.LEGACY, queries[i]);
+            final long[] counts = new long[13];
+            for (int x = 1; x <= 500; x++) {
+                counts[x % 13]++;
             }
+            final String[] expected = new String[queries.length];
+            final StringSink exp = new StringSink();
+            exp.put("k\tcount\tsum\n");
+            for (int k = 0; k < 13; k++) {
+                exp.put(k).put('\t').put(counts[k]).put('\t').put(counts[k] * 2048L).put('\n');
+            }
+            expected[0] = exp.toString();
+
+            exp.clear();
+            exp.put("k\tl\n");
+            for (int k = 0, emitted = 0; k < 13 && emitted < 50; k++) {
+                for (long j = 0; j < counts[k] && emitted < 50; j++, emitted++) {
+                    exp.put(k).put("\t2048\n");
+                }
+            }
+            expected[1] = exp.toString();
+
+            exp.clear();
+            exp.put("k\tl\n");
+            for (int k = 0; k < 13; k++) {
+                exp.put(k).put("\t2048\n");
+            }
+            expected[2] = exp.toString();
+
             setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 4L << 20);
             try {
                 for (int i = 0; i < queries.length; i++) {
-                    TestUtils.assertEquals(queries[i], expected[i], rows(QueryEngine.BATCH, queries[i]));
+                    TestUtils.assertEquals(queries[i], expected[i], rows(queries[i]));
                 }
             } finally {
                 setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
@@ -928,7 +997,9 @@ public class BatchM3SchedulerFixesTest extends AbstractCairoTest {
                 //    windowCopier, startTime, and DriverPipeline.outputs; then on a subsequent task-mode execution
                 //    (smallDataShared) driver0.pipeline.outputs stays unopened (isOutputsOpen == false)
                 final String mappedSql = "SELECT /*+ parallel(1) */ count(), sum(x + 1) FROM mapped_t WHERE x > 10";
-                final String expectedMapped = rows(compiler, context, QueryEngine.LEGACY, mappedSql.replace("/*+ parallel(1) */ ", ""));
+                final long expectedMappedCount = 5_000L - 10L;
+                final long expectedMappedSum = expectedMappedCount * (12L + 5_001L) / 2L;
+                final String expectedMapped = "count\tsum\n" + expectedMappedCount + "\t" + expectedMappedSum + "\n";
                 context.setQueryEngine(QueryEngine.BATCH);
                 try (RecordCursorFactory factory = compiler.compile(mappedSql, context).getRecordCursorFactory()) {
                     final BatchRecordCursorFactory batchFactory = (BatchRecordCursorFactory) factory.getBaseFactory();
@@ -985,7 +1056,7 @@ public class BatchM3SchedulerFixesTest extends AbstractCairoTest {
                     // No parallel(1): context has 2 workers (hasContextWorkers == true); outer LIMIT + aggregate makes
                     // the scan segment non-local and non-retaining (local == null, isOutputRetained == false -> isDirectAlone == true).
                     final String ioSql = "SELECT count(), sum(y) FROM (SELECT x + 1 y FROM io_small WHERE x > 10 LIMIT 400)";
-                    final String expectedIo = rows(compiler, context, QueryEngine.LEGACY, ioSql);
+                    final String expectedIo = "count\tsum\n400\t" + (400L * (12L + 411L) / 2L) + "\n";
                     context.setQueryEngine(QueryEngine.BATCH);
                     try (RecordCursorFactory factory = compiler.compile(ioSql, context).getRecordCursorFactory()) {
                         final BatchRecordCursorFactory batchFactory = (BatchRecordCursorFactory) factory.getBaseFactory();
@@ -1101,6 +1172,7 @@ public class BatchM3SchedulerFixesTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             // 1) Hidden defect followed by toTop() + close() must not clear hasDefect or return execution to pool
             execute("CREATE TABLE pool_t AS (SELECT x FROM long_sequence(100))");
+            final QueryEngine prevEngine = sqlExecutionContext.getQueryEngine();
             sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
             try (RecordCursorFactory factory = select("SELECT x FROM pool_t")) {
                 final BatchRecordCursorFactory batchFactory = (BatchRecordCursorFactory) factory.getBaseFactory();
@@ -1122,7 +1194,7 @@ public class BatchM3SchedulerFixesTest extends AbstractCairoTest {
                     Assert.assertTrue(cursor.hasNext());
                 }
             } finally {
-                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                sqlExecutionContext.setQueryEngine(prevEngine);
             }
 
             // 2) Failed open() whose rollback cleanup also throws must mark sticky hasCleanupFailure and discard execution
@@ -1201,7 +1273,7 @@ public class BatchM3SchedulerFixesTest extends AbstractCairoTest {
                 }
             } finally {
                 factories.remove("batch_open_cleanup_fault");
-                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                sqlExecutionContext.setQueryEngine(prevEngine);
             }
         });
     }
@@ -1668,11 +1740,6 @@ public class BatchM3SchedulerFixesTest extends AbstractCairoTest {
             public ScanReadMode getBatchReadMode() {
                 return ScanReadMode.MMAP;
             }
-
-            @Override
-            public ScanReadMode resolveBatchReadMode() {
-                return ScanReadMode.MMAP;
-            }
         };
         assertMemoryLeak(() -> {
             final int workers = 4;
@@ -1989,9 +2056,9 @@ public class BatchM3SchedulerFixesTest extends AbstractCairoTest {
         };
     }
 
-    private static String rows(SqlCompiler compiler, SqlExecutionContext context, QueryEngine engineMode, String sql) throws SqlException {
+    private static String rows(SqlCompiler compiler, SqlExecutionContext context, String sql) throws SqlException {
         final QueryEngine prev = context.getQueryEngine();
-        context.setQueryEngine(engineMode);
+        context.setQueryEngine(QueryEngine.BATCH);
         try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory();
              RecordCursor cursor = factory.getCursor(context)) {
             final StringSink sink = new StringSink();
@@ -3105,9 +3172,9 @@ public class BatchM3SchedulerFixesTest extends AbstractCairoTest {
         }, configuration, LOG));
     }
 
-    private String rows(QueryEngine engineMode, String sql) throws SqlException {
+    private String rows(String sql) throws SqlException {
         try (SqlCompiler compiler = engine.getSqlCompiler()) {
-            return rows(compiler, sqlExecutionContext, engineMode, sql);
+            return rows(compiler, sqlExecutionContext, sql);
         }
     }
 

@@ -524,12 +524,12 @@ public class PGBatchPlanCacheTest extends AbstractBootstrapTest {
                 final int port = server.getPgWireServerPort();
                 final String sql = "select x + ? as v from portal_src where test_latched_counter()";
                 final long bind = (1L << 38) + 17;
-                final AtomicInteger batchRows = new AtomicInteger();
-                final AtomicInteger legacyRows = new AtomicInteger();
+                final AtomicInteger batchRowCount = new AtomicInteger();
+                final AtomicInteger legacyRowCount = new AtomicInteger();
                 TestLatchedCounterFunctionFactory.reset(new TestLatchedCounterFunctionFactory.Callback() {
                     @Override
                     public boolean onGet(Record row, int count) {
-                        (row instanceof BatchRecord ? batchRows : legacyRows).incrementAndGet();
+                        (row instanceof BatchRecord ? batchRowCount : legacyRowCount).incrementAndGet();
                         return true;
                     }
                 });
@@ -550,7 +550,7 @@ public class PGBatchPlanCacheTest extends AbstractBootstrapTest {
                     a.setFetchSize(100);
                     a.setLong(1, bind + 1);
                     b.setLong(1, -bind);
-                    batchRows.set(0);
+                    batchRowCount.set(0);
                     try (ResultSet resumed = a.executeQuery()) {
                         for (int row = 1; row <= 301; row++) {
                             Assert.assertTrue(resumed.next());
@@ -568,8 +568,8 @@ public class PGBatchPlanCacheTest extends AbstractBootstrapTest {
                         Assert.assertFalse(resumed.next());
                     }
                     Assert.assertEquals(Types.BIGINT, a.getParameterMetaData().getParameterType(1));
-                    Assert.assertEquals(301, batchRows.get());
-                    Assert.assertEquals(3 * 301, legacyRows.get());
+                    Assert.assertEquals(301, batchRowCount.get());
+                    Assert.assertEquals(3 * 301, legacyRowCount.get());
                 } finally {
                     TestLatchedCounterFunctionFactory.reset(null);
                 }

@@ -26,7 +26,6 @@ package io.questdb.test.griffin.fuzz;
 
 import io.questdb.PropertyKey;
 import io.questdb.cairo.read.ScanReadMode;
-import io.questdb.std.Chars;
 import io.questdb.std.Hash;
 import io.questdb.std.Rnd;
 import io.questdb.test.cairo.Overrides;
@@ -81,7 +80,7 @@ public record ExplicitReadSettings(boolean isExplicitRead, int readWorkerCount, 
         final long lateGapBytes = LATE_GAP_BYTES[picks.nextInt(LATE_GAP_BYTES.length)];
         final boolean isExplicitRead;
         final boolean isDirectIo;
-        if (pinnedReadMode == null || Chars.equalsLowerCaseAscii(pinnedReadMode, "random")) {
+        if (pinnedReadMode == null) {
             isExplicitRead = isPickedExplicit;
             isDirectIo = isPickedDirectIo;
         } else {

@@ -27,6 +27,7 @@ package io.questdb.test.griffin.batch;
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.CursorPrinter;
+import io.questdb.cairo.MicrosTimestampDriver;
 import io.questdb.cairo.sql.AtomicBooleanCircuitBreaker;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
@@ -41,6 +42,9 @@ import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
+import java.util.Arrays;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -52,22 +56,6 @@ import java.util.regex.Pattern;
  */
 public class Round2AsofSymbolRfFixesTest extends AbstractBatchEngineTest {
     private static final Pattern PRUNED_ROW_GROUPS_PATTERN = Pattern.compile("pruned row groups (\\d+)/(\\d+)");
-
-    private static String runLegacy(
-            SqlCompiler compiler,
-            SqlExecutionContext context,
-            String sql
-    ) throws Exception {
-        final QueryEngine prev = context.getQueryEngine();
-        try {
-            context.setQueryEngine(QueryEngine.LEGACY);
-            try (RecordCursorFactory f = compiler.compile(sql, context).getRecordCursorFactory()) {
-                return print(f, context);
-            }
-        } finally {
-            context.setQueryEngine(prev);
-        }
-    }
 
     private static String runBatchTwice(
             SqlCompiler compiler,
@@ -87,14 +75,48 @@ public class Round2AsofSymbolRfFixesTest extends AbstractBatchEngineTest {
         }
     }
 
-    private static void assertParallelBatchMatchesLegacy(
+    private static void assertParallelBatchTwice(
             SqlCompiler compiler,
             SqlExecutionContext context,
-            String sql
+            String sql,
+            String expected
     ) throws Exception {
-        final String legacy = runLegacy(compiler, context, sql);
-        final String batch = runBatchTwice(compiler, context, sql);
-        TestUtils.assertEquals(sql, legacy, batch);
+        TestUtils.assertEquals(sql, expected, runBatchTwice(compiler, context, sql));
+    }
+
+    private static String computeAsofExpected(
+            int rows,
+            int leftNullMod,
+            int rightNullMod,
+            long toleranceMicros,
+            boolean isLt
+    ) {
+        // Index 4_500 represents SQL NULL (QuestDB ASOF/LT matches NULL = NULL).
+        final long[] lastTs = new long[4_501];
+        final long[] lastRv = new long[4_501];
+        Arrays.fill(lastTs, Long.MIN_VALUE);
+        int r = 1;
+        long total = 0;
+        for (int x = 1; x <= rows; x++) {
+            final long lts = (x - 1L) * 2_000_000L;
+            while (r <= rows) {
+                final long rts = (r - 1L) * 2_000_000L - (r % 3) * 1_000_000L;
+                if (isLt ? rts >= lts : rts > lts) {
+                    break;
+                }
+                final int rk = (r % rightNullMod == 0) ? 4_500 : (r % 4_500);
+                lastTs[rk] = rts;
+                lastRv[rk] = r * 10L;
+                r++;
+            }
+            final int lk = (x % leftNullMod == 0) ? 4_500 : (x % 4_000);
+            final long matchedTs = lastTs[lk];
+            final long rv = (matchedTs != Long.MIN_VALUE && (toleranceMicros < 0 || lts - matchedTs <= toleranceMicros))
+                    ? lastRv[lk]
+                    : -1L;
+            total += x + rv;
+        }
+        return "count\tsum\n" + rows + "\t" + total + "\n";
     }
 
     private static String explainAnalyzeBatch(
@@ -183,11 +205,11 @@ public class Round2AsofSymbolRfFixesTest extends AbstractBatchEngineTest {
 
     /**
      * P1-15: Multi-driver ASOF JOIN (4 threads) over INT, LONG, SYMBOL keys with NULLs, ties,
-     * tolerance, LT JOIN, multi-partition, and Parquet partitions matches LEGACY and reads each
+     * tolerance, LT JOIN, multi-partition, and Parquet partitions produces exact results and reads each
      * right-side row ~1x (no 4-6x redundant sweeps across threads).
      */
     @Test
-    public void testParallelAsofContiguousSliceMatchesLegacyAndAvoidsRedundantReads() throws Exception {
+    public void testParallelAsofContiguousSliceAndAvoidsRedundantReads() throws Exception {
         setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 4_096);
         setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MIN_ROWS, 4_096);
         setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 4_096);
@@ -228,11 +250,17 @@ public class Round2AsofSymbolRfFixesTest extends AbstractBatchEngineTest {
             final String sqlTol = "SELECT count(), sum(l.lv + coalesce(r.rv, -1)) FROM asof_l l ASOF JOIN asof_r r ON (ki) TOLERANCE 10s";
             final String sqlLt = "SELECT count(), sum(l.lv + coalesce(r.rv, -1)) FROM asof_l l LT JOIN asof_r r ON (ki)";
 
-            assertParallelBatchMatchesLegacy(compiler, context, sqlInt);
-            assertParallelBatchMatchesLegacy(compiler, context, sqlLong);
-            assertParallelBatchMatchesLegacy(compiler, context, sqlSym);
-            assertParallelBatchMatchesLegacy(compiler, context, sqlTol);
-            assertParallelBatchMatchesLegacy(compiler, context, sqlLt);
+            final String expInt = computeAsofExpected(rows, 37, 53, -1L, false);
+            final String expLong = computeAsofExpected(rows, 41, 59, -1L, false);
+            final String expSym = computeAsofExpected(rows, 43, 61, -1L, false);
+            final String expTol = computeAsofExpected(rows, 37, 53, 10_000_000L, false);
+            final String expLt = computeAsofExpected(rows, 37, 53, -1L, true);
+
+            assertParallelBatchTwice(compiler, context, sqlInt, expInt);
+            assertParallelBatchTwice(compiler, context, sqlLong, expLong);
+            assertParallelBatchTwice(compiler, context, sqlSym, expSym);
+            assertParallelBatchTwice(compiler, context, sqlTol, expTol);
+            assertParallelBatchTwice(compiler, context, sqlLt, expLt);
 
             // Prove P1-15 eliminates redundant 4-6x right-side sweeps across 4 drivers.
             final PlanAnalysis evidence = runBatchWithEvidence(compiler, context, sqlInt);
@@ -244,10 +272,10 @@ public class Round2AsofSymbolRfFixesTest extends AbstractBatchEngineTest {
 
             // Convert right table to Parquet and re-verify exactness + single-pass read bound.
             engine.execute("ALTER TABLE asof_r CONVERT PARTITION TO PARQUET WHERE ts >= '2024-01-01'", context);
-            assertParallelBatchMatchesLegacy(compiler, context, sqlInt);
-            assertParallelBatchMatchesLegacy(compiler, context, sqlSym);
-            assertParallelBatchMatchesLegacy(compiler, context, sqlTol);
-            assertParallelBatchMatchesLegacy(compiler, context, sqlLt);
+            assertParallelBatchTwice(compiler, context, sqlInt, expInt);
+            assertParallelBatchTwice(compiler, context, sqlSym, expSym);
+            assertParallelBatchTwice(compiler, context, sqlTol, expTol);
+            assertParallelBatchTwice(compiler, context, sqlLt, expLt);
         });
     }
 
@@ -283,14 +311,14 @@ public class Round2AsofSymbolRfFixesTest extends AbstractBatchEngineTest {
                     context
             );
             final String sql = "SELECT count(), sum(l.lv + coalesce(r.rv, 0)) FROM asof_f_l l ASOF JOIN asof_f_r r ON (k)";
-            // Compute LEGACY oracle BEFORE setting the tight memory limit (LOW-3).
-            final String expected = runLegacy(compiler, context, sql);
+            // Every row x in 1..24_000 matches right row x at identical ts and k: sum(x + 3x) = 4 * 24_000 * 24_001 / 2.
+            final String expected = "count\tsum\n24000\t1152048000\n";
 
             // 1. Tight memory budget (2 MiB): morsel-slice must fall back cleanly to bounded
-            //    TableSearch and match LEGACY identically (zero OOM crash, zero leaks).
+            //    TableSearch and return exact results (zero OOM crash, zero leaks).
             setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 2L * 1024L * 1024L);
             try {
-                TestUtils.assertEquals(sql, expected, runBatchTwice(compiler, context, sql));
+                assertParallelBatchTwice(compiler, context, sql, expected);
             } finally {
                 setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
             }
@@ -313,7 +341,7 @@ public class Round2AsofSymbolRfFixesTest extends AbstractBatchEngineTest {
             Assert.assertTrue("expected mid-query cancellation to trip", isCancelled);
 
             // 3. Engine remains completely healthy after failure paths.
-            TestUtils.assertEquals(sql, expected, runBatchTwice(compiler, context, sql));
+            assertParallelBatchTwice(compiler, context, sql, expected);
         });
     }
 
@@ -322,7 +350,7 @@ public class Round2AsofSymbolRfFixesTest extends AbstractBatchEngineTest {
      * - HIGH-1: mixed TIMESTAMP (micro) / TIMESTAMP_NS (nano) ASOF join keys in both directions,
      * including exact microsecond multiples, sub-microsecond remainders, pre-1970 values, NULLs.
      * - CRITICAL-1/2b + MEDIUM-2: wide VARCHAR deferred left payload + repeated right row under
-     * a tight query memory limit (4 MiB) falls back cleanly and matches LEGACY with zero leaks.
+     * a tight query memory limit (4 MiB) falls back cleanly with zero leaks.
      * - MEDIUM-1: sparse/empty right partitions interleaved between morsels avoid spurious abort.
      */
     @Test
@@ -362,15 +390,48 @@ public class Round2AsofSymbolRfFixesTest extends AbstractBatchEngineTest {
                             ) TIMESTAMP(ts) PARTITION BY DAY""",
                     context
             );
-            assertParallelBatchMatchesLegacy(
+            // Independent nanosecond-scale reference for both join directions (identical ts sequences).
+            final long t1969Ns = -1_000_000_000L;
+            final long t2020Ns = MicrosTimestampDriver.floor("2020-01-01") * 1_000L;
+            final Map<Long, Long> latestNano = new HashMap<>();
+            final Map<Long, Long> latestMicro = new HashMap<>();
+            long sumMicroNano = 0;
+            long sumNanoMicro = 0;
+            for (int x = 1; x <= 12_000; x++) {
+                final long kUsNs;
+                if (x % 23 == 0) {
+                    kUsNs = Long.MIN_VALUE;
+                } else if (x % 7 == 0) {
+                    kUsNs = t1969Ns - (x % 50) * 1_000_000L;
+                } else {
+                    kUsNs = t2020Ns + (x % 200) * 1_000_000L;
+                }
+                final long kNs;
+                if (x % 29 == 0) {
+                    kNs = Long.MIN_VALUE;
+                } else if (x % 5 == 0) {
+                    kNs = t2020Ns + (x % 200) * 1_000_000L + 123L;
+                } else if (x % 7 == 0) {
+                    kNs = t1969Ns - (x % 50) * 1_000_000L;
+                } else {
+                    kNs = t2020Ns + (x % 200) * 1_000_000L;
+                }
+                latestNano.put(kNs, x * 7L);
+                latestMicro.put(kUsNs, (long) x);
+                sumMicroNano += x + latestNano.getOrDefault(kUsNs, -1L);
+                sumNanoMicro += (x * 7L) + latestMicro.getOrDefault(kNs, -1L);
+            }
+            assertParallelBatchTwice(
                     compiler,
                     context,
-                    "SELECT count(), sum(l.v + coalesce(r.v, -1)) FROM asof_ts_micro l ASOF JOIN asof_ts_nano r ON l.k_us = r.k_ns"
+                    "SELECT count(), sum(l.v + coalesce(r.v, -1)) FROM asof_ts_micro l ASOF JOIN asof_ts_nano r ON l.k_us = r.k_ns",
+                    "count\tsum\n12000\t" + sumMicroNano + "\n"
             );
-            assertParallelBatchMatchesLegacy(
+            assertParallelBatchTwice(
                     compiler,
                     context,
-                    "SELECT count(), sum(l.v + coalesce(r.v, -1)) FROM asof_ts_nano l ASOF JOIN asof_ts_micro r ON l.k_ns = r.k_us"
+                    "SELECT count(), sum(l.v + coalesce(r.v, -1)) FROM asof_ts_nano l ASOF JOIN asof_ts_micro r ON l.k_ns = r.k_us",
+                    "count\tsum\n12000\t" + sumNanoMicro + "\n"
             );
 
             // 2. CRITICAL-1/2b + MEDIUM-2: Wide VARCHAR (~4 KiB) deferred ASOF under tight 4 MiB limit
@@ -399,13 +460,27 @@ public class Round2AsofSymbolRfFixesTest extends AbstractBatchEngineTest {
                             ) TIMESTAMP(ts) PARTITION BY DAY""",
                     context
             );
+            final long[] wideLastRv = new long[64];
+            Arrays.fill(wideLastRv, -1L);
+            int wideR = 1;
+            long wideSum = 0;
+            for (int x = 1; x <= 8_000; x++) {
+                final long lts = (x - 1L) * 1_000_000L;
+                while (wideR <= 200 && (wideR - 1L) * 50_000_000L <= lts) {
+                    wideLastRv[wideR % 64] = wideR * 5L;
+                    wideR++;
+                }
+                final long rv = wideLastRv[x % 64];
+                // length(NULL::VARCHAR) returns -1 (not INT_NULL), so coalesce(length(r.rpayload), 0) evaluates to -1 on unmatched rows.
+                wideSum += x + (rv >= 0 ? rv : 0L) + 4_000L + (rv >= 0 ? 4_000L : -1L);
+            }
             final String wideSql =
                     "SELECT count(), sum(l.lv + coalesce(r.rv, 0) + length(l.payload) + coalesce(length(r.rpayload), 0)) "
                             + "FROM asof_wide_l l ASOF JOIN asof_wide_r r ON (k)";
-            final String wideExpected = runLegacy(compiler, context, wideSql);
+            final String wideExpected = "count\tsum\n8000\t" + wideSum + "\n";
             setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 4L * 1024L * 1024L);
             try {
-                TestUtils.assertEquals(wideSql, wideExpected, runBatchTwice(compiler, context, wideSql));
+                assertParallelBatchTwice(compiler, context, wideSql, wideExpected);
             } finally {
                 setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
             }
@@ -449,8 +524,26 @@ public class Round2AsofSymbolRfFixesTest extends AbstractBatchEngineTest {
                             FROM long_sequence(4_000)""",
                     context
             );
+            final long[] gapLastRv = new long[500];
+            Arrays.fill(gapLastRv, -1L);
+            int gapR = 0;
+            long gapSum = 0;
+            for (int x = 1; x <= 12_000; x++) {
+                final long lts = (x - 1L) * 30_000_000L;
+                while (gapR < 12_000) {
+                    final int chunk = gapR / 4_000;
+                    final int y = (gapR % 4_000) + 1;
+                    final long rts = chunk * 2L * 86_400_000_000L + (y - 1L) * 20_000_000L;
+                    if (rts > lts) {
+                        break;
+                    }
+                    gapLastRv[y % 500] = y * (chunk + 2L);
+                    gapR++;
+                }
+                gapSum += x + gapLastRv[x % 500];
+            }
             final String gapSql = "SELECT count(), sum(l.lv + coalesce(r.rv, -1)) FROM asof_gap_l l ASOF JOIN asof_gap_r r ON (k)";
-            assertParallelBatchMatchesLegacy(compiler, context, gapSql);
+            assertParallelBatchTwice(compiler, context, gapSql, "count\tsum\n12000\t" + gapSum + "\n");
             final PlanAnalysis gapEvidence = runBatchWithEvidence(compiler, context, gapSql);
             final long gapSearched = gapEvidence.getMetric(PlanAnalysis.Metric.SEARCHED_ROWS);
             Assert.assertTrue(
@@ -462,7 +555,7 @@ public class Round2AsofSymbolRfFixesTest extends AbstractBatchEngineTest {
 
     /**
      * P1-8 (few-probe forward-first), P1-36 (>32,768 build symbols Populated parallel reverse build),
-     * and P1-7 (growing probe dictionary across UNION ALL) match LEGACY across 4 concurrent drivers.
+     * and P1-7 (growing probe dictionary across UNION ALL) produce exact results across 4 concurrent drivers.
      */
     @Test
     public void testSymbolJoinFewProbeRowsPopulatedBoundaryAndGrowingDict() throws Exception {
@@ -486,10 +579,12 @@ public class Round2AsofSymbolRfFixesTest extends AbstractBatchEngineTest {
                             )""",
                     context
             );
-            assertParallelBatchMatchesLegacy(
+            // Only p.id = 5 matches b.x = 1 ('sym_5'): pv + bv = 5 + 1 = 6.
+            assertParallelBatchTwice(
                     compiler,
                     context,
-                    "SELECT count(), sum(p.pv + b.bv) FROM sym_p_large p JOIN sym_b_small b ON p.s = b.s WHERE p.id <= 9"
+                    "SELECT count(), sum(p.pv + b.bv) FROM sym_p_large p JOIN sym_b_small b ON p.s = b.s WHERE p.id <= 9",
+                    "count\tsum\n1\t6\n"
             );
 
             // 2. P1-36: >32,768 distinct build symbols (34,000) joined against 145,000-symbol probe
@@ -514,10 +609,12 @@ public class Round2AsofSymbolRfFixesTest extends AbstractBatchEngineTest {
                             )""",
                     context
             );
-            assertParallelBatchMatchesLegacy(
+            // x=1..33_999 matches y=4*x (sum = 5 * 33_999 * 34_000 / 2 = 2_889_915_000) plus NULL=NULL (145_000 + 34_000 = 179_000).
+            assertParallelBatchTwice(
                     compiler,
                     context,
-                    "SELECT count(), sum(p.pv + b.bv) FROM sym_p_pop p JOIN sym_b_pop b ON p.s = b.s"
+                    "SELECT count(), sum(p.pv + b.bv) FROM sym_p_pop p JOIN sym_b_pop b ON p.s = b.s",
+                    "count\tsum\n34000\t2890094000\n"
             );
 
             // 3. P1-7: growing probe dictionary via UNION ALL across disjoint symbol sets.
@@ -542,10 +639,12 @@ public class Round2AsofSymbolRfFixesTest extends AbstractBatchEngineTest {
                             )""",
                     context
             );
-            assertParallelBatchMatchesLegacy(
+            // Each y in 1..400 matches sym_u2 at x = 10*y and x = 10*y + 5_000: 800 rows, sum = sum(22*y + 5_000) = 3_764_400.
+            assertParallelBatchTwice(
                     compiler,
                     context,
-                    "SELECT count(), sum(u.v + d.dv) FROM (SELECT s, v FROM sym_u1 UNION ALL SELECT s, v FROM sym_u2) u JOIN sym_ud d ON u.s = d.s"
+                    "SELECT count(), sum(u.v + d.dv) FROM (SELECT s, v FROM sym_u1 UNION ALL SELECT s, v FROM sym_u2) u JOIN sym_ud d ON u.s = d.s",
+                    "count\tsum\n800\t3764400\n"
             );
         });
     }
@@ -608,15 +707,18 @@ public class Round2AsofSymbolRfFixesTest extends AbstractBatchEngineTest {
                             )""",
                     context
             );
+            // kd in [100..599], 140 dim rows each: count = 70_000, sum(f.id) = 140 * (100+599)*500/2 = 24_465_000.
             final String dblSql = "SELECT /*+ leading(f d) runtime_filter */ count(), sum(f.id) FROM pq_f1 f JOIN rf_big_dim d ON f.kd = d.kd";
-            assertParallelBatchMatchesLegacy(compiler, context, dblSql);
+            assertParallelBatchTwice(compiler, context, dblSql, "count\tsum\n70000\t24465000\n");
             final String dblAnalyze = explainAnalyzeBatch(compiler, context, dblSql);
             TestUtils.assertContains(dblAnalyze, "min/max only");
             Assert.assertTrue("expected cost-bypassed DOUBLE RF to prune Parquet row groups:\n" + dblAnalyze,
                     countPrunedRowGroups(dblAnalyze) > 0);
 
+            // ks in s_010..s_079 matches f.id in 1_000..7_999 (7,000 rows), 1,000 dim rows each:
+            // count = 7_000_000, sum(f.id) = 1_000 * (1_000 + 7_999) * 7_000 / 2 = 31_496_500_000.
             final String symSql = "SELECT /*+ leading(f d) runtime_filter */ count(), sum(f.id) FROM pq_f1 f JOIN rf_big_dim d ON f.ks = d.ks";
-            assertParallelBatchMatchesLegacy(compiler, context, symSql);
+            assertParallelBatchTwice(compiler, context, symSql, "count\tsum\n7000000\t31496500000\n");
             final String symAnalyze = explainAnalyzeBatch(compiler, context, symSql);
             TestUtils.assertContains(symAnalyze, "min/max only");
             Assert.assertTrue("expected cost-bypassed SYMBOL RF to prune Parquet row groups:\n" + symAnalyze,
@@ -632,8 +734,16 @@ public class Round2AsofSymbolRfFixesTest extends AbstractBatchEngineTest {
                             )""",
                     context
             );
+            long compCount = 0;
+            long compSum = 0;
+            for (int y = 1; y <= 200; y++) {
+                if ((y % 50) == (y % 5)) {
+                    compCount++;
+                    compSum += (5_000L + y) + y;
+                }
+            }
             final String compSql = "SELECT /*+ leading(f d) runtime_filter */ count(), sum(f.id + d.dv) FROM pq_f1 f JOIN rf_comp_dim d ON f.k = d.k AND f.k2 = d.k2";
-            assertParallelBatchMatchesLegacy(compiler, context, compSql);
+            assertParallelBatchTwice(compiler, context, compSql, "count\tsum\n" + compCount + "\t" + compSum + "\n");
             // LOW-1: EXPLAIN must report pruning-only single-key RFs as `[min/max]` / `[row group, min/max]` without `, bloom`.
             final String compExplain = explainBatch(compiler, context, compSql);
             TestUtils.assertContains(compExplain, "[min/max]");
@@ -654,10 +764,11 @@ public class Round2AsofSymbolRfFixesTest extends AbstractBatchEngineTest {
                             )""",
                     context
             );
+            // y in 1..50: k = 200+y, f1.id + f2.v2 + d.dv = 3*(200+y) + y = 600 + 4*y -> sum = 30_000 + 5_100 = 35_100.
             final String multiHopSql =
                     "SELECT /*+ leading(f1 f2 d) runtime_filter */ count(), sum(f1.id + f2.v2 + d.dv) "
                             + "FROM pq_f1 f1 JOIN pq_f2 f2 ON f1.k = f2.k JOIN rf_hop_dim d ON f2.k = d.k";
-            assertParallelBatchMatchesLegacy(compiler, context, multiHopSql);
+            assertParallelBatchTwice(compiler, context, multiHopSql, "count\tsum\n50\t35100\n");
             final String multiHopAnalyze = explainAnalyzeBatch(compiler, context, multiHopSql);
             Assert.assertTrue("expected multi-hop RF to prune Parquet row groups across both scans:\n" + multiHopAnalyze,
                     countPrunedRowGroups(multiHopAnalyze) >= 10);
@@ -669,32 +780,11 @@ public class Round2AsofSymbolRfFixesTest extends AbstractBatchEngineTest {
                     context
             );
             final String natSemiSql = "SELECT /*+ runtime_filter */ count(), sum(f.id) FROM nat_semi_f f WHERE f.k IN (SELECT k FROM rf_hop_dim)";
-            final String natSemiRef = "SELECT count(), sum(f.id) FROM nat_semi_f f JOIN (SELECT DISTINCT k FROM rf_hop_dim) d ON f.k = d.k";
             final String pqSemiSql = "SELECT /*+ runtime_filter */ count(), sum(f.id) FROM pq_f1 f WHERE f.k IN (SELECT k FROM rf_hop_dim)";
-            final String pqSemiRef = "SELECT count(), sum(f.id) FROM pq_f1 f JOIN (SELECT DISTINCT k FROM rf_hop_dim) d ON f.k = d.k";
-            final QueryEngine prevEngine = context.getQueryEngine();
-            try {
-                context.setQueryEngine(QueryEngine.LEGACY);
-                final String natExpected;
-                try (RecordCursorFactory f = compiler.compile(natSemiRef, context).getRecordCursorFactory()) {
-                    natExpected = print(f, context);
-                }
-                final String pqExpected;
-                try (RecordCursorFactory f = compiler.compile(pqSemiRef, context).getRecordCursorFactory()) {
-                    pqExpected = print(f, context);
-                }
-                context.setQueryEngine(QueryEngine.BATCH);
-                try (RecordCursorFactory f = compiler.compile(natSemiSql, context).getRecordCursorFactory()) {
-                    TestUtils.assertEquals("native M3 semi", natExpected, print(f, context));
-                    TestUtils.assertEquals("native M3 semi (2nd)", natExpected, print(f, context));
-                }
-                try (RecordCursorFactory f = compiler.compile(pqSemiSql, context).getRecordCursorFactory()) {
-                    TestUtils.assertEquals("parquet M3 semi", pqExpected, print(f, context));
-                    TestUtils.assertEquals("parquet M3 semi (2nd)", pqExpected, print(f, context));
-                }
-            } finally {
-                context.setQueryEngine(prevEngine);
-            }
+            // nat_semi_f: 10 blocks of 1,000, k in 201..250 -> 500 rows, sum = 2_362_750.
+            // pq_f1: k in 201..250 -> 50 rows, sum = (201 + 250) * 50 / 2 = 11_275.
+            assertParallelBatchTwice(compiler, context, natSemiSql, "count\tsum\n500\t2362750\n");
+            assertParallelBatchTwice(compiler, context, pqSemiSql, "count\tsum\n50\t11275\n");
             final String natSemiAnalyze = explainAnalyzeBatch(compiler, context, natSemiSql);
             Assert.assertFalse("native direct KeySet SEMI scan must skip Level-3 dynamic filter:\n" + natSemiAnalyze,
                     natSemiAnalyze.contains("dynamic filter: rf#"));
@@ -714,7 +804,7 @@ public class Round2AsofSymbolRfFixesTest extends AbstractBatchEngineTest {
                             + "JOIN (SELECT v FROM p03_c WHERE v % 7 = 8) c ON f.id = c.v "
                             + "JOIN (SELECT kd, dv FROM rf_big_dim WHERE dv > 0) b ON f.kd = b.kd";
             for (int iter = 0; iter < 15; iter++) {
-                assertParallelBatchMatchesLegacy(compiler, context, p03Sql);
+                assertParallelBatchTwice(compiler, context, p03Sql, "count\tsum\n0\tnull\n");
             }
         });
     }

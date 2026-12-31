@@ -37,6 +37,8 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.mp.WorkerPoolMode;
+import io.questdb.std.Numbers;
+import io.questdb.std.datetime.microtime.MicrosFormatUtils;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.mp.TestWorkerPool;
@@ -50,15 +52,32 @@ import org.junit.Test;
  */
 public class BatchM2AuditFixesTest extends AbstractCairoTest {
 
+    private static final long DAY0_TS = MicrosFormatUtils.parseTimestamp("2024-01-01T00:00:00.000000Z");
+
     @Test
     public void testAdaptiveOrderedBuildWithReadModeHint() throws Exception {
         assertOnWorkers(4, (local, compiler, context) -> {
             local.execute("CREATE TABLE lhs AS (SELECT (x % 5)::INT k, x v, timestamp_sequence('2024-01-01', 1_000_000) ts FROM long_sequence(200)) TIMESTAMP(ts) PARTITION BY DAY", context);
             local.execute("CREATE TABLE rhs AS (SELECT (x % 5)::INT k, (x * 10)::LONG w, timestamp_sequence('2024-01-01', 2_000_000) ts FROM long_sequence(100)) TIMESTAMP(ts) PARTITION BY DAY", context);
-            final String sql = "SELECT /*+ read_mode(io) */ lhs.ts, lhs.k, lhs.v, rhs.w FROM lhs ASOF JOIN rhs ON (k)";
-            final String expected = runSql(compiler, context, QueryEngine.LEGACY, sql);
-            final String actual = runSql(compiler, context, QueryEngine.BATCH, sql);
-            TestUtils.assertEquals("adaptive ordered ASOF with read_mode(io)", expected, actual);
+            final StringSink expected = new StringSink();
+            expected.put("ts\tk\tv\tw\n");
+            for (int x = 1; x <= 200; x++) {
+                final long lhsTs = (x - 1L) * 1_000_000L;
+                final int k = x % 5;
+                long matchedW = Numbers.LONG_NULL;
+                for (int y = 100; y >= 1; y--) {
+                    if (y % 5 == k && (y - 1L) * 2_000_000L <= lhsTs) {
+                        matchedW = y * 10L;
+                        break;
+                    }
+                }
+                MicrosFormatUtils.appendDateTimeUSec(expected, DAY0_TS + lhsTs);
+                expected.put('\t').put(k).put('\t').put(x).put('\t').put(matchedW).put('\n');
+            }
+            final String ioSql = "SELECT /*+ read_mode(io) */ lhs.ts, lhs.k, lhs.v, rhs.w FROM lhs ASOF JOIN rhs ON (k)";
+            final String mmapSql = "SELECT /*+ read_mode(mmap) */ lhs.ts, lhs.k, lhs.v, rhs.w FROM lhs ASOF JOIN rhs ON (k)";
+            TestUtils.assertEquals("adaptive ordered ASOF with read_mode(io)", expected.toString(), runBatchSql(compiler, context, ioSql));
+            TestUtils.assertEquals("adaptive ordered ASOF with read_mode(mmap)", expected.toString(), runBatchSql(compiler, context, mmapSql));
         });
     }
 
@@ -85,7 +104,7 @@ public class BatchM2AuditFixesTest extends AbstractCairoTest {
                 binds.setTimestamp(0, 9999L * 365 * 86_400 * 1_000_000L);
                 final String bindSql = "SELECT lhs.ts, r.x FROM lhs ASOF JOIN (SELECT ts, k, CAST($1 AS TIMESTAMP_NS) x FROM rhs) r ON (k)";
                 try (SqlCompiler compiler = engine.getSqlCompiler()) {
-                    final String bindPlan = runSql(compiler, sqlExecutionContext, QueryEngine.BATCH, "EXPLAIN " + bindSql);
+                    final String bindPlan = runBatchSql(compiler, sqlExecutionContext, "EXPLAIN " + bindSql);
                     Assert.assertTrue("fallible bind cast must keep Projection instead of folding into BatchMatchedProjection:\n" + bindPlan,
                             bindPlan.contains("Projection"));
                 }
@@ -131,11 +150,35 @@ public class BatchM2AuditFixesTest extends AbstractCairoTest {
                         SELECT t1.a + t1.b AS d
                         FROM t1 JOIN t2 ON t1.k = t2.k
                     ) ORDER BY d2 LIMIT 20""";
-            for (String sql : new String[]{aggSql, projSql}) {
-                final String expected = runSql(compiler, context, QueryEngine.LEGACY, sql);
-                final String actual = runSql(compiler, context, QueryEngine.BATCH, sql);
-                TestUtils.assertEquals(sql, expected, actual);
-            }
+            final String expectedAgg = """
+                    s\tav
+                    196875.0000\t437.5000
+                    """;
+            final String expectedProj = """
+                    d2
+                    2.7500
+                    4.5000
+                    6.2500
+                    8.0000
+                    9.7500
+                    11.5000
+                    13.2500
+                    15.0000
+                    16.7500
+                    20.2500
+                    22.0000
+                    23.7500
+                    25.5000
+                    27.2500
+                    29.0000
+                    30.7500
+                    32.5000
+                    34.2500
+                    37.7500
+                    39.5000
+                    """;
+            TestUtils.assertEquals(aggSql, expectedAgg, runBatchSql(compiler, context, aggSql));
+            TestUtils.assertEquals(projSql, expectedProj, runBatchSql(compiler, context, projSql));
         });
     }
 
@@ -162,9 +205,15 @@ public class BatchM2AuditFixesTest extends AbstractCairoTest {
             }
             declinedSql.append(" ORDER BY ts LIMIT 15");
             final String qDeclined = declinedSql.toString();
+            final StringSink expectedDeclined = new StringSink();
+            expectedDeclined.put("ts\ts\tv\n");
+            expectedDeclined.put("2024-01-01T00:00:00.000000Z\tk1\t0\n");
+            for (int i = 1; i < 15; i++) {
+                expectedDeclined.put("2024-01-01T00:00:00.000000Z\tk1\t1\n");
+            }
             TestUtils.assertEquals("deep declined ordered UNION ALL",
-                    runSql(compiler, context, QueryEngine.LEGACY, qDeclined),
-                    runSql(compiler, context, QueryEngine.BATCH, qDeclined));
+                    expectedDeclined.toString(),
+                    runBatchSql(compiler, context, qDeclined));
 
             // 2. 40-branch left-nested ordered UNION ALL with shared SYMBOL dictionary and INT->LONG cast widening.
             final StringBuilder castSql = new StringBuilder();
@@ -174,9 +223,21 @@ public class BatchM2AuditFixesTest extends AbstractCairoTest {
             }
             castSql.append(" ORDER BY ts");
             final String qCast = castSql.toString();
+            final StringSink expectedCast = new StringSink();
+            expectedCast.put("ts\ts\ta\n");
+            for (int x = 1; x <= 20; x++) {
+                final long tsSym = DAY0_TS + (x - 1L) * 1_000_000L;
+                final String sym = "k" + (x % 5);
+                for (int copy = 0; copy < 39; copy++) {
+                    MicrosFormatUtils.appendDateTimeUSec(expectedCast, tsSym);
+                    expectedCast.put('\t').put(sym).put('\t').put(x).put('\n');
+                }
+                MicrosFormatUtils.appendDateTimeUSec(expectedCast, tsSym + 500_000L);
+                expectedCast.put('\t').put(sym).put('\t').put(x).put('\n');
+            }
             TestUtils.assertEquals("deep cast+symbol ordered UNION ALL",
-                    runSql(compiler, context, QueryEngine.LEGACY, qCast),
-                    runSql(compiler, context, QueryEngine.BATCH, qCast));
+                    expectedCast.toString(),
+                    runBatchSql(compiler, context, qCast));
         });
     }
 
@@ -192,8 +253,20 @@ public class BatchM2AuditFixesTest extends AbstractCairoTest {
                     UNION ALL
                     SELECT k, v FROM (SELECT k, v FROM base ORDER BY v ASC LIMIT 5)""";
             TestUtils.assertEquals("shared CTE under bounded and unbounded sort",
-                    runSql(compiler, context, QueryEngine.LEGACY, sql),
-                    runSql(compiler, context, QueryEngine.BATCH, sql));
+                    """
+                            k\tv
+                            0\t100
+                            9\t99
+                            8\t98
+                            7\t97
+                            6\t96
+                            1\t1
+                            2\t2
+                            3\t3
+                            4\t4
+                            5\t5
+                            """,
+                    runBatchSql(compiler, context, sql));
         });
     }
 
@@ -218,11 +291,11 @@ public class BatchM2AuditFixesTest extends AbstractCairoTest {
             };
             walCtx.with(context.getSecurityContext(), context.getBindVariableService(), context.getRandom(), -1, null);
             for (String sql : queries) {
-                final String plan = runSql(compiler, walCtx, QueryEngine.BATCH, "EXPLAIN " + sql);
+                final String plan = runBatchSql(compiler, walCtx, "EXPLAIN " + sql);
                 Assert.assertTrue("expected non-empty explain under -ea for: " + sql, plan.contains("QUERY PLAN"));
             }
             for (String sql : queries) {
-                final String plan = runSql(compiler, context, QueryEngine.BATCH, "EXPLAIN " + sql);
+                final String plan = runBatchSql(compiler, context, "EXPLAIN " + sql);
                 Assert.assertTrue("expected non-empty explain under -ea for: " + sql, plan.contains("QUERY PLAN"));
             }
         });
@@ -250,7 +323,7 @@ public class BatchM2AuditFixesTest extends AbstractCairoTest {
 
             // 1. No-op ORDER BY ts before GROUP BY: Partial Group By runs directly on the scan's 4 workers (zero Ordered Gather!).
             final String aggPlanSql = "SELECT k, sum(v) s FROM (SELECT ts, k, v FROM t ORDER BY ts) GROUP BY k";
-            final String aggPlan = runSql(compiler, context, QueryEngine.BATCH, "EXPLAIN " + aggPlanSql);
+            final String aggPlan = runBatchSql(compiler, context, "EXPLAIN " + aggPlanSql);
             Assert.assertFalse("unexpected Ordered Gather before GROUP BY:\n" + aggPlan, aggPlan.contains("Ordered Gather"));
             Assert.assertTrue("expected Partial Group By on 4 workers:\n" + aggPlan,
                     aggPlan.lines().anyMatch(line -> line.contains("Partial Group By") && line.endsWith(" 4 |")));
@@ -258,7 +331,7 @@ public class BatchM2AuditFixesTest extends AbstractCairoTest {
             // 2. No-op ORDER BY ts before SAMPLE BY: Sample By runs directly in the scan's segment (S1),
             //    with no extra Ordered Gather between Table Scan and Sample By (only S0 + S1, no S2).
             final String samplePlanSql = "SELECT ts, sum(v) s FROM (SELECT ts, k, v FROM t ORDER BY ts) SAMPLE BY 10m";
-            final String samplePlan = runSql(compiler, context, QueryEngine.BATCH, "EXPLAIN " + samplePlanSql);
+            final String samplePlan = runBatchSql(compiler, context, "EXPLAIN " + samplePlanSql);
             Assert.assertFalse("unexpected extra segment S2 between scan and Sample By:\n" + samplePlan,
                     samplePlan.contains("| S2 "));
             Assert.assertTrue("expected Sample By on 4 workers:\n" + samplePlan,
@@ -266,19 +339,38 @@ public class BatchM2AuditFixesTest extends AbstractCairoTest {
 
             // 3. No-op ORDER BY ts before DISTINCT: runs directly on the scan's 4 workers without an intermediate Ordered Gather.
             final String distinctPlanSql = "SELECT DISTINCT k FROM (SELECT ts, k, v FROM t ORDER BY ts)";
-            final String distinctPlan = runSql(compiler, context, QueryEngine.BATCH, "EXPLAIN " + distinctPlanSql);
+            final String distinctPlan = runBatchSql(compiler, context, "EXPLAIN " + distinctPlanSql);
             Assert.assertFalse("unexpected Ordered Gather before DISTINCT:\n" + distinctPlan, distinctPlan.contains("Ordered Gather"));
 
-            // Result parity against legacy (with outer ORDER BY for deterministic output comparison).
-            for (String sql : new String[]{
-                    "SELECT k, sum(v) s FROM (SELECT ts, k, v FROM t ORDER BY ts) GROUP BY k ORDER BY k",
-                    "SELECT ts, sum(v) s FROM (SELECT ts, k, v FROM t ORDER BY ts) SAMPLE BY 10m ORDER BY ts",
-                    "SELECT DISTINCT k FROM (SELECT ts, k, v FROM t ORDER BY ts) ORDER BY k",
-            }) {
-                TestUtils.assertEquals(sql,
-                        runSql(compiler, context, QueryEngine.LEGACY, sql),
-                        runSql(compiler, context, QueryEngine.BATCH, sql));
+            // Exact independently derived results (with outer ORDER BY for deterministic output comparison).
+            final long[] groupSums = new long[15];
+            final long[] bucketSums = new long[9];
+            for (int x = 1; x <= 5_000; x++) {
+                groupSums[x % 15] += x;
+                bucketSums[(x - 1) / 600] += x;
             }
+            final StringSink expectedGroup = new StringSink();
+            expectedGroup.put("k\ts\n");
+            for (int k = 0; k < 15; k++) {
+                expectedGroup.put(k).put('\t').put(groupSums[k]).put('\n');
+            }
+            final StringSink expectedSample = new StringSink();
+            expectedSample.put("ts\ts\n");
+            for (int b = 0; b < 9; b++) {
+                MicrosFormatUtils.appendDateTimeUSec(expectedSample, DAY0_TS + b * 600_000_000L);
+                expectedSample.put('\t').put(bucketSums[b]).put('\n');
+            }
+            final StringSink expectedDistinct = new StringSink();
+            expectedDistinct.put("k\n");
+            for (int k = 0; k < 15; k++) {
+                expectedDistinct.put(k).put('\n');
+            }
+            TestUtils.assertEquals("GROUP BY after no-op sort", expectedGroup.toString(),
+                    runBatchSql(compiler, context, "SELECT k, sum(v) s FROM (SELECT ts, k, v FROM t ORDER BY ts) GROUP BY k ORDER BY k"));
+            TestUtils.assertEquals("SAMPLE BY after no-op sort", expectedSample.toString(),
+                    runBatchSql(compiler, context, "SELECT ts, sum(v) s FROM (SELECT ts, k, v FROM t ORDER BY ts) SAMPLE BY 10m ORDER BY ts"));
+            TestUtils.assertEquals("DISTINCT after no-op sort", expectedDistinct.toString(),
+                    runBatchSql(compiler, context, "SELECT DISTINCT k FROM (SELECT ts, k, v FROM t ORDER BY ts) ORDER BY k"));
         });
     }
 
@@ -319,20 +411,33 @@ public class BatchM2AuditFixesTest extends AbstractCairoTest {
                     SELECT a + 1 AS x, x + 2 AS y
                     FROM (SELECT t.v AS a FROM t JOIN d ON t.k = d.k)
                     ORDER BY x LIMIT 20""";
-            final String plan = runSql(compiler, context, QueryEngine.BATCH, "EXPLAIN " + joinRefSql);
+            final String plan = runBatchSql(compiler, context, "EXPLAIN " + joinRefSql);
             Assert.assertTrue("expected referencing Projection above join on 4 workers:\n" + plan,
                     plan.lines().anyMatch(line -> line.contains("Projection") && line.endsWith(" 4 |")));
+            final StringSink expectedJoinRef = new StringSink();
+            expectedJoinRef.put("x\ty\n");
+            for (int v = 1, emitted = 0; emitted < 20; v++) {
+                if (v % 15 != 0) {
+                    expectedJoinRef.put(v + 1).put('\t').put(v + 3).put('\n');
+                    emitted++;
+                }
+            }
             TestUtils.assertEquals("referencing projection above join",
-                    runSql(compiler, context, QueryEngine.LEGACY, joinRefSql),
-                    runSql(compiler, context, QueryEngine.BATCH, joinRefSql));
+                    expectedJoinRef.toString(),
+                    runBatchSql(compiler, context, joinRefSql));
 
             final String unionRefSql = """
                     SELECT a + 1 AS x, x + 2 AS y
                     FROM (SELECT v AS a FROM t UNION ALL SELECT w AS a FROM d)
                     ORDER BY x LIMIT 20""";
+            final StringSink expectedUnionRef = new StringSink();
+            expectedUnionRef.put("x\ty\n");
+            for (int a : new int[]{1, 2, 3, 3, 4, 5, 6, 6, 7, 8, 9, 9, 10, 11, 12, 12, 13, 14, 15, 15}) {
+                expectedUnionRef.put(a + 1).put('\t').put(a + 3).put('\n');
+            }
             TestUtils.assertEquals("referencing projection above union",
-                    runSql(compiler, context, QueryEngine.LEGACY, unionRefSql),
-                    runSql(compiler, context, QueryEngine.BATCH, unionRefSql));
+                    expectedUnionRef.toString(),
+                    runBatchSql(compiler, context, unionRefSql));
         });
     }
 
@@ -360,9 +465,9 @@ public class BatchM2AuditFixesTest extends AbstractCairoTest {
         });
     }
 
-    private static String runSql(SqlCompiler compiler, SqlExecutionContext context, QueryEngine engineMode, String sql) throws SqlException {
+    private static String runBatchSql(SqlCompiler compiler, SqlExecutionContext context, String sql) throws SqlException {
         final QueryEngine prev = context.getQueryEngine();
-        context.setQueryEngine(engineMode);
+        context.setQueryEngine(QueryEngine.BATCH);
         final StringSink sink = new StringSink();
         try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory();
              RecordCursor cursor = factory.getCursor(context)) {

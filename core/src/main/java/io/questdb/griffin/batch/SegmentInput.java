@@ -367,7 +367,7 @@ public interface SegmentInput extends QuietCloseable {
      * Sizes the morsels of the open input for {@code driverCount} drivers before a driver claims one, and returns the most
      * rows that a driver claims at once: a batch, but for an input that serves any range of its rows, such as a scan, which
      * takes up to {@code morselRows} and cuts small tables finer so every driver stays balanced. The answer of an input that
-     * {@link #hasFixedMorsels} does not depend on {@code driverCount}.
+     * {@code hasFixedMorsels()} does not depend on {@code driverCount}.
      */
     default int sizeMorsels(int morselRows, int driverCount) {
         return BatchRuntime.BATCH_ROW_COUNT;

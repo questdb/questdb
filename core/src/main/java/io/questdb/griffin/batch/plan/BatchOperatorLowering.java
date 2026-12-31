@@ -506,6 +506,21 @@ public final class BatchOperatorLowering {
     }
 
     /**
+     * Whether any call of {@code window} executes a window kernel step (i.e. is not a constant call),
+     * matching {@link DriverRows#endWindow(WindowPlan, WindowSteps)} when {@link WindowSteps#getStepCount()} is 0.
+     */
+    private static boolean hasWindowSteps(WindowPlan window) {
+        final OutputSchema input = window.getChild().getOutput();
+        final int timestampType = input.getTimestampIndex() < 0 ? ColumnType.UNDEFINED : input.getColumnType(input.getTimestampIndex());
+        for (int i = 0, n = window.getSpecs().size(); i < n; i++) {
+            if (!BatchWindowCompiler.isConstantCall(window.getFunctions().getQuick(i), window.getSpecs().getQuick(i), timestampType)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
      * Whether the window passes its rows on as they come: they come in the order of each of its calls, and each computes a
      * row's result from the rows before it, see {@link BatchWindowCompiler#isStreamable}. A stream keeps no text to tell
      * the peers of the next row.
@@ -516,8 +531,11 @@ public final class BatchOperatorLowering {
         for (int i = 0, n = window.getSpecs().size(); i < n; i++) {
             final WindowSpec spec = window.getSpecs().getQuick(i);
             final FunctionExpression call = window.getFunctions().getQuick(i);
-            if (BatchWindowCompiler.isEmptyFrame(call, spec, timestampType)) {
+            if (BatchWindowCompiler.isConstantCall(call, spec, timestampType)) {
                 continue;
+            }
+            if (BatchWindowCompiler.isEmptyFrame(call, spec, timestampType)) {
+                return false;
             }
             if (spec.getOrderByColumnIds().size() > 0 && !spec.isOrderDelivered()
                     || (call.getFunctionFlags() & BoundExpression.MULTI_PASS) != 0
@@ -651,6 +669,9 @@ public final class BatchOperatorLowering {
      * unless that is null.
      */
     void explain(LogicalPlan plan, @Nullable StageChoice choice, PhysicalNode<?> owner) {
+        if (plan instanceof WindowPlan window && !hasWindowSteps(window)) {
+            return;
+        }
         if (plan instanceof FillPlan fill && BatchAggregatePlanner.sortsBuckets(fill)) {
             final OutputSchema input = fill.getChild().getOutput();
             generator.sink.clear();

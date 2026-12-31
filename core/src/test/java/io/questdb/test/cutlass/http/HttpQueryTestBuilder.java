@@ -71,8 +71,6 @@ import io.questdb.std.datetime.NanosecondClock;
 import io.questdb.std.datetime.millitime.MillisecondClock;
 import io.questdb.std.datetime.nanotime.NanosecondClockImpl;
 import io.questdb.test.cairo.DefaultTestCairoConfiguration;
-import io.questdb.test.cairo.TestExecutionConfig;
-import io.questdb.test.cairo.TestExecutionMode;
 import io.questdb.test.mp.TestWorkerPool;
 import io.questdb.test.std.TestFilesFacadeImpl;
 import org.jetbrains.annotations.NotNull;
@@ -457,7 +455,7 @@ public class HttpQueryTestBuilder {
         void run(CairoEngine engine, SqlExecutionContext sqlExecutionContext) throws Exception;
     }
 
-    private final class HttpBuilderCairoConfiguration extends DefaultTestCairoConfiguration implements TestExecutionConfig {
+    private final class HttpBuilderCairoConfiguration extends DefaultTestCairoConfiguration {
         private final AtomicLong copyIdGenerator = new AtomicLong(0);
 
         private HttpBuilderCairoConfiguration(CharSequence dbRoot) {
@@ -537,27 +535,8 @@ public class HttpQueryTestBuilder {
         }
 
         @Override
-        public boolean isBatchReadModePinned() {
-            return batchReadMode != null;
-        }
-
-        @Override
-        public boolean isQueryEnginePinned() {
-            return queryEngine != null;
-        }
-
-        @Override
         public boolean mangleTableDirNames() {
             return false;
-        }
-
-        @Override
-        public ScanReadMode resolveBatchReadMode() {
-            if (batchReadMode != null) {
-                TestExecutionMode.recordActiveReadMode(batchReadMode);
-                return batchReadMode;
-            }
-            return super.resolveBatchReadMode();
         }
     }
 

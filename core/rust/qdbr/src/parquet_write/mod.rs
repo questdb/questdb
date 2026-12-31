@@ -11,7 +11,6 @@ pub(crate) mod file;
 pub use file::{
     compression_from_i64, version_from_i32, writer_compression_from_i64, ChunkedWriter,
     ParquetWriter, WriteOptions, WriterCompression, AUTO_ZSTD_MIN_CHUNK_BYTES,
-    DEFAULT_ROW_GROUP_SIZE,
 };
 #[cfg(feature = "jni-exports")]
 pub(crate) mod frames;
@@ -19,7 +18,8 @@ pub(crate) mod frames;
 mod jni;
 pub mod schema;
 pub mod simd;
-pub(crate) mod spill;
+pub(crate) mod sizing;
+pub use sizing::{DEFAULT_ROW_GROUP_MAX_BYTES, DEFAULT_ROW_GROUP_SIZE};
 #[cfg(feature = "jni-exports")]
 pub(crate) mod update;
 mod util;

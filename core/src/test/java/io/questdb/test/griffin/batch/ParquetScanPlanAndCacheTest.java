@@ -26,7 +26,6 @@ package io.questdb.test.griffin.batch;
 
 import io.questdb.Metrics;
 import io.questdb.PropertyKey;
-import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.CursorPrinter;
 import io.questdb.cairo.ImplicitCastException;
@@ -48,9 +47,9 @@ import io.questdb.griffin.plan.logical.ScanPlan;
 import io.questdb.mp.WorkerPoolMode;
 import io.questdb.std.Files;
 import io.questdb.std.LongList;
-import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.Os;
+import io.questdb.std.datetime.microtime.MicrosFormatUtils;
 import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.mp.TestWorkerPool;
@@ -60,6 +59,7 @@ import org.junit.After;
 import org.junit.Assert;
 import org.junit.Test;
 
+import java.util.TreeMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
@@ -147,11 +147,19 @@ public class ParquetScanPlanAndCacheTest extends AbstractBatchEngineTest {
             final String runtimeExplain = explainBatch(compiler, ctx, runtimeParamSql);
             TestUtils.assertContains(runtimeExplain, "EventTime");
 
-            // 2. Across mmap, io, and direct_io: exact Legacy vs Batch parity and verified READ_BYTES drop.
+            // 2. Across mmap, io, and direct_io: exact expected results and verified READ_BYTES drop.
+            final String expectedStaticNoTs = "sum\tcount\n3528098000\t28000\n";
+            final String expectedStaticWithTs = "sum\tcount\tmax\n3528098000\t28000\t2024-01-08T22:13:00.000000Z\n";
+            final String expectedBoundaryNoTs = "sum\tcount\n3410232623\t26959\n";
+            final String expectedZeroColCount = "count\n26959\n";
+            final String expectedMonotonic = "sum\tcount\n10647630\t180\n";
+            final String expectedRuntime1 = "sum\tcount\n840154007\t12001\n";
+            final String expectedRuntime2 = "sum\tcount\n2659744507\t14041\n";
+
             for (String mode : READ_MODES) {
                 setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, mode);
-                final PlanAnalysis noTsMetrics = assertMatchesLegacyWithMetrics(compiler, ctx, staticNoTs);
-                final PlanAnalysis withTsMetrics = assertMatchesLegacyWithMetrics(compiler, ctx, staticWithTs);
+                final PlanAnalysis noTsMetrics = assertBatchResultWithMetrics(compiler, ctx, staticNoTs, expectedStaticNoTs);
+                final PlanAnalysis withTsMetrics = assertBatchResultWithMetrics(compiler, ctx, staticWithTs, expectedStaticWithTs);
                 if (!"mmap".equals(mode)) {
                     final long noTsBytes = noTsMetrics.getMetric(PlanAnalysis.Metric.READ_BYTES);
                     final long withTsBytes = withTsMetrics.getMetric(PlanAnalysis.Metric.READ_BYTES);
@@ -166,21 +174,20 @@ public class ParquetScanPlanAndCacheTest extends AbstractBatchEngineTest {
                 }
 
                 // Boundary-row partial-partition & partial-RG intervals and 0-column count().
-                assertMatchesLegacyWithMetrics(compiler, ctx, boundaryNoTs);
-                assertMatchesLegacyWithMetrics(compiler, ctx, zeroColCount);
-                assertMatchesLegacyWithMetrics(compiler, ctx, monotonicSql);
+                assertBatchResultWithMetrics(compiler, ctx, boundaryNoTs, expectedBoundaryNoTs);
+                assertBatchResultWithMetrics(compiler, ctx, zeroColCount, expectedZeroColCount);
+                assertBatchResultWithMetrics(compiler, ctx, monotonicSql, expectedMonotonic);
 
                 // Runtime bind variables re-executed twice on the SAME compiled factory with DIFFERENT intervals!
                 ctx.getBindVariableService().clear();
                 ctx.getBindVariableService().setTimestamp(0, 1_704_153_600_000_000L); // 2024-01-02
                 ctx.getBindVariableService().setTimestamp(1, 1_704_412_800_000_000L); // 2024-01-05
-                final StringSink legacyRange1 = printWithEngine(compiler, ctx, runtimeParamSql, QueryEngine.LEGACY);
                 final QueryEngine prev = ctx.getQueryEngine();
                 ctx.setQueryEngine(QueryEngine.BATCH);
                 try (RecordCursorFactory factory = compiler.compile(runtimeParamSql, ctx).getRecordCursorFactory()) {
                     final StringSink batchRange1 = new StringSink();
                     printCursor(factory, ctx, batchRange1);
-                    TestUtils.assertEquals("runtime range 1 (" + mode + ")", legacyRange1, batchRange1);
+                    TestUtils.assertEquals("runtime range 1 (" + mode + ")", expectedRuntime1, batchRange1);
 
                     // Second execution with shifted bind range on the same compiled factory
                     ctx.getBindVariableService().clear();
@@ -188,51 +195,60 @@ public class ParquetScanPlanAndCacheTest extends AbstractBatchEngineTest {
                     ctx.getBindVariableService().setTimestamp(1, 1_704_800_000_000_000L);
                     final StringSink batchRange2 = new StringSink();
                     printCursor(factory, ctx, batchRange2);
-                    ctx.setQueryEngine(QueryEngine.LEGACY);
-                    final StringSink legacyRange2 = printWithEngine(compiler, ctx, runtimeParamSql, QueryEngine.LEGACY);
-                    TestUtils.assertEquals("runtime range 2 (" + mode + ")", legacyRange2, batchRange2);
+                    TestUtils.assertEquals("runtime range 2 (" + mode + ")", expectedRuntime2, batchRange2);
                 } finally {
                     ctx.setQueryEngine(prev);
                 }
             }
 
-            // 3. Preservation matrix: every SQL context that still needs EventTime MUST keep it and match Legacy.
-            final String[] preservedQueries = {
-                    "SELECT EventTime, UserID FROM hits_ts WHERE EventTime >= '2024-01-02T01:00:00' AND EventTime <= '2024-01-02T02:00:00' ORDER BY EventTime LIMIT 20",
-                    "SELECT UserID FROM hits_ts WHERE EventTime >= '2024-01-02' AND EventTime < '2024-01-05' ORDER BY EventTime DESC LIMIT 20",
-                    "SELECT EventTime, count(), sum(UserID) FROM hits_ts WHERE EventTime >= '2024-01-02' AND EventTime < '2024-01-06' SAMPLE BY 6h",
-                    "SELECT CounterID, UserID FROM hits_ts WHERE EventTime >= '2024-01-02' AND EventTime < '2024-01-06' LATEST ON EventTime PARTITION BY CounterID ORDER BY CounterID",
-                    "SELECT count(), sum(h.UserID), sum(q.Price) FROM (SELECT * FROM hits_ts WHERE EventTime >= '2024-01-02' AND EventTime < '2024-01-05') h ASOF JOIN quotes_ts q ON (CounterID)",
-                    "SELECT count(), sum(h.UserID), sum(q.Price) FROM (SELECT * FROM hits_ts WHERE EventTime >= '2024-01-02' AND EventTime < '2024-01-05') h LT JOIN quotes_ts q ON (CounterID)",
-                    "SELECT count() FROM (SELECT * FROM hits_ts WHERE EventTime >= '2024-01-02' AND EventTime < '2024-01-03') h SPLICE JOIN (SELECT * FROM quotes_ts WHERE EventTime >= '2024-01-02' AND EventTime < '2024-01-03') q ON (CounterID)",
-                    "SELECT count(), sum(s) FROM (SELECT h.UserID, sum(q.Price) s FROM (SELECT * FROM hits_ts WHERE EventTime >= '2024-01-02' AND EventTime < '2024-01-03') h WINDOW JOIN quotes_ts q ON h.CounterID = q.CounterID RANGE BETWEEN 1 MINUTE PRECEDING AND CURRENT ROW)",
+            // 3. Preservation matrix: every SQL context that still needs EventTime MUST keep it and match expected output.
+            final String[][] preservedCases = {
+                    {"SELECT EventTime, UserID FROM hits_ts WHERE EventTime >= '2024-01-02T01:00:00' AND EventTime <= '2024-01-02T02:00:00' ORDER BY EventTime LIMIT 20",
+                            expectedHitsTsRangeAsc20()},
+                    {"SELECT UserID FROM hits_ts WHERE EventTime >= '2024-01-02' AND EventTime < '2024-01-05' ORDER BY EventTime DESC LIMIT 20",
+                            expectedHitsTsUserIdDesc20()},
+                    {"SELECT EventTime, count(), sum(UserID) FROM hits_ts WHERE EventTime >= '2024-01-02' AND EventTime < '2024-01-06' SAMPLE BY 6h",
+                            expectedHitsTsSampleBy6h()},
+                    {"SELECT CounterID, UserID FROM hits_ts WHERE EventTime >= '2024-01-02' AND EventTime < '2024-01-06' LATEST ON EventTime PARTITION BY CounterID ORDER BY CounterID",
+                            expectedHitsTsLatestOn()},
+                    {"SELECT count(), sum(h.UserID), sum(q.Price) FROM (SELECT * FROM hits_ts WHERE EventTime >= '2024-01-02' AND EventTime < '2024-01-05') h ASOF JOIN quotes_ts q ON (CounterID)",
+                            "count\tsum\tsum1\n12000\t840042000\t1.7568E7\n"},
+                    {"SELECT count(), sum(h.UserID), sum(q.Price) FROM (SELECT * FROM hits_ts WHERE EventTime >= '2024-01-02' AND EventTime < '2024-01-05') h LT JOIN quotes_ts q ON (CounterID)",
+                            "count\tsum\tsum1\n12000\t840042000\t1.75662E7\n"},
+                    {"SELECT count() FROM (SELECT * FROM hits_ts WHERE EventTime >= '2024-01-02' AND EventTime < '2024-01-03') h SPLICE JOIN (SELECT * FROM quotes_ts WHERE EventTime >= '2024-01-02' AND EventTime < '2024-01-03') q ON (CounterID)",
+                            "count\n4392\n"},
+                    {"SELECT count(), sum(s) FROM (SELECT h.UserID, sum(q.Price) s FROM (SELECT * FROM hits_ts WHERE EventTime >= '2024-01-02' AND EventTime < '2024-01-03') h WINDOW JOIN quotes_ts q ON h.CounterID = q.CounterID RANGE BETWEEN 1 MINUTE PRECEDING AND CURRENT ROW)",
+                            "count\tsum\n4000\t3475332.0\n"},
                     // Joined master where right-hand b.EventTime is dead and pruned after interval absorption;
                     // exercises JoinPlan and WindowJoinStep masterScope/scope propagation.
-                    "SELECT count(), sum(s) FROM (SELECT m.CounterID, sum(q.Price) s FROM (SELECT * FROM hits_ts a JOIN hits_ts b ON a.CounterID = b.CounterID WHERE a.EventTime >= '2024-01-02T00:00:00' AND a.EventTime < '2024-01-02T00:03:00' AND b.EventTime >= '2024-01-02T00:00:00' AND b.EventTime < '2024-01-02T00:03:00') m WINDOW JOIN quotes_ts q ON m.CounterID = q.CounterID RANGE BETWEEN 1 MINUTE PRECEDING AND CURRENT ROW)",
+                    {"SELECT count(), sum(s) FROM (SELECT m.CounterID, sum(q.Price) s FROM (SELECT * FROM hits_ts a JOIN hits_ts b ON a.CounterID = b.CounterID WHERE a.EventTime >= '2024-01-02T00:00:00' AND a.EventTime < '2024-01-02T00:03:00' AND b.EventTime >= '2024-01-02T00:00:00' AND b.EventTime < '2024-01-02T00:03:00') m WINDOW JOIN quotes_ts q ON m.CounterID = q.CounterID RANGE BETWEEN 1 MINUTE PRECEDING AND CURRENT ROW)",
+                            "count\tsum\n9\t5394.0\n"},
                     // Aggregated and non-aggregated HORIZON JOIN over interval-filtered Parquet master & slave tables.
-                    "SELECT h.offset, count(), sum(q.Price) FROM (SELECT * FROM hits_ts WHERE EventTime >= '2024-01-02T00:00:00' AND EventTime < '2024-01-02T00:03:00') m HORIZON JOIN (SELECT * FROM quotes_ts WHERE EventTime >= '2024-01-02T00:00:00' AND EventTime < '2024-01-02T00:10:00') q ON (CounterID) LIST (0s, 30s) AS h ORDER BY h.offset",
-                    "SELECT m.EventTime, m.CounterID, m.UserID, h.offset, q.Price FROM (SELECT * FROM hits_ts WHERE EventTime >= '2024-01-02T00:00:00' AND EventTime < '2024-01-02T00:03:00') m HORIZON JOIN (SELECT * FROM quotes_ts WHERE EventTime >= '2024-01-02T00:00:00' AND EventTime < '2024-01-02T00:10:00') q ON (CounterID) LIST (0s, 30s) AS h ORDER BY m.EventTime, m.CounterID, m.UserID, h.offset LIMIT 50",
-                    "SELECT CounterID FROM hits_ts WHERE EventTime >= '2024-01-02' AND EventTime < '2024-01-03' UNION SELECT CounterID FROM hits_ts WHERE EventTime >= '2024-01-04' AND EventTime < '2024-01-05' ORDER BY CounterID",
-                    "SELECT DISTINCT CounterID FROM hits_ts WHERE EventTime >= '2024-01-02' AND EventTime < '2024-01-05' ORDER BY CounterID",
-                    "WITH cte AS (SELECT CounterID, UserID FROM hits_ts WHERE EventTime >= '2024-01-02T00:00:00' AND EventTime < '2024-01-02T00:10:00') SELECT count() FROM cte a JOIN cte b ON a.CounterID = b.CounterID",
-                    "SELECT count(), sum(UserID) FROM hits_ts WHERE EventTime >= '2024-01-02' AND EventTime < '2024-01-08' AND extract(hour from EventTime) = 5"
+                    {"SELECT h.offset, count(), sum(q.Price) FROM (SELECT * FROM hits_ts WHERE EventTime >= '2024-01-02T00:00:00' AND EventTime < '2024-01-02T00:03:00') m HORIZON JOIN (SELECT * FROM quotes_ts WHERE EventTime >= '2024-01-02T00:00:00' AND EventTime < '2024-01-02T00:10:00') q ON (CounterID) LIST (0s, 30s) AS h ORDER BY h.offset",
+                            "offset\tcount\tsum\n0\t9\t601.5\n30000000\t9\t601.5\n"},
+                    {"SELECT m.EventTime, m.CounterID, m.UserID, h.offset, q.Price FROM (SELECT * FROM hits_ts WHERE EventTime >= '2024-01-02T00:00:00' AND EventTime < '2024-01-02T00:03:00') m HORIZON JOIN (SELECT * FROM quotes_ts WHERE EventTime >= '2024-01-02T00:00:00' AND EventTime < '2024-01-02T00:10:00') q ON (CounterID) LIST (0s, 30s) AS h ORDER BY m.EventTime, m.CounterID, m.UserID, h.offset LIMIT 50",
+                            expectedHorizonRows()},
+                    {"SELECT CounterID FROM hits_ts WHERE EventTime >= '2024-01-02' AND EventTime < '2024-01-03' UNION SELECT CounterID FROM hits_ts WHERE EventTime >= '2024-01-04' AND EventTime < '2024-01-05' ORDER BY CounterID",
+                            expectedCounterIds0To49()},
+                    {"SELECT DISTINCT CounterID FROM hits_ts WHERE EventTime >= '2024-01-02' AND EventTime < '2024-01-05' ORDER BY CounterID",
+                            expectedCounterIds0To49()},
+                    {"WITH cte AS (SELECT CounterID, UserID FROM hits_ts WHERE EventTime >= '2024-01-02T00:00:00' AND EventTime < '2024-01-02T00:10:00') SELECT count() FROM cte a JOIN cte b ON a.CounterID = b.CounterID",
+                            "count\n30\n"},
+                    {"SELECT count(), sum(UserID) FROM hits_ts WHERE EventTime >= '2024-01-02' AND EventTime < '2024-01-08' AND extract(hour from EventTime) = 5",
+                            "count\tsum\n1080\t113328180\n"}
             };
-            // Correlated EXISTS referencing outer h.EventTime (BATCH-only feature) compared against equivalent semi-join reference.
+            // Correlated EXISTS referencing outer h.EventTime (BATCH-only feature).
             final String correlatedExistsSql =
                     "SELECT count() FROM hits_ts h WHERE h.EventTime >= '2024-01-02T00:00:00' AND h.EventTime < '2024-01-02T00:05:00'"
                             + " AND EXISTS (SELECT 1 FROM quotes_ts q WHERE q.CounterID = h.CounterID AND q.EventTime = h.EventTime)";
-            final String correlatedRefSql =
-                    "SELECT count() FROM hits_ts h JOIN (SELECT DISTINCT CounterID, EventTime FROM quotes_ts) q"
-                            + " ON h.CounterID = q.CounterID AND h.EventTime = q.EventTime"
-                            + " WHERE h.EventTime >= '2024-01-02T00:00:00' AND h.EventTime < '2024-01-02T00:05:00'";
-            final StringSink expectedCorrelated = printWithEngine(compiler, ctx, correlatedRefSql, QueryEngine.LEGACY);
+            final String expectedCorrelated = "count\n1\n";
             for (String mode : new String[]{"mmap", "io"}) {
                 setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, mode);
-                for (String sql : preservedQueries) {
-                    assertMatchesLegacyWithMetrics(compiler, ctx, sql);
+                for (String[] pc : preservedCases) {
+                    assertBatchResultWithMetrics(compiler, ctx, pc[0], pc[1]);
                 }
                 TestUtils.assertEquals("correlated EXISTS (" + mode + ")", expectedCorrelated,
-                        printWithEngine(compiler, ctx, correlatedExistsSql, QueryEngine.BATCH));
+                        printBatch(compiler, ctx, correlatedExistsSql));
             }
         });
     }
@@ -324,20 +340,29 @@ public class ParquetScanPlanAndCacheTest extends AbstractBatchEngineTest {
                 spMeta.clear();
             }
 
-            // 2. End-to-end execution across mmap, io, direct_io: verify both parity and decode-window count!
+            // 2. End-to-end execution across mmap, io, direct_io: verify both expected results and decode-window count!
             final String fullMpSql = "SELECT count(), sum(x) FROM mp_pq WHERE k < 50";
             final String wideIntervalSql = "SELECT count(), sum(x) FROM mp_pq WHERE ts >= '2024-01-01' AND ts < '2024-01-11' AND k < 50";
             final String narrowIntervalSql = "SELECT count(), sum(x) FROM mp_pq WHERE ts >= '2024-01-03' AND ts < '2024-01-04' AND k < 50";
             final String bwdSql = "SELECT x, v FROM mp_pq WHERE ts >= '2024-01-01' AND ts < '2024-01-10' ORDER BY ts DESC LIMIT 25";
             final String singleRgSql = "SELECT count(), sum(x) FROM sp_pq WHERE k < 50";
 
+            final String expectedFullMp = "count\tsum\n20000\t399530000\n";
+            final String expectedNarrow = "count\tsum\n2000\t19953000\n";
+            final String expectedSingleRg = "count\tsum\n4000\t15906000\n";
+            final StringSink expectedBwd = new StringSink();
+            expectedBwd.put("x\tv\n");
+            for (int x = 36_000; x > 36_000 - 25; x--) {
+                expectedBwd.put(x).put("\tpayload_").put(x).put('\n');
+            }
+
             for (String mode : READ_MODES) {
                 setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, mode);
-                final PlanAnalysis fullMetrics = assertMatchesLegacyWithMetrics(compiler, ctx, fullMpSql);
-                final PlanAnalysis wideMetrics = assertMatchesLegacyWithMetrics(compiler, ctx, wideIntervalSql);
-                assertMatchesLegacyWithMetrics(compiler, ctx, narrowIntervalSql);
-                assertMatchesLegacyWithMetrics(compiler, ctx, bwdSql);
-                final PlanAnalysis singleMetrics = assertMatchesLegacyWithMetrics(compiler, ctx, singleRgSql);
+                final PlanAnalysis fullMetrics = assertBatchResultWithMetrics(compiler, ctx, fullMpSql, expectedFullMp);
+                final PlanAnalysis wideMetrics = assertBatchResultWithMetrics(compiler, ctx, wideIntervalSql, expectedFullMp);
+                assertBatchResultWithMetrics(compiler, ctx, narrowIntervalSql, expectedNarrow);
+                assertBatchResultWithMetrics(compiler, ctx, bwdSql, expectedBwd);
+                final PlanAnalysis singleMetrics = assertBatchResultWithMetrics(compiler, ctx, singleRgSql, expectedSingleRg);
 
                 if (!"mmap".equals(mode)) {
                     final long fullMorsels = fullMetrics.getMetric(PlanAnalysis.Metric.MORSELS);
@@ -358,13 +383,13 @@ public class ParquetScanPlanAndCacheTest extends AbstractBatchEngineTest {
                 }
             }
 
-            // 3. Mixed native + Parquet partitions match Legacy identically.
+            // 3. Mixed native + Parquet partitions return exact expected results identically.
             e.execute("ALTER TABLE mp_pq CONVERT PARTITION TO NATIVE LIST '2024-01-02', '2024-01-05'", ctx);
             for (String mode : READ_MODES) {
                 setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, mode);
-                assertMatchesLegacyWithMetrics(compiler, ctx, fullMpSql);
-                assertMatchesLegacyWithMetrics(compiler, ctx, wideIntervalSql);
-                assertMatchesLegacyWithMetrics(compiler, ctx, bwdSql);
+                assertBatchResultWithMetrics(compiler, ctx, fullMpSql, expectedFullMp);
+                assertBatchResultWithMetrics(compiler, ctx, wideIntervalSql, expectedFullMp);
+                assertBatchResultWithMetrics(compiler, ctx, bwdSql, expectedBwd);
             }
         });
     }
@@ -427,10 +452,38 @@ public class ParquetScanPlanAndCacheTest extends AbstractBatchEngineTest {
             e.execute("ALTER TABLE pq_fallible CONVERT PARTITION TO PARQUET LIST '2024-01-01'", ctx);
             e.execute("ALTER TABLE pq_fallible DROP PARTITION LIST '2024-01-02'", ctx);
 
+            final String expectedCase1 = "count\tsum\n16\t19200\n";
+            final String expectedCase3 = "count\tsum\n16\t19200\n";
+            final String expectedCase4 = "count\tsum\n1\t1234\n";
+            final String expectedStage1Count = "count\n16\n";
+            final String expectedTopK10 = expectedPqHitsTopK10();
+            final String expectedZeroSurv = "count\tsum\n0\tnull\n";
+
             final String[] sources = {"pq_hits", "read_parquet('" + pqFile + "', true)"};
             for (String mode : READ_MODES) {
                 setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, mode);
                 for (String src : sources) {
+                    // writeCompressedParquet exports partition 0 (8_000 rows); pq_hits table holds all 3 partitions (24_000 rows).
+                    final int maxX = src.startsWith("read_parquet") ? 8_000 : 24_000;
+                    long case2Count = 0;
+                    long case2Sum = 0;
+                    long allSurvCount = 0;
+                    long allSurvSum = 0;
+                    for (long x = 1; x <= maxX; x++) {
+                        final boolean urlIsNull = (x % 25 == 0);
+                        if (!urlIsNull) {
+                            allSurvCount++;
+                            allSurvSum += x;
+                        }
+                        final boolean urlIsGoogle = !urlIsNull && x <= 2_400 && x % 40 == 0 && x % 3 == 0 && x % 25 != 1;
+                        final boolean spIsNews = x % 20 != 0 && x % 20 != 1 && x % 17 == 0;
+                        if (spIsNews && !urlIsGoogle) {
+                            case2Count++;
+                            case2Sum += x;
+                        }
+                    }
+                    final String expectedCase2 = "count\tsum\n" + case2Count + '\t' + case2Sum + '\n';
+                    final String expectedAllSurv = "count\tsum\n" + allSurvCount + '\t' + allSurvSum + '\n';
                     // Case 1: fixed-width ahead of wide VARCHAR LIKE (both written orders!)
                     final String case1Fwd = "SELECT count(), sum(UserID) FROM " + src + " WHERE CounterID = 62 AND URL LIKE '%google%'";
                     final String case1Rev = "SELECT count(), sum(UserID) FROM " + src + " WHERE URL LIKE '%google%' AND CounterID = 62";
@@ -453,16 +506,18 @@ public class ParquetScanPlanAndCacheTest extends AbstractBatchEngineTest {
                     // Clear FD/meta cache symmetrically before each arm so neither arm pays asymmetric cold page-index IO.
                     e.getIoFdCache().clear();
                     setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_LATE_MATERIALIZATION_ENABLED, "true");
-                    final PlanAnalysis splitOn = assertMatchesLegacyWithMetrics(compiler, ctx, case1Fwd);
-                    assertMatchesLegacyWithMetrics(compiler, ctx, case1Rev);
+                    final PlanAnalysis splitOn = assertBatchResultWithMetrics(compiler, ctx, case1Fwd, expectedCase1);
+                    assertBatchResultWithMetrics(compiler, ctx, case1Rev, expectedCase1);
 
                     e.getIoFdCache().clear();
                     setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_LATE_MATERIALIZATION_ENABLED, "false");
-                    final PlanAnalysis splitOff = assertMatchesLegacyWithMetrics(compiler, ctx, case1Fwd);
+                    final PlanAnalysis splitOff = assertBatchResultWithMetrics(compiler, ctx, case1Fwd, expectedCase1);
                     setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_LATE_MATERIALIZATION_ENABLED, "true");
 
-                    final long onPages = splitOn.getMetric(PlanAnalysis.Metric.DECOMPRESSED_PAGES);
-                    final long offPages = splitOff.getMetric(PlanAnalysis.Metric.DECOMPRESSED_PAGES);
+                    final long onPages = splitOn.getMetric(PlanAnalysis.Metric.DECOMPRESSED_PAGES)
+                            + splitOn.getMetric(PlanAnalysis.Metric.DICTIONARY_PAGES);
+                    final long offPages = splitOff.getMetric(PlanAnalysis.Metric.DECOMPRESSED_PAGES)
+                            + splitOff.getMetric(PlanAnalysis.Metric.DICTIONARY_PAGES);
                     final long onBytes = splitOn.getMetric(PlanAnalysis.Metric.READ_BYTES);
                     final long offBytes = splitOff.getMetric(PlanAnalysis.Metric.READ_BYTES);
                     LOG.info().$("METRIC #4 late filter split [mode=").$(mode)
@@ -483,47 +538,55 @@ public class ParquetScanPlanAndCacheTest extends AbstractBatchEngineTest {
                     }
 
                     // Case 2: positive varlen ahead of negated NOT LIKE
-                    assertMatchesLegacyWithMetrics(compiler, ctx,
-                            "SELECT count(), sum(UserID) FROM " + src + " WHERE SearchPhrase LIKE '%news%' AND URL NOT LIKE '%google%'");
+                    assertBatchResultWithMetrics(compiler, ctx,
+                            "SELECT count(), sum(UserID) FROM " + src + " WHERE SearchPhrase LIKE '%news%' AND URL NOT LIKE '%google%'",
+                            expectedCase2);
 
                     // Case 3: aux-only SearchPhrase <> '' ahead of URL LIKE
-                    assertMatchesLegacyWithMetrics(compiler, ctx,
-                            "SELECT count(), sum(UserID) FROM " + src + " WHERE SearchPhrase <> '' AND URL LIKE '%google%'");
+                    assertBatchResultWithMetrics(compiler, ctx,
+                            "SELECT count(), sum(UserID) FROM " + src + " WHERE SearchPhrase <> '' AND URL LIKE '%google%'",
+                            expectedCase3);
 
                     // Case 4: wide fixed eq ahead of narrow Flag & range
-                    assertMatchesLegacyWithMetrics(compiler, ctx,
-                            "SELECT count(), sum(UserID) FROM " + src + " WHERE UserID = 1234 AND Flag = 2 AND CounterID > 10");
+                    assertBatchResultWithMetrics(compiler, ctx,
+                            "SELECT count(), sum(UserID) FROM " + src + " WHERE UserID = 1234 AND Flag = 2 AND CounterID > 10",
+                            expectedCase4);
 
                     // Dictionary filter + Stage-1 count() (Stage 1 column URL must stay in consumedColumns!)
-                    assertMatchesLegacyWithMetrics(compiler, ctx,
-                            "SELECT count() FROM " + src + " WHERE CounterID = 62 AND URL LIKE '%google%'");
+                    assertBatchResultWithMetrics(compiler, ctx,
+                            "SELECT count() FROM " + src + " WHERE CounterID = 62 AND URL LIKE '%google%'",
+                            expectedStage1Count);
 
                     // Coexistence with Top-K earlyColumns
-                    assertMatchesLegacyWithMetrics(compiler, ctx,
+                    assertBatchResultWithMetrics(compiler, ctx,
                             "SELECT CounterID, UserID, URL, EventTime FROM " + src
-                                    + " WHERE CounterID = 62 AND URL LIKE '%google%' ORDER BY EventTime LIMIT 10");
+                                    + " WHERE CounterID = 62 AND URL LIKE '%google%' ORDER BY EventTime LIMIT 10",
+                            expectedTopK10);
 
                     // 0-row survival, 100%-row survival, and all-NULL VARCHAR column
-                    assertMatchesLegacyWithMetrics(compiler, ctx,
-                            "SELECT count(), sum(UserID) FROM " + src + " WHERE CounterID = 999_999 AND URL LIKE '%google%'");
-                    assertMatchesLegacyWithMetrics(compiler, ctx,
-                            "SELECT count(), sum(UserID) FROM " + src + " WHERE CounterID >= 0 AND URL IS NOT NULL");
-                    assertMatchesLegacyWithMetrics(compiler, ctx,
-                            "SELECT count() FROM " + src + " WHERE CounterID = 62 AND AllNullStr LIKE '%abc%'");
+                    assertBatchResultWithMetrics(compiler, ctx,
+                            "SELECT count(), sum(UserID) FROM " + src + " WHERE CounterID = 999_999 AND URL LIKE '%google%'",
+                            expectedZeroSurv);
+                    assertBatchResultWithMetrics(compiler, ctx,
+                            "SELECT count(), sum(UserID) FROM " + src + " WHERE CounterID >= 0 AND URL IS NOT NULL",
+                            expectedAllSurv);
+                    assertBatchResultWithMetrics(compiler, ctx,
+                            "SELECT count() FROM " + src + " WHERE CounterID = 62 AND AllNullStr LIKE '%abc%'",
+                            "count\n0\n");
                 }
 
                 // Fallibility order preservation:
                 // 1) id = 1 BEFORE fallible cast -> filters out non-numeric rows first, succeeds with count = 1.
-                assertMatchesLegacyWithMetrics(compiler, ctx,
-                        "SELECT count() FROM pq_fallible WHERE id = 1 AND bad_text::DECIMAL(4,2) = 1.00m");
+                assertBatchResultWithMetrics(compiler, ctx,
+                        "SELECT count() FROM pq_fallible WHERE id = 1 AND bad_text::DECIMAL(4,2) = 1.00m",
+                        "count\n1\n");
 
                 // 2) fallible cast BEFORE id = 1 -> MUST NOT reorder id = 1 ahead of cast; must fail on invalid cast!
                 final QueryEngine prev = ctx.getQueryEngine();
                 ctx.setQueryEngine(QueryEngine.BATCH);
                 try {
-                    printWithEngine(compiler, ctx,
-                            "SELECT count() FROM pq_fallible WHERE bad_text::DECIMAL(4,2) = 1.00m AND id = 1",
-                            QueryEngine.BATCH);
+                    printBatch(compiler, ctx,
+                            "SELECT count() FROM pq_fallible WHERE bad_text::DECIMAL(4,2) = 1.00m AND id = 1");
                     Assert.fail("expected cast error when fallible predicate precedes fixed predicate (" + mode + ")");
                 } catch (CairoException | ImplicitCastException expected) {
                     // Expected fallibility preservation
@@ -562,8 +625,8 @@ public class ParquetScanPlanAndCacheTest extends AbstractBatchEngineTest {
                 final FileReadPool pool = e.getFileReadPool();
                 final String fullSql = "SELECT count(), sum(x), max(v) FROM pq_warm";
                 final String selectiveSql = "SELECT count(), sum(x), max(v) FROM pq_warm WHERE k = 7 AND v LIKE 'v_%'";
-                final StringSink expectedFull = printWithEngine(compiler, ctx, fullSql, QueryEngine.LEGACY);
-                final StringSink expectedSel = printWithEngine(compiler, ctx, selectiveSql, QueryEngine.LEGACY);
+                final String expectedFull = "count\tsum\tmax\n10000\t50005000\tv_9999\n";
+                final String expectedSel = "count\tsum\tmax\n200\t996400\tv_9957\n";
 
                 for (String mode : new String[]{"io", "direct_io"}) {
                     setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, mode);
@@ -571,8 +634,8 @@ public class ParquetScanPlanAndCacheTest extends AbstractBatchEngineTest {
 
                     // Cold pass: populates FD cache + CachedParquetMeta + shared Arc<FilePageIndex>.
                     final long locksBeforeCold = pool.getSubmitLockCount();
-                    TestUtils.assertEquals(expectedFull, printWithEngine(compiler, ctx, fullSql, QueryEngine.BATCH));
-                    TestUtils.assertEquals(expectedSel, printWithEngine(compiler, ctx, selectiveSql, QueryEngine.BATCH));
+                    TestUtils.assertEquals(expectedFull, printBatch(compiler, ctx, fullSql));
+                    TestUtils.assertEquals(expectedSel, printBatch(compiler, ctx, selectiveSql));
                     final long coldLocks = pool.getSubmitLockCount() - locksBeforeCold;
                     if (!Os.isWindows()) {
                         Assert.assertEquals("expected 5 cached Parquet FDs (" + mode + ")", 5, fdCache.getSize());
@@ -593,8 +656,8 @@ public class ParquetScanPlanAndCacheTest extends AbstractBatchEngineTest {
                         final long locksBeforeWarm = pool.getSubmitLockCount();
 
                         for (int iter = 0; iter < 3; iter++) {
-                            TestUtils.assertEquals(expectedFull, printWithEngine(compiler, ctx, fullSql, QueryEngine.BATCH));
-                            TestUtils.assertEquals(expectedSel, printWithEngine(compiler, ctx, selectiveSql, QueryEngine.BATCH));
+                            TestUtils.assertEquals(expectedFull, printBatch(compiler, ctx, fullSql));
+                            TestUtils.assertEquals(expectedSel, printBatch(compiler, ctx, selectiveSql));
                         }
 
                         final long warmLocks = pool.getSubmitLockCount() - locksBeforeWarm;
@@ -639,8 +702,8 @@ public class ParquetScanPlanAndCacheTest extends AbstractBatchEngineTest {
                             Assert.assertTrue(start.await(10, TimeUnit.SECONDS));
                             for (int i = 0; i < 15; i++) {
                                 final String sql = ((tid + i) & 1) == 0 ? fullSql : selectiveSql;
-                                final StringSink expected = ((tid + i) & 1) == 0 ? expectedFull : expectedSel;
-                                TestUtils.assertEquals(expected, printWithEngine(localCompiler, localCtx, sql, QueryEngine.BATCH));
+                                final String expected = ((tid + i) & 1) == 0 ? expectedFull : expectedSel;
+                                TestUtils.assertEquals(expected, printBatch(localCompiler, localCtx, sql));
                                 if (tid == 0 && (i % 5) == 0) {
                                     e.getIoFdCache().releaseInactive();
                                 }
@@ -667,13 +730,13 @@ public class ParquetScanPlanAndCacheTest extends AbstractBatchEngineTest {
                 // 3. Tight per-query memory limit OOM resilience: no leaks, subsequent query remains healthy.
                 setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 16L << 10);
                 try {
-                    printWithEngine(compiler, ctx, selectiveSql, QueryEngine.BATCH);
+                    printBatch(compiler, ctx, selectiveSql);
                 } catch (CairoException expected) {
                     // Tight query memory limit may reject the scan cleanly
                 } finally {
                     setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
                 }
-                TestUtils.assertEquals(expectedSel, printWithEngine(compiler, ctx, selectiveSql, QueryEngine.BATCH));
+                TestUtils.assertEquals(expectedSel, printBatch(compiler, ctx, selectiveSql));
 
                 e.execute("DROP TABLE pq_warm", ctx);
             }, configuration, LOG);
@@ -688,7 +751,7 @@ public class ParquetScanPlanAndCacheTest extends AbstractBatchEngineTest {
             assertMemoryLeak(() -> {
                 final QueryEngine prev = sqlExecutionContext.getQueryEngine();
                 sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
-                try {
+                try (SqlCompiler compiler = engine.getSqlCompiler()) {
                     execute("CREATE TABLE " + tbl + " (x LONG, v VARCHAR, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY " + walClause);
                     execute("INSERT INTO " + tbl + " SELECT x, 'v1_' || x, ('2024-01-01'::TIMESTAMP + ((x - 1) / 200) * 86_400_000_000L + ((x - 1) % 200) * 1_000_000L)::TIMESTAMP FROM long_sequence(600)");
                     drainWalIfNeeded(isWal);
@@ -696,8 +759,8 @@ public class ParquetScanPlanAndCacheTest extends AbstractBatchEngineTest {
                     drainWalIfNeeded(isWal);
 
                     // Populate cache and verify warm hit.
-                    assertBatchMatchesLegacy("SELECT count(), sum(x), max(v) FROM " + tbl);
-                    assertBatchMatchesLegacy("SELECT count(), sum(x), max(v) FROM " + tbl);
+                    assertBatchResultWithMetrics(compiler, sqlExecutionContext, "SELECT count(), sum(x), max(v) FROM " + tbl, "count\tsum\tmax\n600\t180300\tv1_99\n");
+                    assertBatchResultWithMetrics(compiler, sqlExecutionContext, "SELECT count(), sum(x), max(v) FROM " + tbl, "count\tsum\tmax\n600\t180300\tv1_99\n");
                     if (!Os.isWindows()) {
                         Assert.assertTrue("expected Parquet meta cache hits", engine.getIoFdCache().getParquetMetaHits() > 0);
                     }
@@ -705,7 +768,7 @@ public class ParquetScanPlanAndCacheTest extends AbstractBatchEngineTest {
                     // O3 INSERT into existing Parquet partition (rewrites Parquet partition) -> must see new row!
                     execute("INSERT INTO " + tbl + " VALUES (77_777, 'o3_pq_row', '2024-01-02T00:00:00.500000Z')");
                     drainWalIfNeeded(isWal);
-                    assertBatchMatchesLegacy("SELECT count(), sum(x), max(v) FROM " + tbl);
+                    assertBatchResultWithMetrics(compiler, sqlExecutionContext, "SELECT count(), sum(x), max(v) FROM " + tbl, "count\tsum\tmax\n601\t258077\tv1_99\n");
 
                     // ALTER TABLE ADD COLUMN + insert + convert new partition to Parquet
                     execute("ALTER TABLE " + tbl + " ADD COLUMN extra DOUBLE");
@@ -713,40 +776,40 @@ public class ParquetScanPlanAndCacheTest extends AbstractBatchEngineTest {
                     drainWalIfNeeded(isWal);
                     execute("ALTER TABLE " + tbl + " CONVERT PARTITION TO PARQUET LIST '2024-01-04'");
                     drainWalIfNeeded(isWal);
-                    assertBatchMatchesLegacy("SELECT count(), sum(x), sum(extra), max(v) FROM " + tbl);
+                    assertBatchResultWithMetrics(compiler, sqlExecutionContext, "SELECT count(), sum(x), sum(extra), max(v) FROM " + tbl, "count\tsum\tsum1\tmax\n602\t346965\t12.5\twith_extra\n");
 
                     // ALTER TABLE DROP COLUMN
                     execute("ALTER TABLE " + tbl + " DROP COLUMN extra");
                     drainWalIfNeeded(isWal);
-                    assertBatchMatchesLegacy("SELECT count(), sum(x), max(v) FROM " + tbl);
+                    assertBatchResultWithMetrics(compiler, sqlExecutionContext, "SELECT count(), sum(x), max(v) FROM " + tbl, "count\tsum\tmax\n602\t346965\twith_extra\n");
 
                     // CONVERT PARTITION TO NATIVE and back TO PARQUET
                     execute("ALTER TABLE " + tbl + " CONVERT PARTITION TO NATIVE LIST '2024-01-01'");
                     drainWalIfNeeded(isWal);
-                    assertBatchMatchesLegacy("SELECT count(), sum(x), max(v) FROM " + tbl);
+                    assertBatchResultWithMetrics(compiler, sqlExecutionContext, "SELECT count(), sum(x), max(v) FROM " + tbl, "count\tsum\tmax\n602\t346965\twith_extra\n");
                     execute("ALTER TABLE " + tbl + " CONVERT PARTITION TO PARQUET LIST '2024-01-01'");
                     drainWalIfNeeded(isWal);
-                    assertBatchMatchesLegacy("SELECT count(), sum(x), max(v) FROM " + tbl);
+                    assertBatchResultWithMetrics(compiler, sqlExecutionContext, "SELECT count(), sum(x), max(v) FROM " + tbl, "count\tsum\tmax\n602\t346965\twith_extra\n");
 
                     // DROP PARTITION + re-insert into exact same day + convert to Parquet
                     execute("ALTER TABLE " + tbl + " DROP PARTITION LIST '2024-01-02'");
                     drainWalIfNeeded(isWal);
-                    assertBatchMatchesLegacy("SELECT count(), sum(x), max(v) FROM " + tbl);
+                    assertBatchResultWithMetrics(compiler, sqlExecutionContext, "SELECT count(), sum(x), max(v) FROM " + tbl, "count\tsum\tmax\n401\t209088\twith_extra\n");
                     execute("INSERT INTO " + tbl + " SELECT x + 50_000, 'reborn_' || x, ('2024-01-02'::TIMESTAMP + x * 1_000_000L)::TIMESTAMP FROM long_sequence(50)");
                     drainWalIfNeeded(isWal);
                     execute("ALTER TABLE " + tbl + " CONVERT PARTITION TO PARQUET LIST '2024-01-02'");
                     drainWalIfNeeded(isWal);
-                    assertBatchMatchesLegacy("SELECT count(), sum(x), max(v) FROM " + tbl);
+                    assertBatchResultWithMetrics(compiler, sqlExecutionContext, "SELECT count(), sum(x), max(v) FROM " + tbl, "count\tsum\tmax\n451\t2710363\twith_extra\n");
 
                     // TRUNCATE TABLE + re-insert + convert to Parquet
                     execute("TRUNCATE TABLE " + tbl);
                     drainWalIfNeeded(isWal);
-                    assertBatchMatchesLegacy("SELECT count(), sum(x) FROM " + tbl);
+                    assertBatchResultWithMetrics(compiler, sqlExecutionContext, "SELECT count(), sum(x) FROM " + tbl, "count\tsum\n0\tnull\n");
                     execute("INSERT INTO " + tbl + " SELECT x * 9, 'after_trunc_' || x, ('2024-01-01'::TIMESTAMP + x * 1_000_000L)::TIMESTAMP FROM long_sequence(40)");
                     drainWalIfNeeded(isWal);
                     execute("ALTER TABLE " + tbl + " CONVERT PARTITION TO PARQUET LIST '2024-01-01'");
                     drainWalIfNeeded(isWal);
-                    assertBatchMatchesLegacy("SELECT count(), sum(x), max(v) FROM " + tbl);
+                    assertBatchResultWithMetrics(compiler, sqlExecutionContext, "SELECT count(), sum(x), max(v) FROM " + tbl, "count\tsum\tmax\n40\t7380\tafter_trunc_9\n");
 
                     // DROP TABLE + recreate with same name and different schema/data + convert to Parquet
                     execute("DROP TABLE " + tbl);
@@ -756,7 +819,7 @@ public class ParquetScanPlanAndCacheTest extends AbstractBatchEngineTest {
                     drainWalIfNeeded(isWal);
                     execute("ALTER TABLE " + tbl + " CONVERT PARTITION TO PARQUET LIST '2024-01-01'");
                     drainWalIfNeeded(isWal);
-                    assertBatchMatchesLegacy("SELECT count(), sum(x), max(v) FROM " + tbl);
+                    assertBatchResultWithMetrics(compiler, sqlExecutionContext, "SELECT count(), sum(x), max(v) FROM " + tbl, "count\tsum\tmax\n30\t232.5\trecreated_9\n");
 
                     execute("DROP TABLE " + tbl);
                     drainWalIfNeeded(isWal);
@@ -767,21 +830,16 @@ public class ParquetScanPlanAndCacheTest extends AbstractBatchEngineTest {
         }
     }
 
-    private static PlanAnalysis assertMatchesLegacyWithMetrics(
+    private static PlanAnalysis assertBatchResultWithMetrics(
             SqlCompiler compiler,
             SqlExecutionContext context,
-            String sql
+            String sql,
+            CharSequence expected
     ) throws Exception {
-        final StringSink legacyOut = new StringSink();
         final StringSink batchOut1 = new StringSink();
         final StringSink batchOut2 = new StringSink();
         final QueryEngine prev = context.getQueryEngine();
         try {
-            context.setQueryEngine(QueryEngine.LEGACY);
-            try (RecordCursorFactory legacyFactory = compiler.compile(sql, context).getRecordCursorFactory()) {
-                printCursor(legacyFactory, context, legacyOut);
-            }
-
             context.setQueryEngine(QueryEngine.BATCH);
             final PlanAnalysis metrics;
             try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
@@ -792,12 +850,119 @@ public class ParquetScanPlanAndCacheTest extends AbstractBatchEngineTest {
                 // Re-execute the same compiled factory to verify renew() and cached-state resets.
                 printCursor(factory, context, batchOut2);
             }
-            TestUtils.assertEquals(sql + " (run 1)", legacyOut, batchOut1);
-            TestUtils.assertEquals(sql + " (run 2)", legacyOut, batchOut2);
+            TestUtils.assertEquals(sql + " (run 1)", expected, batchOut1);
+            TestUtils.assertEquals(sql + " (run 2)", expected, batchOut2);
             return metrics;
         } finally {
             context.setQueryEngine(prev);
         }
+    }
+
+    private static String expectedCounterIds0To49() {
+        final StringSink sink = new StringSink();
+        sink.put("CounterID\n");
+        for (int i = 0; i < 50; i++) {
+            sink.put(i).put('\n');
+        }
+        return sink.toString();
+    }
+
+    private static String expectedHitsTsLatestOn() {
+        final StringSink sink = new StringSink();
+        sink.put("CounterID\tUserID\n");
+        for (int cid = 0; cid < 50; cid++) {
+            final long x = cid == 0 ? 20_000L : 19_950L + cid;
+            sink.put(cid).put('\t').put(x * 7L).put('\n');
+        }
+        return sink.toString();
+    }
+
+    private static String expectedHitsTsRangeAsc20() throws Exception {
+        final long base = MicrosFormatUtils.parseTimestamp("2024-01-01T00:00:00.000000Z");
+        final StringSink sink = new StringSink();
+        sink.put("EventTime\tUserID\n");
+        // 2024-01-02T01:00:00 starts at x = 4001 + 180 = 4181
+        for (int i = 0; i < 20; i++) {
+            final long x = 4_181L + i;
+            final long ts = base + 86_400_000_000L + (180L + i) * 20_000_000L;
+            MicrosFormatUtils.appendDateTimeUSec(sink, ts);
+            sink.put('\t').put(x * 7L).put('\n');
+        }
+        return sink.toString();
+    }
+
+    private static String expectedHitsTsSampleBy6h() throws Exception {
+        final long base = MicrosFormatUtils.parseTimestamp("2024-01-01T00:00:00.000000Z");
+        final long sixHours = 6L * 3_600_000_000L;
+        final TreeMap<Long, long[]> buckets = new TreeMap<>();
+        for (int x = 4_001; x <= 20_000; x++) {
+            final long ts = base + ((x - 1) / 4_000L) * 86_400_000_000L + ((x - 1) % 4_000L) * 20_000_000L;
+            final long bucket = (ts / sixHours) * sixHours;
+            final long[] acc = buckets.computeIfAbsent(bucket, _ -> new long[2]);
+            acc[0]++;
+            acc[1] += x * 7L;
+        }
+        final StringSink sink = new StringSink();
+        sink.put("EventTime\tcount\tsum\n");
+        for (var e : buckets.entrySet()) {
+            MicrosFormatUtils.appendDateTimeUSec(sink, e.getKey());
+            sink.put('\t').put(e.getValue()[0]).put('\t').put(e.getValue()[1]).put('\n');
+        }
+        return sink.toString();
+    }
+
+    private static String expectedHitsTsUserIdDesc20() {
+        final StringSink sink = new StringSink();
+        sink.put("UserID\n");
+        for (long x = 16_000; x > 16_000 - 20; x--) {
+            sink.put(x * 7L).put('\n');
+        }
+        return sink.toString();
+    }
+
+    private static String expectedHorizonRows() throws Exception {
+        final long jan2 = MicrosFormatUtils.parseTimestamp("2024-01-02T00:00:00.000000Z");
+        final StringSink sink = new StringSink();
+        sink.put("EventTime\tCounterID\tUserID\toffset\tPrice\n");
+        // 9 rows in [2024-01-02T00:00:00, 00:03:00): x = 4001..4009; only x=4001 (CounterID=1) matches q_x=401 (Price=601.5).
+        for (int i = 0; i < 9; i++) {
+            final long x = 4_001L + i;
+            final long ts = jan2 + i * 20_000_000L;
+            final int cid = (int) (x % 50);
+            for (long offset : new long[]{0L, 30_000_000L}) {
+                MicrosFormatUtils.appendDateTimeUSec(sink, ts);
+                sink.put('\t').put(cid).put('\t').put(x * 7L).put('\t').put(offset).put('\t');
+                if (x == 4_001L) {
+                    sink.put(601.5);
+                } else {
+                    sink.put("null");
+                }
+                sink.put('\n');
+            }
+        }
+        return sink.toString();
+    }
+
+    private static String expectedPqHitsTopK10() throws Exception {
+        final long base = MicrosFormatUtils.parseTimestamp("2024-01-01T00:00:00.000000Z");
+        final StringSink sink = new StringSink();
+        sink.put("CounterID\tUserID\tURL\tEventTime\n");
+        int emitted = 0;
+        for (long x = 1; x <= 2_400 && emitted < 10; x++) {
+            if (x % 40 == 0 && x % 3 == 0 && x % 25 != 0 && x % 25 != 1) {
+                final String url = "https://www.google.com/search?q="
+                        + ((x * 2_654_435_761L) % 999_999_937L) + '/'
+                        + ((x * 2_246_822_519L) % 999_999_893L) + '/'
+                        + ((x * 3_266_489_917L) % 999_999_797L) + '/'
+                        + ((x * 668_265_263L) % 999_999_761L);
+                final long et = base + ((x - 1) / 8_000L) * 86_400_000_000L + ((x - 1) % 8_000L) * 10_000_000L;
+                sink.put(62).put('\t').put(x).put('\t').put(url).put('\t');
+                MicrosFormatUtils.appendDateTimeUSec(sink, et);
+                sink.put('\n');
+                emitted++;
+            }
+        }
+        return sink.toString();
     }
 
     private static void assertScanHasColumn(
@@ -845,15 +1010,14 @@ public class ParquetScanPlanAndCacheTest extends AbstractBatchEngineTest {
         }
     }
 
-    private static StringSink printWithEngine(
+    private static StringSink printBatch(
             SqlCompiler compiler,
             SqlExecutionContext context,
-            String sql,
-            QueryEngine engine
+            String sql
     ) throws Exception {
         final StringSink sink = new StringSink();
         final QueryEngine prev = context.getQueryEngine();
-        context.setQueryEngine(engine);
+        context.setQueryEngine(QueryEngine.BATCH);
         try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
             printCursor(factory, context, sink);
             return sink;

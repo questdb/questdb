@@ -2312,3 +2312,381 @@ fn capped_concurrent_freeze_vs_end_admission_race() {
     drop(allocator);
     assert_eq!(tas.rss_mem_used(), 0);
 }
+
+#[test]
+fn capped_sequential_cross_driver_admitting_disables_cleanly() {
+    let tas = TestAllocatorState::new();
+    let allocator = tas.allocator();
+
+    for is_growing in [false, true] {
+        let mut calls = vec![
+            AggregateCall {
+                function: Function::CountStar,
+                args: &[],
+                result: SqlType::LONG,
+                params: &[],
+                condition: None,
+                position: 0,
+            },
+            AggregateCall {
+                function: Function::Sum,
+                args: &[(1, SqlType::LONG)],
+                result: SqlType::LONG,
+                params: &[],
+                condition: None,
+                position: 1,
+            },
+        ];
+        if is_growing {
+            calls.push(AggregateCall {
+                function: Function::CountDistinct,
+                args: &[(1, SqlType::LONG)],
+                result: SqlType::LONG,
+                params: &[],
+                condition: None,
+                position: 2,
+            });
+        }
+        let spec = shared(
+            GroupSpec::new(&[(0, SqlType::LONG)], &calls, &allocator).unwrap(),
+            &allocator,
+        )
+        .unwrap();
+
+        let cap = 32usize;
+        let mut grouping = Grouping::new(Arc::clone(&spec), 2, 0, 0, &allocator).unwrap();
+        grouping.set_admission_cap(cap).unwrap();
+        let mut d0 = GroupDriver::new(Arc::clone(&spec), &allocator).unwrap();
+        let mut d1 = GroupDriver::new(Arc::clone(&spec), &allocator).unwrap();
+
+        // Driver 0 admits 10 < cap keys and exits while STATE_ADMITTING remains active.
+        let k0: Vec<i64> = (0..10).collect();
+        let v0: Vec<i64> = (0..10).map(|k| k * 3 + 1).collect();
+        let cols0 = [
+            ColumnDesc {
+                layout: layout::FIXED,
+                ty: SqlType::LONG.code(),
+                data: k0.as_ptr() as u64,
+                data_size: (k0.len() * 8) as u64,
+                identity_step: 1,
+                ..ColumnDesc::default()
+            },
+            ColumnDesc {
+                layout: layout::FIXED,
+                ty: SqlType::LONG.code(),
+                data: v0.as_ptr() as u64,
+                data_size: (v0.len() * 8) as u64,
+                identity_step: 1,
+                ..ColumnDesc::default()
+            },
+        ];
+        assert_eq!(
+            unsafe {
+                d0.push(
+                    &grouping,
+                    &GroupInput {
+                        columns: &cols0,
+                        rows: k0.len(),
+                        tokens: Tokens::From(0),
+                        lasting: &[],
+                    },
+                )
+            }
+            .unwrap(),
+            Progress::NeedsInput
+        );
+        assert_eq!(grouping.capped_state_for_test(), STATE_ADMITTING);
+
+        // Driver 1 now enters `push_admitting` sequentially with `cap + 20` keys.
+        // Ownership tracking must disable capping instead of freezing Driver 1's map while
+        // Driver 0 holds 10 unaligned local groups.
+        let k1: Vec<i64> = (100..(100 + cap as i64 + 20)).collect();
+        let v1: Vec<i64> = k1.iter().map(|&k| k * 2).collect();
+        let cols1 = [
+            ColumnDesc {
+                layout: layout::FIXED,
+                ty: SqlType::LONG.code(),
+                data: k1.as_ptr() as u64,
+                data_size: (k1.len() * 8) as u64,
+                identity_step: 1,
+                ..ColumnDesc::default()
+            },
+            ColumnDesc {
+                layout: layout::FIXED,
+                ty: SqlType::LONG.code(),
+                data: v1.as_ptr() as u64,
+                data_size: (v1.len() * 8) as u64,
+                identity_step: 1,
+                ..ColumnDesc::default()
+            },
+        ];
+        assert_eq!(
+            unsafe {
+                d1.push(
+                    &grouping,
+                    &GroupInput {
+                        columns: &cols1,
+                        rows: k1.len(),
+                        tokens: Tokens::From(10),
+                        lasting: &[],
+                    },
+                )
+            }
+            .unwrap(),
+            Progress::NeedsInput
+        );
+        assert_eq!(grouping.capped_state_for_test(), STATE_DISABLED);
+
+        // Push a follow-up batch on Driver 0 too, then finish + merge and verify exact totals.
+        assert_eq!(
+            unsafe {
+                d0.push(
+                    &grouping,
+                    &GroupInput {
+                        columns: &cols0,
+                        rows: k0.len(),
+                        tokens: Tokens::From(10 + k1.len() as u64),
+                        lasting: &[],
+                    },
+                )
+            }
+            .unwrap(),
+            Progress::NeedsInput
+        );
+        grouping.finish(&mut d0).unwrap();
+        grouping.finish(&mut d1).unwrap();
+        let parts = grouping.next_round().unwrap();
+        for p in 0..parts {
+            grouping.merge(&mut d0, p).unwrap();
+        }
+        assert_eq!(grouping.next_round().unwrap(), 0);
+        assert_eq!(grouping.count().unwrap(), k0.len() + k1.len());
+
+        let mut reader = GroupReader::new(Arc::clone(&spec), None, &allocator).unwrap();
+        let mut outputs = Outputs::new(&allocator);
+        let mut seen = 0usize;
+        for part in 0..grouping.parts().unwrap() {
+            reader.begin(part);
+            loop {
+                let p = unsafe { reader.next(&grouping, outputs.batch()) }.unwrap();
+                for r in outputs.take() {
+                    let k = i64::from_le_bytes(r[0].as_ref().unwrap()[..].try_into().unwrap());
+                    let c = i64::from_le_bytes(r[1].as_ref().unwrap()[..].try_into().unwrap());
+                    let s = i64::from_le_bytes(r[2].as_ref().unwrap()[..].try_into().unwrap());
+                    if k < 10 {
+                        assert_eq!((c, s), (2, (k * 3 + 1) * 2));
+                    } else {
+                        assert_eq!((c, s), (1, k * 2));
+                    }
+                    seen += 1;
+                }
+                if p == Progress::NeedsInput {
+                    break;
+                }
+            }
+        }
+        assert_eq!(seen, k0.len() + k1.len());
+    }
+
+    drop(allocator);
+    assert_eq!(tas.rss_mem_used(), 0);
+}
+
+#[test]
+fn capped_concurrent_peer_drivers_push_admitting_race() {
+    use std::sync::Barrier;
+
+    let tas = TestAllocatorState::new();
+    let allocator = tas.allocator();
+
+    for is_growing in [false, true] {
+        let mut calls = vec![
+            AggregateCall {
+                function: Function::CountStar,
+                args: &[],
+                result: SqlType::LONG,
+                params: &[],
+                condition: None,
+                position: 0,
+            },
+            AggregateCall {
+                function: Function::Sum,
+                args: &[(1, SqlType::LONG)],
+                result: SqlType::LONG,
+                params: &[],
+                condition: None,
+                position: 1,
+            },
+        ];
+        if is_growing {
+            calls.push(AggregateCall {
+                function: Function::CountDistinct,
+                args: &[(1, SqlType::LONG)],
+                result: SqlType::LONG,
+                params: &[],
+                condition: None,
+                position: 2,
+            });
+        }
+        let spec = shared(
+            GroupSpec::new(&[(0, SqlType::LONG)], &calls, &allocator).unwrap(),
+            &allocator,
+        )
+        .unwrap();
+
+        let cap = 32usize;
+        let k0: Vec<i64> = (0..(cap as i64 + 512)).collect();
+        let v0: Vec<i64> = k0.iter().map(|&k| k * 5 + 3).collect();
+        let k1: Vec<i64> = (0..(cap as i64 + 256)).collect();
+        let v1: Vec<i64> = k1.iter().map(|&k| k * 7 + 1).collect();
+
+        for iter in 0..32usize {
+            let mut grouping = Grouping::new(Arc::clone(&spec), 2, 0, 0, &allocator).unwrap();
+            grouping.set_admission_cap(cap).unwrap();
+            let mut d0 = GroupDriver::new(Arc::clone(&spec), &allocator).unwrap();
+
+            let barrier = Barrier::new(2);
+            let grouping_ref = &grouping;
+            let spec_ref = &spec;
+            let alloc_ref = &allocator;
+            std::thread::scope(|s| {
+                let b = &barrier;
+                let k1_ref = &k1;
+                let v1_ref = &v1;
+                s.spawn(move || {
+                    let mut d1 = GroupDriver::new(Arc::clone(spec_ref), alloc_ref).unwrap();
+                    let cols1 = [
+                        ColumnDesc {
+                            layout: layout::FIXED,
+                            ty: SqlType::LONG.code(),
+                            data: k1_ref.as_ptr() as u64,
+                            data_size: (k1_ref.len() * 8) as u64,
+                            identity_step: 1,
+                            ..ColumnDesc::default()
+                        },
+                        ColumnDesc {
+                            layout: layout::FIXED,
+                            ty: SqlType::LONG.code(),
+                            data: v1_ref.as_ptr() as u64,
+                            data_size: (v1_ref.len() * 8) as u64,
+                            identity_step: 1,
+                            ..ColumnDesc::default()
+                        },
+                    ];
+                    b.wait();
+                    for _ in 0..(iter % 16) {
+                        std::hint::spin_loop();
+                    }
+                    // Push twice so any post-freeze batch also runs through `ensure_capped_states`.
+                    assert_eq!(
+                        unsafe {
+                            d1.push(
+                                grouping_ref,
+                                &GroupInput {
+                                    columns: &cols1,
+                                    rows: k1_ref.len(),
+                                    tokens: Tokens::From(10_000),
+                                    lasting: &[],
+                                },
+                            )
+                        }
+                        .unwrap(),
+                        Progress::NeedsInput
+                    );
+                    assert_eq!(
+                        unsafe {
+                            d1.push(
+                                grouping_ref,
+                                &GroupInput {
+                                    columns: &cols1,
+                                    rows: k1_ref.len(),
+                                    tokens: Tokens::From(20_000),
+                                    lasting: &[],
+                                },
+                            )
+                        }
+                        .unwrap(),
+                        Progress::NeedsInput
+                    );
+                    grouping_ref.finish(&mut d1).unwrap();
+                });
+
+                let cols0 = [
+                    ColumnDesc {
+                        layout: layout::FIXED,
+                        ty: SqlType::LONG.code(),
+                        data: k0.as_ptr() as u64,
+                        data_size: (k0.len() * 8) as u64,
+                        identity_step: 1,
+                        ..ColumnDesc::default()
+                    },
+                    ColumnDesc {
+                        layout: layout::FIXED,
+                        ty: SqlType::LONG.code(),
+                        data: v0.as_ptr() as u64,
+                        data_size: (v0.len() * 8) as u64,
+                        identity_step: 1,
+                        ..ColumnDesc::default()
+                    },
+                ];
+                barrier.wait();
+                assert_eq!(
+                    unsafe {
+                        d0.push(
+                            grouping_ref,
+                            &GroupInput {
+                                columns: &cols0,
+                                rows: k0.len(),
+                                tokens: Tokens::From(0),
+                                lasting: &[],
+                            },
+                        )
+                    }
+                    .unwrap(),
+                    Progress::NeedsInput
+                );
+                grouping_ref.finish(&mut d0).unwrap();
+            });
+
+            let parts = grouping.next_round().unwrap();
+            for p in 0..parts {
+                grouping.merge(&mut d0, p).unwrap();
+            }
+            assert_eq!(grouping.next_round().unwrap(), 0);
+
+            let expected_groups = if grouping.capped_state_for_test() == STATE_FROZEN {
+                cap
+            } else {
+                k0.len()
+            };
+            assert_eq!(grouping.count().unwrap(), expected_groups);
+
+            let mut reader = GroupReader::new(Arc::clone(&spec), None, &allocator).unwrap();
+            let mut outputs = Outputs::new(&allocator);
+            let mut seen = 0usize;
+            for part in 0..grouping.parts().unwrap() {
+                reader.begin(part);
+                loop {
+                    let p = unsafe { reader.next(&grouping, outputs.batch()) }.unwrap();
+                    for r in outputs.take() {
+                        let k = i64::from_le_bytes(r[0].as_ref().unwrap()[..].try_into().unwrap());
+                        let c = i64::from_le_bytes(r[1].as_ref().unwrap()[..].try_into().unwrap());
+                        let s = i64::from_le_bytes(r[2].as_ref().unwrap()[..].try_into().unwrap());
+                        let in_d1 = (k as usize) < k1.len();
+                        let exp_c = 1 + if in_d1 { 2 } else { 0 };
+                        let exp_s = (k * 5 + 3) + if in_d1 { (k * 7 + 1) * 2 } else { 0 };
+                        assert_eq!((c, s), (exp_c, exp_s), "key={k} iter={iter}");
+                        seen += 1;
+                    }
+                    if p == Progress::NeedsInput {
+                        break;
+                    }
+                }
+            }
+            assert_eq!(seen, expected_groups);
+        }
+    }
+
+    drop(allocator);
+    assert_eq!(tas.rss_mem_used(), 0);
+}

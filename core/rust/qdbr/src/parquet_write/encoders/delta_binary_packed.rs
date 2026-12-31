@@ -18,11 +18,10 @@
 
 //! Delta-binary-packed encoders for integer families.
 
-use std::collections::HashSet;
 use std::fmt::Debug;
 use std::sync::{Arc, Mutex};
 
-use parquet2::bloom_filter::hash_native;
+use parquet2::bloom_filter::{hash_native, BloomFilterBuilder};
 use parquet2::encoding::delta_bitpacked;
 use parquet2::encoding::Encoding;
 use parquet2::page::Page;
@@ -52,7 +51,7 @@ pub fn encode_simd<T>(
     last_partition_end: usize,
     primitive_type: &PrimitiveType,
     options: WriteOptions,
-    bloom_set: Option<Arc<Mutex<HashSet<u64>>>>,
+    bloom_set: Option<Arc<Mutex<BloomFilterBuilder>>>,
 ) -> ParquetResult<Vec<Page>>
 where
     T: SimdEncodable + num_traits::AsPrimitive<i64>,
@@ -87,7 +86,7 @@ fn simd_segments_to_page<T>(
     window: PageRowWindow,
     options: WriteOptions,
     primitive_type: PrimitiveType,
-    bloom_hashes: Option<&mut HashSet<u64>>,
+    bloom_hashes: Option<&mut BloomFilterBuilder>,
 ) -> ParquetResult<Page>
 where
     T: SimdEncodable + num_traits::AsPrimitive<i64>,
@@ -133,7 +132,7 @@ fn simd_multi_view_page<'a, T>(
     window: PageRowWindow,
     options: WriteOptions,
     primitive_type: PrimitiveType,
-    mut bloom_hashes: Option<&mut HashSet<u64>>,
+    mut bloom_hashes: Option<&mut BloomFilterBuilder>,
 ) -> ParquetResult<Page>
 where
     T: SimdEncodable + num_traits::AsPrimitive<i64>,
@@ -236,7 +235,7 @@ pub fn encode_designated_timestamp_strided(
     columns: &[Column],
     primitive_type: &PrimitiveType,
     options: WriteOptions,
-    bloom_set: Option<Arc<Mutex<HashSet<u64>>>>,
+    bloom_set: Option<Arc<Mutex<BloomFilterBuilder>>>,
 ) -> ParquetResult<Vec<Page>> {
     debug_assert_eq!(columns.len(), 1);
     let column = &columns[0];
@@ -279,7 +278,7 @@ fn write_delta_i64_page<I>(
     values: I,
     options: WriteOptions,
     primitive_type: PrimitiveType,
-    mut bloom_hashes: Option<&mut HashSet<u64>>,
+    mut bloom_hashes: Option<&mut BloomFilterBuilder>,
 ) -> ParquetResult<Page>
 where
     I: Clone + ExactSizeIterator<Item = i64>,
@@ -295,6 +294,9 @@ where
     let write_stats = options.write_statistics;
     let need_stats_pass = write_stats || bloom_hashes.is_some();
     let stats = if need_stats_pass {
+        if let Some(ref mut h) = bloom_hashes {
+            h.reserve(num_rows);
+        }
         let mut statistics = MaxMin::<i64>::new();
         for v in values.clone() {
             if write_stats {
@@ -342,7 +344,7 @@ pub fn encode_int_notnull<T, P>(
     last_partition_end: usize,
     primitive_type: &PrimitiveType,
     options: WriteOptions,
-    bloom_set: Option<Arc<Mutex<HashSet<u64>>>>,
+    bloom_set: Option<Arc<Mutex<BloomFilterBuilder>>>,
 ) -> ParquetResult<Vec<Page>>
 where
     P: NativeType + num_traits::AsPrimitive<i64>,
@@ -378,7 +380,7 @@ fn int_notnull_segments_to_page<T, P>(
     window: PageRowWindow,
     options: WriteOptions,
     primitive_type: PrimitiveType,
-    mut bloom_hashes: Option<&mut HashSet<u64>>,
+    mut bloom_hashes: Option<&mut BloomFilterBuilder>,
 ) -> ParquetResult<Page>
 where
     P: NativeType + num_traits::AsPrimitive<i64>,
@@ -478,7 +480,7 @@ pub fn encode_int_nullable<T, P, const UNSIGNED_STATS: bool>(
     last_partition_end: usize,
     primitive_type: &PrimitiveType,
     options: WriteOptions,
-    bloom_set: Option<Arc<Mutex<HashSet<u64>>>>,
+    bloom_set: Option<Arc<Mutex<BloomFilterBuilder>>>,
 ) -> ParquetResult<Vec<Page>>
 where
     P: NativeType + num_traits::AsPrimitive<i64>,
@@ -515,7 +517,7 @@ fn int_nullable_segments_to_page<T, P, const UNSIGNED_STATS: bool>(
     window: PageRowWindow,
     options: WriteOptions,
     primitive_type: PrimitiveType,
-    mut bloom_hashes: Option<&mut HashSet<u64>>,
+    mut bloom_hashes: Option<&mut BloomFilterBuilder>,
 ) -> ParquetResult<Page>
 where
     P: NativeType + num_traits::AsPrimitive<i64>,
@@ -627,7 +629,6 @@ mod tests {
     use parquet2::statistics::PrimitiveStatistics;
     use parquet2::write::Version;
     use qdb_core::col_type::{ColumnType, ColumnTypeTag};
-    use std::collections::HashSet;
     use std::sync::{Arc, Mutex};
 
     fn write_options() -> WriteOptions {
@@ -1013,7 +1014,7 @@ mod tests {
         let data: Vec<i32> = vec![10, 20, 30, 40, 50, 60];
         let col = make_column_with_top("col", ColumnTypeTag::Int, &data, 0, 0);
         let pt = primitive_type_for(ColumnTypeTag::Int);
-        let bloom = Arc::new(Mutex::new(HashSet::new()));
+        let bloom = Arc::new(Mutex::new(BloomFilterBuilder::new()));
         let _ = encode_simd::<i32>(
             &[col],
             0,
@@ -1061,7 +1062,7 @@ mod tests {
             .map(|d| make_column_with_top("col", ColumnTypeTag::Int, d, 0, 0))
             .collect();
         let pt = primitive_type_for(ColumnTypeTag::Int);
-        let bloom = Arc::new(Mutex::new(HashSet::new()));
+        let bloom = Arc::new(Mutex::new(BloomFilterBuilder::new()));
         let pages = encode_simd::<i32>(&columns, 0, 12, &pt, write_options(), Some(bloom.clone()))
             .expect("encode");
         assert_eq!(
@@ -1196,7 +1197,7 @@ mod tests {
         let data: Vec<i8> = vec![10, 20, -1, 30];
         let col = make_column_with_top("col", ColumnTypeTag::GeoByte, &data, 0, 0);
         let pt = primitive_type_for(ColumnTypeTag::GeoByte);
-        let bloom = Arc::new(Mutex::new(HashSet::new()));
+        let bloom = Arc::new(Mutex::new(BloomFilterBuilder::new()));
         let _ = encode_int_nullable::<crate::parquet_write::GeoByte, i32, false>(
             &[col],
             0,

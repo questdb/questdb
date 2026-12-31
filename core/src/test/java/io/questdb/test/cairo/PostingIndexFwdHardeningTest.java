@@ -25,7 +25,6 @@
 package io.questdb.test.cairo;
 
 import io.questdb.cairo.ColumnType;
-import io.questdb.cairo.CursorPrinter;
 import io.questdb.cairo.idx.CoveredValues;
 import io.questdb.cairo.idx.CoveringRowCursor;
 import io.questdb.cairo.idx.IndexReader;
@@ -33,10 +32,7 @@ import io.questdb.cairo.idx.PostingIndexBwdReader;
 import io.questdb.cairo.idx.PostingIndexFwdReader;
 import io.questdb.cairo.idx.PostingIndexUtils;
 import io.questdb.cairo.idx.PostingIndexWriter;
-import io.questdb.cairo.sql.RecordCursor;
-import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RowCursor;
-import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.engine.functions.constants.TimestampConstant;
 import io.questdb.griffin.engine.groupby.SampleByFillGrid;
 import io.questdb.griffin.engine.groupby.TimestampSampler;
@@ -51,7 +47,6 @@ import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8s;
 import io.questdb.test.AbstractCairoTest;
-import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.NotNull;
 import org.junit.Assert;
 import org.junit.Test;
@@ -375,16 +370,62 @@ public class PostingIndexFwdHardeningTest extends AbstractCairoTest {
                         Unsafe.free(rowBuf, 32L * Integer.BYTES, MemoryTag.NATIVE_DEFAULT);
                     }
 
-                    // 2. End-to-end SQL parity (BATCH vs LEGACY) for forward & backward scans over implicit + explicit NULLs.
-                    for (String query : new String[]{
+                    // 2. End-to-end SQL checks for forward & backward scans over implicit + explicit NULLs.
+                    assertRowsOnly(
                             "SELECT ts, a, b, tag, sym FROM cov_fwd_nulls WHERE sym IS NULL",
+                            """
+                                    ts\ta\tb\ttag\tsym
+                                    2024-01-01T00:00:00.000000Z\t1.5\t10\timp0\t
+                                    2024-01-01T00:01:00.000000Z\t2.5\t20\timp1\t
+                                    2024-01-01T00:02:00.000000Z\t3.5\t30\timp2\t
+                                    2024-01-01T00:03:00.000000Z\t33.5\t330\texp3\t
+                                    2024-01-01T00:05:00.000000Z\t55.5\t550\texp5\t
+                                    """
+                    );
+                    assertRowsOnly(
                             "SELECT ts, a, b, tag, sym FROM cov_fwd_nulls WHERE sym IS NULL ORDER BY ts DESC",
+                            """
+                                    ts\ta\tb\ttag\tsym
+                                    2024-01-01T00:05:00.000000Z\t55.5\t550\texp5\t
+                                    2024-01-01T00:03:00.000000Z\t33.5\t330\texp3\t
+                                    2024-01-01T00:02:00.000000Z\t3.5\t30\timp2\t
+                                    2024-01-01T00:01:00.000000Z\t2.5\t20\timp1\t
+                                    2024-01-01T00:00:00.000000Z\t1.5\t10\timp0\t
+                                    """
+                    );
+                    assertRowsOnly(
                             "SELECT ts, a, b, tag, sym FROM cov_fwd_nulls WHERE sym IN (NULL, 'k1')",
+                            """
+                                    ts\ta\tb\ttag\tsym
+                                    2024-01-01T00:00:00.000000Z\t1.5\t10\timp0\t
+                                    2024-01-01T00:01:00.000000Z\t2.5\t20\timp1\t
+                                    2024-01-01T00:02:00.000000Z\t3.5\t30\timp2\t
+                                    2024-01-01T00:03:00.000000Z\t33.5\t330\texp3\t
+                                    2024-01-01T00:04:00.000000Z\t44.5\t440\tk1_4\tk1
+                                    2024-01-01T00:05:00.000000Z\t55.5\t550\texp5\t
+                                    2024-01-01T00:06:00.000000Z\t66.5\t660\tk1_6\tk1
+                                    """
+                    );
+                    assertRowsOnly(
                             "SELECT ts, a, b, tag, sym FROM cov_fwd_nulls WHERE sym IN (NULL, 'k1') ORDER BY ts DESC",
-                            "SELECT sum(a), sum(b), count() FROM cov_fwd_nulls WHERE sym IS NULL"
-                    }) {
-                        assertBatchMatchesLegacy(query);
-                    }
+                            """
+                                    ts\ta\tb\ttag\tsym
+                                    2024-01-01T00:06:00.000000Z\t66.5\t660\tk1_6\tk1
+                                    2024-01-01T00:05:00.000000Z\t55.5\t550\texp5\t
+                                    2024-01-01T00:04:00.000000Z\t44.5\t440\tk1_4\tk1
+                                    2024-01-01T00:03:00.000000Z\t33.5\t330\texp3\t
+                                    2024-01-01T00:02:00.000000Z\t3.5\t30\timp2\t
+                                    2024-01-01T00:01:00.000000Z\t2.5\t20\timp1\t
+                                    2024-01-01T00:00:00.000000Z\t1.5\t10\timp0\t
+                                    """
+                    );
+                    assertRowsOnly(
+                            "SELECT sum(a), sum(b), count() FROM cov_fwd_nulls WHERE sym IS NULL",
+                            """
+                                    sum\tsum1\tcount
+                                    96.5\t940\t5
+                                    """
+                    );
                 });
             }
         }
@@ -416,25 +457,6 @@ public class PostingIndexFwdHardeningTest extends AbstractCairoTest {
         Assert.assertEquals(6_000_000L, normal.getLateStart(bucket, timestamp, 2));
         // count == 0 advances to rounded timestamp.
         Assert.assertEquals(timestamp, normal.getLateStart(bucket, timestamp, 0));
-    }
-
-    private void assertBatchMatchesLegacy(String sql) throws Exception {
-        final StringSink legacy = new StringSink();
-        final StringSink batch = new StringSink();
-        final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
-        try {
-            sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
-            try (RecordCursorFactory f = select(sql); RecordCursor c = f.getCursor(sqlExecutionContext)) {
-                CursorPrinter.println(c, f.getMetadata(), legacy);
-            }
-            sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
-            try (RecordCursorFactory f = select(sql); RecordCursor c = f.getCursor(sqlExecutionContext)) {
-                CursorPrinter.println(c, f.getMetadata(), batch);
-            }
-        } finally {
-            sqlExecutionContext.setQueryEngine(previousEngine);
-        }
-        TestUtils.assertEquals(sql, legacy, batch);
     }
 
     private static SampleByFillGrid gridWithApprox(long approx) {

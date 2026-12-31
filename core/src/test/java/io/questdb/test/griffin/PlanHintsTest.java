@@ -211,7 +211,7 @@ public class PlanHintsTest extends AbstractBatchPlanTest {
     public void testDoubledQuotesAndHostileHintSyntax() throws Exception {
         assertMemoryLeak(() -> {
             createTables();
-            // Hostile quoted names with embedded doubled quotes and spaces/parens must never crash on LEGACY or BATCH
+            // Hostile quoted names with embedded doubled quotes and spaces/parens must never crash on either engine
             for (String sql : new String[]{
                     "SELECT /*+ use_window(@\"a\"\" \") */ 1",
                     "SELECT /*+ leading(\"a\"\" )\") */ 1",
@@ -220,8 +220,8 @@ public class PlanHintsTest extends AbstractBatchPlanTest {
                     "SELECT /*+ leading(\"a\"\"\"\"\" \"b\"\"\") */ 1",
                     "SELECT /*+ place_group_by(\"a\"\" )\"@\"b\"\" \") */ 1"
             }) {
-                TestUtils.assertEquals(sql, "1\n1\n", rows(QueryEngine.LEGACY, sql));
-                TestUtils.assertEquals(sql, "1\n1\n", rows(QueryEngine.BATCH, sql));
+                assertQuery(sql).noLeakCheck().returns("1\n1\n");
+                assertRows(sql, "1\n1\n");
                 Assert.assertTrue(sql, explain(QueryEngine.BATCH, sql).contains(" ignored: "));
             }
             // Valid quoted aliases and qb_names with embedded doubled quotes round-trip cleanly and match
@@ -238,7 +238,8 @@ public class PlanHintsTest extends AbstractBatchPlanTest {
             final String windowQuery = "SELECT /*+ use_window(@\"q\"\" \") */ a.id FROM ja a"
                     + " WHERE a.id >= (SELECT /*+ qb_name(\"q\"\" \") */ min(id) FROM ja WHERE k = a.k) ORDER BY a.id";
             assertNotes(windowQuery, "");
-            TestUtils.assertEquals(windowQuery, rows(QueryEngine.LEGACY, withoutHints(windowQuery)), rows(QueryEngine.BATCH, windowQuery));
+            assertSameBatchRows(withoutHints(windowQuery), windowQuery);
+            assertRows(windowQuery, "id\n1\n2\n3\n4\n5\n");
         });
     }
 
@@ -270,7 +271,8 @@ public class PlanHintsTest extends AbstractBatchPlanTest {
             assertNotes(outerEmptyWindow,
                     "use_window() ignored: it names no sub-query",
                     "use_window(@q) ignored: a SELECT around it has the same hint");
-            TestUtils.assertEquals(outerEmptyWindow, rows(QueryEngine.LEGACY, withoutHints(outerEmptyWindow)), rows(QueryEngine.BATCH, outerEmptyWindow));
+            assertSameBatchRows(withoutHints(outerEmptyWindow), outerEmptyWindow);
+            assertRows(outerEmptyWindow, "id\n1\n2\n3\n4\n5\n");
 
             // Empty outer place_group_by() overrides inner place_group_by(a) and records OVERRIDDEN
             final String outerEmptyPlace = "SELECT /*+ place_group_by() */ * FROM ("
@@ -278,7 +280,8 @@ public class PlanHintsTest extends AbstractBatchPlanTest {
             assertNotes(outerEmptyPlace,
                     "place_group_by() ignored: no join has a different input for each name",
                     "place_group_by(a) ignored: a SELECT around it has the same hint");
-            TestUtils.assertEquals(outerEmptyPlace, rows(QueryEngine.LEGACY, withoutHints(outerEmptyPlace)), rows(QueryEngine.BATCH, outerEmptyPlace));
+            assertSameBatchRows(withoutHints(outerEmptyPlace), outerEmptyPlace);
+            assertRows(outerEmptyPlace, "k\tc\n10\t1\n20\t2\n");
         });
     }
 
@@ -290,7 +293,7 @@ public class PlanHintsTest extends AbstractBatchPlanTest {
         final String sql = "SELECT /*+ " + hints + "*/" + QUERY;
         assertNotes(sql, notes);
         assertRows(sql + " ORDER BY aid, bid", ROWS);
-        TestUtils.assertEquals(sql, ROWS, rows(QueryEngine.LEGACY, sql + " ORDER BY aid, bid"));
+        assertQuery(sql + " ORDER BY aid, bid").noLeakCheck().returns(ROWS);
     }
 
     private void assertFirstTable(String table, String sql) throws Exception {
@@ -345,7 +348,7 @@ public class PlanHintsTest extends AbstractBatchPlanTest {
     }
 
     private void assertRows(String sql, String expected) throws Exception {
-        TestUtils.assertEquals(sql, expected, rows(QueryEngine.BATCH, sql));
+        TestUtils.assertEquals(sql, expected, batchRows(sql));
     }
 
     /**

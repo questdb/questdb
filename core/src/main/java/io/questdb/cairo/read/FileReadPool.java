@@ -452,6 +452,7 @@ public final class FileReadPool implements QuietCloseable {
             final long res = preadNowaitFull(read);
             if (res == len) {
                 read.setOutcome(res, 0);
+                queue.onWarmInlineRead();
                 return true;
             }
             if (res == NOWAIT_EAGAIN) {
@@ -474,6 +475,8 @@ public final class FileReadPool implements QuietCloseable {
         executeRead(read);
         if (System.nanoTime() - startNs >= INLINE_COLD_THRESHOLD_NANOS) {
             queue.onColdReadDetected();
+        } else {
+            queue.onWarmInlineRead();
         }
         return true;
     }
@@ -527,6 +530,7 @@ public final class FileReadPool implements QuietCloseable {
                 return current;
             }
             if (current == null) {
+                queue.onWarmInlineRead();
                 return null;
             }
         }
@@ -562,6 +566,7 @@ public final class FileReadPool implements QuietCloseable {
                 return current;
             }
         }
+        queue.onWarmInlineRead();
         return null;
     }
 

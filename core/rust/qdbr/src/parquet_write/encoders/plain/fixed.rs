@@ -1,4 +1,3 @@
-use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 use crate::parquet::error::ParquetResult;
@@ -10,7 +9,7 @@ use crate::parquet_write::schema::Column;
 use crate::parquet_write::util::{
     build_plain_page, encode_primitive_def_levels, BinaryMaxMinStats,
 };
-use parquet2::bloom_filter::hash_byte;
+use parquet2::bloom_filter::{hash_byte, BloomFilterBuilder};
 use parquet2::encoding::Encoding;
 use parquet2::page::Page;
 use parquet2::schema::types::PrimitiveType;
@@ -26,7 +25,7 @@ pub fn encode_fixed_len_bytes<const N: usize>(
     primitive_type: &PrimitiveType,
     options: WriteOptions,
     reverse: bool,
-    bloom_set: Option<Arc<Mutex<HashSet<u64>>>>,
+    bloom_set: Option<Arc<Mutex<BloomFilterBuilder>>>,
 ) -> ParquetResult<Vec<Page>> {
     let rows_per_page = rows_per_primitive_page(&options, primitive_type.physical_type);
     encode_column_chunk(
@@ -64,7 +63,7 @@ fn encode_fixed_plain_be<const N: usize>(
     buffer: &mut Vec<u8>,
     null_value: [u8; N],
     stats: &mut BinaryMaxMinStats,
-    mut bloom_hashes: Option<&mut HashSet<u64>>,
+    mut bloom_hashes: Option<&mut BloomFilterBuilder>,
 ) {
     for x in data.iter().filter(|&&x| x != null_value) {
         let mut reversed = [0u8; N];
@@ -84,7 +83,7 @@ fn encode_fixed_plain<const N: usize>(
     buffer: &mut Vec<u8>,
     null_value: [u8; N],
     stats: &mut BinaryMaxMinStats,
-    mut bloom_hashes: Option<&mut HashSet<u64>>,
+    mut bloom_hashes: Option<&mut BloomFilterBuilder>,
 ) {
     for x in data.iter().filter(|&&x| x != null_value) {
         buffer.extend_from_slice(x);
@@ -104,7 +103,7 @@ fn bytes_segments_to_page<const N: usize>(
     reverse: bool,
     options: WriteOptions,
     primitive_type: PrimitiveType,
-    mut bloom_hashes: Option<&mut HashSet<u64>>,
+    mut bloom_hashes: Option<&mut BloomFilterBuilder>,
 ) -> ParquetResult<Page> {
     let null_value = fixed_null_value::<N>();
     let num_rows = window.row_count;
@@ -182,7 +181,7 @@ pub fn bytes_to_page<const N: usize>(
     column_top: usize,
     options: WriteOptions,
     primitive_type: PrimitiveType,
-    bloom_hashes: Option<&mut HashSet<u64>>,
+    bloom_hashes: Option<&mut BloomFilterBuilder>,
 ) -> ParquetResult<Page> {
     let num_rows = column_top + data.len();
     let null_value = fixed_null_value::<N>();

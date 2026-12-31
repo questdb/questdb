@@ -26,6 +26,7 @@ package io.questdb.test.griffin.batch;
 
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.MicrosTimestampDriver;
 import io.questdb.cairo.sql.AtomicBooleanCircuitBreaker;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
@@ -34,26 +35,24 @@ import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
+import io.questdb.std.str.StringSink;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
+import java.util.Arrays;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * End-to-end SQL regression tests covering Round-2 Rust core fixes across BATCH and LEGACY engines.
+ * End-to-end SQL regression tests covering Round-2 Rust core fixes on the batch engine.
  */
 public class Round2RustCoreFixesTest extends AbstractBatchEngineTest {
 
-    private void assertBatchAndLegacy(String sql, String expected) throws Exception {
+    private void assertBatch(String sql, String expected) throws Exception {
         final QueryEngine prev = sqlExecutionContext.getQueryEngine();
         try {
-            sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
-            final String legacy;
-            try (RecordCursorFactory f = select(sql)) {
-                legacy = print(f);
-            }
-            TestUtils.assertEquals(sql + " (LEGACY)", expected, legacy);
             sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
             assertQuery(sql).noLeakCheck().noRandomAccess().sizeMayVary().returns(expected);
         } finally {
@@ -61,22 +60,42 @@ public class Round2RustCoreFixesTest extends AbstractBatchEngineTest {
         }
     }
 
-    private void assertBatchMatchesLegacyExact(String sql) throws Exception {
+    protected void assertBatch(String sql, String expected, String timestampColumn) throws Exception {
         final QueryEngine prev = sqlExecutionContext.getQueryEngine();
         try {
-            sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
-            final String legacy;
-            final String timestamp;
-            try (RecordCursorFactory f = select(sql)) {
-                final int tsIdx = f.getMetadata().getTimestampIndex();
-                timestamp = tsIdx < 0 ? null : f.getMetadata().getColumnName(tsIdx);
-                legacy = print(f);
-            }
             sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
-            assertQuery(sql).noLeakCheck().noRandomAccess().sizeMayVary().timestamp(timestamp).returns(legacy);
+            assertQuery(sql).noLeakCheck().noRandomAccess().sizeMayVary().timestamp(timestampColumn).returns(expected);
         } finally {
             sqlExecutionContext.setQueryEngine(prev);
         }
+    }
+
+    private static String runParallelBatchTwice(
+            SqlCompiler compiler,
+            SqlExecutionContext context,
+            String sql
+    ) throws Exception {
+        final QueryEngine prev = context.getQueryEngine();
+        try {
+            context.setQueryEngine(QueryEngine.BATCH);
+            try (RecordCursorFactory f = compiler.compile(sql, context).getRecordCursorFactory()) {
+                final String batch = print(f, context);
+                // Re-read the compiled cursor a second time to verify deterministic repeatability.
+                TestUtils.assertEquals(sql + " (second pass)", batch, print(f, context));
+                return batch;
+            }
+        } finally {
+            context.setQueryEngine(prev);
+        }
+    }
+
+    private static void assertParallelBatchTwice(
+            SqlCompiler compiler,
+            SqlExecutionContext context,
+            String sql,
+            String expected
+    ) throws Exception {
+        TestUtils.assertEquals(sql, expected, runParallelBatchTwice(compiler, context, sql));
     }
 
     private SqlExecutionCircuitBreaker tripAfterChecksBreaker(int tripAt) {
@@ -108,34 +127,9 @@ public class Round2RustCoreFixesTest extends AbstractBatchEngineTest {
         };
     }
 
-    private static void assertParallelBatchMatchesLegacy(
-            SqlCompiler compiler,
-            SqlExecutionContext context,
-            String sql
-    ) throws Exception {
-        final QueryEngine prev = context.getQueryEngine();
-        final String legacy;
-        final String batch;
-        try {
-            context.setQueryEngine(QueryEngine.LEGACY);
-            try (RecordCursorFactory f = compiler.compile(sql, context).getRecordCursorFactory()) {
-                legacy = print(f, context);
-            }
-            context.setQueryEngine(QueryEngine.BATCH);
-            try (RecordCursorFactory f = compiler.compile(sql, context).getRecordCursorFactory()) {
-                batch = print(f, context);
-                // Re-read the compiled cursor a second time to verify deterministic repeatability.
-                TestUtils.assertEquals(sql + " (second pass)", batch, print(f, context));
-            }
-        } finally {
-            context.setQueryEngine(prev);
-        }
-        TestUtils.assertEquals(sql, legacy, batch);
-    }
-
     /**
      * P0-5: multi-morsel single-bucket SAMPLE BY with mode, count_distinct, and string_distinct_agg
-     * keeps memory bounded and matches LEGACY across 4 drivers.
+     * keeps memory bounded and produces exact results across 4 drivers.
      */
     @Test
     public void testSampleByLongBucketModeDistinctAndStringDistinctAgg() throws Exception {
@@ -153,17 +147,37 @@ public class Round2RustCoreFixesTest extends AbstractBatchEngineTest {
                             """,
                     context
             );
-            assertParallelBatchMatchesLegacy(
+            // Values 10_000..10_003 each appear 400 times (4-way mode tie); 1,024 + 4 = 1,028 distinct values;
+            // string_distinct_agg of 's_0'..'s_255' joined by ',' has length 10*3 + 90*4 + 156*5 + 255 = 1,425.
+            final String ungroupedActual = runParallelBatchTwice(
                     compiler,
                     context,
                     "SELECT ts, mode(v) m, count_distinct(v) cd, length(string_distinct_agg(s, ',')) sl "
                             + "FROM sb_p05 SAMPLE BY 1y"
             );
-            assertParallelBatchMatchesLegacy(
+            final String[] lines = ungroupedActual.split("\n", -1);
+            Assert.assertEquals("ts\tm\tcd\tsl", lines[0]);
+            Assert.assertEquals(3, lines.length);
+            final String[] cells = lines[1].split("\t", -1);
+            Assert.assertEquals("2023-01-01T00:00:00.000000Z", cells[0]);
+            final long modeVal = Long.parseLong(cells[1]);
+            Assert.assertTrue("expected mode in [10000, 10003], got " + modeVal, modeVal >= 10_000L && modeVal <= 10_003L);
+            Assert.assertEquals("1028", cells[2]);
+            Assert.assertEquals("1425", cells[3]);
+
+            // Per group g in 0..3: mode(v) is uniquely 10_000 + g (count 400), count_distinct(v) = 256 + 1 = 257.
+            assertParallelBatchTwice(
                     compiler,
                     context,
                     "SELECT ts, g, mode(v) m, count_distinct(v) cd "
-                            + "FROM sb_p05 SAMPLE BY 1y ORDER BY ts, g"
+                            + "FROM sb_p05 SAMPLE BY 1y ORDER BY ts, g",
+                    """
+                            ts\tg\tm\tcd
+                            2023-01-01T00:00:00.000000Z\t0\t10000\t257
+                            2023-01-01T00:00:00.000000Z\t1\t10001\t257
+                            2023-01-01T00:00:00.000000Z\t2\t10002\t257
+                            2023-01-01T00:00:00.000000Z\t3\t10003\t257
+                            """
             );
         });
     }
@@ -188,7 +202,7 @@ public class Round2RustCoreFixesTest extends AbstractBatchEngineTest {
                                 (7, NULL, NULL)
                             """
             );
-            assertBatchAndLegacy(
+            assertBatch(
                     """
                             SELECT
                                 id,
@@ -236,7 +250,7 @@ public class Round2RustCoreFixesTest extends AbstractBatchEngineTest {
                                 (-0.0f, 6)
                             """
             );
-            assertBatchAndLegacy(
+            assertBatch(
                     """
                             SELECT * FROM piv_p15
                             PIVOT (
@@ -283,19 +297,41 @@ public class Round2RustCoreFixesTest extends AbstractBatchEngineTest {
                             """,
                     context
             );
+            // Independent Java reference model (QuestDB JOIN matches NULL = NULL on SYMBOL keys).
+            final Map<String, Long> smallMap = new HashMap<>();
+            smallMap.put(null, 10L);
+            for (int y = 2; y <= 25; y++) {
+                smallMap.put("sym_" + (y * 200), y * 10L);
+            }
+            long joinCount = 0;
+            long joinSv = 0;
+            long joinSw = 0;
+            long leftSv = 0;
+            for (int x = 1; x <= 20_000; x++) {
+                leftSv += x;
+                final String sym = (x % 500 == 0) ? null : ("sym_" + (x % 8_000));
+                if (smallMap.containsKey(sym)) {
+                    joinCount++;
+                    joinSv += x;
+                    joinSw += smallMap.get(sym);
+                }
+            }
+
             // P1-8: large stored SYMBOL probe (8,000 symbols) vs small build (25 symbols + NULL).
-            assertParallelBatchMatchesLegacy(
+            assertParallelBatchTwice(
                     compiler,
                     context,
-                    "SELECT count() c, sum(a.v) sv, sum(b.w) sw FROM sym_big a JOIN sym_small b ON a.s = b.s"
+                    "SELECT count() c, sum(a.v) sv, sum(b.w) sw FROM sym_big a JOIN sym_small b ON a.s = b.s",
+                    "c\tsv\tsw\n" + joinCount + "\t" + joinSv + "\t" + joinSw + "\n"
             );
-            assertParallelBatchMatchesLegacy(
+            assertParallelBatchTwice(
                     compiler,
                     context,
-                    "SELECT count() c, sum(a.v) sv FROM sym_big a LEFT JOIN sym_small b ON a.s = b.s"
+                    "SELECT count() c, sum(a.v) sv FROM sym_big a LEFT JOIN sym_small b ON a.s = b.s",
+                    "c\tsv\n20000\t" + leftSv + "\n"
             );
             // P1-7: UNION ALL growing dictionary on probe side.
-            assertParallelBatchMatchesLegacy(
+            assertParallelBatchTwice(
                     compiler,
                     context,
                     """
@@ -306,7 +342,8 @@ public class Round2RustCoreFixesTest extends AbstractBatchEngineTest {
                                 SELECT s, v FROM sym_big WHERE v > 10_000
                             ) u
                             JOIN sym_small b ON u.s = b.s
-                            """
+                            """,
+                    "c\tsv\n" + joinCount + "\t" + joinSv + "\n"
             );
         });
     }
@@ -357,20 +394,110 @@ public class Round2RustCoreFixesTest extends AbstractBatchEngineTest {
                     context
             );
 
+            // Independent two-pointer reference for keyed ASOF (LONG k).
+            final long[] lastR1ByK = new long[2048];
+            Arrays.fill(lastR1ByK, Long.MIN_VALUE);
+            int r = 1;
+            long asofSv = 0;
+            long asofSr = 0;
+            for (int x = 1; x <= 8_000; x++) {
+                final long lts = x * 5_000L;
+                while (r <= 40_000 && r * 1_000L <= lts) {
+                    lastR1ByK[r % 2048] = r * 3L;
+                    r++;
+                }
+                asofSv += x;
+                final long rv = lastR1ByK[x % 2048];
+                if (rv != Long.MIN_VALUE) {
+                    asofSr += rv;
+                }
+            }
+            final String expectedAsofK = "c\tsv\tsr\n8000\t" + asofSv + "\t" + asofSr + "\n";
+
+            // Independent two-pointer reference for sparse SYMBOL keyed ASOF (LIMIT 50).
+            final long[] lastR1BySym = new long[5000];
+            Arrays.fill(lastR1BySym, Long.MIN_VALUE);
+            r = 1;
+            long symSr = 0;
+            for (int x = 1; x <= 50; x++) {
+                final long lts = x * 5_000L;
+                while (r <= 40_000 && r * 1_000L <= lts) {
+                    lastR1BySym[r % 5000] = r * 3L;
+                    r++;
+                }
+                final long rv = lastR1BySym[x % 5000];
+                if (rv != Long.MIN_VALUE) {
+                    symSr += rv;
+                }
+            }
+            final String expectedAsofSym = "c\tsr\n50\t" + symSr + "\n";
+
+            // Independent two-pointer reference for multi-table HORIZON JOIN (LIMIT 500, offsets -1s, 0s, 1s).
+            final StringSink expectedHorizon = new StringSink();
+            expectedHorizon.put("offset\tc\ts1\ts2\n");
+            for (long offset : new long[]{-1_000_000L, 0L, 1_000_000L}) {
+                final long[] last1 = new long[2048];
+                final long[] last2 = new long[2048];
+                Arrays.fill(last1, Long.MIN_VALUE);
+                Arrays.fill(last2, Long.MIN_VALUE);
+                int r1 = 1;
+                int r2 = 1;
+                long s1 = 0;
+                long s2 = 0;
+                boolean has1 = false;
+                boolean has2 = false;
+                for (int x = 1; x <= 500; x++) {
+                    final long targetTs = x * 5_000L + offset;
+                    while (r1 <= 40_000 && r1 * 1_000L <= targetTs) {
+                        last1[r1 % 2048] = r1 * 3L;
+                        r1++;
+                    }
+                    while (r2 <= 40_000 && r2 * 1_000L <= targetTs) {
+                        last2[(r2 + 17) % 2048] = r2 * 7L;
+                        r2++;
+                    }
+                    final long v1 = last1[x % 2048];
+                    if (v1 != Long.MIN_VALUE) {
+                        s1 += v1;
+                        has1 = true;
+                    }
+                    final long v2 = last2[x % 2048];
+                    if (v2 != Long.MIN_VALUE) {
+                        s2 += v2;
+                        has2 = true;
+                    }
+                }
+                expectedHorizon.put(offset).put("\t500\t");
+                if (has1) {
+                    expectedHorizon.put(s1);
+                } else {
+                    expectedHorizon.put("null");
+                }
+                expectedHorizon.put('\t');
+                if (has2) {
+                    expectedHorizon.put(s2);
+                } else {
+                    expectedHorizon.put("null");
+                }
+                expectedHorizon.put('\n');
+            }
+
             // P1-15: multi-thread keyed ASOF JOIN on LONG (`DirectFixed` + `SharedSegments`).
-            assertParallelBatchMatchesLegacy(
+            assertParallelBatchTwice(
                     compiler,
                     context,
-                    "SELECT count() c, sum(a.v) sv, sum(b.r1v) sr FROM tj_left a ASOF JOIN tj_r1 b ON (k)"
+                    "SELECT count() c, sum(a.v) sv, sum(b.r1v) sr FROM tj_left a ASOF JOIN tj_r1 b ON (k)",
+                    expectedAsofK
             );
             // Time M5: sparse >4,096 SYMBOL keyed ASOF JOIN.
-            assertParallelBatchMatchesLegacy(
+            assertParallelBatchTwice(
                     compiler,
                     context,
-                    "SELECT count() c, sum(b.r1v) sr FROM (SELECT * FROM tj_left LIMIT 50) a ASOF JOIN tj_r1 b ON (sym)"
+                    "SELECT count() c, sum(b.r1v) sr FROM (SELECT * FROM tj_left LIMIT 50) a ASOF JOIN tj_r1 b ON (sym)",
+                    expectedAsofSym
             );
             // C4: multi-table HORIZON JOIN sharing DirectFixed key state across two right tables.
-            assertParallelBatchMatchesLegacy(
+            assertParallelBatchTwice(
                     compiler,
                     context,
                     """
@@ -380,15 +507,17 @@ public class Round2RustCoreFixesTest extends AbstractBatchEngineTest {
                             HORIZON JOIN tj_r2 r2 ON (k)
                             RANGE FROM -1s TO 1s STEP 1s AS h
                             ORDER BY h.offset
-                            """
+                            """,
+                    expectedHorizon.toString()
             );
             // F4: ASOF JOIN with a large per-query memory limit (64 MiB).
             setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 64L << 20);
             try {
-                assertParallelBatchMatchesLegacy(
+                assertParallelBatchTwice(
                         compiler,
                         context,
-                        "SELECT count() c, sum(a.v) sv, sum(b.r1v) sr FROM tj_left a ASOF JOIN tj_r1 b ON (k)"
+                        "SELECT count() c, sum(a.v) sv, sum(b.r1v) sr FROM tj_left a ASOF JOIN tj_r1 b ON (k)",
+                        expectedAsofK
                 );
             } finally {
                 setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
@@ -445,7 +574,7 @@ public class Round2RustCoreFixesTest extends AbstractBatchEngineTest {
                 sqlExecutionContext.setQueryEngine(prev);
             }
             // Normal execution after cancellation must succeed cleanly.
-            assertBatchAndLegacy(
+            assertBatch(
                     "SELECT g, count(v) c FROM mode_cancel GROUP BY g ORDER BY g",
                     "g\tc\n0\t100000\n1\t100000\n"
             );
@@ -496,52 +625,126 @@ public class Round2RustCoreFixesTest extends AbstractBatchEngineTest {
 
             // M1: weak filter + plain-column aggregate.
             // sum(101..4000) = (101 + 4000) * 3900 / 2 = 7_996_950; *3 = 23_990_850; *0.5 = 3_998_475.0
-            assertBatchAndLegacy(
+            assertBatch(
                     "SELECT count() c, sum(l2) sl, sum(d) sd FROM ex_p3 WHERE i > 100",
                     "c\tsl\tsd\n3900\t23990850\t3998475.0\n"
             );
 
-            // M2: anchored & class-run regex on Parquet VARCHAR_SLICE and STRING.
-            final String[] regexSqls = {
-                    "SELECT count() c FROM ex_p3 WHERE v ~ '^https?://www'",
-                    "SELECT count() c FROM ex_p3 WHERE v ~ '^https'",
-                    "SELECT count() c FROM ex_p3 WHERE v ~ 'final$'",
-                    "SELECT count() c FROM ex_p3 WHERE v ~ '[0-9]{6}'",
-                    "SELECT count() c FROM ex_p3 WHERE v ~ '/[0-9]{7}'",
-                    "SELECT count() c FROM ex_p3 WHERE s ~ '[0-9]{6}'",
-                    "SELECT count() c FROM ex_p3 WHERE s ~ '/[0-9]{7}'",
-                    "SELECT count() c FROM ex_p3 WHERE s ~ '^https?://www'",
-                    "SELECT count() c FROM ex_p3 WHERE s ~ 'final$'"
-            };
-            for (String sql : regexSqls) {
-                assertBatchMatchesLegacyExact(sql);
+            // Independent reference counts over x = 1..4_000 for M2, M3, and P3.
+            final long loTs = MicrosTimestampDriver.floor("2023-11-14T22:15:00.000000Z");
+            final long hiTs = MicrosTimestampDriver.floor("2023-11-14T22:45:00.000000Z");
+            final long loDt = loTs / 1_000L;
+            final long hiDt = hiTs / 1_000L;
+            long httpsWww = 0;
+            long httpsPrefix = 0;
+            long finalSuffix = 0;
+            long digits6 = 0;
+            long slashDigits7 = 0;
+            long betweenDt = 0;
+            long betweenL2 = 0;
+            long betweenTs = 0;
+            long sumStrposSh = 0;
+            long abcCount = 0;
+            long abcPosSum = 0;
+            long lowerKilo = 0;
+            long lowerId = 0;
+            for (int x = 1; x <= 4_000; x++) {
+                final int r6 = x % 6;
+                final String text = switch (r6) {
+                    case 0 -> "https://www.example.com/item/1234567/final";
+                    case 1 -> "http://www.example.com/123456/end";
+                    case 2 -> "https://api.example.com/final";
+                    case 3 -> "KİLO";
+                    case 4 -> "İD";
+                    default -> "other_abc_value";
+                };
+                if (r6 == 0 || r6 == 1) {
+                    httpsWww++;
+                    digits6++;
+                }
+                if (r6 == 0 || r6 == 2) {
+                    httpsPrefix++;
+                    finalSuffix++;
+                }
+                if (r6 == 0) {
+                    slashDigits7++;
+                }
+                final long ts = 1_700_000_000_000_000L + x * 1_000_000L;
+                final long l2 = x * 3L;
+                if (x % 10 != 5) {
+                    if (x % 7 != 0) {
+                        final long dt = 1_700_000_000_000L + x * 1_000L;
+                        if (dt >= loDt && dt <= hiDt) {
+                            betweenDt++;
+                        }
+                    }
+                    if (l2 >= 300L && l2 <= 9_000L) {
+                        betweenL2++;
+                    }
+                    if (ts >= loTs && ts <= hiTs) {
+                        betweenTs++;
+                    }
+                }
+                // sh: 99 ('c') when x%3==0, 0 (CharConstant.ZERO -> NULL) when x%3==1, 97 ('a') when x%3==2
+                final int r3 = x % 3;
+                if (r3 != 1) {
+                    final char needle = (char) (r3 == 0 ? 99 : 97);
+                    final int pos = text.indexOf(needle);
+                    sumStrposSh += (pos >= 0 ? pos + 1 : 0);
+                }
+                final int abcIdx = text.indexOf("abc");
+                if (abcIdx >= 0) {
+                    abcCount++;
+                    abcPosSum += abcIdx + 1;
+                }
+                if (r6 == 3) {
+                    lowerKilo++;
+                } else if (r6 == 4) {
+                    lowerId++;
+                }
             }
+
+            // M2: anchored & class-run regex on Parquet VARCHAR_SLICE and STRING.
+            assertBatch("SELECT count() c FROM ex_p3 WHERE v ~ '^https?://www'", "c\n" + httpsWww + "\n");
+            assertBatch("SELECT count() c FROM ex_p3 WHERE v ~ '^https'", "c\n" + httpsPrefix + "\n");
+            assertBatch("SELECT count() c FROM ex_p3 WHERE v ~ 'final$'", "c\n" + finalSuffix + "\n");
+            assertBatch("SELECT count() c FROM ex_p3 WHERE v ~ '[0-9]{6}'", "c\n" + digits6 + "\n");
+            assertBatch("SELECT count() c FROM ex_p3 WHERE v ~ '/[0-9]{7}'", "c\n" + slashDigits7 + "\n");
+            assertBatch("SELECT count() c FROM ex_p3 WHERE s ~ '[0-9]{6}'", "c\n" + digits6 + "\n");
+            assertBatch("SELECT count() c FROM ex_p3 WHERE s ~ '/[0-9]{7}'", "c\n" + slashDigits7 + "\n");
+            assertBatch("SELECT count() c FROM ex_p3 WHERE s ~ '^https?://www'", "c\n" + httpsWww + "\n");
+            assertBatch("SELECT count() c FROM ex_p3 WHERE s ~ 'final$'", "c\n" + finalSuffix + "\n");
 
             // M3: DATE / LONG / TIMESTAMP BETWEEN behind another condition (with NULLs).
-            final String[] betweenSqls = {
+            assertBatch(
                     "SELECT count() c FROM ex_p3 WHERE j <> 5 AND dt BETWEEN '2023-11-14T22:15:00.000000Z' AND '2023-11-14T22:45:00.000000Z'",
+                    "c\n" + betweenDt + "\n"
+            );
+            assertBatch(
                     "SELECT count() c FROM ex_p3 WHERE j <> 5 AND l2 BETWEEN 300 AND 9000",
-                    "SELECT count() c FROM ex_p3 WHERE j <> 5 AND ts BETWEEN '2023-11-14T22:15:00.000000Z' AND '2023-11-14T22:45:00.000000Z'"
-            };
-            for (String sql : betweenSqls) {
-                assertBatchMatchesLegacyExact(sql);
-            }
+                    "c\n" + betweenL2 + "\n"
+            );
+            assertBatch(
+                    "SELECT count() c FROM ex_p3 WHERE j <> 5 AND ts BETWEEN '2023-11-14T22:15:00.000000Z' AND '2023-11-14T22:45:00.000000Z'",
+                    "c\n" + betweenTs + "\n"
+            );
 
             // P3: strpos(text, short_col), strpos > 0, lower(col) = 'kilo'/'id' with U+0130 & U+212A.
-            final String[] textSqls = {
+            assertBatch(
                     "SELECT sum(strpos(s, sh)) ps, sum(strpos(v, sh)) pv FROM ex_p3",
-                    "SELECT count() c FROM ex_p3 WHERE strpos(v, 'abc') > 0",
-                    "SELECT count() c FROM ex_p3 WHERE strpos(v, 'abc') >= 1",
+                    "ps\tpv\n" + sumStrposSh + "\t" + sumStrposSh + "\n"
+            );
+            assertBatch("SELECT count() c FROM ex_p3 WHERE strpos(v, 'abc') > 0", "c\n" + abcCount + "\n");
+            assertBatch("SELECT count() c FROM ex_p3 WHERE strpos(v, 'abc') >= 1", "c\n" + abcCount + "\n");
+            assertBatch(
                     "SELECT sum(strpos(v, 'abc')) p, count() c FROM ex_p3 WHERE strpos(v, 'abc') > 0",
-                    "SELECT count() c FROM ex_p3 WHERE strpos(s, 'abc') > 0",
-                    "SELECT count() c FROM ex_p3 WHERE lower(v) = 'kilo'",
-                    "SELECT count() c FROM ex_p3 WHERE lower(v) = 'id'",
-                    "SELECT count() c FROM ex_p3 WHERE lower(s) = 'kilo'",
-                    "SELECT count() c FROM ex_p3 WHERE lower(s) = 'id'"
-            };
-            for (String sql : textSqls) {
-                assertBatchMatchesLegacyExact(sql);
-            }
+                    "p\tc\n" + abcPosSum + "\t" + abcCount + "\n"
+            );
+            assertBatch("SELECT count() c FROM ex_p3 WHERE strpos(s, 'abc') > 0", "c\n" + abcCount + "\n");
+            assertBatch("SELECT count() c FROM ex_p3 WHERE lower(v) = 'kilo'", "c\n" + lowerKilo + "\n");
+            assertBatch("SELECT count() c FROM ex_p3 WHERE lower(v) = 'id'", "c\n" + lowerId + "\n");
+            assertBatch("SELECT count() c FROM ex_p3 WHERE lower(s) = 'kilo'", "c\n" + lowerKilo + "\n");
+            assertBatch("SELECT count() c FROM ex_p3 WHERE lower(s) = 'id'", "c\n" + lowerId + "\n");
         });
     }
 
@@ -564,7 +767,7 @@ public class Round2RustCoreFixesTest extends AbstractBatchEngineTest {
                             FROM long_sequence(128)
                             """
             );
-            assertBatchAndLegacy(
+            assertBatch(
                     "SELECT sum(d) sd, avg(d) ad, ksum(d) kd, nsum(d) nd FROM v2_l3",
                     "sd\tad\tkd\tnd\n0.0\t0.0\t0.0\t0.0\n"
             );
@@ -632,10 +835,90 @@ public class Round2RustCoreFixesTest extends AbstractBatchEngineTest {
                         RANGE BETWEEN 200000 PRECEDING AND 50000 FOLLOWING
                     ORDER BY a.ts
                     """;
+            final StringSink expectedWj = new StringSink();
+            expectedWj.put("ts\tfv\tfnv\tlv\tlnv\tminv\tmaxv\tmins\tmaxs\n");
+            for (int x = 1; x <= 200; x++) {
+                final long aTs = 1_700_000_000_000_000L + x * 10_000L;
+                final int sym = x % 4;
+                final int yLo = x * 10 - 200;
+                final int yHi = Math.min(2_500, x * 10 + 50);
+                boolean hasAny = false;
+                String fv = null;
+                String fnv = null;
+                String lv = null;
+                String lnv = null;
+                String minv = null;
+                String maxv = null;
+                String mins = null;
+                String maxs = null;
+
+                // Default WINDOW JOIN includes the prevailing row (< yLo) when no matching row exists at exact yLo.
+                final boolean hasMatchAtLo = yLo >= 1 && yLo <= 2_500 && (yLo % 4) == sym;
+                int prevailingY = -1;
+                if (!hasMatchAtLo && yLo > 1) {
+                    for (int py = Math.min(2_500, yLo - 1); py >= 1; py--) {
+                        if ((py % 4) == sym) {
+                            prevailingY = py;
+                            break;
+                        }
+                    }
+                }
+                final int startY = Math.max(1, yLo);
+                for (int phase = 0; phase < 2; phase++) {
+                    final int fromY = phase == 0 ? prevailingY : startY;
+                    final int toY = phase == 0 ? prevailingY : yHi;
+                    if (fromY < 1) {
+                        continue;
+                    }
+                    for (int y = fromY; y <= toY; y++) {
+                        if ((y % 4) != sym) {
+                            continue;
+                        }
+                        final String v = (y % 5 == 0) ? null : ("txt_" + (y % 23));
+                        final String s = (y % 5 == 0) ? null : ("str_" + (y % 19));
+                        if (!hasAny) {
+                            hasAny = true;
+                            fv = v;
+                        }
+                        lv = v;
+                        if (v != null) {
+                            if (fnv == null) {
+                                fnv = v;
+                            }
+                            lnv = v;
+                            if (minv == null || v.compareTo(minv) < 0) {
+                                minv = v;
+                            }
+                            if (maxv == null || v.compareTo(maxv) > 0) {
+                                maxv = v;
+                            }
+                        }
+                        if (s != null) {
+                            if (mins == null || s.compareTo(mins) < 0) {
+                                mins = s;
+                            }
+                            if (maxs == null || s.compareTo(maxs) > 0) {
+                                maxs = s;
+                            }
+                        }
+                    }
+                }
+                MicrosTimestampDriver.INSTANCE.append(expectedWj, aTs);
+                expectedWj.put('\t').put(fv != null ? fv : "")
+                        .put('\t').put(fnv != null ? fnv : "")
+                        .put('\t').put(lv != null ? lv : "")
+                        .put('\t').put(lnv != null ? lnv : "")
+                        .put('\t').put(minv != null ? minv : "")
+                        .put('\t').put(maxv != null ? maxv : "")
+                        .put('\t').put(mins != null ? mins : "")
+                        .put('\t').put(maxs != null ? maxs : "")
+                        .put('\n');
+            }
+
             final QueryEngine prevEngine = sqlExecutionContext.getQueryEngine();
             try {
                 setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 64L << 20);
-                assertBatchMatchesLegacyExact(wjSql);
+                assertBatch(wjSql, expectedWj.toString(), "ts");
 
                 // H6: cancel WINDOW JOIN over Parquet with a right-side filter stage under a memory
                 // limit at several trip points (including mid-slice); must throw cancellation cleanly
@@ -674,37 +957,15 @@ public class Round2RustCoreFixesTest extends AbstractBatchEngineTest {
             execute("INSERT INTO ex_a VALUES (1), (5), (10), (20), (NULL)");
             execute("INSERT INTO ex_b VALUES (3), (12), (NULL), (7), (15)");
 
-            final QueryEngine prev = sqlExecutionContext.getQueryEngine();
-            try {
-                // Cross-check QuestDB's NULL >= NULL / NULL <= NULL semantics against LEGACY CROSS JOIN.
-                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
-                final String ltOracle;
-                final String geOracle;
-                try (RecordCursorFactory f = select("SELECT DISTINCT a.v FROM ex_a a CROSS JOIN ex_b b WHERE a.v < b.v ORDER BY a.v")) {
-                    ltOracle = print(f);
-                }
-                try (RecordCursorFactory f = select("SELECT DISTINCT a.v FROM ex_a a CROSS JOIN ex_b b WHERE a.v >= b.v ORDER BY a.v")) {
-                    geOracle = print(f);
-                }
-                TestUtils.assertEquals("v\n1\n5\n10\n", ltOracle);
-                TestUtils.assertEquals("v\nnull\n5\n10\n20\n", geOracle);
-
-                sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
-                assertQuery("SELECT a.v FROM ex_a a WHERE EXISTS (SELECT 1 FROM ex_b b WHERE a.v < b.v) ORDER BY a.v")
-                        .noLeakCheck().noRandomAccess().sizeMayVary()
-                        .returns(ltOracle);
-                assertQuery("SELECT a.v FROM ex_a a WHERE NOT EXISTS (SELECT 1 FROM ex_b b WHERE a.v > b.v) ORDER BY a.v")
-                        .noLeakCheck().noRandomAccess().sizeMayVary()
-                        .returns("v\nnull\n1\n");
-                assertQuery("SELECT a.v FROM ex_a a WHERE EXISTS (SELECT 1 FROM ex_b b WHERE a.v >= b.v) ORDER BY a.v")
-                        .noLeakCheck().noRandomAccess().sizeMayVary()
-                        .returns(geOracle);
-                assertQuery("SELECT a.v FROM ex_a a WHERE NOT EXISTS (SELECT 1 FROM ex_b b WHERE a.v <= b.v) ORDER BY a.v")
-                        .noLeakCheck().noRandomAccess().sizeMayVary()
-                        .returns("v\n20\n");
-            } finally {
-                sqlExecutionContext.setQueryEngine(prev);
-            }
+            // QuestDB's NULL >= NULL / NULL <= NULL semantics match CROSS JOIN directly.
+            final String ltExpected = "v\n1\n5\n10\n";
+            final String geExpected = "v\nnull\n5\n10\n20\n";
+            assertBatch("SELECT DISTINCT a.v FROM ex_a a CROSS JOIN ex_b b WHERE a.v < b.v ORDER BY a.v", ltExpected);
+            assertBatch("SELECT DISTINCT a.v FROM ex_a a CROSS JOIN ex_b b WHERE a.v >= b.v ORDER BY a.v", geExpected);
+            assertBatch("SELECT a.v FROM ex_a a WHERE EXISTS (SELECT 1 FROM ex_b b WHERE a.v < b.v) ORDER BY a.v", ltExpected);
+            assertBatch("SELECT a.v FROM ex_a a WHERE NOT EXISTS (SELECT 1 FROM ex_b b WHERE a.v > b.v) ORDER BY a.v", "v\nnull\n1\n");
+            assertBatch("SELECT a.v FROM ex_a a WHERE EXISTS (SELECT 1 FROM ex_b b WHERE a.v >= b.v) ORDER BY a.v", geExpected);
+            assertBatch("SELECT a.v FROM ex_a a WHERE NOT EXISTS (SELECT 1 FROM ex_b b WHERE a.v <= b.v) ORDER BY a.v", "v\n20\n");
         });
     }
 }

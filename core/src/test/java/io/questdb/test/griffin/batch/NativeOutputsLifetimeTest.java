@@ -323,6 +323,7 @@ public class NativeOutputsLifetimeTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t AS (SELECT x, 's' || x str, timestamp_sequence('2024-01-01', 86_400_000_000L) ts FROM long_sequence(5)) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE u_str AS (SELECT 's3'::STRING s, '2024-01-03T00:00:00.000000Z'::VARCHAR vts, '2024-01-03'::TIMESTAMP ts)");
+            final QueryEngine prev = sqlExecutionContext.getQueryEngine();
             sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
             try {
                 // 1. Scalar STRING comparison (reuses Scalar.sink across executions)
@@ -368,7 +369,7 @@ public class NativeOutputsLifetimeTest extends AbstractCairoTest {
                     }
                 }
             } finally {
-                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                sqlExecutionContext.setQueryEngine(prev);
             }
         });
     }
@@ -380,6 +381,7 @@ public class NativeOutputsLifetimeTest extends AbstractCairoTest {
             execute("CREATE TABLE s AS (SELECT x FROM long_sequence(3))");
             final String sql = "SELECT x FROM t WHERE x > (SELECT min(x) FROM s) AND x <= (SELECT max(x) + 2 FROM s)";
             final long beforeDefault = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT);
+            final QueryEngine prev = sqlExecutionContext.getQueryEngine();
             sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
             try (RecordCursorFactory factory = select(sql)) {
                 setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 1L << 20);
@@ -416,7 +418,7 @@ public class NativeOutputsLifetimeTest extends AbstractCairoTest {
                 }
             } finally {
                 setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
-                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                sqlExecutionContext.setQueryEngine(prev);
             }
             Assert.assertEquals(beforeDefault, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT));
         });

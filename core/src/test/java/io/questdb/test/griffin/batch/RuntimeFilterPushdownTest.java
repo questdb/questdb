@@ -48,6 +48,9 @@ import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
 import java.util.stream.Collectors;
 
 /**
@@ -480,6 +483,18 @@ public class RuntimeFilterPushdownTest extends AbstractCairoTest {
             // Composite (INT, INT) where partial matches (matching k1 only or k2 only) must be rejected
             final String compIntSql = "SELECT /*+ leading(f d) runtime_filter */ f.id, d.did"
                     + " FROM comp_fact f JOIN comp_dim d ON f.k1 = d.k1 AND f.k2 = d.k2";
+            final List<String> compExpected = new ArrayList<>();
+            for (int id = 1; id <= 4_000; id++) {
+                final int k1 = id % 50;
+                final int k2 = id % 40;
+                for (int did = 1; did <= 15; did++) {
+                    if (k1 == did % 50 && k2 == (did * 3) % 40) {
+                        compExpected.add(id + "\t" + did);
+                    }
+                }
+            }
+            Collections.sort(compExpected);
+            assertExpectedBatch(compIntSql, "id\tdid\n" + String.join("\n", compExpected), compiler, context);
             assertRows(compIntSql, stripRfHint(compIntSql), compiler, context);
             final String compPlan = explain("EXPLAIN " + compIntSql, QueryEngine.BATCH, compiler, context);
             TestUtils.assertContains(compPlan, "rf#1+rf#2");
@@ -494,6 +509,7 @@ public class RuntimeFilterPushdownTest extends AbstractCairoTest {
                     "SELECT /*+ leading(f d) runtime_filter */ f.id, d.did FROM comp_fact f JOIN empty_dim d ON f.k1 = d.k1",
                     "SELECT /*+ leading(f d) runtime_filter */ f.id, d.did FROM comp_fact f JOIN (SELECT * FROM comp_dim WHERE did < 0) d ON f.k1 = d.k1",
             }) {
+                assertExpectedBatch(emptySql, "id\tdid\n", compiler, context);
                 assertRows(emptySql, stripRfHint(emptySql), compiler, context);
                 final String analyze = explain("EXPLAIN ANALYZE " + emptySql, QueryEngine.BATCH, compiler, context);
                 TestUtils.assertContains(analyze, "empty");
@@ -516,9 +532,20 @@ public class RuntimeFilterPushdownTest extends AbstractCairoTest {
                 TestUtils.assertNotContains(plan, "Dynamic Filter");
             }
 
-            // LEGACY ignores runtime_filter cleanly and returns identical rows
+            // LEGACY ignores runtime_filter cleanly, and BATCH with/without runtime_filter matches exact expected rows
             final String legacyPlan = explain("EXPLAIN " + rfSql, QueryEngine.LEGACY, compiler, context);
             TestUtils.assertNotContains(legacyPlan, "dynamic filter build");
+            final List<String> expectedFactDim = new ArrayList<>();
+            for (int id = 1; id <= 2_400; id++) {
+                final int k = id % 400;
+                for (int did = 1; did <= 12; did++) {
+                    if (k == (did * 13) % 400) {
+                        expectedFactDim.add(id + "\t" + did);
+                    }
+                }
+            }
+            Collections.sort(expectedFactDim);
+            assertExpectedBatch(rfSql, "id\tdid\n" + String.join("\n", expectedFactDim), compiler, context);
             assertRows(rfSql, baseSql, compiler, context);
         });
     }
@@ -530,10 +557,41 @@ public class RuntimeFilterPushdownTest extends AbstractCairoTest {
             engine.execute("CREATE TABLE nd AS (SELECT x did, CASE WHEN x <= 3 THEN NULL ELSE (x % 100)::INT END k FROM long_sequence(10))", context);
             engine.execute("CREATE TABLE nd_only_null AS (SELECT x did, NULL::INT k FROM long_sequence(5))", context);
 
-            // Standard SQL equality: NULL != NULL
+            // QuestDB join equality matches NULL = NULL
+            final List<String> expectedNullJoin = new ArrayList<>();
+            final List<String> expectedOnlyNullJoin = new ArrayList<>();
+            for (int id = 1; id <= 1_000; id++) {
+                final boolean isNullLeft = id % 4 == 0;
+                final int k = id % 100;
+                for (int did = 1; did <= 10; did++) {
+                    final boolean isNullRight = did <= 3;
+                    if (isNullLeft && isNullRight || !isNullLeft && !isNullRight && k == did % 100) {
+                        expectedNullJoin.add(id + "\t" + did);
+                    }
+                }
+                if (isNullLeft) {
+                    for (int did = 1; did <= 5; did++) {
+                        expectedOnlyNullJoin.add(id + "\t" + did);
+                    }
+                }
+            }
+            Collections.sort(expectedNullJoin);
+            Collections.sort(expectedOnlyNullJoin);
+            assertExpectedBatch(
+                    "SELECT /*+ leading(f d) runtime_filter */ f.id, d.did FROM nf f JOIN nd d ON f.k = d.k",
+                    "id\tdid\n" + String.join("\n", expectedNullJoin),
+                    compiler,
+                    context
+            );
             assertRows(
                     "SELECT /*+ leading(f d) runtime_filter */ f.id, d.did FROM nf f JOIN nd d ON f.k = d.k",
                     "SELECT f.id, d.did FROM nf f JOIN nd d ON f.k = d.k",
+                    compiler,
+                    context
+            );
+            assertExpectedBatch(
+                    "SELECT /*+ leading(f d) runtime_filter */ f.id, d.did FROM nf f JOIN nd_only_null d ON f.k = d.k",
+                    "id\tdid\n" + String.join("\n", expectedOnlyNullJoin),
                     compiler,
                     context
             );
@@ -545,9 +603,21 @@ public class RuntimeFilterPushdownTest extends AbstractCairoTest {
             );
 
             // Null-matching join via INTERSECT / EXCEPT / IS NOT DISTINCT FROM (when supported)
+            assertExpectedBatch(
+                    "SELECT /*+ runtime_filter */ k FROM nf INTERSECT SELECT k FROM nd",
+                    "k\n10\n5\n6\n7\n9\nnull",
+                    compiler,
+                    context
+            );
             assertRows(
                     "SELECT /*+ runtime_filter */ k FROM nf INTERSECT SELECT k FROM nd",
                     "SELECT k FROM nf INTERSECT SELECT k FROM nd",
+                    compiler,
+                    context
+            );
+            assertExpectedBatch(
+                    "SELECT /*+ runtime_filter */ k FROM nf INTERSECT SELECT k FROM nd_only_null",
+                    "k\nnull",
                     compiler,
                     context
             );
@@ -733,10 +803,11 @@ public class RuntimeFilterPushdownTest extends AbstractCairoTest {
                     context
             );
 
-            // 1. SYMBOL_INDEX + Level 1 designated-timestamp RF pruning (must prune partitions and match LEGACY).
+            // 1. SYMBOL_INDEX + Level 1 designated-timestamp RF pruning (must prune partitions and match exact row).
             final String symIdxSql = "SELECT /*+ leading(f d) runtime_filter */ f.id, f.sym, d.did"
                     + " FROM (SELECT id, sym, ts FROM idx_fact WHERE sym = 's1') f"
                     + " JOIN idx_dim d ON f.ts = d.ts";
+            assertExpectedBatch(symIdxSql, "id\tsym\tdid\n969\ts1\t8", compiler, context);
             assertRows(symIdxSql, stripRfHint(symIdxSql), compiler, context);
             final String symIdxAnalyze = explain("EXPLAIN ANALYZE " + symIdxSql, QueryEngine.BATCH, compiler, context);
             TestUtils.assertContains(symIdxAnalyze, "pruned partitions ");
@@ -790,24 +861,26 @@ public class RuntimeFilterPushdownTest extends AbstractCairoTest {
             final String smallerIdxSql = "SELECT /*+ runtime_filter */ f.id, s.id sid"
                     + " FROM (SELECT id, sym, ts FROM idx_fact WHERE sym = 's1') f"
                     + " JOIN (SELECT id, sym, ts FROM idx_small WHERE sym = 's1') s ON f.ts = s.ts";
-            final String smallerExpected = rows(stripRfHint(smallerIdxSql), QueryEngine.LEGACY, compiler, context);
-            Assert.assertTrue("expected non-empty indexed BuildSide.SMALLER result:\n" + smallerExpected,
-                    smallerExpected.split("\n").length > 1);
+            assertExpectedBatch(
+                    smallerIdxSql,
+                    "id\tsid\n961\t1\n969\t9\n977\t17\n985\t25\n993\t33",
+                    compiler,
+                    context
+            );
             assertRows(smallerIdxSql, stripRfHint(smallerIdxSql), compiler, context);
 
             // 7. Backward indexed scan + Level 1 RF under PARALLEL(1) and PARALLEL(4).
             final String bwdIdxSql = "SELECT /*+ leading(f d) runtime_filter */ f.id, f.sym, d.did"
                     + " FROM (SELECT id, sym, ts FROM idx_fact WHERE sym = 's1' ORDER BY ts DESC) f"
                     + " JOIN idx_dim d ON f.ts = d.ts";
-            final String bwdExpected = rows(stripRfHint(bwdIdxSql), QueryEngine.LEGACY, compiler, context);
-            Assert.assertTrue("expected non-empty backward indexed result:\n" + bwdExpected,
-                    bwdExpected.split("\n").length > 1);
+            assertExpectedBatch(bwdIdxSql, "id\tsym\tdid\n969\ts1\t8", compiler, context);
             assertRows(bwdIdxSql, stripRfHint(bwdIdxSql), compiler, context);
 
             // 8. Non-existent indexed symbol key (index.isEmpty() == true) + Level 1 RF under PARALLEL(1) and PARALLEL(4).
             final String missingKeyIdxSql = "SELECT /*+ leading(f d) runtime_filter */ f.id, f.sym, d.did"
                     + " FROM (SELECT id, sym, ts FROM idx_fact WHERE sym = 's_missing') f"
                     + " JOIN idx_dim d ON f.ts = d.ts";
+            assertExpectedBatch(missingKeyIdxSql, "id\tsym\tdid\n", compiler, context);
             assertRows(missingKeyIdxSql, stripRfHint(missingKeyIdxSql), compiler, context);
         });
     }
@@ -1029,13 +1102,17 @@ public class RuntimeFilterPushdownTest extends AbstractCairoTest {
         ));
     }
 
-    private static void assertRows(String sql, String reference, SqlCompiler compiler, SqlExecutionContext context) throws Exception {
-        final String expected = rows(reference, QueryEngine.LEGACY, compiler, context);
+    private static void assertExpectedBatch(String sql, String expected, SqlCompiler compiler, SqlExecutionContext context) throws Exception {
         assertBatchMatchesWithToTop(sql, expected, compiler, context);
         final String serial = sql.contains("/*+ ")
                 ? sql.replace("/*+ ", "/*+ parallel(1) ")
                 : sql.replaceFirst("SELECT ", "SELECT /*+ parallel(1) */ ");
         assertBatchMatchesWithToTop(serial, expected, compiler, context);
+    }
+
+    private static void assertRows(String sql, String reference, SqlCompiler compiler, SqlExecutionContext context) throws Exception {
+        final String expected = rows(reference, QueryEngine.BATCH, compiler, context);
+        assertExpectedBatch(sql, expected, compiler, context);
     }
 
     private static void assertBatchMatchesWithToTop(String sql, String expected, SqlCompiler compiler, SqlExecutionContext context) throws Exception {

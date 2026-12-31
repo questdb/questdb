@@ -27,6 +27,7 @@ package io.questdb.test.griffin.batch;
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.CursorPrinter;
+import io.questdb.cairo.MicrosTimestampDriver;
 import io.questdb.cairo.read.ScanReadMode;
 import io.questdb.cairo.sql.AtomicBooleanCircuitBreaker;
 import io.questdb.cairo.sql.BindVariableService;
@@ -80,6 +81,13 @@ public class BatchGroupLimitTest extends AbstractCairoTest {
                         "SELECT UserID, SearchPhrase, count(*) c, sum(v) s FROM hits GROUP BY UserID, SearchPhrase",
                         2
                 );
+                Assert.assertEquals(6_000, ref.size());
+                // Independently verify sample group g=1 (x = 1, 6001, ..., 36001 -> 7 rows)
+                long g1Sum = 0;
+                for (int x = 1; x <= 40_000; x += 6_000) {
+                    g1Sum += x % 1_000;
+                }
+                Assert.assertEquals("7\t" + g1Sum, ref.get((1_000_003L - 50_000L) + "\ts1"));
 
                 final String singleBindSql = "SELECT UserID, SearchPhrase, count(*) c, sum(v) s "
                         + "FROM hits GROUP BY UserID, SearchPhrase LIMIT $1";
@@ -162,13 +170,34 @@ public class BatchGroupLimitTest extends AbstractCairoTest {
                 engine.getBatchTestHooks().setSmallDataShared(true);
                 createHitsTable(engine, context, 32_000, 1_500);
 
-                // 1. ORDER BY must NOT cap: exact match with LEGACY.
-                assertExactMatchesLegacy(
+                // 1. ORDER BY must NOT cap: verify exact top 10 against Java-computed expected output.
+                final StringSink expectedOrderByTop10 = new StringSink();
+                expectedOrderByTop10.put("UserID\tSearchPhrase\tc\ts\n");
+                for (int g = 1; g <= 10; g++) {
+                    long sumV = 0;
+                    int cnt = 0;
+                    for (int x = g; x <= 32_000; x += 1_500) {
+                        sumV += x % 1_000;
+                        cnt++;
+                    }
+                    final long userId = g * 1_000_003L - 50_000L;
+                    expectedOrderByTop10.put(userId).put('\t');
+                    switch (g % 5) {
+                        case 0 -> { /* NULL prints empty */ }
+                        case 1 -> expectedOrderByTop10.put("s").put(g);
+                        case 2 -> expectedOrderByTop10.put("longer_search_phrase_payload_").put(g);
+                        case 3 -> expectedOrderByTop10.put("utf8_🚀_🎉_").put(g);
+                        default -> { /* empty string */ }
+                    }
+                    expectedOrderByTop10.put('\t').put(cnt).put('\t').put(sumV).put('\n');
+                }
+                assertExactBatchResult(
                         compiler,
                         context,
                         "SELECT UserID, SearchPhrase, count(*) c, sum(v) s "
                                 + "FROM hits GROUP BY UserID, SearchPhrase "
-                                + "ORDER BY c DESC, UserID ASC NULLS FIRST, SearchPhrase ASC NULLS FIRST LIMIT 10"
+                                + "ORDER BY c DESC, UserID ASC NULLS FIRST, SearchPhrase ASC NULLS FIRST LIMIT 10",
+                        expectedOrderByTop10.toString()
                 );
 
                 // 2. HAVING must NOT cap: every returned row satisfies HAVING and matches full oracle.
@@ -188,17 +217,19 @@ public class BatchGroupLimitTest extends AbstractCairoTest {
                         havingRef
                 );
 
-                // 3. FusedOuterAgg: LIMIT 1 on outer count(*) must return full distinct UserID count, NOT 1!
-                assertExactMatchesLegacy(
+                // 3. FusedOuterAgg: LIMIT 1 on outer count(*) must return full distinct UserID count (1500), NOT 1!
+                assertExactBatchResult(
                         compiler,
                         context,
-                        "SELECT count(*) FROM (SELECT UserID, sum(v) s FROM hits GROUP BY UserID) LIMIT 1"
+                        "SELECT count(*) FROM (SELECT UserID, sum(v) s FROM hits GROUP BY UserID) LIMIT 1",
+                        "count\n1500\n"
                 );
                 // Inner LIMIT 5 capped inside subquery, outer count(*) must return 5.
-                assertExactMatchesLegacy(
+                assertExactBatchResult(
                         compiler,
                         context,
-                        "SELECT count(*) FROM (SELECT UserID, sum(v) s FROM hits GROUP BY UserID LIMIT 5)"
+                        "SELECT count(*) FROM (SELECT UserID, sum(v) s FROM hits GROUP BY UserID LIMIT 5)",
+                        "count\n5\n"
                 );
 
                 // 4. ROLLUP / GROUPING SETS must NOT cap wrongly: every returned row matches full ROLLUP oracle.
@@ -303,7 +334,7 @@ public class BatchGroupLimitTest extends AbstractCairoTest {
                 engine.getBatchTestHooks().setSmallDataShared(true);
                 // 1. Empty table.
                 engine.execute("CREATE TABLE empty_t (k LONG, s VARCHAR, v LONG)", context);
-                assertExactMatchesLegacy(compiler, context, "SELECT k, s, count(*) FROM empty_t GROUP BY k, s LIMIT 10");
+                assertExactBatchResult(compiler, context, "SELECT k, s, count(*) FROM empty_t GROUP BY k, s LIMIT 10", "k\ts\tcount\n");
 
                 // 2. All-NULL keys.
                 engine.execute(
@@ -312,7 +343,12 @@ public class BatchGroupLimitTest extends AbstractCairoTest {
                                 + ")",
                         context
                 );
-                assertExactMatchesLegacy(compiler, context, "SELECT k, s, count(*), sum(v) FROM all_null_t GROUP BY k, s LIMIT 10");
+                assertExactBatchResult(
+                        compiler,
+                        context,
+                        "SELECT k, s, count(*), sum(v) FROM all_null_t GROUP BY k, s LIMIT 10",
+                        "k\ts\tcount\tsum\nnull\t\t10000\t50005000\n"
+                );
 
                 // 3. Low-cardinality fallback (> ADMISSION_SCAN_ROWS = 65_536 rows, only 5 distinct keys < LIMIT 10).
                 engine.execute(
@@ -321,12 +357,14 @@ public class BatchGroupLimitTest extends AbstractCairoTest {
                                 + ")",
                         context
                 );
-                final HashMap<String, String> lowCardRef = buildFullGroupOracle(
-                        compiler,
-                        context,
-                        "SELECT k, s, count(*), sum(v) FROM low_card_t GROUP BY k, s",
-                        2
-                );
+                final HashMap<String, String> lowCardRef = new HashMap<>();
+                for (int r = 0; r < 5; r++) {
+                    long sum = 0;
+                    for (int x = (r == 0 ? 5 : r); x <= 80_000; x += 5) {
+                        sum += x;
+                    }
+                    lowCardRef.put(r + "\tp_" + r, "16000\t" + sum);
+                }
                 assertUnorderedMatchesOracle(
                         compiler,
                         context,
@@ -617,18 +655,30 @@ public class BatchGroupLimitTest extends AbstractCairoTest {
                         distinctRef
                 );
 
-                // 2. SAMPLE BY ... LIMIT 10 (exact match with LEGACY since SAMPLE BY preserves timestamp order)
-                assertExactMatchesLegacy(
+                // 2. SAMPLE BY ... LIMIT 10 (exact Java-computed 1-minute buckets)
+                final StringSink expectedSampleBy = new StringSink();
+                expectedSampleBy.put("ts\tc\ts\n");
+                for (int b = 0; b < 10; b++) {
+                    long bucketSum = 0;
+                    for (int j = 1; j <= 6; j++) {
+                        bucketSum += (6 * b + j) % 100;
+                    }
+                    MicrosTimestampDriver.INSTANCE.append(expectedSampleBy, b * 60_000_000L);
+                    expectedSampleBy.put("\t6\t").put(bucketSum).put('\n');
+                }
+                assertExactBatchResult(
                         compiler,
                         context,
-                        "SELECT ts, count(*) c, sum(v) s FROM all_keys SAMPLE BY 1m LIMIT 10"
+                        "SELECT ts, count(*) c, sum(v) s FROM all_keys SAMPLE BY 1m LIMIT 10",
+                        expectedSampleBy.toString()
                 );
 
                 // 3. 0-key unkeyed global aggregate under LIMIT 1
-                assertExactMatchesLegacy(
+                assertExactBatchResult(
                         compiler,
                         context,
-                        "SELECT count(*) c, sum(v) s FROM all_keys LIMIT 1"
+                        "SELECT count(*) c, sum(v) s FROM all_keys LIMIT 1",
+                        "c\ts\n12000\t594000\n"
                 );
 
                 // 4. UNION ALL, EXCEPT, and INTERSECT containing capped GROUP BY LIMIT subqueries
@@ -1097,29 +1147,29 @@ public class BatchGroupLimitTest extends AbstractCairoTest {
         }
     }
 
-    private static void assertExactMatchesLegacy(
+    private static void assertExactBatchResult(
             SqlCompiler compiler,
             SqlExecutionContext context,
-            String sql
+            String sql,
+            String expected
     ) throws SqlException {
-        final StringSink legacyOut = new StringSink();
-        context.setQueryEngine(QueryEngine.LEGACY);
-        TestUtils.printSql(compiler, context, sql, legacyOut);
-
+        final QueryEngine prev = context.getQueryEngine();
         context.setQueryEngine(QueryEngine.BATCH);
         try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
             for (int run = 0; run < 2; run++) {
                 final StringSink batchOut = new StringSink();
                 try (RecordCursor cursor = factory.getCursor(context)) {
                     printCursor(cursor, factory.getMetadata(), batchOut);
-                    Assert.assertEquals(sql + " run=" + run, legacyOut.toString(), batchOut.toString());
+                    Assert.assertEquals(sql + " run=" + run, expected, batchOut.toString());
                     cursor.toTop();
                     final StringSink toTopOut = new StringSink();
                     printCursor(cursor, factory.getMetadata(), toTopOut);
-                    Assert.assertEquals(sql + " toTop run=" + run, legacyOut.toString(), toTopOut.toString());
+                    Assert.assertEquals(sql + " toTop run=" + run, expected, toTopOut.toString());
                 }
                 assertZeroTrackedMemory(context);
             }
+        } finally {
+            context.setQueryEngine(prev);
         }
     }
 
@@ -1163,21 +1213,28 @@ public class BatchGroupLimitTest extends AbstractCairoTest {
             int keyColumnCount
     ) throws SqlException {
         final HashMap<String, String> map = new HashMap<>();
-        context.setQueryEngine(QueryEngine.LEGACY);
-        try (
-                RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory();
-                RecordCursor cursor = factory.getCursor(context)
-        ) {
-            final RecordMetadata meta = factory.getMetadata();
-            final Record record = cursor.getRecord();
-            final StringSink keySink = new StringSink();
-            final StringSink valSink = new StringSink();
-            while (cursor.hasNext()) {
-                formatColumns(record, meta, 0, keyColumnCount, keySink);
-                formatColumns(record, meta, keyColumnCount, meta.getColumnCount(), valSink);
-                final String prev = map.put(keySink.toString(), valSink.toString());
-                Assert.assertNull("duplicate key in oracle: " + keySink, prev);
+        final String prevMode = configuration.getBatchReadMode().getName();
+        setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, ScanReadMode.MMAP.getName());
+        try (SqlExecutionContextImpl serialCtx = new SqlExecutionContextImpl(context.getCairoEngine(), 1)) {
+            serialCtx.with(context.getSecurityContext(), context.getBindVariableService(), null, -1, null);
+            serialCtx.setQueryEngine(QueryEngine.BATCH);
+            try (
+                    RecordCursorFactory factory = compiler.compile(sql, serialCtx).getRecordCursorFactory();
+                    RecordCursor cursor = factory.getCursor(serialCtx)
+            ) {
+                final RecordMetadata meta = factory.getMetadata();
+                final Record record = cursor.getRecord();
+                final StringSink keySink = new StringSink();
+                final StringSink valSink = new StringSink();
+                while (cursor.hasNext()) {
+                    formatColumns(record, meta, 0, keyColumnCount, keySink);
+                    formatColumns(record, meta, keyColumnCount, meta.getColumnCount(), valSink);
+                    final String prev = map.put(keySink.toString(), valSink.toString());
+                    Assert.assertNull("duplicate key in oracle: " + keySink, prev);
+                }
             }
+        } finally {
+            setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, prevMode);
         }
         return map;
     }

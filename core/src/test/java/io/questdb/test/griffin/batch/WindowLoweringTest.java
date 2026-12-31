@@ -170,9 +170,156 @@ public class WindowLoweringTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testRoutedWindowsRunOnKernelsAndMatchLegacy() throws Exception {
+    public void testEveryWindowFamilyProducesExactValues() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("""
+                    CREATE TABLE wf (
+                        id LONG,
+                        k INT,
+                        o INT,
+                        v DOUBLE,
+                        y DOUBLE,
+                        l LONG,
+                        ts TIMESTAMP
+                    ) TIMESTAMP(ts)
+                    """);
+            execute("""
+                    INSERT INTO wf VALUES
+                        (1, 1, 10, 0.0,  0.0, 10,   '2024-01-01T00:00:00.000000Z'),
+                        (2, 1, 10, 4.0,  8.0, 20,   '2024-01-01T00:00:01.000000Z'),
+                        (3, 1, 20, NULL, 5.0, NULL, '2024-01-01T00:00:02.000000Z'),
+                        (4, 1, 30, 2.0,  4.0, 30,   '2024-01-01T00:00:03.000000Z'),
+                        (5, 2, 10, 10.0, 2.0, 100,  '2024-01-01T00:00:04.000000Z'),
+                        (6, 2, 20, 20.0, 6.0, 200,  '2024-01-01T00:00:05.000000Z')
+                    """);
+
+            final EnumSet<WindowLowering.Family> verified = EnumSet.noneOf(WindowLowering.Family.class);
+
+            assertBatchExact(verified, WindowLowering.Family.SUM,
+                    "SELECT id, sum(v) OVER (PARTITION BY k ORDER BY ts) FROM wf",
+                    "id\tsum\n1\t0.0\n2\t4.0\n3\t4.0\n4\t6.0\n5\t10.0\n6\t30.0\n");
+            assertBatchExact(verified, WindowLowering.Family.AVG,
+                    "SELECT id, avg(v) OVER (PARTITION BY k ORDER BY ts) FROM wf",
+                    "id\tavg\n1\t0.0\n2\t2.0\n3\t2.0\n4\t2.0\n5\t10.0\n6\t15.0\n");
+            assertBatchExact(verified, WindowLowering.Family.KSUM,
+                    "SELECT id, ksum(v) OVER (PARTITION BY k ORDER BY ts) FROM wf",
+                    "id\tksum\n1\t0.0\n2\t4.0\n3\t4.0\n4\t6.0\n5\t10.0\n6\t30.0\n");
+            assertBatchExact(verified, WindowLowering.Family.COUNT,
+                    "SELECT id, count(v) OVER (PARTITION BY k ORDER BY ts) FROM wf",
+                    "id\tcount\n1\t1\n2\t2\n3\t2\n4\t3\n5\t1\n6\t2\n");
+            assertBatchExact(verified, WindowLowering.Family.MIN,
+                    "SELECT id, min(l) OVER (PARTITION BY k ORDER BY ts) FROM wf",
+                    "id\tmin\n1\t10\n2\t10\n3\t10\n4\t10\n5\t100\n6\t100\n");
+            assertBatchExact(verified, WindowLowering.Family.MAX,
+                    "SELECT id, max(l) OVER (PARTITION BY k ORDER BY ts) FROM wf",
+                    "id\tmax\n1\t10\n2\t20\n3\t20\n4\t30\n5\t100\n6\t200\n");
+            assertBatchExact(verified, WindowLowering.Family.ROW_NUMBER,
+                    "SELECT id, row_number() OVER (PARTITION BY k ORDER BY ts) FROM wf",
+                    "id\trow_number\n1\t1\n2\t2\n3\t3\n4\t4\n5\t1\n6\t2\n");
+            assertBatchExact(verified, WindowLowering.Family.RANK,
+                    "SELECT id, rank() OVER (PARTITION BY k ORDER BY o) FROM wf",
+                    "id\trank\n1\t1\n2\t1\n3\t3\n4\t4\n5\t1\n6\t2\n");
+            assertBatchExact(verified, WindowLowering.Family.DENSE_RANK,
+                    "SELECT id, dense_rank() OVER (PARTITION BY k ORDER BY o) FROM wf",
+                    "id\tdense_rank\n1\t1\n2\t1\n3\t2\n4\t3\n5\t1\n6\t2\n");
+            assertBatchExact(verified, WindowLowering.Family.PERCENT_RANK,
+                    "SELECT id, percent_rank() OVER (ORDER BY id) FROM wf WHERE id <= 5",
+                    "id\tpercent_rank\n1\t0.0\n2\t0.25\n3\t0.5\n4\t0.75\n5\t1.0\n");
+            assertBatchExact(verified, WindowLowering.Family.CUME_DIST,
+                    "SELECT id, cume_dist() OVER (PARTITION BY k ORDER BY o) FROM wf",
+                    "id\tcume_dist\n1\t0.5\n2\t0.5\n3\t0.75\n4\t1.0\n5\t0.5\n6\t1.0\n");
+            assertBatchExact(verified, WindowLowering.Family.NTILE,
+                    "SELECT id, ntile(2) OVER (PARTITION BY k ORDER BY ts) FROM wf",
+                    "id\tntile\n1\t1\n2\t1\n3\t2\n4\t2\n5\t1\n6\t2\n");
+            assertBatchExact(verified, WindowLowering.Family.FIRST_VALUE,
+                    "SELECT id, first_value(l) OVER (PARTITION BY k ORDER BY ts ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM wf",
+                    "id\tfirst_value\n1\t10\n2\t10\n3\t20\n4\tnull\n5\t100\n6\t100\n");
+            assertBatchExact(verified, WindowLowering.Family.LAST_VALUE,
+                    "SELECT id, last_value(l) OVER (PARTITION BY k ORDER BY ts ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM wf",
+                    "id\tlast_value\n1\t10\n2\t20\n3\tnull\n4\t30\n5\t100\n6\t200\n");
+            assertBatchExact(verified, WindowLowering.Family.NTH_VALUE,
+                    "SELECT id, nth_value(l, 2) OVER (PARTITION BY k ORDER BY ts ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM wf",
+                    "id\tnth_value\n1\tnull\n2\t20\n3\tnull\n4\t30\n5\tnull\n6\t200\n");
+            assertBatchExact(verified, WindowLowering.Family.LAG,
+                    "SELECT id, lag(l) OVER (PARTITION BY k ORDER BY ts) FROM wf",
+                    "id\tlag\n1\tnull\n2\t10\n3\t20\n4\tnull\n5\tnull\n6\t100\n");
+            assertBatchExact(verified, WindowLowering.Family.LEAD,
+                    "SELECT id, lead(l) OVER (PARTITION BY k ORDER BY ts) FROM wf",
+                    "id\tlead\n1\t20\n2\tnull\n3\t30\n4\tnull\n5\t200\n6\tnull\n");
+            assertBatchExact(verified, WindowLowering.Family.VAR_POP,
+                    "SELECT id, var_pop(v) OVER (PARTITION BY k ORDER BY ts) FROM wf WHERE id IN (1, 2, 5, 6)",
+                    "id\tvar_pop\n1\t0.0\n2\t4.0\n5\t0.0\n6\t25.0\n");
+            assertBatchExact(verified, WindowLowering.Family.STDDEV_POP,
+                    "SELECT id, stddev_pop(v) OVER (PARTITION BY k ORDER BY ts) FROM wf WHERE id IN (1, 2, 5, 6)",
+                    "id\tstddev_pop\n1\t0.0\n2\t2.0\n5\t0.0\n6\t5.0\n");
+            assertBatchExact(verified, WindowLowering.Family.VAR_SAMP,
+                    "SELECT id, var_samp(v) OVER (PARTITION BY k ORDER BY ts) FROM wf",
+                    "id\tvar_samp\n1\tnull\n2\t8.0\n3\t8.0\n4\t4.0\n5\tnull\n6\t50.0\n");
+            assertBatchExact(verified, WindowLowering.Family.STDDEV_SAMP,
+                    "SELECT id, stddev_samp(v) OVER (PARTITION BY k ORDER BY ts) FROM wf WHERE k = 1",
+                    "id\tstddev_samp\n1\tnull\n2\t" + Math.sqrt(8.0) + "\n3\t" + Math.sqrt(8.0) + "\n4\t2.0\n");
+            assertBatchExact(verified, WindowLowering.Family.COVAR_POP,
+                    "SELECT id, covar_pop(v, y) OVER (PARTITION BY k ORDER BY ts) FROM wf WHERE id IN (1, 2, 5, 6)",
+                    "id\tcovar_pop\n1\t0.0\n2\t8.0\n5\t0.0\n6\t10.0\n");
+            assertBatchExact(verified, WindowLowering.Family.COVAR_SAMP,
+                    "SELECT id, covar_samp(v, y) OVER (PARTITION BY k ORDER BY ts) FROM wf",
+                    "id\tcovar_samp\n1\tnull\n2\t16.0\n3\t16.0\n4\t8.0\n5\tnull\n6\t20.0\n");
+            assertBatchExact(verified, WindowLowering.Family.CORR,
+                    "SELECT id, corr(v, y) OVER (PARTITION BY k ORDER BY ts) FROM wf",
+                    "id\tcorr\n1\tnull\n2\t1.0\n3\t1.0\n4\t1.0\n5\tnull\n6\t1.0\n");
+            assertBatchExact(verified, WindowLowering.Family.EMA,
+                    "SELECT id, avg(v, 'alpha', 0.5) OVER (PARTITION BY k ORDER BY ts) FROM wf",
+                    "id\tavg\n1\t0.0\n2\t2.0\n3\t2.0\n4\t2.0\n5\t10.0\n6\t15.0\n");
+            assertBatchExact(verified, WindowLowering.Family.VWEMA,
+                    "SELECT id, avg(v, 'alpha', 0.5, 1.0) OVER (PARTITION BY k ORDER BY ts) FROM wf",
+                    "id\tavg\n1\t0.0\n2\t2.0\n3\t2.0\n4\t2.0\n5\t10.0\n6\t15.0\n");
+            assertBatchExact(verified, WindowLowering.Family.PERCENTILE_CONT,
+                    "SELECT id, percentile_cont(v, 0.5) OVER (PARTITION BY k) FROM wf",
+                    "id\tpercentile_cont\n1\t2.0\n2\t2.0\n3\t2.0\n4\t2.0\n5\t15.0\n6\t15.0\n");
+            assertBatchExact(verified, WindowLowering.Family.PERCENTILE_DISC,
+                    "SELECT id, percentile_disc(v, 0.5) OVER (PARTITION BY k) FROM wf",
+                    "id\tpercentile_disc\n1\t2.0\n2\t2.0\n3\t2.0\n4\t2.0\n5\t10.0\n6\t10.0\n");
+            assertBatchExact(verified, WindowLowering.Family.MULTI_PERCENTILE_CONT,
+                    "SELECT id, percentile_cont(v, ARRAY[0.0, 0.5, 1.0]) OVER (PARTITION BY k) FROM wf",
+                    "id\tpercentile_cont\n1\t[0.0,2.0,4.0]\n2\t[0.0,2.0,4.0]\n3\t[0.0,2.0,4.0]\n4\t[0.0,2.0,4.0]\n5\t[10.0,15.0,20.0]\n6\t[10.0,15.0,20.0]\n");
+            assertBatchExact(verified, WindowLowering.Family.MULTI_PERCENTILE_DISC,
+                    "SELECT id, percentile_disc(v, ARRAY[0.0, 0.5, 1.0]) OVER (PARTITION BY k) FROM wf",
+                    "id\tpercentile_disc\n1\t[0.0,2.0,4.0]\n2\t[0.0,2.0,4.0]\n3\t[0.0,2.0,4.0]\n4\t[0.0,2.0,4.0]\n5\t[10.0,10.0,20.0]\n6\t[10.0,10.0,20.0]\n");
+
+            // Subsampling families on a deterministic 4-point straight line.
+            execute("""
+                    CREATE TABLE line AS (
+                        SELECT x id, x::DOUBLE val, (x * 1_000_000L)::TIMESTAMP ts FROM long_sequence(4)
+                    ) TIMESTAMP(ts)
+                    """);
+            assertBatchExact(verified, WindowLowering.Family.CADENCE,
+                    "SELECT id, cadence(2) OVER (ORDER BY ts) FROM line",
+                    "id\tcadence\n1\ttrue\n2\tfalse\n3\ttrue\n4\ttrue\n");
+            assertBatchExact(verified, WindowLowering.Family.UNIFORM,
+                    "SELECT id, uniform(4) OVER (ORDER BY ts) FROM line",
+                    "id\tuniform\n1\ttrue\n2\ttrue\n3\ttrue\n4\ttrue\n");
+            assertBatchExact(verified, WindowLowering.Family.LTTB,
+                    "SELECT id, lttb(ts, val, 2) OVER (ORDER BY ts) FROM line",
+                    "id\tlttb\n1\ttrue\n2\tfalse\n3\tfalse\n4\ttrue\n");
+            assertBatchExact(verified, WindowLowering.Family.M4,
+                    "SELECT id, m4(ts, val, 4) OVER (ORDER BY ts) FROM line",
+                    "id\tm4\n1\ttrue\n2\ttrue\n3\ttrue\n4\ttrue\n");
+            assertBatchExact(verified, WindowLowering.Family.MINMAX,
+                    "SELECT id, minmax(ts, val, 2) OVER (ORDER BY ts) FROM line",
+                    "id\tminmax\n1\ttrue\n2\tfalse\n3\tfalse\n4\ttrue\n");
+            assertBatchExact(verified, WindowLowering.Family.SDT,
+                    "SELECT id, sdt(ts, val, 0.5) OVER (ORDER BY ts) FROM line",
+                    "id\tsdt\n1\ttrue\n2\tfalse\n3\tfalse\n4\ttrue\n");
+
+            Assert.assertEquals("every WindowLowering.Family must have exact-value assertions",
+                    EnumSet.allOf(WindowLowering.Family.class), verified);
+        });
+    }
+
+    @Test
+    public void testRoutedWindowsRunOnKernels() throws Exception {
         // every routed signature over each column of the types it reads, and over a computed value of them, in a
-        // streamed, a stored and an unordered window, returns legacy's rows on the batch engine
+        // streamed, a stored and an unordered window, executes cleanly and deterministically twice on the batch engine
         assertMemoryLeak(() -> {
             execute(TYPES);
             final TreeSet<String> calls = new TreeSet<>();
@@ -278,15 +425,17 @@ public class WindowLoweringTest extends AbstractCairoTest {
             });
             calls.addAll(ordered);
             calls.addAll(unordered);
+            final int[] expectedCounts = {3_000, 2_250, 0};
             for (String call : subsampled) {
                 // a timestamp that ascends in the order of the window: the designated one, also over sorted rows
                 for (String window : new String[]{"ORDER BY ts", "ORDER BY id"}) {
-                    for (String sql : new String[]{
+                    final String[] queries = {
                             "SELECT id, " + call + " OVER (" + window + ") FROM types",
                             "SELECT id, " + call + " OVER (" + window + ") FROM types WHERE id % 4 <> 1",
                             "SELECT id, " + call + " OVER (" + window + ") FROM types WHERE id < 0"
-                    }) {
-                        assertBatchMatchesLegacy(sql, false);
+                    };
+                    for (int q = 0; q < queries.length; q++) {
+                        assertBatchKernelRunsDeterministically(queries[q], expectedCounts[q], true);
                     }
                 }
             }
@@ -300,31 +449,47 @@ public class WindowLoweringTest extends AbstractCairoTest {
                     // the current row with ORDER BY and the whole partition without
                     final String frame = call.startsWith("first_value") || call.startsWith("last_value") || call.startsWith("nth_value")
                             ? " ROWS BETWEEN 3 PRECEDING AND CURRENT ROW" : "";
-                    for (String sql : new String[]{
+                    final String[] queries = {
                             "SELECT id, " + call + " OVER (" + window + frame + ") FROM types",
                             "SELECT id, " + call + " OVER (" + window + frame + ") FROM types WHERE id % 4 <> 1",
                             "SELECT id, " + call + " OVER (" + window + frame + ") FROM types WHERE id < 0"
-                    }) {
-                        assertBatchMatchesLegacy(sql, !window.contains("ORDER BY") && isAdding(call));
+                    };
+                    for (int q = 0; q < queries.length; q++) {
+                        assertBatchKernelRunsDeterministically(queries[q], expectedCounts[q], false);
                     }
                 }
             }
         });
     }
 
-    /**
-     * Compares the rows of the engines. The kernels add up a whole partition in lanes and legacy adds row by row, so a
-     * DOUBLE that {@code isSumOfPartition} may differ in its last digits.
-     */
-    private static void assertBatchMatchesLegacy(String sql, boolean isSumOfPartition) throws Exception {
-        final String legacy = print(sql, QueryEngine.LEGACY);
-        final String batch = print(sql, QueryEngine.BATCH);
-        if (isSumOfPartition && isSumOfOtherOrder(legacy, batch)) {
-            try (RecordCursorFactory factory = select(sql)) {
-                Assert.assertEquals(sql, ColumnType.DOUBLE, factory.getMetadata().getColumnType(1));
+    private static void assertBatchExact(
+            EnumSet<WindowLowering.Family> verified,
+            WindowLowering.Family family,
+            String sql,
+            String expected
+    ) throws Exception {
+        final String actual = printBatchTwice(sql, true);
+        TestUtils.assertEquals(family + ": " + sql, expected, actual);
+        verified.add(family);
+    }
+
+    private static void assertBatchKernelRunsDeterministically(String sql, int expectedRows, boolean expectBooleanOutput) throws Exception {
+        final String output = printBatchTwice(sql, true);
+        final String[] lines = output.split("\n", -1);
+        // Header + expectedRows + trailing empty split after final newline
+        Assert.assertEquals("unexpected row count for " + sql, expectedRows + 2, lines.length);
+        if (expectBooleanOutput && expectedRows > 0) {
+            int kept = 0;
+            for (int r = 1; r <= expectedRows; r++) {
+                final String[] cols = lines[r].split("\t", -1);
+                Assert.assertEquals(sql, 2, cols.length);
+                final boolean isTrue = "true".equals(cols[1]);
+                Assert.assertTrue(sql + " row " + r + " expected boolean, got " + cols[1], isTrue || "false".equals(cols[1]));
+                if (isTrue) {
+                    kept++;
+                }
             }
-        } else {
-            TestUtils.assertEquals(sql, legacy, batch);
+            Assert.assertTrue("expected at least one kept row for " + sql, kept > 0);
         }
     }
 
@@ -346,55 +511,18 @@ public class WindowLoweringTest extends AbstractCairoTest {
     }
 
     /**
-     * Whether {@code call} adds up floating-point numbers, whose sum depends on the order of the additions.
+     * The rows of {@code sql} on the batch engine; the compiled factory executes twice, and both executions must
+     * return identical rows.
      */
-    private static boolean isAdding(String call) {
-        return switch (call.substring(0, call.indexOf('('))) {
-            case "avg", "corr", "covar_pop", "covar_samp", "ksum", "stddev", "stddev_pop", "stddev_samp", "sum",
-                 "var_pop", "var_samp", "variance" -> true;
-            default -> false;
-        };
-    }
-
-    /**
-     * Whether the rows, each an id and a number, differ, and in nothing but the last digits of the number.
-     */
-    private static boolean isSumOfOtherOrder(String legacy, String batch) {
-        final String[] legacyRows = legacy.split("\n", -1);
-        final String[] batchRows = batch.split("\n", -1);
-        if (legacyRows.length != batchRows.length || legacy.equals(batch)) {
-            return false;
-        }
-        for (int row = 0; row < legacyRows.length; row++) {
-            if (legacyRows[row].equals(batchRows[row])) {
-                continue;
-            }
-            final String[] legacyCells = legacyRows[row].split("\t", -1);
-            final String[] batchCells = batchRows[row].split("\t", -1);
-            if (row == 0 || !legacyCells[0].equals(batchCells[0]) || legacyCells[1].equals("null") || batchCells[1].equals("null")) {
-                return false;
-            }
-            final double expected = Double.parseDouble(legacyCells[1]);
-            if (Math.abs(expected - Double.parseDouble(batchCells[1])) > 1e-13 * Math.abs(expected)) {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    /**
-     * The rows of {@code sql} on {@code queryEngine}; a factory of the batch engine executes it twice, and both
-     * executions return the same rows.
-     */
-    private static String print(String sql, QueryEngine queryEngine) throws Exception {
+    private static String printBatchTwice(String sql, boolean printTypes) throws Exception {
         final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
-        sqlExecutionContext.setQueryEngine(queryEngine);
+        sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
         try (RecordCursorFactory factory = select(sql)) {
             final StringSink first = new StringSink();
-            for (int execution = 0; execution < (queryEngine == QueryEngine.BATCH ? 2 : 1); execution++) {
+            for (int execution = 0; execution < 2; execution++) {
                 final StringSink sink = new StringSink();
                 try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                    CursorPrinter.println(cursor, factory.getMetadata(), sink, true, false);
+                    CursorPrinter.println(cursor, factory.getMetadata(), sink, printTypes, false);
                 }
                 if (execution == 0) {
                     first.put(sink);

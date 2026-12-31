@@ -180,6 +180,8 @@ public final class TableScan extends AbstractTableScan {
     private int activePrefetchCoordIdx = -1;
     private long activePrefetchFileAddr;
     private int activePrefetchPartition = -1;
+    private boolean hasDenseSparsePrefetch;
+    private int lastCrossPartitionPrefetched = -1;
     private volatile int claimedParquetRgs;
     private int lastClaimedPrefetchPartition = -1;
     private int lastClaimedPrefetchRg = -1;
@@ -805,6 +807,8 @@ public final class TableScan extends AbstractTableScan {
         activePrefetchCoordIdx = -1;
         activePrefetchFileAddr = 0;
         activePrefetchPartition = -1;
+        hasDenseSparsePrefetch = false;
+        lastCrossPartitionPrefetched = -1;
         if (prefetchCoordinators.size() > 64) {
             prefetchCoordinators.clear();
         }
@@ -1191,7 +1195,7 @@ public final class TableScan extends AbstractTableScan {
 
     private boolean canDeferSmallNativePartitions(MorselSource target) {
         if (hasFixedMorsels || isUpdate || index != null || tailCursor != null || liveView != null || retainer != null || analysis != null
-                || target.isWholeFrameRequired() || rowIds() == RowIds.FRAME
+                || isBriefScan() || target.isWholeFrameRequired() || rowIds() == RowIds.FRAME
                 || peekedFrame != null || isPeekedEmpty) {
             return false;
         }
@@ -1896,6 +1900,8 @@ public final class TableScan extends AbstractTableScan {
         activePrefetchCoordIdx = -1;
         activePrefetchFileAddr = 0;
         activePrefetchPartition = -1;
+        hasDenseSparsePrefetch = false;
+        lastCrossPartitionPrefetched = -1;
         if (prefetchCoordinators.size() > 64) {
             prefetchCoordinators.clear();
         }
@@ -1922,8 +1928,12 @@ public final class TableScan extends AbstractTableScan {
         final long fileAddr = decoder.getFileAddr();
         final int lookaheadRgs = prefetchLookaheadRgs();
         final long budgetBytes = prefetchLookaheadBudgetBytes();
+        final boolean isBackward = isRowBackward() != (tailCursor != null);
         boolean isNewCoordinator = false;
         if (activePrefetchCoordinator == null || partIdx != activePrefetchPartition || fileAddr != activePrefetchFileAddr) {
+            if (activePrefetchCoordinator != null && activePrefetchCoordinator.hasTriggeredSparseLookahead()) {
+                hasDenseSparsePrefetch = true;
+            }
             activePrefetchCoordIdx++;
             final MmapPrefetchCoordinator coord;
             if (activePrefetchCoordIdx < prefetchCoordinators.size()) {
@@ -1932,7 +1942,7 @@ public final class TableScan extends AbstractTableScan {
                 coord = new MmapPrefetchCoordinator();
                 prefetchCoordinators.add(coord);
             }
-            coord.reset(decoder.getRowGroupCount(), isRowBackward() != (tailCursor != null));
+            coord.reset(decoder.getRowGroupCount(), isBackward, hasDenseSparsePrefetch);
             activePrefetchCoordinator = coord;
             activePrefetchPartition = partIdx;
             activePrefetchFileAddr = fileAddr;
@@ -1942,7 +1952,105 @@ public final class TableScan extends AbstractTableScan {
         if (isNewCoordinator) {
             prefetchInitialPartitionColumns(decoder, target, activePrefetchCoordinator, rg, lookaheadRgs, budgetBytes);
         }
+        maybePrefetchNextPartition(partIdx, rg, decoder.getRowGroupCount(), isBackward, target, lookaheadRgs, budgetBytes);
         return activePrefetchCoordinator;
+    }
+
+    private void maybePrefetchNextPartition(
+            int partIdx,
+            int rg,
+            int rgCount,
+            boolean isBackward,
+            MorselSource target,
+            int lookaheadRgs,
+            long budgetBytes
+    ) {
+        if (lookaheadRgs <= 0 || budgetBytes <= 0L || rgCount <= 0
+                || coveredReader != null || isIndexRowsDeferred() || target.chunks != null
+                || index != null || tailCursor != null || topKOrderBy != 0
+                || rowHi != Long.MAX_VALUE || skipLeft > 0 || isBriefScan()) {
+            return;
+        }
+        final int remainingRgs = isBackward ? rg : (rgCount - 1 - rg);
+        if (remainingRgs >= lookaheadRgs) {
+            return;
+        }
+        if (!(openCursor instanceof TablePageFrameCursor table)
+                || table.isExternal()
+                || table.hasIntervalFilter()
+                || table.hasActivePushdownFilter()) {
+            return;
+        }
+        final TableReader reader = table.getTableReader();
+        if (reader == null) {
+            return;
+        }
+        final int nextPart = isBackward ? partIdx - 1 : partIdx + 1;
+        if (nextPart < 0 || nextPart >= reader.getPartitionCount() || nextPart == lastCrossPartitionPrefetched) {
+            return;
+        }
+        final ParquetPartitionDecoder nextDecoder = reader.getReadyParquetPartitionDecoder(nextPart);
+        if (nextDecoder == null || !nextDecoder.isMmapBacked()) {
+            return;
+        }
+        final int nextRgCount = nextDecoder.getRowGroupCount();
+        if (nextRgCount <= 0) {
+            return;
+        }
+        lastCrossPartitionPrefetched = nextPart;
+        final ColumnMapping mapping = openCursor.getColumnMapping();
+        final int scanColCount = mapping.getColumnCount();
+        if (scanColCount <= 0) {
+            return;
+        }
+        final @Nullable IntHashSet targetScanCols = selectInitialPrefetchScanColumns(nextDecoder, target, scanColCount);
+        if (targetScanCols != null && targetScanCols.size() == 0) {
+            return;
+        }
+        final int parquetColCount = nextDecoder.getColumnCount();
+        if (parquetColCount <= 0) {
+            return;
+        }
+        try {
+            if (prefetchColumnsScratch == null) {
+                prefetchColumnsScratch = new DirectIntList(Math.max(4L, (long) scanColCount * 2L), MemoryTag.NATIVE_DEFAULT, true);
+            }
+            prefetchColumnsScratch.reopen();
+            prefetchColumnsScratch.clear();
+            prefetchSeenPqColsScratch.clear();
+            final ParquetMetaFileReader nextMeta = nextDecoder.metadata();
+            for (int i = 0; i < scanColCount; i++) {
+                if (targetScanCols != null && !targetScanCols.contains(i)) {
+                    continue;
+                }
+                int pqCol = nextMeta.getColumnIndexById(mapping.getWriterIndex(i));
+                if (pqCol < 0) {
+                    final int origIdx = mapping.getOriginalWriterIndex(i);
+                    if (origIdx >= 0) {
+                        pqCol = nextMeta.getColumnIndexById(origIdx);
+                    }
+                }
+                if (pqCol < 0 || pqCol >= parquetColCount) {
+                    continue;
+                }
+                if (prefetchSeenPqColsScratch.add(pqCol)) {
+                    prefetchColumnsScratch.add(pqCol);
+                    prefetchColumnsScratch.add(nextDecoder.getColumnType(pqCol));
+                }
+            }
+        } catch (CairoException e) {
+            if (e.isOutOfMemory()) {
+                return;
+            }
+            throw e;
+        }
+        if (prefetchColumnsScratch.size() == 0) {
+            return;
+        }
+        final int rgsToPrefetch = Math.min(4, Math.min(lookaheadRgs, nextRgCount));
+        final int lo = isBackward ? nextRgCount - rgsToPrefetch : 0;
+        final int hi = isBackward ? nextRgCount : rgsToPrefetch;
+        nextDecoder.prefetchRowGroupRange(prefetchColumnsScratch, lo, hi, Math.min(budgetBytes, 16L << 20), isBackward);
     }
 
     private void prefetchInitialPartitionColumns(
@@ -2033,7 +2141,9 @@ public final class TableScan extends AbstractTableScan {
             if (target.dictionaries != null && target.dictionaries.collectActiveFilterColumns(prefetchScanColsScratch)) {
                 return prefetchScanColsScratch;
             }
-            if (target.secondaryDictionaries != null && target.secondaryDictionaries.collectActiveFilterColumns(prefetchScanColsScratch)) {
+            if (target.secondaryDictionaries != null
+                    && !(target.secondaryDictionaries.isLateSplit() && target.lateFilter != null)
+                    && target.secondaryDictionaries.collectActiveFilterColumns(prefetchScanColsScratch)) {
                 return prefetchScanColsScratch;
             }
         }

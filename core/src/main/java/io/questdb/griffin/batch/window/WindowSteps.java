@@ -38,7 +38,6 @@ import io.questdb.cairo.IndexType;
 import io.questdb.cairo.TableColumnMetadata;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.griffin.SqlException;
-import io.questdb.griffin.WindowLowering;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ColumnExpression;
 import io.questdb.griffin.plan.logical.ConstantExpression;
@@ -92,7 +91,7 @@ public final class WindowSteps {
         for (int i = 0, n = plan.getFunctions().size(); i < n; i++) {
             final FunctionExpression call = plan.getFunctions().getQuick(i);
             final WindowSpec spec = plan.getSpecs().getQuick(i);
-            if (WindowFrame.of(call, spec, timestampType).isEmpty()) {
+            if (BatchWindowCompiler.isConstantCall(call, spec, timestampType)) {
                 continue;
             }
             if (PlanRules.isSerial(call.getArguments()) || PlanRules.isSerial(spec.getPartitionBy())) {
@@ -153,7 +152,7 @@ public final class WindowSteps {
 
     /**
      * Adds the stage that reads what the steps leave out, or selects the output columns directly when every call
-     * had an empty frame, to {@code operators}, behind them.
+     * evaluates to a constant, to {@code operators}, behind them.
      */
     public void addLateRead(ObjList<PhysicalOperator<?>> operators) {
         if (selection != null) {
@@ -232,10 +231,8 @@ public final class WindowSteps {
             for (int i = 0, n = calls.size(); i < n; i++) {
                 final FunctionExpression call = calls.getQuick(i);
                 final WindowSpec spec = plan.getSpecs().getQuick(i);
-                if (WindowFrame.of(call, spec, timestampType).isEmpty()) {
-                    final ConstantExpression constant = call.getOverload().getWindowLowering() == WindowLowering.Family.COUNT
-                            ? new ConstantExpression().ofLong(0, call.getPosition())
-                            : new ConstantExpression().ofNullOfType(call.getDataType(), call.getPosition());
+                final ConstantExpression constant = BatchWindowCompiler.constantResult(call, spec, timestampType);
+                if (constant != null) {
                     emptySlots.add(projection.add(constant, call.getDataType(), "empty"));
                     arguments.add(null);
                     keys.add(null);

@@ -32,11 +32,10 @@
 //! Dispatches through [`crate::kernel::simd`] for full-width AVX-512 (64 values/step), AVX2
 //! (32 values/step), NEON/SSE2 (16 values/step), and scalar tail handling.
 
-use std::collections::HashSet;
 use std::simd::{u16x16, u16x32, u16x8, u32x16, u32x4, u32x8, u8x16, u8x32, u8x64, ToBytes};
 use std::sync::{Arc, Mutex};
 
-use parquet2::bloom_filter::hash_native;
+use parquet2::bloom_filter::{hash_native, BloomFilterBuilder};
 use parquet2::encoding::Encoding;
 use parquet2::page::Page;
 use parquet2::schema::types::PrimitiveType;
@@ -389,7 +388,7 @@ pub fn encode_simd<T: ByteStreamSplitEncodable>(
     last_partition_end: usize,
     primitive_type: &PrimitiveType,
     options: WriteOptions,
-    bloom_set: Option<Arc<Mutex<HashSet<u64>>>>,
+    bloom_set: Option<Arc<Mutex<BloomFilterBuilder>>>,
 ) -> ParquetResult<Vec<Page>> {
     let total_rows = column_chunk_row_count(columns, first_partition_start, last_partition_end);
     if total_rows == 0 {
@@ -421,7 +420,7 @@ fn segments_to_page<T: ByteStreamSplitEncodable>(
     window: PageRowWindow,
     options: WriteOptions,
     primitive_type: PrimitiveType,
-    bloom_hashes: Option<&mut HashSet<u64>>,
+    bloom_hashes: Option<&mut BloomFilterBuilder>,
 ) -> ParquetResult<Page> {
     if primitive_type.field_info.repetition != Repetition::Optional {
         return Err(fmt_err!(
@@ -464,7 +463,7 @@ fn multi_view_page<'a, T: ByteStreamSplitEncodable>(
     window: PageRowWindow,
     options: WriteOptions,
     primitive_type: PrimitiveType,
-    mut bloom_hashes: Option<&mut HashSet<u64>>,
+    mut bloom_hashes: Option<&mut BloomFilterBuilder>,
 ) -> ParquetResult<Page> {
     let num_rows = window.row_count;
     let mut validity = FlatValidity::new();
@@ -497,6 +496,9 @@ fn multi_view_page<'a, T: ByteStreamSplitEncodable>(
     let definition_levels_byte_length = def_levels.definition_levels_byte_length;
 
     if non_null_count > 0 {
+        if let Some(ref mut h) = bloom_hashes {
+            h.reserve(non_null_count);
+        }
         let mut packed = Vec::with_capacity(size_of::<T>() * non_null_count);
         for view in &views {
             for &value in view.slice {
@@ -738,7 +740,7 @@ mod tests {
             )
             .unwrap();
             let pt = primitive_type_for(ColumnTypeTag::Float);
-            let bloom = Arc::new(Mutex::new(HashSet::new()));
+            let bloom = Arc::new(Mutex::new(BloomFilterBuilder::new()));
             let pages = encode_simd::<f32>(
                 &[c0, c1],
                 0,
@@ -851,7 +853,7 @@ mod tests {
             let p1 = vec![0.0f64, -1.25, f64::NAN];
             let c0 = make_column_with_top("d", ColumnTypeTag::Double, &p0, 0, 0);
             let c1 = make_column_with_top("d", ColumnTypeTag::Double, &p1, 0, 0);
-            let bloom = Arc::new(Mutex::new(HashSet::new()));
+            let bloom = Arc::new(Mutex::new(BloomFilterBuilder::new()));
             let pages = encode_simd::<f64>(
                 &[c0, c1],
                 0,

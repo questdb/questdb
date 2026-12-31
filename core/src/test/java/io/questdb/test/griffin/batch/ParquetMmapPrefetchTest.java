@@ -28,6 +28,7 @@ import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.CursorPrinter;
+import io.questdb.cairo.MicrosTimestampDriver;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.sql.MmapPrefetchCoordinator;
 import io.questdb.cairo.sql.RecordCursor;
@@ -53,6 +54,7 @@ import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
+import java.nio.charset.StandardCharsets;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicIntegerArray;
@@ -64,35 +66,67 @@ import java.util.concurrent.atomic.AtomicReference;
  */
 public class ParquetMmapPrefetchTest extends AbstractBatchEngineTest {
 
-    private static void assertMatchesLegacy(
+    private static final String ABCD_320 = "abcd".repeat(80);
+    private static final String PAD_120 = "p".repeat(120);
+    private static final String XY_200 = "xy".repeat(100);
+    private static final String Z_150 = "z".repeat(150);
+
+    private static void appendBriefRow(StringSink sink, long baseTs, long x) {
+        MicrosTimestampDriver.INSTANCE.append(sink, baseTs + (x - 1L) * 1_000_000L);
+        sink.put('\t').put(x).put('\t');
+        if (x >= 19_500) {
+            sink.put("https://needle-at-end.example/").put(x);
+        } else if (x <= 500) {
+            sink.put("https://needle-at-start.example/").put(x);
+        } else {
+            sink.put("https://ordinary.example/").put(x);
+        }
+        sink.put('\t');
+        final String raw = "pad_" + x;
+        sink.put(raw).put(PAD_120, 0, 120 - raw.length()).put('\n');
+    }
+
+    private static void assertBatch(
             SqlCompiler compiler,
             SqlExecutionContext context,
-            String sql
+            String sql,
+            CharSequence expected
     ) throws Exception {
-        final StringSink legacyOut = new StringSink();
         final StringSink batchOut = new StringSink();
         final QueryEngine prev = context.getQueryEngine();
         try {
-            context.setQueryEngine(QueryEngine.LEGACY);
-            try (RecordCursorFactory f = compiler.compile(sql, context).getRecordCursorFactory();
-                 RecordCursor c = f.getCursor(context)) {
-                CursorPrinter.println(f.getMetadata(), legacyOut);
-                while (c.hasNext()) {
-                    CursorPrinter.println(c.getRecord(), f.getMetadata(), legacyOut);
-                }
-            }
             context.setQueryEngine(QueryEngine.BATCH);
-            try (RecordCursorFactory f = compiler.compile(sql, context).getRecordCursorFactory();
-                 RecordCursor c = f.getCursor(context)) {
-                CursorPrinter.println(f.getMetadata(), batchOut);
-                while (c.hasNext()) {
-                    CursorPrinter.println(c.getRecord(), f.getMetadata(), batchOut);
+            try (RecordCursorFactory f = compiler.compile(sql, context).getRecordCursorFactory()) {
+                for (int pass = 0; pass < 2; pass++) {
+                    batchOut.clear();
+                    try (RecordCursor c = f.getCursor(context)) {
+                        CursorPrinter.println(f.getMetadata(), batchOut);
+                        while (c.hasNext()) {
+                            CursorPrinter.println(c.getRecord(), f.getMetadata(), batchOut);
+                        }
+                    }
+                    TestUtils.assertEquals(sql + " (pass " + pass + ")", expected, batchOut);
                 }
             }
-            TestUtils.assertEquals(sql, legacyOut, batchOut);
         } finally {
             context.setQueryEngine(prev);
         }
+    }
+
+    private static String snappyUrl(int x) {
+        if (x % 17 == 0) {
+            return null;
+        }
+        if (x % 19 == 0) {
+            return "";
+        }
+        if (x % 5 == 0) {
+            return ABCD_320 + "_" + x;
+        }
+        if (x % 7 == 0) {
+            return "hello_\u00e9_\u4e2d\u6587_\ud83d\ude80_" + Z_150 + "_" + x;
+        }
+        return "https://www.google.com/search?q=" + XY_200 + "_" + x;
     }
 
     private static void writeSnappyParquet(CairoEngine engine, String table, String file, int rowGroupSize, int dataPageSize) throws Exception {
@@ -380,12 +414,45 @@ public class ParquetMmapPrefetchTest extends AbstractBatchEngineTest {
                 setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 100_000);
             }
 
+            final long baseTs = MicrosTimestampDriver.floor("2024-01-01T00:00:00.000000Z");
+            final String briefHeader = "ts\tid\turl\tpayload\n";
+            final String tailRow = "2025-01-01T00:00:00.000000Z\t99999\thttps://tail.example/end\ttail\n";
+
+            final StringSink expLimit5 = new StringSink();
+
+            expLimit5.put(briefHeader);
+            for (long x = 1; x <= 5; x++) {
+                appendBriefRow(expLimit5, baseTs, x);
+            }
+            final StringSink expNeedleEnd = new StringSink();
+            expNeedleEnd.put(briefHeader);
+            for (long x = 19_500; x <= 19_504; x++) {
+                appendBriefRow(expNeedleEnd, baseTs, x);
+            }
+            final StringSink expNeedleStartDesc = new StringSink();
+            expNeedleStartDesc.put(briefHeader);
+            for (long x = 500; x >= 496; x--) {
+                appendBriefRow(expNeedleStartDesc, baseTs, x);
+            }
+            final StringSink expLimitNeg5 = new StringSink();
+            expLimitNeg5.put(briefHeader);
+            for (long x = 19_997; x <= 20_000; x++) {
+                appendBriefRow(expLimitNeg5, baseTs, x);
+            }
+            expLimitNeg5.put(tailRow);
+            final StringSink expLimitNeg15k = new StringSink();
+            expLimitNeg15k.put(briefHeader);
+            for (long x = 5_002; x <= 20_000; x++) {
+                appendBriefRow(expLimitNeg15k, baseTs, x);
+            }
+            expLimitNeg15k.put(tailRow);
+
             final String prevMode = configuration.getBatchReadMode().getName();
             setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "mmap");
             try {
                 // 1. Unfiltered LIMIT 5 finishes in RG 0: lookahead MUST stay 0 (zero cold waste).
                 MmapPrefetchCoordinator.resetGlobalCounters();
-                assertMatchesLegacy(compiler, context, "SELECT * FROM brief_ramp_pq LIMIT 5");
+                assertBatch(compiler, context, "SELECT * FROM brief_ramp_pq LIMIT 5", expLimit5);
                 Assert.assertEquals(
                         "unfiltered LIMIT 5 finishing in RG 0 must keep lookahead at 0",
                         0,
@@ -394,10 +461,11 @@ public class ParquetMmapPrefetchTest extends AbstractBatchEngineTest {
 
                 // 2. Selective filter with LIMIT 5 scanning through 20 RGs: lookahead MUST ramp up > 0!
                 MmapPrefetchCoordinator.resetGlobalCounters();
-                assertMatchesLegacy(
+                assertBatch(
                         compiler,
                         context,
-                        "SELECT * FROM brief_ramp_pq WHERE url LIKE '%needle-at-end%' LIMIT 5"
+                        "SELECT * FROM brief_ramp_pq WHERE url LIKE '%needle-at-end%' LIMIT 5",
+                        expNeedleEnd
                 );
                 Assert.assertTrue(
                         "selective filter with small LIMIT scanning many RGs must ramp up lookahead, got "
@@ -411,10 +479,11 @@ public class ParquetMmapPrefetchTest extends AbstractBatchEngineTest {
 
                 // 3. Full scan across 4 parallel workers uses coordinated deduplicated prefetch.
                 MmapPrefetchCoordinator.resetGlobalCounters();
-                assertMatchesLegacy(
+                assertBatch(
                         compiler,
                         context,
-                        "SELECT COUNT(*) FROM brief_ramp_pq WHERE url LIKE '%ordinary%'"
+                        "SELECT COUNT(*) FROM brief_ramp_pq WHERE url LIKE '%ordinary%'",
+                        "count\n18999\n"
                 );
                 Assert.assertTrue(
                         "expected coordinated prefetch calls > 0 on parallel full scan",
@@ -426,13 +495,14 @@ public class ParquetMmapPrefetchTest extends AbstractBatchEngineTest {
                         MmapPrefetchCoordinator.getGlobalMaxLookaheadObserved()
                 );
 
-                // 4. Backward scan (ORDER BY ts DESC) and negative LIMIT (tailCursor != null) end-to-end parity
+                // 4. Backward scan (ORDER BY ts DESC) and negative LIMIT (tailCursor != null) end-to-end exactness
                 //    and coordinated backward prefetch (use non-prunable LIKE filter so all 20 RGs are scanned).
                 MmapPrefetchCoordinator.resetGlobalCounters();
-                assertMatchesLegacy(
+                assertBatch(
                         compiler,
                         context,
-                        "SELECT * FROM brief_ramp_pq WHERE url LIKE '%needle-at-start%' ORDER BY ts DESC LIMIT 5"
+                        "SELECT * FROM brief_ramp_pq WHERE url LIKE '%needle-at-start%' ORDER BY ts DESC LIMIT 5",
+                        expNeedleStartDesc
                 );
                 Assert.assertTrue(
                         "backward selective scan must ramp up coordinated lookahead",
@@ -444,7 +514,7 @@ public class ParquetMmapPrefetchTest extends AbstractBatchEngineTest {
                 );
 
                 MmapPrefetchCoordinator.resetGlobalCounters();
-                assertMatchesLegacy(compiler, context, "SELECT * FROM brief_ramp_pq LIMIT -5");
+                assertBatch(compiler, context, "SELECT * FROM brief_ramp_pq LIMIT -5", expLimitNeg5);
                 Assert.assertEquals(
                         "unfiltered LIMIT -5 finishing in last RG must keep lookahead at 0",
                         0,
@@ -452,7 +522,7 @@ public class ParquetMmapPrefetchTest extends AbstractBatchEngineTest {
                 );
 
                 MmapPrefetchCoordinator.resetGlobalCounters();
-                assertMatchesLegacy(compiler, context, "SELECT * FROM brief_ramp_pq LIMIT -15_000");
+                assertBatch(compiler, context, "SELECT * FROM brief_ramp_pq LIMIT -15_000", expLimitNeg15k);
                 Assert.assertTrue(
                         "large negative LIMIT (tailCursor) must prefetch backward across Parquet RGs",
                         MmapPrefetchCoordinator.getGlobalPrefetchedRgs() > 0
@@ -487,35 +557,75 @@ public class ParquetMmapPrefetchTest extends AbstractBatchEngineTest {
             );
             writeSnappyParquet(engine, "snappy_wide", "snappy_wide.parquet", 4_000, 32_768);
 
+            final StringSink expGoogle = new StringSink();
+
+            expGoogle.put("id\turl\tval\n");
+            int googleCount = 0;
+            for (int x = 16_000; x >= 1 && googleCount < 20; x--) {
+                final String url = snappyUrl(x);
+                if (url != null && url.contains("google")) {
+                    expGoogle.put(x).put('\t').put(url).put('\t').put(x * 0.5).put('\n');
+                    googleCount++;
+                }
+            }
+            final StringSink expEmoji = new StringSink();
+            expEmoji.put("id\turl\n");
+            int emojiCount = 0;
+            long nonNullCount = 0;
+            long charLenSum = 0;
+            long byteLenSum = 0;
+            for (int x = 1; x <= 16_000; x++) {
+                final String url = snappyUrl(x);
+                if (url != null) {
+                    nonNullCount++;
+                    charLenSum += url.codePointCount(0, url.length());
+                    byteLenSum += url.getBytes(StandardCharsets.UTF_8).length;
+                    if (emojiCount < 20 && url.contains("\ud83d\ude80")) {
+                        expEmoji.put(x).put('\t').put(url).put('\n');
+                        emojiCount++;
+                    }
+                } else {
+                    // QuestDB returns -1 (TableUtils.NULL_LEN) for length(NULL) and length_bytes(NULL).
+                    charLenSum -= 1;
+                    byteLenSum -= 1;
+                }
+            }
+            final String expCharLen = "COUNT\tSUM\n" + nonNullCount + '\t' + charLenSum + '\n';
+            final String expByteLen = "COUNT\tSUM\n" + nonNullCount + '\t' + byteLenSum + '\n';
+
             final String prevMode = configuration.getBatchReadMode().getName();
             for (String readMode : new String[]{"mmap", "io"}) {
                 setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, readMode);
                 try {
                     // Full Snappy VARCHAR decode + filter + ORDER BY.
-                    assertMatchesLegacy(
+                    assertBatch(
                             compiler,
                             context,
-                            "SELECT id, url, val FROM read_parquet('snappy_wide.parquet', true) WHERE url LIKE '%google%' ORDER BY id DESC LIMIT 20"
+                            "SELECT id, url, val FROM read_parquet('snappy_wide.parquet', true) WHERE url LIKE '%google%' ORDER BY id DESC LIMIT 20",
+                            expGoogle
                     );
-                    assertMatchesLegacy(
+                    assertBatch(
                             compiler,
                             context,
-                            "SELECT id, url FROM read_parquet('snappy_wide.parquet', true) WHERE url LIKE '%\ud83d\ude80%' ORDER BY id LIMIT 20"
+                            "SELECT id, url FROM read_parquet('snappy_wide.parquet', true) WHERE url LIKE '%\ud83d\ude80%' ORDER BY id LIMIT 20",
+                            expEmoji
                     );
 
                     // Full UTF-8 character-length decode (non-ASCII column requires UTF-8 bytes).
-                    assertMatchesLegacy(
+                    assertBatch(
                             compiler,
                             context,
-                            "SELECT COUNT(url), SUM(length(url)) FROM read_parquet('snappy_wide.parquet', true)"
+                            "SELECT COUNT(url), SUM(length(url)) FROM read_parquet('snappy_wide.parquet', true)",
+                            expCharLen
                     );
 
                     // Aux-only Snappy partial prefix decompression (DELTA_LENGTH_BYTE_ARRAY skips UTF-8 payload!).
                     final long skippedBefore = ParquetPartitionDecoder.getPartialSkippedBytes();
-                    assertMatchesLegacy(
+                    assertBatch(
                             compiler,
                             context,
-                            "SELECT COUNT(url), SUM(length_bytes(url)) FROM read_parquet('snappy_wide.parquet', true)"
+                            "SELECT COUNT(url), SUM(length_bytes(url)) FROM read_parquet('snappy_wide.parquet', true)",
+                            expByteLen
                     );
                     final long skippedAfter = ParquetPartitionDecoder.getPartialSkippedBytes();
                     Assert.assertTrue(

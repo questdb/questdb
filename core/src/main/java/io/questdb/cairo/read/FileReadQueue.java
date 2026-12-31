@@ -39,9 +39,16 @@ public final class FileReadQueue implements QuietCloseable {
     static final int LIST_NONE = 0;
     static final int LIST_READY = 1;
     static final int LIST_YIELDING = 2;
-    // Remaining batches to send directly to the async pool after a slow (cold-cache) inline probe.
-    private final AtomicInteger coldReadBackoff = new AtomicInteger();
+    private static final int COLD_READ_BACKOFF_BATCHES = 64;
+    // Consecutive non-blocking inline reads required to confirm hot page-cache reads.
+    // Requiring >= 2 hits prevents a 1-in-64 probe on a cold scan from suppressing async prefetch.
+    private static final int WARM_INLINE_CONFIRM_HITS = 2;
     private final FileReadPool pool;
+    // Single atomic state encoding both cold backoff and warm inline streak:
+    //   < 0: remaining batches sent directly to the async pool before re-probing (-64..-1)
+    //     0: neutral (eligible for inline probe, warm not yet confirmed)
+    //   > 0: consecutive warm inline hits (1..WARM_INLINE_CONFIRM_HITS)
+    private final AtomicInteger probeState = new AtomicInteger();
     // the reads and tasks that a worker runs, which the pool counts while it holds them, see FileReadPool
     int inFlight;
     // whether the owner closed the queue while work of it was in flight, which the pool takes back as it completes
@@ -100,12 +107,21 @@ public final class FileReadQueue implements QuietCloseable {
      * rather than backing off to async worker threads.
      */
     public boolean isWarmNonBlocking() {
-        return isTryNonBlocking && coldReadBackoff.get() == 0;
+        return isTryNonBlocking && probeState.get() >= 0;
+    }
+
+    /**
+     * Whether warm non-blocking reads have been confirmed by consecutive inline hits without
+     * hitting a cold-cache backoff. Used to suppress speculative cross-RG async read-ahead on
+     * hot page-cache scans without introducing bubbles during cold-scan re-probes.
+     */
+    public boolean isWarmInlineConfirmed() {
+        return isTryNonBlocking && probeState.get() >= WARM_INLINE_CONFIRM_HITS;
     }
 
     public void setTryNonBlocking(boolean isTryNonBlocking) {
         this.isTryNonBlocking = isTryNonBlocking;
-        this.coldReadBackoff.set(0);
+        this.probeState.set(0);
     }
 
     /**
@@ -129,21 +145,33 @@ public final class FileReadQueue implements QuietCloseable {
     }
 
     void onColdReadDetected() {
-        coldReadBackoff.set(64);
+        probeState.set(-COLD_READ_BACKOFF_BATCHES);
+    }
+
+    void onWarmInlineRead() {
+        while (true) {
+            final int cur = probeState.get();
+            if (cur < 0 || cur >= WARM_INLINE_CONFIRM_HITS) {
+                return;
+            }
+            if (probeState.compareAndSet(cur, cur + 1)) {
+                return;
+            }
+        }
     }
 
     void resetForPool() {
         isTryNonBlocking = false;
-        coldReadBackoff.set(0);
+        probeState.set(0);
     }
 
     boolean shouldTryInlineProbe() {
         while (true) {
-            final int backoff = coldReadBackoff.get();
-            if (backoff <= 0) {
+            final int cur = probeState.get();
+            if (cur >= 0) {
                 return true;
             }
-            if (coldReadBackoff.compareAndSet(backoff, backoff - 1)) {
+            if (probeState.compareAndSet(cur, cur + 1)) {
                 return false;
             }
         }

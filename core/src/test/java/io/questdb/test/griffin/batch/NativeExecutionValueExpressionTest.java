@@ -47,9 +47,8 @@ import org.junit.Test;
 import java.util.Arrays;
 
 /**
- * Compares the sets, the choices, the random functions and the values of an execution of the Rust expression engine
- * with LEGACY's functions: constants, bind variables, scalar sub-queries, clocks and the functions of the
- * server.
+ * Tests the sets, the choices, the random functions and the values of an execution of the Rust expression engine:
+ * constants, bind variables, scalar sub-queries, clocks and the functions of the server.
  */
 public class NativeExecutionValueExpressionTest extends AbstractCairoTest {
     private static final String COLUMNS = "o, b, h, c, i, j, l, d, ts, tn, f, g, p, u, w, s, v, y, m";
@@ -228,27 +227,28 @@ public class NativeExecutionValueExpressionTest extends AbstractCairoTest {
             final String call = "cancel_query(l + 1_000_000_000)";
             // true without a call for some rows, and false after one for the others
             final String choice = "(i > 5 OR " + call + ")";
-            for (String projection : new String[]{
-                    "dump_thread_stacks(), dump_memory_usage(), i + 1",
+            final String[][] projections = {
+                    {"dump_thread_stacks(), dump_memory_usage(), i + 1", expectedServerCallRows(0)},
                     // only the rows that reach the call make it
-                    "CASE WHEN i > 1000 THEN dump_memory_usage() ELSE o END, i > 1000 AND dump_memory_usage()",
-                    "l, " + call + ", l * 2, " + choice,
-                    "CASE WHEN l > 1000 THEN " + call + " END, cancel_query(1_000_000_000), length(s)",
+                    {"CASE WHEN i > 1000 THEN dump_memory_usage() ELSE o END, i > 1000 AND dump_memory_usage()", expectedServerCallRows(1)},
+                    {"l, " + call + ", l * 2, " + choice, expectedServerCallRows(2)},
+                    {"CASE WHEN l > 1000 THEN " + call + " END, cancel_query(1_000_000_000), length(s)", expectedServerCallRows(3)},
                     // texts, a symbol and a decimal around a call
-                    "CASE WHEN " + choice + " THEN 'x' ELSE s END, CASE WHEN " + choice + " THEN NULL ELSE y END, concat(v, " + call + ")",
-                    "CASE WHEN " + choice + " THEN NULL ELSE m END + 1m, m + 1m",
+                    {"CASE WHEN " + choice + " THEN 'x' ELSE s END, CASE WHEN " + choice + " THEN NULL ELSE y END, concat(v, " + call + ")", expectedServerCallRows(4)},
+                    {"CASE WHEN " + choice + " THEN NULL ELSE m END + 1m, m + 1m", expectedServerCallRows(5)},
                     // the draws of a row alternate with its calls
-                    "rnd_int(), " + call + ", rnd_double(), i + 1, CASE WHEN i > 0 THEN rnd_long() END, rnd_symbol('a', 'b', NULL)",
+                    {"rnd_int(), " + call + ", rnd_double(), i + 1, CASE WHEN i > 0 THEN rnd_long() END, rnd_symbol('a', 'b', NULL)", expectedServerCallRows(6)},
                     // a value that fails before and after the call
-                    "c::INT, " + call + ", CASE WHEN " + choice + " THEN 0 ELSE c::INT END"
-            }) {
-                assertSameInBothEngines("SELECT " + projection + " FROM x WHERE i > 0");
+                    {"c::INT, " + call + ", CASE WHEN " + choice + " THEN 0 ELSE c::INT END", "error: inconvertible value: b [CHAR -> INT]\n"}
+            };
+            for (String[] projection : projections) {
+                assertBatchRows("SELECT " + projection[0] + " FROM x WHERE i > 0", projection[1]);
             }
-            assertSameInBothEngines("SELECT i FROM x WHERE " + choice);
-            assertSameInBothEngines("SELECT " + choice + " k, count(), sum(i) FROM x ORDER BY k");
-            assertSameInBothEngines("SELECT rnd_int(), dump_memory_usage() FROM x WHERE i > 0 LIMIT 3");
+            assertBatchRows("SELECT i FROM x WHERE " + choice, expectedServerCallChoiceFilter());
+            assertBatchRows("SELECT " + choice + " k, count(), sum(i) FROM x ORDER BY k", expectedServerCallGroupBy());
+            assertBatchRows("SELECT rnd_int(), dump_memory_usage() FROM x WHERE i > 0 LIMIT 3", expectedServerCallRndLimit3());
             // a flush succeeds until its queue is full
-            assertSameInBothEngines("SELECT flush_query_cache(), reload_config(), i FROM x LIMIT 1");
+            assertBatchRows("SELECT flush_query_cache(), reload_config(), i FROM x LIMIT 1", "true\tfalse\tnull\n");
         });
     }
 
@@ -515,21 +515,108 @@ public class NativeExecutionValueExpressionTest extends AbstractCairoTest {
         });
     }
 
-    /** As many rows as make the strides of the columns meet, of several batches. */
     /**
-     * Compares the rows of {@code sql}, up to its error if it has one, with the same random sequence for each engine.
+     * Verifies the rows of {@code sql} on BATCH, up to its error if it has one, with a fixed random sequence.
      */
-    private static void assertSameInBothEngines(String sql) throws Exception {
-        final StringSink expected = new StringSink();
+    private static void assertBatchRows(String sql, String expected) throws Exception {
         final StringSink actual = new StringSink();
-        printRows(sql, QueryEngine.LEGACY, expected);
-        printRows(sql, QueryEngine.BATCH, actual);
+        printBatchRows(sql, actual);
         TestUtils.assertEquals(sql, expected, actual);
     }
 
-    private static void printRows(String sql, QueryEngine queryEngine, StringSink sink) throws Exception {
+    private static String expectedDecimalPlusOne(String literal) {
+        return switch (literal) {
+            case "NULL" -> "";
+            case "0" -> "1.00";
+            case "1.25m" -> "2.25";
+            case "-3.50m" -> "-2.50";
+            case "99999.99m" -> "100000.99";
+            default -> throw new AssertionError(literal);
+        };
+    }
+
+    private static String expectedServerCallChoiceFilter() {
+        final StringSink sink = new StringSink();
+        for (int row = 0; row < 500; row++) {
+            final int i = rowInt(row, 4);
+            if (i != Numbers.INT_NULL && i > 5) {
+                sink.put(i).put('\n');
+            }
+        }
+        return sink.toString();
+    }
+
+    private static String expectedServerCallGroupBy() {
+        long falseCount = 0;
+        long falseSum = 0;
+        long trueCount = 0;
+        long trueSum = 0;
+        for (int row = 0; row < 500; row++) {
+            final int i = rowInt(row, 4);
+            if (i != Numbers.INT_NULL && i > 5) {
+                trueCount++;
+                trueSum += i;
+            } else {
+                falseCount++;
+                if (i != Numbers.INT_NULL) {
+                    falseSum += i;
+                }
+            }
+        }
+        return "false\t" + falseCount + '\t' + falseSum + "\ntrue\t" + trueCount + '\t' + trueSum + '\n';
+    }
+
+    private static String expectedServerCallRndLimit3() {
+        final Rnd rnd = new Rnd(11, 13);
+        final StringSink sink = new StringSink();
+        for (int n = 0; n < 3; n++) {
+            sink.put(rnd.nextInt()).put("\ttrue\n");
+        }
+        return sink.toString();
+    }
+
+    private static String expectedServerCallRows(int projection) {
+        final StringSink sink = new StringSink();
+        final Rnd rnd = new Rnd(11, 13);
+        final String[] rndSymbols = {"a", "b", ""};
+        for (int row = 0; row < 500; row++) {
+            final int i = rowInt(row, 4);
+            if (i == Numbers.INT_NULL || i <= 0) {
+                continue;
+            }
+            final boolean o = "true".equals(rowLiteral(row, 0));
+            final long l = rowLong(row, 6);
+            final String s = unquoteLiteral(rowLiteral(row, 15));
+            final String v = unquoteLiteral(rowLiteral(row, 16));
+            final String y = unquoteLiteral(rowLiteral(row, 17));
+            final String m = rowLiteral(row, 18);
+            final boolean choice = i > 5;
+            switch (projection) {
+                case 0 -> sink.put("true\ttrue\t").put(i + 1).put('\n');
+                case 1 -> sink.put(i > 1000 || o).put('\t').put(i > 1000).put('\n');
+                case 2 -> sink.put(l).put("\tfalse\t").put(l == Numbers.LONG_NULL ? Numbers.LONG_NULL : l * 2).put('\t').put(choice).put('\n');
+                case 3 -> sink.put("false\tfalse\t").put(s == null ? -1 : s.length()).put('\n');
+                case 4 -> sink.put(choice ? "x" : (s == null ? "" : s)).put('\t')
+                        .put(choice || y == null ? "" : y).put('\t')
+                        .put(v == null ? "" : v).put("false\n");
+                case 5 -> sink.put(choice ? "" : expectedDecimalPlusOne(m)).put('\t')
+                        .put(expectedDecimalPlusOne(m)).put('\n');
+                case 6 -> {
+                    final int ri = rnd.nextInt();
+                    final double rd = rnd.nextDouble();
+                    final long rl = rnd.nextLong();
+                    final String rsym = rndSymbols[Math.abs(rnd.nextPositiveInt() % 3)];
+                    sink.put(ri).put("\tfalse\t").put(rd).put('\t').put(i + 1).put('\t').put(rl).put('\t').put(rsym).put('\n');
+                }
+                default -> throw new AssertionError(projection);
+            }
+        }
+        return sink.toString();
+    }
+
+    private static void printBatchRows(String sql, StringSink sink) throws Exception {
         final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
-        sqlExecutionContext.setQueryEngine(queryEngine);
+        sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
         try (RecordCursorFactory factory = select(sql)) {
             sqlExecutionContext.setRandom(new Rnd(11, 13));
             try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
@@ -542,6 +629,25 @@ public class NativeExecutionValueExpressionTest extends AbstractCairoTest {
         } finally {
             sqlExecutionContext.setQueryEngine(previousEngine);
         }
+    }
+
+    private static int rowInt(int row, int column) {
+        final String literal = rowLiteral(row, column);
+        return "NULL".equals(literal) ? Numbers.INT_NULL : Integer.parseInt(literal);
+    }
+
+    private static String rowLiteral(int row, int column) {
+        final String[] values = VALUES[column];
+        return values[(row + row / (column + 3)) % values.length];
+    }
+
+    private static long rowLong(int row, int column) {
+        final String literal = rowLiteral(row, column);
+        return "NULL".equals(literal) ? Numbers.LONG_NULL : Long.parseLong(literal);
+    }
+
+    private static String unquoteLiteral(String literal) {
+        return "NULL".equals(literal) ? null : literal.substring(1, literal.length() - 1);
     }
 
     private void createTable() throws Exception {

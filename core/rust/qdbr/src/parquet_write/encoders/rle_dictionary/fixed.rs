@@ -1,9 +1,8 @@
-use std::collections::HashSet;
 use std::fmt::Debug;
 use std::hash::Hash;
 use std::sync::{Arc, Mutex};
 
-use parquet2::bloom_filter::{hash_byte, hash_native};
+use parquet2::bloom_filter::{hash_byte, hash_native, BloomFilterBuilder};
 use parquet2::page::Page;
 use parquet2::schema::types::PrimitiveType;
 use parquet2::statistics::{
@@ -34,7 +33,7 @@ pub fn encode_decimal<T>(
     last_partition_end: usize,
     primitive_type: &PrimitiveType,
     options: WriteOptions,
-    bloom_set: Option<Arc<Mutex<HashSet<u64>>>>,
+    bloom_set: Option<Arc<Mutex<BloomFilterBuilder>>>,
 ) -> ParquetResult<Vec<Page>>
 where
     T: Nullable + NativeType + Debug,
@@ -60,7 +59,7 @@ pub fn encode_decimal_adaptive<T>(
     last_partition_end: usize,
     primitive_type: &PrimitiveType,
     options: WriteOptions,
-    bloom_set: Option<Arc<Mutex<HashSet<u64>>>>,
+    bloom_set: Option<Arc<Mutex<BloomFilterBuilder>>>,
     limits: AdaptiveDictLimits,
 ) -> ParquetResult<Option<Vec<Page>>>
 where
@@ -87,7 +86,7 @@ pub fn encode_fixed_len_bytes<const N: usize>(
     primitive_type: &PrimitiveType,
     options: WriteOptions,
     reverse: bool,
-    bloom_set: Option<Arc<Mutex<HashSet<u64>>>>,
+    bloom_set: Option<Arc<Mutex<BloomFilterBuilder>>>,
 ) -> ParquetResult<Vec<Page>> {
     encode_fixed_len_bytes_inner::<N>(
         columns,
@@ -111,7 +110,7 @@ pub fn encode_fixed_len_bytes_adaptive<const N: usize>(
     primitive_type: &PrimitiveType,
     options: WriteOptions,
     reverse: bool,
-    bloom_set: Option<Arc<Mutex<HashSet<u64>>>>,
+    bloom_set: Option<Arc<Mutex<BloomFilterBuilder>>>,
     limits: AdaptiveDictLimits,
 ) -> ParquetResult<Option<Vec<Page>>> {
     encode_fixed_len_bytes_inner::<N>(
@@ -134,7 +133,7 @@ fn encode_fixed_len_bytes_inner<const N: usize>(
     primitive_type: &PrimitiveType,
     options: WriteOptions,
     reverse: bool,
-    bloom_set: Option<Arc<Mutex<HashSet<u64>>>>,
+    bloom_set: Option<Arc<Mutex<BloomFilterBuilder>>>,
     adaptive: Option<AdaptiveDictLimits>,
 ) -> ParquetResult<Option<Vec<Page>>> {
     let num_partitions = columns.len();
@@ -263,15 +262,15 @@ fn encode_fixed_len_bytes_inner<const N: usize>(
     }
 
     let mut dict_buffer = Vec::with_capacity(dict_bytes);
-    {
-        let mut bloom_guard = lock_bloom_set(bloom_set.as_ref())?;
-        let mut bloom = bloom_guard.as_deref_mut();
-        for entry in &dict_entries {
-            dict_buffer.extend_from_slice(entry);
-            if let Some(ref mut h) = bloom {
-                h.insert(hash_byte(entry));
-            }
-        }
+    for entry in &dict_entries {
+        dict_buffer.extend_from_slice(entry);
+    }
+    if let Some(mut bloom_guard) = lock_bloom_set(bloom_set.as_ref())? {
+        bloom_guard.build_from_unique(
+            dict_entry_count,
+            options.bloom_filter_fpp,
+            dict_entries.iter().map(hash_byte),
+        );
     }
 
     let dict_page = build_dict_page(dict_buffer, dict_entry_count);
@@ -305,7 +304,7 @@ fn encode_decimal_inner<T>(
     last_partition_end: usize,
     primitive_type: &PrimitiveType,
     options: WriteOptions,
-    bloom_set: Option<Arc<Mutex<HashSet<u64>>>>,
+    bloom_set: Option<Arc<Mutex<BloomFilterBuilder>>>,
     adaptive: Option<AdaptiveDictLimits>,
 ) -> ParquetResult<Option<Vec<Page>>>
 where
@@ -425,15 +424,15 @@ where
     }
 
     let mut dict_buffer = Vec::with_capacity(dict_bytes);
-    {
-        let mut bloom_guard = lock_bloom_set(bloom_set.as_ref())?;
-        let mut bloom = bloom_guard.as_deref_mut();
-        for entry in &dict_entries {
-            dict_buffer.extend_from_slice(entry.to_bytes().as_ref());
-            if let Some(ref mut h) = bloom {
-                h.insert(hash_native(*entry));
-            }
-        }
+    for entry in &dict_entries {
+        dict_buffer.extend_from_slice(entry.to_bytes().as_ref());
+    }
+    if let Some(mut bloom_guard) = lock_bloom_set(bloom_set.as_ref())? {
+        bloom_guard.build_from_unique(
+            dict_entry_count,
+            options.bloom_filter_fpp,
+            dict_entries.iter().map(|&entry| hash_native(entry)),
+        );
     }
 
     let dict_page = build_dict_page(dict_buffer, dict_entry_count);

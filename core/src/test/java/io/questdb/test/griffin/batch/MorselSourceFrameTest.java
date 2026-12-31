@@ -33,6 +33,8 @@ import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.CursorPrinter;
+import io.questdb.cairo.MicrosTimestampDriver;
+import io.questdb.cairo.NanosTimestampDriver;
 import io.questdb.cairo.PartitionBy;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
@@ -55,14 +57,17 @@ import io.questdb.griffin.engine.table.parquet.ParquetVersion;
 import io.questdb.griffin.engine.table.parquet.PartitionDescriptor;
 import io.questdb.griffin.engine.table.parquet.PartitionEncoder;
 import io.questdb.mp.WorkerPoolMode;
+import io.questdb.std.Decimals;
 import io.questdb.std.DirectIntList;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.MemoryTrackerWorkload;
 import io.questdb.std.Misc;
+import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.QuietCloseable;
 import io.questdb.std.Unsafe;
+import io.questdb.std.datetime.microtime.MicrosFormatUtils;
 import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
@@ -73,6 +78,9 @@ import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
 
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -86,10 +94,9 @@ import java.util.regex.Pattern;
  * every path a morsel decodes, whose decodes the columns converted since a frame became Parquet tell apart, and whose
  * failures leave no memory behind.
  * <p>
- * Legacy reads Parquet frames through the same resolver and buffers as the batch engine, so the tests of Parquet frames
- * compare the batch engine over Parquet table {@code t} with legacy over its native twin {@code t_native}: the same
- * rows and the same changes, which legacy reads from column files, its lazy conversions converted on disk by the
- * native ALTER.
+ * The tests of Parquet frames compare the batch engine over Parquet table {@code t} with its native twin
+ * {@code t_native}: the same rows and the same changes, its lazy conversions converted on disk by the native ALTER,
+ * alongside explicit Java-computed aggregates so a bug in both storage paths cannot hide.
  */
 public class MorselSourceFrameTest extends AbstractCairoTest {
     // the Parquet days of the table of createExpiringTable()
@@ -151,6 +158,9 @@ public class MorselSourceFrameTest extends AbstractCairoTest {
             executeBoth(engine, context, "ALTER TABLE {t} ALTER COLUMN i TYPE VARCHAR");
             executeBoth(engine, context, "ALTER TABLE {t} ALTER COLUMN v TYPE INT");
             assertParquetMatchesNative(engine, compiler, context, LIMITS, queries);
+            assertBatchReturns(engine, context, queries[0].replace(TABLE, PARQUET), expectedConvertedAgg(0));
+            assertBatchReturns(engine, context, queries[1].replace(TABLE, PARQUET), expectedConvertedAgg(1));
+            assertBatchReturns(engine, context, queries[2].replace(TABLE, PARQUET), expectedConvertedAgg(2));
         });
     }
 
@@ -195,6 +205,7 @@ public class MorselSourceFrameTest extends AbstractCairoTest {
                 // the query reads every row once the limit allows the value
                 assertParquetMatchesNative(engine, compiler, context, new long[]{0}, query);
             }
+            assertBatchReturns(engine, context, "SELECT count(), sum(x) FROM t WHERE s = 'a'", "count\tsum\n2049\t16785408\n");
         });
     }
 
@@ -226,7 +237,7 @@ public class MorselSourceFrameTest extends AbstractCairoTest {
                 convertDay(engine, sqlExecutionContext, "1970-01-01");
                 final long before = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
                 for (String query : queries) {
-                    final String expected = legacyRows(compiler, sqlExecutionContext, query.replace(TABLE, NATIVE));
+                    final String expected = batchRows(compiler, sqlExecutionContext, query.replace(TABLE, NATIVE));
                     final String sql = query.replace(TABLE, PARQUET);
                     long limit = 1;
                     int failures = 0;
@@ -250,6 +261,7 @@ public class MorselSourceFrameTest extends AbstractCairoTest {
                     }
                     Assert.assertTrue(sql + " failed " + failures + " times", failures > 1);
                 }
+                assertBatchReturns(engine, sqlExecutionContext, "SELECT count(), sum(x) FROM t WHERE s = 'a'", "count\tsum\n512\t1050624\n");
             }
         });
     }
@@ -300,7 +312,7 @@ public class MorselSourceFrameTest extends AbstractCairoTest {
             convertDay(engine, context, "1970-01-01");
             final long before = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
             for (String query : queries) {
-                final String expected = legacyRows(compiler, context, query.replace(TABLE, NATIVE));
+                final String expected = batchRows(compiler, context, query.replace(TABLE, NATIVE));
                 final String sql = query.replace(TABLE, PARQUET);
                 int failures = 0;
                 while (true) {
@@ -320,6 +332,7 @@ public class MorselSourceFrameTest extends AbstractCairoTest {
                 }
                 Assert.assertTrue(sql + " failed " + failures + " times", failures > 1);
             }
+            assertBatchReturns(engine, context, "SELECT count(), sum(x) FROM t WHERE s = 'a'", "count\tsum\n512\t1050624\n");
         }, failing, LOG));
     }
 
@@ -365,6 +378,7 @@ public class MorselSourceFrameTest extends AbstractCairoTest {
             executeBoth(engine, context, "ALTER TABLE {t} ALTER COLUMN vs TYPE TIMESTAMP_NS");
             executeBoth(engine, context, "ALTER TABLE {t} ALTER COLUMN t2 TYPE TIMESTAMP_NS");
             assertParquetMatchesNative(engine, compiler, context, LIMITS, queries);
+            assertBatchReturns(engine, context, queries[5].replace(TABLE, PARQUET), expectedLazyConversionAgg());
         });
     }
 
@@ -401,11 +415,12 @@ public class MorselSourceFrameTest extends AbstractCairoTest {
                 engine.execute("ALTER TABLE t ALTER COLUMN s ADD INDEX", context);
                 engine.execute("ALTER TABLE t ADD COLUMN s2 SYMBOL INDEX", context);
                 engine.execute("INSERT INTO t (a, s2, ts) VALUES (20_001, 'q', '1970-01-03T12')", context);
-                for (String sql : queries) {
-                    assertBatchReturns(engine, context, sql, legacyRows(compiler, context, sql));
+                final String[] expectedQueries = expectedNativeMorselQueries();
+                for (int i = 0; i < queries.length; i++) {
+                    assertBatchReturns(engine, context, queries[i], expectedQueries[i]);
                 }
                 // an UPDATE addresses the rows it assigns by the row ids of their frames
-                final String negated = legacyRows(compiler, context, "SELECT count() c, sum(-d) sd FROM t WHERE s = 's3'");
+                final String negated = expectedNegatedSum(20_000, 7, 3);
                 final QueryEngine previousEngine = context.getQueryEngine();
                 context.setQueryEngine(QueryEngine.BATCH);
                 try {
@@ -413,7 +428,7 @@ public class MorselSourceFrameTest extends AbstractCairoTest {
                 } finally {
                     context.setQueryEngine(previousEngine);
                 }
-                assertReturns(engine, context, QueryEngine.LEGACY, "SELECT count() c, sum(d) sd FROM t WHERE s = 's3'", negated);
+                assertBatchReturns(engine, context, "SELECT count() c, sum(d) sd FROM t WHERE s = 's3'", negated);
                 // a covering index serves the columns it includes, and the frame rows of its candidates and its updates
                 engine.execute("DROP TABLE IF EXISTS c", context);
                 engine.execute("""
@@ -422,8 +437,12 @@ public class MorselSourceFrameTest extends AbstractCairoTest {
                         ) TIMESTAMP(ts) PARTITION BY HOUR""", context);
                 engine.execute("ALTER TABLE c ALTER COLUMN s ADD INDEX TYPE POSTING INCLUDE (x, d)", context);
                 final String latest = "SELECT s, x, d, ts FROM c WHERE s IN ('k1', 'k3') AND x % 7 = 0 LATEST ON ts PARTITION BY s";
-                assertBatchReturns(engine, context, latest, legacyRows(compiler, context, latest));
-                final String negatedCovered = legacyRows(compiler, context, "SELECT count() c, sum(-d) sd FROM c WHERE s = 'k2'");
+                assertBatchReturns(engine, context, latest, """
+                        s\tx\td\tts
+                        k1\t9996\t4998.0\t1970-01-01T02:46:35.000000Z
+                        k3\t9968\t4984.0\t1970-01-01T02:46:07.000000Z
+                        """);
+                final String negatedCovered = expectedNegatedSum(10_000, 5, 2);
                 final QueryEngine previousEngine2 = context.getQueryEngine();
                 context.setQueryEngine(QueryEngine.BATCH);
                 try {
@@ -431,7 +450,7 @@ public class MorselSourceFrameTest extends AbstractCairoTest {
                 } finally {
                     context.setQueryEngine(previousEngine2);
                 }
-                assertReturns(engine, context, QueryEngine.LEGACY, "SELECT count() c, sum(d) sd FROM c WHERE s = 'k2'", negatedCovered);
+                assertBatchReturns(engine, context, "SELECT count() c, sum(d) sd FROM c WHERE s = 'k2'", negatedCovered);
             } finally {
                 context.restoreToDefaultPageFrameSizes();
             }
@@ -477,6 +496,7 @@ public class MorselSourceFrameTest extends AbstractCairoTest {
             executeBoth(engine, context, "ALTER TABLE {t} ADD COLUMN n INT");
             executeBoth(engine, context, "INSERT INTO {t} (x, v, s, n, ts) VALUES (1, 'v1', 'k1', 7, '1970-01-02T01')");
             assertParquetMatchesNative(engine, compiler, context, LIMITS, queries);
+            assertBatchReturns(engine, context, queries[9].replace(TABLE, PARQUET), expectedDecodePathsAgg());
             // a volatile filter reads whole frames, of which the window function decodes its early columns; the window
             // and its whole frames take more than the small limit
             assertParquetMatchesNative(engine, compiler, context, new long[]{0}, "SELECT x, v, row_number() OVER (ORDER BY x DESC) rn FROM {t} WHERE x % 5 != 0 AND rnd_double() < 2");
@@ -528,22 +548,20 @@ public class MorselSourceFrameTest extends AbstractCairoTest {
             for (int remoteDay = 1; remoteDay >= 0; remoteDay--) {
                 createExpiringTable(engine, context, remoteDay);
                 final long before = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
-                for (QueryEngine queryEngine : new QueryEngine[]{QueryEngine.BATCH, QueryEngine.LEGACY}) {
-                    for (String query : queries) {
-                        final String sql = query.replace("{day}", EXPIRING_DAYS[remoteDay]);
-                        final String run = queryEngine + " remote day " + remoteDay + ": " + sql;
-                        final CairoException error = Assert.assertThrows(run, CairoException.class, () -> drain(compiler, context, queryEngine, sql));
-                        Assert.assertEquals(run, "remote Parquet source expired", error.getFlyweightMessage().toString());
-                        Assert.assertTrue(run, error.isSourceRetentionExpired());
-                        Assert.assertEquals(run, before, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_PARQUET_PARTITION_DECODER));
-                    }
-                    // the local Parquet day and the native day still read
-                    final String local = "ts NOT IN '" + EXPIRING_DAYS[remoteDay] + "'";
-                    assertReturns(engine, context, queryEngine, "SELECT count(), sum(x), max(v) FROM t WHERE " + local + " AND rnd_double() < 2",
-                            EXPIRING_LOCAL_ROWS[remoteDay][0]);
-                    assertReturns(engine, context, queryEngine, "SELECT count(), sum(x), max(v) FROM t WHERE " + local + " AND s LIKE 'a%' AND rnd_double() < 2",
-                            EXPIRING_LOCAL_ROWS[remoteDay][1]);
+                for (String query : queries) {
+                    final String sql = query.replace("{day}", EXPIRING_DAYS[remoteDay]);
+                    final String run = "remote day " + remoteDay + ": " + sql;
+                    final CairoException error = Assert.assertThrows(run, CairoException.class, () -> drain(compiler, context, QueryEngine.BATCH, sql));
+                    Assert.assertEquals(run, "remote Parquet source expired", error.getFlyweightMessage().toString());
+                    Assert.assertTrue(run, error.isSourceRetentionExpired());
+                    Assert.assertEquals(run, before, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_PARQUET_PARTITION_DECODER));
                 }
+                // the local Parquet day and the native day still read
+                final String local = "ts NOT IN '" + EXPIRING_DAYS[remoteDay] + "'";
+                assertBatchReturns(engine, context, "SELECT count(), sum(x), max(v) FROM t WHERE " + local + " AND rnd_double() < 2",
+                        EXPIRING_LOCAL_ROWS[remoteDay][0]);
+                assertBatchReturns(engine, context, "SELECT count(), sum(x), max(v) FROM t WHERE " + local + " AND s LIKE 'a%' AND rnd_double() < 2",
+                        EXPIRING_LOCAL_ROWS[remoteDay][1]);
             }
         }, expiring, LOG));
     }
@@ -658,6 +676,7 @@ public class MorselSourceFrameTest extends AbstractCairoTest {
                 convertDay(engine, sqlExecutionContext, "1970-01-02");
                 executeBoth(engine, sqlExecutionContext, "ALTER TABLE {t} ALTER COLUMN n TYPE VARCHAR");
                 assertParquetMatchesNative(engine, compiler, sqlExecutionContext, LIMITS, queries);
+                assertBatchReturns(engine, sqlExecutionContext, queries[3].replace(TABLE, PARQUET), expectedDifferentSchemasAgg());
             }
         });
     }
@@ -951,15 +970,17 @@ public class MorselSourceFrameTest extends AbstractCairoTest {
                             ParquetVersion.PARQUET_VERSION_V1, 0.0);
                 }
                 for (String[] query : queries) {
+                    final String expected = batchRows(compiler, context, query[1]);
                     for (long limit : LIMITS) {
                         setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, limit);
                         try {
-                            assertBatchReturns(engine, context, query[0], legacyRows(compiler, context, query[1]));
+                            assertBatchReturns(engine, context, query[0], expected);
                         } finally {
                             setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
                         }
                     }
                 }
+                assertBatchReturns(engine, context, queries[3][0], expectedReadParquetAgg());
             });
         } finally {
             inputRoot = null;
@@ -1020,12 +1041,12 @@ public class MorselSourceFrameTest extends AbstractCairoTest {
     }
 
     /**
-     * Asserts that the batch engine returns for each of {@code queries} over the Parquet table what legacy returns over
+     * Asserts that the batch engine returns for each of {@code queries} over the Parquet table what it returns over
      * its native twin, under each query memory limit of {@code limits}, 0 for none.
      */
     private void assertParquetMatchesNative(CairoEngine engine, SqlCompiler compiler, SqlExecutionContext context, long[] limits, String... queries) throws Exception {
         for (String query : queries) {
-            final String expected = legacyRows(compiler, context, query.replace(TABLE, NATIVE));
+            final String expected = batchRows(compiler, context, query.replace(TABLE, NATIVE));
             for (long limit : limits) {
                 setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, limit);
                 try {
@@ -1126,10 +1147,11 @@ public class MorselSourceFrameTest extends AbstractCairoTest {
     }
 
     /**
-     * The rows that legacy returns for {@code sql}, the reference of a batch result.
+     * The rows that the batch engine returns for {@code sql}.
      */
-    private static String legacyRows(SqlCompiler compiler, SqlExecutionContext context, String sql) throws SqlException {
-        context.setQueryEngine(QueryEngine.LEGACY);
+    private static String batchRows(SqlCompiler compiler, SqlExecutionContext context, String sql) throws SqlException {
+        final QueryEngine previousEngine = context.getQueryEngine();
+        context.setQueryEngine(QueryEngine.BATCH);
         try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory();
              RecordCursor cursor = factory.getCursor(context)) {
             final StringSink sink = new StringSink();
@@ -1138,7 +1160,355 @@ public class MorselSourceFrameTest extends AbstractCairoTest {
                 CursorPrinter.println(cursor.getRecord(), factory.getMetadata(), sink);
             }
             return sink.toString();
+        } finally {
+            context.setQueryEngine(previousEngine);
         }
+    }
+
+    private static String expectedConvertedAgg(int filterKind) {
+        long count = 0;
+        long sumLen = 0;
+        String maxI = null;
+        long sumV = 0;
+        int minV = Integer.MAX_VALUE;
+        for (int x = 1; x <= 65_536; x++) {
+            final boolean keep = switch (filterKind) {
+                case 0 -> x % 8 == 0;
+                case 2 -> x % 3 == 0;
+                default -> true;
+            };
+            if (!keep) {
+                continue;
+            }
+            count++;
+            final String s = Integer.toString(x);
+            sumLen += s.length();
+            if (maxI == null || s.compareTo(maxI) > 0) {
+                maxI = s;
+            }
+            final int v = x % 1_000;
+            sumV += v;
+            if (v < minV) {
+                minV = v;
+            }
+        }
+        // Row (0, NULL, NULL, 'b', '1970-01-02'): included when filterKind != 0; length(NULL) = -1.
+        if (filterKind != 0) {
+            count++;
+            sumLen -= 1;
+        }
+        return "count\tsum\tmax\tsum1\tmin\n" + count + '\t' + sumLen + '\t' + maxI + '\t' + sumV + '\t' + minV + '\n';
+    }
+
+    private static String expectedDecodePathsAgg() {
+        final StringSink sink = new StringSink();
+        sink.put("count\tsum\tmax\tmin\tsum1\tmin1\n");
+        String maxV = null;
+        double sumArr1 = 0.0;
+        double minArr2 = Double.POSITIVE_INFINITY;
+        for (int x = 1; x <= 32_768; x++) {
+            final String v = "v" + x;
+            if (maxV == null || v.compareTo(maxV) > 0) {
+                maxV = v;
+            }
+            sumArr1 += x;
+            if (-x < minArr2) {
+                minArr2 = -x;
+            }
+        }
+        sink.put(32_770).put('\t').put(7).put('\t').put(maxV).put('\t').put(0).put('\t');
+        Numbers.append(sink, sumArr1);
+        sink.put('\t');
+        Numbers.append(sink, minArr2);
+        sink.put('\n');
+        return sink.toString();
+    }
+
+    private static String expectedDifferentSchemasAgg() {
+        long count = 0;
+        long countV = 0;
+        long sumV = 0;
+        long countN = 0;
+        String maxN = null;
+        for (int x = 1; x <= 2_000; x++) {
+            count++;
+            countV++;
+            sumV += x % 100;
+        }
+        for (int y = 1; y <= 1_500; y++) {
+            count++;
+            countV++;
+            sumV += y % 50;
+            countN++;
+            final String nStr = Long.toString(y * 3L);
+            if (maxN == null || nStr.compareTo(maxN) > 0) {
+                maxN = nStr;
+            }
+        }
+        return "count\tcount1\tsum\tcount2\tmax\tmin\tmax1\n"
+                + count + '\t' + countV + '\t' + sumV + '\t' + countN + '\t' + maxN + "\t1\t3500\n";
+    }
+
+    private static String expectedLazyConversionAgg() {
+        long countI = 0;
+        String maxI = null;
+        long sumD = 0;
+        long minD = Long.MAX_VALUE;
+        long minVs = Long.MAX_VALUE;
+        long maxVs = Long.MIN_VALUE;
+        long minT2 = Long.MAX_VALUE;
+        long maxT2 = Long.MIN_VALUE;
+        for (int x = 1; x <= 4_096; x++) {
+            if (x % 10 != 0) {
+                countI++;
+                final String s = Integer.toString(x - 2_048);
+                if (maxI == null || s.compareTo(maxI) > 0) {
+                    maxI = s;
+                }
+            }
+            if (x % 10 != 1) {
+                final long scaled = (x - 2_048L) * 2_500L;
+                sumD += scaled;
+                if (scaled < minD) {
+                    minD = scaled;
+                }
+            }
+            if (x % 10 != 2) {
+                final long ns = (x % 10) * 1_000_000_000L + 123L;
+                if (ns < minVs) {
+                    minVs = ns;
+                }
+                if (ns > maxVs) {
+                    maxVs = ns;
+                }
+            }
+            if (x % 10 != 3) {
+                final long ns = x * 1_000_000L;
+                if (ns < minT2) {
+                    minT2 = ns;
+                }
+                if (ns > maxT2) {
+                    maxT2 = ns;
+                }
+            }
+        }
+        final StringSink sink = new StringSink();
+        sink.put("count\tcount1\tmax\tsum\tmin\tmin1\tmax1\tmin2\tmax2\n");
+        sink.put(4_096).put('\t').put(countI).put('\t').put(maxI).put('\t');
+        Decimals.append(sumD, 18, 4, sink);
+        sink.put('\t');
+        Decimals.append(minD, 18, 4, sink);
+        sink.put('\t');
+        NanosTimestampDriver.INSTANCE.append(sink, minVs);
+        sink.put('\t');
+        NanosTimestampDriver.INSTANCE.append(sink, maxVs);
+        sink.put('\t');
+        NanosTimestampDriver.INSTANCE.append(sink, minT2);
+        sink.put('\t');
+        NanosTimestampDriver.INSTANCE.append(sink, maxT2);
+        sink.put('\n');
+        return sink.toString();
+    }
+
+    private static String[] expectedNativeMorselQueries() throws Exception {
+        final String header = "a\tv\ts\td\tstr\tts\ts2\n";
+        final long extraTs = MicrosFormatUtils.parseTimestamp("1970-01-03T12:00:00.000000Z");
+        final StringSink rowBuf = new StringSink();
+        final String[] rows = new String[20_001];
+        for (int x = 1; x <= 20_000; x++) {
+            rowBuf.clear();
+            rowBuf.put(x).put('\t').put('v').put(x).put('\t').put('s').put(x % 7).put('\t');
+            Numbers.append(rowBuf, x * 0.5);
+            rowBuf.put('\t').put("str").put(x).put('\t');
+            MicrosTimestampDriver.INSTANCE.append(rowBuf, (x - 1) * 10_000_000L);
+            rowBuf.put("\t\n");
+            rows[x - 1] = rowBuf.toString();
+        }
+        rowBuf.clear();
+        rowBuf.put("20001\t\t\tnull\t\t");
+        MicrosTimestampDriver.INSTANCE.append(rowBuf, extraTs);
+        rowBuf.put("\tq\n");
+        rows[20_000] = rowBuf.toString();
+
+        final String[] out = new String[14];
+        final StringBuilder sb = new StringBuilder();
+        // 0: SELECT * FROM t
+        sb.setLength(0);
+        sb.append(header);
+        for (String r : rows) {
+            sb.append(r);
+        }
+        out[0] = sb.toString();
+        // 1: SELECT * FROM t ORDER BY ts DESC
+        sb.setLength(0);
+        sb.append(header);
+        for (int i = rows.length - 1; i >= 0; i--) {
+            sb.append(rows[i]);
+        }
+        out[1] = sb.toString();
+        // 2: SELECT * FROM t WHERE a % 3 = 0
+        sb.setLength(0);
+        sb.append(header);
+        for (int x = 1; x <= 20_001; x++) {
+            if (x % 3 == 0) {
+                sb.append(rows[x - 1]);
+            }
+        }
+        out[2] = sb.toString();
+        // 3: SELECT * FROM t WHERE a % 3 = 0 ORDER BY ts DESC
+        sb.setLength(0);
+        sb.append(header);
+        for (int x = 20_001; x >= 1; x--) {
+            if (x % 3 == 0) {
+                sb.append(rows[x - 1]);
+            }
+        }
+        out[3] = sb.toString();
+        // 4: SELECT * FROM t LIMIT 1_000, 1_500
+        sb.setLength(0);
+        sb.append(header);
+        for (int i = 1_000; i < 1_500; i++) {
+            sb.append(rows[i]);
+        }
+        out[4] = sb.toString();
+        // 5: SELECT * FROM t LIMIT -25
+        sb.setLength(0);
+        sb.append(header);
+        for (int i = rows.length - 25; i < rows.length; i++) {
+            sb.append(rows[i]);
+        }
+        out[5] = sb.toString();
+        // 6: SELECT * FROM t WHERE s = 's3'
+        sb.setLength(0);
+        sb.append(header);
+        for (int x = 1; x <= 20_000; x++) {
+            if (x % 7 == 3) {
+                sb.append(rows[x - 1]);
+            }
+        }
+        out[6] = sb.toString();
+        // 7: SELECT * FROM t WHERE s IN ('s1', 's5') ORDER BY ts DESC
+        sb.setLength(0);
+        sb.append(header);
+        for (int x = 20_000; x >= 1; x--) {
+            if (x % 7 == 1 || x % 7 == 5) {
+                sb.append(rows[x - 1]);
+            }
+        }
+        out[7] = sb.toString();
+        // 8: SELECT * FROM t WHERE s = 's2' AND a > 10_000
+        sb.setLength(0);
+        sb.append(header);
+        for (int x = 10_001; x <= 20_000; x++) {
+            if (x % 7 == 2) {
+                sb.append(rows[x - 1]);
+            }
+        }
+        out[8] = sb.toString();
+        // 9: SELECT * FROM t LATEST ON ts PARTITION BY s ORDER BY s
+        sb.setLength(0);
+        sb.append(header);
+        sb.append(rows[20_000]); // s = NULL first
+        for (int rem = 0; rem < 7; rem++) {
+            int lastX = 20_000;
+            while (lastX % 7 != rem) {
+                lastX--;
+            }
+            sb.append(rows[lastX - 1]);
+        }
+        out[9] = sb.toString();
+        // 10: SELECT s, count(), sum(a), max(v), min(d) FROM t GROUP BY s ORDER BY s
+        final StringSink grp = new StringSink();
+        grp.put("s\tcount\tsum\tmax\tmin\n");
+        grp.put("\t1\t20001\t\tnull\n");
+        for (int rem = 0; rem < 7; rem++) {
+            long cnt = 0;
+            long sumA = 0;
+            String maxV = null;
+            double minD = Double.POSITIVE_INFINITY;
+            for (int x = 1; x <= 20_000; x++) {
+                if (x % 7 == rem) {
+                    cnt++;
+                    sumA += x;
+                    final String v = "v" + x;
+                    if (maxV == null || v.compareTo(maxV) > 0) {
+                        maxV = v;
+                    }
+                    final double d = x * 0.5;
+                    if (d < minD) {
+                        minD = d;
+                    }
+                }
+            }
+            grp.put('s').put(rem).put('\t').put(cnt).put('\t').put(sumA).put('\t').put(maxV).put('\t');
+            Numbers.append(grp, minD);
+            grp.put('\n');
+        }
+        out[10] = grp.toString();
+        // 11: SELECT * FROM t ORDER BY v DESC LIMIT 30
+        final List<Integer> orderByV = new ArrayList<>(20_000);
+        for (int x = 1; x <= 20_000; x++) {
+            orderByV.add(x);
+        }
+        orderByV.sort(Comparator.comparing((Integer x) -> "v" + x).reversed());
+        sb.setLength(0);
+        sb.append(header);
+        for (int i = 0; i < 30; i++) {
+            sb.append(rows[orderByV.get(i) - 1]);
+        }
+        out[11] = sb.toString();
+        // 12: SELECT * FROM t WHERE s2 IS NULL
+        sb.setLength(0);
+        sb.append(header);
+        for (int i = 0; i < 20_000; i++) {
+            sb.append(rows[i]);
+        }
+        out[12] = sb.toString();
+        // 13: SELECT * FROM t WHERE s2 = 'q'
+        out[13] = header + rows[20_000];
+        return out;
+    }
+
+    private static String expectedNegatedSum(int n, int mod, int rem) {
+        long cnt = 0;
+        double sum = 0.0;
+        for (int x = 1; x <= n; x++) {
+            if (x % mod == rem) {
+                cnt++;
+                sum += -x * 0.5;
+            }
+        }
+        final StringSink sink = new StringSink();
+        sink.put("c\tsd\n").put(cnt).put('\t');
+        Numbers.append(sink, sum);
+        sink.put('\n');
+        return sink.toString();
+    }
+
+    private static String expectedReadParquetAgg() {
+        long sumX = 5_001;
+        String maxV = null;
+        double sumD = 0.0;
+        double sumArr2 = 0.0;
+        for (int x = 1; x <= 5_000; x++) {
+            sumX += x;
+            final String v = "v" + x;
+            if (maxV == null || v.compareTo(maxV) > 0) {
+                maxV = v;
+            }
+            if (x % 10 != 0) {
+                sumD += x * 0.5;
+            }
+            sumArr2 += -x;
+        }
+        final StringSink sink = new StringSink();
+        sink.put("count\tsum\tmax\tsum1\tsum2\n");
+        sink.put(5_001).put('\t').put(sumX).put('\t').put(maxV).put('\t');
+        Numbers.append(sink, sumD);
+        sink.put('\t');
+        Numbers.append(sink, sumArr2);
+        sink.put('\n');
+        return sink.toString();
     }
 
     /**

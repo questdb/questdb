@@ -50,6 +50,7 @@ import io.questdb.std.FilesFacade;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.MemoryTrackerWorkload;
 import io.questdb.std.Unsafe;
+import io.questdb.std.datetime.microtime.MicrosFormatUtils;
 import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8s;
@@ -74,14 +75,17 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.LongPredicate;
 import java.util.stream.Stream;
 
 import static io.questdb.cairo.TableUtils.PARQUET_PARTITION_NAME;
@@ -181,18 +185,42 @@ public class ParquetPageIndexTest extends AbstractCairoTest {
                 try (SqlCompiler compiler = engine.getSqlCompiler()) {
                     final SqlExecutionContext context = sqlExecutionContext;
                     final String baseWhere = "WHERE ts IN '2024-01-01'";
+                    final StringSink expectedFull = new StringSink();
+                    expectedFull.put("k\trev\td\ts\tpayload\n");
+                    for (long x = 1; x <= 20_000; x++) {
+                        expectedFull.put(x).put('\t').put(20_001 - x).put('\t');
+                        if (x <= 1_000) {
+                            expectedFull.put("null\t\t");
+                        } else {
+                            expectedFull.put(x <= 5_010 && x >= 5_000 ? -0.0 : x * 0.25).put('\t');
+                            expectedFull.put(x >= 18_000 && x <= 18_050 ? "𝄞_" : "str_").put(lpad5(x)).put('\t');
+                        }
+                        expectedFull.put(rpad("p_" + x, 128, 'x')).put('\n');
+                    }
                     final PlanAnalysis fullEv = readEvidence(compiler, context,
-                            "SELECT k, rev, d, s, payload FROM " + tbl + " " + baseWhere);
+                            "SELECT k, rev, d, s, payload FROM " + tbl + " " + baseWhere, expectedFull);
                     final long fullPages = fullEv.getMetric(PlanAnalysis.Metric.DECOMPRESSED_PAGES);
                     final long fullRead = fullEv.getMetric(PlanAnalysis.Metric.READ_BYTES);
                     Assert.assertTrue("expected multi-page Parquet RG, decompressed=" + fullPages,
                             fullPages >= 20);
 
                     // 1. Selective range filter (hits ~1-2 pages out of ~40) -- forward AND backward!
+                    final StringSink expectedRangeFwd = new StringSink();
+                    expectedRangeFwd.put("k\ts\tpayload\n");
+                    for (long x = 10_000; x <= 10_100; x++) {
+                        expectedRangeFwd.put(x).put("\tstr_").put(lpad5(x)).put('\t').put(rpad("p_" + x, 128, 'x')).put('\n');
+                    }
+                    final StringSink expectedRangeBwd = new StringSink();
+                    expectedRangeBwd.put("k\ts\tpayload\n");
+                    for (long x = 10_100; x >= 10_000; x--) {
+                        expectedRangeBwd.put(x).put("\tstr_").put(lpad5(x)).put('\t').put(rpad("p_" + x, 128, 'x')).put('\n');
+                    }
                     final PlanAnalysis rangeFwd = readEvidence(compiler, context,
-                            "SELECT k, s, payload FROM " + tbl + " " + baseWhere + " AND k BETWEEN 10_000 AND 10_100");
+                            "SELECT k, s, payload FROM " + tbl + " " + baseWhere + " AND k BETWEEN 10_000 AND 10_100",
+                            expectedRangeFwd);
                     final PlanAnalysis rangeBwd = readEvidence(compiler, context,
-                            "SELECT k, s, payload FROM " + tbl + " " + baseWhere + " AND k BETWEEN 10_000 AND 10_100 ORDER BY ts DESC");
+                            "SELECT k, s, payload FROM " + tbl + " " + baseWhere + " AND k BETWEEN 10_000 AND 10_100 ORDER BY ts DESC",
+                            expectedRangeBwd);
                     final long rangeFwdPages = rangeFwd.getMetric(PlanAnalysis.Metric.DECOMPRESSED_PAGES);
                     final long rangeBwdPages = rangeBwd.getMetric(PlanAnalysis.Metric.DECOMPRESSED_PAGES);
                     final long rangeFwdRead = rangeFwd.getMetric(PlanAnalysis.Metric.READ_BYTES);
@@ -213,8 +241,12 @@ public class ParquetPageIndexTest extends AbstractCairoTest {
                     }
 
                     // 2. Selective equality filter.
+                    final StringSink expectedEq = new StringSink();
+                    expectedEq.put("k\td\ts\tpayload\n15432\t").put(15_432 * 0.25).put("\tstr_15432\t")
+                            .put(rpad("p_15432", 128, 'x')).put('\n');
                     final PlanAnalysis eqEv = readEvidence(compiler, context,
-                            "SELECT k, d, s, payload FROM " + tbl + " " + baseWhere + " AND k = 15_432");
+                            "SELECT k, d, s, payload FROM " + tbl + " " + baseWhere + " AND k = 15_432",
+                            expectedEq);
                     final long eqPages = eqEv.getMetric(PlanAnalysis.Metric.DECOMPRESSED_PAGES);
                     final long eqRead = eqEv.getMetric(PlanAnalysis.Metric.READ_BYTES);
                     Assert.assertTrue("equality pruning must cut decompressedPages sharply [pruned="
@@ -229,7 +261,8 @@ public class ParquetPageIndexTest extends AbstractCairoTest {
                     // 3. Disjoint multi-column conjunctive filter: RG min/max [1, 20_000] cannot skip RG,
                     //    but page-level intersection of (k <= 2_000) AND (rev <= 2_000) is EMPTY -> 0 data reads, 0 decompressions!
                     final PlanAnalysis emptyEv = readEvidence(compiler, context,
-                            "SELECT k, rev, payload FROM " + tbl + " " + baseWhere + " AND k <= 2_000 AND rev <= 2_000");
+                            "SELECT k, rev, payload FROM " + tbl + " " + baseWhere + " AND k <= 2_000 AND rev <= 2_000",
+                            "k\trev\tpayload\n");
                     final long emptyPages = emptyEv.getMetric(PlanAnalysis.Metric.DECOMPRESSED_PAGES);
                     final long emptyRead = emptyEv.getMetric(PlanAnalysis.Metric.READ_BYTES);
                     Assert.assertEquals("disjoint page intersection must decompress 0 pages", 0, emptyPages);
@@ -268,18 +301,26 @@ public class ParquetPageIndexTest extends AbstractCairoTest {
                             .$(']').$();
 
                     // 4. Null-matching & edge-value semantics: IS NULL, IS NOT NULL, !=, NOT IN, -0.0, 4-byte UTF-8.
-                    readEvidence(compiler, context, "SELECT count(), sum(k) FROM " + tbl + " " + baseWhere + " AND d IS NULL");
-                    readEvidence(compiler, context, "SELECT count(), sum(k) FROM " + tbl + " " + baseWhere + " AND d IS NOT NULL");
-                    readEvidence(compiler, context, "SELECT count(), sum(k) FROM " + tbl + " " + baseWhere + " AND d = 0.0");
-                    readEvidence(compiler, context, "SELECT count(), sum(k) FROM " + tbl + " " + baseWhere + " AND d != 2500.0");
-                    readEvidence(compiler, context, "SELECT count(), sum(k) FROM " + tbl + " " + baseWhere + " AND k NOT IN (1, 10_000, 20_000)");
-                    readEvidence(compiler, context, "SELECT count(), min(s), max(s) FROM " + tbl + " " + baseWhere + " AND s >= '𝄞_18000' AND s <= '𝄞_18050'");
-                    readEvidence(compiler, context, "SELECT count() FROM " + tbl + " " + baseWhere + " AND k > 5_000 AND k < 15_000 AND s >= 'str_09000' AND s <= 'str_09200'");
+                    readEvidence(compiler, context, "SELECT count(), sum(k) FROM " + tbl + " " + baseWhere + " AND d IS NULL",
+                            "count\tsum\n1000\t500500\n");
+                    readEvidence(compiler, context, "SELECT count(), sum(k) FROM " + tbl + " " + baseWhere + " AND d IS NOT NULL",
+                            "count\tsum\n19000\t199509500\n");
+                    readEvidence(compiler, context, "SELECT count(), sum(k) FROM " + tbl + " " + baseWhere + " AND d = 0.0",
+                            "count\tsum\n11\t55055\n");
+                    readEvidence(compiler, context, "SELECT count(), sum(k) FROM " + tbl + " " + baseWhere + " AND d != 2500.0",
+                            "count\tsum\n19999\t200000000\n");
+                    readEvidence(compiler, context, "SELECT count(), sum(k) FROM " + tbl + " " + baseWhere + " AND k NOT IN (1, 10_000, 20_000)",
+                            "count\tsum\n19997\t199979999\n");
+                    readEvidence(compiler, context, "SELECT count(), min(s), max(s) FROM " + tbl + " " + baseWhere + " AND s >= '𝄞_18000' AND s <= '𝄞_18050'",
+                            "count\tmin\tmax\n51\t𝄞_18000\t𝄞_18050\n");
+                    readEvidence(compiler, context, "SELECT count() FROM " + tbl + " " + baseWhere + " AND k > 5_000 AND k < 15_000 AND s >= 'str_09000' AND s <= 'str_09200'",
+                            "count\n201\n");
 
                     // 5. Non-order-preserving column type cast must NEVER falsely prune pages.
                     if (!isWal) {
                         execute("ALTER TABLE " + tbl + " ALTER COLUMN k TYPE VARCHAR");
-                        readEvidence(compiler, context, "SELECT count(), min(k), max(k) FROM " + tbl + " " + baseWhere + " AND k >= '9000' AND k <= '9999'");
+                        readEvidence(compiler, context, "SELECT count(), min(k), max(k) FROM " + tbl + " " + baseWhere + " AND k >= '9000' AND k <= '9999'",
+                                "count\tmin\tmax\n1108\t9000\t9999\n");
                     }
                 }
             });
@@ -310,13 +351,23 @@ public class ParquetPageIndexTest extends AbstractCairoTest {
             final String relPath = Path.of(root).relativize(parquetFile).toString().replace('\\', '/');
             final String src = "read_parquet('" + relPath + "')";
 
+            final StringSink expectedFull = new StringSink();
+            expectedFull.put("k\tpayload\n");
+            for (long x = 1; x <= 20_000; x++) {
+                expectedFull.put(x).put('\t').put(rpad("rp_" + x, 128, '.')).put('\n');
+            }
             final PlanAnalysis fullEv = readEvidence(compiler, context,
-                    "SELECT k, payload FROM " + src);
+                    "SELECT k, payload FROM " + src, expectedFull);
             final long fullPages = fullEv.getMetric(PlanAnalysis.Metric.DECOMPRESSED_PAGES);
             Assert.assertTrue("expected multi-page read_parquet file", fullPages >= 20);
 
+            final StringSink expectedPruned = new StringSink();
+            expectedPruned.put("k\tpayload\n");
+            for (long x = 12_000; x <= 12_150; x++) {
+                expectedPruned.put(x).put('\t').put(rpad("rp_" + x, 128, '.')).put('\n');
+            }
             final PlanAnalysis prunedEv = readEvidence(compiler, context,
-                    "SELECT k, payload FROM " + src + " WHERE k BETWEEN 12_000 AND 12_150");
+                    "SELECT k, payload FROM " + src + " WHERE k BETWEEN 12_000 AND 12_150", expectedPruned);
             final long prunedPages = prunedEv.getMetric(PlanAnalysis.Metric.DECOMPRESSED_PAGES);
             Assert.assertTrue("read_parquet page pruning must sharply cut decompressedPages [pruned="
                             + prunedPages + ", full=" + fullPages + ']',
@@ -325,15 +376,25 @@ public class ParquetPageIndexTest extends AbstractCairoTest {
             // Every 20th row leaves a row in every 4 KiB page (31 rows/page on 128-byte payload): the short first
             // window and the ones after it decompress the pages of the filter column and those of the kept rows once,
             // as the read of all rows does.
+            final StringSink expectedDense = new StringSink();
+            expectedDense.put("k\tpayload\n");
+            for (long x = 20; x <= 20_000; x += 20) {
+                expectedDense.put(x).put('\t').put(rpad("rp_" + x, 128, '.')).put('\n');
+            }
             final PlanAnalysis denseLateEv = readEvidence(compiler, context,
-                    "SELECT k, payload FROM " + src + " WHERE k % 20 = 0");
+                    "SELECT k, payload FROM " + src + " WHERE k % 20 = 0", expectedDense);
             assertBetween(denseLateEv.getMetric(PlanAnalysis.Metric.DECODE_WINDOWS), 2, Long.MAX_VALUE);
             Assert.assertEquals(denseLateEv.getMetric(PlanAnalysis.Metric.DECODE_WINDOWS), denseLateEv.getMetric(PlanAnalysis.Metric.LATE_WINDOWS));
             Assert.assertEquals(fullPages, denseLateEv.getMetric(PlanAnalysis.Metric.DECOMPRESSED_PAGES));
 
             // Every 100th row skips ~2/3 of the byte-accurate 31-row payload pages during late materialization.
+            final StringSink expectedSparse = new StringSink();
+            expectedSparse.put("k\tpayload\n");
+            for (long x = 100; x <= 20_000; x += 100) {
+                expectedSparse.put(x).put('\t').put(rpad("rp_" + x, 128, '.')).put('\n');
+            }
             final PlanAnalysis sparseLateEv = readEvidence(compiler, context,
-                    "SELECT k, payload FROM " + src + " WHERE k % 100 = 0");
+                    "SELECT k, payload FROM " + src + " WHERE k % 100 = 0", expectedSparse);
             assertBetween(sparseLateEv.getMetric(PlanAnalysis.Metric.DECODE_WINDOWS), 2, Long.MAX_VALUE);
             Assert.assertEquals(sparseLateEv.getMetric(PlanAnalysis.Metric.DECODE_WINDOWS), sparseLateEv.getMetric(PlanAnalysis.Metric.LATE_WINDOWS));
             Assert.assertTrue("sparse late materialization must skip untouched byte-accurate payload pages [sparse="
@@ -341,15 +402,38 @@ public class ParquetPageIndexTest extends AbstractCairoTest {
                     sparseLateEv.getMetric(PlanAnalysis.Metric.DECOMPRESSED_PAGES) * 2 < fullPages);
 
             // Intra-RG parallel page slicing on single-RG read_parquet().
+            final long[] gCounts = new long[8];
+            final long[] gSums = new long[8];
+            for (long x = 1; x <= 20_000; x++) {
+                final int r = (int) (x % 8);
+                gCounts[r]++;
+                gSums[r] += x;
+            }
+            final StringSink expectedGroup = new StringSink();
+            expectedGroup.put("g\tn\ts\tml\n");
+            for (int r = 0; r < 8; r++) {
+                expectedGroup.put('g').put(r).put('\t').put(gCounts[r]).put('\t').put(gSums[r]).put("\t128\n");
+            }
+            final StringSink expectedTop20Desc = new StringSink();
+            expectedTop20Desc.put("k\tpayload\n");
+            for (long x = 20_000; x >= 19_981; x--) {
+                expectedTop20Desc.put(x).put('\t').put(rpad("rp_" + x, 128, '.')).put('\n');
+            }
+            final StringSink expectedTail15 = new StringSink();
+            expectedTail15.put("k\tpayload\n");
+            for (long x = 19_986; x <= 20_000; x++) {
+                expectedTail15.put(x).put('\t').put(rpad("rp_" + x, 128, '.')).put('\n');
+            }
             setProperty(PropertyKey.CAIRO_PARQUET_PAGE_INDEX_MIN_SLICE_ROWS, 2_000);
             try {
                 final PlanAnalysis slicedEv = readEvidence(compiler, context,
-                        "SELECT g, count() n, sum(k) s, max(length(payload)) ml FROM " + src + " GROUP BY g ORDER BY g");
+                        "SELECT g, count() n, sum(k) s, max(length(payload)) ml FROM " + src + " GROUP BY g ORDER BY g",
+                        expectedGroup);
                 final long slicedMorsels = slicedEv.getMetric(PlanAnalysis.Metric.MORSELS);
                 Assert.assertTrue("expected read_parquet intra-RG slicing morsels > 1, got " + slicedMorsels,
                         slicedMorsels > 1);
-                readEvidence(compiler, context, "SELECT k, payload FROM " + src + " ORDER BY k DESC LIMIT 20");
-                readEvidence(compiler, context, "SELECT k, payload FROM " + src + " LIMIT -15");
+                readEvidence(compiler, context, "SELECT k, payload FROM " + src + " ORDER BY k DESC LIMIT 20", expectedTop20Desc);
+                readEvidence(compiler, context, "SELECT k, payload FROM " + src + " LIMIT -15", expectedTail15);
             } finally {
                 setProperty(PropertyKey.CAIRO_PARQUET_PAGE_INDEX_MIN_SLICE_ROWS, ParquetMetaFileReader.DEFAULT_MIN_SLICE_ROWS);
             }
@@ -380,34 +464,59 @@ public class ParquetPageIndexTest extends AbstractCairoTest {
             final int drivers = context.getSharedQueryWorkerCount() + 1;
             final String sql = "SELECT ts, k, d, p, n FROM lw WHERE ";
             final String join = "SELECT /*+ leading(lw b) runtime_filter */ count(), sum(lw.n), max(lw.p), max(lw.ts) FROM lw JOIN ";
+            final long lwBaseTs = MicrosFormatUtils.parseTimestamp("2024-01-01T00:00:00.000000Z");
+            final long lwNativeTs = MicrosFormatUtils.parseTimestamp("2024-01-05T00:00:00.000000Z");
+            final String expectedFew = expectedLwJoin(lwBaseTs, k -> k >= 100 && k <= 199_900 && k % 100 == 0);
+            final String expectedMost = expectedLwJoin(lwBaseTs, k -> k >= 0 && k < 180_000);
+            final String[] expectedDense = {
+                    expectedLwScan(lwBaseTs, lwNativeTs, k -> k % 10 != 0, false),
+                    expectedLwScan(lwBaseTs, lwNativeTs, k -> k % 10 != 0, true),
+            };
+            final String[] expectedSparse = {
+                    expectedLwScan(lwBaseTs, lwNativeTs, k -> k % 100 == 0, false),
+                    expectedLwScan(lwBaseTs, lwNativeTs, k -> k % 100 == 0, true),
+            };
+            final String[][] expectedMixed = {
+                    {
+                            expectedLwScan(lwBaseTs, lwNativeTs, k -> (k % 50_000) < 25_000 || k % 100 == 0, false),
+                            expectedLwScan(lwBaseTs, lwNativeTs, k -> (k % 50_000) >= 25_000 || k % 100 == 0, false),
+                    },
+                    {
+                            expectedLwScan(lwBaseTs, lwNativeTs, k -> (k % 50_000) < 25_000 || k % 100 == 0, true),
+                            expectedLwScan(lwBaseTs, lwNativeTs, k -> (k % 50_000) >= 25_000 || k % 100 == 0, true),
+                    },
+            };
             // no limit: a window has room for a row group, and only the first one of a driver is short. With the limit, one
             // has less than a quarter of a row group
+            final String[] orders = {"", " ORDER BY ts DESC"};
+            final String[] halves = {"k % 50_000 < 25_000", "k % 50_000 >= 25_000"};
             for (long limit : new long[]{0, 8L << 20}) {
                 final int leastWindows = limit == 0 ? partitions + 1 : 5 * partitions;
                 // a filter by the keys of a build joins the scan as a driver has begun its first frame, and decides for the
                 // rest of that frame, too. An explicit read of the native row is a window that may come before the filter
-                final PlanAnalysis few = readEvidence(compiler, context, join + "few b ON lw.k = b.k", limit);
+                final PlanAnalysis few = readEvidence(compiler, context, join + "few b ON lw.k = b.k", expectedFew, limit);
                 assertBetween(few.getMetric(PlanAnalysis.Metric.DECODE_WINDOWS), leastWindows, Long.MAX_VALUE);
                 assertBetween(few.getMetric(PlanAnalysis.Metric.LATE_WINDOWS),
                         few.getMetric(PlanAnalysis.Metric.DECODE_WINDOWS) - 1,
                         few.getMetric(PlanAnalysis.Metric.DECODE_WINDOWS));
-                final PlanAnalysis most = readEvidence(compiler, context, join + "most b ON lw.k = b.k", limit);
+                final PlanAnalysis most = readEvidence(compiler, context, join + "most b ON lw.k = b.k", expectedMost, limit);
                 assertBetween(most.getMetric(PlanAnalysis.Metric.DECODE_WINDOWS), leastWindows, Long.MAX_VALUE);
                 assertBetween(most.getMetric(PlanAnalysis.Metric.LATE_WINDOWS), 1,
                         most.getMetric(PlanAnalysis.Metric.DECODE_WINDOWS) - 1);
-                for (String order : new String[]{"", " ORDER BY ts DESC"}) {
+                for (int oi = 0; oi < orders.length; oi++) {
+                    final String order = orders[oi];
                     // the filter keeps most rows: each driver finds out in its first window
-                    final PlanAnalysis dense = readEvidence(compiler, context, sql + "k % 10 <> 0" + order, limit);
+                    final PlanAnalysis dense = readEvidence(compiler, context, sql + "k % 10 <> 0" + order, expectedDense[oi], limit);
                     assertBetween(dense.getMetric(PlanAnalysis.Metric.DECODE_WINDOWS), leastWindows, Long.MAX_VALUE);
                     assertBetween(dense.getMetric(PlanAnalysis.Metric.LATE_WINDOWS), 1, drivers);
                     // it keeps few: every window decodes the other columns for the rows it kept alone
-                    final PlanAnalysis sparse = readEvidence(compiler, context, sql + "k % 100 = 0" + order, limit);
+                    final PlanAnalysis sparse = readEvidence(compiler, context, sql + "k % 100 = 0" + order, expectedSparse[oi], limit);
                     assertBetween(sparse.getMetric(PlanAnalysis.Metric.DECODE_WINDOWS), leastWindows, Long.MAX_VALUE);
                     Assert.assertEquals(sparse.getMetric(PlanAnalysis.Metric.DECODE_WINDOWS), sparse.getMetric(PlanAnalysis.Metric.LATE_WINDOWS));
                     if (limit != 0) {
                         // it keeps all rows of one half and few of the other: each row group has windows of both kinds
-                        for (String half : new String[]{"k % 50_000 < 25_000", "k % 50_000 >= 25_000"}) {
-                            final PlanAnalysis mixed = readEvidence(compiler, context, sql + half + " OR k % 100 = 0" + order, limit);
+                        for (int hi = 0; hi < halves.length; hi++) {
+                            final PlanAnalysis mixed = readEvidence(compiler, context, sql + halves[hi] + " OR k % 100 = 0" + order, expectedMixed[oi][hi], limit);
                             assertBetween(mixed.getMetric(PlanAnalysis.Metric.LATE_WINDOWS), partitions,
                                     mixed.getMetric(PlanAnalysis.Metric.DECODE_WINDOWS) - partitions);
                         }
@@ -489,15 +598,24 @@ public class ParquetPageIndexTest extends AbstractCairoTest {
             engine.execute("INSERT INTO packed_pi VALUES ('2024-03-02T00:00:00.000000Z', 0, 't', 't')", context);
             engine.execute("ALTER TABLE packed_pi CONVERT PARTITION TO PARQUET LIST '2024-03-01'", context);
 
+            final StringSink expectedFull = new StringSink();
+            expectedFull.put("tag\tp1\tp2\n");
+            for (long x = 1; x <= 20_000; x++) {
+                final long tag = (x == 5_000 || x == 16_000) ? 777L : ((x % 2 == 0) ? 0L : 1_000L);
+                expectedFull.put(tag).put('\t').put(rpad("p1_" + x, 160, 'a')).put('\t').put(rpad("p2_" + x, 160, 'b')).put('\n');
+            }
             final PlanAnalysis fullEv = readEvidence(compiler, context,
-                    "SELECT tag, p1, p2 FROM packed_pi WHERE ts IN '2024-03-01'");
+                    "SELECT tag, p1, p2 FROM packed_pi WHERE ts IN '2024-03-01'", expectedFull);
             final long fullPages = fullEv.getMetric(PlanAnalysis.Metric.DECOMPRESSED_PAGES);
             final long fullRead = fullEv.getMetric(PlanAnalysis.Metric.READ_BYTES);
 
             parquetReadCalls.set(0);
             parquetReadBytes.set(0);
+            final String expectedSparse = "tag\tp1\tp2\n"
+                    + "777\t" + rpad("p1_5000", 160, 'a') + '\t' + rpad("p2_5000", 160, 'b') + '\n'
+                    + "777\t" + rpad("p1_16000", 160, 'a') + '\t' + rpad("p2_16000", 160, 'b') + '\n';
             final PlanAnalysis sparseEv = readEvidence(compiler, context,
-                    "SELECT tag, p1, p2 FROM packed_pi WHERE ts IN '2024-03-01' AND tag = 777");
+                    "SELECT tag, p1, p2 FROM packed_pi WHERE ts IN '2024-03-01' AND tag = 777", expectedSparse);
             final long sparsePages = sparseEv.getMetric(PlanAnalysis.Metric.DECOMPRESSED_PAGES);
             final long sparseRead = sparseEv.getMetric(PlanAnalysis.Metric.READ_BYTES);
             Assert.assertTrue("sparse late-materialized packed decode must decompress far fewer pages [sparse="
@@ -558,17 +676,110 @@ public class ParquetPageIndexTest extends AbstractCairoTest {
                     FROM long_sequence(80)""", context);
 
             // Baseline unsliced decompression count (default 65_536 > 20_000 -> 1 morsel for day 1).
+            final String expectedSliceSum = "sum\tsum1\n200010000\t3840000\n";
             final PlanAnalysis unslicedEv = readEvidence(compiler, context,
-                    "SELECT sum(k), sum(length(wide)) FROM slice_t WHERE ts IN '2024-04-01'");
+                    "SELECT sum(k), sum(length(wide)) FROM slice_t WHERE ts IN '2024-04-01'", expectedSliceSum);
             final long unslicedMorsels = unslicedEv.getMetric(PlanAnalysis.Metric.MORSELS);
             final long unslicedPages = unslicedEv.getMetric(PlanAnalysis.Metric.DECOMPRESSED_PAGES);
             Assert.assertEquals("without slicing, 1-RG partition must emit 1 morsel", 1, unslicedMorsels);
+
+            final long sliceBaseTs = MicrosFormatUtils.parseTimestamp("2024-04-01T00:00:00.000000Z");
+            final StringSink expectedFwd = new StringSink();
+            expectedFwd.put("ts\tk\tsym\tval\tleft\n");
+            for (long x = 1; x <= 20_000; x++) {
+                MicrosFormatUtils.appendDateTimeUSec(expectedFwd, sliceBaseTs + x * 1_000_000L);
+                expectedFwd.put('\t').put(x).put("\ts").put(x % 16).put('\t').put((x % 100) * 1.5).put('\t')
+                        .put(rpad("wide_payload_" + x, 24, 'w')).put('\n');
+            }
+            final StringSink expectedBwd = new StringSink();
+            expectedBwd.put("ts\tk\tsym\tval\tleft\n");
+            for (long x = 20_000; x >= 1; x--) {
+                MicrosFormatUtils.appendDateTimeUSec(expectedBwd, sliceBaseTs + x * 1_000_000L);
+                expectedBwd.put('\t').put(x).put("\ts").put(x % 16).put('\t').put((x % 100) * 1.5).put('\t')
+                        .put(rpad("wide_payload_" + x, 24, 'w')).put('\n');
+            }
+            final StringSink expectedFiltered = new StringSink();
+            expectedFiltered.put("k\tsym\tleft\n");
+            for (long x = 3_000; x <= 17_000; x++) {
+                if (x % 17 == 0) {
+                    expectedFiltered.put(x).put("\ts").put(x % 16).put('\t')
+                            .put(rpad("wide_payload_" + x, 20, 'w')).put('\n');
+                }
+            }
+            final Map<String, long[]> symAgg = new TreeMap<>();
+            for (long x = 1; x <= 20_000; x++) {
+                final long[] acc = symAgg.computeIfAbsent("s" + (x % 16), k -> new long[3]);
+                acc[0]++;
+                acc[1] += x;
+                acc[2] += (x % 100) * 3L; // 2 * val, exact integer
+            }
+            final StringSink expectedGroupBy = new StringSink();
+            expectedGroupBy.put("sym\tc\tsk\tsv\tml\n");
+            for (Map.Entry<String, long[]> entry : symAgg.entrySet()) {
+                final long[] acc = entry.getValue();
+                expectedGroupBy.put(entry.getKey()).put('\t').put(acc[0]).put('\t').put(acc[1]).put('\t')
+                        .put(acc[2] * 0.5).put("\t192\n");
+            }
+            final long[] hourCounts = new long[6];
+            final long[] hourSums = new long[6];
+            for (long x = 1; x <= 20_000; x++) {
+                final int h = (int) (x / 3_600);
+                hourCounts[h]++;
+                hourSums[h] += x;
+            }
+            final StringSink expectedSampleBy = new StringSink();
+            expectedSampleBy.put("ts\tc\tsk\n");
+            for (int h = 0; h < 6; h++) {
+                MicrosFormatUtils.appendDateTimeUSec(expectedSampleBy, sliceBaseTs + h * 3_600_000_000L);
+                expectedSampleBy.put('\t').put(hourCounts[h]).put('\t').put(hourSums[h]).put('\n');
+            }
+            final StringSink expectedTop50Desc = new StringSink();
+            expectedTop50Desc.put("k\tsym\tleft\n");
+            for (long x = 20_000; x >= 19_951; x--) {
+                expectedTop50Desc.put(x).put("\ts").put(x % 16).put('\t')
+                        .put(rpad("wide_payload_" + x, 24, 'w')).put('\n');
+            }
+            final StringSink expectedLim25 = new StringSink();
+            expectedLim25.put("k\tleft\n");
+            for (long x = 1; x <= 25; x++) {
+                expectedLim25.put(x).put('\t').put(rpad("wide_payload_" + x, 24, 'w')).put('\n');
+            }
+            final StringSink expectedLimSlice = new StringSink();
+            expectedLimSlice.put("k\tleft\n");
+            for (long x = 5_001; x <= 5_030; x++) {
+                expectedLimSlice.put(x).put('\t').put(rpad("wide_payload_" + x, 24, 'w')).put('\n');
+            }
+            final StringSink expectedLimNeg25 = new StringSink();
+            expectedLimNeg25.put("k\tleft\n");
+            for (long x = 19_976; x <= 20_000; x++) {
+                expectedLimNeg25.put(x).put('\t').put(rpad("wide_payload_" + x, 24, 'w')).put('\n');
+            }
+            final StringSink expectedLatestOn = new StringSink();
+            expectedLatestOn.put("ts\tsym\tk\tleft\n");
+            for (long x = 19_985; x <= 20_000; x++) {
+                MicrosFormatUtils.appendDateTimeUSec(expectedLatestOn, sliceBaseTs + x * 1_000_000L);
+                expectedLatestOn.put("\ts").put(x % 16).put('\t').put(x).put('\t')
+                        .put(rpad("wide_payload_" + x, 20, 'w')).put('\n');
+            }
+            final StringSink expectedUnion = new StringSink();
+            expectedUnion.put("k\tw\n");
+            for (long x = 1; x <= 50; x++) {
+                expectedUnion.put(x).put('\t').put(rpad("wide_payload_" + x, 16, 'w')).put('\n');
+            }
+            for (long x = 19_951; x <= 20_000; x++) {
+                expectedUnion.put(x).put('\t').put(rpad("wide_payload_" + x, 16, 'w')).put('\n');
+            }
+            final StringSink expectedAsof = new StringSink();
+            expectedAsof.put("k\tsym\tmark\n");
+            for (long x = 1; x <= 50; x++) {
+                expectedAsof.put(x).put("\ts").put(x % 16).put("\tnull\n");
+            }
 
             // Enable intra-RG parallel page slicing at 2,000 rows/slice across 4 workers.
             setProperty(PropertyKey.CAIRO_PARQUET_PAGE_INDEX_MIN_SLICE_ROWS, 2_000);
             try {
                 final PlanAnalysis slicedEv = readEvidence(compiler, context,
-                        "SELECT sum(k), sum(length(wide)) FROM slice_t WHERE ts IN '2024-04-01'");
+                        "SELECT sum(k), sum(length(wide)) FROM slice_t WHERE ts IN '2024-04-01'", expectedSliceSum);
                 final long slicedMorsels = slicedEv.getMetric(PlanAnalysis.Metric.MORSELS);
                 final long slicedPages = slicedEv.getMetric(PlanAnalysis.Metric.DECOMPRESSED_PAGES);
                 Assert.assertTrue("intra-RG slicing must emit multiple morsels for 1-RG table, got " + slicedMorsels,
@@ -585,32 +796,34 @@ public class ParquetPageIndexTest extends AbstractCairoTest {
                         .$(", slicedPages=").$(slicedPages)
                         .$(']').$();
 
-                // Verify ALL SQL shapes match LEGACY identically (including exact rowIdOffset preservation):
+                // Verify ALL SQL shapes produce exact results (including exact rowIdOffset preservation):
                 // 1. Forward & backward full SELECT
-                readEvidence(compiler, context, "SELECT ts, k, sym, val, left(wide, 24) FROM slice_t WHERE ts IN '2024-04-01'");
-                readEvidence(compiler, context, "SELECT ts, k, sym, val, left(wide, 24) FROM slice_t WHERE ts IN '2024-04-01' ORDER BY ts DESC");
+                readEvidence(compiler, context, "SELECT ts, k, sym, val, left(wide, 24) FROM slice_t WHERE ts IN '2024-04-01'", expectedFwd);
+                readEvidence(compiler, context, "SELECT ts, k, sym, val, left(wide, 24) FROM slice_t WHERE ts IN '2024-04-01' ORDER BY ts DESC", expectedBwd);
                 // 2. WHERE (pushdown + residual)
-                readEvidence(compiler, context, "SELECT k, sym, left(wide, 20) FROM slice_t WHERE ts IN '2024-04-01' AND k BETWEEN 3_000 AND 17_000 AND k % 17 = 0");
+                readEvidence(compiler, context, "SELECT k, sym, left(wide, 20) FROM slice_t WHERE ts IN '2024-04-01' AND k BETWEEN 3_000 AND 17_000 AND k % 17 = 0", expectedFiltered);
                 // 3. GROUP BY + StreamGroupBy (SAMPLE BY)
-                readEvidence(compiler, context, "SELECT sym, count() c, sum(k) sk, sum(val) sv, max(length(wide)) ml FROM slice_t WHERE ts IN '2024-04-01' GROUP BY sym ORDER BY sym");
-                readEvidence(compiler, context, "SELECT ts, count() c, sum(k) sk FROM slice_t WHERE ts IN '2024-04-01' SAMPLE BY 1h");
+                readEvidence(compiler, context, "SELECT sym, count() c, sum(k) sk, sum(val) sv, max(length(wide)) ml FROM slice_t WHERE ts IN '2024-04-01' GROUP BY sym ORDER BY sym", expectedGroupBy);
+                readEvidence(compiler, context, "SELECT ts, count() c, sum(k) sk FROM slice_t WHERE ts IN '2024-04-01' SAMPLE BY 1h", expectedSampleBy);
                 // 4. ORDER BY non-timestamp (exercises rowIdOffset retention & read-back!)
-                readEvidence(compiler, context, "SELECT k, sym, left(wide, 24) FROM slice_t WHERE ts IN '2024-04-01' ORDER BY k DESC LIMIT 50");
+                readEvidence(compiler, context, "SELECT k, sym, left(wide, 24) FROM slice_t WHERE ts IN '2024-04-01' ORDER BY k DESC LIMIT 50", expectedTop50Desc);
                 // 5. LIMIT, LIMIT lo,hi, and negative LIMIT -N
-                readEvidence(compiler, context, "SELECT k, left(wide, 24) FROM slice_t WHERE ts IN '2024-04-01' LIMIT 25");
-                readEvidence(compiler, context, "SELECT k, left(wide, 24) FROM slice_t WHERE ts IN '2024-04-01' LIMIT 5000, 5030");
-                readEvidence(compiler, context, "SELECT k, left(wide, 24) FROM slice_t WHERE ts IN '2024-04-01' LIMIT -25");
+                readEvidence(compiler, context, "SELECT k, left(wide, 24) FROM slice_t WHERE ts IN '2024-04-01' LIMIT 25", expectedLim25);
+                readEvidence(compiler, context, "SELECT k, left(wide, 24) FROM slice_t WHERE ts IN '2024-04-01' LIMIT 5000, 5030", expectedLimSlice);
+                readEvidence(compiler, context, "SELECT k, left(wide, 24) FROM slice_t WHERE ts IN '2024-04-01' LIMIT -25", expectedLimNeg25);
                 // 6. LATEST ON
-                readEvidence(compiler, context, "SELECT ts, sym, k, left(wide, 20) FROM slice_t WHERE ts IN '2024-04-01' LATEST ON ts PARTITION BY sym");
+                readEvidence(compiler, context, "SELECT ts, sym, k, left(wide, 20) FROM slice_t WHERE ts IN '2024-04-01' LATEST ON ts PARTITION BY sym", expectedLatestOn);
                 // 7. UNION ALL
                 readEvidence(compiler, context,
                         "SELECT k, left(wide, 16) w FROM slice_t WHERE ts IN '2024-04-01' AND k <= 50 "
                                 + "UNION ALL "
-                                + "SELECT k, left(wide, 16) w FROM slice_t WHERE ts IN '2024-04-01' AND k > 19_950");
+                                + "SELECT k, left(wide, 16) w FROM slice_t WHERE ts IN '2024-04-01' AND k > 19_950",
+                        expectedUnion);
                 // 8. ASOF JOIN
                 readEvidence(compiler, context,
                         "SELECT a.k, a.sym, b.mark FROM (SELECT ts, k, sym FROM slice_t WHERE ts IN '2024-04-01') a "
-                                + "ASOF JOIN slice_rhs b ON (sym) LIMIT 50");
+                                + "ASOF JOIN slice_rhs b ON (sym) LIMIT 50",
+                        expectedAsof);
             } finally {
                 setProperty(PropertyKey.CAIRO_PARQUET_PAGE_INDEX_MIN_SLICE_ROWS, ParquetMetaFileReader.DEFAULT_MIN_SLICE_ROWS);
             }
@@ -651,10 +864,19 @@ public class ParquetPageIndexTest extends AbstractCairoTest {
             setProperty(PropertyKey.CAIRO_PARQUET_PAGE_INDEX_MIN_SLICE_ROWS, 1_000);
             try {
                 // Must silently fall back to read_directory() + whole-RG path with exact results and 0 leaks.
+                final String expectedCorruptAgg = "count\tsum\tmin\tmax\n2001\t10005000\t"
+                        + rpad("v_4000", 96, '.') + '\t' + rpad("v_6000", 96, '.') + '\n';
+                final StringSink expectedCorruptTop30 = new StringSink();
+                expectedCorruptTop30.put("k\tv\n");
+                for (long x = 10_000; x >= 9_971; x--) {
+                    expectedCorruptTop30.put(x).put('\t').put(rpad("v_" + x, 96, '.')).put('\n');
+                }
                 readEvidence(compiler, context,
-                        "SELECT count(), sum(k), min(v), max(v) FROM corrupt_pi WHERE ts IN '2024-05-01' AND k BETWEEN 4_000 AND 6_000");
+                        "SELECT count(), sum(k), min(v), max(v) FROM corrupt_pi WHERE ts IN '2024-05-01' AND k BETWEEN 4_000 AND 6_000",
+                        expectedCorruptAgg);
                 readEvidence(compiler, context,
-                        "SELECT k, v FROM corrupt_pi WHERE ts IN '2024-05-01' ORDER BY ts DESC LIMIT 30");
+                        "SELECT k, v FROM corrupt_pi WHERE ts IN '2024-05-01' ORDER BY ts DESC LIMIT 30",
+                        expectedCorruptTop30);
             } finally {
                 setProperty(PropertyKey.CAIRO_PARQUET_PAGE_INDEX_MIN_SLICE_ROWS, ParquetMetaFileReader.DEFAULT_MIN_SLICE_ROWS);
             }
@@ -761,8 +983,13 @@ public class ParquetPageIndexTest extends AbstractCairoTest {
                 TaskWait.enter(previous);
                 engine.getFileReadPool().setTaskReleaseObserver(null);
             }
-            // Subsequent query must succeed with exact LEGACY parity and zero leaks.
-            readEvidence(compiler, context, sql);
+            // Subsequent query must succeed with exact results and zero leaks.
+            final StringSink expectedHandoff = new StringSink();
+            expectedHandoff.put("k\tpayload\n");
+            for (long x = 10_000; x <= 10_050; x++) {
+                expectedHandoff.put(x).put('\t').put(rpad("ho_" + x, 160, 'h')).put('\n');
+            }
+            readEvidence(compiler, context, sql, expectedHandoff);
         }, configuration, LOG));
     }
 
@@ -804,26 +1031,29 @@ public class ParquetPageIndexTest extends AbstractCairoTest {
             engine.execute("INSERT INTO null_bound_pi VALUES ('2024-08-03T00:00:00.000000Z', 0, 1.0, 1.0::FLOAT, 1, 1, 'tail')", context);
             engine.execute("ALTER TABLE null_bound_pi CONVERT PARTITION TO PARQUET LIST '2024-08-01', '2024-08-02'", context);
 
-            final String[] literalQueries = {
-                    "SELECT count(), sum(k) FROM null_bound_pi WHERE ts < '2024-08-03' AND d <= NULL",
-                    "SELECT count(), sum(k) FROM null_bound_pi WHERE ts < '2024-08-03' AND d >= NULL",
-                    "SELECT count(), sum(k) FROM null_bound_pi WHERE ts < '2024-08-03' AND d < NULL",
-                    "SELECT count(), sum(k) FROM null_bound_pi WHERE ts < '2024-08-03' AND d > NULL",
-                    "SELECT count(), sum(k) FROM null_bound_pi WHERE ts < '2024-08-03' AND d >= NULL AND d <= 3000.0",
-                    "SELECT count(), sum(k) FROM null_bound_pi WHERE ts < '2024-08-03' AND d >= 3000.0 AND d <= NULL",
-                    "SELECT count(), sum(k) FROM null_bound_pi WHERE ts < '2024-08-03' AND l BETWEEN NULL AND 7000",
-                    "SELECT count(), sum(k) FROM null_bound_pi WHERE ts < '2024-08-03' AND l BETWEEN 7000 AND NULL",
-                    "SELECT count(), sum(k) FROM null_bound_pi WHERE ts < '2024-08-03' AND f <= NULL",
-                    "SELECT count(), sum(k) FROM null_bound_pi WHERE ts < '2024-08-03' AND f >= NULL",
-                    "SELECT count(), sum(k) FROM null_bound_pi WHERE ts < '2024-08-03' AND i <= NULL",
-                    "SELECT count(), sum(k) FROM null_bound_pi WHERE ts < '2024-08-03' AND i >= NULL",
-                    "SELECT count(), sum(k) FROM null_bound_pi WHERE ts < '2024-08-03' AND l <= NULL",
-                    "SELECT count(), sum(k) FROM null_bound_pi WHERE ts < '2024-08-03' AND l >= NULL",
-                    "SELECT count(), sum(k) FROM null_bound_pi WHERE ts IN '2024-08-02' AND d <= NULL",
-                    "SELECT count(), sum(k) FROM null_bound_pi WHERE ts IN '2024-08-02' AND d >= NULL",
+            final String allNullBoth = "count\tsum\n9000\t420504500\n";
+            final String allNullP2 = "count\tsum\n4000\t408002000\n";
+            final String emptyAgg = "count\tsum\n0\tnull\n";
+            final String[][] literalCases = {
+                    {"SELECT count(), sum(k) FROM null_bound_pi WHERE ts < '2024-08-03' AND d <= NULL", allNullBoth},
+                    {"SELECT count(), sum(k) FROM null_bound_pi WHERE ts < '2024-08-03' AND d >= NULL", allNullBoth},
+                    {"SELECT count(), sum(k) FROM null_bound_pi WHERE ts < '2024-08-03' AND d < NULL", emptyAgg},
+                    {"SELECT count(), sum(k) FROM null_bound_pi WHERE ts < '2024-08-03' AND d > NULL", emptyAgg},
+                    {"SELECT count(), sum(k) FROM null_bound_pi WHERE ts < '2024-08-03' AND d >= NULL AND d <= 3000.0", emptyAgg},
+                    {"SELECT count(), sum(k) FROM null_bound_pi WHERE ts < '2024-08-03' AND d >= 3000.0 AND d <= NULL", emptyAgg},
+                    {"SELECT count(), sum(k) FROM null_bound_pi WHERE ts < '2024-08-03' AND l BETWEEN NULL AND 7000", emptyAgg},
+                    {"SELECT count(), sum(k) FROM null_bound_pi WHERE ts < '2024-08-03' AND l BETWEEN 7000 AND NULL", emptyAgg},
+                    {"SELECT count(), sum(k) FROM null_bound_pi WHERE ts < '2024-08-03' AND f <= NULL", allNullBoth},
+                    {"SELECT count(), sum(k) FROM null_bound_pi WHERE ts < '2024-08-03' AND f >= NULL", allNullBoth},
+                    {"SELECT count(), sum(k) FROM null_bound_pi WHERE ts < '2024-08-03' AND i <= NULL", allNullBoth},
+                    {"SELECT count(), sum(k) FROM null_bound_pi WHERE ts < '2024-08-03' AND i >= NULL", allNullBoth},
+                    {"SELECT count(), sum(k) FROM null_bound_pi WHERE ts < '2024-08-03' AND l <= NULL", allNullBoth},
+                    {"SELECT count(), sum(k) FROM null_bound_pi WHERE ts < '2024-08-03' AND l >= NULL", allNullBoth},
+                    {"SELECT count(), sum(k) FROM null_bound_pi WHERE ts IN '2024-08-02' AND d <= NULL", allNullP2},
+                    {"SELECT count(), sum(k) FROM null_bound_pi WHERE ts IN '2024-08-02' AND d >= NULL", allNullP2},
             };
-            for (String q : literalQueries) {
-                readEvidence(compiler, context, q);
+            for (String[] tc : literalCases) {
+                readEvidence(compiler, context, tc[0], tc[1]);
             }
 
             final BindVariableService bvs = new BindVariableServiceImpl(engine.getConfiguration());
@@ -831,24 +1061,24 @@ public class ParquetPageIndexTest extends AbstractCairoTest {
                     .with(context.getSecurityContext(), bvs, null, -1, null)) {
                 bvs.clear();
                 bvs.setDouble(0, Double.NaN);
-                readEvidence(compiler, bindCtx, "SELECT count(), sum(k) FROM null_bound_pi WHERE ts < '2024-08-03' AND d <= $1");
-                readEvidence(compiler, bindCtx, "SELECT count(), sum(k) FROM null_bound_pi WHERE ts < '2024-08-03' AND d >= $1");
-                readEvidence(compiler, bindCtx, "SELECT count(), sum(k) FROM null_bound_pi WHERE ts IN '2024-08-02' AND d <= $1");
+                readEvidence(compiler, bindCtx, "SELECT count(), sum(k) FROM null_bound_pi WHERE ts < '2024-08-03' AND d <= $1", allNullBoth);
+                readEvidence(compiler, bindCtx, "SELECT count(), sum(k) FROM null_bound_pi WHERE ts < '2024-08-03' AND d >= $1", allNullBoth);
+                readEvidence(compiler, bindCtx, "SELECT count(), sum(k) FROM null_bound_pi WHERE ts IN '2024-08-02' AND d <= $1", allNullP2);
 
                 bvs.clear();
                 bvs.setFloat(0, Float.NaN);
-                readEvidence(compiler, bindCtx, "SELECT count(), sum(k) FROM null_bound_pi WHERE ts < '2024-08-03' AND f <= $1");
-                readEvidence(compiler, bindCtx, "SELECT count(), sum(k) FROM null_bound_pi WHERE ts < '2024-08-03' AND f >= $1");
+                readEvidence(compiler, bindCtx, "SELECT count(), sum(k) FROM null_bound_pi WHERE ts < '2024-08-03' AND f <= $1", allNullBoth);
+                readEvidence(compiler, bindCtx, "SELECT count(), sum(k) FROM null_bound_pi WHERE ts < '2024-08-03' AND f >= $1", allNullBoth);
 
                 bvs.clear();
                 bvs.setInt(0, io.questdb.std.Numbers.INT_NULL);
-                readEvidence(compiler, bindCtx, "SELECT count(), sum(k) FROM null_bound_pi WHERE ts < '2024-08-03' AND i <= $1");
-                readEvidence(compiler, bindCtx, "SELECT count(), sum(k) FROM null_bound_pi WHERE ts < '2024-08-03' AND i >= $1");
+                readEvidence(compiler, bindCtx, "SELECT count(), sum(k) FROM null_bound_pi WHERE ts < '2024-08-03' AND i <= $1", allNullBoth);
+                readEvidence(compiler, bindCtx, "SELECT count(), sum(k) FROM null_bound_pi WHERE ts < '2024-08-03' AND i >= $1", allNullBoth);
 
                 bvs.clear();
                 bvs.setLong(0, io.questdb.std.Numbers.LONG_NULL);
-                readEvidence(compiler, bindCtx, "SELECT count(), sum(k) FROM null_bound_pi WHERE ts < '2024-08-03' AND l <= $1");
-                readEvidence(compiler, bindCtx, "SELECT count(), sum(k) FROM null_bound_pi WHERE ts < '2024-08-03' AND l >= $1");
+                readEvidence(compiler, bindCtx, "SELECT count(), sum(k) FROM null_bound_pi WHERE ts < '2024-08-03' AND l <= $1", allNullBoth);
+                readEvidence(compiler, bindCtx, "SELECT count(), sum(k) FROM null_bound_pi WHERE ts < '2024-08-03' AND l >= $1", allNullBoth);
             }
         });
     }
@@ -881,14 +1111,39 @@ public class ParquetPageIndexTest extends AbstractCairoTest {
                     "SELECT sym, count(), sum(k), sum(arr[2]) FROM sem_corrupt_oi WHERE ts IN '2024-08-10' AND dict_v = 'dict_2' GROUP BY sym ORDER BY sym",
                     "SELECT k, sym, arr[4] FROM sem_corrupt_oi WHERE ts IN '2024-08-10' ORDER BY ts DESC LIMIT 40",
             };
-            final String[] expected = new String[queries.length];
-            final QueryEngine previousEngine = context.getQueryEngine();
-            context.setQueryEngine(QueryEngine.LEGACY);
-            for (int i = 0; i < queries.length; i++) {
-                final StringSink sink = new StringSink();
-                TestUtils.printSql(compiler, context, queries[i], sink);
-                expected[i] = sink.toString();
+            final StringSink expSem1 = new StringSink();
+            expSem1.put("k\tsym\tdict_v\t[]\n");
+            for (long x = 1_500; x <= 4_500; x++) {
+                if (x % 8 == 3) {
+                    expSem1.put(x).put("\tsym_3\tdict_").put(x % 20).put('\t').put(x * 1.0).put('\n');
+                }
             }
+            final Map<String, long[]> expSem2Map = new TreeMap<>();
+            for (long x = 1; x <= 20_000; x++) {
+                if (x % 20 == 2) {
+                    final long[] acc = expSem2Map.computeIfAbsent("sym_" + (x % 8), k -> new long[2]);
+                    acc[0]++;
+                    acc[1] += x;
+                }
+            }
+            final StringSink expSem2 = new StringSink();
+            expSem2.put("sym\tcount\tsum\tsum1\n");
+            for (Map.Entry<String, long[]> e : expSem2Map.entrySet()) {
+                final long[] acc = e.getValue();
+                expSem2.put(e.getKey()).put('\t').put(acc[0]).put('\t').put(acc[1]).put('\t').put(acc[1] * 2.0).put('\n');
+            }
+            final StringSink expSem3 = new StringSink();
+            expSem3.put("k\tsym\t[]\n");
+            for (long x = 20_000; x >= 19_961; x--) {
+                expSem3.put(x).put("\tsym_").put(x % 8).put('\t').put(x * 4.0).put('\n');
+            }
+            final String[] expected = {
+                    "count\tsum\n20000\t200010000\n",
+                    expSem1.toString(),
+                    expSem2.toString(),
+                    expSem3.toString(),
+            };
+            final QueryEngine previousEngine = context.getQueryEngine();
 
             final Path parquetFile = findParquetFile(engine, "sem_corrupt_oi");
             engine.releaseInactive();
@@ -966,12 +1221,18 @@ public class ParquetPageIndexTest extends AbstractCairoTest {
             Files.write(parquetFile, bytes);
             engine.releaseInactive();
 
-            readEvidence(compiler, context, "SELECT count(), sum(k) FROM ci_no_null_counts WHERE ts IN '2024-08-20' AND v IS NULL");
-            readEvidence(compiler, context, "SELECT count(), sum(k) FROM ci_no_null_counts WHERE ts IN '2024-08-20' AND v != 5000.0");
-            readEvidence(compiler, context, "SELECT count(), sum(k) FROM ci_no_null_counts WHERE ts IN '2024-08-20' AND v NOT IN (1000.0, 5000.0, 9000.0)");
-            readEvidence(compiler, context, "SELECT count(), sum(k) FROM ci_no_null_counts WHERE ts IN '2024-08-20' AND NOT (v >= 2000.0 AND v <= 8000.0)");
-            readEvidence(compiler, context, "SELECT count(), sum(k) FROM ci_no_null_counts WHERE ts IN '2024-08-20' AND k NOT BETWEEN 2000 AND 8000");
-            readEvidence(compiler, context, "SELECT count(), sum(k) FROM ci_no_null_counts WHERE ts IN '2024-08-20' AND k NOT IN (1, 5000, 10000)");
+            readEvidence(compiler, context, "SELECT count(), sum(k) FROM ci_no_null_counts WHERE ts IN '2024-08-20' AND v IS NULL",
+                    "count\tsum\n20\t105000\n");
+            readEvidence(compiler, context, "SELECT count(), sum(k) FROM ci_no_null_counts WHERE ts IN '2024-08-20' AND v != 5000.0",
+                    "count\tsum\n10000\t50005000\n");
+            readEvidence(compiler, context, "SELECT count(), sum(k) FROM ci_no_null_counts WHERE ts IN '2024-08-20' AND v NOT IN (1000.0, 5000.0, 9000.0)",
+                    "count\tsum\n10000\t50005000\n");
+            readEvidence(compiler, context, "SELECT count(), sum(k) FROM ci_no_null_counts WHERE ts IN '2024-08-20' AND NOT (v >= 2000.0 AND v <= 8000.0)",
+                    "count\tsum\n4012\t20065000\n");
+            readEvidence(compiler, context, "SELECT count(), sum(k) FROM ci_no_null_counts WHERE ts IN '2024-08-20' AND k NOT BETWEEN 2000 AND 8000",
+                    "count\tsum\n3999\t20000000\n");
+            readEvidence(compiler, context, "SELECT count(), sum(k) FROM ci_no_null_counts WHERE ts IN '2024-08-20' AND k NOT IN (1, 5000, 10000)",
+                    "count\tsum\n9997\t49989999\n");
         });
     }
 
@@ -981,8 +1242,8 @@ public class ParquetPageIndexTest extends AbstractCairoTest {
             // Keep scalar types in a dedicated table so parquet2 emits ColumnIndex for every column
             // (ARRAY pages have no min/max bounds and suppress file-wide ColumnIndex in parquet2;
             // ARRAY IS NOT NULL / IS NULL is tested in its own table below).
-            engine.execute("""
-                    CREATE TABLE all_types_pi (
+            final String allTypesDdl = """
+                    CREATE TABLE %s (
                         ts TIMESTAMP,
                         d8 DECIMAL(2,1),
                         d16 DECIMAL(4,2),
@@ -1004,7 +1265,8 @@ public class ParquetPageIndexTest extends AbstractCairoTest {
                         f FLOAT,
                         d DOUBLE,
                         pad VARCHAR
-                    ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL""", context);
+                    ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL""";
+            engine.execute(String.format(allTypesDdl, "all_types_pi"), context);
             engine.execute("""
                     INSERT INTO all_types_pi
                     SELECT ('2024-09-01'::TIMESTAMP + x * 1_000_000L)::TIMESTAMP,
@@ -1046,6 +1308,10 @@ public class ParquetPageIndexTest extends AbstractCairoTest {
                     "INSERT INTO all_types_pi (ts, pad) VALUES ('2024-09-02T00:00:00.000000Z', 'tail')",
                     context
             );
+            // Keep an identical native twin so Parquet vs native BATCH parity checks max(pad) (with rnd_str)
+            // alongside independently derived exact row counts and min/max bounds.
+            engine.execute(String.format(allTypesDdl, "all_types_native"), context);
+            engine.execute("INSERT INTO all_types_native SELECT * FROM all_types_pi", context);
             engine.execute("ALTER TABLE all_types_pi CONVERT PARTITION TO PARQUET LIST '2024-09-01'", context);
 
             // Verify every scalar column actually carries a ColumnIndex + OffsetIndex in data.parquet.
@@ -1058,69 +1324,88 @@ public class ParquetPageIndexTest extends AbstractCairoTest {
 
             final String w = "WHERE ts IN '2024-09-01' AND ";
             final PlanAnalysis fullEv = readEvidence(compiler, context,
-                    "SELECT count(), sum(sh), max(length(pad)) FROM all_types_pi WHERE ts IN '2024-09-01'");
+                    "SELECT count(), sum(sh), max(length(pad)) FROM all_types_pi WHERE ts IN '2024-09-01'",
+                    "count\tsum\tmax\n10000\t5000\t56\n");
             final long fullPages = fullEv.getMetric(PlanAnalysis.Metric.DECOMPRESSED_PAGES);
             Assert.assertTrue("expected multi-page partition, got " + fullPages,
                     fullPages >= 20);
 
             // Decimal widths 8/16/32/64/128/256
-            readEvidence(compiler, context, "SELECT count(), max(pad) FROM all_types_pi " + w + "d8 = 5.0::DECIMAL(2,1)");
-            readEvidence(compiler, context, "SELECT count(), max(pad) FROM all_types_pi " + w + "d16 BETWEEN 30.00::DECIMAL(4,2) AND 35.00::DECIMAL(4,2)");
-            final PlanAnalysis dec32Ev = readEvidence(compiler, context,
-                    "SELECT count(), max(pad) FROM all_types_pi " + w + "d32 BETWEEN 7000.000::DECIMAL(9,3) AND 7100.000::DECIMAL(9,3)");
+            readParquetMatchesNative(compiler, context, "SELECT count(), max(pad) FROM all_types_pi " + w + "d8 = 5.0::DECIMAL(2,1)",
+                    "all_types_pi", "all_types_native", "count\tmax\n1500\t");
+            readParquetMatchesNative(compiler, context, "SELECT count(), max(pad) FROM all_types_pi " + w + "d16 BETWEEN 30.00::DECIMAL(4,2) AND 35.00::DECIMAL(4,2)",
+                    "all_types_pi", "all_types_native", "count\tmax\n1200\t");
+            final PlanAnalysis dec32Ev = readParquetMatchesNative(compiler, context,
+                    "SELECT count(), max(pad) FROM all_types_pi " + w + "d32 BETWEEN 7000.000::DECIMAL(9,3) AND 7100.000::DECIMAL(9,3)",
+                    "all_types_pi", "all_types_native", "count\tmax\n101\t");
             final long dec32Pages = dec32Ev.getMetric(PlanAnalysis.Metric.DECOMPRESSED_PAGES);
             Assert.assertTrue("DECIMAL32 pruning must drop decompressed pages [pruned="
                             + dec32Pages + ", full=" + fullPages + ']',
                     dec32Pages * 3 < fullPages);
-            readEvidence(compiler, context, "SELECT count(), max(pad) FROM all_types_pi " + w + "d64 BETWEEN 80000.0000::DECIMAL(18,4) AND 81000.0000::DECIMAL(18,4)");
-            readEvidence(compiler, context, "SELECT count(), max(pad) FROM all_types_pi " + w + "d128 BETWEEN 800000.00000::DECIMAL(38,5) AND 810000.00000::DECIMAL(38,5)");
-            readEvidence(compiler, context, "SELECT count(), max(pad) FROM all_types_pi " + w + "d256 BETWEEN 8000000.000000::DECIMAL(76,6) AND 8100000.000000::DECIMAL(76,6)");
+            readParquetMatchesNative(compiler, context, "SELECT count(), max(pad) FROM all_types_pi " + w + "d64 BETWEEN 80000.0000::DECIMAL(18,4) AND 81000.0000::DECIMAL(18,4)",
+                    "all_types_pi", "all_types_native", "count\tmax\n101\t");
+            readParquetMatchesNative(compiler, context, "SELECT count(), max(pad) FROM all_types_pi " + w + "d128 BETWEEN 800000.00000::DECIMAL(38,5) AND 810000.00000::DECIMAL(38,5)",
+                    "all_types_pi", "all_types_native", "count\tmax\n101\t");
+            readParquetMatchesNative(compiler, context, "SELECT count(), max(pad) FROM all_types_pi " + w + "d256 BETWEEN 8000000.000000::DECIMAL(76,6) AND 8100000.000000::DECIMAL(76,6)",
+                    "all_types_pi", "all_types_native", "count\tmax\n101\t");
 
             // IPv4 including unsigned > 0x7FFFFFFF (200.1.x.y)
-            final PlanAnalysis ipv4Ev = readEvidence(compiler, context,
-                    "SELECT count(), min(ip), max(ip), max(pad) FROM all_types_pi " + w + "ip >= '200.1.15.0'::IPV4 AND ip <= '200.1.16.0'::IPV4");
+            final PlanAnalysis ipv4Ev = readParquetMatchesNative(compiler, context,
+                    "SELECT count(), min(ip), max(ip), max(pad) FROM all_types_pi " + w + "ip >= '200.1.15.0'::IPV4 AND ip <= '200.1.16.0'::IPV4",
+                    "all_types_pi", "all_types_native", "count\tmin\tmax\tmax1\n257\t200.1.15.0\t200.1.16.0\t");
             final long ipv4Pages = ipv4Ev.getMetric(PlanAnalysis.Metric.DECOMPRESSED_PAGES);
             Assert.assertTrue("IPv4 > 0x7FFFFFFF page pruning must reduce decompressed pages [pruned="
                             + ipv4Pages + ", full=" + fullPages + ']',
                     ipv4Pages * 3 < fullPages);
-            readEvidence(compiler, context, "SELECT count() FROM all_types_pi " + w + "ip < '10.0.1.0'::IPV4");
+            readEvidence(compiler, context, "SELECT count() FROM all_types_pi " + w + "ip < '10.0.1.0'::IPV4", "count\n255\n");
 
             // CHAR, BYTE, SHORT, DATE, TIMESTAMP_NS, UUID, GEOHASH, SYMBOL, STRING, BOOLEAN
-            readEvidence(compiler, context, "SELECT count(), max(pad) FROM all_types_pi " + w + "ch = 'H'");
-            readEvidence(compiler, context, "SELECT count(), max(pad) FROM all_types_pi " + w + "b BETWEEN 30::BYTE AND 35::BYTE");
-            readEvidence(compiler, context, "SELECT count(), max(pad) FROM all_types_pi " + w + "sh BETWEEN 3000::SHORT AND 3100::SHORT");
-            readEvidence(compiler, context, "SELECT count(), max(pad) FROM all_types_pi " + w + "dt BETWEEN '2040-01-01'::DATE AND '2040-06-01'::DATE");
+            readParquetMatchesNative(compiler, context, "SELECT count(), max(pad) FROM all_types_pi " + w + "ch = 'H'",
+                    "all_types_pi", "all_types_native", "count\tmax\n1000\t");
+            readParquetMatchesNative(compiler, context, "SELECT count(), max(pad) FROM all_types_pi " + w + "b BETWEEN 30::BYTE AND 35::BYTE",
+                    "all_types_pi", "all_types_native", "count\tmax\n600\t");
+            readParquetMatchesNative(compiler, context, "SELECT count(), max(pad) FROM all_types_pi " + w + "sh BETWEEN 3000::SHORT AND 3100::SHORT",
+                    "all_types_pi", "all_types_native", "count\tmax\n101\t");
+            readParquetMatchesNative(compiler, context, "SELECT count(), max(pad) FROM all_types_pi " + w + "dt BETWEEN '2040-01-01'::DATE AND '2040-06-01'::DATE",
+                    "all_types_pi", "all_types_native", "count\tmax\n153\t");
             // Test both BETWEEN (exactness) and >= / <= (direct TIMESTAMP_NS pushdown pruning).
-            readEvidence(compiler, context,
-                    "SELECT count(), max(pad) FROM all_types_pi " + w + "ts_ns BETWEEN '2024-09-01T02:00:00.000000000Z'::TIMESTAMP_NS AND '2024-09-01T02:02:00.000000000Z'::TIMESTAMP_NS");
-            final PlanAnalysis tsNsEv = readEvidence(compiler, context,
-                    "SELECT count(), max(pad) FROM all_types_pi " + w + "ts_ns >= '2024-09-01T02:00:00.000000000Z'::TIMESTAMP_NS AND ts_ns <= '2024-09-01T02:02:00.000000000Z'::TIMESTAMP_NS");
+            readParquetMatchesNative(compiler, context,
+                    "SELECT count(), max(pad) FROM all_types_pi " + w + "ts_ns BETWEEN '2024-09-01T02:00:00.000000000Z'::TIMESTAMP_NS AND '2024-09-01T02:02:00.000000000Z'::TIMESTAMP_NS",
+                    "all_types_pi", "all_types_native", "count\tmax\n120\t");
+            final PlanAnalysis tsNsEv = readParquetMatchesNative(compiler, context,
+                    "SELECT count(), max(pad) FROM all_types_pi " + w + "ts_ns >= '2024-09-01T02:00:00.000000000Z'::TIMESTAMP_NS AND ts_ns <= '2024-09-01T02:02:00.000000000Z'::TIMESTAMP_NS",
+                    "all_types_pi", "all_types_native", "count\tmax\n120\t");
             final long tsNsPages = tsNsEv.getMetric(PlanAnalysis.Metric.DECOMPRESSED_PAGES);
             Assert.assertTrue("TIMESTAMP_NS pruning must drop decompressed pages [pruned="
                             + tsNsPages + ", full=" + fullPages + ']',
                     tsNsPages * 3 < fullPages);
-            readEvidence(compiler, context,
-                    "SELECT count(), max(pad) FROM all_types_pi " + w + "u = '00007500-0000-0000-0000-000000000000'::UUID");
-            readEvidence(compiler, context, "SELECT count(), max(pad) FROM all_types_pi " + w + "g = #u09tv");
-            readEvidence(compiler, context, "SELECT count(), max(pad) FROM all_types_pi " + w + "sym = 'sym_17'");
-            readEvidence(compiler, context, "SELECT count(), max(pad) FROM all_types_pi " + w + "s >= 'str_08000' AND s <= 'str_08100'");
-            final PlanAnalysis strEv = readEvidence(compiler, context,
-                    "SELECT count(), max(pad) FROM all_types_pi " + w + "s = 'str_08050'");
+            readParquetMatchesNative(compiler, context,
+                    "SELECT count(), max(pad) FROM all_types_pi " + w + "u = '00007500-0000-0000-0000-000000000000'::UUID",
+                    "all_types_pi", "all_types_native", "count\tmax\n1\t");
+            readParquetMatchesNative(compiler, context, "SELECT count(), max(pad) FROM all_types_pi " + w + "g = #u09tv",
+                    "all_types_pi", "all_types_native", "count\tmax\n2500\t");
+            readParquetMatchesNative(compiler, context, "SELECT count(), max(pad) FROM all_types_pi " + w + "sym = 'sym_17'",
+                    "all_types_pi", "all_types_native", "count\tmax\n500\t");
+            readParquetMatchesNative(compiler, context, "SELECT count(), max(pad) FROM all_types_pi " + w + "s >= 'str_08000' AND s <= 'str_08100'",
+                    "all_types_pi", "all_types_native", "count\tmax\n101\t");
+            final PlanAnalysis strEv = readParquetMatchesNative(compiler, context,
+                    "SELECT count(), max(pad) FROM all_types_pi " + w + "s = 'str_08050'",
+                    "all_types_pi", "all_types_native", "count\tmax\n1\t");
             final long strPages = strEv.getMetric(PlanAnalysis.Metric.DECOMPRESSED_PAGES);
             Assert.assertTrue("STRING equality pruning must drop decompressed pages [pruned="
                             + strPages + ", full=" + fullPages + ']',
                     strPages * 3 < fullPages);
-            readEvidence(compiler, context, "SELECT count() FROM all_types_pi " + w + "flag = true");
+            readEvidence(compiler, context, "SELECT count() FROM all_types_pi " + w + "flag = true", "count\n5000\n");
 
             // FLOAT / DOUBLE special values: NaN, -0.0, +/-Infinity
-            readEvidence(compiler, context, "SELECT count() FROM all_types_pi " + w + "d = 0.0");
-            readEvidence(compiler, context, "SELECT count() FROM all_types_pi " + w + "f = 0.0::FLOAT");
-            readEvidence(compiler, context, "SELECT count() FROM all_types_pi " + w + "d > 4990.0");
-            readEvidence(compiler, context, "SELECT count() FROM all_types_pi " + w + "d < 0.0");
-            readEvidence(compiler, context, "SELECT count() FROM all_types_pi " + w + "f > 4990.0::FLOAT");
-            readEvidence(compiler, context, "SELECT count() FROM all_types_pi " + w + "f < 0.0::FLOAT");
-            readEvidence(compiler, context, "SELECT count() FROM all_types_pi " + w + "d IS NULL");
-            readEvidence(compiler, context, "SELECT count() FROM all_types_pi " + w + "f IS NULL");
+            readEvidence(compiler, context, "SELECT count() FROM all_types_pi " + w + "d = 0.0", "count\n1\n");
+            readEvidence(compiler, context, "SELECT count() FROM all_types_pi " + w + "f = 0.0::FLOAT", "count\n1\n");
+            readEvidence(compiler, context, "SELECT count() FROM all_types_pi " + w + "d > 4990.0", "count\n20\n");
+            readEvidence(compiler, context, "SELECT count() FROM all_types_pi " + w + "d < 0.0", "count\n0\n");
+            readEvidence(compiler, context, "SELECT count() FROM all_types_pi " + w + "f > 4990.0::FLOAT", "count\n20\n");
+            readEvidence(compiler, context, "SELECT count() FROM all_types_pi " + w + "f < 0.0::FLOAT", "count\n0\n");
+            readEvidence(compiler, context, "SELECT count() FROM all_types_pi " + w + "d IS NULL", "count\n3\n");
+            readEvidence(compiler, context, "SELECT count() FROM all_types_pi " + w + "f IS NULL", "count\n3\n");
 
             // ARRAY != NULL / = NULL on [[]], [[NULL]] (Finding #10: must NOT prune pages where leaf null_count == num_values!).
             engine.execute("""
@@ -1145,11 +1430,11 @@ public class ParquetPageIndexTest extends AbstractCairoTest {
                     FROM long_sequence(8_000)""", context);
             engine.execute("INSERT INTO all_types_arr_pi VALUES ('2024-09-02T00:00:00.000000Z', NULL, NULL)", context);
             engine.execute("ALTER TABLE all_types_arr_pi CONVERT PARTITION TO PARQUET LIST '2024-09-01'", context);
-            readEvidence(compiler, context, "SELECT count() FROM all_types_arr_pi WHERE ts IN '2024-09-01' AND arr1 != NULL::DOUBLE[]");
-            readEvidence(compiler, context, "SELECT count() FROM all_types_arr_pi WHERE ts IN '2024-09-01' AND arr1 = NULL::DOUBLE[]");
-            readEvidence(compiler, context, "SELECT count() FROM all_types_arr_pi WHERE ts IN '2024-09-01' AND arr2 != NULL::DOUBLE[][]");
-            readEvidence(compiler, context, "SELECT count() FROM all_types_arr_pi WHERE ts IN '2024-09-01' AND arr2 = NULL::DOUBLE[][]");
-            readEvidence(compiler, context, "SELECT count() FROM all_types_arr_pi WHERE ts IN '2024-09-01' AND NOT (arr2 = NULL::DOUBLE[][])");
+            readEvidence(compiler, context, "SELECT count() FROM all_types_arr_pi WHERE ts IN '2024-09-01' AND arr1 != NULL::DOUBLE[]", "count\n6000\n");
+            readEvidence(compiler, context, "SELECT count() FROM all_types_arr_pi WHERE ts IN '2024-09-01' AND arr1 = NULL::DOUBLE[]", "count\n2000\n");
+            readEvidence(compiler, context, "SELECT count() FROM all_types_arr_pi WHERE ts IN '2024-09-01' AND arr2 != NULL::DOUBLE[][]", "count\n6000\n");
+            readEvidence(compiler, context, "SELECT count() FROM all_types_arr_pi WHERE ts IN '2024-09-01' AND arr2 = NULL::DOUBLE[][]", "count\n2000\n");
+            readEvidence(compiler, context, "SELECT count() FROM all_types_arr_pi WHERE ts IN '2024-09-01' AND NOT (arr2 = NULL::DOUBLE[][])", "count\n6000\n");
         });
     }
 
@@ -1188,12 +1473,18 @@ public class ParquetPageIndexTest extends AbstractCairoTest {
 
             setProperty(PropertyKey.CAIRO_PARQUET_PAGE_INDEX_MIN_SLICE_ROWS, 2_000);
             try {
-                readEvidence(compiler, context, "SELECT count(), sum(k), sum(col_before) FROM evo_pi WHERE ts IN '2024-09-10' AND col_before IS NULL");
-                readEvidence(compiler, context, "SELECT count(), sum(k), sum(col_before) FROM evo_pi WHERE ts IN '2024-09-10' AND col_before IS NOT NULL");
-                readEvidence(compiler, context, "SELECT count(), sum(col_before) FROM evo_pi WHERE ts IN '2024-09-10' AND col_before BETWEEN 20_000 AND 40_000");
-                readEvidence(compiler, context, "SELECT count(), sum(k) FROM evo_pi WHERE ts IN '2024-09-10' AND col_after IS NULL");
-                readEvidence(compiler, context, "SELECT count(), sum(k) FROM evo_pi WHERE ts IN '2024-09-10' AND col_after > 0");
-                readEvidence(compiler, context, "SELECT count(), sum(k), sum(col_before) FROM evo_pi WHERE ts IN '2024-09-10' AND k BETWEEN 5_000 AND 7_000");
+                readEvidence(compiler, context, "SELECT count(), sum(k), sum(col_before) FROM evo_pi WHERE ts IN '2024-09-10' AND col_before IS NULL",
+                        "count\tsum\tsum1\n6000\t18003000\tnull\n");
+                readEvidence(compiler, context, "SELECT count(), sum(k), sum(col_before) FROM evo_pi WHERE ts IN '2024-09-10' AND col_before IS NOT NULL",
+                        "count\tsum\tsum1\n6000\t54003000\t180030000\n");
+                readEvidence(compiler, context, "SELECT count(), sum(col_before) FROM evo_pi WHERE ts IN '2024-09-10' AND col_before BETWEEN 20_000 AND 40_000",
+                        "count\tsum\n2001\t60030000\n");
+                readEvidence(compiler, context, "SELECT count(), sum(k) FROM evo_pi WHERE ts IN '2024-09-10' AND col_after IS NULL",
+                        "count\tsum\n12000\t72006000\n");
+                readEvidence(compiler, context, "SELECT count(), sum(k) FROM evo_pi WHERE ts IN '2024-09-10' AND col_after > 0",
+                        "count\tsum\n0\tnull\n");
+                readEvidence(compiler, context, "SELECT count(), sum(k), sum(col_before) FROM evo_pi WHERE ts IN '2024-09-10' AND k BETWEEN 5_000 AND 7_000",
+                        "count\tsum\tsum1\n2001\t12006000\t5005000\n");
 
                 // ALTER COLUMN TYPE on Parquet partition (Finding #8):
                 // 1) Order-preserving widening INT -> LONG and VARCHAR -> STRING: projecting ONLY the altered
@@ -1201,17 +1492,20 @@ public class ParquetPageIndexTest extends AbstractCairoTest {
                 engine.execute("ALTER TABLE evo_pi ALTER COLUMN wide_i TYPE LONG", context);
                 engine.execute("ALTER TABLE evo_pi ALTER COLUMN v TYPE STRING", context);
                 final PlanAnalysis alteredSliceEv = readEvidence(compiler, context,
-                        "SELECT sum(wide_i), sum(length(v)) FROM evo_pi WHERE ts IN '2024-09-10'");
+                        "SELECT sum(wide_i), sum(length(v)) FROM evo_pi WHERE ts IN '2024-09-10'",
+                        "sum\tsum1\n72006000\t1536000\n");
                 final long alteredMorsels = alteredSliceEv.getMetric(PlanAnalysis.Metric.MORSELS);
                 Assert.assertTrue("ALTER COLUMN TYPE column must still trigger intra-RG slicing, morsels=" + alteredMorsels,
                         alteredMorsels > 1);
                 readEvidence(compiler, context,
-                        "SELECT count(), sum(wide_i) FROM evo_pi WHERE ts IN '2024-09-10' AND wide_i BETWEEN 4_000 AND 8_000");
+                        "SELECT count(), sum(wide_i) FROM evo_pi WHERE ts IN '2024-09-10' AND wide_i BETWEEN 4_000 AND 8_000",
+                        "count\tsum\n4001\t24006000\n");
 
                 // 2) Non-order-preserving LONG -> VARCHAR cast must never falsely prune.
                 engine.execute("ALTER TABLE evo_pi ALTER COLUMN k TYPE VARCHAR", context);
                 readEvidence(compiler, context,
-                        "SELECT count(), min(k), max(k) FROM evo_pi WHERE ts IN '2024-09-10' AND k >= '900' AND k <= '999'");
+                        "SELECT count(), min(k), max(k) FROM evo_pi WHERE ts IN '2024-09-10' AND k >= '900' AND k <= '999'",
+                        "count\tmin\tmax\n1099\t900\t999\n");
             } finally {
                 setProperty(PropertyKey.CAIRO_PARQUET_PAGE_INDEX_MIN_SLICE_ROWS, ParquetMetaFileReader.DEFAULT_MIN_SLICE_ROWS);
             }
@@ -1238,18 +1532,56 @@ public class ParquetPageIndexTest extends AbstractCairoTest {
             engine.execute("INSERT INTO bwd_tie_t VALUES ('2024-10-02T00:00:00.000000Z', 0, 0, 'tail')", context);
             engine.execute("ALTER TABLE bwd_tie_t CONVERT PARTITION TO PARQUET LIST '2024-10-01'", context);
 
+            final long tieBaseTs = MicrosFormatUtils.parseTimestamp("2024-10-01T00:00:00.000000Z");
+            // Single-RG backward row-id-sensitive frame keeps ascending RowIds.FRAME row offsets within the RG.
+            final StringSink expectedTie1 = new StringSink();
+            expectedTie1.put("ts\tk\tval\n");
+            for (int v = 0; v < 7; v++) {
+                for (long x = 1; x <= 16_000; x++) {
+                    if (x % 17 == 0 && x % 7 == v) {
+                        MicrosFormatUtils.appendDateTimeUSec(expectedTie1, tieBaseTs + x * 1_000_000L);
+                        expectedTie1.put('\t').put(x).put('\t').put(v).put('\n');
+                    }
+                }
+            }
+            final StringSink expectedTie2 = new StringSink();
+            expectedTie2.put("ts\tk\tval\n");
+            for (int v = 0; v < 7; v++) {
+                for (long x = 2_000; x <= 14_000; x++) {
+                    if (x % 17 == 0 && x % 7 == v) {
+                        MicrosFormatUtils.appendDateTimeUSec(expectedTie2, tieBaseTs + x * 1_000_000L);
+                        expectedTie2.put('\t').put(x).put('\t').put(v).put('\n');
+                    }
+                }
+            }
+            final StringSink expectedTie3 = new StringSink();
+            expectedTie3.put("ts\tk\tval\n");
+            int tie3Count = 0;
+            for (int v = 0; v < 7 && tie3Count < 200; v++) {
+                for (long x = 1; x <= 16_000 && tie3Count < 200; x++) {
+                    if (x % 7 == v) {
+                        MicrosFormatUtils.appendDateTimeUSec(expectedTie3, tieBaseTs + x * 1_000_000L);
+                        expectedTie3.put('\t').put(x).put('\t').put(v).put('\n');
+                        tie3Count++;
+                    }
+                }
+            }
+
             setProperty(PropertyKey.CAIRO_PARQUET_PAGE_INDEX_MIN_SLICE_ROWS, 1_500);
             try {
                 // Residual (non-pushed) filter + ORDER BY ts DESC + outer ORDER BY val (many ties on val!).
                 // Finding #7: BwdTableReaderPageFrameCursor must preserve exact RowIds.FRAME tie-break order.
                 readEvidence(compiler, context,
-                        "SELECT ts, k, val FROM (SELECT ts, k, val FROM bwd_tie_t WHERE ts IN '2024-10-01' AND k % 17 = 0 ORDER BY ts DESC) ORDER BY val");
+                        "SELECT ts, k, val FROM (SELECT ts, k, val FROM bwd_tie_t WHERE ts IN '2024-10-01' AND k % 17 = 0 ORDER BY ts DESC) ORDER BY val",
+                        expectedTie1);
                 // Combined pushed + residual filter + outer ORDER BY with ties.
                 readEvidence(compiler, context,
-                        "SELECT ts, k, val FROM (SELECT ts, k, val FROM bwd_tie_t WHERE ts IN '2024-10-01' AND k BETWEEN 2_000 AND 14_000 AND k % 17 = 0 ORDER BY ts DESC) ORDER BY val");
+                        "SELECT ts, k, val FROM (SELECT ts, k, val FROM bwd_tie_t WHERE ts IN '2024-10-01' AND k BETWEEN 2_000 AND 14_000 AND k % 17 = 0 ORDER BY ts DESC) ORDER BY val",
+                        expectedTie2);
                 // No filter at all + ORDER BY ts DESC + outer ORDER BY val.
                 readEvidence(compiler, context,
-                        "SELECT ts, k, val FROM (SELECT ts, k, val FROM bwd_tie_t WHERE ts IN '2024-10-01' ORDER BY ts DESC) ORDER BY val LIMIT 200");
+                        "SELECT ts, k, val FROM (SELECT ts, k, val FROM bwd_tie_t WHERE ts IN '2024-10-01' ORDER BY ts DESC) ORDER BY val LIMIT 200",
+                        expectedTie3);
             } finally {
                 setProperty(PropertyKey.CAIRO_PARQUET_PAGE_INDEX_MIN_SLICE_ROWS, ParquetMetaFileReader.DEFAULT_MIN_SLICE_ROWS);
             }
@@ -1276,21 +1608,65 @@ public class ParquetPageIndexTest extends AbstractCairoTest {
             engine.execute("INSERT INTO mid_cut_t VALUES ('2024-11-02T00:00:00.000000Z', 0, 's0', 'tail')", context);
             engine.execute("ALTER TABLE mid_cut_t CONVERT PARTITION TO PARQUET LIST '2024-11-01'", context);
 
+            final long midBaseTs = MicrosFormatUtils.parseTimestamp("2024-11-01T00:00:00.000000Z");
+            final StringSink expectedMidFwd = new StringSink();
+            expectedMidFwd.put("ts\tk\tsym\tleft\n");
+            for (long x = 3_000; x <= 16_800; x++) {
+                MicrosFormatUtils.appendDateTimeUSec(expectedMidFwd, midBaseTs + x * 1_000_000L);
+                expectedMidFwd.put('\t').put(x).put("\ts").put(x % 12).put('\t').put(rpad("mid_" + x, 20, 'm')).put('\n');
+            }
+            final StringSink expectedMidBwd = new StringSink();
+            expectedMidBwd.put("ts\tk\tsym\tleft\n");
+            for (long x = 16_800; x >= 3_000; x--) {
+                MicrosFormatUtils.appendDateTimeUSec(expectedMidBwd, midBaseTs + x * 1_000_000L);
+                expectedMidBwd.put('\t').put(x).put("\ts").put(x % 12).put('\t').put(rpad("mid_" + x, 20, 'm')).put('\n');
+            }
+            final Map<String, long[]> midSymAgg = new TreeMap<>();
+            for (long x = 3_000; x <= 16_800; x++) {
+                final long[] acc = midSymAgg.computeIfAbsent("s" + (x % 12), k -> new long[2]);
+                acc[0]++;
+                acc[1] += x;
+            }
+            final StringSink expectedMidGroup = new StringSink();
+            expectedMidGroup.put("sym\tcount\tsum\n");
+            for (Map.Entry<String, long[]> e : midSymAgg.entrySet()) {
+                expectedMidGroup.put(e.getKey()).put('\t').put(e.getValue()[0]).put('\t').put(e.getValue()[1]).put('\n');
+            }
+            final StringSink expectedMidLim25 = new StringSink();
+            expectedMidLim25.put("ts\tk\tleft\n");
+            for (long x = 3_000; x <= 3_024; x++) {
+                MicrosFormatUtils.appendDateTimeUSec(expectedMidLim25, midBaseTs + x * 1_000_000L);
+                expectedMidLim25.put('\t').put(x).put('\t').put(rpad("mid_" + x, 20, 'm')).put('\n');
+            }
+            final StringSink expectedMidLimNeg25 = new StringSink();
+            expectedMidLimNeg25.put("ts\tk\tleft\n");
+            for (long x = 16_776; x <= 16_800; x++) {
+                MicrosFormatUtils.appendDateTimeUSec(expectedMidLimNeg25, midBaseTs + x * 1_000_000L);
+                expectedMidLimNeg25.put('\t').put(x).put('\t').put(rpad("mid_" + x, 20, 'm')).put('\n');
+            }
+            final StringSink expectedMidDescLimNeg25 = new StringSink();
+            expectedMidDescLimNeg25.put("ts\tk\tleft\n");
+            for (long x = 3_024; x >= 3_000; x--) {
+                MicrosFormatUtils.appendDateTimeUSec(expectedMidDescLimNeg25, midBaseTs + x * 1_000_000L);
+                expectedMidDescLimNeg25.put('\t').put(x).put('\t').put(rpad("mid_" + x, 20, 'm')).put('\n');
+            }
+
             setProperty(PropertyKey.CAIRO_PARQUET_PAGE_INDEX_MIN_SLICE_ROWS, 1_500);
             try {
                 // Interval cuts BOTH ends strictly inside the single row group (rows ~3_000..16_800).
                 final String interval = "WHERE ts BETWEEN '2024-11-01T00:50:00.000000Z' AND '2024-11-01T04:40:00.000000Z'";
                 final PlanAnalysis fwdEv = readEvidence(compiler, context,
-                        "SELECT sum(k), count(), sum(length(wide)) FROM mid_cut_t " + interval);
+                        "SELECT sum(k), count(), sum(length(wide)) FROM mid_cut_t " + interval,
+                        "sum\tcount\tsum1\n136629900\t13801\t2208160\n");
                 final long fwdMorsels = fwdEv.getMetric(PlanAnalysis.Metric.MORSELS);
                 Assert.assertTrue("mid-RG timestamp cut with slicing must emit > 1 morsel, got " + fwdMorsels,
                         fwdMorsels > 1);
-                readEvidence(compiler, context, "SELECT ts, k, sym, left(wide, 20) FROM mid_cut_t " + interval);
-                readEvidence(compiler, context, "SELECT ts, k, sym, left(wide, 20) FROM mid_cut_t " + interval + " ORDER BY ts DESC");
-                readEvidence(compiler, context, "SELECT sym, count(), sum(k) FROM mid_cut_t " + interval + " GROUP BY sym ORDER BY sym");
-                readEvidence(compiler, context, "SELECT ts, k, left(wide, 20) FROM mid_cut_t " + interval + " LIMIT 25");
-                readEvidence(compiler, context, "SELECT ts, k, left(wide, 20) FROM mid_cut_t " + interval + " LIMIT -25");
-                readEvidence(compiler, context, "SELECT ts, k, left(wide, 20) FROM mid_cut_t " + interval + " ORDER BY ts DESC LIMIT -25");
+                readEvidence(compiler, context, "SELECT ts, k, sym, left(wide, 20) FROM mid_cut_t " + interval, expectedMidFwd);
+                readEvidence(compiler, context, "SELECT ts, k, sym, left(wide, 20) FROM mid_cut_t " + interval + " ORDER BY ts DESC", expectedMidBwd);
+                readEvidence(compiler, context, "SELECT sym, count(), sum(k) FROM mid_cut_t " + interval + " GROUP BY sym ORDER BY sym", expectedMidGroup);
+                readEvidence(compiler, context, "SELECT ts, k, left(wide, 20) FROM mid_cut_t " + interval + " LIMIT 25", expectedMidLim25);
+                readEvidence(compiler, context, "SELECT ts, k, left(wide, 20) FROM mid_cut_t " + interval + " LIMIT -25", expectedMidLimNeg25);
+                readEvidence(compiler, context, "SELECT ts, k, left(wide, 20) FROM mid_cut_t " + interval + " ORDER BY ts DESC LIMIT -25", expectedMidDescLimNeg25);
             } finally {
                 setProperty(PropertyKey.CAIRO_PARQUET_PAGE_INDEX_MIN_SLICE_ROWS, ParquetMetaFileReader.DEFAULT_MIN_SLICE_ROWS);
             }
@@ -1302,12 +1678,13 @@ public class ParquetPageIndexTest extends AbstractCairoTest {
         setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 10_000);
         try {
             runParallel((engine, compiler, context) -> {
-                engine.execute("""
-                        CREATE TABLE two_rg_pi (
+                final String twoRgDdl = """
+                        CREATE TABLE %s (
                             ts TIMESTAMP,
                             k LONG,
                             payload VARCHAR
-                        ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL""", context);
+                        ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL""";
+                engine.execute(String.format(twoRgDdl, "two_rg_pi"), context);
                 // RG 0 (rows 1..10_000): tiny constant payload -> projected RG 0 compressed bytes << 128 KiB
                 // (so RG 0 skips PageIndexTask in explicit IO, leaving pageIndexPtr == 0).
                 // RG 1 (rows 10_001..20_000): wide high-entropy payload -> projected RG 1 compressed bytes >> 128 KiB
@@ -1322,25 +1699,37 @@ public class ParquetPageIndexTest extends AbstractCairoTest {
                             END
                         FROM long_sequence(20_000)""", context);
                 engine.execute("INSERT INTO two_rg_pi VALUES ('2024-12-02T00:00:00.000000Z', 0, 'tail')", context);
+                // Native twin on BATCH provides exact rnd_str payloads while exact row counts / keys are asserted independently.
+                engine.execute(String.format(twoRgDdl, "two_rg_native"), context);
+                engine.execute("INSERT INTO two_rg_native SELECT * FROM two_rg_pi", context);
                 engine.execute("ALTER TABLE two_rg_pi CONVERT PARTITION TO PARQUET LIST '2024-12-01'", context);
 
                 // Use 1 worker so the SAME worker visits RG 0 first (pageIndexPtr == 0) and then RG 1 (pageIndexPtr != 0),
                 // directly exercising ParquetPartitionDecoder.isSamePageFrameBinding()!
                 try (SqlExecutionContextImpl singleWorkerCtx = new SqlExecutionContextImpl(engine, 1)
                         .with(context.getSecurityContext(), null, null, -1, null)) {
-                    final PlanAnalysis fullRg1Ev = readEvidence(compiler, singleWorkerCtx,
-                            "SELECT k, payload FROM two_rg_pi WHERE ts IN '2024-12-01' AND k > 10_000");
+                    final String fullRg1Sql = "SELECT k, payload FROM two_rg_pi WHERE ts IN '2024-12-01' AND k > 10_000";
+                    final String expectedFullRg1 = batchRows(compiler, singleWorkerCtx, fullRg1Sql.replace("two_rg_pi", "two_rg_native"));
+                    Assert.assertEquals(10_001, expectedFullRg1.split("\n", -1).length - 1);
+                    Assert.assertTrue(expectedFullRg1.startsWith("k\tpayload\n10001\t"));
+                    final PlanAnalysis fullRg1Ev = readEvidence(compiler, singleWorkerCtx, fullRg1Sql, expectedFullRg1);
                     final long fullRg1Pages = fullRg1Ev.getMetric(PlanAnalysis.Metric.DECOMPRESSED_PAGES);
                     final long fullRg1Read = fullRg1Ev.getMetric(PlanAnalysis.Metric.READ_BYTES);
                     Assert.assertTrue("expected multi-page RG 1, got " + fullRg1Pages,
                             fullRg1Pages >= 20);
 
                     // Touch RG 0 (k = 500) AND narrow slice of RG 1 (k BETWEEN 15_000 AND 15_050) in one query!
-                    final PlanAnalysis twoRgEv = readEvidence(compiler, singleWorkerCtx,
-                            "SELECT k, payload FROM two_rg_pi WHERE ts IN '2024-12-01' AND k >= 1 AND k <= 20_000 AND (k = 500 OR (k >= 15_000 AND k <= 15_050))");
+                    final String twoRgSql = "SELECT k, payload FROM two_rg_pi WHERE ts IN '2024-12-01' AND k >= 1 AND k <= 20_000 AND (k = 500 OR (k >= 15_000 AND k <= 15_050))";
+                    final String expectedTwoRg = batchRows(compiler, singleWorkerCtx, twoRgSql.replace("two_rg_pi", "two_rg_native"));
+                    Assert.assertEquals(53, expectedTwoRg.split("\n", -1).length - 1);
+                    Assert.assertTrue(expectedTwoRg.startsWith("k\tpayload\n500\ta\n15000\t"));
+                    final PlanAnalysis twoRgEv = readEvidence(compiler, singleWorkerCtx, twoRgSql, expectedTwoRg);
                     // Even with RG 0 touched, RG 1 must be pruned/sought cleanly once pageIndexPtr attaches.
-                    final PlanAnalysis rg1PrunedEv = readEvidence(compiler, singleWorkerCtx,
-                            "SELECT k, payload FROM two_rg_pi WHERE ts IN '2024-12-01' AND k BETWEEN 15_000 AND 15_050");
+                    final String rg1PrunedSql = "SELECT k, payload FROM two_rg_pi WHERE ts IN '2024-12-01' AND k BETWEEN 15_000 AND 15_050";
+                    final String expectedRg1Pruned = batchRows(compiler, singleWorkerCtx, rg1PrunedSql.replace("two_rg_pi", "two_rg_native"));
+                    Assert.assertEquals(52, expectedRg1Pruned.split("\n", -1).length - 1);
+                    Assert.assertTrue(expectedRg1Pruned.startsWith("k\tpayload\n15000\t"));
+                    final PlanAnalysis rg1PrunedEv = readEvidence(compiler, singleWorkerCtx, rg1PrunedSql, expectedRg1Pruned);
                     final long rg1PrunedPages = rg1PrunedEv.getMetric(PlanAnalysis.Metric.DECOMPRESSED_PAGES);
                     final long rg1PrunedRead = rg1PrunedEv.getMetric(PlanAnalysis.Metric.READ_BYTES);
                     final long twoRgRead = twoRgEv.getMetric(PlanAnalysis.Metric.READ_BYTES);
@@ -1440,6 +1829,11 @@ public class ParquetPageIndexTest extends AbstractCairoTest {
             engine.execute("ALTER TABLE fault_pi CONVERT PARTITION TO PARQUET LIST '2024-12-10'", context);
 
             final String sql = "SELECT k, payload FROM fault_pi WHERE ts IN '2024-12-10' AND k BETWEEN 10_000 AND 10_050";
+            final StringSink expectedFault = new StringSink();
+            expectedFault.put("k\tpayload\n");
+            for (long x = 10_000; x <= 10_050; x++) {
+                expectedFault.put(x).put('\t').put(rpad("flt_" + x, 160, 'f')).put('\n');
+            }
 
             // Part A: Real OS I/O error (-1) inside PageIndexTask MUST propagate as CairoException (never swallowed).
             final QueryEngine previousEngine = context.getQueryEngine();
@@ -1455,7 +1849,7 @@ public class ParquetPageIndexTest extends AbstractCairoTest {
                 context.setQueryEngine(previousEngine);
             }
             // Healthy retry after OS error succeeds cleanly.
-            readEvidence(compiler, context, sql);
+            readEvidence(compiler, context, sql, expectedFault);
 
             // Part B: Concurrent hand-off + rewind/reuse stress with an UnretainedTracker that closes
             // immediately when the cursor closes (verifying untrackMemory + release/complete synchronization
@@ -1527,7 +1921,7 @@ public class ParquetPageIndexTest extends AbstractCairoTest {
                 TaskWait.enter(previous);
                 engine.getFileReadPool().setTaskReleaseObserver(null);
             }
-            readEvidence(compiler, context, sql);
+            readEvidence(compiler, context, sql, expectedFault);
         }, configuration, LOG));
     }
 
@@ -1559,9 +1953,7 @@ public class ParquetPageIndexTest extends AbstractCairoTest {
             engine.execute("ALTER TABLE oom_pi CONVERT PARTITION TO PARQUET LIST '2024-12-20'", context);
 
             final String oomSql = "SELECT count(), sum(k), max(length(c0)) FROM oom_pi WHERE ts IN '2024-12-20' AND k BETWEEN 18_000 AND 18_100";
-            final StringSink expectedOom = new StringSink();
-            context.setQueryEngine(QueryEngine.LEGACY);
-            TestUtils.printSql(compiler, context, oomSql, expectedOom);
+            final String expectedOom = "count\tsum\tmax\n101\t1823050\t8\n";
 
             // Force fresh ParquetFile open so ensurePageIndex runs under the tight MemoryTracker!
             // Choose limit = tailBytes - 32 KiB so PageIndexTask's tail buffer exceeds the limit
@@ -1603,7 +1995,7 @@ public class ParquetPageIndexTest extends AbstractCairoTest {
             }
             // Subsequent unconstrained query MUST still be able to load Page Index (OOM must not poison ParquetFile!)
             // and prune pages sharply compared to the OOM fallback run.
-            final PlanAnalysis prunedAfterOomEv = readEvidence(compiler, context, oomSql);
+            final PlanAnalysis prunedAfterOomEv = readEvidence(compiler, context, oomSql, expectedOom);
             final long prunedAfterOomPages = prunedAfterOomEv.getMetric(PlanAnalysis.Metric.DECOMPRESSED_PAGES);
             final long oomFallbackPages = oomEv.getMetric(PlanAnalysis.Metric.DECOMPRESSED_PAGES);
             Assert.assertTrue("unconstrained query after PageIndexTask OOM must still prune pages [pruned="
@@ -1630,15 +2022,26 @@ public class ParquetPageIndexTest extends AbstractCairoTest {
             engine.execute("INSERT INTO sliced_late_pi VALUES ('2024-12-26T00:00:00.000000Z', 0, 0, 't', 't')", context);
             engine.execute("ALTER TABLE sliced_late_pi CONVERT PARTITION TO PARQUET LIST '2024-12-25'", context);
 
+            final StringSink expectedFullLate = new StringSink();
+            expectedFullLate.put("k\ttag\tp1\tp2\n");
+            for (long x = 1; x <= 20_000; x++) {
+                final long tag = (x == 5_000 || x == 15_000) ? 777L : ((x % 2 == 0) ? 0L : 1_000L);
+                expectedFullLate.put(x).put('\t').put(tag).put('\t')
+                        .put(rpad("lp1_" + x, 160, 'a')).put('\t').put(rpad("lp2_" + x, 160, 'b')).put('\n');
+            }
             final PlanAnalysis fullLateEv = readEvidence(compiler, context,
-                    "SELECT k, tag, p1, p2 FROM sliced_late_pi WHERE ts IN '2024-12-25'");
+                    "SELECT k, tag, p1, p2 FROM sliced_late_pi WHERE ts IN '2024-12-25'", expectedFullLate);
 
             setProperty(PropertyKey.CAIRO_PARQUET_PAGE_INDEX_MIN_SLICE_ROWS, 2_000);
             try {
                 // k BETWEEN 2_000 AND 18_000 prunes outer pages and slices surviving span into multiple sub-RG morsels;
                 // sparse tag = 777 triggers late materialization on each sub-RG slice (isWholeFrame() == true!).
+                final String expectedSlicedSparse = "k\ttag\tp1\tp2\n"
+                        + "5000\t777\t" + rpad("lp1_5000", 160, 'a') + '\t' + rpad("lp2_5000", 160, 'b') + '\n'
+                        + "15000\t777\t" + rpad("lp1_15000", 160, 'a') + '\t' + rpad("lp2_15000", 160, 'b') + '\n';
                 final PlanAnalysis slicedSparseEv = readEvidence(compiler, context,
-                        "SELECT k, tag, p1, p2 FROM sliced_late_pi WHERE ts IN '2024-12-25' AND k BETWEEN 2_000 AND 18_000 AND tag = 777");
+                        "SELECT k, tag, p1, p2 FROM sliced_late_pi WHERE ts IN '2024-12-25' AND k BETWEEN 2_000 AND 18_000 AND tag = 777",
+                        expectedSlicedSparse);
                 final long slicedSparseMorsels = slicedSparseEv.getMetric(PlanAnalysis.Metric.MORSELS);
                 final long slicedSparseRead = slicedSparseEv.getMetric(PlanAnalysis.Metric.READ_BYTES);
                 final long fullLateRead = fullLateEv.getMetric(PlanAnalysis.Metric.READ_BYTES);
@@ -2028,19 +2431,109 @@ public class ParquetPageIndexTest extends AbstractCairoTest {
         Assert.assertTrue(value + " is not in [" + lo + ", " + hi + ']', value >= lo && value <= hi);
     }
 
-    private static PlanAnalysis readEvidence(SqlCompiler compiler, SqlExecutionContext context, String sql) throws Exception {
-        return readEvidence(compiler, context, sql, 0);
+    private static String batchRows(SqlCompiler compiler, SqlExecutionContext context, String sql) throws Exception {
+        final StringSink sink = new StringSink();
+        final QueryEngine previousEngine = context.getQueryEngine();
+        context.setQueryEngine(QueryEngine.BATCH);
+        try {
+            TestUtils.printSql(compiler, context, sql, sink);
+            return sink.toString();
+        } finally {
+            context.setQueryEngine(previousEngine);
+        }
+    }
+
+    private static String expectedLwJoin(long baseTs, LongPredicate kMatches) {
+        long count = 0;
+        long sumN = 0;
+        String maxP = null;
+        long maxTs = Long.MIN_VALUE;
+        for (long x = 1; x <= 200_000; x++) {
+            final long k = x - 1;
+            if (!kMatches.test(k)) {
+                continue;
+            }
+            count++;
+            sumN += x % 13;
+            if (x % 11 != 0) {
+                final String p = rpad("p_" + x, 60, 'x');
+                if (maxP == null || p.compareTo(maxP) > 0) {
+                    maxP = p;
+                }
+            }
+            final long ts = baseTs + (k / 50_000) * 86_400_000_000L + (k % 50_000) * 1_000_000L;
+            if (ts > maxTs) {
+                maxTs = ts;
+            }
+        }
+        final StringSink sink = new StringSink();
+        sink.put("count\tsum\tmax\tmax1\n");
+        sink.put(count).put('\t');
+        if (count == 0) {
+            sink.put("null\t\t\n");
+        } else {
+            sink.put(sumN).put('\t');
+            if (maxP != null) {
+                sink.put(maxP);
+            }
+            sink.put('\t');
+            MicrosFormatUtils.appendDateTimeUSec(sink, maxTs);
+            sink.put('\n');
+        }
+        return sink.toString();
+    }
+
+    private static String expectedLwScan(long baseTs, long nativeTs, LongPredicate kMatches, boolean desc) {
+        final StringSink sink = new StringSink();
+        sink.put("ts\tk\td\tp\tn\n");
+        if (desc && kMatches.test(-1L)) {
+            MicrosFormatUtils.appendDateTimeUSec(sink, nativeTs);
+            sink.put("\t-1\t1.0\tnative\t1\n");
+        }
+        final long start = desc ? 200_000 : 1;
+        final long end = desc ? 0 : 200_001;
+        final long step = desc ? -1 : 1;
+        for (long x = start; x != end; x += step) {
+            final long k = x - 1;
+            if (!kMatches.test(k)) {
+                continue;
+            }
+            final long ts = baseTs + (k / 50_000) * 86_400_000_000L + (k % 50_000) * 1_000_000L;
+            MicrosFormatUtils.appendDateTimeUSec(sink, ts);
+            sink.put('\t').put(k).put('\t');
+            if (x % 7 == 0) {
+                sink.put("null");
+            } else {
+                sink.put(x * 0.25);
+            }
+            sink.put('\t');
+            if (x % 11 != 0) {
+                sink.put(rpad("p_" + x, 60, 'x'));
+            }
+            sink.put('\t').put(x % 13).put('\n');
+        }
+        if (!desc && kMatches.test(-1L)) {
+            MicrosFormatUtils.appendDateTimeUSec(sink, nativeTs);
+            sink.put("\t-1\t1.0\tnative\t1\n");
+        }
+        return sink.toString();
+    }
+
+    private static String lpad5(long x) {
+        final String s = Long.toString(x);
+        return s.length() >= 5 ? s : "00000".substring(s.length()) + s;
+    }
+
+    private static PlanAnalysis readEvidence(SqlCompiler compiler, SqlExecutionContext context, String sql, CharSequence expected) throws Exception {
+        return readEvidence(compiler, context, sql, expected, 0);
     }
 
     /**
-     * Checks the rows of {@code sql} against those of the legacy engine, and returns what the batch engine counted under a
-     * query memory limit of {@code limit} bytes, or none when 0.
+     * Checks the rows of {@code sql} on the batch engine against {@code expected}, and returns what the batch engine
+     * counted under a query memory limit of {@code limit} bytes, or none when 0.
      */
-    private static PlanAnalysis readEvidence(SqlCompiler compiler, SqlExecutionContext context, String sql, long limit) throws Exception {
-        final StringSink expected = new StringSink();
+    private static PlanAnalysis readEvidence(SqlCompiler compiler, SqlExecutionContext context, String sql, CharSequence expected, long limit) throws Exception {
         final QueryEngine previousEngine = context.getQueryEngine();
-        context.setQueryEngine(QueryEngine.LEGACY);
-        TestUtils.printSql(compiler, context, sql, expected);
         if (limit != 0) {
             setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, limit);
         }
@@ -2060,6 +2553,32 @@ public class ParquetPageIndexTest extends AbstractCairoTest {
                 setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
             }
         }
+    }
+
+    private static PlanAnalysis readParquetMatchesNative(
+            SqlCompiler compiler,
+            SqlExecutionContext context,
+            String parquetSql,
+            String parquetTable,
+            String nativeTable,
+            String expectedPrefix
+    ) throws Exception {
+        final String nativeResult = batchRows(compiler, context, parquetSql.replace(parquetTable, nativeTable));
+        Assert.assertTrue("expected prefix [" + expectedPrefix + "] in [" + nativeResult + "] for " + parquetSql,
+                nativeResult.startsWith(expectedPrefix));
+        return readEvidence(compiler, context, parquetSql, nativeResult);
+    }
+
+    private static String rpad(String prefix, int width, char pad) {
+        if (prefix.length() >= width) {
+            return prefix.substring(0, width);
+        }
+        final StringBuilder sb = new StringBuilder(width);
+        sb.append(prefix);
+        while (sb.length() < width) {
+            sb.append(pad);
+        }
+        return sb.toString();
     }
 
     private static void runParallel(CustomisableRunnable runnable) throws Exception {

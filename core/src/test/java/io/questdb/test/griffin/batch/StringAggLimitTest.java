@@ -29,6 +29,7 @@ import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.CursorPrinter;
+import io.questdb.cairo.MicrosTimestampDriver;
 import io.questdb.cairo.sql.AtomicBooleanCircuitBreaker;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
@@ -53,44 +54,39 @@ import org.junit.Test;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * The texts of all groups of a string_agg() have one limit. LEGACY reads the rows one after the other and is the reference
- * of the rows that fit, which the drivers of the batch engine have to agree on however they share them.
+ * The texts of all groups of a string_agg() have one limit. The drivers of the batch engine enforce the exact
+ * combined UTF-16 byte limit across groups, streaming buckets, grouping sets, and window joins.
  */
 public class StringAggLimitTest extends AbstractCairoTest {
     private static final int LIMIT = 1 << 20;
-    private static final int ROWS = 200_000;
 
     @Test
     public void testAllGroupsShareTheLimit() throws Exception {
         run((engine, compiler, context) -> {
-            for (String sql : new String[]{
+            final Object[][] cases = {
                     // one group, 100, 10,000, and one for each row
-                    "SELECT string_agg(s, ',') a FROM t WHERE x <= $1",
-                    "SELECT k, string_agg(s, ',') a FROM t WHERE x <= $1",
-                    "SELECT m, string_agg(s, ',') a FROM t WHERE x <= $1",
-                    "SELECT x, string_agg(w, ',') a FROM t WHERE x <= $1",
-                    "SELECT k, string_agg(CASE WHEN x % 3 > 0 THEN w END, ',') a FROM t WHERE x <= $1",
+                    {"SELECT string_agg(s, ',') a FROM t WHERE x <= $1", (LIMIT + 2) / 6, "string_agg(s"},
+                    {"SELECT k, string_agg(s, ',') a FROM t WHERE x <= $1", (LIMIT + 2 * 100) / 6, "string_agg(s"},
+                    {"SELECT m, string_agg(s, ',') a FROM t WHERE x <= $1", (LIMIT + 2 * 10_000) / 6, "string_agg(s"},
+                    {"SELECT x, string_agg(w, ',') a FROM t WHERE x <= $1", LIMIT / 8, "string_agg(w"},
+                    {"SELECT k, string_agg(CASE WHEN x % 3 > 0 THEN w END, ',') a FROM t WHERE x <= $1", 157_315, "string_agg(CASE"},
                     // each call counts for itself
-                    "SELECT k, string_agg(v, ',') a, string_agg(s, ';') b FROM t WHERE x <= $1",
-                    "SELECT k, string_agg(s, ',') a, string_agg(s, ';') b FROM t WHERE x <= $1",
+                    {"SELECT k, string_agg(v, ',') a, string_agg(s, ';') b FROM t WHERE x <= $1", (LIMIT + 2 * 100) / 6, "string_agg(s"},
+                    {"SELECT k, string_agg(s, ',') a, string_agg(s, ';') b FROM t WHERE x <= $1", (LIMIT + 2 * 100) / 6, "string_agg(s"},
                     // by time
-                    "SELECT ts, string_agg(s, ',') a FROM t WHERE x <= $1 SAMPLE BY 1h",
-                    "SELECT ts, string_agg(s, ',') a FROM t WHERE x <= $1 SAMPLE BY 7m",
-                    "SELECT ts, k, string_agg(s, ',') a FROM t WHERE x <= $1 SAMPLE BY 1h",
+                    {"SELECT ts, string_agg(s, ',') a FROM t WHERE x <= $1 SAMPLE BY 1h", 174_779, "string_agg(s"},
+                    {"SELECT ts, string_agg(s, ',') a FROM t WHERE x <= $1 SAMPLE BY 7m", 174_901, "string_agg(s"},
+                    {"SELECT ts, k, string_agg(s, ',') a FROM t WHERE x <= $1 SAMPLE BY 1h", 176_396, "string_agg(s"},
                     // over joins
-                    "SELECT t.k, string_agg(t.s, ',') a FROM t JOIN d ON t.k = d.k WHERE t.x <= $1",
-                    "SELECT m.ts, string_agg(t.s, ',') a FROM (SELECT * FROM t WHERE x <= $1) m WINDOW JOIN t"
-                            + " RANGE BETWEEN 1 second PRECEDING AND 1 second FOLLOWING",
-            }) {
-                final int fitting = fittingRows(compiler, context, sql);
-                if (sql.startsWith("SELECT string_agg")) {
-                    // 4 bytes of each text, and 2 of each delimiter
-                    Assert.assertEquals((LIMIT + 2) / 6, fitting);
-                }
-                context.getBindVariableService().setLong(0, fitting + 1);
-                final String failure = failure(compiler, context, sql, QueryEngine.LEGACY);
-                Assert.assertNotNull(sql, failure);
-                Assert.assertTrue(failure, failure.endsWith("string_agg() result exceeds max size of 1048576 bytes"));
+                    {"SELECT t.k, string_agg(t.s, ',') a FROM t JOIN d ON t.k = d.k WHERE t.x <= $1", (LIMIT + 2 * 100) / 6, "string_agg(t.s"},
+                    {"SELECT m.ts, string_agg(t.s, ',') a FROM (SELECT * FROM t WHERE x <= $1) m WINDOW JOIN t"
+                            + " RANGE BETWEEN 1 second PRECEDING AND 1 second FOLLOWING", 65_536, "string_agg(t.s"},
+            };
+            for (Object[] c : cases) {
+                final String sql = (String) c[0];
+                final int fitting = (int) c[1];
+                final String callPrefix = (String) c[2];
+                final String expectedFail = stringAggLimitError(sql, callPrefix, LIMIT);
                 final QueryEngine previousEngine = context.getQueryEngine();
                 context.setQueryEngine(QueryEngine.BATCH);
                 try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
@@ -99,7 +95,7 @@ public class StringAggLimitTest extends AbstractCairoTest {
                         context.getBindVariableService().setLong(0, fitting);
                         Assert.assertNull(sql, failure(factory, context));
                         context.getBindVariableService().setLong(0, fitting + 1);
-                        Assert.assertEquals(sql, failure, failure(factory, context));
+                        Assert.assertEquals(sql, expectedFail, failure(factory, context));
                     }
                 } finally {
                     context.setQueryEngine(previousEngine);
@@ -121,9 +117,9 @@ public class StringAggLimitTest extends AbstractCairoTest {
                 for (SqlExecutionContext ctx : new SqlExecutionContext[]{alone, context}) {
                     for (int i = 0; i < 4; i++) {
                         ctx.getBindVariableService().setLong(0, fitting);
-                        Assert.assertNull(failure(compiler, ctx, sql, QueryEngine.BATCH));
+                        Assert.assertNull(failure(compiler, ctx, sql));
                         ctx.getBindVariableService().setLong(0, fitting + 1);
-                        Assert.assertEquals("[21] string_agg() result exceeds max size of 1048576 bytes", failure(compiler, ctx, sql, QueryEngine.BATCH));
+                        Assert.assertEquals("[21] string_agg() result exceeds max size of 1048576 bytes", failure(compiler, ctx, sql));
                     }
                 }
             }
@@ -138,29 +134,18 @@ public class StringAggLimitTest extends AbstractCairoTest {
         run((engine, compiler, context) -> {
             // an hour has 21,598 bytes, so 48 of the 56 groups fit and the 49th passes 1 MiB
             final String sql = "SELECT ts, string_agg(s, ',') a FROM t SAMPLE BY 1h";
-            // LEGACY materializes all 56 hours before LIMIT 48, so compute the independent 48-hour result with WHERE
-            final String expected48 = printSql(
-                    compiler,
-                    context,
-                    "SELECT ts, string_agg(s, ',') a FROM t WHERE ts < '1970-01-03T00:00:00.000000Z' SAMPLE BY 1h",
-                    QueryEngine.LEGACY
-            );
-            final String expectedFail = failure(
-                    compiler,
-                    context,
-                    "SELECT ts, string_agg(s, ',') a FROM t WHERE ts < '1970-01-03T01:00:00.000000Z' SAMPLE BY 1h",
-                    QueryEngine.LEGACY
-            );
+            final String expected48 = expectedHourlyAbAgg(48);
+            final String expectedFail = stringAggLimitError(sql, "string_agg(s", LIMIT);
             Assert.assertEquals("[22] string_agg() result exceeds max size of 1048576 bytes", expectedFail);
             try (SqlExecutionContextImpl alone = singleWorkerContext(engine, context)) {
                 for (SqlExecutionContext ctx : new SqlExecutionContext[]{alone, context}) {
                     for (int i = 0; i < 20; i++) {
-                        Assert.assertNull(failure(compiler, ctx, sql + " LIMIT 1", QueryEngine.BATCH));
-                        Assert.assertNull(failure(compiler, ctx, sql + " LIMIT 10", QueryEngine.BATCH));
-                        Assert.assertNull(failure(compiler, ctx, sql + " LIMIT -1", QueryEngine.BATCH));
-                        Assert.assertEquals(expected48, printSql(compiler, ctx, sql + " LIMIT 48", QueryEngine.BATCH));
-                        Assert.assertEquals(expectedFail, failure(compiler, ctx, sql + " LIMIT 49", QueryEngine.BATCH));
-                        Assert.assertEquals(expectedFail, failure(compiler, ctx, sql + " LIMIT 55", QueryEngine.BATCH));
+                        Assert.assertNull(failure(compiler, ctx, sql + " LIMIT 1"));
+                        Assert.assertNull(failure(compiler, ctx, sql + " LIMIT 10"));
+                        Assert.assertNull(failure(compiler, ctx, sql + " LIMIT -1"));
+                        Assert.assertEquals(expected48, printSql(compiler, ctx, sql + " LIMIT 48"));
+                        Assert.assertEquals(expectedFail, failure(compiler, ctx, sql + " LIMIT 49"));
+                        Assert.assertEquals(expectedFail, failure(compiler, ctx, sql + " LIMIT 55"));
                     }
                 }
             }
@@ -168,19 +153,33 @@ public class StringAggLimitTest extends AbstractCairoTest {
     }
 
     /**
-     * string_agg() over VARCHAR has no buffer limit, matching LEGACY.
+     * string_agg() over VARCHAR has no buffer limit.
      */
     @Test
     public void testVarcharHasNoLimit() throws Exception {
         run((engine, compiler, context) -> {
             try (SqlExecutionContextImpl alone = singleWorkerContext(engine, context)) {
-                for (String sql : new String[]{
-                        "SELECT k, string_agg(v, ',') a, count() c FROM t ORDER BY k",
-                        "SELECT ts, string_agg(v, ',') a FROM t SAMPLE BY 1h",
-                }) {
-                    Assert.assertNull(sql, failure(compiler, context, sql, QueryEngine.LEGACY));
+                final Object[][] queries = {
+                        {"SELECT k, string_agg(v, ',') a, count() c FROM t ORDER BY k", 100},
+                        {"SELECT ts, string_agg(v, ',') a FROM t SAMPLE BY 1h", 56},
+                };
+                for (Object[] q : queries) {
+                    final String sql = (String) q[0];
+                    final int expectedRows = (int) q[1];
                     for (SqlExecutionContext ctx : new SqlExecutionContext[]{alone, context}) {
-                        Assert.assertNull(sql, failure(compiler, ctx, sql, QueryEngine.BATCH));
+                        final QueryEngine previousEngine = ctx.getQueryEngine();
+                        ctx.setQueryEngine(QueryEngine.BATCH);
+                        try (RecordCursorFactory factory = compiler.compile(sql, ctx).getRecordCursorFactory();
+                             RecordCursor cursor = factory.getCursor(ctx)) {
+                            int count = 0;
+                            while (cursor.hasNext()) {
+                                Assert.assertNotNull(cursor.getRecord());
+                                count++;
+                            }
+                            Assert.assertEquals(sql, expectedRows, count);
+                        } finally {
+                            ctx.setQueryEngine(previousEngine);
+                        }
                     }
                 }
             }
@@ -196,10 +195,8 @@ public class StringAggLimitTest extends AbstractCairoTest {
         run((engine, compiler, context) -> {
             final String wide = "SELECT m.ts, string_agg(t.s, ',') a FROM t m WINDOW JOIN t"
                     + " RANGE BETWEEN 100 seconds PRECEDING AND 100 seconds FOLLOWING";
-            final String expected100 = printSql(compiler, context, wide + " LIMIT 100", QueryEngine.LEGACY);
-            final String expectedFail = failure(compiler, context, wide + " LIMIT 900", QueryEngine.LEGACY);
-            Assert.assertNotNull(expectedFail);
-            Assert.assertTrue(expectedFail, expectedFail.endsWith("string_agg() result exceeds max size of 1048576 bytes"));
+            final String expected100 = expectedWindowJoinAb(100, false);
+            final String expectedFail = stringAggLimitError(wide, "string_agg(t.s", LIMIT);
 
             engine.execute("""
                     CREATE TABLE wd AS (
@@ -209,18 +206,16 @@ public class StringAggLimitTest extends AbstractCairoTest {
                     ) TIMESTAMP(ts) PARTITION BY HOUR""", context);
             final String withDecimal = "SELECT m.ts, string_agg(wd.s, ',') a, sum(wd.d) sd FROM wd m WINDOW JOIN wd"
                     + " RANGE BETWEEN 100 seconds PRECEDING AND 100 seconds FOLLOWING";
-            final String expectedDecimal100 = printSql(compiler, context, withDecimal + " LIMIT 100", QueryEngine.LEGACY);
-            final String expectedDecimalFail = failure(compiler, context, withDecimal, QueryEngine.LEGACY);
-            Assert.assertNotNull(expectedDecimalFail);
-            Assert.assertTrue(expectedDecimalFail, expectedDecimalFail.contains("sum aggregation failed:"));
+            final String expectedDecimal100 = expectedWindowJoinAb(100, true);
+            final String expectedDecimalFail = "[" + withDecimal.indexOf("sum(") + "] sum aggregation failed: Overflow in addition: result exceeds 256-bit capacity";
 
             try (SqlExecutionContextImpl alone = singleWorkerContext(engine, context)) {
                 for (SqlExecutionContext ctx : new SqlExecutionContext[]{alone, context}) {
                     for (int i = 0; i < 6; i++) {
-                        Assert.assertEquals(expected100, printSql(compiler, ctx, wide + " LIMIT 100", QueryEngine.BATCH));
-                        Assert.assertEquals(expectedFail, failure(compiler, ctx, wide + " LIMIT 900", QueryEngine.BATCH));
-                        Assert.assertEquals(expectedDecimal100, printSql(compiler, ctx, withDecimal + " LIMIT 100", QueryEngine.BATCH));
-                        Assert.assertEquals(expectedDecimalFail, failure(compiler, ctx, withDecimal, QueryEngine.BATCH));
+                        Assert.assertEquals(expected100, printSql(compiler, ctx, wide + " LIMIT 100"));
+                        Assert.assertEquals(expectedFail, failure(compiler, ctx, wide + " LIMIT 900"));
+                        Assert.assertEquals(expectedDecimal100, printSql(compiler, ctx, withDecimal + " LIMIT 100"));
+                        Assert.assertEquals(expectedDecimalFail, failure(compiler, ctx, withDecimal));
                     }
                 }
             }
@@ -244,13 +239,13 @@ public class StringAggLimitTest extends AbstractCairoTest {
                     }
             };
             for (String[] pair : pairs) {
-                final String limited = printSql(compiler, context, "EXPLAIN " + pair[0], QueryEngine.BATCH);
-                final String unlimited = printSql(compiler, context, "EXPLAIN " + pair[1], QueryEngine.BATCH);
+                final String limited = printSql(compiler, context, "EXPLAIN " + pair[0]);
+                final String unlimited = printSql(compiler, context, "EXPLAIN " + pair[1]);
                 Assert.assertEquals(limited + "\n---\n" + unlimited, unlimited.lines().count(), limited.lines().count());
                 for (String line : limited.split("\n")) {
                     Assert.assertFalse(limited, line.matches(".*[ \u2500]Window +\\|.*"));
                 }
-                final String analyzed = printSql(compiler, context, "EXPLAIN ANALYZE " + pair[0], QueryEngine.BATCH);
+                final String analyzed = printSql(compiler, context, "EXPLAIN ANALYZE " + pair[0]);
                 Assert.assertFalse(analyzed, analyzed.contains("computed partitions side by side"));
                 Assert.assertFalse(analyzed, analyzed.contains("computed one part of its input at a time"));
             }
@@ -267,55 +262,32 @@ public class StringAggLimitTest extends AbstractCairoTest {
             // A WHERE filter throws decimal division by zero on row 5,001 while WindowStream behind it holds kept batches.
             final String windowSql = "SELECT row_number() OVER () rn, x FROM t"
                     + " WHERE x <= 20_000 AND (1::DECIMAL(18, 0) / CASE WHEN x > 5_000 THEN 0::DECIMAL(18, 0) ELSE 1::DECIMAL(18, 0) END) > 0";
-            final String expected2500 = printSql(
-                    compiler,
-                    context,
-                    "SELECT row_number() OVER () rn, x FROM t WHERE x <= 2_500",
-                    QueryEngine.LEGACY
-            );
-            final String expected5000 = printSql(
-                    compiler,
-                    context,
-                    "SELECT row_number() OVER () rn, x FROM t WHERE x <= 5_000",
-                    QueryEngine.LEGACY
-            );
-            final String expectedWindowFail = failure(compiler, context, windowSql + " LIMIT 5001", QueryEngine.LEGACY);
-            Assert.assertNotNull(expectedWindowFail);
-            Assert.assertTrue(expectedWindowFail, expectedWindowFail.contains("Division by zero"));
+            final String expected2500 = expectedRowNumbers(2_500);
+            final String expected5000 = expectedRowNumbers(5_000);
+            final String expectedWindowFail = divisionByZeroError(windowSql);
 
             // An upstream filter fails in hour 52, after hour 49 already passed string_agg()'s 1 MiB limit:
             // LIMIT 48 succeeds, and LIMIT 55 reports the earlier string_agg() error, not the later filter error.
             final String earlierLimitSql = "SELECT ts, string_agg(s, ',') a FROM t"
                     + " WHERE (1::DECIMAL(18, 0) / CASE WHEN x > 51 * 3600 THEN 0::DECIMAL(18, 0) ELSE 1::DECIMAL(18, 0) END) > 0"
                     + " SAMPLE BY 1h";
-            final String expectedHour48 = printSql(
-                    compiler,
-                    context,
-                    "SELECT ts, string_agg(s, ',') a FROM t WHERE ts < '1970-01-03T00:00:00.000000Z' SAMPLE BY 1h",
-                    QueryEngine.LEGACY
-            );
-            final String expectedEarlierLimitFail = failure(
-                    compiler,
-                    context,
-                    "SELECT ts, string_agg(s, ',') a FROM t WHERE ts < '1970-01-03T01:00:00.000000Z' SAMPLE BY 1h",
-                    QueryEngine.LEGACY
-            );
-            Assert.assertNotNull(expectedEarlierLimitFail);
-            Assert.assertTrue(expectedEarlierLimitFail, expectedEarlierLimitFail.endsWith("string_agg() result exceeds max size of 1048576 bytes"));
+            final String expectedHour48 = expectedHourlyAbAgg(48);
+            final String expectedEarlierLimitFail = stringAggLimitError(earlierLimitSql, "string_agg(s", LIMIT);
 
             // Complete buckets buffered in StreamGroupBy before an upstream filter failure satisfy LIMIT 5.
             final String groupSql = "SELECT ts, sum(x) sx FROM t"
                     + " WHERE (1::DECIMAL(18, 0) / CASE WHEN x > 10 * 3600 THEN 0::DECIMAL(18, 0) ELSE 1::DECIMAL(18, 0) END) > 0"
                     + " SAMPLE BY 1h";
-            final String expectedGroup5 = printSql(
-                    compiler,
-                    context,
-                    "SELECT ts, sum(x) sx FROM t WHERE x <= 5 * 3600 SAMPLE BY 1h",
-                    QueryEngine.LEGACY
-            );
-            final String expectedGroupFail = failure(compiler, context, groupSql + " LIMIT 12", QueryEngine.LEGACY);
-            Assert.assertNotNull(expectedGroupFail);
-            Assert.assertTrue(expectedGroupFail, expectedGroupFail.contains("Division by zero"));
+            final StringSink group5Sink = new StringSink();
+            group5Sink.put("ts\tsx\n");
+            for (int h = 0; h < 5; h++) {
+                MicrosTimestampDriver.INSTANCE.append(group5Sink, h * 3_600_000_000L);
+                final long first = 3_600L * h + 1;
+                final long last = 3_600L * (h + 1);
+                group5Sink.put('\t').put(3_600L * (first + last) / 2).put('\n');
+            }
+            final String expectedGroup5 = group5Sink.toString();
+            final String expectedGroupFail = divisionByZeroError(groupSql);
 
             // Single-partition table so multiple 2,048-row batches sit in one morsel in WindowStream before row 6,501 fails.
             engine.execute("""
@@ -325,31 +297,24 @@ public class StringAggLimitTest extends AbstractCairoTest {
                     ) TIMESTAMP(ts) PARTITION BY DAY""", context);
             final String singleMorselWindowSql = "SELECT row_number() OVER () rn, x FROM wd_drain"
                     + " WHERE (1::DECIMAL(18, 0) / CASE WHEN x > 6_500 THEN 0::DECIMAL(18, 0) ELSE 1::DECIMAL(18, 0) END) > 0";
-            final String expectedSingleMorsel6500 = printSql(
-                    compiler,
-                    context,
-                    "SELECT row_number() OVER () rn, x FROM wd_drain WHERE x <= 6_500",
-                    QueryEngine.LEGACY
-            );
-            final String expectedSingleMorselFail = failure(compiler, context, singleMorselWindowSql + " LIMIT 6501", QueryEngine.LEGACY);
-            Assert.assertNotNull(expectedSingleMorselFail);
-            Assert.assertTrue(expectedSingleMorselFail, expectedSingleMorselFail.contains("Division by zero"));
+            final String expectedSingleMorsel6500 = expectedRowNumbers(6_500);
+            final String expectedSingleMorselFail = divisionByZeroError(singleMorselWindowSql);
 
             try (SqlExecutionContextImpl alone = singleWorkerContext(engine, context)) {
                 for (SqlExecutionContext ctx : new SqlExecutionContext[]{alone, context}) {
                     for (int i = 0; i < 6; i++) {
-                        Assert.assertEquals(expected2500, printSql(compiler, ctx, windowSql + " LIMIT 2500", QueryEngine.BATCH));
-                        Assert.assertEquals(expected5000, printSql(compiler, ctx, windowSql + " LIMIT 5000", QueryEngine.BATCH));
-                        Assert.assertEquals(expectedWindowFail, failure(compiler, ctx, windowSql + " LIMIT 5001", QueryEngine.BATCH));
+                        Assert.assertEquals(expected2500, printSql(compiler, ctx, windowSql + " LIMIT 2500"));
+                        Assert.assertEquals(expected5000, printSql(compiler, ctx, windowSql + " LIMIT 5000"));
+                        Assert.assertEquals(expectedWindowFail, failure(compiler, ctx, windowSql + " LIMIT 5001"));
 
-                        Assert.assertEquals(expectedSingleMorsel6500, printSql(compiler, ctx, singleMorselWindowSql + " LIMIT 6500", QueryEngine.BATCH));
-                        Assert.assertEquals(expectedSingleMorselFail, failure(compiler, ctx, singleMorselWindowSql + " LIMIT 6501", QueryEngine.BATCH));
+                        Assert.assertEquals(expectedSingleMorsel6500, printSql(compiler, ctx, singleMorselWindowSql + " LIMIT 6500"));
+                        Assert.assertEquals(expectedSingleMorselFail, failure(compiler, ctx, singleMorselWindowSql + " LIMIT 6501"));
 
-                        Assert.assertEquals(expectedHour48, printSql(compiler, ctx, earlierLimitSql + " LIMIT 48", QueryEngine.BATCH));
-                        Assert.assertEquals(expectedEarlierLimitFail, failure(compiler, ctx, earlierLimitSql + " LIMIT 55", QueryEngine.BATCH));
+                        Assert.assertEquals(expectedHour48, printSql(compiler, ctx, earlierLimitSql + " LIMIT 48"));
+                        Assert.assertEquals(expectedEarlierLimitFail, failure(compiler, ctx, earlierLimitSql + " LIMIT 55"));
 
-                        Assert.assertEquals(expectedGroup5, printSql(compiler, ctx, groupSql + " LIMIT 5", QueryEngine.BATCH));
-                        Assert.assertEquals(expectedGroupFail, failure(compiler, ctx, groupSql + " LIMIT 12", QueryEngine.BATCH));
+                        Assert.assertEquals(expectedGroup5, printSql(compiler, ctx, groupSql + " LIMIT 5"));
+                        Assert.assertEquals(expectedGroupFail, failure(compiler, ctx, groupSql + " LIMIT 12"));
                     }
                 }
             }
@@ -419,45 +384,49 @@ public class StringAggLimitTest extends AbstractCairoTest {
             final String decSql = "SELECT ts, sum(d) s FROM dec SAMPLE BY 1h";
             final String edgeSql = "SELECT ts, array_agg(v) a FROM arr_edge SAMPLE BY 2h";
 
-            // LEGACY materializes all 4 buckets before LIMIT, so compute the independent 2-bucket results with WHERE.
-            final String firstTwo = " WHERE ts < '2026-01-01T02:00:00.000000Z'";
-            final String expectedSingleArr2 = printSql(compiler, context, "SELECT ts, array_agg(v) a FROM arr" + firstTwo + " SAMPLE BY 1h", QueryEngine.LEGACY);
-            final String expectedSingleArrFail = failure(compiler, context, singleArr + " LIMIT 3", QueryEngine.LEGACY);
-            Assert.assertNotNull(expectedSingleArrFail);
-            Assert.assertTrue(expectedSingleArrFail, expectedSingleArrFail.contains("maxArrayElementCount=10"));
+            final String expectedSingleArr2 = """
+                    ts\ta
+                    2026-01-01T00:00:00.000000Z\t[1.0,2.0,3.0,4.0,5.0,6.0]
+                    2026-01-01T01:00:00.000000Z\t[7.0,8.0,9.0,10.0,11.0,12.0]
+                    """;
+            final String expectedArrLimitFail = "[0] array_agg: array size exceeds configured maximum [maxArrayElementCount=10]";
 
-            // BATCH returns the groups of a bucket in the order of their first rows, of which k = 1 has the first. The workers of
-            // LEGACY return them in any order.
-            final String expectedMultiArr4 = printSql(compiler, context, "SELECT ts, k, array_agg(v) a FROM arr" + firstTwo + " SAMPLE BY 1h ORDER BY ts, k DESC", QueryEngine.LEGACY);
-            final String expectedMultiArrFail = failure(compiler, context, multiArr + " LIMIT 5", QueryEngine.LEGACY);
-            Assert.assertNotNull(expectedMultiArrFail);
-            Assert.assertTrue(expectedMultiArrFail, expectedMultiArrFail.contains("maxArrayElementCount=10"));
+            // BATCH returns the groups of a bucket in the order of their first rows, of which k = 1 has the first.
+            final String expectedMultiArr4 = """
+                    ts\tk\ta
+                    2026-01-01T00:00:00.000000Z\t1\t[1.0,3.0,5.0]
+                    2026-01-01T00:00:00.000000Z\t0\t[2.0,4.0,6.0]
+                    2026-01-01T01:00:00.000000Z\t1\t[7.0,9.0,11.0]
+                    2026-01-01T01:00:00.000000Z\t0\t[8.0,10.0,12.0]
+                    """;
 
-            final String expectedDec2 = printSql(compiler, context, "SELECT ts, sum(d) s FROM dec" + firstTwo + " SAMPLE BY 1h", QueryEngine.LEGACY);
-            final String expectedDecFail = failure(compiler, context, decSql + " LIMIT 3", QueryEngine.LEGACY);
-            Assert.assertNotNull(expectedDecFail);
-            Assert.assertTrue(expectedDecFail, expectedDecFail.contains("sum aggregation failed:"));
+            final String expectedDec2 = """
+                    ts\ts
+                    2026-01-01T00:00:00.000000Z\t1
+                    2026-01-01T01:00:00.000000Z\t1
+                    """;
+            final String expectedDecFail = "[" + decSql.indexOf("sum(") + "] sum aggregation failed: Overflow in addition: result exceeds 256-bit capacity";
 
-            final String expectedEdge1 = printSql(compiler, context, "SELECT ts, array_agg(v) a FROM arr_edge" + firstTwo + " SAMPLE BY 2h", QueryEngine.LEGACY);
-            final String expectedEdgeFail = failure(compiler, context, edgeSql + " LIMIT 2", QueryEngine.LEGACY);
-            Assert.assertNotNull(expectedEdgeFail);
-            Assert.assertTrue(expectedEdgeFail, expectedEdgeFail.contains("maxArrayElementCount=10"));
+            final String expectedEdge1 = """
+                    ts\ta
+                    2026-01-01T00:00:00.000000Z\t[1.0,2.0,3.0,4.0,5.0,6.0]
+                    """;
 
             engine.getBatchTestHooks().setSmallDataShared(true);
             try (SqlExecutionContextImpl alone = singleWorkerContext(engine, context)) {
                 for (SqlExecutionContext ctx : new SqlExecutionContext[]{alone, context}) {
                     for (int i = 0; i < 4; i++) {
-                        Assert.assertEquals(expectedSingleArr2, printSql(compiler, ctx, singleArr + " LIMIT 2", QueryEngine.BATCH));
-                        Assert.assertEquals(expectedSingleArrFail, failure(compiler, ctx, singleArr + " LIMIT 3", QueryEngine.BATCH));
+                        Assert.assertEquals(expectedSingleArr2, printSql(compiler, ctx, singleArr + " LIMIT 2"));
+                        Assert.assertEquals(expectedArrLimitFail, failure(compiler, ctx, singleArr + " LIMIT 3"));
 
-                        Assert.assertEquals(expectedMultiArr4, printSql(compiler, ctx, multiArr + " LIMIT 4", QueryEngine.BATCH));
-                        Assert.assertEquals(expectedMultiArrFail, failure(compiler, ctx, multiArr + " LIMIT 5", QueryEngine.BATCH));
+                        Assert.assertEquals(expectedMultiArr4, printSql(compiler, ctx, multiArr + " LIMIT 4"));
+                        Assert.assertEquals(expectedArrLimitFail, failure(compiler, ctx, multiArr + " LIMIT 5"));
 
-                        Assert.assertEquals(expectedDec2, printSql(compiler, ctx, decSql + " LIMIT 2", QueryEngine.BATCH));
-                        Assert.assertEquals(expectedDecFail, failure(compiler, ctx, decSql + " LIMIT 3", QueryEngine.BATCH));
+                        Assert.assertEquals(expectedDec2, printSql(compiler, ctx, decSql + " LIMIT 2"));
+                        Assert.assertEquals(expectedDecFail, failure(compiler, ctx, decSql + " LIMIT 3"));
 
-                        Assert.assertEquals(expectedEdge1, printSql(compiler, ctx, edgeSql + " LIMIT 1", QueryEngine.BATCH));
-                        Assert.assertEquals(expectedEdgeFail, failure(compiler, ctx, edgeSql + " LIMIT 2", QueryEngine.BATCH));
+                        Assert.assertEquals(expectedEdge1, printSql(compiler, ctx, edgeSql + " LIMIT 1"));
+                        Assert.assertEquals(expectedArrLimitFail, failure(compiler, ctx, edgeSql + " LIMIT 2"));
                     }
                 }
             } finally {
@@ -507,23 +476,16 @@ public class StringAggLimitTest extends AbstractCairoTest {
                     + " WHERE (1::DECIMAL(18, 0) / CASE WHEN x = 2_510 THEN 0::DECIMAL(18, 0) ELSE 1::DECIMAL(18, 0) END) > 0"
                     + " SAMPLE BY 2h";
 
-            final String expectedBucket0 = printSql(
-                    compiler,
-                    context,
-                    "SELECT ts, sum(x) sx FROM morsel_up_diff WHERE ts < '2026-01-01T02:00:00.000000Z' SAMPLE BY 2h",
-                    QueryEngine.LEGACY
-            );
-            final String expectedFail = failure(compiler, context, diffSql + " LIMIT 2", QueryEngine.LEGACY);
-            Assert.assertNotNull(expectedFail);
-            Assert.assertTrue(expectedFail, expectedFail.contains("Division by zero"));
+            final String expectedBucket0 = "ts\tsx\n2026-01-01T00:00:00.000000Z\t55\n";
+            final String expectedFail = divisionByZeroError(diffSql);
 
             engine.getBatchTestHooks().setSmallDataShared(true);
             try (SqlExecutionContextImpl alone = singleWorkerContext(engine, context)) {
                 for (SqlExecutionContext ctx : new SqlExecutionContext[]{alone, context}) {
                     for (int i = 0; i < 6; i++) {
-                        Assert.assertEquals(expectedBucket0, printSql(compiler, ctx, diffSql + " LIMIT 1", QueryEngine.BATCH));
-                        Assert.assertEquals(expectedFail, failure(compiler, ctx, diffSql + " LIMIT 2", QueryEngine.BATCH));
-                        Assert.assertEquals(expectedFail, failure(compiler, ctx, sameSql + " LIMIT 1", QueryEngine.BATCH));
+                        Assert.assertEquals(expectedBucket0, printSql(compiler, ctx, diffSql + " LIMIT 1"));
+                        Assert.assertEquals(expectedFail, failure(compiler, ctx, diffSql + " LIMIT 2"));
+                        Assert.assertEquals(expectedFail, failure(compiler, ctx, sameSql + " LIMIT 1"));
                     }
                 }
             } finally {
@@ -562,29 +524,22 @@ public class StringAggLimitTest extends AbstractCairoTest {
                         FROM long_sequence(20)
                     ) TIMESTAMP(ts) PARTITION BY HOUR""", context);
 
-            final String expectedBucket0 = printSql(
-                    compiler,
-                    context,
-                    "SELECT ts, sum(1::DECIMAL(18, 0)) s FROM morsel_cell_diff WHERE ts < '2026-01-01T02:00:00.000000Z' SAMPLE BY 2h",
-                    QueryEngine.LEGACY
-            );
+            final String expectedBucket0 = "ts\ts\n2026-01-01T00:00:00.000000Z\t10\n";
             // x = 12 is row 1 of morsel 1 (row > 0); x = 11 is row 0 of morsel 1 (bucket key valid, value fails).
             for (int failX : new int[]{12, 11}) {
                 final String diffSql = "SELECT ts, sum(1::DECIMAL(18, 0) / CASE WHEN x = " + failX
                         + " THEN 0::DECIMAL(18, 0) ELSE 1::DECIMAL(18, 0) END) s FROM morsel_cell_diff SAMPLE BY 2h";
                 final String sameSql = "SELECT ts, sum(1::DECIMAL(18, 0) / CASE WHEN x = " + failX
                         + " THEN 0::DECIMAL(18, 0) ELSE 1::DECIMAL(18, 0) END) s FROM morsel_cell_same SAMPLE BY 2h";
-                final String expectedFail = failure(compiler, context, diffSql + " LIMIT 2", QueryEngine.LEGACY);
-                Assert.assertNotNull(expectedFail);
-                Assert.assertTrue(expectedFail, expectedFail.contains("Division by zero"));
+                final String expectedFail = divisionByZeroError(diffSql);
 
                 engine.getBatchTestHooks().setSmallDataShared(true);
                 try (SqlExecutionContextImpl alone = singleWorkerContext(engine, context)) {
                     for (SqlExecutionContext ctx : new SqlExecutionContext[]{alone, context}) {
                         for (int i = 0; i < 6; i++) {
-                            Assert.assertEquals("failX=" + failX, expectedBucket0, printSql(compiler, ctx, diffSql + " LIMIT 1", QueryEngine.BATCH));
-                            Assert.assertEquals("failX=" + failX, expectedFail, failure(compiler, ctx, diffSql + " LIMIT 2", QueryEngine.BATCH));
-                            Assert.assertEquals("failX=" + failX, expectedFail, failure(compiler, ctx, sameSql + " LIMIT 1", QueryEngine.BATCH));
+                            Assert.assertEquals("failX=" + failX, expectedBucket0, printSql(compiler, ctx, diffSql + " LIMIT 1"));
+                            Assert.assertEquals("failX=" + failX, expectedFail, failure(compiler, ctx, diffSql + " LIMIT 2"));
+                            Assert.assertEquals("failX=" + failX, expectedFail, failure(compiler, ctx, sameSql + " LIMIT 1"));
                         }
                     }
                 } finally {
@@ -631,50 +586,43 @@ public class StringAggLimitTest extends AbstractCairoTest {
                 final String strSql = "SELECT m.ts, string_agg(CASE WHEN r.x = 11 THEN (1::DECIMAL(18, 0) / r.d)::STRING ELSE r.s END, ',') a"
                         + " FROM wj_left m WINDOW JOIN wj_right r"
                         + " RANGE BETWEEN 0 SECONDS PRECEDING AND 20 SECONDS FOLLOWING";
-                final String expectedStr3 = printSql(
-                        compiler,
-                        context,
-                        "SELECT m.ts, string_agg(r.s, ',') a FROM (SELECT * FROM wj_left WHERE x <= 3) m WINDOW JOIN wj_right r"
-                                + " RANGE BETWEEN 0 SECONDS PRECEDING AND 20 SECONDS FOLLOWING",
-                        QueryEngine.LEGACY
-                );
-                final String expectedStrFail = failure(compiler, context, strSql + " LIMIT 4", QueryEngine.LEGACY);
-                Assert.assertNotNull(expectedStrFail);
-                Assert.assertTrue(expectedStrFail, expectedStrFail.endsWith("string_agg() result exceeds max size of 64 bytes"));
+                final String expectedStr3 = """
+                        ts\ta
+                        1970-01-01T00:00:00.000000Z\tab,cd
+                        1970-01-01T00:01:40.000000Z\tab,cd
+                        1970-01-01T00:03:20.000000Z\tab,cd
+                        """;
+                final String expectedStrFail = stringAggLimitError(strSql, "string_agg(CASE", 64);
 
-                // Also test right-side subquery form in BATCH (LEGACY rejects subqueries on the right side of WINDOW JOIN).
+                // Also test right-side subquery form in BATCH.
                 final String strSubSql = "SELECT m.ts, string_agg(r.txt, ',') a FROM wj_left m WINDOW JOIN ("
                         + "SELECT ts, CASE WHEN x = 11 THEN (1::DECIMAL(18, 0) / d)::STRING ELSE s END txt FROM wj_right"
                         + ") r RANGE BETWEEN 0 SECONDS PRECEDING AND 20 SECONDS FOLLOWING";
-                final String expectedStrSubFail = "[" + (strSubSql.indexOf("string_agg(r.txt") + "string_agg(".length())
-                        + "] string_agg() result exceeds max size of 64 bytes";
+                final String expectedStrSubFail = stringAggLimitError(strSubSql, "string_agg(r.txt", 64);
 
                 // ArrayAgg(max = 2): rows 0..2 have 2 elements each; row 3 has 4 valid rows before row 11's CellError.
                 final String arrSql = "SELECT m.ts, array_agg(CASE WHEN r.x = 11 THEN (1::DECIMAL(18, 0) / r.d)::DOUBLE ELSE r.x::DOUBLE END) a"
                         + " FROM wj_left m WINDOW JOIN wj_right r"
                         + " RANGE BETWEEN 0 SECONDS PRECEDING AND 20 SECONDS FOLLOWING";
-                final String expectedArr3 = printSql(
-                        compiler,
-                        context,
-                        "SELECT m.ts, array_agg(r.x::DOUBLE) a FROM (SELECT * FROM wj_left WHERE x <= 3) m WINDOW JOIN wj_right r"
-                                + " RANGE BETWEEN 0 SECONDS PRECEDING AND 20 SECONDS FOLLOWING",
-                        QueryEngine.LEGACY
-                );
-                final String expectedArrFail = failure(compiler, context, arrSql + " LIMIT 4", QueryEngine.LEGACY);
-                Assert.assertNotNull(expectedArrFail);
-                Assert.assertTrue(expectedArrFail, expectedArrFail.contains("maxArrayElementCount=2"));
+                final String expectedArr3 = """
+                        ts\ta
+                        1970-01-01T00:00:00.000000Z\t[1.0,2.0]
+                        1970-01-01T00:01:40.000000Z\t[3.0,4.0]
+                        1970-01-01T00:03:20.000000Z\t[5.0,6.0]
+                        """;
+                final String expectedArrFail = "[0] array_agg: array size exceeds configured maximum [maxArrayElementCount=2]";
 
                 try (SqlExecutionContextImpl alone = singleWorkerContext(engine, context)) {
                     for (SqlExecutionContext ctx : new SqlExecutionContext[]{alone, context}) {
                         for (int i = 0; i < 4; i++) {
-                            Assert.assertEquals(expectedStr3, printSql(compiler, ctx, strSql + " LIMIT 3", QueryEngine.BATCH));
-                            Assert.assertEquals(expectedStrFail, failure(compiler, ctx, strSql + " LIMIT 4", QueryEngine.BATCH));
+                            Assert.assertEquals(expectedStr3, printSql(compiler, ctx, strSql + " LIMIT 3"));
+                            Assert.assertEquals(expectedStrFail, failure(compiler, ctx, strSql + " LIMIT 4"));
 
-                            Assert.assertEquals(expectedStr3, printSql(compiler, ctx, strSubSql + " LIMIT 3", QueryEngine.BATCH));
-                            Assert.assertEquals(expectedStrSubFail, failure(compiler, ctx, strSubSql + " LIMIT 4", QueryEngine.BATCH));
+                            Assert.assertEquals(expectedStr3, printSql(compiler, ctx, strSubSql + " LIMIT 3"));
+                            Assert.assertEquals(expectedStrSubFail, failure(compiler, ctx, strSubSql + " LIMIT 4"));
 
-                            Assert.assertEquals(expectedArr3, printSql(compiler, ctx, arrSql + " LIMIT 3", QueryEngine.BATCH));
-                            Assert.assertEquals(expectedArrFail, failure(compiler, ctx, arrSql + " LIMIT 4", QueryEngine.BATCH));
+                            Assert.assertEquals(expectedArr3, printSql(compiler, ctx, arrSql + " LIMIT 3"));
+                            Assert.assertEquals(expectedArrFail, failure(compiler, ctx, arrSql + " LIMIT 4"));
                         }
                     }
                 }
@@ -713,14 +661,17 @@ public class StringAggLimitTest extends AbstractCairoTest {
                 final String vchSql = "SELECT string_agg(v, '" + delim + "') a FROM edges";
                 setProperty(PropertyKey.CAIRO_SQL_STR_FUNCTION_BUFFER_MAX_SIZE, 32);
                 try {
-                    final String expectedFitStr = printSql(compiler, context, fitStrSql, QueryEngine.LEGACY);
-                    final String expectedVch = printSql(compiler, context, vchSql, QueryEngine.LEGACY);
-                    Assert.assertEquals(expectedFitStr, printSql(compiler, context, fitStrSql, QueryEngine.BATCH));
-                    Assert.assertEquals(expectedVch, printSql(compiler, context, vchSql, QueryEngine.BATCH));
+                    final String expectedFitStr = "a\néééé" + delim + delim + "日本語日本" + delim + "😀😀\n";
+                    // string_agg(VARCHAR, CHAR) takes the low byte of the CHAR delimiter (matching StringAggVarcharGroupByFunction.putAscii):
+                    // for non-ASCII '日' (low byte 0xE5), UTF-8 decoding stops at the first invalid delimiter byte after "éééé".
+                    final String expectedVch = ",".equals(delim)
+                            ? "a\néééé,,日本語日本,😀😀,a\n"
+                            : "a\néééé\n";
+                    Assert.assertEquals(expectedFitStr, printSql(compiler, context, fitStrSql));
+                    Assert.assertEquals(expectedVch, printSql(compiler, context, vchSql));
 
-                    final String expectedFail = failure(compiler, context, failStrSql, QueryEngine.LEGACY);
-                    Assert.assertEquals("[18] string_agg() result exceeds max size of 32 bytes", expectedFail);
-                    Assert.assertEquals(expectedFail, failure(compiler, context, failStrSql, QueryEngine.BATCH));
+                    final String expectedFail = "[18] string_agg() result exceeds max size of 32 bytes";
+                    Assert.assertEquals(expectedFail, failure(compiler, context, failStrSql));
                 } finally {
                     setProperty(PropertyKey.CAIRO_SQL_STR_FUNCTION_BUFFER_MAX_SIZE, LIMIT);
                 }
@@ -735,13 +686,8 @@ public class StringAggLimitTest extends AbstractCairoTest {
             try {
                 final String fitSql = "SELECT string_agg(s, ',') a FROM empties WHERE x <= 9";
                 final String failSql = "SELECT string_agg(s, ',') a FROM empties";
-                Assert.assertEquals(
-                        printSql(compiler, context, fitSql, QueryEngine.LEGACY),
-                        printSql(compiler, context, fitSql, QueryEngine.BATCH)
-                );
-                final String expectedDelimFail = failure(compiler, context, failSql, QueryEngine.LEGACY);
-                Assert.assertEquals("[18] string_agg() result exceeds max size of 16 bytes", expectedDelimFail);
-                Assert.assertEquals(expectedDelimFail, failure(compiler, context, failSql, QueryEngine.BATCH));
+                Assert.assertEquals("a\n,,,,,,,,\n", printSql(compiler, context, fitSql));
+                Assert.assertEquals("[18] string_agg() result exceeds max size of 16 bytes", failure(compiler, context, failSql));
             } finally {
                 setProperty(PropertyKey.CAIRO_SQL_STR_FUNCTION_BUFFER_MAX_SIZE, LIMIT);
             }
@@ -799,15 +745,8 @@ public class StringAggLimitTest extends AbstractCairoTest {
             // 1. DriverPipeline path: WindowStream buffering rows 1..6,500 behind a failing WHERE filter.
             final String driverDrainSql = "SELECT row_number() OVER () rn, x FROM wd_nonrow"
                     + " WHERE (1::DECIMAL(18, 0) / CASE WHEN x > 6_500 THEN 0::DECIMAL(18, 0) ELSE 1::DECIMAL(18, 0) END) > 0";
-            final String expectedDriver6500 = printSql(
-                    compiler,
-                    context,
-                    "SELECT row_number() OVER () rn, x FROM wd_nonrow WHERE x <= 6_500",
-                    QueryEngine.LEGACY
-            );
-            final String expectedDriverFail = failure(compiler, context, driverDrainSql + " LIMIT 6501", QueryEngine.LEGACY);
-            Assert.assertNotNull(expectedDriverFail);
-            Assert.assertTrue(expectedDriverFail, expectedDriverFail.contains("Division by zero"));
+            final String expectedDriver6500 = expectedRowNumbers(6_500);
+            final String expectedDriverFail = divisionByZeroError(driverDrainSql);
 
             // 2. Serial BatchPipeline path: inner LIMIT 10_000 forces outer Filter -> StreamGroupBy into serial
             // BatchPipeline, exercising BatchPipeline.failStage while drainingStage >= 0. Rows 1..6,500 produce
@@ -815,15 +754,14 @@ public class StringAggLimitTest extends AbstractCairoTest {
             final String serialDrainSql = "SELECT ts, sum(x) s FROM (SELECT ts, x FROM wd_nonrow LIMIT 10_000)"
                     + " WHERE (1::DECIMAL(18, 0) / CASE WHEN x > 6_500 THEN 0::DECIMAL(18, 0) ELSE 1::DECIMAL(18, 0) END) > 0"
                     + " SAMPLE BY 1s";
-            final String expectedSerial6499 = printSql(
-                    compiler,
-                    context,
-                    "SELECT ts, sum(x) s FROM wd_nonrow WHERE x <= 6_499 SAMPLE BY 1s",
-                    QueryEngine.LEGACY
-            );
-            final String expectedSerialFail = failure(compiler, context, serialDrainSql + " LIMIT 6500", QueryEngine.LEGACY);
-            Assert.assertNotNull(expectedSerialFail);
-            Assert.assertTrue(expectedSerialFail, expectedSerialFail.contains("Division by zero"));
+            final StringSink serial6499Sink = new StringSink();
+            serial6499Sink.put("ts\ts\n");
+            for (int x = 1; x <= 6_499; x++) {
+                MicrosTimestampDriver.INSTANCE.append(serial6499Sink, (x - 1) * 1_000_000L);
+                serial6499Sink.put('\t').put(x).put('\n');
+            }
+            final String expectedSerial6499 = serial6499Sink.toString();
+            final String expectedSerialFail = divisionByZeroError(serialDrainSql);
 
             try (SqlExecutionContextImpl alone = singleWorkerContext(engine, context)) {
                 for (SqlExecutionContext ctx : new SqlExecutionContext[]{alone, context}) {
@@ -975,22 +913,24 @@ public class StringAggLimitTest extends AbstractCairoTest {
                 final String sortedWindowSql = "SELECT row_number() OVER () rn, ts, s FROM (SELECT ts, s FROM small_u WHERE x <= 40 ORDER BY ts)";
 
                 // Verify SortedInput (Sort) actually sits ahead of StreamGroupBy and WindowStream.
-                final String groupExplain = printSql(compiler, context, "EXPLAIN " + sortedGroupSql + " LIMIT 2", QueryEngine.BATCH);
+                final String groupExplain = printSql(compiler, context, "EXPLAIN " + sortedGroupSql + " LIMIT 2");
                 Assert.assertTrue(groupExplain, groupExplain.contains("Sort"));
-                final String windowExplain = printSql(compiler, context, "EXPLAIN " + sortedWindowSql, QueryEngine.BATCH);
+                final String windowExplain = printSql(compiler, context, "EXPLAIN " + sortedWindowSql);
                 Assert.assertTrue(windowExplain, windowExplain.contains("Sort"));
 
-                final String expected2 = printSql(
-                        compiler,
-                        context,
-                        "SELECT ts, string_agg(s, ',') a FROM (SELECT ts, s FROM small_u WHERE x <= 40 AND ts < '2026-01-01T02:00:00.000000Z' ORDER BY ts) TIMESTAMP(ts) SAMPLE BY 1h",
-                        QueryEngine.LEGACY
-                );
-                final String expectedWindow = printSql(compiler, context, sortedWindowSql, QueryEngine.LEGACY);
-
-                final String expectedFail = failure(compiler, context, sortedGroupSql, QueryEngine.LEGACY);
-                Assert.assertNotNull(expectedFail);
-                Assert.assertTrue(expectedFail, expectedFail.endsWith("string_agg() result exceeds max size of 512 bytes"));
+                final String ten = "abcdefghij" + ",abcdefghij".repeat(9);
+                final String expected2 = "ts\ta\n"
+                        + "2026-01-01T00:00:00.000000Z\t" + ten + "\n"
+                        + "2026-01-01T01:00:00.000000Z\t" + ten + "\n";
+                final StringSink windowSink = new StringSink();
+                windowSink.put("rn\tts\ts\n");
+                for (int rn = 1; rn <= 40; rn++) {
+                    final int h = (rn - 1) / 10;
+                    final int sec = (rn - 1) % 10;
+                    windowSink.put(rn).put("\t2026-01-01T0").put(h).put(":00:0").put(sec).put(".000000Z\tabcdefghij\n");
+                }
+                final String expectedWindow = windowSink.toString();
+                final String expectedFail = stringAggLimitError(sortedGroupSql, "string_agg(s", 512);
 
                 final QueryEngine previousEngine = context.getQueryEngine();
                 context.setQueryEngine(QueryEngine.BATCH);
@@ -1004,7 +944,7 @@ public class StringAggLimitTest extends AbstractCairoTest {
                     context.setQueryEngine(previousEngine);
                 }
 
-                final String analyzed = printSql(compiler, context, "EXPLAIN ANALYZE " + sortedGroupSql + " LIMIT 2", QueryEngine.BATCH);
+                final String analyzed = printSql(compiler, context, "EXPLAIN ANALYZE " + sortedGroupSql + " LIMIT 2");
                 Assert.assertFalse(analyzed, analyzed.contains("computed partitions side by side"));
                 Assert.assertFalse(analyzed, analyzed.contains("computed one part of its input at a time"));
 
@@ -1018,7 +958,7 @@ public class StringAggLimitTest extends AbstractCairoTest {
                 } finally {
                     context.setQueryEngine(previousEngine2);
                 }
-                final String analyzedWin = printSql(compiler, context, "EXPLAIN ANALYZE " + sortedWindowSql, QueryEngine.BATCH);
+                final String analyzedWin = printSql(compiler, context, "EXPLAIN ANALYZE " + sortedWindowSql);
                 Assert.assertFalse(analyzedWin, analyzedWin.contains("computed partitions side by side"));
                 Assert.assertFalse(analyzedWin, analyzedWin.contains("computed one part of its input at a time"));
             } finally {
@@ -1049,54 +989,84 @@ public class StringAggLimitTest extends AbstractCairoTest {
             // 2. Two string_agg calls in StreamGroupBy: same row overflow (leftmost wins) vs different row overflow.
             final String streamSame = "SELECT ts, string_agg(s, ',') a, string_agg(s, ';') b FROM t SAMPLE BY 1h";
             final String streamDiff = "SELECT ts, string_agg(s, ',') a, string_agg(w, ';') b FROM t SAMPLE BY 1h";
-            final String expectedStreamSameFail = failure(
-                    compiler,
-                    context,
-                    "SELECT ts, string_agg(s, ',') a, string_agg(s, ';') b FROM t WHERE ts < '1970-01-03T01:00:00.000000Z' SAMPLE BY 1h",
-                    QueryEngine.LEGACY
-            );
-            final String expectedStreamDiffFail = failure(
-                    compiler,
-                    context,
-                    "SELECT ts, string_agg(s, ',') a, string_agg(w, ';') b FROM t WHERE ts < '1970-01-02T07:00:00.000000Z' SAMPLE BY 1h",
-                    QueryEngine.LEGACY
-            );
-            Assert.assertEquals("[" + (streamSame.indexOf("string_agg(s, ',')") + "string_agg(".length()) + "] string_agg() result exceeds max size of 1048576 bytes", expectedStreamSameFail);
-            Assert.assertEquals("[" + (streamDiff.indexOf("string_agg(w, ';')") + "string_agg(".length()) + "] string_agg() result exceeds max size of 1048576 bytes", expectedStreamDiffFail);
+            final String expectedStreamSameFail = stringAggLimitError(streamSame, "string_agg(s, ',')", LIMIT);
+            final String expectedStreamDiffFail = stringAggLimitError(streamDiff, "string_agg(w, ';')", LIMIT);
 
             // 3. Two string_agg calls in WINDOW JOIN: same row overflow (leftmost wins) vs different row overflow.
             final String wjSame = "SELECT m.ts, string_agg(t.s, ',') a, string_agg(t.s, ';') b FROM t m WINDOW JOIN t"
                     + " RANGE BETWEEN 100 seconds PRECEDING AND 100 seconds FOLLOWING";
             final String wjDiff = "SELECT m.ts, string_agg(t.s, ',') a, string_agg(t.w, ';') b FROM t m WINDOW JOIN t"
                     + " RANGE BETWEEN 100 seconds PRECEDING AND 100 seconds FOLLOWING";
-            final String expectedWjSameFail = failure(compiler, context, wjSame + " LIMIT 900", QueryEngine.LEGACY);
-            final String expectedWjDiffFail = failure(compiler, context, wjDiff + " LIMIT 900", QueryEngine.LEGACY);
-            Assert.assertEquals("[" + (wjSame.indexOf("string_agg(t.s, ',')") + "string_agg(".length()) + "] string_agg() result exceeds max size of 1048576 bytes", expectedWjSameFail);
-            Assert.assertEquals("[" + (wjDiff.indexOf("string_agg(t.w, ';')") + "string_agg(".length()) + "] string_agg() result exceeds max size of 1048576 bytes", expectedWjDiffFail);
+            final String expectedWjSameFail = stringAggLimitError(wjSame, "string_agg(t.s, ',')", LIMIT);
+            final String expectedWjDiffFail = stringAggLimitError(wjDiff, "string_agg(t.w, ';')", LIMIT);
 
             try (SqlExecutionContextImpl alone = singleWorkerContext(engine, context)) {
                 for (SqlExecutionContext ctx : new SqlExecutionContext[]{alone, context}) {
                     ctx.getBindVariableService().setLong(0, fitting2);
-                    Assert.assertNull(failure(compiler, ctx, secondOverflows, QueryEngine.BATCH));
-                    Assert.assertNull(failure(compiler, ctx, firstOverflows, QueryEngine.BATCH));
+                    Assert.assertNull(failure(compiler, ctx, secondOverflows));
+                    Assert.assertNull(failure(compiler, ctx, firstOverflows));
 
                     ctx.getBindVariableService().setLong(0, fitting2 + 1);
                     Assert.assertEquals(
                             "[" + posSecond + "] string_agg() result exceeds max size of 1048576 bytes",
-                            failure(compiler, ctx, secondOverflows, QueryEngine.BATCH)
+                            failure(compiler, ctx, secondOverflows)
                     );
                     Assert.assertEquals(
                             "[" + posFirst + "] string_agg() result exceeds max size of 1048576 bytes",
-                            failure(compiler, ctx, firstOverflows, QueryEngine.BATCH)
+                            failure(compiler, ctx, firstOverflows)
                     );
 
-                    Assert.assertEquals(expectedStreamSameFail, failure(compiler, ctx, streamSame + " LIMIT 49", QueryEngine.BATCH));
-                    Assert.assertEquals(expectedStreamDiffFail, failure(compiler, ctx, streamDiff + " LIMIT 31", QueryEngine.BATCH));
-                    Assert.assertEquals(expectedWjSameFail, failure(compiler, ctx, wjSame + " LIMIT 900", QueryEngine.BATCH));
-                    Assert.assertEquals(expectedWjDiffFail, failure(compiler, ctx, wjDiff + " LIMIT 900", QueryEngine.BATCH));
+                    Assert.assertEquals(expectedStreamSameFail, failure(compiler, ctx, streamSame + " LIMIT 49"));
+                    Assert.assertEquals(expectedStreamDiffFail, failure(compiler, ctx, streamDiff + " LIMIT 31"));
+                    Assert.assertEquals(expectedWjSameFail, failure(compiler, ctx, wjSame + " LIMIT 900"));
+                    Assert.assertEquals(expectedWjDiffFail, failure(compiler, ctx, wjDiff + " LIMIT 900"));
                 }
             }
         });
+    }
+
+    private static String divisionByZeroError(String sql) {
+        return "[" + (sql.indexOf(" / ") + 1) + "] '/' operation failed: Division by zero";
+    }
+
+    private static String expectedHourlyAbAgg(int hours) {
+        final String hourAgg = "ab" + ",ab".repeat(3_599);
+        final StringSink sink = new StringSink();
+        sink.put("ts\ta\n");
+        for (int h = 0; h < hours; h++) {
+            MicrosTimestampDriver.INSTANCE.append(sink, h * 3_600_000_000L);
+            sink.put('\t').put(hourAgg).put('\n');
+        }
+        return sink.toString();
+    }
+
+    private static String expectedRowNumbers(int rows) {
+        final StringSink sink = new StringSink();
+        sink.put("rn\tx\n");
+        for (int x = 1; x <= rows; x++) {
+            sink.put(x).put('\t').put(x).put('\n');
+        }
+        return sink.toString();
+    }
+
+    private static String expectedWindowJoinAb(int rows, boolean withDecimalSum) {
+        final StringSink sink = new StringSink();
+        sink.put(withDecimalSum ? "ts\ta\tsd\n" : "ts\ta\n");
+        for (int i = 0; i < rows; i++) {
+            MicrosTimestampDriver.INSTANCE.append(sink, i * 1_000_000L);
+            sink.put("\tab").put(",ab".repeat(i + 100));
+            if (withDecimalSum) {
+                sink.put('\t').put(i + 101);
+            }
+            sink.put('\n');
+        }
+        return sink.toString();
+    }
+
+    private static String stringAggLimitError(String sql, String callPrefix, int maxBytes) {
+        final int pos = sql.indexOf(callPrefix);
+        Assert.assertTrue("missing " + callPrefix + " in " + sql, pos >= 0);
+        return "[" + (pos + "string_agg(".length()) + "] string_agg() result exceeds max size of " + maxBytes + " bytes";
     }
 
     private static String printFactory(RecordCursorFactory factory, SqlExecutionContext context) throws SqlException {
@@ -1112,10 +1082,10 @@ public class StringAggLimitTest extends AbstractCairoTest {
         return sink.toString();
     }
 
-    private static String printSql(SqlCompiler compiler, SqlExecutionContext context, String sql, QueryEngine engine) throws SqlException {
+    private static String printSql(SqlCompiler compiler, SqlExecutionContext context, String sql) throws SqlException {
         final StringSink sink = new StringSink();
         final QueryEngine previousEngine = context.getQueryEngine();
-        context.setQueryEngine(engine);
+        context.setQueryEngine(QueryEngine.BATCH);
         try {
             TestUtils.printSql(compiler, context, sql, sink);
             return sink.toString();
@@ -1130,9 +1100,9 @@ public class StringAggLimitTest extends AbstractCairoTest {
         return alone;
     }
 
-    private static @Nullable String failure(SqlCompiler compiler, SqlExecutionContext context, String sql, QueryEngine engine) throws SqlException {
+    private static @Nullable String failure(SqlCompiler compiler, SqlExecutionContext context, String sql) throws SqlException {
         final QueryEngine previousEngine = context.getQueryEngine();
-        context.setQueryEngine(engine);
+        context.setQueryEngine(QueryEngine.BATCH);
         try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
             return failure(factory, context);
         } finally {
@@ -1151,28 +1121,6 @@ public class StringAggLimitTest extends AbstractCairoTest {
             return null;
         } catch (CairoException e) {
             return "[" + e.getPosition() + "] " + e.getFlyweightMessage();
-        }
-    }
-
-    /**
-     * The most rows whose texts fit the limit in LEGACY.
-     */
-    private static int fittingRows(SqlCompiler compiler, SqlExecutionContext context, String sql) throws SqlException {
-        context.setQueryEngine(QueryEngine.LEGACY);
-        try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
-            int low = 0;
-            int high = ROWS;
-            while (high - low > 1) {
-                final int rows = (low + high) / 2;
-                context.getBindVariableService().setLong(0, rows);
-                if (failure(factory, context) == null) {
-                    low = rows;
-                } else {
-                    high = rows;
-                }
-            }
-            Assert.assertTrue(sql, high < ROWS);
-            return low;
         }
     }
 

@@ -29,6 +29,7 @@ import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.MicrosTimestampDriver;
 import io.questdb.cairo.PartitionBy;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
@@ -62,8 +63,8 @@ import java.util.function.Predicate;
 import static org.junit.Assert.*;
 
 /**
- * Reads of the columns that a posting index covers, which take their values from the index. The rows come from legacy over
- * a copy of the table without an index.
+ * Reads of the columns that a posting index covers, which take their values from the index. The rows are checked against
+ * a full scan over a copy of the table without an index plus independent expected aggregates.
  */
 public class CoveredReadTest extends AbstractCairoTest {
     private static final String[] COLUMNS = {
@@ -187,31 +188,31 @@ public class CoveredReadTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testParallelReadMatchesLegacy() throws Exception {
+    public void testParallelRead() throws Exception {
         final TestWorkerPool pool = new TestWorkerPool("covered-read", 4, Metrics.DISABLED, WorkerPoolMode.FIBER_HOST);
-        assertMemoryLeak(() -> TestUtils.execute(pool, (engine, compiler, context) -> assertMatchesLegacy(engine, compiler, context), configuration, LOG));
+        assertMemoryLeak(() -> TestUtils.execute(pool, (engine, compiler, context) -> assertMatchesPlain(engine, compiler, context), configuration, LOG));
     }
 
     @Test
-    public void testReadOfAChangedTableMatchesLegacy() throws Exception {
+    public void testReadOfAChangedTable() throws Exception {
         assertMemoryLeak(() -> {
             try (SqlCompiler compiler = engine.getSqlCompiler()) {
-                assertChangedTableMatchesLegacy(engine, compiler, sqlExecutionContext);
+                assertChangedTableMatchesPlain(engine, compiler, sqlExecutionContext);
             }
         });
     }
 
     @Test
-    public void testReadOfAChangedTableWithSeveralDriversMatchesLegacy() throws Exception {
+    public void testReadOfAChangedTableWithSeveralDrivers() throws Exception {
         final TestWorkerPool pool = new TestWorkerPool("covered-read", 4, Metrics.DISABLED, WorkerPoolMode.FIBER_HOST);
-        assertMemoryLeak(() -> TestUtils.execute(pool, (engine, compiler, context) -> assertChangedTableMatchesLegacy(engine, compiler, context), configuration, LOG));
+        assertMemoryLeak(() -> TestUtils.execute(pool, (engine, compiler, context) -> assertChangedTableMatchesPlain(engine, compiler, context), configuration, LOG));
     }
 
     @Test
-    public void testSerialReadMatchesLegacy() throws Exception {
+    public void testSerialRead() throws Exception {
         assertMemoryLeak(() -> {
             try (SqlCompiler compiler = engine.getSqlCompiler()) {
-                assertMatchesLegacy(engine, compiler, sqlExecutionContext);
+                assertMatchesPlain(engine, compiler, sqlExecutionContext);
             }
         });
     }
@@ -266,22 +267,22 @@ public class CoveredReadTest extends AbstractCairoTest {
             createDamagedTable();
             final String where = " FROM t WHERE k = 'k1' AND ts IN '1970-01-02'";
             try (Path file = new Path(); SqlCompiler compiler = engine.getSqlCompiler()) {
-                assertRowsMatchLegacy("SELECT price, i, s" + where, compiler, sqlExecutionContext);
+                assertRowsMatchPlain("SELECT price, i, s" + where, compiler, sqlExecutionContext);
                 coveringFile(file, 1, 0);
                 for (String table : new String[]{"plain", "t"}) {
                     execute("INSERT INTO " + table + " SELECT k, price, i, bin, url, a, s, dateadd('h', 3, ts) FROM plain WHERE ts IN '1970-01-02T00'");
                 }
                 final long size = PostingIndexUtils.PC_HEADER_SIZE + 16;
                 writeFile(file, fd -> assertTrue(engine.getConfiguration().getFilesFacade().truncate(fd, size)));
+                final String expectedCountMax = "c\tt\n160\t1970-01-02T03:00:00.000157Z\n";
                 for (int i = 0; i < 2; i++) {
-                    // of either engine, and of the reader that has met the short file before
-                    assertRowsMatchLegacy("SELECT count(*) c, max(ts) t" + where, compiler, sqlExecutionContext);
-                    assertRowsMatchLegacy("SELECT /*+ no_covering */ price" + where, compiler, sqlExecutionContext);
-                    for (QueryEngine queryEngine : new QueryEngine[]{QueryEngine.BATCH, QueryEngine.LEGACY}) {
-                        assertCorrupt("SELECT price" + where, "covering file length=" + size, compiler, queryEngine);
-                        assertCorrupt("SELECT i, price" + where, "covering file length=" + size, compiler, queryEngine);
-                    }
-                    assertRowsMatchLegacy("SELECT i, s" + where, compiler, sqlExecutionContext);
+                    // Repeated reads over the reader that has met the short file before.
+                    assertBatchSql("SELECT count(*) c, max(ts) t" + where, expectedCountMax, compiler, sqlExecutionContext);
+                    assertRowsMatchPlain("SELECT count(*) c, max(ts) t" + where, compiler, sqlExecutionContext);
+                    assertRowsMatchPlain("SELECT /*+ no_covering */ price" + where, compiler, sqlExecutionContext);
+                    assertCorrupt("SELECT price" + where, "covering file length=" + size, compiler);
+                    assertCorrupt("SELECT i, price" + where, "covering file length=" + size, compiler);
+                    assertRowsMatchPlain("SELECT i, s" + where, compiler, sqlExecutionContext);
                 }
             }
         });
@@ -306,7 +307,7 @@ public class CoveredReadTest extends AbstractCairoTest {
      * that came out of order, covered columns that its first rows lack, that it dropped and has again, and partitions in
      * Parquet.
      */
-    private static void assertChangedTableMatchesLegacy(CairoEngine engine, SqlCompiler compiler, SqlExecutionContext context) throws SqlException {
+    private static void assertChangedTableMatchesPlain(CairoEngine engine, SqlCompiler compiler, SqlExecutionContext context) throws SqlException {
         final String names = createTables(CHANGED_COLUMNS::contains, engine, context);
         // the third day has a part of the index for each commit, and the fourth follows it
         for (int i = 0; i < 3; i++) {
@@ -349,9 +350,20 @@ public class CoveredReadTest extends AbstractCairoTest {
         assertReads(names + ", text, later", compiler, context);
     }
 
-    private static void assertCorrupt(String sql, String message, SqlCompiler compiler, QueryEngine queryEngine) throws SqlException {
+    private static void assertBatchSql(String sql, CharSequence expected, SqlCompiler compiler, SqlExecutionContext context) throws SqlException {
+        final QueryEngine previousEngine = context.getQueryEngine();
+        context.setQueryEngine(QueryEngine.BATCH);
+        try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory();
+             RecordCursor cursor = factory.getCursor(context)) {
+            TestUtils.assertCursor(expected, cursor, factory.getMetadata(), true, new StringSink());
+        } finally {
+            context.setQueryEngine(previousEngine);
+        }
+    }
+
+    private static void assertCorrupt(String sql, String message, SqlCompiler compiler) throws SqlException {
         final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
-        sqlExecutionContext.setQueryEngine(queryEngine);
+        sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
         try {
             TestUtils.printSql(compiler, sqlExecutionContext, sql, new StringSink());
             fail(sql + " expects " + message);
@@ -409,20 +421,59 @@ public class CoveredReadTest extends AbstractCairoTest {
             engine.releaseAllReaders();
             assertEquals(0, ff.copy(file.$(), copy.$()));
             writeFile(file, damage);
-            assertCorrupt(covered, message, compiler, QueryEngine.BATCH);
-            // one value alone comes without the kernel, as those of legacy do
-            assertCorrupt(covered + " LIMIT 1", "corrupt", compiler, QueryEngine.BATCH);
-            assertCorrupt(covered, "corrupt", compiler, QueryEngine.LEGACY);
-            assertRowsMatchLegacy("SELECT /*+ no_covering */ " + DAMAGED_COLUMNS[include] + where, compiler, sqlExecutionContext);
+            assertCorrupt(covered, message, compiler);
+            // one value alone comes without the kernel
+            assertCorrupt(covered + " LIMIT 1", "corrupt", compiler);
+            assertRowsMatchPlain("SELECT /*+ no_covering */ " + DAMAGED_COLUMNS[include] + where, compiler, sqlExecutionContext);
             engine.releaseAllReaders();
             assertEquals(0, ff.copy(copy.$(), file.$()));
             assertTrue(ff.removeQuiet(copy.$()));
-            assertRowsMatchLegacy(covered, compiler, sqlExecutionContext);
+            assertRowsMatchPlain(covered, compiler, sqlExecutionContext);
         }
     }
 
-    private static void assertMatchesLegacy(CairoEngine engine, SqlCompiler compiler, SqlExecutionContext context) throws SqlException {
+    private static void assertMatchesPlain(CairoEngine engine, SqlCompiler compiler, SqlExecutionContext context) throws SqlException {
         final String names = createTables(_ -> true, engine, context);
+        // Independently verify deterministic aggregates over the initial 20,000 rows.
+        long k9Count = 0;
+        long k9LineSum = 0;
+        long k9MinTs = Long.MAX_VALUE;
+        long k9MaxTs = Long.MIN_VALUE;
+        long nullCount = 0;
+        long nullLineSum = 0;
+        for (long x = 1; x <= 20_000; x++) {
+            final long ts = x * 8_640_000L;
+            final long line = x * 1_000L + (x % 13);
+            if (x % 77 == 0) {
+                nullCount++;
+                nullLineSum += line;
+            } else if (x % 1_000 == 0) {
+                k9Count++;
+                k9LineSum += line;
+                k9MinTs = Math.min(k9MinTs, ts);
+                k9MaxTs = Math.max(k9MaxTs, ts);
+            }
+        }
+        final StringSink expK9 = new StringSink();
+        expK9.put("c\tso\tsl\tmn\tmx\n")
+                .put(k9Count).put('\t').put(k9Count * 42L).put('\t').put(k9LineSum).put('\t');
+        MicrosTimestampDriver.INSTANCE.append(expK9, k9MinTs);
+        expK9.put('\t');
+        MicrosTimestampDriver.INSTANCE.append(expK9, k9MaxTs);
+        expK9.put('\n');
+        assertBatchSql("SELECT count() c, sum(one) so, sum(line) sl, min(ts) mn, max(ts) mx FROM t WHERE k = 'k9'", expK9, compiler, context);
+        assertBatchSql(
+                "SELECT count() c, sum(one) so, sum(line) sl FROM t WHERE k IS NULL",
+                "c\tso\tsl\n" + nullCount + '\t' + (nullCount * 42L) + '\t' + nullLineSum + '\n',
+                compiler,
+                context
+        );
+        assertBatchSql(
+                "SELECT count() c, sum(one) so FROM t WHERE k = 'absent'",
+                "c\tso\n0\tnull\n",
+                compiler,
+                context
+        );
         assertReads(names, compiler, context);
 
         // the last partition gets more commits, whose rows the index has in parts of its own
@@ -433,48 +484,57 @@ public class CoveredReadTest extends AbstractCairoTest {
     }
 
     private static void assertReads(String names, SqlCompiler compiler, SqlExecutionContext context) throws SqlException {
-        for (String keys : new String[]{"= 'k0'", "= 'k3'", "= 'k9'", "= 'absent'", "IS NULL", "IN ('k0', 'k3')", "IN ('k9', NULL)", "IN ('k1', 'k5', 'k7', 'k9', 'absent')"}) {
-            final String select = "SELECT k" + names + ", ts FROM t WHERE k " + keys;
-            final StringSink plan = new StringSink();
+        final QueryEngine previousEngine = context.getQueryEngine();
+        try {
             context.setQueryEngine(QueryEngine.BATCH);
-            TestUtils.printSql(compiler, context, "EXPLAIN " + select, plan);
-            TestUtils.assertContains(plan, "covering index");
-            for (String rest : new String[]{
-                    "",
-                    " AND ts >= '1970-01-01T05:07' AND ts < '1970-01-02T17:01:03'",
-                    " ORDER BY ts DESC",
-                    " LIMIT 5",
-                    " LIMIT 1_000, 1_010",
-                    " LIMIT -5",
-                    " AND price > 99 AND i > 0",
-            }) {
-                assertRowsMatchLegacy(select + rest, compiler, context);
+            for (String keys : new String[]{"= 'k0'", "= 'k3'", "= 'k9'", "= 'absent'", "IS NULL", "IN ('k0', 'k3')", "IN ('k9', NULL)", "IN ('k1', 'k5', 'k7', 'k9', 'absent')"}) {
+                final String select = "SELECT k" + names + ", ts FROM t WHERE k " + keys;
+                final StringSink plan = new StringSink();
+                TestUtils.printSql(compiler, context, "EXPLAIN " + select, plan);
+                TestUtils.assertContains(plan, "covering index");
+                final StringSink plainPlan = new StringSink();
+                TestUtils.printSql(compiler, context, "EXPLAIN " + select.replace(" FROM t ", " FROM plain "), plainPlan);
+                assertFalse("plain table scan must not use covering index:\n" + plainPlan, plainPlan.toString().contains("covering index"));
+                for (String rest : new String[]{
+                        "",
+                        " AND ts >= '1970-01-01T05:07' AND ts < '1970-01-02T17:01:03'",
+                        " ORDER BY ts DESC",
+                        " LIMIT 5",
+                        " LIMIT 1_000, 1_010",
+                        " LIMIT -5",
+                        " AND price > 99 AND i > 0",
+                }) {
+                    assertRowsMatchPlain(select + rest, compiler, context);
+                }
+                // batches that a kernel reads, and of some columns alone
+                assertRowsMatchPlain("SELECT sum(l) l, max(price) p, min(v) v, max(s) s, count(u) u, sum(d64) d FROM t WHERE k " + keys, compiler, context);
+                assertRowsMatchPlain("SELECT ts, d + price w, url || v x FROM t WHERE k " + keys, compiler, context);
             }
-            // batches that a kernel reads, and of some columns alone
-            assertRowsMatchLegacy("SELECT sum(l) l, max(price) p, min(v) v, max(s) s, count(u) u, sum(d64) d FROM t WHERE k " + keys, compiler, context);
-            assertRowsMatchLegacy("SELECT ts, d + price w, url || v x FROM t WHERE k " + keys, compiler, context);
+            // the newest row of each key, and the newest that a predicate keeps
+            final String latest = " LATEST ON ts PARTITION BY k) ORDER BY k";
+            final String keys = "SELECT * FROM (SELECT k" + names + ", ts FROM t WHERE k IN ('k0', 'k3', 'k9')";
+            assertRowsMatchPlain(keys + latest, compiler, context);
+            assertRowsMatchPlain(keys + " AND price < 50 AND length(url) > 30" + latest, compiler, context);
+            assertRowsMatchPlain(keys + " AND v IS NULL AND l > 0" + latest, compiler, context);
+        } finally {
+            context.setQueryEngine(previousEngine);
         }
-        // the newest row of each key, and the newest that a predicate keeps
-        final String latest = " LATEST ON ts PARTITION BY k) ORDER BY k";
-        final String keys = "SELECT * FROM (SELECT k" + names + ", ts FROM t WHERE k IN ('k0', 'k3', 'k9')";
-        assertRowsMatchLegacy(keys + latest, compiler, context);
-        assertRowsMatchLegacy(keys + " AND price < 50 AND length(url) > 30" + latest, compiler, context);
-        assertRowsMatchLegacy(keys + " AND v IS NULL AND l > 0" + latest, compiler, context);
     }
 
     /**
-     * Expects the rows of legacy over the table without an index, from two executions.
+     * Expects the rows of a full table scan over the unindexed copy {@code plain}, from two executions of {@code t}.
      */
-    private static void assertRowsMatchLegacy(String sql, SqlCompiler compiler, SqlExecutionContext context) throws SqlException {
+    private static void assertRowsMatchPlain(String sql, SqlCompiler compiler, SqlExecutionContext context) throws SqlException {
         final QueryEngine previousEngine = context.getQueryEngine();
-        context.setQueryEngine(QueryEngine.LEGACY);
-        final StringSink expected = new StringSink();
-        TestUtils.printSql(compiler, context, sql.replace(" FROM t ", " FROM plain "), expected);
         context.setQueryEngine(QueryEngine.BATCH);
-        try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
-            for (int i = 0; i < 2; i++) {
-                try (RecordCursor cursor = factory.getCursor(context)) {
-                    TestUtils.assertCursor(expected, cursor, factory.getMetadata(), true, new StringSink());
+        try {
+            final StringSink expected = new StringSink();
+            TestUtils.printSql(compiler, context, sql.replace(" FROM t ", " FROM plain "), expected);
+            try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
+                for (int i = 0; i < 2; i++) {
+                    try (RecordCursor cursor = factory.getCursor(context)) {
+                        TestUtils.assertCursor(expected, cursor, factory.getMetadata(), true, new StringSink());
+                    }
                 }
             }
         } finally {

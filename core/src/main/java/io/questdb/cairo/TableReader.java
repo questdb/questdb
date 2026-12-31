@@ -740,6 +740,57 @@ public class TableReader implements Closeable, SymbolTableSource {
     }
 
     /**
+     * Returns the open, fully initialized, currently mapped Parquet partition decoder for
+     * {@code partitionIndex}, or {@code null} if the partition is closed, still opening
+     * concurrently on a shared snapshot, or backed by a stale pooled decoder. Performs no I/O.
+     */
+    public @Nullable ParquetPartitionDecoder getReadyParquetPartitionDecoder(int partitionIndex) {
+        if (partitionIndex < 0 || partitionIndex >= getPartitionCount()) {
+            return null;
+        }
+        final TableReaderSnapshot shared = this.sharedPartitions;
+        if (shared != null) {
+            if (!shared.isPartitionOpen(partitionIndex)
+                    || getPartitionFormat(partitionIndex) != PartitionFormat.PARQUET) {
+                return null;
+            }
+            final ParquetPartitionDecoder decoder = parquetMetaDecoders != null && partitionIndex < parquetMetaDecoders.size()
+                    ? parquetMetaDecoders.getQuick(partitionIndex)
+                    : null;
+            return decoder != null && decoder.metadata().isOpen() ? decoder : null;
+        }
+        if (getPartitionFormat(partitionIndex) != PartitionFormat.PARQUET) {
+            return null;
+        }
+        final int offset = partitionIndex * PARTITIONS_SLOT_SIZE;
+        if (openPartitionInfo.getQuick(offset + PARTITIONS_SLOT_OFFSET_SIZE) < 0
+                || openPartitionInfo.getQuick(offset + PARTITIONS_SLOT_OFFSET_ACTIVE_COLUMNS_OPEN) == 0
+                || parquetMetaDecoders == null
+                || partitionIndex >= parquetMetaDecoders.size()) {
+            return null;
+        }
+        final ParquetPartitionDecoder decoder = parquetMetaDecoders.getQuick(partitionIndex);
+        if (decoder == null || !decoder.metadata().isOpen()) {
+            return null;
+        }
+        final long parquetAddr = getParquetAddr(partitionIndex);
+        final long parquetMetaAddr = getParquetMetadataAddr(partitionIndex);
+        final long parquetMetaSize = getParquetMetadataSize(partitionIndex);
+        final long parquetSize = txFile.getPartitionParquetFileSize(partitionIndex);
+        if (parquetAddr == 0
+                || parquetMetaAddr == 0
+                || parquetMetaSize <= 0
+                || parquetSize <= 0
+                || decoder.getParquetAddr() != parquetAddr
+                || decoder.getParquetSize() != parquetSize
+                || decoder.getParquetMetaAddr() != parquetMetaAddr
+                || decoder.getParquetMetaSize() != parquetMetaSize) {
+            return null;
+        }
+        return decoder;
+    }
+
+    /**
      * Returns previously open Parquet partition's mmapped address or 0 in case of a native partition.
      */
     public long getParquetAddr(int partitionIndex) {

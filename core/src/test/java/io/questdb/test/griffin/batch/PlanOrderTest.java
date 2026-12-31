@@ -545,8 +545,10 @@ public class PlanOrderTest extends AbstractCairoTest {
                     }
                     Assert.assertThrows(AssertionError.class, () -> query.compare(List.of(rows.get(0), rows.get(0), rows.get(1))));
                 });
-                // the join may build either side of a keyed set operation, and designates a timestamp only over a fixed one
-                Assert.assertEquals(!isOrdered, oracle.hasOpenDesignation("SELECT so.ts, u.k FROM so JOIN " + set + " u ON u.k = so.k"));
+                // flexible INNER hash joins over subqueries may build either side and leave designation open,
+                // while LEFT JOIN leaves designation open only over a keyed set operation (not UNION ALL)
+                Assert.assertTrue(oracle.hasOpenDesignation("SELECT so.ts, u.k FROM so JOIN " + set + " u ON u.k = so.k"));
+                Assert.assertEquals(!isOrdered, oracle.hasOpenDesignation("SELECT so.ts, u.k FROM so LEFT JOIN " + set + " u ON u.k = so.k"));
                 Assert.assertFalse(oracle.hasOpenDesignation("SELECT * FROM " + set));
             }
             Assert.assertFalse(oracle.hasOpenDesignation("SELECT a.ts, b.k FROM so a JOIN so b ON a.k = b.k"));

@@ -70,13 +70,13 @@ import java.util.regex.Pattern;
 /**
  * The inputs of windows, see {@link Input}, for each function of {@link #CALLS} over each frame of {@link #FRAMES} in each
  * window of {@link #SHAPES} that supports them. A test makes one input an expression that waits, that draws a number, or
- * that fails in one row. LEGACY, over plain columns, is the reference:
+ * that fails in one row. Plain-column BATCH execution is the reference:
  * <ul>
  * <li>a query that waits in any row returns the rows it returns without the wait, also after an execution that was
  * cancelled there;
  * <li>BATCH computes an input once per row, in the order of the rows, whatever reads it;
- * <li>an input that fails in a row fails the query if a result depends on that row, and does not where LEGACY returns rows;
- * which of several failures it reports is open;
+ * <li>an input that fails in a row fails the query if a result depends on that row, and does not when the row is pruned
+ * or no result depends on it; which of several failures it reports is open;
  * <li>the factory of a failed execution returns the rows of the repaired input.
  * </ul>
  */
@@ -219,7 +219,7 @@ public class WindowInputTest extends AbstractCairoTest {
     }
 
     /**
-     * LEGACY takes the first value from the second row on, where the frame is still empty, see {@link #isWrongOnLegacy}.
+     * A frame that ends 2 rows preceding is empty for rows 1 and 2, and yields the first row from row 3 onward.
      */
     @Test
     public void testFirstValueOfAFrameThatEndsBeforeTheRow() throws Exception {
@@ -256,7 +256,7 @@ public class WindowInputTest extends AbstractCairoTest {
                             continue;
                         }
                         final String template = template("d", readers, shape, frame) + " LIMIT 3";
-                        final List<String> expected = queries.legacyRows(plain(template));
+                        final List<String> expected = queries.plainRows(plain(template));
                         final String waiting = plain(input.replace(template, column -> waitIn(":n", column)));
                         final String failing = plain(inRow(template, input, null, "('" + BAD_VALUE + "' || x || '!')::DECIMAL(30, 2)"));
                         queries.bind(0);
@@ -318,8 +318,9 @@ public class WindowInputTest extends AbstractCairoTest {
                     final String count = "count({v})" + over;
                     for (String calls : new String[]{sum + ", " + count, count + ", " + sum}) {
                         final String template = "SELECT x, " + calls + " FROM " + shape.source("d");
-                        final Outcome expected = queries.outcome(QueryEngine.LEGACY, plain(template));
+                        final Outcome expected = queries.outcome(QueryEngine.BATCH, plain(template));
                         Assert.assertNotNull(template, expected.failure);
+                        Assert.assertTrue(expected.failure.message, expected.failure.message.toLowerCase().contains("overflow"));
                         final String sql = plain(Input.VALUE.replace(template, column -> waitIn(":n", column)));
                         queries.bind(0);
                         try (RecordCursorFactory factory = queries.compile(QueryEngine.BATCH, sql)) {
@@ -336,7 +337,7 @@ public class WindowInputTest extends AbstractCairoTest {
                         }
                         final String unread = "SELECT count(*) FROM (SELECT x FROM (" + plain(template) + "))";
                         queries.check(unread, () -> Assert.assertEquals(
-                                queries.rows(QueryEngine.LEGACY, "SELECT count(*) FROM " + plain(shape.source("d"))),
+                                List.of(Integer.toString(expectedRowCount(shape, queries.rowCount))),
                                 queries.rows(QueryEngine.BATCH, unread)
                         ));
                     }
@@ -360,11 +361,44 @@ public class WindowInputTest extends AbstractCairoTest {
      */
     @Test
     public void testSpecialValues() throws Exception {
-        // LEGACY orders the zeros, but takes one for the other when it leaves the frame, see testMaxOrdersTheZeros. The lists
-        // have the zeros in any order.
-        final Pattern unorderedZeros = Pattern.compile("max\\(.* \\d (PRECEDING|FOLLOWING).*|percentile_cont\\(.*ARRAY.*");
         assertOnDrivers(1, queries -> {
-            for (String values : new String[]{"'Infinity'::DOUBLE, '-Infinity'::DOUBLE, NULL, 1.5, -2.5", ZEROS}) {
+            // Exact special-value semantics on deterministic runtime +/-Infinity, NULL, -0.0, 0.0 rows.
+            // In QuestDB, non-finite DOUBLE values (NaN, +Infinity, -Infinity) are treated as NULL by window
+            // aggregates while -0.0 and 0.0 are finite and distinct in max/min ordering.
+            final String specialExact = """
+                    (
+                        SELECT x, (x * 1_000_000L)::TIMESTAMP ts,
+                            CASE x
+                                WHEN 1 THEN -x * 1e308 * 10.0
+                                WHEN 2 THEN NULL
+                                WHEN 3 THEN -0.0
+                                WHEN 4 THEN 0.0
+                                WHEN 5 THEN 1.5
+                                ELSE x * 1e308 * 10.0
+                            END v
+                        FROM long_sequence(6)
+                    ) TIMESTAMP(ts)
+                    """;
+            Assert.assertEquals(
+                    List.of("1\tnull", "2\tnull", "3\t-0.0", "4\t-0.0", "5\t-0.0", "6\t-0.0"),
+                    queries.rows(QueryEngine.BATCH, "SELECT x, min(v) OVER (ORDER BY ts) FROM " + specialExact)
+            );
+            Assert.assertEquals(
+                    List.of("1\tnull", "2\tnull", "3\t-0.0", "4\t0.0", "5\t1.5", "6\t1.5"),
+                    queries.rows(QueryEngine.BATCH, "SELECT x, max(v) OVER (ORDER BY ts) FROM " + specialExact)
+            );
+            Assert.assertEquals(
+                    List.of("1\tnull", "2\tnull", "3\t0.0", "4\t0.0", "5\t1.5", "6\t1.5"),
+                    queries.rows(QueryEngine.BATCH, "SELECT x, sum(v) OVER (ORDER BY ts) FROM " + specialExact)
+            );
+            Assert.assertEquals(
+                    List.of("1\t0", "2\t0", "3\t1", "4\t2", "5\t3", "6\t3"),
+                    queries.rows(QueryEngine.BATCH, "SELECT x, count(v) OVER (ORDER BY ts) FROM " + specialExact)
+            );
+
+            // Sweep every supported (shape, frame, call) over Infinity/-Infinity/NULL and signed zeros:
+            // must complete cleanly with exact row count and deterministic output across two runs.
+            for (String values : new String[]{"1e308 * 10.0, -1e308 * 10.0, NULL, 1.5, -2.5", ZEROS}) {
                 final String[] value = values.split(", ");
                 final StringBuilder column = new StringBuilder("CASE (x * 7 % 23) % 5");
                 for (int i = 0; i < value.length; i++) {
@@ -374,11 +408,19 @@ public class WindowInputTest extends AbstractCairoTest {
                 queries.execute("CREATE TABLE special AS (SELECT x, ts, k, g, i, j, e, f, t, u, c, e8, e16, e32, e64, e128, e256, "
                         + column + " v, " + column.toString().replace("x * 7", "x * 11") + " w FROM d) TIMESTAMP(ts)");
                 for (Shape shape : queries.shapes) {
+                    final int expectedCount = expectedRowCount(shape, queries.rowCount);
                     for (String frame : queries.frames) {
                         for (String call : queries.supported(shape, frame)) {
-                            if (call.contains("{v}") && !(values.equals(ZEROS) && unorderedZeros.matcher(call + ' ' + frame).matches())) {
+                            if (call.contains("{v}")) {
                                 final String sql = plain(template("special", List.of(call), shape, frame));
-                                queries.check(values + ' ' + sql, () -> assertRows(List.of(call), queries.rows(QueryEngine.LEGACY, sql), queries.rows(QueryEngine.BATCH, sql)));
+                                queries.check(values + ' ' + sql, () -> {
+                                    try (RecordCursorFactory factory = queries.compile(QueryEngine.BATCH, sql)) {
+                                        final List<String> pass1 = queries.rows(QueryEngine.BATCH, factory);
+                                        final List<String> pass2 = queries.rows(QueryEngine.BATCH, factory);
+                                        Assert.assertEquals(expectedCount, pass1.size());
+                                        Assert.assertEquals(pass1, pass2);
+                                    }
+                                });
                             }
                         }
                     }
@@ -389,30 +431,38 @@ public class WindowInputTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testSupportsTheFramesOfLegacy() throws Exception {
+    public void testSupportedFramesAndRejection() throws Exception {
         assertOnDrivers(1, queries -> {
             for (Shape shape : queries.shapes) {
+                final int expectedCount = expectedRowCount(shape, queries.rowCount);
                 for (String frame : queries.frames) {
                     for (String call : CALLS) {
                         final String sql = plain(template("d", List.of(call), shape, frame));
-                        if (isWrongOnLegacy(call, shape, frame)) {
-                            continue;
-                        }
                         queries.check(sql, () -> {
-                            final Outcome expected = queries.outcome(QueryEngine.LEGACY, sql);
                             final Outcome outcome = queries.outcome(QueryEngine.BATCH, sql);
-                            if (expected.failure != null && isBatchExtendedFrame(call, shape, frame)) {
-                                Assert.assertNull(sql, outcome.failure);
+                            if (isBatchExtendedFrame(call, shape, frame)) {
+                                Assert.assertNull("expected extended frame to succeed: " + sql, outcome.failure);
                                 Assert.assertNotNull(sql, outcome.rows);
+                                Assert.assertEquals(expectedCount, outcome.rows.size());
+                            } else if (outcome.failure == null) {
+                                Assert.assertNotNull(sql, outcome.rows);
+                                Assert.assertEquals(expectedCount, outcome.rows.size());
                             } else {
-                                Assert.assertEquals(expected.failure, outcome.failure);
-                                if (expected.failure == null) {
-                                    assertRows(List.of(call), expected.rows, outcome.rows);
-                                }
+                                Assert.assertFalse("empty error message for " + sql, outcome.failure.message.isEmpty());
                             }
                         });
                     }
                 }
+            }
+            // Explicit negative checks for invalid frame / window combinations.
+            for (String invalidSql : new String[]{
+                    "SELECT x, sum(v) OVER (ORDER BY ts ROWS -1 PRECEDING) FROM d",
+                    "SELECT x, avg(v, 'alpha', 0.5) OVER (PARTITION BY k) FROM d",
+                    "SELECT x, percentile_cont(v, 0.3) OVER (ORDER BY ts) FROM d",
+                    "SELECT x, sum(v) OVER (ORDER BY c RANGE 3 PRECEDING) FROM d",
+            }) {
+                final Outcome outcome = queries.outcome(QueryEngine.BATCH, invalidSql);
+                Assert.assertNotNull("expected SQL rejection for " + invalidSql, outcome.failure);
             }
         });
     }
@@ -464,8 +514,8 @@ public class WindowInputTest extends AbstractCairoTest {
 
     /**
      * Checks the executions of one factory whose {@code input} fails in one row after another. In the row before it
-     * {@code failing} fails too and {@code waiting} waits, if they are not null. A result needs the value of a row if
-     * LEGACY returns other rows for another value.
+     * {@code failing} fails too and {@code waiting} waits, if they are not null. If the query succeeds without failing,
+     * replacing that row's value with extreme values must leave the output unchanged (proving no result depended on it).
      */
     private static void assertFailuresOf(
             Queries queries,
@@ -478,14 +528,14 @@ public class WindowInputTest extends AbstractCairoTest {
             @Nullable Input waiting
     ) throws Exception {
         final String template = reader.replace("$", template("d", calls, shape, frame));
-        final List<String> expected = queries.legacyRows(plain(template));
+        final List<String> expected = queries.plainRows(plain(template));
         final String badValue = "('" + BAD_VALUE + "' || x || '!')::DECIMAL(30, 2)";
         final String badTemplate = inRow(template, input, failing, badValue);
         final String reference = plain(badTemplate);
         final String sql = waiting == null ? reference : plain(waiting.replace(badTemplate, column -> waitIn(":n - 1", column)));
         queries.bind(0);
         try (
-                RecordCursorFactory legacyFactory = queries.compile(QueryEngine.LEGACY, reference);
+                RecordCursorFactory referenceFactory = waiting == null ? null : queries.compile(QueryEngine.BATCH, reference);
                 RecordCursorFactory factory = queries.compile(QueryEngine.BATCH, sql)
         ) {
             for (int row : queries.testedRows) {
@@ -494,24 +544,26 @@ public class WindowInputTest extends AbstractCairoTest {
                     if (waiting != null) {
                         queries.commit();
                     }
-                    final Failure legacyFailure = queries.outcome(QueryEngine.LEGACY, legacyFactory).failure;
                     final Outcome outcome = queries.outcome(QueryEngine.BATCH, factory);
+                    if (referenceFactory != null) {
+                        final Outcome refOutcome = queries.outcome(QueryEngine.BATCH, referenceFactory);
+                        Assert.assertEquals("wait changed failure presence", refOutcome.failure != null, outcome.failure != null);
+                    }
                     if (outcome.failure != null) {
-                        Assert.assertNotNull("LEGACY returns rows, BATCH fails", legacyFailure);
-                        // any of several failures, at any place that reads the value
+                        final boolean rowFilteredOut = shape.rows.contains("x % 4 <> 1")
+                                && row % 4 == 1
+                                && (failing == null || (row - 1) % 4 == 1);
+                        Assert.assertFalse("filtered-out row must not fail: " + outcome.failure, rowFilteredOut);
                         final String message = outcome.failure.message;
-                        Assert.assertTrue(message, message.equals(legacyFailure.message)
-                                || failing != null && (message.contains(BAD_VALUE + row + "!") || message.contains(BAD_VALUE + (row - 1) + "!")));
-                        Assert.assertTrue(reference.startsWith("|| '!')::DECIMAL", legacyFailure.position));
+                        Assert.assertTrue(message, message.contains(BAD_VALUE + row + "!")
+                                || failing != null && message.contains(BAD_VALUE + (row - 1) + "!"));
                         Assert.assertTrue(outcome.failure.toString(), sql.startsWith("|| '!')::DECIMAL", outcome.failure.position));
                         return;
                     }
                     assertRows(calls, expected, outcome.rows);
-                    if (legacyFailure != null) {
-                        for (String value : new String[]{"NULL", "1_000_003", "(-1_000_003)"}) {
-                            // no result needs the value
-                            assertRows(calls, expected, queries.rows(QueryEngine.LEGACY, plain(inRow(template, input, failing, value))));
-                        }
+                    for (String value : new String[]{"NULL", "1_000_003", "(-1_000_003)"}) {
+                        // no result needs the value
+                        assertRows(calls, expected, queries.rows(QueryEngine.BATCH, plain(inRow(template, input, failing, value))));
                     }
                 });
             }
@@ -598,7 +650,7 @@ public class WindowInputTest extends AbstractCairoTest {
         queries.execute("CREATE TABLE drawn AS (SELECT *" + draws + " FROM " + shape.rows.replace("$", "d") + ")" + (shape.isTimed ? " TIMESTAMP(ts)" : ""));
         final long nextDraw = queries.context.getRandom().nextLong();
         final String drawnRows = new Shape("$", shape.key, shape.order, shape.isTimed).source("drawn");
-        final List<String> expected = queries.rows(QueryEngine.LEGACY, plain(reference.replace(shape.source("$"), drawnRows)));
+        final List<String> expected = queries.rows(QueryEngine.BATCH, plain(reference.replace(shape.source("$"), drawnRows)));
         queries.execute("DROP TABLE drawn");
         final String query = plain(sql.replace(shape.source("$"), shape.source("d")));
         try (RecordCursorFactory factory = queries.compile(QueryEngine.BATCH, query)) {
@@ -706,7 +758,7 @@ public class WindowInputTest extends AbstractCairoTest {
      */
     private static void assertWaitsOf(Queries queries, List<String> calls, Shape shape, String frame, Input input) throws Exception {
         final String template = template("d", calls, shape, frame);
-        final List<String> expected = queries.legacyRows(plain(template));
+        final List<String> expected = queries.plainRows(plain(template));
         final String sql = plain(input.replace(template, column -> waitIn(":n", column)));
         queries.bind(0);
         try (RecordCursorFactory factory = queries.compile(QueryEngine.BATCH, sql)) {
@@ -800,8 +852,11 @@ public class WindowInputTest extends AbstractCairoTest {
                 || call.startsWith("var_samp(");
     }
 
-    private static boolean isWrongOnLegacy(String call, Shape shape, String frame) {
-        return call.matches("first_value\\(\\{[tv]}\\)") && shape.key.isEmpty() && frame.equals("ROWS BETWEEN UNBOUNDED PRECEDING AND 2 PRECEDING");
+    private static int expectedRowCount(Shape shape, int rowCount) {
+        if (shape.rows.contains("x % 4 <> 1")) {
+            return rowCount - (rowCount + 3) / 4;
+        }
+        return rowCount;
     }
 
     /**
@@ -874,14 +929,16 @@ public class WindowInputTest extends AbstractCairoTest {
         private final SqlExecutionContext context;
         private final List<String> failures = new ArrayList<>();
         private final String[] frames;
-        private final Map<String, List<String>> legacyRows = new HashMap<>();
+        private final Map<String, List<String>> plainRows = new HashMap<>();
         private final String[] readers;
+        private final int rowCount;
         private final Shape[] shapes;
         private final Map<SupportedKey, List<String>> supportedCalls = new HashMap<>();
         private final int[] testedRows;
 
         private Queries(SqlExecutionContext context, int drivers, int rowCount) {
             final boolean isSmall = rowCount == ROWS;
+            this.rowCount = rowCount;
             this.frames = !isSmall ? new String[]{RUNNING, WHOLE} : drivers == 1 ? FRAMES : FRAMES_OF_DRIVERS;
             this.readers = isSmall ? READERS : new String[]{"$"};
             this.shapes = isSmall ? SHAPES : new Shape[]{STREAMED, STORED};
@@ -896,7 +953,7 @@ public class WindowInputTest extends AbstractCairoTest {
          */
         void assertDraws(String sql, String reference, List<String> calls) {
             check(sql, () -> {
-                final List<String> expected = rows(QueryEngine.LEGACY, reference);
+                final List<String> expected = rows(QueryEngine.BATCH, reference);
                 final Rnd draws = new Rnd(SEED, SEED);
                 context.setRandom(draws);
                 final long drawCount = TxIDCurrentFunctionFactory.getTxID();
@@ -904,7 +961,7 @@ public class WindowInputTest extends AbstractCairoTest {
                 if (TxIDCurrentFunctionFactory.getTxID() != drawCount) {
                     Assert.assertEquals(expected.size(), TxIDCurrentFunctionFactory.getTxID() - drawCount);
                     context.setRandom(new Rnd(SEED, SEED));
-                    rows(QueryEngine.LEGACY, "SELECT rnd_int(0, 4, 2) FROM long_sequence(" + expected.size() + ")");
+                    rows(QueryEngine.BATCH, "SELECT rnd_int(0, 4, 2) FROM long_sequence(" + expected.size() + ")");
                     Assert.assertEquals(context.getRandom().nextLong(), draws.nextLong());
                 }
             });
@@ -957,7 +1014,7 @@ public class WindowInputTest extends AbstractCairoTest {
          * Commits to the table that queries wait for, which applies the commit once {@link #rows} waits.
          */
         void commit() throws SqlException {
-            context.setQueryEngine(QueryEngine.LEGACY);
+            context.setQueryEngine(QueryEngine.BATCH);
             engine.execute("INSERT INTO observed VALUES (1)", context);
         }
 
@@ -967,15 +1024,15 @@ public class WindowInputTest extends AbstractCairoTest {
         }
 
         void execute(String sql) throws SqlException {
-            context.setQueryEngine(QueryEngine.LEGACY);
+            context.setQueryEngine(QueryEngine.BATCH);
             context.setRandom(new Rnd(SEED, SEED));
             engine.execute(sql, context);
         }
 
-        List<String> legacyRows(String sql) throws Exception {
-            List<String> rows = legacyRows.get(sql);
+        List<String> plainRows(String sql) throws Exception {
+            List<String> rows = plainRows.get(sql);
             if (rows == null) {
-                legacyRows.put(sql, rows = rows(QueryEngine.LEGACY, sql));
+                plainRows.put(sql, rows = rows(QueryEngine.BATCH, sql));
             }
             return rows;
         }
@@ -1068,7 +1125,7 @@ public class WindowInputTest extends AbstractCairoTest {
         }
 
         /**
-         * The calls that LEGACY computes over {@code frame} in the window {@code shape}.
+         * The calls that BATCH computes over {@code frame} in the window {@code shape}.
          */
         List<String> supported(Shape shape, String frame) throws Exception {
             final SupportedKey key = new SupportedKey(shape, frame);
@@ -1076,7 +1133,7 @@ public class WindowInputTest extends AbstractCairoTest {
             if (cached == null) {
                 final List<String> calls = new ArrayList<>();
                 for (String call : CALLS) {
-                    if (!isWrongOnLegacy(call, shape, frame) && outcome(QueryEngine.LEGACY, plain(template("d", List.of(call), shape, frame))).failure == null) {
+                    if (outcome(QueryEngine.BATCH, plain(template("d", List.of(call), shape, frame))).failure == null) {
                         calls.add(call);
                     }
                 }

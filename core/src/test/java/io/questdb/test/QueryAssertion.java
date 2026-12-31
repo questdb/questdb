@@ -1,11 +1,10 @@
 package io.questdb.test;
 
-import io.questdb.cairo.CairoConfiguration;
-import io.questdb.cairo.CairoConfigurationWrapper;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.CursorPrinter;
 import io.questdb.cairo.TableUtils;
+import io.questdb.cairo.read.ScanReadMode;
 import io.questdb.cairo.sql.BindVariableService;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
@@ -40,16 +39,13 @@ import io.questdb.std.LongList;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
-import io.questdb.std.QuietCloseable;
 import io.questdb.std.Rnd;
 import io.questdb.std.Unsafe;
 import io.questdb.std.datetime.microtime.MicrosFormatUtils;
 import io.questdb.std.str.AbstractCharSequence;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8Sequence;
-import io.questdb.test.cairo.TestExecutionConfig;
-import io.questdb.test.cairo.TestExecutionMode;
-import io.questdb.test.cairo.TestSqlExecutionContext;
+import io.questdb.test.cairo.Overrides;
 import io.questdb.test.griffin.batch.PlanOrderOracle;
 import io.questdb.test.tools.BindVarTuple;
 import io.questdb.test.tools.CountingSqlExecutionCircuitBreaker;
@@ -104,7 +100,6 @@ public class QueryAssertion {
     private boolean fullFatJoins;
     private boolean isRandomAccessInferred;
     private boolean isRandomAccessProbeSkipped;
-    private boolean isRandomizedToBatch;
     private boolean isTimestampInferred;
     private boolean leakCheck = true;
     private long memoryUsage = -1;
@@ -159,7 +154,7 @@ public class QueryAssertion {
                 runDdl();
                 assertSqlOnce(expected);
             }
-        }, true);
+        });
     }
 
     public static boolean doubleEquals(double a, double b, double epsilon) {
@@ -193,13 +188,6 @@ public class QueryAssertion {
      */
     public void assertBinds(ObjList<BindVarTuple> cases) throws Exception {
         requireBindsCompatible();
-        boolean isRandomizable = true;
-        for (int i = 0, n = cases.size(); i < n; i++) {
-            if (cases.getQuick(i).getExecutionContext() != null) {
-                isRandomizable = false;
-                break;
-            }
-        }
         runWithQueryEngine(() -> {
             runPrepareHook();
             if (leakCheck) {
@@ -207,7 +195,7 @@ public class QueryAssertion {
             } else {
                 runBinds(cases);
             }
-        }, isRandomizable);
+        });
     }
 
     /**
@@ -244,7 +232,7 @@ public class QueryAssertion {
                 runDdl();
                 assertLogicalPlan(expectedPlan);
             }
-        }, false);
+        });
     }
 
     /**
@@ -394,7 +382,7 @@ public class QueryAssertion {
             } else {
                 body.run();
             }
-        }, true);
+        });
     }
 
     /**
@@ -504,7 +492,7 @@ public class QueryAssertion {
             } else {
                 runMutationSteps(steps);
             }
-        }, true);
+        });
     }
 
     /**
@@ -1134,28 +1122,6 @@ public class QueryAssertion {
         return false;
     }
 
-    private static boolean isConfigurationQueryEnginePinned(@Nullable CairoConfiguration config) {
-        CairoConfiguration current = config;
-        while (current != null) {
-            if (current instanceof TestExecutionConfig execConfig && execConfig.isQueryEnginePinned()) {
-                return true;
-            }
-            current = current instanceof CairoConfigurationWrapper wrapper ? wrapper.unwrapDelegate() : null;
-        }
-        return false;
-    }
-
-    private static boolean isConfigurationReadModePinned(@Nullable CairoConfiguration config) {
-        CairoConfiguration current = config;
-        while (current != null) {
-            if (current instanceof TestExecutionConfig execConfig && execConfig.isBatchReadModePinned()) {
-                return true;
-            }
-            current = current instanceof CairoConfigurationWrapper wrapper ? wrapper.unwrapDelegate() : null;
-        }
-        return false;
-    }
-
     private static boolean isDetailSectionStart(String line) {
         return findDetailDash(line) >= 0;
     }
@@ -1178,14 +1144,6 @@ public class QueryAssertion {
 
     private static CharSequence jitText(CharSequence plan) {
         return JitUtil.isJitSupported() ? plan : Chars.toString(plan).replace("Async JIT", "Async");
-    }
-
-    private static void setContextQueryEngine(SqlExecutionContext executionContext, QueryEngine queryEngine) {
-        if (executionContext instanceof TestSqlExecutionContext testContext) {
-            testContext.setQueryEngineUnpinned(queryEngine);
-        } else {
-            executionContext.setQueryEngine(queryEngine);
-        }
     }
 
     private static int skipLeadingWhitespaceAndComments(CharSequence sql) {
@@ -1852,13 +1810,7 @@ public class QueryAssertion {
         if (plan.isEmpty()) {
             return;
         }
-        if (plan.query != null) {
-            try (QuietCloseable ignored = TestExecutionMode.freezeReadMode()) {
-                assertPlanChecks(plan, planOf(query), true);
-            }
-        } else {
-            assertPlanChecks(plan, planOf(query), true);
-        }
+        assertPlanChecks(plan, planOf(query), true);
     }
 
     private void assertPlanChecks(ExpectedPlan plan, CharSequence actual, boolean checkText) throws SqlException {
@@ -1906,7 +1858,7 @@ public class QueryAssertion {
                 runDdl();
                 assertPlans();
             }
-        }, !batchPlan.isEmpty());
+        });
     }
 
     /**
@@ -2093,7 +2045,7 @@ public class QueryAssertion {
                     Misc.free(factory);
                 }
             });
-        }, true);
+        });
     }
 
     /**
@@ -2388,7 +2340,7 @@ public class QueryAssertion {
             if (compiler != null || ddl != null || ddlMore != null || fullFatJoins || isPlanAsserted()) {
                 throw new IllegalStateException("external-factory mode supports only withContext()/withBaseFactoryClass()/columnType()/timestamp()/inferTimestamp()/noRandomAccess()/inferRandomAccess()/expectSize()/sizeMayVary()");
             }
-            runWithQueryEngine(() -> assertExternalFactory(expected), false);
+            runWithQueryEngine(() -> assertExternalFactory(expected));
             return;
         }
         if (isPlanAsserted() && compiler != null) {
@@ -2410,11 +2362,9 @@ public class QueryAssertion {
                         runQueryAssertion(isFactoryCursorAsserted, "QUERY PLAN\n" + normalized, null);
                         assertPlanChecks(batchPlan, normalized, false);
                     } else {
-                        try (QuietCloseable ignored = TestExecutionMode.freezeReadMode()) {
-                            final CharSequence actualPlan = planOf(query);
-                            assertPlanChecks(batchPlan, actualPlan, false);
-                            runQueryAssertion(isFactoryCursorAsserted, "QUERY PLAN\n" + actualPlan, null);
-                        }
+                        final CharSequence actualPlan = planOf(query);
+                        assertPlanChecks(batchPlan, actualPlan, false);
+                        runQueryAssertion(isFactoryCursorAsserted, "QUERY PLAN\n" + actualPlan, null);
                     }
                     return;
                 }
@@ -2428,7 +2378,7 @@ public class QueryAssertion {
             } else {
                 body.run();
             }
-        }, true);
+        });
     }
 
     private void failsNoLeak(int errorPos, CharSequence contains) throws Exception {
@@ -2478,13 +2428,7 @@ public class QueryAssertion {
         if (context == null || context.getQueryEngine() != QueryEngine.BATCH) {
             return false;
         }
-        if (TestExecutionMode.getReadMode() == TestExecutionMode.ReadMode.MMAP) {
-            return false;
-        }
-        if (TestExecutionMode.isReadModePinned() || TestExecutionMode.isReadModeObserved()) {
-            return false;
-        }
-        if (engine != null && isConfigurationReadModePinned(engine.getConfiguration())) {
+        if (Overrides.getTestBatchReadMode() == ScanReadMode.MMAP) {
             return false;
         }
         if (hasReadModeHint(query)) {
@@ -2495,9 +2439,9 @@ public class QueryAssertion {
 
     /**
      * Whether legacy-only factory assertions ({@link #withBaseFactoryClass}, strict {@code supportsRandomAccess} and
-     * {@link #expectSize}) are relaxed to follow the batch factory's own declarations: true only when the suite switch
-     * ({@code -Dquestdb.test.query.engine=batch}) is active AND the context is on {@link QueryEngine#BATCH}. Batch-only
-     * tests running under the default legacy switch keep strict factory assertions.
+     * {@link #expectSize}) are relaxed to follow the batch factory's own declarations: true only when the suite
+     * default is {@link QueryEngine#BATCH} AND the context is on {@link QueryEngine#BATCH} without an explicit
+     * {@link #withQueryEngine(QueryEngine)} override.
      */
     private boolean isBatchRelaxed() {
         return isBatchRelaxed(context);
@@ -2510,30 +2454,7 @@ public class QueryAssertion {
         if (queryEngineOverride != null) {
             return false;
         }
-        return isRandomizedToBatch || TestExecutionMode.isSuiteBatchRelaxed();
-    }
-
-    private boolean isContextEngineRandomizable() {
-        if (!TestExecutionMode.isRandomEngine() || TestExecutionMode.isEnginePinnedOrObserved()) {
-            return false;
-        }
-        if (factory != null || context == null || queryEngineOverride != null) {
-            return false;
-        }
-        if (engine != null && (engine.getConfiguration().isSqlLegacyPlannerEnabled()
-                || isConfigurationQueryEnginePinned(engine.getConfiguration()))) {
-            return false;
-        }
-        if (overridden && !(context instanceof TestSqlExecutionContext)) {
-            return false;
-        }
-        if (baseFactoryClass != null || orderQuery != null) {
-            return false;
-        }
-        if (!plan.isEmpty() && batchPlan.isEmpty()) {
-            return false;
-        }
-        return query == null || !isExplain(query) || !batchPlan.isEmpty();
+        return Overrides.isBatchTestEngine();
     }
 
     private boolean isPlanAsserted() {
@@ -2746,44 +2667,22 @@ public class QueryAssertion {
         }
     }
 
-    private void runWithQueryEngine(TestUtils.LeakProneCode action, boolean isEngineRandomizable) throws Exception {
+    private void runWithQueryEngine(TestUtils.LeakProneCode action) throws Exception {
         final SqlExecutionContext activeContext = context;
-        if (activeContext == null) {
-            try {
-                action.run();
-            } catch (AssertionError e) {
-                throw TestExecutionMode.annotateFailure(e);
-            }
+        if (activeContext == null || queryEngineOverride == null) {
+            action.run();
             return;
         }
         final QueryEngine previousEngine = activeContext.getQueryEngine();
-        final QueryEngine targetEngine;
-        final boolean isDrawnToBatch;
-        if (queryEngineOverride != null) {
-            targetEngine = queryEngineOverride;
-            isDrawnToBatch = false;
-        } else if (isEngineRandomizable && isContextEngineRandomizable()) {
-            targetEngine = TestExecutionMode.drawQueryEngine();
-            isDrawnToBatch = targetEngine == QueryEngine.BATCH;
-        } else {
-            targetEngine = previousEngine;
-            isDrawnToBatch = false;
-        }
-        TestExecutionMode.beginQueryContext(targetEngine);
-        final boolean isChanged = targetEngine != previousEngine;
-        final boolean isPreviouslyRandomized = this.isRandomizedToBatch;
-        this.isRandomizedToBatch = isDrawnToBatch;
+        final boolean isChanged = queryEngineOverride != previousEngine;
         if (isChanged) {
-            setContextQueryEngine(activeContext, targetEngine);
+            activeContext.setQueryEngine(queryEngineOverride);
         }
         try {
             action.run();
-        } catch (AssertionError e) {
-            throw TestExecutionMode.annotateFailure(e);
         } finally {
-            this.isRandomizedToBatch = isPreviouslyRandomized;
             if (isChanged) {
-                setContextQueryEngine(activeContext, previousEngine);
+                activeContext.setQueryEngine(previousEngine);
             }
         }
     }

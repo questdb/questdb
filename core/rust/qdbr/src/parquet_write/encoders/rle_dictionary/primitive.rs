@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use parquet2::bloom_filter::BloomFilterBuilder;
 use std::fmt::Debug;
 use std::hash::Hash;
 use std::sync::{Arc, Mutex};
@@ -24,7 +24,7 @@ pub fn encode_simd<T, const UNSIGNED_STATS: bool>(
     last_partition_end: usize,
     primitive_type: &PrimitiveType,
     options: WriteOptions,
-    bloom_set: Option<Arc<Mutex<HashSet<u64>>>>,
+    bloom_set: Option<Arc<Mutex<BloomFilterBuilder>>>,
 ) -> ParquetResult<Vec<Page>>
 where
     T: NativeType + Nullable + Copy + Debug,
@@ -62,7 +62,7 @@ pub fn encode_simd_adaptive<T, const UNSIGNED_STATS: bool>(
     last_partition_end: usize,
     primitive_type: &PrimitiveType,
     options: WriteOptions,
-    bloom_set: Option<Arc<Mutex<HashSet<u64>>>>,
+    bloom_set: Option<Arc<Mutex<BloomFilterBuilder>>>,
     limits: AdaptiveDictLimits,
 ) -> ParquetResult<Option<Vec<Page>>>
 where
@@ -99,7 +99,7 @@ pub fn encode_int_notnull<T, P, const UNSIGNED_STATS: bool>(
     last_partition_end: usize,
     primitive_type: &PrimitiveType,
     options: WriteOptions,
-    bloom_set: Option<Arc<Mutex<HashSet<u64>>>>,
+    bloom_set: Option<Arc<Mutex<BloomFilterBuilder>>>,
 ) -> ParquetResult<Vec<Page>>
 where
     P: NativeType + num_traits::AsPrimitive<i64>,
@@ -133,7 +133,7 @@ pub fn encode_int_notnull_adaptive<T, P, const UNSIGNED_STATS: bool>(
     last_partition_end: usize,
     primitive_type: &PrimitiveType,
     options: WriteOptions,
-    bloom_set: Option<Arc<Mutex<HashSet<u64>>>>,
+    bloom_set: Option<Arc<Mutex<BloomFilterBuilder>>>,
     limits: AdaptiveDictLimits,
 ) -> ParquetResult<Option<Vec<Page>>>
 where
@@ -167,7 +167,7 @@ pub fn encode_int_nullable<T, P, const UNSIGNED_STATS: bool>(
     last_partition_end: usize,
     primitive_type: &PrimitiveType,
     options: WriteOptions,
-    bloom_set: Option<Arc<Mutex<HashSet<u64>>>>,
+    bloom_set: Option<Arc<Mutex<BloomFilterBuilder>>>,
 ) -> ParquetResult<Vec<Page>>
 where
     P: NativeType + num_traits::AsPrimitive<i64>,
@@ -200,7 +200,7 @@ pub fn encode_int_nullable_adaptive<T, P, const UNSIGNED_STATS: bool>(
     last_partition_end: usize,
     primitive_type: &PrimitiveType,
     options: WriteOptions,
-    bloom_set: Option<Arc<Mutex<HashSet<u64>>>>,
+    bloom_set: Option<Arc<Mutex<BloomFilterBuilder>>>,
     limits: AdaptiveDictLimits,
 ) -> ParquetResult<Option<Vec<Page>>>
 where

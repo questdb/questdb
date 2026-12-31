@@ -28,6 +28,7 @@ import io.questdb.Metrics;
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.CursorPrinter;
+import io.questdb.cairo.MicrosTimestampDriver;
 import io.questdb.cairo.O3PartitionJob;
 import io.questdb.cairo.read.FileReadPool;
 import io.questdb.cairo.read.IoFdCache;
@@ -96,8 +97,9 @@ public class IoWarmReadOptimizationTest extends AbstractCairoTest {
                     execute("CREATE TABLE " + tbl + " (x LONG, v VARCHAR, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY " + walClause);
                     execute("INSERT INTO " + tbl + " SELECT x, 'v1_' || x, ('2024-01-01'::TIMESTAMP + ((x - 1) / 100) * 86_400_000_000L + ((x - 1) % 100) * 1_000_000L)::TIMESTAMP FROM long_sequence(500)");
                     drainWalIfNeeded(isWal);
-                    assertBatchMatchesLegacy("SELECT count(), sum(x), max(v) FROM " + tbl);
-                    assertBatchMatchesLegacy("SELECT count(), sum(x), max(v) FROM " + tbl);
+                    // x = 1..500: sum = 125250, max('v1_' || x) = 'v1_99'
+                    assertBatchSql("SELECT count(), sum(x), max(v) FROM " + tbl, "count\tsum\tmax\n500\t125250\tv1_99\n");
+                    assertBatchSql("SELECT count(), sum(x), max(v) FROM " + tbl, "count\tsum\tmax\n500\t125250\tv1_99\n");
                     if (!Os.isWindows()) {
                         Assert.assertTrue("expected IoFdCache hits on warm repeat", engine.getIoFdCache().getHits() > 0);
                     }
@@ -106,7 +108,7 @@ public class IoWarmReadOptimizationTest extends AbstractCairoTest {
                     final long hitsBeforeAppend = engine.getIoFdCache().getHits();
                     execute("INSERT INTO " + tbl + " VALUES (10_000, 'tail_new', '2024-01-05T12:00:00.000000Z')");
                     drainWalIfNeeded(isWal);
-                    assertBatchMatchesLegacy("SELECT count(), sum(x), max(v) FROM " + tbl);
+                    assertBatchSql("SELECT count(), sum(x), max(v) FROM " + tbl, "count\tsum\tmax\n501\t135250\tv1_99\n");
                     if (!Os.isWindows()) {
                         Assert.assertTrue("in-order append must reuse cached fds", engine.getIoFdCache().getHits() > hitsBeforeAppend);
                     }
@@ -114,56 +116,59 @@ public class IoWarmReadOptimizationTest extends AbstractCairoTest {
                     // 3. O3 insert into an existing earlier partition (rewrites partition under new nameTxn)
                     execute("INSERT INTO " + tbl + " VALUES (20_000, 'o3_val', '2024-01-02T00:00:00.500000Z')");
                     drainWalIfNeeded(isWal);
-                    assertBatchMatchesLegacy("SELECT count(), sum(x), min(v), max(v) FROM " + tbl);
+                    assertBatchSql("SELECT count(), sum(x), min(v), max(v) FROM " + tbl, "count\tsum\tmin\tmax\n502\t155250\to3_val\tv1_99\n");
 
                     // 4. ALTER TABLE DROP PARTITION + re-insert into exact same partition timestamp!
+                    // Drops 2024-01-02: x = 101..200 (100 rows, sum = 15050) + o3_val (20000) -> 401 rows, sum = 120200.
                     execute("ALTER TABLE " + tbl + " DROP PARTITION LIST '2024-01-02'");
                     drainWalIfNeeded(isWal);
-                    assertBatchMatchesLegacy("SELECT count(), sum(x) FROM " + tbl);
+                    assertBatchSql("SELECT count(), sum(x) FROM " + tbl, "count\tsum\n401\t120200\n");
+                    // Re-inserts 50 rows with x + 50_000 (sum = 2_501_275) -> 451 rows, sum = 2_621_475.
                     execute("INSERT INTO " + tbl + " SELECT x + 50_000, 'reborn_' || x, ('2024-01-02'::TIMESTAMP + x * 1_000_000L)::TIMESTAMP FROM long_sequence(50)");
                     drainWalIfNeeded(isWal);
-                    assertBatchMatchesLegacy("SELECT count(), sum(x), max(v) FROM " + tbl);
+                    assertBatchSql("SELECT count(), sum(x), max(v) FROM " + tbl, "count\tsum\tmax\n451\t2621475\tv1_99\n");
 
                     // 5. ALTER TABLE ADD COLUMN + DROP COLUMN
                     execute("ALTER TABLE " + tbl + " ADD COLUMN extra DOUBLE");
                     execute("INSERT INTO " + tbl + " VALUES (30_000, 'with_extra', '2024-01-06T00:00:00.000000Z', 42.5)");
                     drainWalIfNeeded(isWal);
-                    assertBatchMatchesLegacy("SELECT count(), sum(x), sum(extra), max(v) FROM " + tbl);
+                    assertBatchSql("SELECT count(), sum(x), sum(extra), max(v) FROM " + tbl, "count\tsum\tsum1\tmax\n452\t2651475\t42.5\twith_extra\n");
                     execute("ALTER TABLE " + tbl + " DROP COLUMN extra");
                     drainWalIfNeeded(isWal);
-                    assertBatchMatchesLegacy("SELECT count(), sum(x), max(v) FROM " + tbl);
+                    assertBatchSql("SELECT count(), sum(x), max(v) FROM " + tbl, "count\tsum\tmax\n452\t2651475\twith_extra\n");
 
                     // 6. ALTER TABLE CONVERT PARTITION TO PARQUET (mixed Native + Parquet partitions)
                     execute("ALTER TABLE " + tbl + " CONVERT PARTITION TO PARQUET LIST '2024-01-01', '2024-01-03'");
                     drainWalIfNeeded(isWal);
-                    assertBatchMatchesLegacy("SELECT count(), sum(x), max(v) FROM " + tbl);
-                    assertBatchMatchesLegacy("SELECT count(), sum(x), max(v) FROM " + tbl);
+                    assertBatchSql("SELECT count(), sum(x), max(v) FROM " + tbl, "count\tsum\tmax\n452\t2651475\twith_extra\n");
+                    assertBatchSql("SELECT count(), sum(x), max(v) FROM " + tbl, "count\tsum\tmax\n452\t2651475\twith_extra\n");
 
                     // 7. TRUNCATE TABLE (partitioned) + re-insert with completely different values
                     execute("TRUNCATE TABLE " + tbl);
                     drainWalIfNeeded(isWal);
-                    assertBatchMatchesLegacy("SELECT count(), sum(x) FROM " + tbl);
+                    assertBatchSql("SELECT count(), sum(x) FROM " + tbl, "count\tsum\n0\tnull\n");
+                    // 80 rows: x * 7 -> sum = 7 * 80 * 81 / 2 = 22680, max('after_trunc_' || x) = 'after_trunc_9'.
                     execute("INSERT INTO " + tbl + " SELECT x * 7, 'after_trunc_' || x, ('2024-01-01'::TIMESTAMP + x * 1_000_000L)::TIMESTAMP FROM long_sequence(80)");
                     drainWalIfNeeded(isWal);
-                    assertBatchMatchesLegacy("SELECT count(), sum(x), max(v) FROM " + tbl);
+                    assertBatchSql("SELECT count(), sum(x), max(v) FROM " + tbl, "count\tsum\tmax\n80\t22680\tafter_trunc_9\n");
 
                     // 8. TRUNCATE TABLE on PARTITION BY NONE (in-place file truncation!)
                     execute("CREATE TABLE " + nonPart + " (x LONG, v VARCHAR)");
                     execute("INSERT INTO " + nonPart + " SELECT x, 'np1_' || x FROM long_sequence(200)");
-                    assertBatchMatchesLegacy("SELECT count(), sum(x), max(v) FROM " + nonPart);
-                    assertBatchMatchesLegacy("SELECT count(), sum(x), max(v) FROM " + nonPart);
+                    assertBatchSql("SELECT count(), sum(x), max(v) FROM " + nonPart, "count\tsum\tmax\n200\t20100\tnp1_99\n");
+                    assertBatchSql("SELECT count(), sum(x), max(v) FROM " + nonPart, "count\tsum\tmax\n200\t20100\tnp1_99\n");
                     execute("TRUNCATE TABLE " + nonPart);
                     execute("INSERT INTO " + nonPart + " SELECT x * 13, 'np2_' || x FROM long_sequence(50)");
-                    assertBatchMatchesLegacy("SELECT count(), sum(x), max(v) FROM " + nonPart);
+                    assertBatchSql("SELECT count(), sum(x), max(v) FROM " + nonPart, "count\tsum\tmax\n50\t16575\tnp2_9\n");
 
                     // 9. RENAME TABLE + query new name + recreate old name with different data
                     execute("RENAME TABLE " + tbl + " TO " + renamed);
                     drainWalIfNeeded(isWal);
-                    assertBatchMatchesLegacy("SELECT count(), sum(x), max(v) FROM " + renamed);
+                    assertBatchSql("SELECT count(), sum(x), max(v) FROM " + renamed, "count\tsum\tmax\n80\t22680\tafter_trunc_9\n");
                     execute("CREATE TABLE " + tbl + " (x LONG, v VARCHAR, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY " + walClause);
                     execute("INSERT INTO " + tbl + " SELECT x * 100, 'fresh_' || x, ('2024-01-01'::TIMESTAMP + x * 1_000_000L)::TIMESTAMP FROM long_sequence(30)");
                     drainWalIfNeeded(isWal);
-                    assertBatchMatchesLegacy("SELECT count(), sum(x), max(v) FROM " + tbl);
+                    assertBatchSql("SELECT count(), sum(x), max(v) FROM " + tbl, "count\tsum\tmax\n30\t46500\tfresh_9\n");
 
                     // 10. DROP TABLE + CREATE TABLE with same name + different schema/values
                     execute("DROP TABLE " + tbl);
@@ -171,7 +176,7 @@ public class IoWarmReadOptimizationTest extends AbstractCairoTest {
                     execute("CREATE TABLE " + tbl + " (x DOUBLE, v VARCHAR, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY " + walClause);
                     execute("INSERT INTO " + tbl + " SELECT x * 0.25, 'recreated_' || x, ('2024-01-01'::TIMESTAMP + x * 1_000_000L)::TIMESTAMP FROM long_sequence(40)");
                     drainWalIfNeeded(isWal);
-                    assertBatchMatchesLegacy("SELECT count(), sum(x), max(v) FROM " + tbl);
+                    assertBatchSql("SELECT count(), sum(x), max(v) FROM " + tbl, "count\tsum\tmax\n40\t205.0\trecreated_9\n");
 
                     // 11. engine.releaseInactive() evicts idle FDs under test TTL cleanly and subsequent queries re-warm
                     if (!Os.isWindows()) {
@@ -179,10 +184,11 @@ public class IoWarmReadOptimizationTest extends AbstractCairoTest {
                     }
                     engine.releaseInactive();
                     Assert.assertEquals(0, engine.getIoFdCache().getSize());
-                    assertBatchMatchesLegacy("SELECT count(), sum(x), max(v) FROM " + tbl);
+                    assertBatchSql("SELECT count(), sum(x), max(v) FROM " + tbl, "count\tsum\tmax\n40\t205.0\trecreated_9\n");
 
                     // 12. Concurrent reader + writer (appends + O3) while warm queries execute continuously
                     final AtomicBoolean stopWriter = new AtomicBoolean(false);
+                    final AtomicInteger writerInserts = new AtomicInteger(0);
                     final AtomicReference<Throwable> writerErr = new AtomicReference<>();
                     final CountDownLatch writerStarted = new CountDownLatch(1);
                     final Thread writer = new Thread(() -> {
@@ -195,6 +201,7 @@ public class IoWarmReadOptimizationTest extends AbstractCairoTest {
                                                 + "', ('2024-01-01'::TIMESTAMP + " + (i * 500_000L) + ")::TIMESTAMP)",
                                         writerCtx
                                 );
+                                writerInserts.incrementAndGet();
                                 if (isWal) {
                                     drainWalQueue();
                                 }
@@ -220,7 +227,20 @@ public class IoWarmReadOptimizationTest extends AbstractCairoTest {
                         throw new AssertionError("concurrent writer failed", writerErr.get());
                     }
                     drainWalIfNeeded(isWal);
-                    assertBatchMatchesLegacy("SELECT count(), sum(x), max(v) FROM " + renamed);
+                    final int inserted = writerInserts.get();
+                    final long expectedCount = 80L + inserted;
+                    final long expectedSum = 22_680L + inserted * 90_000L + (long) inserted * (inserted + 1) / 2L;
+                    String expectedMax = "after_trunc_9";
+                    for (int i = 1; i <= inserted; i++) {
+                        final String candidate = "conc_" + i;
+                        if (candidate.compareTo(expectedMax) > 0) {
+                            expectedMax = candidate;
+                        }
+                    }
+                    assertBatchSql(
+                            "SELECT count(), sum(x), max(v) FROM " + renamed,
+                            "count\tsum\tmax\n" + expectedCount + '\t' + expectedSum + '\t' + expectedMax + '\n'
+                    );
 
                     execute("DROP TABLE " + tbl);
                     execute("DROP TABLE " + renamed);
@@ -280,7 +300,7 @@ public class IoWarmReadOptimizationTest extends AbstractCairoTest {
             sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
             try {
                 // Warm query runs with custom facade (cache bypassed)
-                assertBatchMatchesLegacy("SELECT count(), sum(x), max(v) FROM io_fd_fault");
+                assertBatchSql("SELECT count(), sum(x), max(v) FROM io_fd_fault", "count\tsum\tmax\n500\t125250\tv_99\n");
                 Assert.assertEquals(0, engine.getIoFdCache().getSize());
 
                 // Inject open failure
@@ -309,7 +329,7 @@ public class IoWarmReadOptimizationTest extends AbstractCairoTest {
                 Assert.assertFalse("close fault must have been consumed", failClose.get());
 
                 // Table remains completely healthy
-                assertBatchMatchesLegacy("SELECT count(), sum(x), max(v) FROM io_fd_fault");
+                assertBatchSql("SELECT count(), sum(x), max(v) FROM io_fd_fault", "count\tsum\tmax\n500\t125250\tv_99\n");
             } finally {
                 sqlExecutionContext.setQueryEngine(prev);
             }
@@ -342,9 +362,39 @@ public class IoWarmReadOptimizationTest extends AbstractCairoTest {
                 final String wideSql = "SELECT count(), sum(x), max(v) FROM wide_l2";
                 final String lateSql = "SELECT count(), sum(x), max(v) FROM wide_l2 WHERE x % 100 = 0";
 
-                final StringSink expectedFixed = printWithEngine(compiler, ctx, fixedSql, QueryEngine.LEGACY);
-                final StringSink expectedWide = printWithEngine(compiler, ctx, wideSql, QueryEngine.LEGACY);
-                final StringSink expectedLate = printWithEngine(compiler, ctx, lateSql, QueryEngine.LEGACY);
+                final long rows = 262_144L;
+                final long sumX = rows * (rows + 1L) / 2L;
+                final StringSink expectedFixed = new StringSink();
+                expectedFixed.put("count\tsum\tsum1\tsum2\tsum3\n")
+                        .put(rows).put('\t')
+                        .put(sumX).put('\t')
+                        .put(sumX + rows).put('\t')
+                        .put(sumX + 2L * rows).put('\t')
+                        .put(sumX + 3L * rows).put('\n');
+
+                String maxWideV = "";
+                long lateCount = 0;
+                long lateSumX = 0;
+                String maxLateV = "";
+                final String pad84 = "w".repeat(84);
+                for (long x = 1; x <= rows; x++) {
+                    final String s = Long.toString(x);
+                    final String v = s + pad84.substring(s.length());
+                    if (v.compareTo(maxWideV) > 0) {
+                        maxWideV = v;
+                    }
+                    if (x % 100 == 0) {
+                        lateCount++;
+                        lateSumX += x;
+                        if (v.compareTo(maxLateV) > 0) {
+                            maxLateV = v;
+                        }
+                    }
+                }
+                final StringSink expectedWide = new StringSink();
+                expectedWide.put("count\tsum\tmax\n").put(rows).put('\t').put(sumX).put('\t').put(maxWideV).put('\n');
+                final StringSink expectedLate = new StringSink();
+                expectedLate.put("count\tsum\tmax\n").put(lateCount).put('\t').put(lateSumX).put('\t').put(maxLateV).put('\n');
 
                 // 1. Warm buffered io: use real Linux preadv2(RWF_NOWAIT) on Linux, and deterministic
                 //    NowaitReader on non-Linux so macOS CI never flakes on 500 us scheduler jitter.
@@ -356,8 +406,8 @@ public class IoWarmReadOptimizationTest extends AbstractCairoTest {
                 final long warmWideWindows;
                 final long warmFixedWindows;
                 try {
-                    TestUtils.assertEquals(expectedWide, printWithEngine(compiler, ctx, wideSql, QueryEngine.BATCH));
-                    TestUtils.assertEquals(expectedFixed, printWithEngine(compiler, ctx, fixedSql, QueryEngine.BATCH));
+                    TestUtils.assertEquals(expectedWide, printBatch(compiler, ctx, wideSql));
+                    TestUtils.assertEquals(expectedFixed, printBatch(compiler, ctx, fixedSql));
 
                     final PlanAnalysis warmWide = analyzeBatch(compiler, ctx, wideSql, expectedWide);
                     final PlanAnalysis warmFixed = analyzeBatch(compiler, ctx, fixedSql, expectedFixed);
@@ -409,9 +459,9 @@ public class IoWarmReadOptimizationTest extends AbstractCairoTest {
 
                 // 4. Late-filtered query maintains exact parity in both io and direct_io
                 setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "io");
-                TestUtils.assertEquals(expectedLate, printWithEngine(compiler, ctx, lateSql, QueryEngine.BATCH));
+                TestUtils.assertEquals(expectedLate, printBatch(compiler, ctx, lateSql));
                 setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "direct_io");
-                TestUtils.assertEquals(expectedLate, printWithEngine(compiler, ctx, lateSql, QueryEngine.BATCH));
+                TestUtils.assertEquals(expectedLate, printBatch(compiler, ctx, lateSql));
 
                 e.execute("DROP TABLE wide_l2", ctx);
             }, configuration, LOG);
@@ -441,6 +491,45 @@ public class IoWarmReadOptimizationTest extends AbstractCairoTest {
                 nativeQueries.add("SELECT count() FROM mp_warm WHERE v IS NOT NULL");
                 nativeQueries.add("SELECT count(), sum(x) FROM mp_warm WHERE ts BETWEEN '2024-01-02T00:01:00Z' AND '2024-01-08T00:05:00Z'");
 
+                final long baseTs = MicrosTimestampDriver.floor("2024-01-01");
+                final long loTs = MicrosTimestampDriver.floor("2024-01-02T00:01:00.000000Z");
+                final long hiTs = MicrosTimestampDriver.floor("2024-01-08T00:05:00.000000Z");
+                long allSum = 0;
+                long mod7Count = 0;
+                long mod7Sum = 0;
+                String mod7Max = "";
+                long betweenCount = 0;
+                long betweenSum = 0;
+                for (long x = 1; x <= 5_000; x++) {
+                    allSum += x;
+                    if (x % 7 == 0) {
+                        mod7Count++;
+                        mod7Sum += x;
+                        final String v = "val_" + x;
+                        if (v.compareTo(mod7Max) > 0) {
+                            mod7Max = v;
+                        }
+                    }
+                    final long ts = baseTs + ((x - 1) / 500) * 86_400_000_000L + ((x - 1) % 500) * 1_000_000L;
+                    if (ts >= loTs && ts <= hiTs) {
+                        betweenCount++;
+                        betweenSum += x;
+                    }
+                }
+                final ObjList<StringSink> expectedResults = new ObjList<>(4);
+                final StringSink exp0 = new StringSink();
+                exp0.put("count\tsum\tsum1\n5000\t").put(allSum).put('\t').put(allSum * 0.5).put('\n');
+                expectedResults.add(exp0);
+                final StringSink exp1 = new StringSink();
+                exp1.put("count\tsum\tmax\n").put(mod7Count).put('\t').put(mod7Sum).put('\t').put(mod7Max).put('\n');
+                expectedResults.add(exp1);
+                final StringSink exp2 = new StringSink();
+                exp2.put("count\n5000\n");
+                expectedResults.add(exp2);
+                final StringSink exp3 = new StringSink();
+                exp3.put("count\tsum\n").put(betweenCount).put('\t').put(betweenSum).put('\n');
+                expectedResults.add(exp3);
+
                 final IoFdCache fdCache = e.getIoFdCache();
                 final FileReadPool pool = e.getFileReadPool();
                 fdCache.clear();
@@ -449,9 +538,8 @@ public class IoWarmReadOptimizationTest extends AbstractCairoTest {
                 final long locksBeforeCold = pool.getSubmitLockCount();
                 for (int q = 0, n = nativeQueries.size(); q < n; q++) {
                     final String sql = nativeQueries.getQuick(q);
-                    final StringSink expected = printWithEngine(compiler, ctx, sql, QueryEngine.LEGACY);
-                    final StringSink actual = printWithEngine(compiler, ctx, sql, QueryEngine.BATCH);
-                    TestUtils.assertEquals(sql, expected, actual);
+                    final StringSink actual = printBatch(compiler, ctx, sql);
+                    TestUtils.assertEquals(sql, expectedResults.getQuick(q), actual);
                 }
                 final long coldLocks = pool.getSubmitLockCount() - locksBeforeCold;
                 Assert.assertTrue("cold multi-partition pass must submit async tasks", coldLocks > 0);
@@ -472,9 +560,8 @@ public class IoWarmReadOptimizationTest extends AbstractCairoTest {
                     for (int iter = 0; iter < 3; iter++) {
                         for (int q = 0; q < 3; q++) {
                             final String sql = nativeQueries.getQuick(q);
-                            final StringSink expected = printWithEngine(compiler, ctx, sql, QueryEngine.LEGACY);
-                            final StringSink actual = printWithEngine(compiler, ctx, sql, QueryEngine.BATCH);
-                            TestUtils.assertEquals(sql, expected, actual);
+                            final StringSink actual = printBatch(compiler, ctx, sql);
+                            TestUtils.assertEquals(sql, expectedResults.getQuick(q), actual);
                         }
                     }
                     if (!Os.isWindows()) {
@@ -488,20 +575,18 @@ public class IoWarmReadOptimizationTest extends AbstractCairoTest {
 
                 // Interval query with boundary Search also reuses ts.d FD from IoFdCache with 0 new misses!
                 final long missesBeforeBetween = fdCache.getMisses();
-                final StringSink expectedBetween = printWithEngine(compiler, ctx, nativeQueries.getQuick(3), QueryEngine.LEGACY);
-                final StringSink actualBetween = printWithEngine(compiler, ctx, nativeQueries.getQuick(3), QueryEngine.BATCH);
-                TestUtils.assertEquals(expectedBetween, actualBetween);
+                final StringSink actualBetween = printBatch(compiler, ctx, nativeQueries.getQuick(3));
+                TestUtils.assertEquals(expectedResults.getQuick(3), actualBetween);
                 if (!Os.isWindows()) {
                     Assert.assertEquals("boundary interval search must reuse cached ts.d fd", missesBeforeBetween, fdCache.getMisses());
                 }
 
                 // Convert 2 partitions to Parquet: Parquet partitions reuse data.parquet FD from IoFdCache!
                 e.execute("ALTER TABLE mp_warm CONVERT PARTITION TO PARQUET LIST '2024-01-01', '2024-01-02'", ctx);
-                final StringSink expectedMixed = printWithEngine(compiler, ctx, nativeQueries.getQuick(0), QueryEngine.LEGACY);
-                TestUtils.assertEquals(expectedMixed, printWithEngine(compiler, ctx, nativeQueries.getQuick(0), QueryEngine.BATCH));
+                TestUtils.assertEquals(expectedResults.getQuick(0), printBatch(compiler, ctx, nativeQueries.getQuick(0)));
                 final long missesAfterFirstMixed = fdCache.getMisses();
                 final long hitsAfterFirstMixed = fdCache.getHits();
-                TestUtils.assertEquals(expectedMixed, printWithEngine(compiler, ctx, nativeQueries.getQuick(0), QueryEngine.BATCH));
+                TestUtils.assertEquals(expectedResults.getQuick(0), printBatch(compiler, ctx, nativeQueries.getQuick(0)));
                 if (!Os.isWindows()) {
                     Assert.assertEquals("repeat mixed native+parquet query must incur 0 FD cache misses", missesAfterFirstMixed, fdCache.getMisses());
                     Assert.assertTrue("repeat mixed query must hit FD cache", fdCache.getHits() > hitsAfterFirstMixed);
@@ -532,15 +617,14 @@ public class IoWarmReadOptimizationTest extends AbstractCairoTest {
         }
     }
 
-    private static StringSink printWithEngine(
+    private static StringSink printBatch(
             SqlCompiler compiler,
             SqlExecutionContext ctx,
-            String sql,
-            QueryEngine qe
+            String sql
     ) throws Exception {
         final StringSink sink = new StringSink();
         final QueryEngine prev = ctx.getQueryEngine();
-        ctx.setQueryEngine(qe);
+        ctx.setQueryEngine(QueryEngine.BATCH);
         try (RecordCursorFactory f = compiler.compile(sql, ctx).getRecordCursorFactory();
              RecordCursor c = f.getCursor(ctx)) {
             CursorPrinter.println(c, f.getMetadata(), sink);
@@ -550,13 +634,10 @@ public class IoWarmReadOptimizationTest extends AbstractCairoTest {
         return sink;
     }
 
-    private void assertBatchMatchesLegacy(String sql) throws Exception {
-        final StringSink expected = new StringSink();
+    private void assertBatchSql(String sql, String expected) throws Exception {
         final StringSink actual = new StringSink();
         final QueryEngine prev = sqlExecutionContext.getQueryEngine();
         try {
-            sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
-            printSql(sql, expected);
             sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
             printSql(sql, actual);
             TestUtils.assertEquals(sql, expected, actual);

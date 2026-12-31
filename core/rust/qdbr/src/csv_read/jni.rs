@@ -741,6 +741,7 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_csv_CsvNativeDecoder
     spill_dir_ptr: *const u8,
     spill_dir_len: jint,
     spill_budget_bytes: jlong,
+    ram_spill_budget_bytes: jlong,
     cancel_flag_addr: jlong,
 ) -> *mut AsyncJob {
     let env = &mut env;
@@ -772,6 +773,7 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_csv_CsvNativeDecoder
                 || file_path_len < 0
                 || spill_dir_len < 0
                 || spill_budget_bytes < 0
+                || ram_spill_budget_bytes < 0
             {
                 return Err(CsvError::invalid_config(
                     "invalid arguments to CsvNativeDecoder.copyIngestStageStart",
@@ -915,6 +917,7 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_csv_CsvNativeDecoder
     let skip_bad = skip_bad_rows != 0;
     let workers_u = worker_count.max(1) as usize;
     let spill_budget_u = spill_budget_bytes as usize;
+    let ram_spill_budget_u = ram_spill_budget_bytes as usize;
     let cancel_addr = cancel_flag_addr as usize;
 
     AsyncJob::start(move || {
@@ -952,6 +955,7 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_csv_CsvNativeDecoder
             workers_u,
             spill_dir,
             spill_budget_u,
+            ram_spill_budget_u,
             cancel_flag,
         )
     })
@@ -1222,6 +1226,7 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_csv_CsvNativeDecoder
     is_statistics_enabled: jboolean,
     is_raw_array_encoding: jboolean,
     row_group_size: jlong,
+    row_group_max_bytes: jlong,
     data_page_size: jlong,
     version: jint,
     bloom_filter_fpp: jdouble,
@@ -1230,7 +1235,8 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_csv_CsvNativeDecoder
     cancel_flag_addr: jlong,
 ) -> *mut AsyncJob {
     let env = &mut env;
-    if session_ptr.is_null() || target_count < 0 || symbol_desc_count < 0 {
+    if session_ptr.is_null() || target_count < 0 || symbol_desc_count < 0 || row_group_max_bytes < 0
+    {
         return CairoException::new("invalid arguments in copyIngestFinalizeParquetStart")
             .throw(env);
     }
@@ -1249,6 +1255,11 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_csv_CsvNativeDecoder
         raw_array_encoding: is_raw_array_encoding != 0,
         row_group_size: if row_group_size > 0 {
             Some(row_group_size as usize)
+        } else {
+            None
+        },
+        row_group_max_bytes: if row_group_max_bytes > 0 {
+            Some(row_group_max_bytes as usize)
         } else {
             None
         },

@@ -33,13 +33,16 @@ import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
+import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.mp.WorkerPoolMode;
 import io.questdb.std.Files;
+import io.questdb.std.datetime.microtime.MicrosFormatUtils;
 import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
@@ -53,6 +56,9 @@ import org.junit.Test;
 
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Paths;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -141,13 +147,14 @@ public class NativeMmapSparseLateReadTest extends AbstractCairoTest {
 
             // Sparse hit covering out-of-line UTF-8, huge 70 KiB string, STRING, BINARY, 1D & 2D arrays, plus EOF row.
             spy.reset();
-            assertMatchesLegacy(
-                    engine,
+            final PrintedResult sparseAllOut = assertSparseMatchesBaseline(
                     compiler,
                     context,
                     "SELECT id, v, s, b, a, a2 FROM var_types WHERE id IN (0, 1, 2, 3, 4, 5, 6, 7, 8, 9) ORDER BY ts",
                     spy
             );
+            Assert.assertEquals(320L, sparseAllOut.rows());
+            TestUtils.assertContains(sparseAllOut.text(), "eof_13bytes!!");
             Assert.assertTrue("expected v.d pread", spy.dataReads("v") > 0);
             Assert.assertTrue("expected s.d pread", spy.dataReads("s") > 0);
             Assert.assertTrue("expected b.d pread", spy.dataReads("b") > 0);
@@ -156,33 +163,41 @@ public class NativeMmapSparseLateReadTest extends AbstractCairoTest {
 
             // Backward scan over sparse varlen columns + LIMIT.
             spy.reset();
-            assertMatchesLegacy(
-                    engine,
+            final PrintedResult backwardLimOut = assertSparseMatchesBaseline(
                     compiler,
                     context,
                     "SELECT id, v, s, b, a, a2 FROM var_types WHERE id = 8 ORDER BY ts DESC LIMIT 15",
                     spy
             );
+            Assert.assertEquals(15L, backwardLimOut.rows());
             Assert.assertTrue("expected v.d pread on backward scan", spy.dataReads("v") > 0);
             Assert.assertTrue("expected s.d pread on backward scan", spy.dataReads("s") > 0);
             Assert.assertTrue("expected b.d pread on backward scan", spy.dataReads("b") > 0);
             Assert.assertTrue("expected a.d pread on backward scan", spy.dataReads("a") > 0);
 
             // Sparse hit where every surviving VARCHAR row is NULL or <= 9B inlined: zero v.d preads!
+            final StringBuilder expectedInlined = new StringBuilder();
+            for (int block = 0; block < 32; block++) {
+                expectedInlined.append("1\t\n");
+                expectedInlined.append("2\t\n");
+                expectedInlined.append("3\ta\n");
+                expectedInlined.append("4\t123456789\n");
+                expectedInlined.append("6\tééé\n");
+                expectedInlined.append("7\t😀😀\n");
+            }
             spy.reset();
-            assertMatchesLegacy(
-                    engine,
+            assertSparseMatchesExpected(
                     compiler,
                     context,
                     "SELECT id, v FROM var_types WHERE id IN (1, 2, 3, 4, 6, 7) ORDER BY ts",
+                    expectedInlined,
                     spy
             );
             Assert.assertEquals("all-null/inlined sparse VARCHAR must not pread v.d", 0, spy.dataReads("v"));
 
             // Verify GROUP BY and ORDER BY consuming materialized SparseStorage values.
             spy.reset();
-            assertMatchesLegacy(
-                    engine,
+            assertSparseMatchesBaseline(
                     compiler,
                     context,
                     "SELECT v, count(), avg(a[1]) FROM var_types WHERE id IN (1, 2, 5, 8, 9) GROUP BY v ORDER BY v",
@@ -237,12 +252,43 @@ public class NativeMmapSparseLateReadTest extends AbstractCairoTest {
                     context
             );
 
+            final List<String> colTopRows = new ArrayList<>();
+            for (long x = 17; x <= 8_000; x += 400) {
+                colTopRows.add("17\tbase-" + lpad(x, 180, 'b') + "\t\t\tnull\n");
+            }
+            for (long x = 17; x <= 12_000; x += 400) {
+                final StringBuilder arr = new StringBuilder("[");
+                for (int i = 0; i < 10; i++) {
+                    if (i > 0) {
+                        arr.append(',');
+                    }
+                    arr.append((double) (x + i));
+                }
+                arr.append(']');
+                colTopRows.add("17\tbase2-" + lpad(x, 180, 'b')
+                        + "\tadded-v-" + lpad(x, 200, 'v')
+                        + "\tadded-s-" + lpad(x, 120, 's')
+                        + '\t' + arr + '\n');
+            }
+            final StringBuilder expectedColTopAsc = new StringBuilder();
+            for (String row : colTopRows) {
+                expectedColTopAsc.append(row);
+            }
+            final StringBuilder expectedColTopDesc = new StringBuilder();
+            for (int i = colTopRows.size() - 1; i >= 0; i--) {
+                expectedColTopDesc.append(colTopRows.get(i));
+            }
+            final StringBuilder expectedColTopLim5 = new StringBuilder();
+            for (long x = 11_617; x >= 10_017; x -= 400) {
+                expectedColTopLim5.append("17\tadded-v-").append(lpad(x, 200, 'v')).append('\n');
+            }
+
             spy.reset();
-            assertMatchesLegacy(
-                    engine,
+            assertSparseMatchesExpected(
                     compiler,
                     context,
                     "SELECT id, base_v, added_v, added_s, added_a FROM col_top WHERE id = 17 ORDER BY ts",
+                    expectedColTopAsc,
                     spy
             );
             Assert.assertTrue("expected added_v.d pread after columnTop", spy.dataReads("added_v") > 0);
@@ -250,21 +296,21 @@ public class NativeMmapSparseLateReadTest extends AbstractCairoTest {
             Assert.assertTrue("expected added_a.d pread after columnTop", spy.dataReads("added_a") > 0);
 
             spy.reset();
-            assertMatchesLegacy(
-                    engine,
+            assertSparseMatchesExpected(
                     compiler,
                     context,
                     "SELECT id, base_v, added_v, added_s, added_a FROM col_top WHERE id = 17 ORDER BY ts DESC",
+                    expectedColTopDesc,
                     spy
             );
             Assert.assertTrue("expected added_v.d pread on backward scan with columnTop", spy.dataReads("added_v") > 0);
 
             spy.reset();
-            assertMatchesLegacy(
-                    engine,
+            assertSparseMatchesExpected(
                     compiler,
                     context,
                     "SELECT id, added_v FROM col_top WHERE id = 17 ORDER BY ts DESC LIMIT 5",
+                    expectedColTopLim5,
                     spy
             );
 
@@ -288,12 +334,16 @@ public class NativeMmapSparseLateReadTest extends AbstractCairoTest {
                             """,
                     context
             );
+            final StringBuilder expectedNone = new StringBuilder();
+            for (long x = 23; x <= 16_000; x += 500) {
+                expectedNone.append("23\thttps://none.example/").append(lpad(x, 200, 'n')).append('\n');
+            }
             spy.reset();
-            assertMatchesLegacy(
-                    engine,
+            assertSparseMatchesExpected(
                     compiler,
                     context,
                     "SELECT id, url FROM col_top_none WHERE id = 23",
+                    expectedNone,
                     spy
             );
             Assert.assertTrue("expected url.d pread on PARTITION BY NONE table", spy.dataReads("url") > 0);
@@ -323,12 +373,17 @@ public class NativeMmapSparseLateReadTest extends AbstractCairoTest {
                     context
             );
             engine.execute("ALTER TABLE col_top_mixed CONVERT PARTITION TO PARQUET WHERE ts < '2024-04-02'", context);
+            final StringBuilder expectedMixed = new StringBuilder();
+            for (long x = 300; x <= 20_000; x += 600) {
+                expectedMixed.append(x % 500).append("\tGoogle hit ").append(lpad(x, 80, 't'))
+                        .append("\thttps://example.org/").append(lpad(x, 200, 'u')).append('\n');
+            }
             spy.reset();
-            assertMatchesLegacy(
-                    engine,
+            assertSparseMatchesExpected(
                     compiler,
                     context,
                     "SELECT id, title, url FROM col_top_mixed WHERE title LIKE '%Google%' AND url NOT LIKE '%.google.%' ORDER BY ts",
+                    expectedMixed,
                     spy
             );
             Assert.assertTrue("expected url.d pread on native partition of mixed table", spy.dataReads("url") > 0);
@@ -369,11 +424,25 @@ public class NativeMmapSparseLateReadTest extends AbstractCairoTest {
             );
             drainWalQueue();
 
+            final List<TimestampedRow> walRows = new ArrayList<>();
+            for (long x = 11; x <= 12_000; x += 400) {
+                walRows.add(new TimestampedRow((x - 1) * 1_000_000L, "11\thttps://wal.example/" + lpad(x, 200, 'w') + "\n"));
+            }
+            for (long x = 11; x <= 4_000; x += 400) {
+                walRows.add(new TimestampedRow((x - 1) * 1_500_000L + 500_000L, "11\thttps://wal-ooo.example/" + lpad(x, 200, 'o') + "\n"));
+            }
+            walRows.sort(Comparator.comparingLong(TimestampedRow::ts));
+            final StringBuilder expectedWal = new StringBuilder();
+            for (TimestampedRow r : walRows) {
+                expectedWal.append(r.line());
+            }
+
             walSpy.reset();
-            assertMatchesLegacy(
+            assertSparseMatchesExpected(
                     engine,
                     sqlExecutionContext,
                     "SELECT id, url FROM wal_sparse WHERE id = 11 ORDER BY ts",
+                    expectedWal,
                     walSpy
             );
             Assert.assertTrue("expected url.d pread on WAL table", walSpy.dataReads("url") > 0);
@@ -409,13 +478,17 @@ public class NativeMmapSparseLateReadTest extends AbstractCairoTest {
             );
 
             final String sql = "SELECT id, url FROM fault_tbl WHERE id = 13 ORDER BY ts";
-            final String expected = print(engine, compiler, context, sql, QueryEngine.LEGACY);
+            final StringBuilder expectedBuf = new StringBuilder();
+            for (long x = 13; x <= 16_000; x += 500) {
+                expectedBuf.append("13\thttps://fault.example/").append(lpad(x, 220, 'u')).append('\n');
+            }
+            final String expected = expectedBuf.toString();
 
-            // 1. Partial pread return (max 17 bytes per read call) must loop cleanly and match legacy.
+            // 1. Partial pread return (max 17 bytes per read call) must loop cleanly and match expected rows.
             spy.reset();
             spy.maxReadChunkBytes.set(17);
             try {
-                final String actual = printTracked(engine, compiler, context, sql, spy);
+                final String actual = printTracked(compiler, context, sql, spy);
                 TestUtils.assertEquals("partial pread chunking", expected, actual);
                 Assert.assertTrue("expected many chunked preads on url.d", spy.dataReads("url") > 10);
             } finally {
@@ -426,7 +499,7 @@ public class NativeMmapSparseLateReadTest extends AbstractCairoTest {
             spy.reset();
             spy.failOpen.set(true);
             try {
-                final String actual = printTracked(engine, compiler, context, sql, spy);
+                final String actual = printTracked(compiler, context, sql, spy);
                 TestUtils.assertEquals("openRONoCache fallback", expected, actual);
                 Assert.assertEquals("no pread when openRONoCache fails", 0, spy.dataReads("url"));
             } finally {
@@ -438,7 +511,7 @@ public class NativeMmapSparseLateReadTest extends AbstractCairoTest {
             spy.failReadResult.set(-1);
             try {
                 try {
-                    printTracked(engine, compiler, context, sql, spy);
+                    printTracked(compiler, context, sql, spy);
                     Assert.fail("expected CairoException on pread I/O error");
                 } catch (CairoException e) {
                     TestUtils.assertContains(e.getFlyweightMessage(), "could not read sparse native column data");
@@ -448,7 +521,7 @@ public class NativeMmapSparseLateReadTest extends AbstractCairoTest {
             }
             // Verify table & query still work cleanly after I/O failure
             spy.reset();
-            TestUtils.assertEquals("post-io-error query", expected, printTracked(engine, compiler, context, sql, spy));
+            TestUtils.assertEquals("post-io-error query", expected, printTracked(compiler, context, sql, spy));
             Assert.assertTrue("expected url.d pread after recovery", spy.dataReads("url") > 0);
 
             // 4. pread unexpected EOF (0) must throw CairoException, leak nothing, and leave table usable.
@@ -456,7 +529,7 @@ public class NativeMmapSparseLateReadTest extends AbstractCairoTest {
             spy.failReadResult.set(0);
             try {
                 try {
-                    printTracked(engine, compiler, context, sql, spy);
+                    printTracked(compiler, context, sql, spy);
                     Assert.fail("expected CairoException on pread EOF");
                 } catch (CairoException e) {
                     TestUtils.assertContains(e.getFlyweightMessage(), "could not read sparse native column data");
@@ -465,7 +538,7 @@ public class NativeMmapSparseLateReadTest extends AbstractCairoTest {
                 spy.failReadResult.set(Integer.MIN_VALUE);
             }
             spy.reset();
-            TestUtils.assertEquals("post-eof-error query", expected, printTracked(engine, compiler, context, sql, spy));
+            TestUtils.assertEquals("post-eof-error query", expected, printTracked(compiler, context, sql, spy));
 
             // 4b. fadvise failure must close the newly opened fd cleanly (zero fd leak) and leave table usable.
             if (Files.POSIX_FADV_RANDOM >= 0) {
@@ -473,7 +546,7 @@ public class NativeMmapSparseLateReadTest extends AbstractCairoTest {
                 spy.failFadvise.set(true);
                 try {
                     try {
-                        printTracked(engine, compiler, context, sql, spy);
+                        printTracked(compiler, context, sql, spy);
                         Assert.fail("expected injected fadvise failure");
                     } catch (CairoException e) {
                         TestUtils.assertContains(e.getFlyweightMessage(), "injected fadvise failure");
@@ -482,7 +555,7 @@ public class NativeMmapSparseLateReadTest extends AbstractCairoTest {
                     spy.failFadvise.set(false);
                 }
                 spy.reset();
-                TestUtils.assertEquals("post-fadvise-error query", expected, printTracked(engine, compiler, context, sql, spy));
+                TestUtils.assertEquals("post-fadvise-error query", expected, printTracked(compiler, context, sql, spy));
                 Assert.assertTrue("expected url.d pread after fadvise recovery", spy.dataReads("url") > 0);
             }
 
@@ -529,7 +602,7 @@ public class NativeMmapSparseLateReadTest extends AbstractCairoTest {
             node1.setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_LATE_MATERIALIZATION_ENABLED, false);
             try {
                 spy.reset();
-                TestUtils.assertEquals("late mat disabled", expected, printTracked(engine, compiler, context, sql, spy));
+                TestUtils.assertEquals("late mat disabled", expected, printTracked(compiler, context, sql, spy));
                 Assert.assertEquals("expected zero preads when late materialization is disabled", 0, spy.dataReads("url"));
             } finally {
                 node1.setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_LATE_MATERIALIZATION_ENABLED, true);
@@ -578,11 +651,11 @@ public class NativeMmapSparseLateReadTest extends AbstractCairoTest {
             // Stage 0 evaluates search_phrase <> '' (aux-only) AND title LIKE '%Google%' (mmap sequential).
             // Stage 1 evaluates url NOT LIKE '%.google.%' over sparse pread url.d; search_phrase.d is NEVER pread!
             spy.reset();
-            assertMatchesLegacy(
-                    engine,
+            assertSparseMatchesExpected(
                     compiler,
                     context,
                     "SELECT count() FROM hits_sparse WHERE title LIKE '%Google%' AND url NOT LIKE '%.google.%' AND search_phrase <> ''",
+                    "48\n",
                     spy
             );
             Assert.assertTrue("expected url.d opened for sparse pread", spy.dataOpens("url") > 0);
@@ -597,12 +670,18 @@ public class NativeMmapSparseLateReadTest extends AbstractCairoTest {
             Assert.assertEquals("Stage-0 sequential title.d must stay on mmap", 0, spy.dataOpens("title"));
 
             // 2. Same filter projecting search_phrase, url, referer: all three use sparse pread!
+            final StringBuilder expectedQ22Rows = new StringBuilder();
+            for (long x = 250; x <= 24_000; x += 500) {
+                expectedQ22Rows.append("query-term-").append(lpad(x, 180, 'q'))
+                        .append("\thttps://news.example.org/p/").append(lpad(x, 200, 'u'))
+                        .append("\thttps://ref.example.org/r/").append(lpad(x, 180, 'r')).append('\n');
+            }
             spy.reset();
-            assertMatchesLegacy(
-                    engine,
+            assertSparseMatchesExpected(
                     compiler,
                     context,
                     "SELECT search_phrase, url, referer FROM hits_sparse WHERE title LIKE '%Google%' AND url NOT LIKE '%.google.%' AND search_phrase <> '' ORDER BY ts",
+                    expectedQ22Rows,
                     spy
             );
             Assert.assertTrue("expected url.d sparse pread", spy.dataReads("url") > 0);
@@ -612,11 +691,11 @@ public class NativeMmapSparseLateReadTest extends AbstractCairoTest {
 
             // 3. Zero-hit sparse filter: neither Stage 1 nor payload .d files are ever opened or pread!
             spy.reset();
-            assertMatchesLegacy(
-                    engine,
+            assertSparseMatchesExpected(
                     compiler,
                     context,
                     "SELECT search_phrase, url, referer FROM hits_sparse WHERE title LIKE '%NeverExistsToken%' AND url NOT LIKE '%.google.%' AND search_phrase <> ''",
+                    "",
                     spy
             );
             Assert.assertEquals("zero-hit filter must not open url.d", 0, spy.dataOpens("url"));
@@ -625,11 +704,11 @@ public class NativeMmapSparseLateReadTest extends AbstractCairoTest {
 
             // 4. Globally aux-only projections over selective filter must never pread .d!
             spy.reset();
-            assertMatchesLegacy(
-                    engine,
+            assertSparseMatchesExpected(
                     compiler,
                     context,
                     "SELECT count(url), sum(length_bytes(referer)) FROM hits_sparse WHERE counter_id = 7",
+                    "240\t49440\n",
                     spy
             );
             Assert.assertEquals("aux-only count(url) must not pread url.d", 0, spy.dataOpens("url"));
@@ -669,6 +748,21 @@ public class NativeMmapSparseLateReadTest extends AbstractCairoTest {
             engine.execute("INSERT INTO dim_keys VALUES (17, 'seventeen'), (29, 'twenty-nine')", context);
 
             // 1. Compiled query reuse with changing bind variables: sparse -> dense -> sparse!
+            final StringBuilder expectedBind17 = new StringBuilder();
+            final StringBuilder expectedBind1 = new StringBuilder();
+            final StringBuilder expectedBind29 = new StringBuilder();
+            for (long x = 1; x <= 48_000; x++) {
+                final int id = (int) (x % 500);
+                final int k = (x % 2 == 0) ? 1 : id;
+                if (k == 17) {
+                    expectedBind17.append(id).append("\thttps://reuse.example/").append(lpad(x, 200, 'r')).append('\n');
+                } else if (k == 1) {
+                    expectedBind1.append(id).append("\thttps://reuse.example/").append(lpad(x, 200, 'r')).append('\n');
+                } else if (k == 29) {
+                    expectedBind29.append(id).append("\thttps://reuse.example/").append(lpad(x, 200, 'r')).append('\n');
+                }
+            }
+
             final String bindSql = "SELECT id, url FROM reuse_tbl WHERE k = $1 ORDER BY ts";
             final QueryEngine prevEngine = context.getQueryEngine();
             try {
@@ -679,21 +773,21 @@ public class NativeMmapSparseLateReadTest extends AbstractCairoTest {
                     spy.reset();
                     final String actual1 = runFactoryTracked(factory, context, spy);
                     Assert.assertTrue("expected url.d pread on sparse bind value", spy.dataReads("url") > 0);
-                    TestUtils.assertEquals("sparse bind 17", print(engine, compiler, context, "SELECT id, url FROM reuse_tbl WHERE k = 17 ORDER BY ts", QueryEngine.LEGACY), actual1);
+                    TestUtils.assertEquals("sparse bind 17", expectedBind17, actual1);
 
                     // Run 2: dense (k = 1, 50% rows) -> dense backoff, zero pread!
                     context.getBindVariableService().setInt(0, 1);
                     spy.reset();
                     final String actual2 = runFactoryTracked(factory, context, spy);
                     Assert.assertEquals("expected zero url.d pread on dense bind value", 0, spy.dataReads("url"));
-                    TestUtils.assertEquals("dense bind 1", print(engine, compiler, context, "SELECT id, url FROM reuse_tbl WHERE k = 1 ORDER BY ts", QueryEngine.LEGACY), actual2);
+                    TestUtils.assertEquals("dense bind 1", expectedBind1, actual2);
 
                     // Run 3: sparse again (k = 29) -> re-engages sparse pread!
                     context.getBindVariableService().setInt(0, 29);
                     spy.reset();
                     final String actual3 = runFactoryTracked(factory, context, spy);
                     Assert.assertTrue("expected url.d pread on second sparse bind value", spy.dataReads("url") > 0);
-                    TestUtils.assertEquals("sparse bind 29", print(engine, compiler, context, "SELECT id, url FROM reuse_tbl WHERE k = 29 ORDER BY ts", QueryEngine.LEGACY), actual3);
+                    TestUtils.assertEquals("sparse bind 29", expectedBind29, actual3);
 
                     // Run 4: early cursor close after 1 row must not leak fds or native memory.
                     context.getBindVariableService().setInt(0, 17);
@@ -724,12 +818,21 @@ public class NativeMmapSparseLateReadTest extends AbstractCairoTest {
                             """,
                     context
             );
+            final StringBuilder expectedJoin = new StringBuilder();
+            for (long x = 1; x <= 32_000; x++) {
+                final int k = (int) (x % 500);
+                if (k == 17) {
+                    expectedJoin.append("17\tseventeen\thttps://join.example/").append(lpad(x, 200, 'j')).append('\n');
+                } else if (k == 29) {
+                    expectedJoin.append("29\ttwenty-nine\thttps://join.example/").append(lpad(x, 200, 'j')).append('\n');
+                }
+            }
             spy.reset();
-            assertMatchesLegacy(
-                    engine,
+            assertSparseMatchesExpected(
                     compiler,
                     context,
                     "SELECT r.id, d.label, r.url FROM reuse_tbl r JOIN dim_keys d ON r.k = d.k ORDER BY r.ts",
+                    expectedJoin,
                     spy
             );
         }, configuration, LOG));
@@ -774,23 +877,34 @@ public class NativeMmapSparseLateReadTest extends AbstractCairoTest {
 
             // 1. Sequential full scan: ZERO preads!
             spy.reset();
-            assertMatchesLegacy(
-                    engine,
+            assertSparseMatchesExpected(
                     compiler,
                     context,
                     "SELECT count(), sum(length_bytes(url)) FROM seesaw_tbl",
+                    "60000\t13380000\n",
                     spy
             );
             Assert.assertEquals("sequential scan must not open url.d", 0, spy.dataOpens("url"));
             Assert.assertEquals("sequential scan must not pread url.d", 0, spy.dataReads("url"));
 
             // 2. High-selectivity filter (90% kept): adaptive dense backoff -> ZERO preads!
+            final long seesawBase = MicrosFormatUtils.parseTimestamp("2024-08-01T00:00:00.000000Z");
+            final StringSink expectedDenseLim100 = new StringSink();
+            int emitted = 0;
+            for (long x = 1; x <= 60_000 && emitted < 100; x++) {
+                if (x % 100 >= 10) {
+                    MicrosFormatUtils.appendDateTimeUSec(expectedDenseLim100, seesawBase + (x - 1) * 1_000_000L);
+                    expectedDenseLim100.put("\thttps://seesaw.example/").put(lpad(x, 200, 'u'))
+                            .put("\tTitle ").put(lpad(x, 100, 't')).put('\n');
+                    emitted++;
+                }
+            }
             spy.reset();
-            assertMatchesLegacy(
-                    engine,
+            assertSparseMatchesExpected(
                     compiler,
                     context,
                     "SELECT ts, url, title FROM seesaw_tbl WHERE id >= 10 ORDER BY ts LIMIT 100",
+                    expectedDenseLim100,
                     spy
             );
             Assert.assertEquals("dense filter must not open url.d", 0, spy.dataOpens("url"));
@@ -799,11 +913,11 @@ public class NativeMmapSparseLateReadTest extends AbstractCairoTest {
             // 3. Clustered/dense-page filter (~10% rows, every 10th row -> stride ~2 KiB touches EVERY 4 KiB OS page):
             // OS-page sparsity gate must keep it on sequential mmap with ZERO preads!
             spy.reset();
-            assertMatchesLegacy(
-                    engine,
+            assertSparseMatchesExpected(
                     compiler,
                     context,
                     "SELECT count() FROM seesaw_tbl WHERE id % 10 = 0 AND url LIKE '%seesaw%'",
+                    "6000\n",
                     spy
             );
             Assert.assertEquals("dense-page 10% filter must stay on mmap", 0, spy.dataReads("url"));
@@ -811,11 +925,11 @@ public class NativeMmapSparseLateReadTest extends AbstractCairoTest {
             // 4. Mixed selectivity across partitions (dense -> sparse -> dense):
             // Partition 0 backs off to mmap, Partition 1 re-probes and uses sparse pread, Partition 2 backs off again!
             spy.reset();
-            assertMatchesLegacy(
-                    engine,
+            assertSparseMatchesExpected(
                     compiler,
                     context,
                     "SELECT count() FROM seesaw_tbl WHERE part_flag = 1 AND url LIKE '%seesaw%'",
+                    "36050\n",
                     spy
             );
             Assert.assertTrue("expected sparse partition 1 to re-engage url.d pread", spy.dataReads("url") > 0);
@@ -863,11 +977,34 @@ public class NativeMmapSparseLateReadTest extends AbstractCairoTest {
 
             // 1. Multi-window sparse scan in one partition on a single driver: fd opened exactly once
             // and reused across all windows, while reading << full 16 MiB url.d.
+            final StringBuilder expectedMultiAll = new StringBuilder();
+            final StringBuilder expectedPrefix = new StringBuilder();
+            String minMultiUrl = null;
+            String maxMultiUrl = null;
+            int idx = 0;
+            for (long x = 1_000; x <= 80_000; x += 1_000) {
+                final String url = x == 1_000
+                        ? "https://huge.example/" + lpad(x, 100_000, 'h')
+                        : "https://multi.example/" + lpad(x, 200, 'm');
+                expectedMultiAll.append("0\t").append(url.length()).append('\t').append(url).append('\n');
+                if (idx < 50) {
+                    expectedPrefix.append("0\t").append(url).append('\n');
+                }
+                if (minMultiUrl == null || url.compareTo(minMultiUrl) < 0) {
+                    minMultiUrl = url;
+                }
+                if (maxMultiUrl == null || url.compareTo(maxMultiUrl) > 0) {
+                    maxMultiUrl = url;
+                }
+                idx++;
+            }
+
             spy.reset();
-            assertMatchesLegacy(
+            assertSparseMatchesExpected(
                     engine,
                     sqlExecutionContext,
                     "SELECT id, length_bytes(url), url FROM multi_win WHERE id = 0 ORDER BY ts",
+                    expectedMultiAll,
                     spy
             );
             Assert.assertEquals("expected single cached fd reused across all windows", 1, spy.dataOpens("url"));
@@ -880,15 +1017,7 @@ public class NativeMmapSparseLateReadTest extends AbstractCairoTest {
             // scan drains prior rows in the erroring window and surfaces ImplicitCastException with zero leaks.
             final QueryEngine prev = sqlExecutionContext.getQueryEngine();
             try (SqlCompiler compiler = engine.getSqlCompiler()) {
-                final String expectedPrefix = print(
-                        engine,
-                        compiler,
-                        sqlExecutionContext,
-                        "SELECT id, url FROM multi_win WHERE id = 0 LIMIT 50",
-                        QueryEngine.LEGACY
-                );
                 final String actualPrefix = printTracked(
-                        engine,
                         compiler,
                         sqlExecutionContext,
                         "SELECT id, url FROM multi_win WHERE id = 0 AND bad::DECIMAL(4, 0) > 0 LIMIT 50",
@@ -899,7 +1028,7 @@ public class NativeMmapSparseLateReadTest extends AbstractCairoTest {
                 final String errSql = "SELECT id, url FROM multi_win WHERE id = 0 AND bad::DECIMAL(4, 0) > 0";
                 sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
                 try {
-                    printTracked(engine, compiler, sqlExecutionContext, errSql, spy);
+                    printTracked(compiler, sqlExecutionContext, errSql, spy);
                     Assert.fail("expected ImplicitCastException on row 60_000");
                 } catch (Exception e) {
                     TestUtils.assertContains(e.getMessage(), "inconvertible value: 99999");
@@ -910,7 +1039,7 @@ public class NativeMmapSparseLateReadTest extends AbstractCairoTest {
 
             // 3. Verify subquery / CTE context over sparse native late scans after error recovery.
             spy.reset();
-            assertMatchesLegacy(
+            assertSparseMatchesExpected(
                     engine,
                     sqlExecutionContext,
                     """
@@ -919,6 +1048,7 @@ public class NativeMmapSparseLateReadTest extends AbstractCairoTest {
                             )
                             SELECT count(), min(url), max(url) FROM filtered
                             """,
+                    "80\t" + minMultiUrl + '\t' + maxMultiUrl + '\n',
                     spy
             );
             Assert.assertEquals("expected single cached fd inside CTE", 1, spy.dataOpens("url"));
@@ -997,12 +1127,39 @@ public class NativeMmapSparseLateReadTest extends AbstractCairoTest {
                 Assert.assertTrue("expected O3 partitionNameTxn > 0", reader.getTxFile().getPartitionNameTxn(0) > 0);
             }
 
+            final List<TimestampedRow> schemaRows = new ArrayList<>();
+            for (long x = 7; x <= 16_000; x += 500) {
+                schemaRows.add(new TimestampedRow(
+                        x * 4_000_000L,
+                        "7\t\tstr_v1_" + lpad(x, 140, 'b') + "\torig_" + lpad(x, 180, 'c') + "\n"
+                ));
+            }
+            // After DROP COLUMN v + ADD COLUMN v, table column order is (ts, id, s, renamed_col, v),
+            // so positional INSERT assigns (new_v_/o3_v_ -> s, str_v2_/o3_s_ -> renamed_col, renamed_new_/o3_r_ -> v).
+            for (long x = 7; x <= 8_000; x += 500) {
+                schemaRows.add(new TimestampedRow(
+                        18L * 3_600_000_000L + x * 1_000_000L,
+                        "7\trenamed_new_" + lpad(x, 180, 'r') + "\tnew_v_" + lpad(x, 200, 'n') + "\tstr_v2_" + lpad(x, 160, 'm') + "\n"
+                ));
+            }
+            for (long x = 7; x <= 2_000; x += 500) {
+                schemaRows.add(new TimestampedRow(
+                        3_600_000_000L + 500_000L + x * 2_000_000L,
+                        "7\to3_r_" + lpad(x, 180, 'q') + "\to3_v_" + lpad(x, 200, 'o') + "\to3_s_" + lpad(x, 160, 'p') + "\n"
+                ));
+            }
+            schemaRows.sort(Comparator.comparingLong(TimestampedRow::ts));
+            final StringBuilder expectedSchema = new StringBuilder();
+            for (TimestampedRow r : schemaRows) {
+                expectedSchema.append(r.line());
+            }
+
             spy.reset();
-            assertMatchesLegacy(
-                    engine,
+            assertSparseMatchesExpected(
                     compiler,
                     context,
                     "SELECT id, v, s, renamed_col FROM schema_o3 WHERE id = 7 ORDER BY ts",
+                    expectedSchema,
                     spy
             );
             Assert.assertTrue("expected sparse pread on re-added v.d", spy.dataReads("v") > 0);
@@ -1070,7 +1227,15 @@ public class NativeMmapSparseLateReadTest extends AbstractCairoTest {
             );
 
             final String selectSql = "SELECT ts, id, v, s, b, a FROM compact_src WHERE id IN (1, 10)";
-            final String expected = print(engine, compiler, context, selectSql, QueryEngine.LEGACY);
+            final String expected = printBatchBaseline(compiler, context, selectSql);
+            final StringBuilder expectedDetCols = new StringBuilder();
+            for (long x = 1; x <= 20_000; x++) {
+                final int id = (int) (x % 400);
+                if (id == 1 || id == 10) {
+                    expectedDetCols.append(id).append("\tKEEP_V_").append(lpad(x, 180, 'k'))
+                            .append("\tKEEP_S_").append(lpad(x, 120, 's')).append('\n');
+                }
+            }
 
             // 1. INSERT INTO ... SELECT via batch engine with sparse pread.
             final QueryEngine prev = context.getQueryEngine();
@@ -1101,9 +1266,11 @@ public class NativeMmapSparseLateReadTest extends AbstractCairoTest {
                 context.setQueryEngine(prev);
             }
 
-            // Verify exact logical equality against legacy.
-            TestUtils.assertEquals("INSERT SELECT rows", expected, print(engine, compiler, context, "SELECT * FROM compact_dst_ins ORDER BY ts", QueryEngine.LEGACY));
-            TestUtils.assertEquals("CTAS rows", expected, print(engine, compiler, context, "SELECT * FROM compact_dst_ctas ORDER BY ts", QueryEngine.LEGACY));
+            // Verify exact logical equality against non-late-mat baseline and independently derived deterministic columns.
+            TestUtils.assertEquals("INSERT SELECT rows", expected, printBatch(compiler, context, "SELECT * FROM compact_dst_ins ORDER BY ts"));
+            TestUtils.assertEquals("CTAS rows", expected, printBatch(compiler, context, "SELECT * FROM compact_dst_ctas ORDER BY ts"));
+            TestUtils.assertEquals("INSERT SELECT deterministic columns", expectedDetCols, printBatch(compiler, context, "SELECT id, v, s FROM compact_dst_ins ORDER BY ts"));
+            TestUtils.assertEquals("CTAS deterministic columns", expectedDetCols, printBatch(compiler, context, "SELECT id, v, s FROM compact_dst_ctas ORDER BY ts"));
 
             // Inspect destination logical .d data size (from TableReader's column mapping, excluding TableWriter's
             // 2 MiB file pre-allocation slack) AND scan the entire on-disk .d files for excluded-row leakage:
@@ -1198,8 +1365,20 @@ public class NativeMmapSparseLateReadTest extends AbstractCairoTest {
 
             final String q1 = "SELECT id, url FROM cvt_pq WHERE ts < '2024-03-03' AND v = 'short' ORDER BY ts";
             final String q2 = "SELECT id, CASE WHEN v = 'short' THEN 'hit' ELSE 'miss' END, url FROM cvt_pq WHERE ts < '2024-03-03' AND v = 'short' ORDER BY ts";
-            final String expected1 = print(engine, compiler, context, q1, QueryEngine.LEGACY);
-            final String expected2 = print(engine, compiler, context, q2, QueryEngine.LEGACY);
+            final StringBuilder expected1Buf = new StringBuilder();
+            final StringBuilder expected2Buf = new StringBuilder();
+            for (long x = 500; x <= 16_000; x += 500) {
+                final String url = "https://cvt.example/p0/" + lpad(x, 200, 'u');
+                expected1Buf.append("0\t").append(url).append('\n');
+                expected2Buf.append("0\thit\t").append(url).append('\n');
+            }
+            for (long x = 500; x <= 16_000; x += 500) {
+                final String url = "https://cvt.example/p1/" + lpad(x, 200, 'w');
+                expected1Buf.append("0\t").append(url).append('\n');
+                expected2Buf.append("0\thit\t").append(url).append('\n');
+            }
+            final String expected1 = expected1Buf.toString();
+            final String expected2 = expected2Buf.toString();
 
             final QueryEngine prev = context.getQueryEngine();
             final boolean prevTolerated = context.isPartitionFormatChangeTolerated();
@@ -1297,8 +1476,7 @@ public class NativeMmapSparseLateReadTest extends AbstractCairoTest {
 
             // 1. v in scan.auxOnlyColumns() (aux-only across sparse native + dense backoff native + Parquet) -> ORDER BY (ColumnBuffer)
             spy.reset();
-            assertMatchesLegacy(
-                    engine,
+            assertSparseMatchesBaseline(
                     compiler,
                     context,
                     "SELECT length_bytes(v), url FROM aux_mix WHERE v <> '' ORDER BY url, ts LIMIT 500",
@@ -1306,20 +1484,29 @@ public class NativeMmapSparseLateReadTest extends AbstractCairoTest {
             );
             Assert.assertEquals("v.d must never be pread when v is aux-only", 0, spy.dataReads("v"));
 
-            // 2. v in scan.auxOnlyColumns() -> GROUP BY
-            assertMatchesLegacy(
-                    engine,
+            // 2. v in scan.auxOnlyColumns() -> GROUP BY (exact independently computed group counts)
+            final StringBuilder expectedAuxGroup = new StringBuilder();
+            expectedAuxGroup.append("0\t125\t160\n");
+            expectedAuxGroup.append("0\t129\t240\n");
+            for (int id = 1; id <= 9; id++) {
+                expectedAuxGroup.append(id).append("\t128\t1200\n");
+            }
+            expectedAuxGroup.append("10\t125\t160\n");
+            for (int id = 11; id <= 19; id++) {
+                expectedAuxGroup.append(id).append("\t128\t1200\n");
+            }
+            assertSparseMatchesExpected(
                     compiler,
                     context,
                     "SELECT id, length_bytes(v), count() FROM aux_mix WHERE v <> '' GROUP BY id, length_bytes(v) ORDER BY id, length_bytes(v)",
+                    expectedAuxGroup,
                     spy
             );
 
             // 3. tag in filter.auxOnlyColumns (NOT scan.auxOnlyColumns, NOT consumed) -> ORDER BY (ColumnBuffer)
             // Must emit LAYOUT_ABSENT on sparse windows and LAYOUT_VARCHAR on dense morsels without mixing isAuxOnly.
             spy.reset();
-            assertMatchesLegacy(
-                    engine,
+            assertSparseMatchesBaseline(
                     compiler,
                     context,
                     "SELECT id, url FROM aux_mix WHERE tag = 'hit' ORDER BY url, ts LIMIT 500",
@@ -1329,8 +1516,7 @@ public class NativeMmapSparseLateReadTest extends AbstractCairoTest {
 
             // 4. v in filter.auxOnlyColumns (NOT scan.auxOnlyColumns, CONSUMED) -> ORDER BY (ColumnBuffer)
             spy.reset();
-            assertMatchesLegacy(
-                    engine,
+            assertSparseMatchesBaseline(
                     compiler,
                     context,
                     "SELECT id, v, url FROM aux_mix WHERE v <> '' ORDER BY url, ts LIMIT 500",
@@ -1370,14 +1556,32 @@ public class NativeMmapSparseLateReadTest extends AbstractCairoTest {
 
             // 1. Dense build side (matches 90% of probe rows -> DynamicFilterOperator adaptive bypass mid-frame).
             engine.execute("INSERT INTO df_dim SELECT (x % 450)::INT, concat('lbl_', x) FROM long_sequence(450)", context);
-            assertMatchesLegacy(engine, compiler, context, joinSql, spy);
+            final StringBuilder expectedDenseDf = new StringBuilder();
+            for (long x = 1; x <= 24_000; x++) {
+                final int id = (int) (x % 500);
+                if (id < 450) {
+                    final int dimX = id == 0 ? 450 : id;
+                    expectedDenseDf.append(id).append("\thttps://df.example/").append(lpad(x, 220, 'd'))
+                            .append("\tlbl_").append(dimX).append('\n');
+                }
+            }
+            assertSparseMatchesExpected(compiler, context, joinSql, expectedDenseDf, spy);
 
             // 2. Sparse build side + tight memory-limit sweep (exercises DynamicFilterOperator OOM -> reader.closeLateFilter() mid-frame).
             engine.execute("TRUNCATE TABLE df_dim", context);
             engine.execute("INSERT INTO df_dim VALUES (7, 'lucky'), (113, 'prime')", context);
-            final String expectedSparse = print(engine, compiler, context, joinSql, QueryEngine.LEGACY);
+            final StringBuilder expectedSparseBuf = new StringBuilder();
+            for (long x = 1; x <= 24_000; x++) {
+                final int id = (int) (x % 500);
+                if (id == 7) {
+                    expectedSparseBuf.append("7\thttps://df.example/").append(lpad(x, 220, 'd')).append("\tlucky\n");
+                } else if (id == 113) {
+                    expectedSparseBuf.append("113\thttps://df.example/").append(lpad(x, 220, 'd')).append("\tprime\n");
+                }
+            }
+            final String expectedSparse = expectedSparseBuf.toString();
             spy.reset();
-            TestUtils.assertEquals("sparse dynamic filter join", expectedSparse, printTracked(engine, compiler, context, joinSql, spy));
+            TestUtils.assertEquals("sparse dynamic filter join", expectedSparse, printTracked(compiler, context, joinSql, spy));
 
             final long origLimit = configuration.getQueryMemoryLimitBytes();
             int okRuns = 0;
@@ -1387,7 +1591,7 @@ public class NativeMmapSparseLateReadTest extends AbstractCairoTest {
                     try (SqlExecutionContext memCtx = TestUtils.createSqlExecutionCtx(engine)) {
                         memCtx.setJitMode(SqlJitMode.JIT_MODE_DISABLED);
                         try {
-                            final String actual = print(engine, compiler, memCtx, joinSql, QueryEngine.BATCH);
+                            final String actual = printBatch(compiler, memCtx, joinSql);
                             TestUtils.assertEquals("df memory limit " + limit, expectedSparse, actual);
                             okRuns++;
                         } catch (CairoException e) {
@@ -1402,60 +1606,122 @@ public class NativeMmapSparseLateReadTest extends AbstractCairoTest {
 
             // 3. Empty build side (hasEmptyFilter -> disableLateFilter()).
             engine.execute("TRUNCATE TABLE df_dim", context);
-            assertMatchesLegacy(engine, compiler, context, joinSql, spy);
+            assertSparseMatchesExpected(compiler, context, joinSql, "", spy);
         }, configuration, LOG));
     }
 
-    private static void assertMatchesLegacy(
+    private static String lpad(long value, int length, char pad) {
+        final String s = Long.toString(value);
+        return s.length() >= length ? s.substring(0, length) : String.valueOf(pad).repeat(length - s.length()) + s;
+    }
+
+    private static void assertSparseMatchesExpected(
+            SqlCompiler compiler,
+            SqlExecutionContext context,
+            String sql,
+            CharSequence expected,
+            SparseReadSpy spy
+    ) throws Exception {
+        final String actual = printTracked(compiler, context, sql, spy);
+        TestUtils.assertEquals(sql, expected, actual);
+    }
+
+    private static void assertSparseMatchesExpected(
             CairoEngine engine,
+            SqlExecutionContext context,
+            String sql,
+            CharSequence expected,
+            SparseReadSpy spy
+    ) throws Exception {
+        try (SqlCompiler compiler = engine.getSqlCompiler()) {
+            assertSparseMatchesExpected(compiler, context, sql, expected, spy);
+        }
+    }
+
+    private static PrintedResult assertSparseMatchesBaseline(
             SqlCompiler compiler,
             SqlExecutionContext context,
             String sql,
             SparseReadSpy spy
     ) throws Exception {
-        final String expected = print(engine, compiler, context, sql, QueryEngine.LEGACY);
-        final String actual = printTracked(engine, compiler, context, sql, spy);
-        TestUtils.assertEquals(sql, expected, actual);
-    }
-
-    private static void assertMatchesLegacy(
-            CairoEngine engine,
-            SqlExecutionContext context,
-            String sql,
-            SparseReadSpy spy
-    ) throws Exception {
-        try (SqlCompiler compiler = engine.getSqlCompiler()) {
-            assertMatchesLegacy(engine, compiler, context, sql, spy);
-        }
+        final PrintedResult baseline = printBatchBaselineResult(compiler, context, sql);
+        final PrintedResult actual = printTrackedResult(compiler, context, sql, spy);
+        Assert.assertEquals(sql, baseline.rows(), actual.rows());
+        TestUtils.assertEquals(sql, baseline.text(), actual.text());
+        return actual;
     }
 
     private static TestWorkerPool newPool() {
         return new TestWorkerPool("native-sparse", 4, Metrics.DISABLED, WorkerPoolMode.FIBER_HOST);
     }
 
-    private static String print(
-            CairoEngine engine,
+    private static PrintedResult printCursor(RecordCursor cursor, RecordMetadata metadata) {
+        final StringSink sink = new StringSink();
+        final Record record = cursor.getRecord();
+        long rows = 0;
+        while (cursor.hasNext()) {
+            CursorPrinter.println(record, metadata, sink, false);
+            rows++;
+        }
+        return new PrintedResult(sink.toString(), rows);
+    }
+
+    private static String printBatch(
             SqlCompiler compiler,
             SqlExecutionContext context,
-            String sql,
-            QueryEngine queryEngine
+            String sql
     ) throws Exception {
-        final StringSink sink = new StringSink();
+        return printBatchResult(compiler, context, sql).text();
+    }
+
+    private static PrintedResult printBatchResult(
+            SqlCompiler compiler,
+            SqlExecutionContext context,
+            String sql
+    ) throws Exception {
         final QueryEngine prev = context.getQueryEngine();
         try {
-            context.setQueryEngine(queryEngine);
+            context.setQueryEngine(QueryEngine.BATCH);
             try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory();
                  RecordCursor cursor = factory.getCursor(context)) {
-                CursorPrinter.println(cursor, factory.getMetadata(), sink, false, false);
+                return printCursor(cursor, factory.getMetadata());
             }
         } finally {
             context.setQueryEngine(prev);
         }
-        return sink.toString();
+    }
+
+    private static String printBatchBaseline(
+            SqlCompiler compiler,
+            SqlExecutionContext context,
+            String sql
+    ) throws Exception {
+        return printBatchBaselineResult(compiler, context, sql).text();
+    }
+
+    private static PrintedResult printBatchBaselineResult(
+            SqlCompiler compiler,
+            SqlExecutionContext context,
+            String sql
+    ) throws Exception {
+        node1.setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_LATE_MATERIALIZATION_ENABLED, false);
+        try {
+            return printBatchResult(compiler, context, sql);
+        } finally {
+            node1.setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_LATE_MATERIALIZATION_ENABLED, true);
+        }
     }
 
     private static String printTracked(
-            CairoEngine engine,
+            SqlCompiler compiler,
+            SqlExecutionContext context,
+            String sql,
+            SparseReadSpy spy
+    ) throws Exception {
+        return printTrackedResult(compiler, context, sql, spy).text();
+    }
+
+    private static PrintedResult printTrackedResult(
             SqlCompiler compiler,
             SqlExecutionContext context,
             String sql,
@@ -1465,11 +1731,17 @@ public class NativeMmapSparseLateReadTest extends AbstractCairoTest {
         try {
             context.setQueryEngine(QueryEngine.BATCH);
             try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
-                return runFactoryTracked(factory, context, spy);
+                return runFactoryTrackedResult(factory, context, spy);
             }
         } finally {
             context.setQueryEngine(prev);
         }
+    }
+
+    private record PrintedResult(String text, long rows) {
+    }
+
+    private record TimestampedRow(long ts, String line) {
     }
 
     private static String runFactoryTracked(
@@ -1477,14 +1749,20 @@ public class NativeMmapSparseLateReadTest extends AbstractCairoTest {
             SqlExecutionContext context,
             SparseReadSpy spy
     ) throws Exception {
-        final StringSink sink = new StringSink();
+        return runFactoryTrackedResult(factory, context, spy).text();
+    }
+
+    private static PrintedResult runFactoryTrackedResult(
+            RecordCursorFactory factory,
+            SqlExecutionContext context,
+            SparseReadSpy spy
+    ) throws Exception {
         spy.tracking.set(true);
         try (RecordCursor cursor = factory.getCursor(context)) {
-            CursorPrinter.println(cursor, factory.getMetadata(), sink, false, false);
+            return printCursor(cursor, factory.getMetadata());
         } finally {
             spy.tracking.set(false);
         }
-        return sink.toString();
     }
 
     private static final class SparseReadSpy extends TestFilesFacadeImpl {

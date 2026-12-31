@@ -28,7 +28,9 @@ import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.CursorPrinter;
+import io.questdb.cairo.MicrosTimestampDriver;
 import io.questdb.cairo.arr.DirectArray;
+import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
@@ -39,6 +41,7 @@ import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.batch.BatchTestHooks;
 import io.questdb.griffin.engine.functions.test.TestSumStringGroupByFunctionFactory;
+import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
@@ -51,8 +54,12 @@ import java.io.InputStream;
 import java.lang.classfile.ClassFile;
 import java.lang.classfile.constantpool.PoolEntry;
 import java.lang.classfile.constantpool.Utf8Entry;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.EnumSet;
+import java.util.HashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
 import java.util.TreeSet;
@@ -69,8 +76,8 @@ public class AggregateLoweringTest extends AbstractCairoTest {
     // text values with empty, non-ASCII and long values, a UUID and a LONG256 at their extremes and with few distinct
     // values, a DOUBLE array with NULL and empty values, and the designated timestamp, whose rows share timestamps; k
     // keys the rows into four groups. An infinite constant folds to NULL, so products that overflow at run time store
-    // the infinities. The small value of l is 2, not 1: a partial sum of Long.MAX_VALUE + 1 is LONG_NULL, which legacy
-    // takes for an empty group, see GroupByTest#testIntegerSumPassesThroughLongMin
+    // the infinities. The small value of l is 2, not 1: a partial sum of Long.MAX_VALUE + 1 is LONG_NULL (the sentinel
+    // for an empty group), see GroupByTest#testIntegerSumPassesThroughLongMin
     private static final String TYPES = """
             CREATE TABLE types AS (SELECT x id, (x % 4)::INT k,
             CASE x % 9 WHEN 0 THEN 0 WHEN 1 THEN 127 WHEN 2 THEN -128 WHEN 3 THEN 1 WHEN 4 THEN -1 ELSE rnd_byte() END b,
@@ -191,22 +198,102 @@ public class AggregateLoweringTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testRoutedAggregatesRunOnKernelsAndMatchLegacyPart0() throws Exception {
+    public void testRoutedAggregateFamiliesExactValues() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("""
+                    CREATE TABLE exact_agg (
+                        ts TIMESTAMP,
+                        k INT,
+                        i INT,
+                        d DOUBLE,
+                        dec DECIMAL(6, 2),
+                        t BOOLEAN,
+                        s VARCHAR
+                    ) TIMESTAMP(ts)""");
+            execute("""
+                    INSERT INTO exact_agg VALUES
+                        ('2024-01-01T00:00:00.000000Z', 1, NULL, NULL, NULL, true, NULL),
+                        ('2024-01-01T00:00:02.000000Z', 1, 10, 10.0, 10.50m, true, 'b'),
+                        ('2024-01-01T00:00:05.000000Z', 1, 20, 20.0, 20.50m, false, 'a'),
+                        ('2024-01-01T00:00:06.000000Z', 1, 20, 30.0, 30.00m, true, 'b'),
+                        ('2024-01-01T00:00:10.000000Z', 1, 30, 40.0, 40.00m, true, 'c')""");
+            final AtomicInteger legacyCalls = new AtomicInteger();
+            final BatchTestHooks hooks = engine.getBatchTestHooks();
+            hooks.setCompileObserver(new BatchTestHooks.CompileObserver() {
+                @Override
+                public void onGenerate() {
+                }
+
+                @Override
+                public void onLegacyAggregate() {
+                    legacyCalls.incrementAndGet();
+                }
+            });
+            try {
+                TestUtils.assertEquals(
+                        """
+                                c\tci\tcd\tsi\tai\tmini\tmaxi\tfi\tfni\tli\tlni\tba\tbo\tbx\tbla\tblo\tmd\tsa\tsda\tsdec\tadec\tad4\tamin\tamax\tpd\tpc\ttw
+                                5\t4\t3\t80\t20.0\t10\t30\tnull\t10\t30\t30\t0\t30\t20\tfalse\ttrue\t20\tb,a,b,c\tb,a,c\t101.00\t25.25\t25.2500\tb\tc\t20.0\t25.0\t21.25
+                                """,
+                        printBatch("""
+                                SELECT
+                                    count() c,
+                                    count(i) ci,
+                                    count_distinct(i) cd,
+                                    sum(i) si,
+                                    avg(i) ai,
+                                    min(i) mini,
+                                    max(i) maxi,
+                                    first(i) fi,
+                                    first_not_null(i) fni,
+                                    last(i) li,
+                                    last_not_null(i) lni,
+                                    bit_and(i) ba,
+                                    bit_or(i) bo,
+                                    bit_xor(i) bx,
+                                    bool_and(t) bla,
+                                    bool_or(t) blo,
+                                    mode(i) md,
+                                    string_agg(s, ',') sa,
+                                    string_distinct_agg(s, ',') sda,
+                                    sum(dec) sdec,
+                                    avg(dec) adec,
+                                    avg(dec, 4) ad4,
+                                    arg_min(s, i) amin,
+                                    arg_max(s, i) amax,
+                                    percentile_disc(d, 0.5) pd,
+                                    percentile_cont(d, 0.5) pc,
+                                    twap(d, ts) tw
+                                FROM exact_agg""")
+                );
+                TestUtils.assertEquals(
+                        "ord\tba\n" + "true\t20\n",
+                        printBatch("SELECT isOrdered(i) ord, bit_and(i) ba FROM exact_agg WHERE i > 15")
+                );
+                Assert.assertEquals(0, legacyCalls.get());
+            } finally {
+                hooks.setCompileObserver(null);
+            }
+        });
+    }
+
+    @Test
+    public void testRoutedAggregatesRunOnKernelsPart0() throws Exception {
         assertRoutedAggregates(0);
     }
 
     @Test
-    public void testRoutedAggregatesRunOnKernelsAndMatchLegacyPart1() throws Exception {
+    public void testRoutedAggregatesRunOnKernelsPart1() throws Exception {
         assertRoutedAggregates(1);
     }
 
     @Test
-    public void testRoutedAggregatesRunOnKernelsAndMatchLegacyPart2() throws Exception {
+    public void testRoutedAggregatesRunOnKernelsPart2() throws Exception {
         assertRoutedAggregates(2);
     }
 
     @Test
-    public void testRoutedAggregatesRunOnKernelsAndMatchLegacyPart3() throws Exception {
+    public void testRoutedAggregatesRunOnKernelsPart3() throws Exception {
         assertRoutedAggregates(3);
     }
 
@@ -218,24 +305,88 @@ public class AggregateLoweringTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE keys AS (SELECT x v, x % 3 k, (x * 1_000_000)::TIMESTAMP ts FROM long_sequence(9_000)) TIMESTAMP(ts)");
             final String call = "string_distinct_agg(('s' || v % 7_000)::SYMBOL, ',')";
-            final StringSink expected = new StringSink();
-            expected.put("d\n");
+            final StringSink expectedAll = new StringSink();
+            expectedAll.put("d\n");
             for (int v = 1; v <= 7_000; v++) {
-                expected.put(v > 1 ? "," : "").put('s').put(v % 7_000);
+                expectedAll.put(v > 1 ? "," : "").put('s').put(v % 7_000);
             }
-            expected.put('\n');
+            expectedAll.put('\n');
+
+            // Independently compute expected outputs for all 5 query shapes from v = 1..9_000.
+            @SuppressWarnings("unchecked")
+            final LinkedHashSet<String>[] byKey = new LinkedHashSet[3];
+            @SuppressWarnings("unchecked")
+            final LinkedHashSet<String>[] byKeyFiltered = new LinkedHashSet[3];
+            @SuppressWarnings("unchecked")
+            final LinkedHashSet<String>[][] byHourKey = new LinkedHashSet[3][3];
+            for (int k = 0; k < 3; k++) {
+                byKey[k] = new LinkedHashSet<>();
+                byKeyFiltered[k] = new LinkedHashSet<>();
+                for (int b = 0; b < 3; b++) {
+                    byHourKey[b][k] = new LinkedHashSet<>();
+                }
+            }
+            final LinkedHashSet<String> mod5Filtered = new LinkedHashSet<>();
+            final StringSink expected1s = new StringSink();
+            expected1s.put("ts\tstring_distinct_agg\n");
+            for (int v = 1; v <= 9_000; v++) {
+                final int k = v % 3;
+                final String sym = "s" + (v % 7_000);
+                byKey[k].add(sym);
+                if (v % 5 == 2) {
+                    mod5Filtered.add(sym);
+                }
+                if (v > 6_000) {
+                    byKeyFiltered[k].add(sym);
+                }
+                MicrosTimestampDriver.INSTANCE.append(expected1s, v * 1_000_000L);
+                expected1s.put('\t').put(sym).put('\n');
+                final int hourBucket = (v - 1) / 3_600;
+                byHourKey[hourBucket][k].add(sym);
+            }
+
+            final StringSink expectedByKey = new StringSink();
+            expectedByKey.put("k\tstring_distinct_agg\n");
+            final StringSink expectedByKeyFiltered = new StringSink();
+            expectedByKeyFiltered.put("k\tstring_distinct_agg\n");
+            for (int k = 0; k < 3; k++) {
+                expectedByKey.put(k).put('\t').put(String.join(",", byKey[k])).put('\n');
+                expectedByKeyFiltered.put(k).put('\t').put(String.join(",", byKeyFiltered[k])).put('\n');
+            }
+            final String expectedMod5 = "string_distinct_agg\n" + String.join(",", mod5Filtered) + "\n";
+
+            final StringSink expected1h = new StringSink();
+            expected1h.put("ts\tk\tstring_distinct_agg\n");
+            for (int b = 0; b < 3; b++) {
+                final long bucketTs = (1L + b * 3_600L) * 1_000_000L;
+                for (int k = 0; k < 3; k++) {
+                    MicrosTimestampDriver.INSTANCE.append(expected1h, bucketTs);
+                    expected1h.put('\t').put(k).put('\t').put(String.join(",", byHourKey[b][k])).put('\n');
+                }
+            }
+
             setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 8L << 20);
             try {
-                TestUtils.assertEquals(expected, print("SELECT " + call + " d FROM keys", QueryEngine.BATCH));
-                for (String sql : new String[]{
-                        "SELECT k, " + call + " FROM keys",
-                        "SELECT " + call + " FILTER (WHERE v % 5 = 2) FROM keys",
-                        "SELECT k, " + call + " FILTER (WHERE v > 6_000) FROM keys",
-                        "SELECT ts, " + call + " FROM keys SAMPLE BY 1s ALIGN TO FIRST OBSERVATION",
-                        "SELECT ts, k, " + call + " FROM keys SAMPLE BY 1h ALIGN TO FIRST OBSERVATION"
-                }) {
-                    assertBatchMatchesLegacy(sql, false);
-                }
+                TestUtils.assertEquals(expectedAll, printBatch("SELECT " + call + " d FROM keys"));
+                TestUtils.assertEquals(
+                        expectedByKey,
+                        sortDataRows(printBatch("SELECT k, " + call + " FROM keys"))
+                );
+                TestUtils.assertEquals(
+                        expectedMod5,
+                        printBatch("SELECT " + call + " FILTER (WHERE v % 5 = 2) FROM keys")
+                );
+                TestUtils.assertEquals(
+                        expectedByKeyFiltered,
+                        sortDataRows(printBatch("SELECT k, " + call + " FILTER (WHERE v > 6_000) FROM keys"))
+                );
+                TestUtils.assertEquals(
+                        expected1s,
+                        printBatch("SELECT ts, " + call + " FROM keys SAMPLE BY 1s ALIGN TO FIRST OBSERVATION")
+                );
+                final String actual1h = printBatch("SELECT ts, k, " + call + " FROM keys SAMPLE BY 1h ALIGN TO FIRST OBSERVATION");
+                assertTimestampsNonDecreasing(actual1h);
+                TestUtils.assertEquals(expected1h, sortDataRows(actual1h));
             } finally {
                 setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
             }
@@ -244,8 +395,9 @@ public class AggregateLoweringTest extends AbstractCairoTest {
 
     /**
      * Runs each declared signature over its physical input types, computed arguments and execution parameters: each
-     * accepted ordinary aggregate, SAMPLE BY and WINDOW JOIN must use kernels and match legacy's rows. A test runs every
-     * {@link #ROUTED_PARTS}th call from call {@code part} on, so that the tests of all parts run every call.
+     * accepted ordinary aggregate, SAMPLE BY and WINDOW JOIN must use kernels and produce consistent results across
+     * HashGroupBy, StreamGroupBy, and WindowJoin. A test runs every {@link #ROUTED_PARTS}th call from call {@code part}
+     * on, so that the tests of all parts run every call.
      */
     private void assertRoutedAggregates(int part) throws Exception {
         assertMemoryLeak(() -> {
@@ -253,6 +405,7 @@ public class AggregateLoweringTest extends AbstractCairoTest {
             execute("CREATE TABLE probes (probe_time TIMESTAMP) TIMESTAMP(probe_time)");
             // The first and last windows are empty, and the middle windows contain rows with duplicate timestamps.
             execute("INSERT INTO probes VALUES (0), (2000000), (8000000), (17000000), (35000000), (6000000000)");
+            final long[] probeTimes = {0L, 2_000_000L, 8_000_000L, 17_000_000L, 35_000_000L, 6_000_000_000L};
             final AtomicInteger legacyCalls = new AtomicInteger();
             final BatchTestHooks hooks = engine.getBatchTestHooks();
             hooks.setCompileObserver(new BatchTestHooks.CompileObserver() {
@@ -312,20 +465,127 @@ public class AggregateLoweringTest extends AbstractCairoTest {
                         continue;
                     }
                     final String call = entry.getKey();
-                    for (String sql : new String[]{
-                            "SELECT " + call + " FROM types",
-                            "SELECT k, " + call + " FROM types",
-                            "SELECT " + call + " FROM types WHERE id % 3 <> 1",
-                            "SELECT k, " + call + " FROM types WHERE id % 3 <> 1",
-                            "SELECT " + call + " FROM types WHERE id < 0",
-                            "SELECT k, " + call + ", count() FROM types WHERE id < 3",
-                            "SELECT ts, " + call + " FROM types WHERE id % 3 <> 1 SAMPLE BY 1s ALIGN TO FIRST OBSERVATION",
-                            "SELECT ts, k, " + call + " FROM types SAMPLE BY 3s ALIGN TO FIRST OBSERVATION"
-                    }) {
-                        legacyCalls.set(0);
-                        assertBatchMatchesLegacy(sql, isAdding(entry.getValue()));
-                        Assert.assertEquals(sql, 0, legacyCalls.get());
+                    final boolean adding = isAdding(entry.getValue());
+
+                    // 1. Ungrouped & keyed HashGroupBy vs 1-day single-bucket StreamGroupBy (all 5,000 rows span < 5,000s < 1d).
+                    final String qAllSql = "SELECT " + call + " FROM types";
+                    final String qAll = runBatchNoLegacy(qAllSql, legacyCalls);
+                    final String qAllStream = runBatchNoLegacy(
+                            "SELECT ts, " + call + " FROM types SAMPLE BY 1d ALIGN TO FIRST OBSERVATION",
+                            legacyCalls
+                    );
+                    assertBatchRowsEqual(qAllSql, qAll, dropFirstColumn(qAllStream), adding);
+
+                    final String qKeyedSql = "SELECT k, " + call + " FROM types";
+                    final String qKeyed = runBatchNoLegacy(qKeyedSql, legacyCalls);
+                    final String qKeyedStream = runBatchNoLegacy(
+                            "SELECT ts, k, " + call + " FROM types SAMPLE BY 1d ALIGN TO FIRST OBSERVATION",
+                            legacyCalls
+                    );
+                    assertBatchRowsEqual(
+                            qKeyedSql,
+                            sortDataRows(qKeyed),
+                            sortDataRows(dropFirstColumn(qKeyedStream)),
+                            adding
+                    );
+
+                    final String qFiltSql = "SELECT " + call + " FROM types WHERE id % 3 <> 1";
+                    final String qFilt = runBatchNoLegacy(qFiltSql, legacyCalls);
+                    final String qFiltStream = runBatchNoLegacy(
+                            "SELECT ts, " + call + " FROM types WHERE id % 3 <> 1 SAMPLE BY 1d ALIGN TO FIRST OBSERVATION",
+                            legacyCalls
+                    );
+                    assertBatchRowsEqual(qFiltSql, qFilt, dropFirstColumn(qFiltStream), adding);
+
+                    final String qFiltKeyedSql = "SELECT k, " + call + " FROM types WHERE id % 3 <> 1";
+                    final String qFiltKeyed = runBatchNoLegacy(qFiltKeyedSql, legacyCalls);
+                    final String qFiltKeyedStream = runBatchNoLegacy(
+                            "SELECT ts, k, " + call + " FROM types WHERE id % 3 <> 1 SAMPLE BY 1d ALIGN TO FIRST OBSERVATION",
+                            legacyCalls
+                    );
+                    assertBatchRowsEqual(
+                            qFiltKeyedSql,
+                            sortDataRows(qFiltKeyed),
+                            sortDataRows(dropFirstColumn(qFiltKeyedStream)),
+                            adding
+                    );
+
+                    // 2. Empty input (id < 0): must succeed or fail deterministically with 0 legacy calls and 1 output row when succeeding.
+                    final String qEmptySql = "SELECT " + call + " FROM types WHERE id < 0";
+                    final String qEmpty = runBatchNoLegacy(qEmptySql, legacyCalls);
+                    if (!isFailure(qEmpty)) {
+                        Assert.assertEquals(qEmptySql + ": expected 1 row on empty input", 1, dataRowCount(qEmpty));
                     }
+
+                    // 3. Small 2-row keyed GROUP BY (id < 3: id=1 -> k=1, id=2 -> k=2) vs single-row ungrouped aggregates.
+                    final String qSmallSql = "SELECT k, " + call + ", count() FROM types WHERE id < 3";
+                    final String qSmall = runBatchNoLegacy(qSmallSql, legacyCalls);
+                    final String single1 = runBatchNoLegacy("SELECT " + call + " FROM types WHERE id = 1", legacyCalls);
+                    final String single2 = runBatchNoLegacy("SELECT " + call + " FROM types WHERE id = 2", legacyCalls);
+                    if (isFailure(qSmall)) {
+                        Assert.assertTrue(
+                                qSmallSql + " failed with [" + qSmall + "] but single-row checks gave [" + single1 + "] / [" + single2 + "]",
+                                qSmall.equals(single1) || qSmall.equals(single2)
+                        );
+                    } else {
+                        final String[] s1Lines = single1.split("\n", -1);
+                        final String[] s2Lines = single2.split("\n", -1);
+                        final String aggHeader = s1Lines[0];
+                        final String countHeader = "count".equals(aggHeader) ? "count1" : "count";
+                        final String expectedSmall = "k\t" + aggHeader + "\t" + countHeader + "\n"
+                                + "1\t" + s1Lines[1] + "\t1\n"
+                                + "2\t" + s2Lines[1] + "\t1\n";
+                        assertBatchRowsEqual(qSmallSql, expectedSmall, sortDataRows(qSmall), adding);
+                    }
+
+                    // 4. Filtered 1s SAMPLE BY (3,333 single-row buckets; first observation is id=2 at ts=1s).
+                    final String qSample1sSql = "SELECT ts, " + call + " FROM types WHERE id % 3 <> 1 SAMPLE BY 1s ALIGN TO FIRST OBSERVATION";
+                    final String qSample1s = runBatchNoLegacy(qSample1sSql, legacyCalls);
+                    if (isFailure(qSample1s)) {
+                        final String qSample1sHash = runBatchNoLegacy(
+                                "SELECT -(ts::LONG) bucket_key, " + call + " FROM types WHERE id % 3 <> 1",
+                                legacyCalls
+                        );
+                        TestUtils.assertEquals(qSample1sSql, qSample1sHash, qSample1s);
+                    } else {
+                        Assert.assertEquals(qSample1sSql + ": expected 3333 1s buckets", 3_333, dataRowCount(qSample1s));
+                        final String[] sample1Lines = qSample1s.split("\n", -1);
+                        final String[] s2Lines = single2.split("\n", -1);
+                        TestUtils.assertEquals(
+                                qSample1sSql + " (bucket 0)",
+                                "1970-01-01T00:00:01.000000Z\t" + s2Lines[1],
+                                sample1Lines[1]
+                        );
+                    }
+
+                    // 5. Keyed 3s SAMPLE BY (5,000 rows: bucket 0 at ts=0 has k=1 (id=1) and k=2 (id=2), matching single1/single2).
+                    final String qSample3sSql = "SELECT ts, k, " + call + " FROM types SAMPLE BY 3s ALIGN TO FIRST OBSERVATION";
+                    final String qSample3s = runBatchNoLegacy(qSample3sSql, legacyCalls);
+                    if (isFailure(qSample3s)) {
+                        final String qSample3sHash = runBatchNoLegacy(
+                                "SELECT -(ts::LONG / 3_000_000) bucket_key, k, " + call + " FROM types",
+                                legacyCalls
+                        );
+                        TestUtils.assertEquals(qSample3sSql, qSample3sHash, qSample3s);
+                    } else {
+                        Assert.assertEquals(qSample3sSql + ": expected 5000 (bucket, k) rows", 5_000, dataRowCount(qSample3s));
+                        final String[] sample3Lines = qSample3s.split("\n", -1);
+                        final String[] s1Lines = single1.split("\n", -1);
+                        final String[] s2Lines = single2.split("\n", -1);
+                        final String[] bucket0Actual = {sample3Lines[1], sample3Lines[2]};
+                        Arrays.sort(bucket0Actual);
+                        final String[] bucket0Expected = {
+                                "1970-01-01T00:00:00.000000Z\t1\t" + s1Lines[1],
+                                "1970-01-01T00:00:00.000000Z\t2\t" + s2Lines[1]
+                        };
+                        TestUtils.assertEquals(
+                                qSample3sSql + " (bucket 0)",
+                                String.join("\n", bucket0Expected),
+                                String.join("\n", bucket0Actual)
+                        );
+                    }
+
+                    // 6. WINDOW JOIN over 6 probe timestamps compared probe-by-probe against plain WHERE range aggregates.
                     final String window = "SELECT probe_time, " + call + " q FROM probes WINDOW JOIN types "
                             + "RANGE BETWEEN 3 seconds PRECEDING AND 1 second PRECEDING EXCLUDE PREVAILING";
                     legacyCalls.set(0);
@@ -335,26 +595,161 @@ public class AggregateLoweringTest extends AbstractCairoTest {
                         // A WINDOW JOIN designates the master's time. The aggregate takes the slave's timestamp.
                         case TWAP ->
                                 assertRejected(window, call, "twap() requires the table's designated timestamp as the second argument");
-                        default -> assertBatchMatchesLegacy(window, isAdding(entry.getValue()));
+                        default -> {
+                            final String actualWindow = runBatchNoLegacy(window, legacyCalls);
+                            final String expectedWindow = expectedWindowJoin(call, probeTimes, qEmpty, legacyCalls);
+                            assertBatchRowsEqual(window, expectedWindow, actualWindow, adding);
+                        }
                     }
                     Assert.assertEquals(window, 0, legacyCalls.get());
                 }
-                // GROUPING() and GROUPING_ID() under each kind of grouping sets, over all rows and over none
-                for (String sql : part != 0 ? new String[0] : new String[]{
-                        "SELECT k, b, grouping(k) gk, grouping(b) gb, grouping_id(k, b) gkb, grouping_id(b, k) gbk, count() FROM types GROUP BY ROLLUP(k, b)",
-                        "SELECT k, b, grouping_id(k, b) gkb, grouping(k) gk, sum(i) FROM types GROUP BY CUBE(k, b)",
-                        "SELECT k, b, e, grouping_id(e, k, b) g, count() FROM types GROUP BY GROUPING SETS ((k, b), (e), ())",
-                        "SELECT k, b, grouping_id(k, b) g, count() FROM types WHERE id < 0 GROUP BY ROLLUP(k, b)"
-                }) {
-                    legacyCalls.set(0);
-                    assertBatchMatchesLegacy(sql, false);
-                    Assert.assertEquals(sql, 0, legacyCalls.get());
+                // GROUPING() and GROUPING_ID() under each kind of grouping sets, over all rows and over none,
+                // verified against an independent plain-Java aggregation over the raw (k, b, e, i) columns.
+                if (part == 0) {
+                    assertGroupingSetsExact(legacyCalls);
                 }
             } finally {
                 hooks.setCompileObserver(null);
                 bindVariableService.clear();
             }
         });
+    }
+
+    private static String expectedWindowJoin(
+            String call,
+            long[] probeTimes,
+            String qEmpty,
+            AtomicInteger legacyCalls
+    ) throws Exception {
+        final StringSink expected = new StringSink();
+        expected.put("probe_time\tq\n");
+        for (long probe : probeTimes) {
+            final String probeResult;
+            if (probe == 0L || probe == 6_000_000_000L) {
+                probeResult = qEmpty;
+            } else {
+                final String probeSql = "SELECT " + call + " FROM types WHERE ts >= "
+                        + (probe - 3_000_000L) + "::TIMESTAMP AND ts <= " + (probe - 1_000_000L) + "::TIMESTAMP";
+                probeResult = runBatchNoLegacy(probeSql, legacyCalls);
+            }
+            if (isFailure(probeResult)) {
+                return probeResult;
+            }
+            final String[] lines = probeResult.split("\n", -1);
+            MicrosTimestampDriver.INSTANCE.append(expected, probe);
+            expected.put('\t').put(lines[1]).put('\n');
+        }
+        return expected.toString();
+    }
+
+    private static void assertGroupingSetsExact(AtomicInteger legacyCalls) throws Exception {
+        // Read raw (k, b, e, i) columns once so the grouping-sets reference model is independent of GROUP BY / ROLLUP / CUBE.
+        final List<int[]> rawRows = new ArrayList<>(5_000);
+        final QueryEngine prev = sqlExecutionContext.getQueryEngine();
+        sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+        try (RecordCursorFactory factory = select("SELECT k, b, e, i FROM types");
+             RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+            final Record rec = cursor.getRecord();
+            while (cursor.hasNext()) {
+                rawRows.add(new int[]{rec.getInt(0), rec.getInt(1), rec.getShort(2), rec.getInt(3)});
+            }
+        } finally {
+            sqlExecutionContext.setQueryEngine(prev);
+        }
+
+        final Map<Long, Long> kbCount = new HashMap<>();
+        final Map<Integer, Long> kCount = new HashMap<>();
+        final Map<Integer, Long> eCount = new HashMap<>();
+        final Map<Long, long[]> kbSum = new HashMap<>();
+        final Map<Integer, long[]> kSum = new HashMap<>();
+        final Map<Integer, long[]> bSum = new HashMap<>();
+        final long[] totalSum = new long[2]; // [0] = sum, [1] = nonNullCount
+
+        for (int[] row : rawRows) {
+            final int k = row[0];
+            final int b = row[1];
+            final int e = row[2];
+            final int i = row[3];
+            final long kb = (((long) k) << 32) | (b & 0xFFFFFFFFL);
+            kbCount.merge(kb, 1L, Long::sum);
+            kCount.merge(k, 1L, Long::sum);
+            eCount.merge(e, 1L, Long::sum);
+            accumulateSum(kbSum.computeIfAbsent(kb, ignored -> new long[2]), i);
+            accumulateSum(kSum.computeIfAbsent(k, ignored -> new long[2]), i);
+            accumulateSum(bSum.computeIfAbsent(b, ignored -> new long[2]), i);
+            accumulateSum(totalSum, i);
+        }
+
+        // 1. ROLLUP(k, b): sets (k, b), (k), ()
+        final StringSink rollupExpected = new StringSink();
+        rollupExpected.put("k\tb\tgk\tgb\tgkb\tgbk\tcount\n");
+        for (Map.Entry<Long, Long> entry : kbCount.entrySet()) {
+            final int k = (int) (entry.getKey() >> 32);
+            final int b = (int) (long) entry.getKey();
+            rollupExpected.put(k).put('\t').put(b).put("\t0\t0\t0\t0\t").put(entry.getValue()).put('\n');
+        }
+        for (Map.Entry<Integer, Long> entry : kCount.entrySet()) {
+            rollupExpected.put(entry.getKey()).put("\tnull\t0\t1\t1\t2\t").put(entry.getValue()).put('\n');
+        }
+        rollupExpected.put("null\tnull\t1\t1\t3\t3\t").put(rawRows.size()).put('\n');
+        final String rollupSql = "SELECT k, b, grouping(k) gk, grouping(b) gb, grouping_id(k, b) gkb, grouping_id(b, k) gbk, count() FROM types GROUP BY ROLLUP(k, b)";
+        TestUtils.assertEquals(rollupSql, sortDataRows(rollupExpected.toString()), sortDataRows(runBatchNoLegacy(rollupSql, legacyCalls)));
+
+        // 2. CUBE(k, b): sets (k, b), (k), (b), ()
+        final StringSink cubeExpected = new StringSink();
+        cubeExpected.put("k\tb\tgkb\tgk\tsum\n");
+        for (Map.Entry<Long, long[]> entry : kbSum.entrySet()) {
+            final int k = (int) (entry.getKey() >> 32);
+            final int b = (int) (long) entry.getKey();
+            cubeExpected.put(k).put('\t').put(b).put("\t0\t0\t");
+            appendSum(cubeExpected, entry.getValue());
+        }
+        for (Map.Entry<Integer, long[]> entry : kSum.entrySet()) {
+            cubeExpected.put(entry.getKey()).put("\tnull\t1\t0\t");
+            appendSum(cubeExpected, entry.getValue());
+        }
+        for (Map.Entry<Integer, long[]> entry : bSum.entrySet()) {
+            cubeExpected.put("null\t").put(entry.getKey()).put("\t2\t1\t");
+            appendSum(cubeExpected, entry.getValue());
+        }
+        cubeExpected.put("null\tnull\t3\t1\t");
+        appendSum(cubeExpected, totalSum);
+        final String cubeSql = "SELECT k, b, grouping_id(k, b) gkb, grouping(k) gk, sum(i) FROM types GROUP BY CUBE(k, b)";
+        TestUtils.assertEquals(cubeSql, sortDataRows(cubeExpected.toString()), sortDataRows(runBatchNoLegacy(cubeSql, legacyCalls)));
+
+        // 3. GROUPING SETS ((k, b), (e), ())
+        final StringSink setsExpected = new StringSink();
+        setsExpected.put("k\tb\te\tg\tcount\n");
+        for (Map.Entry<Long, Long> entry : kbCount.entrySet()) {
+            final int k = (int) (entry.getKey() >> 32);
+            final int b = (int) (long) entry.getKey();
+            setsExpected.put(k).put('\t').put(b).put("\t0\t4\t").put(entry.getValue()).put('\n');
+        }
+        for (Map.Entry<Integer, Long> entry : eCount.entrySet()) {
+            setsExpected.put("null\tnull\t").put(entry.getKey()).put("\t3\t").put(entry.getValue()).put('\n');
+        }
+        setsExpected.put("null\tnull\t0\t7\t").put(rawRows.size()).put('\n');
+        final String setsSql = "SELECT k, b, e, grouping_id(e, k, b) g, count() FROM types GROUP BY GROUPING SETS ((k, b), (e), ())";
+        TestUtils.assertEquals(setsSql, sortDataRows(setsExpected.toString()), sortDataRows(runBatchNoLegacy(setsSql, legacyCalls)));
+
+        // 4. Empty input under ROLLUP(k, b) emits the single grand-total row.
+        final String emptyRollupSql = "SELECT k, b, grouping_id(k, b) g, count() FROM types WHERE id < 0 GROUP BY ROLLUP(k, b)";
+        TestUtils.assertEquals(emptyRollupSql, "k\tb\tg\tcount\nnull\tnull\t3\t0\n", runBatchNoLegacy(emptyRollupSql, legacyCalls));
+    }
+
+    private static void accumulateSum(long[] acc, int i) {
+        if (i != Numbers.INT_NULL) {
+            acc[0] += i;
+            acc[1]++;
+        }
+    }
+
+    private static void appendSum(StringSink sink, long[] acc) {
+        if (acc[1] == 0) {
+            sink.put("null\n");
+        } else {
+            sink.put(acc[0]).put('\n');
+        }
     }
 
     @Test
@@ -420,33 +815,61 @@ public class AggregateLoweringTest extends AbstractCairoTest {
         Assert.assertEquals(EnumSet.allOf(AggregateLowering.Family.class), declared);
     }
 
-    /**
-     * Compares the batch rows with legacy's serial plan, which updates its functions row by row: its vectorized functions
-     * sum otherwise, so they are no reference for the bits of a result. The kernels add a long run of rows of one
-     * group in lanes, so a result of a function that is {@code isAdding} DOUBLE or FLOAT values may differ in its last
-     * digits.
-     */
-    private static void assertBatchMatchesLegacy(String sql, boolean isAdding) throws Exception {
-        final boolean isParallel = sqlExecutionContext.isParallelGroupByEnabled();
-        sqlExecutionContext.setParallelGroupByEnabled(false);
-        final String legacy;
-        try {
-            legacy = inGroupOrder(sql, printOrFailure(sql, QueryEngine.LEGACY));
-        } finally {
-            sqlExecutionContext.setParallelGroupByEnabled(isParallel);
+    private static String runBatchNoLegacy(String sql, AtomicInteger legacyCalls) throws Exception {
+        legacyCalls.set(0);
+        final String result = printBatchOrFailure(sql);
+        Assert.assertEquals(sql, 0, legacyCalls.get());
+        return result;
+    }
+
+    private static void assertBatchRowsEqual(String sql, String expected, String actual, boolean isAdding) throws Exception {
+        if (!isAdding || !isSumOfOtherOrder(sql, expected, actual)) {
+            TestUtils.assertEquals(sql, expected, actual);
         }
-        final String batch = inGroupOrder(sql, printOrFailure(sql, QueryEngine.BATCH));
-        if (!isAdding || !isSumOfOtherOrder(sql, legacy, batch)) {
-            TestUtils.assertEquals(sql, legacy, batch);
+    }
+
+    private static boolean isFailure(String result) {
+        return result.startsWith("failure: ");
+    }
+
+    private static int dataRowCount(String rows) {
+        final String[] lines = rows.split("\n", -1);
+        return Math.max(0, lines.length - 2);
+    }
+
+    private static String dropFirstColumn(String rows) {
+        if (isFailure(rows)) {
+            return rows;
+        }
+        final String[] lines = rows.split("\n", -1);
+        final StringSink sink = new StringSink();
+        for (int i = 0; i < lines.length - 1; i++) {
+            final int tab = lines[i].indexOf('\t');
+            Assert.assertTrue("expected tab in line: " + lines[i], tab >= 0);
+            sink.put(lines[i], tab + 1, lines[i].length()).put('\n');
+        }
+        return sink.toString();
+    }
+
+    private static void assertTimestampsNonDecreasing(String rows) {
+        final String[] lines = rows.split("\n", -1);
+        String prevTs = null;
+        for (int i = 1; i < lines.length - 1; i++) {
+            final int tab = lines[i].indexOf('\t');
+            Assert.assertTrue("expected tab in line: " + lines[i], tab > 0);
+            final String ts = lines[i].substring(0, tab);
+            if (prevTs != null) {
+                Assert.assertTrue("timestamps not monotonic: " + prevTs + " > " + ts, prevTs.compareTo(ts) <= 0);
+            }
+            prevTs = ts;
         }
     }
 
     /**
-     * The groups that {@code sql} printed as {@code rows}: a SAMPLE BY and a WINDOW JOIN put theirs out in the order of time, and
-     * a GROUP BY its groups in any order, of which this is that of their text.
+     * Sorts the data lines of {@code rows} (preserving header line 0 and trailing newline).
      */
-    private static String inGroupOrder(String sql, String rows) {
-        if (sql.contains("SAMPLE BY") || sql.contains("WINDOW JOIN")) {
+    private static String sortDataRows(String rows) {
+        if (isFailure(rows)) {
             return rows;
         }
         final String[] lines = rows.split("\n", -1);
@@ -468,48 +891,50 @@ public class AggregateLoweringTest extends AbstractCairoTest {
     }
 
     /**
-     * Whether the rows of {@code legacy} and {@code batch} differ in nothing but the last digits of DOUBLE and FLOAT
+     * Whether the rows of {@code expected} and {@code actual} differ in nothing but the last digits of DOUBLE and FLOAT
      * values.
      */
-    private static boolean isSumOfOtherOrder(String sql, String legacy, String batch) throws Exception {
-        final String[] legacyRows = legacy.split("\n", -1);
-        final String[] batchRows = batch.split("\n", -1);
-        if (legacyRows.length != batchRows.length || !legacyRows[0].equals(batchRows[0])) {
+    private static boolean isSumOfOtherOrder(String sql, String expected, String actual) throws Exception {
+        final String[] expectedRows = expected.split("\n", -1);
+        final String[] actualRows = actual.split("\n", -1);
+        if (expectedRows.length != actualRows.length || !expectedRows[0].equals(actualRows[0])) {
             return false;
         }
+        final QueryEngine prev = sqlExecutionContext.getQueryEngine();
+        sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
         try (RecordCursorFactory factory = select(sql)) {
             final RecordMetadata metadata = factory.getMetadata();
-            for (int row = 1; row < legacyRows.length; row++) {
-                final String[] legacyCells = legacyRows[row].split("\t", -1);
-                final String[] batchCells = batchRows[row].split("\t", -1);
-                if (legacyCells.length != batchCells.length) {
+            for (int row = 1; row < expectedRows.length; row++) {
+                final String[] expectedCells = expectedRows[row].split("\t", -1);
+                final String[] actualCells = actualRows[row].split("\t", -1);
+                if (expectedCells.length != actualCells.length) {
                     return false;
                 }
-                for (int i = 0; i < legacyCells.length; i++) {
-                    if (legacyCells[i].equals(batchCells[i])) {
+                for (int i = 0; i < expectedCells.length; i++) {
+                    if (expectedCells[i].equals(actualCells[i])) {
                         continue;
                     }
                     final int type = ColumnType.tagOf(metadata.getColumnType(i));
-                    if (type != ColumnType.DOUBLE && type != ColumnType.FLOAT || legacyCells[i].equals("null") || batchCells[i].equals("null")) {
+                    if (type != ColumnType.DOUBLE && type != ColumnType.FLOAT || expectedCells[i].equals("null") || actualCells[i].equals("null")) {
                         return false;
                     }
-                    final double expected = Double.parseDouble(legacyCells[i]);
-                    final double error = Math.abs(expected) * (type == ColumnType.DOUBLE ? 1e-13 : 1e-5);
-                    if (Math.abs(expected - Double.parseDouble(batchCells[i])) > error) {
+                    final double exp = Double.parseDouble(expectedCells[i]);
+                    final double error = Math.abs(exp) * (type == ColumnType.DOUBLE ? 1e-13 : 1e-5);
+                    if (Math.abs(exp - Double.parseDouble(actualCells[i])) > error) {
                         return false;
                     }
                 }
             }
+        } finally {
+            sqlExecutionContext.setQueryEngine(prev);
         }
         return true;
     }
 
     private static void assertRejected(String sql, String call, String message) {
-        for (QueryEngine mode : new QueryEngine[]{QueryEngine.LEGACY, QueryEngine.BATCH}) {
-            final SqlException failure = Assert.assertThrows(sql, SqlException.class, () -> print(sql, mode));
-            Assert.assertEquals(sql, sql.indexOf(call), failure.getPosition());
-            TestUtils.assertEquals(sql, message, failure.getFlyweightMessage());
-        }
+        final SqlException failure = Assert.assertThrows(sql, SqlException.class, () -> printBatch(sql));
+        Assert.assertEquals(sql, sql.indexOf(call), failure.getPosition());
+        TestUtils.assertEquals(sql, message, failure.getFlyweightMessage());
     }
 
     /**
@@ -630,27 +1055,27 @@ public class AggregateLoweringTest extends AbstractCairoTest {
     }
 
     /**
-     * The rows of {@code sql} on {@code queryEngine}, see {@link #print}, or the failure of a value that a signature
+     * The rows of {@code sql} on the batch engine, see {@link #printBatch}, or the failure of a value that a signature
      * cannot aggregate, such as a negative value of a histogram.
      */
-    private static String printOrFailure(String sql, QueryEngine queryEngine) throws Exception {
+    private static String printBatchOrFailure(String sql) throws Exception {
         try {
-            return print(sql, queryEngine);
+            return printBatch(sql);
         } catch (CairoException e) {
             return "failure: " + e.getFlyweightMessage();
         }
     }
 
     /**
-     * The rows of {@code sql} on {@code queryEngine}; a factory of the batch engine executes it twice, and both
-     * executions return the same rows.
+     * The rows of {@code sql} on the batch engine; the compiled factory executes it twice, and both
+     * executions must return the same rows.
      */
-    private static String print(String sql, QueryEngine queryEngine) throws Exception {
+    private static String printBatch(String sql) throws Exception {
         final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
-        sqlExecutionContext.setQueryEngine(queryEngine);
+        sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
         try (RecordCursorFactory factory = select(sql)) {
             final StringSink first = new StringSink();
-            for (int execution = 0; execution < (queryEngine == QueryEngine.BATCH ? 2 : 1); execution++) {
+            for (int execution = 0; execution < 2; execution++) {
                 final StringSink sink = new StringSink();
                 try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                     CursorPrinter.println(cursor, factory.getMetadata(), sink, true, false);

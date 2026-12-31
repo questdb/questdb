@@ -437,11 +437,7 @@ final class JoinBinder implements Mutable {
     }
 
     static boolean isGuaranteedSingleRow(LogicalPlan plan) {
-        LogicalPlan cur = plan;
-        while (cur instanceof ProjectPlan project) {
-            cur = project.getChild();
-        }
-        return cur instanceof AggregatePlan agg && agg.getGroupingExpressions().size() == 0 && !agg.hasGroupingSets();
+        return LogicalPlans.isGuaranteedSingleRow(plan);
     }
 
     /**
@@ -1452,6 +1448,11 @@ final class JoinBinder implements Mutable {
         // the sub-query takes the name of an unnamed one, which keeps the names of the join's columns distinct
         final JoinInput step = ctx.planNodes.joinInputs.next().of(query, kind, unnamedAlias(model), joinedSubqueries.getPosition(predicate));
         step.setSubquery(true);
+        if (subquery != null) {
+            step.setExpressionSubquery(subquery);
+        } else {
+            step.setExpressionSubquery(true);
+        }
         step.setDependent(true);
         inputModels.add(-1 - predicate);
         join.getInputs().add(step);
@@ -1513,7 +1514,10 @@ final class JoinBinder implements Mutable {
      * the value as the visible one, by id, see {@link FunctionBinder#addValueSubquery}.
      */
     private boolean isJoinedUncorrelatedScalar(int value, OutputSchema scope, Subquery subquery, SqlExecutionContext executionContext) {
-        if (subquery.isCorrelated() || executionContext.getQueryEngine() != QueryEngine.BATCH || executionContext.isLiveViewCompile()) {
+        if (subquery.isCorrelated()
+                || executionContext.getQueryEngine() != QueryEngine.BATCH
+                || executionContext.isLiveViewCompile()
+                || executionContext.isMatViewCompile()) {
             return false;
         }
         final ExpressionNode parent = joinedSubqueries.getValueParent(value);
@@ -1583,6 +1587,7 @@ final class JoinBinder implements Mutable {
         final JoinKind kind = isUncorrelatedScalar && isGuaranteedSingleRow(query) ? JoinKind.CROSS : JoinKind.LEFT_OUTER;
         final JoinInput step = ctx.planNodes.joinInputs.next().of(query, kind, alias, node.position);
         step.setSubquery(true);
+        step.setExpressionSubquery(subquery);
         if (subquery.isCorrelated()) {
             step.setDependent(true);
             addSubqueryDependencies(join, index, query);
@@ -1639,7 +1644,8 @@ final class JoinBinder implements Mutable {
         final LogicalPlan root = subquery.getRoot();
         final int columnId = scope.getColumnId(column);
         final LogicalPlan targetInput = findIndexedSymbolInput(sourceJoin, sourceInputCount, singleInput, columnId);
-        if (!isSymbolSemiJoinCandidate(root)
+        if (executionContext.isMatViewCompile()
+                || !isSymbolSemiJoinCandidate(root)
                 || isAtMostOneRowSubquery(root, node.queryModel)
                 || (!joinedSubqueries.isAnti(predicate) && isSmallIndexedSymbolSet(targetInput, columnId, root))) {
             ctx.functionBinder.addValueSubquery(node.queryModel, subquery, -1);
@@ -1876,7 +1882,8 @@ final class JoinBinder implements Mutable {
                         col.getColumnId(),
                         root
                 );
-                if (!isSymbolSemiJoinCandidate(root)
+                if (executionContext.isMatViewCompile()
+                        || !isSymbolSemiJoinCandidate(root)
                         || isAtMostOneRowSubquery(root, queryNode.queryModel)
                         || isSmallIndexed) {
                     ctx.functionBinder.addValueSubquery(queryNode.queryModel, boundSubquery, -1);

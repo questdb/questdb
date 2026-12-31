@@ -664,6 +664,14 @@ public class HybridColumnMaterializer implements Mutable, QuietCloseable {
         pinnedAuxBuffers.clear();
     }
 
+    public PageFrameCursor getBatchFrames() {
+        return batchFrames;
+    }
+
+    public boolean hasBatch() {
+        return batch != null;
+    }
+
     /**
      * Sets up for cursor-based export: all columns materialized from a RecordCursor
      * (no page frame backing). This is the fallback path used when the cursor-mode
@@ -674,14 +682,6 @@ public class HybridColumnMaterializer implements Mutable, QuietCloseable {
      * @param cursor   the cursor the export reads; its symbol tables show which SYMBOL columns
      *                 pass a table's symbol keys through, and it must stay open until the export ends
      */
-    public PageFrameCursor getBatchFrames() {
-        return batchFrames;
-    }
-
-    public boolean hasBatch() {
-        return batch != null;
-    }
-
     public void setUp(RecordMetadata metadata, RecordCursor cursor) {
         setUp(metadata, cursor, null, true);
     }

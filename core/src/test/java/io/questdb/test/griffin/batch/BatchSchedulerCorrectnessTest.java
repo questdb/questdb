@@ -145,8 +145,17 @@ public class BatchSchedulerCorrectnessTest extends AbstractCairoTest {
                     JOIN t1 x3 ON x2.a = x3.a
                     """,
             };
-            for (String sql : queries) {
-                final String expected = runQuery(compiler, context, QueryEngine.LEGACY, sql);
+            final String[] expectedResults = {
+                    "n\ta\tb\tc\td\te\n7\t112\t13\t28\t4\t7\n",
+                    "count\n7\n",
+                    "count\tsum\n7\t28\n",
+                    "count\tsum\n7\t28\n",
+                    "count\tsum\n7\t28\n",
+                    "count\tsum\n7\t28\n",
+            };
+            for (int q = 0; q < queries.length; q++) {
+                final String sql = queries[q];
+                final String expected = expectedResults[q];
                 final QueryEngine prev = context.getQueryEngine();
                 context.setQueryEngine(QueryEngine.BATCH);
                 try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
@@ -196,8 +205,14 @@ public class BatchSchedulerCorrectnessTest extends AbstractCairoTest {
                     )
                     """,
             };
-            for (String sql : queries) {
-                final String expected = runQuery(compiler, context, QueryEngine.LEGACY, sql);
+            // t4 has 53 distinct a (0..52), each with max(b) = 4, so s1=53, s2=53, per_a=53, per_b=1.
+            final String[] expectedCounts = {
+                    "count\n106\n",
+                    "count\n54\n",
+            };
+            for (int q = 0; q < queries.length; q++) {
+                final String sql = queries[q];
+                final String expected = expectedCounts[q];
                 for (int run = 0; run < 4; run++) {
                     final String actual = runBatchWithWatchdog(engine, compiler, context, sql, 5_000L);
                     Assert.assertEquals("run " + run + ": " + sql, expected, actual);
@@ -461,7 +476,8 @@ public class BatchSchedulerCorrectnessTest extends AbstractCairoTest {
                         UNION ALL SELECT b v FROM s3
                     )
                     """;
-            final String deepExpected = runQuery(compiler, context, QueryEngine.LEGACY, deepSql);
+            // 53 distinct a (0..52, sum=1378), s3 has 1 row (b=4): count = 53 + 53 + 1 = 107, sum = 1378*2 + 4 = 2760.
+            final String deepExpected = "count\tsum\n107\t2760\n";
             for (int run = 0; run < 4; run++) {
                 Assert.assertEquals("deep run " + run, deepExpected, runBatchWithWatchdog(engine, compiler, context, deepSql, 5_000L));
             }
@@ -476,7 +492,7 @@ public class BatchSchedulerCorrectnessTest extends AbstractCairoTest {
                         UNION ALL SELECT a FROM s2
                     )
                     """;
-            final String limitExpected = runQuery(compiler, context, QueryEngine.LEGACY, limitSql);
+            final String limitExpected = "count\n65\n";
             final QueryEngine prevEngine = context.getQueryEngine();
             context.setQueryEngine(QueryEngine.BATCH);
             try (RecordCursorFactory factory = compiler.compile(limitSql, context).getRecordCursorFactory()) {
@@ -1018,19 +1034,8 @@ public class BatchSchedulerCorrectnessTest extends AbstractCairoTest {
                             UNION ALL SELECT a FROM s2
                         )
                         """;
-                // Baseline with WAL already drained and test_latched_counter returning false (so e is empty).
-                TestLatchedCounterFunctionFactory.reset(new TestLatchedCounterFunctionFactory.Callback() {
-                    @Override
-                    public boolean onGet(Record rec, int count) {
-                        return false;
-                    }
-                });
-                final String expectedCteWal;
-                try {
-                    expectedCteWal = runQuery(compiler, context, QueryEngine.LEGACY, nestedWalCteSql);
-                } finally {
-                    TestLatchedCounterFunctionFactory.reset(null);
-                }
+                // Branch 1 is empty (test_latched_counter returns false), branch 2 has 7 rows, branch 3 has 7 rows.
+                final String expectedCteWal = "count\n14\n";
 
                 breaker.reset();
                 engine.execute("INSERT INTO foo_b VALUES (30)", context);
@@ -1547,10 +1552,12 @@ public class BatchSchedulerCorrectnessTest extends AbstractCairoTest {
 
             // Precompute baselines with unlimited memory and default smallDataShared=false.
             setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
-            final String[] cteExpected = new String[cteQueries.length];
-            for (int i = 0; i < cteQueries.length; i++) {
-                cteExpected[i] = runQuery(compiler, context, QueryEngine.LEGACY, cteQueries[i]);
-            }
+            // s_big has 37 distinct a (0..36, sum=666), each with max(b)=4 (s3 has 1 row b=4).
+            final String[] cteExpected = {
+                    "count\n74\n",
+                    "count\tsum\n75\t1336\n",
+                    "count\n78\n",
+            };
             final String[] parquetExpected = new String[parquetQueries.length];
             for (int i = 0; i < parquetQueries.length; i++) {
                 parquetExpected[i] = runQuery(compiler, context, QueryEngine.BATCH, parquetQueries[i]);

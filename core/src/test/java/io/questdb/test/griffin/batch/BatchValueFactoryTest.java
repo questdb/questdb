@@ -350,50 +350,109 @@ public class BatchValueFactoryTest extends AbstractCairoTest {
                  SqlCompiler compiler = db.getSqlCompiler()) {
                 db.execute("create table branches as (select x::int i, x%2=1 active from long_sequence(4))", context);
                 context.setJitMode(SqlJitMode.JIT_MODE_DISABLED);
-                for (String expression : new String[]{
+                assertBranchTrace(
+                        compiler,
+                        context,
+                        probe,
                         "active and branch_probe(1,i)>0",
+                        "v\ntrue:BOOLEAN\nfalse:BOOLEAN\ntrue:BOOLEAN\nfalse:BOOLEAN\n",
+                        List.of("1:1", "1:3"),
+                        null
+                );
+                assertBranchTrace(
+                        compiler,
+                        context,
+                        probe,
                         "active or branch_probe(1,i)>0",
+                        "v\ntrue:BOOLEAN\ntrue:BOOLEAN\ntrue:BOOLEAN\ntrue:BOOLEAN\n",
+                        List.of("1:2", "1:4"),
+                        null
+                );
+                assertBranchTrace(
+                        compiler,
+                        context,
+                        probe,
                         "case when i=1 then branch_probe(1,i) when i>1 then branch_probe(2,i) else branch_probe(9,i) end",
+                        "v\n1:INT\n2:INT\n3:INT\n4:INT\n",
+                        List.of("1:1", "2:2", "2:3", "2:4"),
+                        null
+                );
+                assertBranchTrace(
+                        compiler,
+                        context,
+                        probe,
                         "coalesce(case when active then branch_probe(1,i) end,branch_probe(2,i),branch_probe(9,i))",
-                        "case branch_probe(1,i) when 1 then branch_probe(2,i) when 1.25 then branch_probe(9,i) else branch_probe(3,i) end"
-                }) {
-                    assertBranchTrace(compiler, context, probe, expression, null);
-                }
-                for (String[] pair : new String[][]{
-                        {"'a'::char", "'b'::char"}, {"1.25m", "1.50m"}, {"1.25d", "1.50d"},
-                        {"'1.2.3.4'::ipv4", "'1.2.3.5'::string"}, {"11", "13"}, {"11L", "13L"},
-                        {"'alpha'::string", "'beta'::string"}, {"'alpha'::varchar", "'beta'::varchar"},
-                        {"cast(11 as long256)", "cast(13 as long256)"}
-                }) {
-                    final String left = "case when i=1 then null when branch_probe(1,i)>0 then " + pair[0]
-                            + " when branch_probe(9,i)=0 then " + pair[0] + " end";
-                    final String right = "case when branch_probe(2,i)>0 then " + pair[1]
-                            + " when branch_probe(9,i)=0 then " + pair[1] + " end";
-                    assertBranchTrace(compiler, context, probe, "nullif(" + left + "," + right + ")",
-                            "case when i=1 then null else " + pair[0] + " end");
+                        "v\n1:INT\n2:INT\n3:INT\n4:INT\n",
+                        List.of("1:1", "2:2", "1:3", "2:4"),
+                        null
+                );
+                assertBranchTrace(
+                        compiler,
+                        context,
+                        probe,
+                        "case branch_probe(1,i) when 1 then branch_probe(2,i) when 1.25 then branch_probe(9,i) else branch_probe(3,i) end",
+                        "v\n1:INT\n2:INT\n3:INT\n4:INT\n",
+                        List.of("1:1", "2:1", "1:2", "3:2", "1:3", "3:3", "1:4", "3:4"),
+                        null
+                );
+                final List<String> eagerNullIfReads = List.of("2:1", "1:2", "2:2", "1:3", "2:3", "1:4", "2:4");
+                final List<String> lazyNullIfReads = List.of("1:2", "2:2", "1:3", "2:3", "1:4", "2:4");
+                final Object[][] nullIfCases = {
+                        {"'a'::char", "'b'::char", "v\n:CHAR\na:CHAR\na:CHAR\na:CHAR\n", eagerNullIfReads},
+                        {"1.25m", "1.50m", "v\n:DECIMAL(3,2)\n1.25:DECIMAL(3,2)\n1.25:DECIMAL(3,2)\n1.25:DECIMAL(3,2)\n", eagerNullIfReads},
+                        {"1.25d", "1.50d", "v\nnull:DOUBLE\n1.25:DOUBLE\n1.25:DOUBLE\n1.25:DOUBLE\n", eagerNullIfReads},
+                        {"'1.2.3.4'::ipv4", "'1.2.3.5'::string", "v\n:IPv4\n1.2.3.4:IPv4\n1.2.3.4:IPv4\n1.2.3.4:IPv4\n", eagerNullIfReads},
+                        {"11", "13", "v\nnull:INT\n11:INT\n11:INT\n11:INT\n", eagerNullIfReads},
+                        {"11L", "13L", "v\nnull:LONG\n11:LONG\n11:LONG\n11:LONG\n", eagerNullIfReads},
+                        {"'alpha'::string", "'beta'::string", "v\n:STRING\nalpha:STRING\nalpha:STRING\nalpha:STRING\n", lazyNullIfReads},
+                        {"'alpha'::varchar", "'beta'::varchar", "v\n:VARCHAR\nalpha:VARCHAR\nalpha:VARCHAR\nalpha:VARCHAR\n", lazyNullIfReads},
+                        {"cast(11 as long256)", "cast(13 as long256)", "v\n:LONG256\n0x0b:LONG256\n0x0b:LONG256\n0x0b:LONG256\n", eagerNullIfReads}
+                };
+                for (Object[] c : nullIfCases) {
+                    final String first = (String) c[0];
+                    final String second = (String) c[1];
+                    final String expectedOutput = (String) c[2];
+                    @SuppressWarnings("unchecked")
+                    final List<String> expectedReads = (List<String>) c[3];
+                    final String left = "case when i=1 then null when branch_probe(1,i)>0 then " + first
+                            + " when branch_probe(9,i)=0 then " + first + " end";
+                    final String right = "case when branch_probe(2,i)>0 then " + second
+                            + " when branch_probe(9,i)=0 then " + second + " end";
+                    assertBranchTrace(
+                            compiler,
+                            context,
+                            probe,
+                            "nullif(" + left + "," + right + ")",
+                            expectedOutput,
+                            expectedReads,
+                            "case when i=1 then null else " + first + " end"
+                    );
                 }
             }
         });
     }
 
-    private static void assertBranchTrace(SqlCompiler compiler, SqlExecutionContext context, BranchProbe probe, String expression, String reference) throws SqlException {
+    private static void assertBranchTrace(
+            SqlCompiler compiler,
+            SqlExecutionContext context,
+            BranchProbe probe,
+            String expression,
+            String expectedOutput,
+            List<String> expectedReads,
+            String reference
+    ) throws SqlException {
         final String sql = "select " + expression + " v from branches";
-        final StringSink expected = new StringSink();
         final StringSink actual = new StringSink();
-        context.setQueryEngine(QueryEngine.LEGACY);
-        probe.events.clear();
-        TestUtils.printSqlWithTypes(compiler, context, sql, expected);
-        final List<String> reads = probe.reads();
-        Assert.assertFalse(sql, reads.isEmpty());
-        if (reference != null) {
-            TestUtils.printSqlWithTypes(compiler, context, "select " + reference + " v from branches", actual);
-            TestUtils.assertEquals(expected, actual);
-        }
         context.setQueryEngine(QueryEngine.BATCH);
         probe.events.clear();
         TestUtils.printSqlWithTypes(compiler, context, sql, actual);
-        TestUtils.assertEquals(expected, actual);
-        Assert.assertEquals(sql, reads, probe.reads());
+        TestUtils.assertEquals(sql, expectedOutput, actual);
+        Assert.assertEquals(sql, expectedReads, probe.reads());
+        if (reference != null) {
+            actual.clear();
+            TestUtils.printSqlWithTypes(compiler, context, "select " + reference + " v from branches", actual);
+            TestUtils.assertEquals(reference, expectedOutput, actual);
+        }
     }
 
     @Test

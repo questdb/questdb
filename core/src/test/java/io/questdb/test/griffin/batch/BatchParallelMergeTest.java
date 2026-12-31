@@ -30,6 +30,7 @@ import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.CursorPrinter;
 import io.questdb.cairo.ImplicitCastException;
+import io.questdb.cairo.MicrosTimestampDriver;
 import io.questdb.cairo.read.ScanReadMode;
 import io.questdb.cairo.sql.BindVariableService;
 import io.questdb.cairo.sql.RecordCursor;
@@ -39,6 +40,7 @@ import io.questdb.griffin.QueryPendingException;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.batch.BatchTestHooks;
 import io.questdb.griffin.batch.PlanAnalysis;
 import io.questdb.griffin.engine.functions.test.TestLatchedCounterFunctionFactory;
@@ -47,6 +49,7 @@ import io.questdb.mp.continuation.FiberRuntime;
 import io.questdb.mp.continuation.FiberWaitCoordinator;
 import io.questdb.mp.continuation.LaunchResult;
 import io.questdb.mp.continuation.TaskWait;
+import io.questdb.std.datetime.microtime.MicrosFormatUtils;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.cairo.DefaultTestCairoConfiguration;
@@ -93,7 +96,10 @@ public class BatchParallelMergeTest extends AbstractCairoTest {
             engine.execute("INSERT INTO m0 SELECT ((x + 10_500) * 1_000)::TIMESTAMP, 0, x + 10_500, ('v' || (x % 17))::VARCHAR FROM long_sequence(25_000)", context);
             engine.execute("INSERT INTO m1 SELECT ((x + 10_500) * 1_000 + 500)::TIMESTAMP, 1, x + 10_500, ('v' || (x % 17))::VARCHAR FROM long_sequence(25_000)", context);
 
-            for (String base : new String[]{twoWay, threeWay, eightWay.toString()}) {
+            final String[] bases = {twoWay, threeWay, eightWay.toString()};
+            final long[] expectedRowCounts = {71_000L, 81_500L, 134_000L};
+            for (int i = 0; i < bases.length; i++) {
+                final String base = bases[i];
                 for (String dir : new String[]{"ASC", "DESC"}) {
                     final String sql = base + " ORDER BY ts " + dir;
                     final String plan = explain(compiler, context, sql);
@@ -102,7 +108,8 @@ public class BatchParallelMergeTest extends AbstractCairoTest {
                     assertMergeWorkers(plan, 4);
 
                     final PlanAnalysis evidence = PlanAnalysis.forMetrics();
-                    assertMatchesLegacy(sql, compiler, context, evidence);
+                    final String actual = assertMatchesSerial(sql, engine, compiler, context, evidence);
+                    Assert.assertEquals(expectedRowCounts[i] + 1L, actual.lines().count());
                     Assert.assertTrue("expected multiple parallel range morsels for " + sql + ", got " + evidence.getMetric(PlanAnalysis.Metric.MORSELS),
                             evidence.getMetric(PlanAnalysis.Metric.MORSELS) > 1);
                 }
@@ -125,7 +132,7 @@ public class BatchParallelMergeTest extends AbstractCairoTest {
                 final String sql = base + " ORDER BY ts " + dir;
                 final String plan = explain(compiler, context, sql);
                 TestUtils.assertContains(plan, "merges time ranges in parallel");
-                assertMatchesLegacy(sql, compiler, context, null);
+                assertMatchesExpected(sql, expectedDisjointDays("DESC".equals(dir)), compiler, context, null);
             }
         });
     }
@@ -149,7 +156,18 @@ public class BatchParallelMergeTest extends AbstractCairoTest {
                 final String sql = allSame + " ORDER BY ts " + dir;
                 final String plan = explain(compiler, context, sql);
                 TestUtils.assertContains(plan, "merges time ranges in parallel");
-                assertMatchesLegacy(sql, compiler, context, null);
+                final String actual = assertMatchesSerial(sql, engine, compiler, context, null);
+                Assert.assertEquals(80_001L, actual.lines().count());
+                if ("ASC".equals(dir)) {
+                    final StringSink expectedAsc = new StringSink();
+                    expectedAsc.put("ts\tbranch\trow_num\n");
+                    for (int b = 0; b < 4; b++) {
+                        for (int x = 1; x <= 20_000; x++) {
+                            expectedAsc.put("2024-06-01T12:00:00.000000Z\t").put(b).put('\t').put(x).put('\n');
+                        }
+                    }
+                    TestUtils.assertEquals("allSame ASC strict branch tie order", expectedAsc, actual);
+                }
             }
 
             // Case 2: Multiple heavy-tie timestamp buckets across 4 branches (80_000 rows total)
@@ -167,7 +185,8 @@ public class BatchParallelMergeTest extends AbstractCairoTest {
             for (String dir : new String[]{"ASC", "DESC"}) {
                 final String sql = multiTies + " ORDER BY ts " + dir;
                 final PlanAnalysis evidence = PlanAnalysis.forMetrics();
-                assertMatchesLegacy(sql, compiler, context, evidence);
+                final String actual = assertMatchesSerial(sql, engine, compiler, context, evidence);
+                Assert.assertEquals(80_001L, actual.lines().count());
                 Assert.assertTrue("expected parallel ranges for heavy ties", evidence.getMetric(PlanAnalysis.Metric.MORSELS) > 1);
             }
         });
@@ -191,13 +210,13 @@ public class BatchParallelMergeTest extends AbstractCairoTest {
                 final String sql = withEmpty + " ORDER BY ts " + dir;
                 final String plan = explain(compiler, context, sql);
                 TestUtils.assertContains(plan, "merges time ranges in parallel");
-                assertMatchesLegacy(sql, compiler, context, null);
+                assertMatchesExpected(sql, expectedInterleavedTwoBranch(40_000, "DESC".equals(dir)), compiler, context, null);
             }
 
             // All empty branches -> 0 rows cleanly
             final String allEmpty = "SELECT ts, b, v FROM n_empty UNION ALL SELECT ts, b, v FROM n_empty";
             for (String dir : new String[]{"ASC", "DESC"}) {
-                assertMatchesLegacy(allEmpty + " ORDER BY ts " + dir, compiler, context, null);
+                assertMatchesExpected(allEmpty + " ORDER BY ts " + dir, "ts\tb\tv\n", compiler, context, null);
             }
 
             // Tables with NULL timestamps via CAST/non-designated order (ordered merge with NULLs first in ASC, last in DESC)
@@ -209,7 +228,9 @@ public class BatchParallelMergeTest extends AbstractCairoTest {
                     + "FROM long_sequence(40_000))", context);
             final String nullMerge = "SELECT ts, b, v FROM raw_null0 UNION ALL SELECT ts, b, v FROM raw_null1";
             for (String dir : new String[]{"ASC", "DESC"}) {
-                assertMatchesLegacy(nullMerge + " ORDER BY ts " + dir, compiler, context, null);
+                final String actual = assertMatchesSerial(nullMerge + " ORDER BY ts " + dir, engine, compiler, context, null);
+                Assert.assertEquals(80_001L, actual.lines().count());
+                Assert.assertEquals(800L, actual.lines().skip(1).filter(l -> l.startsWith("\t")).count());
             }
         });
     }
@@ -237,7 +258,8 @@ public class BatchParallelMergeTest extends AbstractCairoTest {
                 TestUtils.assertContains(plan, "Merge Union All");
                 TestUtils.assertContains(plan, "merges time ranges in parallel");
                 final PlanAnalysis evidence = PlanAnalysis.forMetrics();
-                assertMatchesLegacy(sql, compiler, context, evidence);
+                final String actual = assertMatchesSerial(sql, engine, compiler, context, evidence);
+                Assert.assertEquals(80_001L, actual.lines().count());
                 Assert.assertTrue("expected parallel ranges for mixed TIMESTAMP_NS/TIMESTAMP", evidence.getMetric(PlanAnalysis.Metric.MORSELS) > 1);
             }
 
@@ -247,7 +269,8 @@ public class BatchParallelMergeTest extends AbstractCairoTest {
                 final String sql = mixedNarrowRev + " ORDER BY ts " + dir;
                 final String plan = explain(compiler, context, sql);
                 TestUtils.assertContains(plan, "merges time ranges in parallel");
-                assertMatchesLegacy(sql, compiler, context, null);
+                final String actual = assertMatchesSerial(sql, engine, compiler, context, null);
+                Assert.assertEquals(80_001L, actual.lines().count());
             }
 
             // 2) Both branches native TIMESTAMP_NS -> parallel Merge Union All
@@ -260,13 +283,15 @@ public class BatchParallelMergeTest extends AbstractCairoTest {
                 final String sql = bothNs + " ORDER BY ts " + dir;
                 final String plan = explain(compiler, context, sql);
                 TestUtils.assertContains(plan, "merges time ranges in parallel");
-                assertMatchesLegacy(sql, compiler, context, null);
+                final String actual = assertMatchesSerial(sql, engine, compiler, context, null);
+                Assert.assertEquals(80_001L, actual.lines().count());
             }
 
-            // 3) Implicit widening cast TIMESTAMP + TIMESTAMP_NS (matches legacy)
+            // 3) Implicit widening cast TIMESTAMP + TIMESTAMP_NS
             final String implicitCast = "SELECT ts, src, v FROM t_us UNION ALL SELECT ts, src, v FROM t_ns";
             for (String dir : new String[]{"ASC", "DESC"}) {
-                assertMatchesLegacy(implicitCast + " ORDER BY ts " + dir, compiler, context, null);
+                final String actual = assertMatchesSerial(implicitCast + " ORDER BY ts " + dir, engine, compiler, context, null);
+                Assert.assertEquals(80_001L, actual.lines().count());
             }
         });
     }
@@ -284,7 +309,27 @@ public class BatchParallelMergeTest extends AbstractCairoTest {
                 final String sql = symSql + " ORDER BY ts " + dir;
                 final String plan = explain(compiler, context, sql);
                 TestUtils.assertContains(plan, "merges time ranges in parallel");
-                assertMatchesLegacy(sql, compiler, context, null);
+                final boolean desc = "DESC".equals(dir);
+                final StringSink expectedSym = new StringSink();
+                expectedSym.put("ts\ts\tv\n");
+                for (int x = desc ? 30_000 : 1; desc ? x >= 1 : x <= 30_000; x += (desc ? -1 : 1)) {
+                    if (desc) {
+                        MicrosTimestampDriver.INSTANCE.append(expectedSym, x * 1_000L + 600L);
+                        expectedSym.put("\tother_").put(x % 11).put('\t').put(x).put('\n');
+                        MicrosTimestampDriver.INSTANCE.append(expectedSym, x * 1_000L + 300L);
+                        expectedSym.put("\tsym_").put((x + 5) % 19).put('\t').put(x).put('\n');
+                        MicrosTimestampDriver.INSTANCE.append(expectedSym, x * 1_000L);
+                        expectedSym.put("\tsym_").put(x % 13).put('\t').put(x).put('\n');
+                    } else {
+                        MicrosTimestampDriver.INSTANCE.append(expectedSym, x * 1_000L);
+                        expectedSym.put("\tsym_").put(x % 13).put('\t').put(x).put('\n');
+                        MicrosTimestampDriver.INSTANCE.append(expectedSym, x * 1_000L + 300L);
+                        expectedSym.put("\tsym_").put((x + 5) % 19).put('\t').put(x).put('\n');
+                        MicrosTimestampDriver.INSTANCE.append(expectedSym, x * 1_000L + 600L);
+                        expectedSym.put("\tother_").put(x % 11).put('\t').put(x).put('\n');
+                    }
+                }
+                assertMatchesExpected(sql, expectedSym.toString(), compiler, context, null);
             }
 
             // Chained casts: DATE -> TIMESTAMP -> STRING across 3 merged branches (matches BatchEngineTest semantics)
@@ -310,14 +355,62 @@ public class BatchParallelMergeTest extends AbstractCairoTest {
             engine.execute("CREATE TABLE f1 AS (SELECT (x * 1_000 + 500)::TIMESTAMP ts, (x % 10)::INT k, x::LONG v, ('s' || (x % 7))::SYMBOL sym FROM long_sequence(40_000)) TIMESTAMP(ts) PARTITION BY DAY", context);
             engine.execute("ALTER TABLE f1 CONVERT PARTITION TO PARQUET LIST '1970-01-01'", context);
 
-            final String sql = "SELECT ts, k, v * 2 + 1 AS w, concat('a_', sym) AS label FROM f0 WHERE k IN (1, 3, 5) AND v > 100"
+            // Infallible computed projections + branch filters run as parallel range-partitioned Merge Union All.
+            final String parallelSql = "SELECT ts, k, v * 2 + 1 AS w, CASE WHEN sym = 's2' THEN 'a_s2' ELSE 'a_other' END AS label FROM f0 WHERE k IN (1, 3, 5) AND v > 100"
+                    + " UNION ALL "
+                    + "SELECT ts, k, v * 3 - 1 AS w, CASE WHEN sym = 's2' THEN 'b_s2' ELSE 'b_other' END AS label FROM f1 WHERE sym = 's2' OR k = 7";
+            // Fallible concat() projection declines parallel merge to preserve merge-order error semantics, falling back to serial Merge Union All.
+            final String fallibleSql = "SELECT ts, k, v * 2 + 1 AS w, concat('a_', sym) AS label FROM f0 WHERE k IN (1, 3, 5) AND v > 100"
                     + " UNION ALL "
                     + "SELECT ts, k, v * 3 - 1 AS w, concat('b_', sym) AS label FROM f1 WHERE sym = 's2' OR k = 7";
             for (String dir : new String[]{"ASC", "DESC"}) {
-                final String q = sql + " ORDER BY ts " + dir;
-                final String plan = explain(compiler, context, q);
-                TestUtils.assertContains(plan, "merges time ranges in parallel");
-                assertMatchesLegacy(q, compiler, context, null);
+                final String pq = parallelSql + " ORDER BY ts " + dir;
+                final String pPlan = explain(compiler, context, pq);
+                TestUtils.assertContains(pPlan, "merges time ranges in parallel");
+                final String fq = fallibleSql + " ORDER BY ts " + dir;
+                final String fPlan = explain(compiler, context, fq);
+                TestUtils.assertContains(fPlan, "Merge Union All");
+                Assert.assertFalse("fallible concat must decline parallel merge:\n" + fPlan, fPlan.contains("merges time ranges in parallel"));
+                final boolean desc = "DESC".equals(dir);
+                final StringSink expParallel = new StringSink();
+                expParallel.put("ts\tk\tw\tlabel\n");
+                final StringSink expFallible = new StringSink();
+                expFallible.put("ts\tk\tw\tlabel\n");
+                for (int x = desc ? 40_000 : 1; desc ? x >= 1 : x <= 40_000; x += (desc ? -1 : 1)) {
+                    final int k = x % 10;
+                    final int symMod = x % 7;
+                    final boolean m0 = (k == 1 || k == 3 || k == 5) && x > 100;
+                    final boolean m1 = (symMod == 2) || (k == 7);
+                    if (desc) {
+                        if (m1) {
+                            MicrosTimestampDriver.INSTANCE.append(expParallel, x * 1_000L + 500L);
+                            expParallel.put('\t').put(k).put('\t').put(x * 3L - 1L).put(symMod == 2 ? "\tb_s2\n" : "\tb_other\n");
+                            MicrosTimestampDriver.INSTANCE.append(expFallible, x * 1_000L + 500L);
+                            expFallible.put('\t').put(k).put('\t').put(x * 3L - 1L).put("\tb_s").put(symMod).put('\n');
+                        }
+                        if (m0) {
+                            MicrosTimestampDriver.INSTANCE.append(expParallel, x * 1_000L);
+                            expParallel.put('\t').put(k).put('\t').put(x * 2L + 1L).put(symMod == 2 ? "\ta_s2\n" : "\ta_other\n");
+                            MicrosTimestampDriver.INSTANCE.append(expFallible, x * 1_000L);
+                            expFallible.put('\t').put(k).put('\t').put(x * 2L + 1L).put("\ta_s").put(symMod).put('\n');
+                        }
+                    } else {
+                        if (m0) {
+                            MicrosTimestampDriver.INSTANCE.append(expParallel, x * 1_000L);
+                            expParallel.put('\t').put(k).put('\t').put(x * 2L + 1L).put(symMod == 2 ? "\ta_s2\n" : "\ta_other\n");
+                            MicrosTimestampDriver.INSTANCE.append(expFallible, x * 1_000L);
+                            expFallible.put('\t').put(k).put('\t').put(x * 2L + 1L).put("\ta_s").put(symMod).put('\n');
+                        }
+                        if (m1) {
+                            MicrosTimestampDriver.INSTANCE.append(expParallel, x * 1_000L + 500L);
+                            expParallel.put('\t').put(k).put('\t').put(x * 3L - 1L).put(symMod == 2 ? "\tb_s2\n" : "\tb_other\n");
+                            MicrosTimestampDriver.INSTANCE.append(expFallible, x * 1_000L + 500L);
+                            expFallible.put('\t').put(k).put('\t').put(x * 3L - 1L).put("\tb_s").put(symMod).put('\n');
+                        }
+                    }
+                }
+                assertMatchesExpected(pq, expParallel.toString(), compiler, context, null);
+                assertMatchesExpected(fq, expFallible.toString(), compiler, context, null);
             }
         });
     }
@@ -339,11 +432,35 @@ public class BatchParallelMergeTest extends AbstractCairoTest {
             engine.execute("ALTER TABLE p1 CONVERT PARTITION TO PARQUET LIST '2024-01-01', '2024-01-02'", context);
 
             final String pqSql = "SELECT ts, src, v, txt FROM p0 UNION ALL SELECT ts, src, v, txt FROM p1";
+            final long pqDay1 = MicrosFormatUtils.parseTimestamp("2024-01-01T00:00:00.000000Z");
+            final long pqDay2 = MicrosFormatUtils.parseTimestamp("2024-01-02T00:00:00.000000Z");
             for (String dir : new String[]{"ASC", "DESC"}) {
                 final String q = pqSql + " ORDER BY ts " + dir;
                 final String plan = explain(compiler, context, q);
                 TestUtils.assertContains(plan, "merges time ranges in parallel");
-                assertMatchesLegacy(q, compiler, context, null);
+                final boolean desc = "DESC".equals(dir);
+                final StringSink exp = new StringSink();
+                exp.put("ts\tsrc\tv\ttxt\n");
+                for (int d = desc ? 1 : 0; desc ? d >= 0 : d <= 1; d += (desc ? -1 : 1)) {
+                    final long dayBase = d == 0 ? pqDay1 : pqDay2;
+                    final long vOff = d * 20_000L;
+                    for (int x = desc ? 20_000 : 1; desc ? x >= 1 : x <= 20_000; x += (desc ? -1 : 1)) {
+                        final long t0 = dayBase + (x - 1L) * 2_000_000L;
+                        final long t1 = t0 + 1_000_000L;
+                        if (desc) {
+                            MicrosTimestampDriver.INSTANCE.append(exp, t1);
+                            exp.put("\t1\t").put(x + vOff).put("\tp1_").put(x).put('\n');
+                            MicrosTimestampDriver.INSTANCE.append(exp, t0);
+                            exp.put("\t0\t").put(x + vOff).put("\tp0_").put(x).put('\n');
+                        } else {
+                            MicrosTimestampDriver.INSTANCE.append(exp, t0);
+                            exp.put("\t0\t").put(x + vOff).put("\tp0_").put(x).put('\n');
+                            MicrosTimestampDriver.INSTANCE.append(exp, t1);
+                            exp.put("\t1\t").put(x + vOff).put("\tp1_").put(x).put('\n');
+                        }
+                    }
+                }
+                assertMatchesExpected(q, exp.toString(), compiler, context, null);
             }
 
             // WAL tables with out-of-order inserts
@@ -355,11 +472,50 @@ public class BatchParallelMergeTest extends AbstractCairoTest {
             drainWalQueue(engine);
 
             final String walSql = "SELECT ts, src, v FROM w0 UNION ALL SELECT ts, src, v FROM w1";
+            final long walDay1 = MicrosFormatUtils.parseTimestamp("2024-03-01T00:00:00.000000Z");
+            final long walDay2 = MicrosFormatUtils.parseTimestamp("2024-03-02T00:00:00.000000Z");
             for (String dir : new String[]{"ASC", "DESC"}) {
                 final String q = walSql + " ORDER BY ts " + dir;
                 final String plan = explain(compiler, context, q);
                 TestUtils.assertContains(plan, "merges time ranges in parallel");
-                assertMatchesLegacy(q, compiler, context, null);
+                final boolean desc = "DESC".equals(dir);
+                final StringSink exp = new StringSink();
+                exp.put("ts\tsrc\tv\n");
+                if (desc) {
+                    // Day 2: only w0 (20_000..1)
+                    for (int x = 20_000; x >= 1; x--) {
+                        MicrosTimestampDriver.INSTANCE.append(exp, walDay2 + (x - 1L) * 1_000_000L);
+                        exp.put("\t0\t").put(x).put('\n');
+                    }
+                    // Day 1 tail: w1 only (40_000..20_001)
+                    for (int x = 40_000; x >= 20_001; x--) {
+                        MicrosTimestampDriver.INSTANCE.append(exp, walDay1 + 500_000L + (x - 1L) * 1_000_000L);
+                        exp.put("\t1\t").put(x).put('\n');
+                    }
+                    // Day 1 interleaved: w1 (x) then w0 (x + 20_000) for x = 20_000..1
+                    for (int x = 20_000; x >= 1; x--) {
+                        MicrosTimestampDriver.INSTANCE.append(exp, walDay1 + 500_000L + (x - 1L) * 1_000_000L);
+                        exp.put("\t1\t").put(x).put('\n');
+                        MicrosTimestampDriver.INSTANCE.append(exp, walDay1 + (x - 1L) * 1_000_000L);
+                        exp.put("\t0\t").put(x + 20_000L).put('\n');
+                    }
+                } else {
+                    for (int x = 1; x <= 20_000; x++) {
+                        MicrosTimestampDriver.INSTANCE.append(exp, walDay1 + (x - 1L) * 1_000_000L);
+                        exp.put("\t0\t").put(x + 20_000L).put('\n');
+                        MicrosTimestampDriver.INSTANCE.append(exp, walDay1 + 500_000L + (x - 1L) * 1_000_000L);
+                        exp.put("\t1\t").put(x).put('\n');
+                    }
+                    for (int x = 20_001; x <= 40_000; x++) {
+                        MicrosTimestampDriver.INSTANCE.append(exp, walDay1 + 500_000L + (x - 1L) * 1_000_000L);
+                        exp.put("\t1\t").put(x).put('\n');
+                    }
+                    for (int x = 1; x <= 20_000; x++) {
+                        MicrosTimestampDriver.INSTANCE.append(exp, walDay2 + (x - 1L) * 1_000_000L);
+                        exp.put("\t0\t").put(x).put('\n');
+                    }
+                }
+                assertMatchesExpected(q, exp.toString(), compiler, context, null);
             }
         });
     }
@@ -381,7 +537,18 @@ public class BatchParallelMergeTest extends AbstractCairoTest {
             Assert.assertFalse("unexpected intermediate Ordered Gather in SAMPLE BY over Merge Union All:\n" + samplePlan,
                     hasGatherBetween(samplePlan, "Stream Group By", "Merge Union All")
                             || hasGatherBetween(samplePlan, "Sample By", "Merge Union All"));
-            assertMatchesLegacy(sampleBySql, compiler, context, null);
+            final long baseTs = MicrosFormatUtils.parseTimestamp("2024-01-01T00:00:00.000000Z");
+            final StringSink expSampleBy = new StringSink();
+            expSampleBy.put("ts\tcount\tsum\n");
+            for (int h = 0; h < 12; h++) {
+                final long lo = h * 3_600L + 1L;
+                final long hi = Math.min(40_000L, (h + 1) * 3_600L);
+                final long n = hi - lo + 1L;
+                final long sumX = n * (lo + hi) / 2L;
+                MicrosTimestampDriver.INSTANCE.append(expSampleBy, baseTs + h * 3_600_000_000L);
+                expSampleBy.put('\t').put(n * 2L).put('\t').put(sumX * 3L).put('\n');
+            }
+            assertMatchesExpected(sampleBySql, expSampleBy.toString(), compiler, context, null);
 
             // 2) ASOF JOIN FRAME_LOOKUP fused directly over parallel Merge Union All (0 intermediate Ordered Gather)
             final String asofSql = "SELECT u.ts, u.v, c.price FROM " + unionAsc + " u ASOF JOIN c";
@@ -390,7 +557,8 @@ public class BatchParallelMergeTest extends AbstractCairoTest {
             TestUtils.assertContains(asofPlan, "merges time ranges in parallel");
             Assert.assertFalse("unexpected intermediate Ordered Gather in ASOF JOIN over Merge Union All:\n" + asofPlan,
                     hasGatherBetween(asofPlan, "Asof Join", "Merge Union All"));
-            assertMatchesLegacy(asofSql, compiler, context, null);
+            final String asofOut = assertMatchesSerial(asofSql, engine, compiler, context, null);
+            Assert.assertEquals(80_001L, asofOut.lines().count());
 
             // 3) Order-sensitive GROUP BY sym and Stream GROUP BY ts fused directly over parallel Merge Union All (0 intermediate Ordered Gather)
             final String groupBySql = "SELECT sym, first(v), last(v), count() FROM " + unionAsc + " GROUP BY sym ORDER BY sym";
@@ -399,15 +567,34 @@ public class BatchParallelMergeTest extends AbstractCairoTest {
             TestUtils.assertContains(groupPlan, "merges time ranges in parallel");
             Assert.assertFalse("unexpected intermediate Ordered Gather in GROUP BY over Merge Union All:\n" + groupPlan,
                     hasGatherBetween(groupPlan, "Partial Group By", "Merge Union All"));
-            assertMatchesLegacy(groupBySql, compiler, context, null);
+            final StringSink expGroupBy = new StringSink();
+            expGroupBy.put("sym\tfirst\tlast\tcount\n");
+            for (int r = 0; r < 8; r++) {
+                final long firstX = r == 0 ? 8L : r;
+                final long lastX = r == 0 ? 40_000L : 39_992L + r;
+                expGroupBy.put('s').put(r).put('\t').put(firstX).put('\t').put(lastX * 2L).put("\t10000\n");
+            }
+            assertMatchesExpected(groupBySql, expGroupBy.toString(), compiler, context, null);
 
-            final String streamGroupSql = "SELECT ts, count(), sum(v) FROM " + unionAsc + " GROUP BY ts";
+            // Order-independent GROUP BY ts drops redundant inner ORDER BY ts and uses unordered Union All + Group By.
+            final String unorderedGroupSql = "SELECT ts, count(), sum(v) FROM " + unionAsc + " GROUP BY ts";
+            final String unorderedGroupPlan = explain(compiler, context, unorderedGroupSql);
+            TestUtils.assertContains(unorderedGroupPlan, "Union All");
+            Assert.assertFalse("order-independent GROUP BY ts should drop redundant Merge Union All:\n" + unorderedGroupPlan,
+                    unorderedGroupPlan.contains("Merge Union All"));
+            final String unorderedOut = assertMatchesSerial(unorderedGroupSql + " ORDER BY ts", engine, compiler, context, null);
+            Assert.assertEquals(80_001L, unorderedOut.lines().count());
+
+            // Order-sensitive Stream GROUP BY ts preserves Merge Union All and fuses directly over parallel Merge Union All (0 intermediate Ordered Gather).
+            final String streamGroupSql = "SELECT ts, count(), sum(v), first(v) FROM " + unionAsc + " GROUP BY ts";
             final String streamGroupPlan = explain(compiler, context, streamGroupSql);
+            TestUtils.assertContains(streamGroupPlan, "Stream Group By");
             TestUtils.assertContains(streamGroupPlan, "Merge Union All");
             TestUtils.assertContains(streamGroupPlan, "merges time ranges in parallel");
             Assert.assertFalse("unexpected intermediate Ordered Gather in Stream GROUP BY over Merge Union All:\n" + streamGroupPlan,
                     hasGatherBetween(streamGroupPlan, "Stream Group By", "Merge Union All"));
-            assertMatchesLegacy(streamGroupSql, compiler, context, null);
+            final String streamOut = assertMatchesSerial(streamGroupSql, engine, compiler, context, null);
+            Assert.assertEquals(80_001L, streamOut.lines().count());
 
             // 4) WINDOW over parallel ordered UNION ALL (0 intermediate Ordered Gather between Window and Merge)
             final String windowSql = "SELECT ts, v, sum(v) OVER (ORDER BY ts ROWS BETWEEN 3 PRECEDING AND CURRENT ROW) s FROM " + unionAsc;
@@ -416,7 +603,8 @@ public class BatchParallelMergeTest extends AbstractCairoTest {
             TestUtils.assertContains(windowPlan, "merges time ranges in parallel");
             Assert.assertFalse("unexpected intermediate Ordered Gather in WINDOW over Merge Union All:\n" + windowPlan,
                     hasGatherBetween(windowPlan, "Window", "Merge Union All"));
-            assertMatchesLegacy(windowSql, compiler, context, null);
+            final String winOut = assertMatchesSerial(windowSql, engine, compiler, context, null);
+            Assert.assertEquals(80_001L, winOut.lines().count());
         });
     }
 
@@ -426,6 +614,7 @@ public class BatchParallelMergeTest extends AbstractCairoTest {
             engine.execute("CREATE TABLE la AS (SELECT timestamp_sequence('2024-01-01', 1_000_000) ts, 0::INT b, x::LONG v FROM long_sequence(50_000)) TIMESTAMP(ts) PARTITION BY DAY", context);
             engine.execute("CREATE TABLE lb AS (SELECT timestamp_sequence('2024-01-01T00:00:00.5', 1_000_000) ts, 1::INT b, x::LONG v FROM long_sequence(50_000)) TIMESTAMP(ts) PARTITION BY DAY", context);
 
+            final long baseTs = MicrosFormatUtils.parseTimestamp("2024-01-01T00:00:00.000000Z");
             // Brief LIMIT 10 -> serial streaming Merge Union All (Workers = 1, note "streams rows for a small LIMIT")
             for (String dir : new String[]{"ASC", "DESC"}) {
                 final String briefSql = "SELECT ts, b, v FROM la UNION ALL SELECT ts, b, v FROM lb ORDER BY ts " + dir + " LIMIT 10";
@@ -435,19 +624,33 @@ public class BatchParallelMergeTest extends AbstractCairoTest {
                 assertMergeWorkers(plan, 1);
                 Assert.assertFalse("brief LIMIT should not use parallel range merge:\n" + plan,
                         plan.contains("merges time ranges in parallel"));
-                assertMatchesLegacy(briefSql, compiler, context, null);
+                final boolean desc = "DESC".equals(dir);
+                assertMatchesExpected(
+                        briefSql,
+                        expectedLaLbSlice(baseTs, desc ? 49_996 : 1, desc ? 50_000 : 5, desc),
+                        compiler,
+                        context,
+                        null
+                );
             }
 
             // Negative LIMIT -10 (last 10 rows) in ASC and DESC
             for (String dir : new String[]{"ASC", "DESC"}) {
                 final String negLimitSql = "SELECT ts, b, v FROM la UNION ALL SELECT ts, b, v FROM lb ORDER BY ts " + dir + " LIMIT -10";
-                assertMatchesLegacy(negLimitSql, compiler, context, null);
+                final boolean desc = "DESC".equals(dir);
+                assertMatchesExpected(
+                        negLimitSql,
+                        expectedLaLbSlice(baseTs, desc ? 1 : 49_996, desc ? 5 : 50_000, desc),
+                        compiler,
+                        context,
+                        null
+                );
             }
 
             // LIMIT 0 in ASC and DESC -> 0 rows cleanly
             for (String dir : new String[]{"ASC", "DESC"}) {
                 final String zeroLimitSql = "SELECT ts, b, v FROM la UNION ALL SELECT ts, b, v FROM lb ORDER BY ts " + dir + " LIMIT 0";
-                assertMatchesLegacy(zeroLimitSql, compiler, context, null);
+                assertMatchesExpected(zeroLimitSql, "ts\tb\tv\n", compiler, context, null);
             }
         });
     }
@@ -463,14 +666,34 @@ public class BatchParallelMergeTest extends AbstractCairoTest {
             final String unseekablePlan = explain(compiler, context, unseekable);
             Assert.assertFalse("unseekable branch must not use parallel merge:\n" + unseekablePlan,
                     unseekablePlan.contains("merges time ranges in parallel"));
-            assertMatchesLegacy(unseekable, compiler, context, null);
+            final StringSink expUnseekable = new StringSink();
+            expUnseekable.put("ts\tv\n");
+            for (int x = 1; x <= 40_000; x++) {
+                MicrosTimestampDriver.INSTANCE.append(expUnseekable, x * 1_000L);
+                expUnseekable.put('\t').put(x).put('\n');
+                if (x <= 100) {
+                    MicrosTimestampDriver.INSTANCE.append(expUnseekable, x * 1_000L + 250L);
+                    expUnseekable.put('\t').put(x).put('\n');
+                }
+            }
+            assertMatchesExpected(unseekable, expUnseekable.toString(), compiler, context, null);
 
             // 2) rightBranchSort != null on drivers > 1 without brief LIMIT -> uses parallel Partial Sort + Sort
             final String rightSorted = "SELECT ts, v FROM fa UNION ALL (SELECT * FROM ((SELECT (x * 1_000 + 250)::TIMESTAMP ts, x v FROM long_sequence(5_000)) TIMESTAMP(ts)) ORDER BY ts DESC LIMIT 3_000) ORDER BY ts";
             final String rightSortedPlan = explain(compiler, context, rightSorted);
             TestUtils.assertContains(rightSortedPlan, "Merge Union All");
             TestUtils.assertContains(rightSortedPlan, "Partial Sort");
-            assertMatchesLegacy(rightSorted, compiler, context, null);
+            final StringSink expRightSorted = new StringSink();
+            expRightSorted.put("ts\tv\n");
+            for (int x = 1; x <= 40_000; x++) {
+                MicrosTimestampDriver.INSTANCE.append(expRightSorted, x * 1_000L);
+                expRightSorted.put('\t').put(x).put('\n');
+                if (x >= 2_001 && x <= 5_000) {
+                    MicrosTimestampDriver.INSTANCE.append(expRightSorted, x * 1_000L + 250L);
+                    expRightSorted.put('\t').put(x).put('\n');
+                }
+            }
+            assertMatchesExpected(rightSorted, expRightSorted.toString(), compiler, context, null);
 
             // 3) Observed / non-deterministic expression in branch -> falls back cleanly
             final String observed = "SELECT ts, rnd_int(1, 10, 0) r FROM fa UNION ALL SELECT ts, rnd_int(1, 10, 0) r FROM fb ORDER BY ts";
@@ -509,7 +732,7 @@ public class BatchParallelMergeTest extends AbstractCairoTest {
                 TestUtils.assertEquals("error-order mismatch between serial and 4-worker merge", serialMsg, e.getFlyweightMessage().toString());
             }
             // Connection and tables still work cleanly after failure
-            assertMatchesLegacy("SELECT count() FROM fa", compiler, context, null);
+            assertMatchesExpected("SELECT count() FROM fa", "count\n40000\n", compiler, context, null);
         });
     }
 
@@ -527,7 +750,24 @@ public class BatchParallelMergeTest extends AbstractCairoTest {
                 engine.execute("ALTER TABLE mp" + b + " CONVERT PARTITION TO PARQUET LIST '1970-01-01'", context);
             }
             final String sql = "SELECT ts, src, v, pad FROM mp0 UNION ALL SELECT ts, src, v, pad FROM mp1 ORDER BY ts";
-            final String expected = rows(compiler, context, QueryEngine.LEGACY, sql);
+            final StringSink expectedMp = new StringSink();
+            expectedMp.put("ts\tsrc\tv\tpad\n");
+            for (int x = 1; x <= 40_000; x++) {
+                final String xStr = Integer.toString(x);
+                MicrosTimestampDriver.INSTANCE.append(expectedMp, x * 1_000L);
+                expectedMp.put("\t0\t").put(xStr).put('\t').put(xStr);
+                for (int p = xStr.length(); p < 48; p++) {
+                    expectedMp.put('z');
+                }
+                expectedMp.put('\n');
+                MicrosTimestampDriver.INSTANCE.append(expectedMp, x * 1_000L + 500L);
+                expectedMp.put("\t1\t").put(xStr).put('\t').put(xStr);
+                for (int p = xStr.length(); p < 48; p++) {
+                    expectedMp.put('z');
+                }
+                expectedMp.put('\n');
+            }
+            final String expected = expectedMp.toString();
 
             final long prevLimit = configuration.getQueryMemoryLimitBytes();
             try {
@@ -558,8 +798,15 @@ public class BatchParallelMergeTest extends AbstractCairoTest {
             try (RecordCursorFactory factory = compiler.compile(bindSql, context).getRecordCursorFactory()) {
                 for (long threshold : new long[]{1L, 35_000L, 100L, 40_001L}) {
                     bind.setLong(0, threshold);
-                    final String exp = rows(compiler, context, QueryEngine.LEGACY, bindSql);
-                    context.setQueryEngine(QueryEngine.BATCH);
+                    final StringSink expSink = new StringSink();
+                    expSink.put("ts\tsrc\tv\n");
+                    for (long x = 40_000L; x >= threshold; x--) {
+                        MicrosTimestampDriver.INSTANCE.append(expSink, x * 1_000L + 500L);
+                        expSink.put("\t1\t").put(x).put('\n');
+                        MicrosTimestampDriver.INSTANCE.append(expSink, x * 1_000L);
+                        expSink.put("\t0\t").put(x).put('\n');
+                    }
+                    final String exp = expSink.toString();
                     try (RecordCursor cursor = factory.getCursor(context)) {
                         final StringSink pass1 = new StringSink();
                         CursorPrinter.println(cursor, factory.getMetadata(), pass1);
@@ -608,6 +855,7 @@ public class BatchParallelMergeTest extends AbstractCairoTest {
                 });
             }
         }
+        TestUtils.assertEquals("expected exact rounded FP sum", "round\n6.93457336E8\n", fpOutputs[0]);
         for (int i = 1; i < workerCounts.length; i++) {
             TestUtils.assertEquals("merge output mismatch workers=" + workerCounts[i], outputs[0], outputs[i]);
             TestUtils.assertEquals("fixed-morsel FP sum mismatch workers=" + workerCounts[i], fpOutputs[0], fpOutputs[i]);
@@ -624,7 +872,7 @@ public class BatchParallelMergeTest extends AbstractCairoTest {
 
             for (String dir : new String[]{"ASC", "DESC"}) {
                 final String sql = "SELECT ts, b, v FROM sm0 UNION ALL SELECT ts, b, v FROM sm1 ORDER BY ts " + dir;
-                final String expected = rows(compiler, context, QueryEngine.LEGACY, sql);
+                final String expected = expectedInterleavedTwoBranch(1_000, "DESC".equals(dir));
                 context.setQueryEngine(QueryEngine.BATCH);
                 try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
                     final long launches = runtime.getLaunchCount(LaunchResult.LAUNCHED);
@@ -676,8 +924,9 @@ public class BatchParallelMergeTest extends AbstractCairoTest {
             engine.execute("INSERT INTO neg_us SELECT (1 + x)::TIMESTAMP, 1, 200_000 + x FROM long_sequence(20_000)", context);
 
             for (String dir : new String[]{"ASC", "DESC"}) {
-                assertMatchesLegacy("SELECT ts::TIMESTAMP AS ts, src, v FROM neg_ns UNION ALL SELECT ts, src, v FROM neg_us ORDER BY ts " + dir + ", src, v",
-                        compiler, context, null);
+                final String actual = assertMatchesSerial("SELECT ts::TIMESTAMP AS ts, src, v FROM neg_ns UNION ALL SELECT ts, src, v FROM neg_us ORDER BY ts " + dir + ", src, v",
+                        engine, compiler, context, null);
+                Assert.assertEquals(80_015L, actual.lines().count());
             }
 
             // 3) End-to-end parallel Merge Union All on designated TIMESTAMP_NS + TIMESTAMP tables (> 80_000 rows)
@@ -700,7 +949,8 @@ public class BatchParallelMergeTest extends AbstractCairoTest {
                     TestUtils.assertContains(plan, "Merge Union All");
                     TestUtils.assertContains(plan, "merges time ranges in parallel");
                     final PlanAnalysis evidence = PlanAnalysis.forMetrics();
-                    assertMatchesLegacy(sql, compiler, context, evidence);
+                    final String actual = assertMatchesSerial(sql, engine, compiler, context, evidence);
+                    Assert.assertEquals(80_010L, actual.lines().count());
                     Assert.assertTrue("expected multi-range split across epoch-0 mixed boundaries for " + sql,
                             evidence.getMetric(PlanAnalysis.Metric.MORSELS) > 1);
                 }
@@ -726,12 +976,14 @@ public class BatchParallelMergeTest extends AbstractCairoTest {
                     engine.execute("ALTER TABLE io1 CONVERT PARTITION TO PARQUET LIST '2024-02-01', '2024-02-03'", context);
 
                     final String base = "SELECT ts, src, v, txt FROM io0 UNION ALL SELECT ts, src, v, txt FROM io1";
+                    final String expIoAsc = expectedIoMerge(false);
+                    final String expIoDesc = expectedIoMerge(true);
                     for (String dir : new String[]{"ASC", "DESC"}) {
                         final String sql = base + " ORDER BY ts " + dir;
                         final String plan = explain(compiler, context, sql);
                         TestUtils.assertContains(plan, "merges time ranges in parallel");
                         final PlanAnalysis evidence = PlanAnalysis.forMetrics();
-                        assertMatchesLegacy(sql, compiler, context, evidence);
+                        assertMatchesExpected(sql, "DESC".equals(dir) ? expIoDesc : expIoAsc, compiler, context, evidence);
                         Assert.assertTrue("expected multi-range split under io/direct_io=" + directIo, evidence.getMetric(PlanAnalysis.Metric.MORSELS) > 1);
                     }
 
@@ -739,7 +991,7 @@ public class BatchParallelMergeTest extends AbstractCairoTest {
                     if (!directIo) {
                         for (String dir : new String[]{"ASC", "DESC"}) {
                             final String sql = base + " ORDER BY ts " + dir;
-                            final String expected = rows(compiler, context, QueryEngine.LEGACY, sql);
+                            final String expected = "DESC".equals(dir) ? expIoDesc : expIoAsc;
                             final AtomicInteger seen = new AtomicInteger();
                             final AtomicInteger suspended = new AtomicInteger();
                             final AtomicReference<TaskWait> pendingWait = new AtomicReference<>();
@@ -824,12 +1076,14 @@ public class BatchParallelMergeTest extends AbstractCairoTest {
             final String staticSql = "SELECT ts, src, v FROM iv0 WHERE ts BETWEEN '2024-04-02' AND '2024-04-03T18:00:00'"
                     + " UNION ALL "
                     + "SELECT ts, src, v FROM iv1 WHERE ts BETWEEN '2024-04-02' AND '2024-04-03T18:00:00'";
+            final long staticLo = MicrosFormatUtils.parseTimestamp("2024-04-02T00:00:00.000000Z");
+            final long staticHi = MicrosFormatUtils.parseTimestamp("2024-04-03T18:00:00.000000Z");
             for (String dir : new String[]{"DESC", "ASC"}) {
                 final String q = staticSql + " ORDER BY ts " + dir;
                 final String plan = explain(compiler, context, q);
                 TestUtils.assertContains(plan, "merges time ranges in parallel");
                 final PlanAnalysis evidence = PlanAnalysis.forMetrics();
-                assertMatchesLegacy(q, compiler, context, evidence);
+                assertMatchesExpected(q, expectedIvInterval(staticLo, staticHi, "DESC".equals(dir)), compiler, context, evidence);
                 Assert.assertTrue("expected parallel ranges for static interval " + dir, evidence.getMetric(PlanAnalysis.Metric.MORSELS) > 1);
             }
 
@@ -839,8 +1093,8 @@ public class BatchParallelMergeTest extends AbstractCairoTest {
                     + "SELECT ts, src, v FROM iv1 WHERE ts >= $1 AND ts <= $2 ORDER BY ts DESC";
             final BindVariableService bind = context.getBindVariableService();
             bind.clear();
-            bind.setTimestamp(0, io.questdb.std.datetime.microtime.MicrosFormatUtils.parseTimestamp("2024-04-01T12:00:00.000000Z"));
-            bind.setTimestamp(1, io.questdb.std.datetime.microtime.MicrosFormatUtils.parseTimestamp("2024-04-04T06:00:00.000000Z"));
+            bind.setTimestamp(0, MicrosFormatUtils.parseTimestamp("2024-04-01T12:00:00.000000Z"));
+            bind.setTimestamp(1, MicrosFormatUtils.parseTimestamp("2024-04-04T06:00:00.000000Z"));
             final String runtimePlan = explain(compiler, context, runtimeSql);
             TestUtils.assertContains(runtimePlan, "merges time ranges in parallel");
             context.setQueryEngine(QueryEngine.BATCH);
@@ -851,10 +1105,11 @@ public class BatchParallelMergeTest extends AbstractCairoTest {
                         {"2024-04-05T00:00:00.000000Z", "2024-04-06T00:00:00.000000Z"}
                 };
                 for (String[] pair : bounds) {
-                    bind.setTimestamp(0, io.questdb.std.datetime.microtime.MicrosFormatUtils.parseTimestamp(pair[0]));
-                    bind.setTimestamp(1, io.questdb.std.datetime.microtime.MicrosFormatUtils.parseTimestamp(pair[1]));
-                    final String expected = rows(compiler, context, QueryEngine.LEGACY, runtimeSql);
-                    context.setQueryEngine(QueryEngine.BATCH);
+                    final long lo = MicrosFormatUtils.parseTimestamp(pair[0]);
+                    final long hi = MicrosFormatUtils.parseTimestamp(pair[1]);
+                    bind.setTimestamp(0, lo);
+                    bind.setTimestamp(1, hi);
+                    final String expected = expectedIvInterval(lo, hi, true);
                     final String actual = rowsWithEvidence(factory, context, null);
                     TestUtils.assertEquals("runtime interval " + pair[0] + ".." + pair[1], expected, actual);
                 }
@@ -887,7 +1142,7 @@ public class BatchParallelMergeTest extends AbstractCairoTest {
                 final String plan = explain(compiler, context, q);
                 TestUtils.assertContains(plan, "merges time ranges in parallel");
                 final PlanAnalysis evidence = PlanAnalysis.forMetrics();
-                assertMatchesLegacy(q, compiler, context, evidence);
+                assertMatchesExpected(q, expectedAltMerge("DESC".equals(dir), false), compiler, context, evidence);
                 Assert.assertTrue("expected parallel ranges over column tops " + dir, evidence.getMetric(PlanAnalysis.Metric.MORSELS) > 1);
             }
 
@@ -896,7 +1151,7 @@ public class BatchParallelMergeTest extends AbstractCairoTest {
             engine.execute("ALTER TABLE alt1 DROP PARTITION LIST '2024-05-01', '2024-05-02'", context);
             for (String dir : new String[]{"ASC", "DESC"}) {
                 final String q = base + " ORDER BY ts " + dir;
-                assertMatchesLegacy(q, compiler, context, null);
+                assertMatchesExpected(q, expectedAltMerge("DESC".equals(dir), true), compiler, context, null);
             }
         });
     }
@@ -918,12 +1173,13 @@ public class BatchParallelMergeTest extends AbstractCairoTest {
                 final String plan = explain(compiler, context, sql);
                 Assert.assertFalse("fallible branch op must decline parallel merge:\n" + plan,
                         plan.contains("merges time ranges in parallel"));
-                assertMatchesLegacy(sql, compiler, context, null);
+                final String out = assertMatchesSerial(sql, engine, compiler, context, null);
+                Assert.assertEquals(80_001L, out.lines().count());
             }
             // Constant-zone to_timezone() validates once at setup and never fails per row, so parallel merge stays enabled
             final String constZoneSql = "SELECT ts, to_timezone(ts, 'UTC') z FROM fb_a UNION ALL SELECT ts, to_timezone(ts, 'UTC') z FROM fb_b ORDER BY ts";
             TestUtils.assertContains(explain(compiler, context, constZoneSql), "merges time ranges in parallel");
-            assertMatchesLegacy(constZoneSql, compiler, context, null);
+            Assert.assertEquals(80_001L, assertMatchesSerial(constZoneSql, engine, compiler, context, null).lines().count());
 
             // 2) Fallible SetOperationPlan CastLayers (CHAR UNION ALL INT, VARCHAR UNION ALL DECIMAL) decline parallel merge
             final String charInt = "SELECT ts, ch AS v FROM fb_a UNION ALL SELECT ts, iv AS v FROM fb_b ORDER BY ts";
@@ -935,7 +1191,7 @@ public class BatchParallelMergeTest extends AbstractCairoTest {
             final String varcharDecPlan = explain(compiler, context, varcharDec);
             Assert.assertFalse("VARCHAR->DECIMAL CastLayer must decline parallel merge:\n" + varcharDecPlan,
                     varcharDecPlan.contains("merges time ranges in parallel"));
-            assertMatchesLegacy(varcharDec, compiler, context, null);
+            Assert.assertEquals(80_001L, assertMatchesSerial(varcharDec, engine, compiler, context, null).lines().count());
 
             // 3) Stacked TIMESTAMP_NS -> TIMESTAMP -> TIMESTAMP_NS preserves exact ordering (never splits by raw ns!)
             engine.execute("CREATE TABLE st_ns0 AS (SELECT (x * 1_000 + 800)::TIMESTAMP_NS ts, 0::INT src, x::LONG v FROM long_sequence(40_000)) TIMESTAMP(ts) PARTITION BY DAY", context);
@@ -946,7 +1202,12 @@ public class BatchParallelMergeTest extends AbstractCairoTest {
                 final String plan = explain(compiler, context, sql);
                 Assert.assertFalse("stacked ns->us->ns must decline parallel merge:\n" + plan,
                         plan.contains("merges time ranges in parallel"));
-                assertMatchesLegacy(sql, compiler, context, null);
+                final String out = assertMatchesSerial(sql, engine, compiler, context, null);
+                Assert.assertEquals(80_001L, out.lines().count());
+                if ("ASC".equals(dir)) {
+                    // Truncated st_ns0 (x*1_000 ns) must precede st_ns1 (x*1_000 + 200 ns)
+                    TestUtils.assertContains(out, "ts\tsrc\tv\n1970-01-01T00:00:00.000001000Z\t0\t1\n1970-01-01T00:00:00.000001200Z\t1\t1\n");
+                }
             }
 
             // 4) WAL-waiting branch residual & runtime interval decline parallel merge cleanly
@@ -957,25 +1218,25 @@ public class BatchParallelMergeTest extends AbstractCairoTest {
             final String walPlan = explain(compiler, context, walResidual);
             Assert.assertFalse("WAL-waiting residual must decline parallel merge:\n" + walPlan,
                     walPlan.contains("merges time ranges in parallel"));
-            assertMatchesLegacy(walResidual, compiler, context, null);
+            Assert.assertEquals(80_001L, assertMatchesSerial(walResidual, engine, compiler, context, null).lines().count());
 
             final String walRuntimeInterval = "SELECT ts, iv FROM fb_a WHERE ts > CASE WHEN wait_wal_table('wal_w') THEN 10_000::TIMESTAMP END"
                     + " UNION ALL SELECT ts, iv FROM fb_b ORDER BY ts";
             final String walRuntimePlan = explain(compiler, context, walRuntimeInterval);
             Assert.assertFalse("WAL-waiting runtime interval must decline parallel merge:\n" + walRuntimePlan,
                     walRuntimePlan.contains("merges time ranges in parallel"));
-            assertMatchesLegacy(walRuntimeInterval, compiler, context, null);
+            Assert.assertEquals(79_991L, assertMatchesSerial(walRuntimeInterval, engine, compiler, context, null).lines().count());
 
             final String walSubqueryInterval = "SELECT ts, iv FROM fb_a WHERE ts >= (SELECT max(ts) FROM wal_w WHERE wait_wal_table('wal_w'))"
                     + " UNION ALL SELECT ts, iv FROM fb_b ORDER BY ts";
             final String walSubqueryPlan = explain(compiler, context, walSubqueryInterval);
             Assert.assertFalse("WAL-waiting subquery runtime interval must decline parallel merge:\n" + walSubqueryPlan,
                     walSubqueryPlan.contains("merges time ranges in parallel"));
-            assertMatchesLegacy(walSubqueryInterval, compiler, context, null);
+            Assert.assertEquals(79_992L, assertMatchesSerial(walSubqueryInterval, engine, compiler, context, null).lines().count());
 
             final String nonWaitingSubqueryInterval = "SELECT ts, iv FROM fb_a WHERE ts >= (SELECT max(ts) FROM wal_w)"
                     + " UNION ALL SELECT ts, iv FROM fb_b ORDER BY ts";
-            assertMatchesLegacy(nonWaitingSubqueryInterval, compiler, context, null);
+            Assert.assertEquals(79_992L, assertMatchesSerial(nonWaitingSubqueryInterval, engine, compiler, context, null).lines().count());
 
             // 5) rightBranchSort with observed expression on right branch declines parallel Partial Sort cleanly
             engine.execute("CREATE TABLE unsorted_r AS (SELECT ((5_001 - x) * 1_000 + 250)::TIMESTAMP ts, x::LONG v FROM long_sequence(5_000))", context);
@@ -1017,14 +1278,16 @@ public class BatchParallelMergeTest extends AbstractCairoTest {
                     + "FROM long_sequence(40_000)) TIMESTAMP(ts) PARTITION BY DAY", context);
 
             // 1) Pure CAST(text AS SYMBOL) inside branch filter/residual AND pure projection runs in parallel with zero -ea assertion failure
-            final String[] pureInternParallel = {
-                    "SELECT ts, iv, txt FROM dr_a WHERE txt::SYMBOL = 'abc1' UNION ALL SELECT ts, iv, txt FROM dr_b WHERE txt::SYMBOL = 'def2' ORDER BY ts",
-                    "SELECT ts, txt::SYMBOL s FROM dr_a UNION ALL SELECT ts, txt::SYMBOL s FROM dr_b ORDER BY ts",
+            final String[][] pureInternParallel = {
+                    {"SELECT ts, iv, txt FROM dr_a WHERE txt::SYMBOL = 'abc1' UNION ALL SELECT ts, iv, txt FROM dr_b WHERE txt::SYMBOL = 'def2' ORDER BY ts", "1601"},
+                    {"SELECT ts, txt::SYMBOL s FROM dr_a UNION ALL SELECT ts, txt::SYMBOL s FROM dr_b ORDER BY ts", "80001"},
             };
-            for (String sql : pureInternParallel) {
+            for (String[] tc : pureInternParallel) {
+                final String sql = tc[0];
                 final String plan = explain(compiler, context, sql);
                 TestUtils.assertContains(plan, "merges time ranges in parallel");
-                assertMatchesLegacy(sql, compiler, context, null);
+                final String out = assertMatchesSerial(sql, engine, compiler, context, null);
+                Assert.assertEquals(Long.parseLong(tc[1]), out.lines().count());
             }
 
             // 2) ProjectPlan and CastLayer mixing pure SYMBOL interning with a genuinely fallible sibling MUST decline parallel merge
@@ -1036,7 +1299,7 @@ public class BatchParallelMergeTest extends AbstractCairoTest {
                 final String plan = explain(compiler, context, sql);
                 Assert.assertFalse("SYMBOL + fallible sibling must decline parallel merge:\n" + plan,
                         plan.contains("merges time ranges in parallel"));
-                assertMatchesLegacy(sql, compiler, context, null);
+                Assert.assertEquals(80_001L, assertMatchesSerial(sql, engine, compiler, context, null).lines().count());
             }
 
             // 3) INTERVAL_TIMESTAMP -> INTERVAL_TIMESTAMP_NS widening cast (CastLayer) declines cleanly
@@ -1044,7 +1307,7 @@ public class BatchParallelMergeTest extends AbstractCairoTest {
             final String intervalPlan = explain(compiler, context, intervalWiden);
             Assert.assertFalse("INTERVAL widening cast must decline parallel merge:\n" + intervalPlan,
                     intervalPlan.contains("merges time ranges in parallel"));
-            assertMatchesLegacy(intervalWiden, compiler, context, null);
+            Assert.assertEquals(80_001L, assertMatchesSerial(intervalWiden, engine, compiler, context, null).lines().count());
 
             // 4) BETWEEN and < mixing TIMESTAMP_NS column with microsecond TIMESTAMP (runtime constant, bind var, column, literal)
             final BindVariableService bind = context.getBindVariableService();
@@ -1063,7 +1326,7 @@ public class BatchParallelMergeTest extends AbstractCairoTest {
                 final String plan = explain(compiler, context, sql);
                 Assert.assertFalse("TIMESTAMP_NS + microsecond TIMESTAMP comparison/conversion must decline parallel merge:\n" + plan,
                         plan.contains("merges time ranges in parallel"));
-                assertMatchesLegacy(sql, compiler, context, null);
+                assertMatchesSerial(sql, engine, compiler, context, null);
             }
             // Constant-folded microsecond/DATE literals (bound directly to TIMESTAMP_NS by SQL binder) run cleanly with zero -ea crash
             final String[] temporalMixConstantFolded = {
@@ -1077,7 +1340,7 @@ public class BatchParallelMergeTest extends AbstractCairoTest {
                             + " UNION ALL SELECT ts, iv FROM dr_ns_b ORDER BY ts",
             };
             for (String sql : temporalMixConstantFolded) {
-                assertMatchesLegacy(sql, compiler, context, null);
+                assertMatchesSerial(sql, engine, compiler, context, null);
             }
 
             // 5) Unfolded constant implicit conversions (COALESCE/CASE widening constant TIMESTAMP -> TIMESTAMP_NS) decline cleanly
@@ -1090,11 +1353,11 @@ public class BatchParallelMergeTest extends AbstractCairoTest {
                 final String plan = explain(compiler, context, sql);
                 Assert.assertFalse("unfolded constant conversion must decline parallel merge:\n" + plan,
                         plan.contains("merges time ranges in parallel"));
-                assertMatchesLegacy(sql, compiler, context, null);
+                Assert.assertEquals(80_001L, assertMatchesSerial(sql, engine, compiler, context, null).lines().count());
             }
             // Infallible constant text -> IPv4 (invalid IPv4 returns NULL in QuestDB) stays parallel safely
             final String ipv4Case = "SELECT ts, CASE WHEN iv > 0 THEN ip ELSE '10.0.0.3' END AS c FROM dr_a UNION ALL SELECT ts, ip AS c FROM dr_b ORDER BY ts";
-            assertMatchesLegacy(ipv4Case, compiler, context, null);
+            Assert.assertEquals(80_001L, assertMatchesSerial(ipv4Case, engine, compiler, context, null).lines().count());
 
             // 6) DECIMAL precision overflow arithmetic (70 + 7 > 76, 76 + 1 > 76, bind INT 70 + 10 > 76) declines cleanly;
             //    exact narrowed literal arithmetic (d70 * 1, d17 + 1L) stays parallel safely with zero -ea crash
@@ -1109,13 +1372,13 @@ public class BatchParallelMergeTest extends AbstractCairoTest {
                 final String plan = explain(compiler, context, sql);
                 Assert.assertFalse("fallible DECIMAL arithmetic must decline parallel merge:\n" + plan,
                         plan.contains("merges time ranges in parallel"));
-                assertMatchesLegacy(sql, compiler, context, null);
+                Assert.assertEquals(80_001L, assertMatchesSerial(sql, engine, compiler, context, null).lines().count());
             }
             for (String sql : new String[]{
                     "SELECT ts, d70 * 1 AS p FROM dr_dec_a UNION ALL SELECT ts, d70 * 1 AS p FROM dr_dec_b ORDER BY ts",
                     "SELECT ts, d17 + 1L AS s FROM dr_dec_a UNION ALL SELECT ts, d17 + 1L AS s FROM dr_dec_b ORDER BY ts",
             }) {
-                assertMatchesLegacy(sql, compiler, context, null);
+                Assert.assertEquals(80_001L, assertMatchesSerial(sql, engine, compiler, context, null).lines().count());
             }
 
             // 7) Server-call expressions (deterministic RecordFreeFunctionFactory test_match() and txid_current()) decline cleanly
@@ -1123,23 +1386,219 @@ public class BatchParallelMergeTest extends AbstractCairoTest {
             final String serverMatchPlan = explain(compiler, context, serverMatch);
             Assert.assertFalse("server-call test_match() must decline parallel merge:\n" + serverMatchPlan,
                     serverMatchPlan.contains("merges time ranges in parallel"));
-            assertMatchesLegacy(serverMatch, compiler, context, null);
+            assertMatchesSerial(serverMatch, engine, compiler, context, null);
 
             final String serverTxid = "SELECT ts, txid_current() > 0 AS ok FROM dr_a UNION ALL SELECT ts, txid_current() > 0 AS ok FROM dr_b ORDER BY ts";
             final String serverTxidPlan = explain(compiler, context, serverTxid);
             Assert.assertFalse("server-call txid_current() must decline parallel merge:\n" + serverTxidPlan,
                     serverTxidPlan.contains("merges time ranges in parallel"));
-            assertMatchesLegacy(serverTxid, compiler, context, null);
+            Assert.assertEquals(80_001L, assertMatchesSerial(serverTxid, engine, compiler, context, null).lines().count());
         });
     }
 
-    private static void assertMatchesLegacy(String sql, SqlCompiler compiler, SqlExecutionContext context, PlanAnalysis evidence) throws SqlException {
-        final String expected = rows(compiler, context, QueryEngine.LEGACY, sql);
+    private static void assertMatchesExpected(
+            String sql,
+            String expected,
+            SqlCompiler compiler,
+            SqlExecutionContext context,
+            PlanAnalysis evidence
+    ) throws SqlException {
         context.setQueryEngine(QueryEngine.BATCH);
         try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
             final String actual = rowsWithEvidence(factory, context, evidence);
             TestUtils.assertEquals(sql, expected, actual);
         }
+    }
+
+    private static String assertMatchesSerial(
+            String sql,
+            CairoEngine engine,
+            SqlCompiler compiler,
+            SqlExecutionContext context,
+            PlanAnalysis evidence
+    ) throws SqlException {
+        final String expected;
+        final BatchTestHooks hooks = engine.getBatchTestHooks();
+        final boolean prevDeclined = hooks.isParallelMergeDeclined();
+        hooks.setParallelMergeDeclined(true);
+        try (SqlExecutionContextImpl serialCtx = new SqlExecutionContextImpl(engine, 1)) {
+            serialCtx.with(context.getSecurityContext(), context.getBindVariableService(), null, -1, null);
+            expected = rows(compiler, serialCtx, QueryEngine.BATCH, sql);
+        } finally {
+            hooks.setParallelMergeDeclined(prevDeclined);
+        }
+        context.setQueryEngine(QueryEngine.BATCH);
+        try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
+            final String actual = rowsWithEvidence(factory, context, evidence);
+            TestUtils.assertEquals(sql, expected, actual);
+            return actual;
+        }
+    }
+
+    private static String expectedAltMerge(boolean desc, boolean afterDrop) throws Exception {
+        final long day1 = MicrosFormatUtils.parseTimestamp("2024-05-01T00:00:00.000000Z");
+        final long day2 = MicrosFormatUtils.parseTimestamp("2024-05-02T00:00:00.000000Z");
+        final StringSink sink = new StringSink();
+        sink.put("ts\tsrc\tv\textra\tnote\n");
+        if (afterDrop) {
+            for (int x = desc ? 25_000 : 1; desc ? x >= 1 : x <= 25_000; x += (desc ? -1 : 1)) {
+                MicrosTimestampDriver.INSTANCE.append(sink, day2 + (x - 1L) * 2_000_000L);
+                sink.put("\t0\t").put(x + 25_000L).put('\t').put(x * 10L).put("\tn0_").put(x).put('\n');
+            }
+            return sink.toString();
+        }
+        for (int d = desc ? 1 : 0; desc ? d >= 0 : d <= 1; d += (desc ? -1 : 1)) {
+            final long base = d == 0 ? day1 : day2;
+            for (int x = desc ? 25_000 : 1; desc ? x >= 1 : x <= 25_000; x += (desc ? -1 : 1)) {
+                final long t0 = base + (x - 1L) * 2_000_000L;
+                final long t1 = t0 + 1_000_000L;
+                if (desc) {
+                    appendAltRow(sink, t1, 1, d, x);
+                    appendAltRow(sink, t0, 0, d, x);
+                } else {
+                    appendAltRow(sink, t0, 0, d, x);
+                    appendAltRow(sink, t1, 1, d, x);
+                }
+            }
+        }
+        return sink.toString();
+    }
+
+    private static void appendAltRow(StringSink sink, long ts, int src, int dayIdx, int x) {
+        MicrosTimestampDriver.INSTANCE.append(sink, ts);
+        if (dayIdx == 0) {
+            sink.put('\t').put(src).put('\t').put(x).put("\tnull\t\n");
+        } else {
+            sink.put('\t').put(src).put('\t').put(x + 25_000L).put('\t')
+                    .put(x * (src == 0 ? 10L : 20L))
+                    .put('\t').put(src == 0 ? "n0_" : "n1_").put(x).put('\n');
+        }
+    }
+
+    private static String expectedDisjointDays(boolean desc) throws Exception {
+        final long[] bases = {
+                MicrosFormatUtils.parseTimestamp("2024-01-01T00:00:00.000000Z"),
+                MicrosFormatUtils.parseTimestamp("2024-01-02T00:00:00.000000Z"),
+                MicrosFormatUtils.parseTimestamp("2024-01-03T00:00:00.000000Z"),
+        };
+        final StringSink sink = new StringSink();
+        sink.put("ts\tb\tv\n");
+        for (int b = desc ? 2 : 0; desc ? b >= 0 : b <= 2; b += (desc ? -1 : 1)) {
+            for (int x = desc ? 30_000 : 1; desc ? x >= 1 : x <= 30_000; x += (desc ? -1 : 1)) {
+                MicrosTimestampDriver.INSTANCE.append(sink, bases[b] + (x - 1L) * 1_000_000L);
+                sink.put('\t').put(b).put('\t').put(x).put('\n');
+            }
+        }
+        return sink.toString();
+    }
+
+    private static String expectedInterleavedTwoBranch(int rowsPerBranch, boolean desc) {
+        final StringSink sink = new StringSink();
+        sink.put("ts\tb\tv\n");
+        for (int x = desc ? rowsPerBranch : 1; desc ? x >= 1 : x <= rowsPerBranch; x += (desc ? -1 : 1)) {
+            if (desc) {
+                MicrosTimestampDriver.INSTANCE.append(sink, x * 1_000L + 500L);
+                sink.put("\t1\t").put(x).put('\n');
+                MicrosTimestampDriver.INSTANCE.append(sink, x * 1_000L);
+                sink.put("\t0\t").put(x).put('\n');
+            } else {
+                MicrosTimestampDriver.INSTANCE.append(sink, x * 1_000L);
+                sink.put("\t0\t").put(x).put('\n');
+                MicrosTimestampDriver.INSTANCE.append(sink, x * 1_000L + 500L);
+                sink.put("\t1\t").put(x).put('\n');
+            }
+        }
+        return sink.toString();
+    }
+
+    private static String expectedIoMerge(boolean desc) throws Exception {
+        final long[] bases = {
+                0L,
+                MicrosFormatUtils.parseTimestamp("2024-02-01T00:00:00.000000Z"),
+                MicrosFormatUtils.parseTimestamp("2024-02-02T00:00:00.000000Z"),
+                MicrosFormatUtils.parseTimestamp("2024-02-03T00:00:00.000000Z"),
+        };
+        final StringSink sink = new StringSink();
+        sink.put("ts\tsrc\tv\ttxt\n");
+        for (int day = desc ? 3 : 1; desc ? day >= 1 : day <= 3; day += (desc ? -1 : 1)) {
+            final long vOff = day * 20_000L;
+            for (int x = desc ? 14_000 : 1; desc ? x >= 1 : x <= 14_000; x += (desc ? -1 : 1)) {
+                final long t0 = bases[day] + (x - 1L) * 2_000_000L;
+                final long t1 = t0 + 1_000_000L;
+                if (desc) {
+                    MicrosTimestampDriver.INSTANCE.append(sink, t1);
+                    sink.put("\t1\t").put(x + vOff).put("\tb_").put(x).put('\n');
+                    MicrosTimestampDriver.INSTANCE.append(sink, t0);
+                    sink.put("\t0\t").put(x + vOff).put("\ta_").put(x).put('\n');
+                } else {
+                    MicrosTimestampDriver.INSTANCE.append(sink, t0);
+                    sink.put("\t0\t").put(x + vOff).put("\ta_").put(x).put('\n');
+                    MicrosTimestampDriver.INSTANCE.append(sink, t1);
+                    sink.put("\t1\t").put(x + vOff).put("\tb_").put(x).put('\n');
+                }
+            }
+        }
+        return sink.toString();
+    }
+
+    private static String expectedIvInterval(long lo, long hi, boolean desc) throws Exception {
+        final long[] bases = {
+                0L,
+                MicrosFormatUtils.parseTimestamp("2024-04-01T00:00:00.000000Z"),
+                MicrosFormatUtils.parseTimestamp("2024-04-02T00:00:00.000000Z"),
+                MicrosFormatUtils.parseTimestamp("2024-04-03T00:00:00.000000Z"),
+                MicrosFormatUtils.parseTimestamp("2024-04-04T00:00:00.000000Z"),
+        };
+        final StringSink sink = new StringSink();
+        sink.put("ts\tsrc\tv\n");
+        for (int day = desc ? 4 : 1; desc ? day >= 1 : day <= 4; day += (desc ? -1 : 1)) {
+            final long vOff = day * 100_000L;
+            for (int x = desc ? 30_000 : 1; desc ? x >= 1 : x <= 30_000; x += (desc ? -1 : 1)) {
+                final long t0 = bases[day] + (x - 1L) * 2_000_000L;
+                final long t1 = t0 + 1_000_000L;
+                if (desc) {
+                    if (t1 >= lo && t1 <= hi) {
+                        MicrosTimestampDriver.INSTANCE.append(sink, t1);
+                        sink.put("\t1\t").put(vOff + x).put('\n');
+                    }
+                    if (t0 >= lo && t0 <= hi) {
+                        MicrosTimestampDriver.INSTANCE.append(sink, t0);
+                        sink.put("\t0\t").put(vOff + x).put('\n');
+                    }
+                } else {
+                    if (t0 >= lo && t0 <= hi) {
+                        MicrosTimestampDriver.INSTANCE.append(sink, t0);
+                        sink.put("\t0\t").put(vOff + x).put('\n');
+                    }
+                    if (t1 >= lo && t1 <= hi) {
+                        MicrosTimestampDriver.INSTANCE.append(sink, t1);
+                        sink.put("\t1\t").put(vOff + x).put('\n');
+                    }
+                }
+            }
+        }
+        return sink.toString();
+    }
+
+    private static String expectedLaLbSlice(long baseTs, int fromX, int toX, boolean desc) {
+        final StringSink sink = new StringSink();
+        sink.put("ts\tb\tv\n");
+        for (int x = desc ? toX : fromX; desc ? x >= fromX : x <= toX; x += (desc ? -1 : 1)) {
+            final long t0 = baseTs + (x - 1L) * 1_000_000L;
+            final long t1 = t0 + 500_000L;
+            if (desc) {
+                MicrosTimestampDriver.INSTANCE.append(sink, t1);
+                sink.put("\t1\t").put(x).put('\n');
+                MicrosTimestampDriver.INSTANCE.append(sink, t0);
+                sink.put("\t0\t").put(x).put('\n');
+            } else {
+                MicrosTimestampDriver.INSTANCE.append(sink, t0);
+                sink.put("\t0\t").put(x).put('\n');
+                MicrosTimestampDriver.INSTANCE.append(sink, t1);
+                sink.put("\t1\t").put(x).put('\n');
+            }
+        }
+        return sink.toString();
     }
 
     private static void assertMergeWorkers(String plan, int expectedWorkers) {
@@ -1178,11 +1637,6 @@ public class BatchParallelMergeTest extends AbstractCairoTest {
                 @Override
                 public long getQueryMemoryLimitBytes() {
                     return configuration.getQueryMemoryLimitBytes();
-                }
-
-                @Override
-                public ScanReadMode resolveBatchReadMode() {
-                    return configuration.resolveBatchReadMode();
                 }
             };
             TestUtils.execute(pool, (engine, compiler, context) -> test.run(engine, compiler, context, pool.getFiberRuntime()), isolatedConfig, LOG);

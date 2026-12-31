@@ -25,7 +25,6 @@ package io.questdb.test.griffin;
 
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoException;
-import io.questdb.cairo.CursorPrinter;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
@@ -126,18 +125,37 @@ public class StreamSampleByInterpolateTest extends AbstractCairoTest {
             final String orderedSql = "SELECT ts, k, sum(v) s FROM (" + src + " ORDER BY ts ASC) TIMESTAMP(ts) SAMPLE BY 1h FILL(LINEAR)";
             for (String align : new String[]{" ALIGN TO CALENDAR", " ALIGN TO FIRST OBSERVATION"}) {
                 if (context.getQueryEngine() == QueryEngine.BATCH) {
-                    // BATCH treats TIMESTAMP(ts) as unordered and sorts by ts in TimeOrder; match LEGACY ORDER BY ts ASC.
+                    // BATCH treats TIMESTAMP(ts) as unordered and sorts by ts in TimeOrder.
                     final String expected;
-                    context.setQueryEngine(QueryEngine.LEGACY);
-                    try (RecordCursorFactory ref = compiler.compile(orderedSql + align + " ORDER BY ts, k", context).getRecordCursorFactory();
-                         RecordCursor cursor = ref.getCursor(context)) {
-                        final StringSink expectedSink = new StringSink();
-                        CursorPrinter.println(cursor, ref.getMetadata(), expectedSink);
-                        expected = expectedSink.toString();
-                    } finally {
-                        context.setQueryEngine(QueryEngine.BATCH);
+                    if (timestampType.equals("timestamp_ns")) {
+                        expected = align.equals(" ALIGN TO CALENDAR")
+                                ? """
+                                ts\tk\ts
+                                1969-12-31T23:00:00.000000000Z\tk0\tnull
+                                1969-12-31T23:00:00.000000000Z\tk1\t3
+                                1970-01-01T00:00:00.000000000Z\tk0\t2
+                                1970-01-01T00:00:00.000000000Z\tk1\t1
+                                """
+                                : """
+                                ts\tk\ts
+                                1969-12-31T23:59:56.400000000Z\tk0\t2
+                                1969-12-31T23:59:56.400000000Z\tk1\t4
+                                """;
+                    } else {
+                        expected = """
+                                ts\tk\ts
+                                1969-12-31T23:00:00.000000Z\tk0\tnull
+                                1969-12-31T23:00:00.000000Z\tk1\t3
+                                1970-01-01T00:00:00.000000Z\tk0\t2
+                                1970-01-01T00:00:00.000000Z\tk1\t2
+                                1970-01-01T01:00:00.000000Z\tk0\tnull
+                                1970-01-01T01:00:00.000000Z\tk1\t1
+                                """;
                     }
                     assertQuery(sql + align + " ORDER BY ts, k")
+                            .withEngine(engine).withContext(context).noLeakCheck().timestamp("ts")
+                            .returns(expected);
+                    assertQuery(orderedSql + align + " ORDER BY ts, k")
                             .withEngine(engine).withContext(context).noLeakCheck().timestamp("ts")
                             .returns(expected);
                 } else {
@@ -245,7 +263,7 @@ public class StreamSampleByInterpolateTest extends AbstractCairoTest {
                             1970-01-01T03:00:00.000000Z\ta\t4.0
                             1970-01-01T03:00:00.000000Z\tb\t11.0
                             """));
-            assertMatchesLegacy(context, "SELECT ts, sym, avg(price) mean FROM prices SAMPLE BY 1h FILL(LINEAR)",
+            assertMatchesFirstObservation(context, "SELECT ts, sym, avg(price) mean FROM prices SAMPLE BY 1h FILL(LINEAR)",
                     " ORDER BY ts, sym");
         });
     }
@@ -258,7 +276,7 @@ public class StreamSampleByInterpolateTest extends AbstractCairoTest {
             engine.execute("INSERT INTO prices SELECT "
                     + "timestamp_sequence('2024-01-01'::timestamp, 120_000_000L)::" + timestampType
                     + ", 'A', x::double FROM long_sequence(2049)", context);
-            assertMatchesLegacy(context, "SELECT ts, sym, avg(price) mean FROM prices SAMPLE BY 1m FILL(LINEAR)", " ORDER BY ts, sym");
+            assertMatchesFirstObservation(context, "SELECT ts, sym, avg(price) mean FROM prices SAMPLE BY 1m FILL(LINEAR)", " ORDER BY ts, sym");
         });
     }
 
@@ -286,7 +304,7 @@ public class StreamSampleByInterpolateTest extends AbstractCairoTest {
                                 2024-01-01T04:00:00.000000Z\ta\t9.0
                                 2024-01-01T04:00:00.000000Z\tb\t18.0
                                 """));
-                assertMatchesLegacy(context, sql, " ORDER BY ts, sym");
+                assertMatchesFirstObservation(context, sql, " ORDER BY ts, sym");
             }
         });
     }
@@ -355,7 +373,7 @@ public class StreamSampleByInterpolateTest extends AbstractCairoTest {
                     + "TIMESTAMP(ts) PARTITION BY DAY", context);
             engine.execute("INSERT INTO prices VALUES ('2024-01-01', 'a', 1, 1), ('2024-01-01T01:00', null, 1, 5), "
                     + "('2024-01-01T03:00', 'a', 2, 7)", context);
-            assertMatchesLegacy(context, "SELECT ts, sym, venue, avg(price) mean FROM prices "
+            assertMatchesFirstObservation(context, "SELECT ts, sym, venue, avg(price) mean FROM prices "
                     + "SAMPLE BY 1h FILL(LINEAR)", " ORDER BY ts, sym, venue");
         });
     }
@@ -586,17 +604,27 @@ public class StreamSampleByInterpolateTest extends AbstractCairoTest {
             engine.execute("ALTER TABLE prices CONVERT PARTITION TO PARQUET LIST '2024-01-01'", context);
             Assert.assertEquals("isParquet\ntrue\n", TestUtils.printSqlToString(engine, context,
                     "SELECT isParquet FROM table_partitions('prices') WHERE name = '2024-01-01'", new StringSink()).toString());
-            assertMatchesLegacy(context, "SELECT ts, avg(price), sum(price), count(price) FROM prices SAMPLE BY 1h FILL(LINEAR)", "");
+            assertMatchesFirstObservation(context, "SELECT ts, avg(price), sum(price), count(price) FROM prices SAMPLE BY 1h FILL(LINEAR)", "");
         });
     }
 
     @Test
-    public void testScalarFunctionsMatchLegacy() throws Exception {
+    public void testScalarFunctionsMatchFirstObservation() throws Exception {
         run((engine, compiler, context) -> {
             createPrices(context);
             insertPrices(context);
-            assertMatchesLegacy(context, "SELECT avg(price), sum(price), min(price), "
-                    + "max(price), first(price), last(price), count(), ts FROM prices SAMPLE BY 1h FILL(LINEAR)", "");
+            final String sql = "SELECT avg(price), sum(price), min(price), "
+                    + "max(price), first(price), last(price), count(), ts FROM prices SAMPLE BY 1h FILL(LINEAR)";
+            query(context, sql + " ALIGN TO CALENDAR")
+                    .returns(precision("""
+                            avg\tsum\tmin\tmax\tfirst\tlast\tcount\tts
+                            2.0\t4.0\t1.0\t3.0\t1.0\t3.0\t2\t2024-01-01T00:00:00.000000Z
+                            5.0\t10.0\t4.0\t6.0\t4.0\t6.0\t2\t2024-01-01T01:00:00.000000Z
+                            8.0\t16.0\t7.0\t9.0\t7.0\t9.0\t2\t2024-01-01T02:00:00.000000Z
+                            null\tnull\tnull\tnull\tnull\tnull\t1\t2024-01-01T03:00:00.000000Z
+                            null\tnull\tnull\tnull\tnull\tnull\t1\t2024-01-01T04:00:00.000000Z
+                            """));
+            assertMatchesFirstObservation(context, sql, "");
         });
     }
 
@@ -605,7 +633,7 @@ public class StreamSampleByInterpolateTest extends AbstractCairoTest {
         run((engine, compiler, context) -> {
             createPrices(context);
             insertPrices(context);
-            assertMatchesLegacy(context, "SELECT ts, sum(CASE WHEN price::string::double > "
+            assertMatchesFirstObservation(context, "SELECT ts, sum(CASE WHEN price::string::double > "
                     + "(SELECT min(price) FROM prices) THEN 1 ELSE 0 END) chosen, avg(price) mean "
                     + "FROM prices SAMPLE BY 1h FILL(LINEAR)", "");
         });
@@ -646,7 +674,7 @@ public class StreamSampleByInterpolateTest extends AbstractCairoTest {
             createPrices(context);
             insertPrices(context);
             // the last projected copy of the timestamp designates it
-            assertMatchesLegacy(context, "SELECT ts, avg(price) mean, ts time_again FROM prices SAMPLE BY 1h FILL(LINEAR)", "", "time_again");
+            assertMatchesFirstObservation(context, "SELECT ts, avg(price) mean, ts time_again FROM prices SAMPLE BY 1h FILL(LINEAR)", "", "time_again");
             final String sql = "SELECT avg(price) mean FROM prices SAMPLE BY 1h FILL(LINEAR)";
             final String expected = TestUtils.printSqlToString(engine, context,
                     sql + " ALIGN TO FIRST OBSERVATION", new StringSink()).toString();
@@ -759,7 +787,7 @@ public class StreamSampleByInterpolateTest extends AbstractCairoTest {
                     + "TIMESTAMP(ts) PARTITION BY DAY", context);
             engine.execute("INSERT INTO prices VALUES ('2024-01-01', '東京', 1), ('2024-01-01T01:00', null, 5), "
                     + "('2024-01-01T03:00', '東京', 7)", context);
-            assertMatchesLegacy(context, "SELECT ts, market, avg(price) mean FROM prices SAMPLE BY 1h FILL(LINEAR)",
+            assertMatchesFirstObservation(context, "SELECT ts, market, avg(price) mean FROM prices SAMPLE BY 1h FILL(LINEAR)",
                     " ORDER BY ts, market");
             final String sql = "SELECT ts, upper(market) market, avg(price) mean FROM prices SAMPLE BY 1h FILL(LINEAR)";
             final String expected = TestUtils.printSqlToString(engine, context,
@@ -811,15 +839,15 @@ public class StreamSampleByInterpolateTest extends AbstractCairoTest {
                 .returns(precision(expected));
     }
 
-    private void assertMatchesLegacy(SqlExecutionContext context, String sql, String suffix) throws Exception {
-        assertMatchesLegacy(context, sql, suffix, "ts");
+    private void assertMatchesFirstObservation(SqlExecutionContext context, String sql, String suffix) throws Exception {
+        assertMatchesFirstObservation(context, sql, suffix, "ts");
     }
 
-    private void assertMatchesLegacy(SqlExecutionContext context, String sql, String suffix, String timestamp) throws Exception {
-        final String legacy = sql + " ALIGN TO FIRST OBSERVATION" + suffix;
-        final String legacyPlan = TestUtils.printSqlToString(context.getCairoEngine(), context, "EXPLAIN " + legacy, new StringSink()).toString();
-        Assert.assertFalse(legacyPlan, legacyPlan.contains("Stream Group By"));
-        final String expected = TestUtils.printSqlToString(context.getCairoEngine(), context, legacy, new StringSink()).toString();
+    private void assertMatchesFirstObservation(SqlExecutionContext context, String sql, String suffix, String timestamp) throws Exception {
+        final String firstObservation = sql + " ALIGN TO FIRST OBSERVATION" + suffix;
+        final String firstObservationPlan = TestUtils.printSqlToString(context.getCairoEngine(), context, "EXPLAIN " + firstObservation, new StringSink()).toString();
+        Assert.assertFalse(firstObservationPlan, firstObservationPlan.contains("Stream Group By"));
+        final String expected = TestUtils.printSqlToString(context.getCairoEngine(), context, firstObservation, new StringSink()).toString();
         query(context, sql + " ALIGN TO CALENDAR" + suffix).timestamp(timestamp).returns(expected);
     }
 

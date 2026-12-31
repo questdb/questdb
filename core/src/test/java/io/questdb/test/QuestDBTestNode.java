@@ -34,10 +34,10 @@ import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.sql.BindVariableService;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.functions.bind.BindVariableServiceImpl;
 import io.questdb.std.Misc;
 import io.questdb.test.cairo.Overrides;
-import io.questdb.test.cairo.TestSqlExecutionContext;
 import io.questdb.test.tools.TestUtils;
 
 public class QuestDBTestNode {
@@ -211,7 +211,7 @@ public class QuestDBTestNode {
 
         private Griffin(Cairo cairo, SqlExecutionCircuitBreaker circuitBreaker) {
             bindVariableService = new BindVariableServiceImpl(cairo.configuration);
-            sqlExecutionContext = new TestSqlExecutionContext(cairo.engine, 1)
+            sqlExecutionContext = new SqlExecutionContextImpl(cairo.engine, 1)
                     .with(
                             cairo.configuration.getFactoryProvider().getSecurityContextFactory().getRootContext(),
                             bindVariableService,

@@ -226,10 +226,10 @@ public class BatchLifetimeTest extends AbstractCairoTest {
         // more workers than drivers, so that none waits for the thread of one that waits
         final TestWorkerPool pool = new TestWorkerPool("batches", 4, engine.getMetrics(), WorkerPoolMode.FIBER_HOST);
         assertMemoryLeak(() -> TestUtils.execute(pool, (engine, compiler, context) -> {
-            createParquetTable(engine, context, 2, 40_000);
-            context.setQueryEngine(QueryEngine.LEGACY);
+            final QueryEngine previousEngine = context.getQueryEngine();
             engine.execute("CREATE TABLE u AS (SELECT x n, (x % 200)::VARCHAR::SYMBOL s, 'u' || x v, (x * 1_000_000)::TIMESTAMP ts FROM long_sequence(1_000_000)), INDEX(s) " +
                     "TIMESTAMP(ts) PARTITION BY DAY", context);
+            createParquetTable(engine, context, 2, 40_000);
             setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 32 << 20);
             // the drivers cannot tell the bytes of the texts that they compute
             final String sql = "SELECT n, v FROM t WHERE ts < '1970-01-02' AND n < 100 UNION ALL " +
@@ -269,6 +269,7 @@ public class BatchLifetimeTest extends AbstractCairoTest {
             } finally {
                 running.set(null);
                 TestLatchedCounterFunctionFactory.reset(null);
+                context.setQueryEngine(previousEngine);
                 context.restoreToDefaultPageFrameSizes();
             }
         }, configuration, LOG));

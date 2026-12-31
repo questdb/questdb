@@ -716,6 +716,18 @@ public final class LogicalPlans {
     }
 
     /**
+     * True when the plan is guaranteed to emit exactly one row (unfiltered, ungrouped aggregate
+     * under optional projections).
+     */
+    public static boolean isGuaranteedSingleRow(LogicalPlan plan) {
+        LogicalPlan cur = plan;
+        while (cur instanceof ProjectPlan project) {
+            cur = project.getChild();
+        }
+        return cur instanceof AggregatePlan agg && agg.getGroupingExpressions().size() == 0 && !agg.hasGroupingSets();
+    }
+
+    /**
      * Whether the projection selects the column {@code columnId} of its input, as it is or with constants added, see
      * {@link MonotonicTimestampFunctionFactory#getTimestampShift}: different values of the column stay different in it.
      */

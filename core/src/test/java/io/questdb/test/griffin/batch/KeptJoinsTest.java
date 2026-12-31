@@ -34,6 +34,7 @@ import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.functions.bind.BindVariableServiceImpl;
+import io.questdb.std.IntList;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.MemoryTrackerWorkload;
@@ -43,28 +44,54 @@ import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.List;
 
 /**
  * The hash and the block join keep small objects from one execution of a factory to the next.
  */
 public class KeptJoinsTest extends AbstractKeptMemoryTest {
+    private static final String[] QUERIES = {
+            "SELECT a.v, b.w FROM t a JOIN (SELECT * FROM t WHERE v <= $1::LONG) b ON a.v = b.v WHERE a.v <= $1::LONG",
+            "SELECT a.v, b.v u FROM t a JOIN (SELECT * FROM t WHERE v <= $1::LONG) b ON a.k = b.k WHERE a.v <= 3",
+            "SELECT a.v, b.v u FROM t a LEFT JOIN (SELECT * FROM t WHERE v <= $1::LONG) b ON a.v = b.v + 1 AND a.k > b.k WHERE a.v <= $1::LONG",
+            "SELECT a.v, b.v u, b.w FROM (SELECT * FROM t WHERE v <= 700) a RIGHT JOIN (SELECT * FROM t WHERE v <= $1::LONG) b ON a.w = b.w AND a.k = b.k",
+            "SELECT a.v, b.v u, b.s FROM (SELECT * FROM t WHERE v < 5) a FULL JOIN (SELECT * FROM t WHERE v <= $1::LONG) b ON a.s = b.s AND a.v <> b.v",
+            "SELECT count(*) c FROM t a JOIN (SELECT * FROM t WHERE v <= $1::LONG) b ON a.k = b.k WHERE a.v <= $1::LONG",
+            "SELECT a.k, count(*) c, sum(b.v) s FROM t a JOIN (SELECT * FROM t WHERE v <= $1::LONG) b ON a.v = b.v WHERE a.v <= $1::LONG GROUP BY a.k",
+            "SELECT a.v, b.v u, c.w FROM t a JOIN (SELECT * FROM t WHERE v <= $1::LONG) b ON a.v = b.v JOIN (SELECT * FROM t WHERE v % 2 = 0) c ON b.v = c.v WHERE a.v <= $1::LONG",
+            "SELECT a.v, b.v u FROM (SELECT * FROM t WHERE v <= 3) a JOIN (SELECT * FROM t WHERE v <= $1::LONG) b ON a.v * 100 > b.v",
+            "SELECT a.v, b.v u, b.w FROM (SELECT * FROM t WHERE v <= 3) a FULL JOIN (SELECT * FROM t WHERE v <= $1::LONG) b ON a.v * 100 < b.v AND a.k <> b.k",
+            // the groups go by the numbers of the build rows
+            "SELECT b.v, b.w, sum(a.v) s FROM t a JOIN (SELECT * FROM t WHERE v <= $1::LONG) b ON a.v = b.v GROUP BY b.v, b.w"
+    };
+
+    private static final String[][] SMALL_EXPECTED = {
+            {"", "1\ta longer value 1", "1\ta longer value 1\n2\ta longer value 2"},
+            {"", "1\t1", "1\t1\n2\t2"},
+            {"", "1\tnull", "1\tnull\n2\t1"},
+            {"", "1\t1\ta longer value 1", "1\t1\ta longer value 1\n2\t2\ta longer value 2"},
+            {
+                    "1\tnull\t\n2\tnull\t\n3\tnull\t\n4\tnull\t",
+                    "1\tnull\t\n2\tnull\t\n3\tnull\t\n4\tnull\t\nnull\t1\ts1",
+                    "1\tnull\t\n2\tnull\t\n3\tnull\t\n4\tnull\t\nnull\t1\ts1\nnull\t2\ts2"
+            },
+            {"0", "1", "2"},
+            {"", "1\t1\t1", "1\t1\t1\n2\t1\t2"},
+            {"", "", "2\t2\ta longer value 2"},
+            {"", "1\t1\n2\t1\n3\t1", "1\t1\n1\t2\n2\t1\n2\t2\n3\t1\n3\t2"},
+            {
+                    "1\tnull\t\n2\tnull\t\n3\tnull\t",
+                    "1\tnull\t\n2\tnull\t\n3\tnull\t\nnull\t1\ta longer value 1",
+                    "1\tnull\t\n2\tnull\t\n3\tnull\t\nnull\t1\ta longer value 1\nnull\t2\ta longer value 2"
+            },
+            {"", "1\ta longer value 1\t1", "1\ta longer value 1\t1\n2\ta longer value 2\t2"}
+    };
+
     public KeptJoinsTest() {
-        super(
-                false,
-                "SELECT a.v, b.w FROM t a JOIN (SELECT * FROM t WHERE v <= $1::LONG) b ON a.v = b.v WHERE a.v <= $1::LONG",
-                "SELECT a.v, b.v u FROM t a JOIN (SELECT * FROM t WHERE v <= $1::LONG) b ON a.k = b.k WHERE a.v <= 3",
-                "SELECT a.v, b.v u FROM t a LEFT JOIN (SELECT * FROM t WHERE v <= $1::LONG) b ON a.v = b.v + 1 AND a.k > b.k WHERE a.v <= $1::LONG",
-                "SELECT a.v, b.v u, b.w FROM (SELECT * FROM t WHERE v <= 700) a RIGHT JOIN (SELECT * FROM t WHERE v <= $1::LONG) b ON a.w = b.w AND a.k = b.k",
-                "SELECT a.v, b.v u, b.s FROM (SELECT * FROM t WHERE v < 5) a FULL JOIN (SELECT * FROM t WHERE v <= $1::LONG) b ON a.s = b.s AND a.v <> b.v",
-                "SELECT count(*) c FROM t a JOIN (SELECT * FROM t WHERE v <= $1::LONG) b ON a.k = b.k WHERE a.v <= $1::LONG",
-                "SELECT a.k, count(*) c, sum(b.v) s FROM t a JOIN (SELECT * FROM t WHERE v <= $1::LONG) b ON a.v = b.v WHERE a.v <= $1::LONG GROUP BY a.k",
-                "SELECT a.v, b.v u, c.w FROM t a JOIN (SELECT * FROM t WHERE v <= $1::LONG) b ON a.v = b.v JOIN (SELECT * FROM t WHERE v % 2 = 0) c ON b.v = c.v WHERE a.v <= $1::LONG",
-                "SELECT a.v, b.v u FROM (SELECT * FROM t WHERE v <= 3) a JOIN (SELECT * FROM t WHERE v <= $1::LONG) b ON a.v * 100 > b.v",
-                "SELECT a.v, b.v u, b.w FROM (SELECT * FROM t WHERE v <= 3) a FULL JOIN (SELECT * FROM t WHERE v <= $1::LONG) b ON a.v * 100 < b.v AND a.k <> b.k",
-                // the groups go by the numbers of the build rows
-                "SELECT b.v, b.w, sum(a.v) s FROM t a JOIN (SELECT * FROM t WHERE v <= $1::LONG) b ON a.v = b.v GROUP BY b.v, b.w"
-        );
+        super(false, QUERIES);
     }
 
     @Test
@@ -79,9 +106,13 @@ public class KeptJoinsTest extends AbstractKeptMemoryTest {
                         "SELECT a.v, b.v u, b.w FROM (SELECT * FROM t WHERE v <= 3) a RIGHT JOIN (SELECT * FROM t WHERE v <= $1::LONG) b ON a.v * 10_000 < b.v AND a.k = 99",
                         "SELECT a.v, b.v u, b.w FROM (SELECT * FROM t WHERE v <= 3) a FULL JOIN (SELECT * FROM t WHERE v <= $1::LONG) b ON a.v * 10_000 < b.v AND a.k = 99",
                 };
-                for (String sql : sqls) {
-                    final String expected4000 = legacyRows(sql, 4_000, compiler, context);
-                    final String expected1500 = legacyRows(sql, 1_500, compiler, context);
+                for (int q = 0; q < sqls.length; q++) {
+                    final String sql = sqls[q];
+                    final boolean isKeyed = q < 2;
+                    final boolean isFull = (q & 1) == 1;
+                    final int leftBound = isKeyed ? 5 : 3;
+                    final String expected4000 = expectedRightOrFullRows(leftBound, 4_000, isKeyed, isFull);
+                    final String expected1500 = expectedRightOrFullRows(leftBound, 1_500, isKeyed, isFull);
                     try (RecordCursorFactory factory = compile(sql, compiler, context)) {
                         // Round 1: stop mid-unmatched-unit after reading only 5 rows, then close cursor
                         context.getBindVariableService().setLong(0, 4_000);
@@ -105,7 +136,7 @@ public class KeptJoinsTest extends AbstractKeptMemoryTest {
                     }
                     // Explicit SQL LIMIT stopping mid-unmatched-unit, executed twice + toTop()
                     final String limitedSql = sql + " ORDER BY u LIMIT 12";
-                    final String expectedLimited = legacyRows(limitedSql, 4_000, compiler, context);
+                    final String expectedLimited = expectedRightOrFullLimitedRows(leftBound, 4_000, isKeyed, isFull, 12);
                     try (RecordCursorFactory factory = compile(limitedSql, compiler, context)) {
                         context.getBindVariableService().setLong(0, 4_000);
                         Assert.assertEquals(limitedSql + " pass 1", expectedLimited, rows(factory, context));
@@ -135,7 +166,8 @@ public class KeptJoinsTest extends AbstractKeptMemoryTest {
                         "SELECT l.k, l.v, r.k rk, r.w FROM left_flip l RIGHT JOIN right_flip r ON l.k = r.k",
                 };
                 final int[][] sizes = {{15, 400}, {400, 15}, {10, 350}, {350, 10}};
-                for (String sql : sqls) {
+                for (int q = 0; q < sqls.length; q++) {
+                    final String sql = sqls[q];
                     try (RecordCursorFactory factory = compile(sql, compiler, context)) {
                         for (int round = 0; round < sizes.length; round++) {
                             engine.execute("TRUNCATE TABLE left_flip", context);
@@ -148,14 +180,7 @@ public class KeptJoinsTest extends AbstractKeptMemoryTest {
                                     "INSERT INTO right_flip SELECT x % 120, 'r_' || x FROM long_sequence(" + sizes[round][1] + ")",
                                     context
                             );
-                            final String expected;
-                            final QueryEngine previousEngine = context.getQueryEngine();
-                            context.setQueryEngine(QueryEngine.LEGACY);
-                            try (RecordCursorFactory legacy = compiler.compile(sql, context).getRecordCursorFactory()) {
-                                expected = rows(legacy, context);
-                            } finally {
-                                context.setQueryEngine(previousEngine);
-                            }
+                            final String expected = expectedFlipJoinRows(sizes[round][0], sizes[round][1], q);
                             Assert.assertEquals(sql + " round " + round, expected, rows(factory, context));
                         }
                     }
@@ -176,8 +201,14 @@ public class KeptJoinsTest extends AbstractKeptMemoryTest {
                         "SELECT a.v, b.v u, b.w FROM (SELECT * FROM t WHERE v <= 10) a FULL JOIN (SELECT * FROM t WHERE v <= $1::LONG) b ON a.v = b.v",
                         "SELECT a.v, b.v u, b.w FROM (SELECT * FROM t WHERE v <= 3) a FULL JOIN (SELECT * FROM t WHERE v <= $1::LONG) b ON a.v * 10_000 < b.v AND a.k = 99",
                 };
-                for (String sql : sqls) {
-                    final String expected = legacyRows(sql, 4_000, compiler, context);
+                for (int q = 0; q < sqls.length; q++) {
+                    final String sql = sqls[q];
+                    final String expected = switch (q) {
+                        case 0 -> expectedRightOrFullRows(10, 4_000, true, false);
+                        case 1 -> expectedRightOrFullRows(10, 4_000, true, true);
+                        default -> expectedRightOrFullRows(3, 4_000, false, true);
+                    };
+                    context.getBindVariableService().setLong(0, 4_000);
                     try (RecordCursorFactory factory = compile(sql, compiler, context)) {
                         // 1. Trigger OOM with a tight per-query memory limit, assert zero tracker leak, then re-execute cleanly
                         setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 32L * 1024);
@@ -238,6 +269,99 @@ public class KeptJoinsTest extends AbstractKeptMemoryTest {
         });
     }
 
+    private static String expectedFlipJoinRows(int leftSize, int rightSize, int joinKind) {
+        final IntList[] leftByK = new IntList[120];
+        final IntList[] rightByK = new IntList[120];
+        for (int x = 1; x <= leftSize; x++) {
+            final int k = x % 120;
+            if (leftByK[k] == null) {
+                leftByK[k] = new IntList();
+            }
+            leftByK[k].add(x);
+        }
+        for (int x = 1; x <= rightSize; x++) {
+            final int k = x % 120;
+            if (rightByK[k] == null) {
+                rightByK[k] = new IntList();
+            }
+            rightByK[k].add(x);
+        }
+        final List<String> lines = new ArrayList<>();
+        for (int k = 0; k < 120; k++) {
+            final IntList left = leftByK[k];
+            final IntList right = rightByK[k];
+            if (left != null && right != null) {
+                for (int i = 0, ln = left.size(); i < ln; i++) {
+                    final int lx = left.getQuick(i);
+                    for (int j = 0, rn = right.size(); j < rn; j++) {
+                        lines.add(k + "\tl_" + lx + '\t' + k + "\tr_" + right.getQuick(j));
+                    }
+                }
+            } else if (left != null && joinKind == 0) {
+                for (int i = 0, ln = left.size(); i < ln; i++) {
+                    lines.add(k + "\tl_" + left.getQuick(i) + "\tnull\t");
+                }
+            } else if (right != null && (joinKind == 0 || joinKind == 2)) {
+                for (int j = 0, rn = right.size(); j < rn; j++) {
+                    lines.add("null\t\t" + k + "\tr_" + right.getQuick(j));
+                }
+            }
+        }
+        Collections.sort(lines);
+        return String.join("\n", lines);
+    }
+
+    private static String expectedRightOrFullLimitedRows(int leftBound, int rightBound, boolean isKeyed, boolean isFull, int limit) {
+        final List<String> lines = new ArrayList<>(limit);
+        if (!isKeyed && isFull) {
+            for (int v = 1; v <= leftBound && lines.size() < limit; v++) {
+                lines.add(v + "\tnull\t");
+            }
+            for (int u = 1; u <= rightBound && lines.size() < limit; u++) {
+                lines.add("null\t" + u + "\ta longer value " + (u % 1_000));
+            }
+        } else {
+            for (int u = 1; u <= rightBound && lines.size() < limit; u++) {
+                if (isKeyed && u <= leftBound) {
+                    lines.add(u + "\t" + u + "\ta longer value " + (u % 1_000));
+                } else {
+                    lines.add("null\t" + u + "\ta longer value " + (u % 1_000));
+                }
+            }
+        }
+        Collections.sort(lines);
+        return String.join("\n", lines);
+    }
+
+    private static String expectedRightOrFullRows(int leftBound, int rightBound, boolean isKeyed, boolean isFull) {
+        final List<String> lines = new ArrayList<>(rightBound + leftBound);
+        if (isKeyed) {
+            final int matched = Math.min(leftBound, rightBound);
+            for (int v = 1; v <= matched; v++) {
+                lines.add(v + "\t" + v + "\ta longer value " + (v % 1_000));
+            }
+            if (isFull) {
+                for (int v = rightBound + 1; v <= leftBound; v++) {
+                    lines.add(v + "\tnull\t");
+                }
+            }
+            for (int v = leftBound + 1; v <= rightBound; v++) {
+                lines.add("null\t" + v + "\ta longer value " + (v % 1_000));
+            }
+        } else {
+            if (isFull) {
+                for (int v = 1; v <= leftBound; v++) {
+                    lines.add(v + "\tnull\t");
+                }
+            }
+            for (int v = 1; v <= rightBound; v++) {
+                lines.add("null\t" + v + "\ta longer value " + (v % 1_000));
+            }
+        }
+        Collections.sort(lines);
+        return String.join("\n", lines);
+    }
+
     private static String sortedRows(RecordCursor cursor, RecordCursorFactory factory) {
         final StringSink sink = new StringSink();
         CursorPrinter.println(cursor, factory.getMetadata(), sink, false, false);
@@ -251,6 +375,17 @@ public class KeptJoinsTest extends AbstractKeptMemoryTest {
         // a join without an equality pairs the rows of blocks
         TestUtils.assertContains(plan, "Join");
         Assert.assertEquals(plan, !sql.contains("a.v * 100"), plan.contains("Hash"));
+    }
+
+    @Override
+    void assertSmallExpected(String sql, long rows, String actual) {
+        for (int i = 0; i < QUERIES.length; i++) {
+            if (QUERIES[i].equals(sql)) {
+                Assert.assertEquals(sql + ", rows=" + rows, SMALL_EXPECTED[i][(int) rows], actual);
+                return;
+            }
+        }
+        Assert.fail("missing small expected entry for " + sql);
     }
 
     @Override

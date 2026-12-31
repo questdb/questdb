@@ -58,8 +58,11 @@ import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
 
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -146,9 +149,11 @@ public class ParquetScanPrefilterTest extends AbstractCairoTest {
                 final String disjointBase = "SELECT UserID, SearchPhrase, count(*) c FROM pq_disjoint GROUP BY UserID, SearchPhrase";
                 final String sparseBase = "SELECT UserID, SearchPhrase, count(*) c FROM pq_sparse GROUP BY UserID, SearchPhrase";
                 final String denseBase = "SELECT UserID, SearchPhrase, count(*) c FROM pq_dense GROUP BY UserID, SearchPhrase";
-                final HashMap<String, String> disjointRef = buildFullGroupOracle(compiler, context, disjointBase, 2);
-                final HashMap<String, String> sparseRef = buildFullGroupOracle(compiler, context, sparseBase, 2);
-                final HashMap<String, String> denseRef = buildFullGroupOracle(compiler, context, denseBase, 2);
+                final HashMap<String, String> disjointRef = buildDisjointOracle();
+                final HashMap<String, Long> sparseCounts = buildSparseCounts();
+                final HashMap<String, String> sparseRef = longCountsToStrings(sparseCounts);
+                final HashMap<String, String> denseRef = buildDenseOracle();
+                final String expectedOrderedQ17 = buildOrderedQ17Expected(sparseCounts);
 
                 final String orderedQ17 = "SELECT UserID, SearchPhrase, count(*) c FROM pq_sparse "
                         + "GROUP BY UserID, SearchPhrase ORDER BY c DESC, UserID ASC, SearchPhrase ASC LIMIT 10";
@@ -158,7 +163,7 @@ public class ParquetScanPrefilterTest extends AbstractCairoTest {
                     assertUnorderedMatchesOracle(compiler, context, disjointBase + " LIMIT 10", 2, 10, disjointRef);
                     assertUnorderedMatchesOracle(compiler, context, sparseBase + " LIMIT 10", 2, 10, sparseRef);
                     assertUnorderedMatchesOracle(compiler, context, denseBase + " LIMIT 10", 2, 10, denseRef);
-                    assertExactMatchesLegacy(compiler, context, orderedQ17);
+                    assertExactBatch(compiler, context, orderedQ17, expectedOrderedQ17);
 
                     if (mode != ScanReadMode.MMAP) {
                         final PlanAnalysis uncappedDisjoint = measureMetrics(compiler, context, disjointBase, 2, disjointRef.size(), disjointRef);
@@ -242,8 +247,8 @@ public class ParquetScanPrefilterTest extends AbstractCairoTest {
 
                 final String multiBase = "SELECT UserID, SearchPhrase, count(*) c FROM read_parquet('" + multiRgFile + "', true) GROUP BY UserID, SearchPhrase";
                 final String singleBase = "SELECT UserID, SearchPhrase, count(*) c FROM read_parquet('" + singleRgFile + "', true) GROUP BY UserID, SearchPhrase";
-                final HashMap<String, String> multiRef = buildFullGroupOracle(compiler, context, multiBase, 2);
-                final HashMap<String, String> singleRef = buildFullGroupOracle(compiler, context, singleBase, 2);
+                final HashMap<String, String> multiRef = buildExtQ17Oracle();
+                final HashMap<String, String> singleRef = multiRef;
 
                 for (ScanReadMode mode : ALL_MODES) {
                     setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, mode.getName());
@@ -376,10 +381,10 @@ public class ParquetScanPrefilterTest extends AbstractCairoTest {
                 final String typeCastBase = "SELECT UserID, SearchPhrase, count(*) c FROM pq_typecast GROUP BY UserID, SearchPhrase";
                 final String mixedBase = "SELECT UserID, SearchPhrase, count(*) c FROM pq_mixed GROUP BY UserID, SearchPhrase";
                 final String oomDenseBase = "SELECT UserID, SearchPhrase, count(*) c FROM pq_oom_dense GROUP BY UserID, SearchPhrase";
-                final HashMap<String, String> colTopRef = buildFullGroupOracle(compiler, context, colTopBase, 2);
-                final HashMap<String, String> typeCastRef = buildFullGroupOracle(compiler, context, typeCastBase, 2);
-                final HashMap<String, String> mixedRef = buildFullGroupOracle(compiler, context, mixedBase, 2);
-                final HashMap<String, String> oomDenseRef = buildFullGroupOracle(compiler, context, oomDenseBase, 2);
+                final HashMap<String, String> colTopRef = buildColTopOracle();
+                final HashMap<String, String> typeCastRef = buildTypeCastOracle();
+                final HashMap<String, String> mixedRef = buildMixedOracle();
+                final HashMap<String, String> oomDenseRef = buildOomDenseOracle();
 
                 for (ScanReadMode mode : ALL_MODES) {
                     setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, mode.getName());
@@ -535,8 +540,8 @@ public class ParquetScanPrefilterTest extends AbstractCairoTest {
 
                 final String oiBase = "SELECT UserID, SearchPhrase, URL, count(*) c FROM pq_oi_sparse GROUP BY UserID, SearchPhrase, URL";
                 final String trBase = "SELECT UserID, SearchPhrase, count(*) c, sum(length_bytes(URL)) ulen FROM pq_transition GROUP BY UserID, SearchPhrase";
-                final HashMap<String, String> oiRef = buildFullGroupOracle(compiler, context, oiBase, 3);
-                final HashMap<String, String> trRef = buildFullGroupOracle(compiler, context, trBase, 2);
+                final HashMap<String, String> oiRef = buildOiSparseOracle();
+                final HashMap<String, String> trRef = buildTransitionOracle();
 
                 for (ScanReadMode mode : new ScanReadMode[]{ScanReadMode.IO, ScanReadMode.DIRECT_IO}) {
                     setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, mode.getName());
@@ -638,18 +643,8 @@ public class ParquetScanPrefilterTest extends AbstractCairoTest {
                 final String bwdDenseBase = "SELECT UserID, SearchPhrase, first(v) fv, last(v) lv, count(*) c "
                         + "FROM (SELECT * FROM pq_bwd_dense ORDER BY ts DESC) GROUP BY UserID, SearchPhrase";
                 // Since v = x is strictly monotonic with ts, in ORDER BY ts DESC order first(v) == max(v) and last(v) == min(v).
-                final HashMap<String, String> bwdSparseRef = buildFullGroupOracle(
-                        compiler,
-                        context,
-                        "SELECT UserID, SearchPhrase, max(v) fv, min(v) lv, count(*) c FROM pq_bwd_sparse GROUP BY UserID, SearchPhrase",
-                        2
-                );
-                final HashMap<String, String> bwdDenseRef = buildFullGroupOracle(
-                        compiler,
-                        context,
-                        "SELECT UserID, SearchPhrase, max(v) fv, min(v) lv, count(*) c FROM pq_bwd_dense GROUP BY UserID, SearchPhrase",
-                        2
-                );
+                final HashMap<String, String> bwdSparseRef = buildBwdSparseOracle();
+                final HashMap<String, String> bwdDenseRef = buildBwdDenseOracle();
 
                 // Verify EXPLAIN plans use a backward scan on the Parquet table.
                 context.setQueryEngine(QueryEngine.BATCH);
@@ -717,8 +712,8 @@ public class ParquetScanPrefilterTest extends AbstractCairoTest {
 
                 final String singleTblBase = "SELECT UserID, SearchPhrase, count(*) c FROM pq_big_single_rg GROUP BY UserID, SearchPhrase";
                 final String singleExtBase = "SELECT UserID, SearchPhrase, count(*) c FROM read_parquet('" + singleRgFile + "', true) GROUP BY UserID, SearchPhrase";
-                final HashMap<String, String> singleTblRef = buildFullGroupOracle(compiler, context, singleTblBase, 2);
-                final HashMap<String, String> singleExtRef = buildFullGroupOracle(compiler, context, singleExtBase, 2);
+                final HashMap<String, String> singleExtRef = buildBigSingleRgOracle(false);
+                final HashMap<String, String> singleTblRef = buildBigSingleRgOracle(true);
 
                 setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, ScanReadMode.MMAP.getName());
                 setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
@@ -751,26 +746,23 @@ public class ParquetScanPrefilterTest extends AbstractCairoTest {
         }
     }
 
-    private static void assertExactMatchesLegacy(
+    private static void assertExactBatch(
             SqlCompiler compiler,
             SqlExecutionContext context,
-            String sql
+            String sql,
+            String expected
     ) throws SqlException {
-        final StringSink legacyOut = new StringSink();
-        context.setQueryEngine(QueryEngine.LEGACY);
-        TestUtils.printSql(compiler, context, sql, legacyOut);
-
         context.setQueryEngine(QueryEngine.BATCH);
         try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
             for (int run = 0; run < 2; run++) {
                 final StringSink batchOut = new StringSink();
                 try (RecordCursor cursor = factory.getCursor(context)) {
                     printCursor(cursor, factory.getMetadata(), batchOut);
-                    Assert.assertEquals(sql + " run=" + run, legacyOut.toString(), batchOut.toString());
+                    Assert.assertEquals(sql + " run=" + run, expected, batchOut.toString());
                     cursor.toTop();
                     final StringSink toTopOut = new StringSink();
                     printCursor(cursor, factory.getMetadata(), toTopOut);
-                    Assert.assertEquals(sql + " toTop run=" + run, legacyOut.toString(), toTopOut.toString());
+                    Assert.assertEquals(sql + " toTop run=" + run, expected, toTopOut.toString());
                 }
                 assertZeroTrackedMemory(context);
             }
@@ -798,30 +790,254 @@ public class ParquetScanPrefilterTest extends AbstractCairoTest {
         }
     }
 
-    private static HashMap<String, String> buildFullGroupOracle(
-            SqlCompiler compiler,
-            SqlExecutionContext context,
-            String sql,
-            int keyColumnCount
-    ) throws SqlException {
-        final HashMap<String, String> map = new HashMap<>();
-        context.setQueryEngine(QueryEngine.LEGACY);
-        try (
-                RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory();
-                RecordCursor cursor = factory.getCursor(context)
-        ) {
-            final RecordMetadata meta = factory.getMetadata();
-            final Record record = cursor.getRecord();
-            final StringSink keySink = new StringSink();
-            final StringSink valSink = new StringSink();
-            while (cursor.hasNext()) {
-                formatColumns(record, meta, 0, keyColumnCount, keySink);
-                formatColumns(record, meta, keyColumnCount, meta.getColumnCount(), valSink);
-                final String prev = map.put(keySink.toString(), valSink.toString());
-                Assert.assertNull("duplicate key in oracle: " + keySink, prev);
-            }
+    private static HashMap<String, String> buildBigSingleRgOracle(boolean includeTail) {
+        final HashMap<String, Long> counts = new HashMap<>();
+        for (long x = 1; x <= 100_000; x++) {
+            final long uid = x <= 8_000 ? (x % 10) : (x % 50 == 0 ? ((x / 50) % 10) : 200_000L + x);
+            final String phrase = x <= 8_000
+                    ? rpad("nr_seed_" + (x % 10), 128, 'n')
+                    : (x % 50 == 0 ? rpad("nr_seed_" + ((x / 50) % 10), 128, 'n') : rpad("nr_miss_" + x, 128, 'x'));
+            counts.merge(uid + "\t" + phrase, 1L, Long::sum);
         }
-        return map;
+        if (includeTail) {
+            counts.merge("999999\ttail", 1L, Long::sum);
+        }
+        return longCountsToStrings(counts);
+    }
+
+    private static HashMap<String, String> buildBwdDenseOracle() {
+        final HashMap<String, long[]> agg = new HashMap<>();
+        for (long x = 1; x <= 32_000; x++) {
+            final String key = "7\t" + rpad("bwd_dense_" + (x % 10), 256, 'd');
+            final long[] st = agg.computeIfAbsent(key, _ -> new long[]{Long.MIN_VALUE, Long.MAX_VALUE, 0L});
+            if (x > st[0]) {
+                st[0] = x;
+            }
+            if (x < st[1]) {
+                st[1] = x;
+            }
+            st[2]++;
+        }
+        final HashMap<String, String> out = new HashMap<>(agg.size() * 2);
+        for (Map.Entry<String, long[]> e : agg.entrySet()) {
+            final long[] st = e.getValue();
+            out.put(e.getKey(), st[0] + "\t" + st[1] + "\t" + st[2]);
+        }
+        return out;
+    }
+
+    private static HashMap<String, String> buildBwdSparseOracle() {
+        final HashMap<String, long[]> agg = new HashMap<>();
+        for (long x = 1; x <= 32_000; x++) {
+            final long uid = x > 31_000 ? (x % 10) : (x % 200 == 0 ? ((x / 200) % 10) : 50_000L + x);
+            final String phrase = x > 31_000
+                    ? rpad("bwd_seed_" + (x % 10), 256, 'b')
+                    : (x % 200 == 0 ? rpad("bwd_seed_" + ((x / 200) % 10), 256, 'b') : rpad("bwd_miss_" + x, 256, 'm'));
+            final long[] st = agg.computeIfAbsent(uid + "\t" + phrase, _ -> new long[]{Long.MIN_VALUE, Long.MAX_VALUE, 0L});
+            if (x > st[0]) {
+                st[0] = x;
+            }
+            if (x < st[1]) {
+                st[1] = x;
+            }
+            st[2]++;
+        }
+        final HashMap<String, String> out = new HashMap<>(agg.size() * 2);
+        for (Map.Entry<String, long[]> e : agg.entrySet()) {
+            final long[] st = e.getValue();
+            out.put(e.getKey(), st[0] + "\t" + st[1] + "\t" + st[2]);
+        }
+        return out;
+    }
+
+    private static HashMap<String, String> buildColTopOracle() {
+        final HashMap<String, long[]> agg = new HashMap<>();
+        for (long x = 1; x <= 16_000; x++) {
+            final String key = "null\t" + rpad("top_p1_" + (x % 500), 192, 't');
+            final long[] st = agg.computeIfAbsent(key, _ -> new long[2]);
+            st[0]++;
+            st[1] += x % 100;
+        }
+        for (long x = 1; x <= 16_000; x++) {
+            final String uid = x % 37 == 0 ? "null" : Long.toString(x % 3_000);
+            final String key = uid + "\t" + rpad("top_p3_" + (x % 500), 192, 'z');
+            final long[] st = agg.computeIfAbsent(key, _ -> new long[2]);
+            st[0]++;
+            st[1] += x % 100;
+        }
+        final HashMap<String, String> out = new HashMap<>(agg.size() * 2);
+        for (Map.Entry<String, long[]> e : agg.entrySet()) {
+            final long[] st = e.getValue();
+            out.put(e.getKey(), st[0] + "\t" + st[1]);
+        }
+        return out;
+    }
+
+    private static HashMap<String, String> buildDenseOracle() {
+        final HashMap<String, Long> counts = new HashMap<>();
+        for (long x = 1; x <= 32_000; x++) {
+            counts.merge("7\t" + rpad("dense_phrase_" + (x % 500), 192, 'd'), 1L, Long::sum);
+        }
+        return longCountsToStrings(counts);
+    }
+
+    private static HashMap<String, String> buildDisjointOracle() {
+        final HashMap<String, Long> counts = new HashMap<>();
+        for (long x = 1; x <= 48_000; x++) {
+            final long uid = x <= 8_000 ? (x % 500) : (10_000L + (x % 20_000));
+            final String phrase = rpad("disjoint_phrase_" + (x % 1_000), 256, 'p');
+            counts.merge(uid + "\t" + phrase, 1L, Long::sum);
+        }
+        return longCountsToStrings(counts);
+    }
+
+    private static HashMap<String, String> buildExtQ17Oracle() {
+        final HashMap<String, Long> counts = new HashMap<>();
+        for (long x = 1; x <= 64_000; x++) {
+            final long uid = x <= 4_000 ? (x % 400) : (50_000L + (x % 30_000));
+            final String phrase = "ext_phrase_" + (x * 2_654_435_761L)
+                    + "_" + ((x * 4_294_967_291L) % 999_999_937L)
+                    + "_" + (x % 50_000)
+                    + "_" + ((x * 6_364_136_223_846_793_005L) % 999_999_929L);
+            counts.merge(uid + "\t" + phrase, 1L, Long::sum);
+        }
+        return longCountsToStrings(counts);
+    }
+
+    private static HashMap<String, String> buildMixedOracle() {
+        final HashMap<String, Long> counts = new HashMap<>();
+        for (long x = 1; x <= 32_000; x++) {
+            final long uid = (x * 6364136223846793005L + 1442695040888963407L) % 3_000;
+            final String phrase = rpad("mix_phrase_" + (x % 1_000), 256, 'm');
+            counts.merge(uid + "\t" + phrase, 1L, Long::sum);
+        }
+        return longCountsToStrings(counts);
+    }
+
+    private static HashMap<String, String> buildOiSparseOracle() {
+        final String padA = "a".repeat(192);
+        final String padU = "u".repeat(192);
+        final HashMap<String, Long> counts = new HashMap<>();
+        for (long x = 1; x <= 96_000; x++) {
+            final long uid = x <= 1_000 ? (x % 10) : (x % 32_000 == 1_500 ? 1L : 50_000L + x);
+            final String phrase;
+            final String url;
+            if (x <= 1_000) {
+                phrase = "seed_" + (x % 10);
+                url = "url_" + (x % 10);
+            } else if (x % 32_000 == 1_500) {
+                phrase = "seed_1";
+                url = "url_1";
+            } else {
+                phrase = "oi_" + (x * 2_654_435_761L)
+                        + "_" + ((x * 4_294_967_291L) % 999_999_937L)
+                        + "_" + ((x * 6_364_136_223_846_793_005L) % 999_999_929L)
+                        + "_" + padA;
+                url = "https://oi.test/" + ((x * 1_103_515_245L + 12_345L) % 999_999_893L)
+                        + "/" + ((x * 1_664_525L + 1_013_904_223L) % 999_999_797L)
+                        + "/" + padU;
+            }
+            counts.merge(uid + "\t" + phrase + "\t" + url, 1L, Long::sum);
+        }
+        counts.merge("999999\ttail\ttail_url", 1L, Long::sum);
+        return longCountsToStrings(counts);
+    }
+
+    private static HashMap<String, String> buildOomDenseOracle() {
+        final HashMap<String, Long> counts = new HashMap<>();
+        for (long x = 1; x <= 32_000; x++) {
+            counts.merge("42\t" + rpad("oom_dense_" + (x % 300), 320, 'o'), 1L, Long::sum);
+        }
+        return longCountsToStrings(counts);
+    }
+
+    private static String buildOrderedQ17Expected(HashMap<String, Long> sparseCounts) {
+        final List<Map.Entry<String, Long>> entries = new ArrayList<>(sparseCounts.entrySet());
+        entries.sort((a, b) -> {
+            int cmp = Long.compare(b.getValue(), a.getValue());
+            if (cmp != 0) {
+                return cmp;
+            }
+            final String ka = a.getKey();
+            final String kb = b.getKey();
+            final int tabA = ka.indexOf('\t');
+            final int tabB = kb.indexOf('\t');
+            cmp = Long.compare(Long.parseLong(ka, 0, tabA, 10), Long.parseLong(kb, 0, tabB, 10));
+            if (cmp != 0) {
+                return cmp;
+            }
+            return ka.substring(tabA + 1).compareTo(kb.substring(tabB + 1));
+        });
+        final StringSink sink = new StringSink();
+        sink.put("UserID\tSearchPhrase\tc\n");
+        for (int i = 0; i < 10 && i < entries.size(); i++) {
+            final Map.Entry<String, Long> e = entries.get(i);
+            sink.put(e.getKey()).put('\t').put(e.getValue()).put('\n');
+        }
+        return sink.toString();
+    }
+
+    private static HashMap<String, Long> buildSparseCounts() {
+        final HashMap<String, Long> counts = new HashMap<>();
+        for (long x = 1; x <= 48_000; x++) {
+            final long uid = (x * 6364136223846793005L + 1442695040888963407L) % 4_000;
+            final String phrase = rpad("sparse_phrase_" + (x % 2_000), 256, 's');
+            counts.merge(uid + "\t" + phrase, 1L, Long::sum);
+        }
+        return counts;
+    }
+
+    private static HashMap<String, String> buildTransitionOracle() {
+        final HashMap<String, long[]> agg = new HashMap<>();
+        for (long x = 1; x <= 40_000; x++) {
+            final long uid = x <= 500 ? (x % 10) : (x <= 8_000 ? 100_000L + x : (x % 10));
+            final String phrase = x <= 500
+                    ? rpad("tr_seed_" + (x % 10), 384, 't')
+                    : (x <= 8_000 ? rpad("tr_miss_" + x, 384, 'm') : rpad("tr_seed_" + (x % 10), 384, 't'));
+            final long[] st = agg.computeIfAbsent(uid + "\t" + phrase, _ -> new long[2]);
+            st[0]++;
+            st[1] += 384L;
+        }
+        final long[] tail = agg.computeIfAbsent("999999\ttail", _ -> new long[2]);
+        tail[0]++;
+        tail[1] += 8L;
+        final HashMap<String, String> out = new HashMap<>(agg.size() * 2);
+        for (Map.Entry<String, long[]> e : agg.entrySet()) {
+            final long[] st = e.getValue();
+            out.put(e.getKey(), st[0] + "\t" + st[1]);
+        }
+        return out;
+    }
+
+    private static HashMap<String, String> buildTypeCastOracle() {
+        final HashMap<String, Long> counts = new HashMap<>();
+        for (long x = 1; x <= 16_000; x++) {
+            counts.merge((x % 2_000) + "\t" + rpad("cast_phrase_" + (x % 500), 160, 'c'), 1L, Long::sum);
+        }
+        for (long x = 1; x <= 8_000; x++) {
+            counts.merge((100_000L + (x % 2_000)) + "\t" + rpad("cast_p3_" + (x % 500), 160, 'k'), 1L, Long::sum);
+        }
+        return longCountsToStrings(counts);
+    }
+
+    private static HashMap<String, String> longCountsToStrings(HashMap<String, Long> counts) {
+        final HashMap<String, String> out = new HashMap<>(counts.size() * 2);
+        for (Map.Entry<String, Long> e : counts.entrySet()) {
+            out.put(e.getKey(), Long.toString(e.getValue()));
+        }
+        return out;
+    }
+
+    private static String rpad(String s, int targetLen, char pad) {
+        if (s.length() >= targetLen) {
+            return s.substring(0, targetLen);
+        }
+        final StringBuilder sb = new StringBuilder(targetLen);
+        sb.append(s);
+        for (int i = s.length(); i < targetLen; i++) {
+            sb.append(pad);
+        }
+        return sb.toString();
     }
 
     private static void exportParquet(

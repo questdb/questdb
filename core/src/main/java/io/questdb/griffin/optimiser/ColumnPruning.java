@@ -58,6 +58,7 @@ import io.questdb.griffin.plan.logical.SetOperationPlan;
 import io.questdb.griffin.plan.logical.SharedReadPlan;
 import io.questdb.griffin.plan.logical.SortPlan;
 import io.questdb.griffin.plan.logical.SourceReadPlan;
+import io.questdb.griffin.plan.logical.Subquery;
 import io.questdb.griffin.plan.logical.TreeWalk;
 import io.questdb.griffin.plan.logical.UnaryPlan;
 import io.questdb.griffin.plan.logical.WindowJoinPlan;
@@ -85,6 +86,7 @@ final class ColumnPruning implements OptimiserPass {
     private final OptimiserContext context;
     // the columns that the sorts and hash builds around the pruned plan copy, those of the innermost last
     private final IntList copiedColumnIds = new IntList();
+    private final ObjList<Subquery> droppedExpressionSubqueries = new ObjList<>();
     private final ObjectPool<ProjectPlan> narrowingProjects;
     private final ProjectionMerge projectionMerge;
     private final ObjList<LogicalPlan> pruneAncestors;
@@ -100,6 +102,7 @@ final class ColumnPruning implements OptimiserPass {
     private final OutputSchema tmpSchema;
     private final IntHashSet uniqueKeyIds = new IntHashSet();
     private final IntHashSet uniqueNextKeyIds = new IntHashSet();
+    private boolean isPruningDroppedSubqueries;
     private LogicalPlan joinInputPlan;
     private LogicalPlan prunedRoot;
     private OutputSchema walkedOutput;
@@ -172,6 +175,7 @@ final class ColumnPruning implements OptimiserPass {
 
     @Override
     public void clear() {
+        isPruningDroppedSubqueries = false;
         joinInputPlan = null;
         prunedRoot = null;
         walkedOutput = null;
@@ -181,6 +185,7 @@ final class ColumnPruning implements OptimiserPass {
         retainedColumns.clear();
         retainedProjectOutputIds.clear();
         copiedColumnIds.clear();
+        droppedExpressionSubqueries.clear();
         sharedReads.clear();
         sourceReads.clear();
         uniqueKeyIds.clear();
@@ -422,10 +427,28 @@ final class ColumnPruning implements OptimiserPass {
             return false;
         }
         final JoinInput step = ordered.getQuick(stepIndex);
-        if (step.getJoinType() != JoinKind.LEFT_OUTER || step.getInput() == null || step.getUnnest() != null
-                || step.isDependent() || step.getPostJoinFilter() != null || step.getOnResidual() != null
-                || step.getKeyFilter() != null || step.getKeys().size() == 0) {
+        if (step.getInput() == null || step.getUnnest() != null
+                || step.isDependent() || step.getPostJoinFilter() != null
+                || step.getOnResidual() != null || step.getKeyFilter() != null) {
             return false;
+        }
+        final boolean isLiftedScalar;
+        if (step.isExpressionSubquery() && step.getKeys().size() == 0) {
+            final JoinKind kind = step.getJoinType();
+            if (kind == JoinKind.LEFT_OUTER) {
+                isLiftedScalar = LogicalPlans.isAtMostOneRow(step.getInput());
+            } else if (kind == JoinKind.CROSS) {
+                isLiftedScalar = LogicalPlans.isGuaranteedSingleRow(step.getInput());
+            } else {
+                return false;
+            }
+            if (!isLiftedScalar) {
+                return false;
+            }
+        } else if (step.getJoinType() != JoinKind.LEFT_OUTER || step.getKeys().size() == 0) {
+            return false;
+        } else {
+            isLiftedScalar = false;
         }
         final OutputSchema source = step.getSourceOutput();
         for (int c = 0, n = source.getColumnCount(); c < n; c++) {
@@ -433,7 +456,8 @@ final class ColumnPruning implements OptimiserPass {
                 return false;
             }
         }
-        if (!OptimiserPlanChecks.isUniqueOnKeys(step.getInput(), step.getKeys(), join.getOutput(), source, uniqueKeyIds, uniqueNextKeyIds)) {
+        if (!isLiftedScalar
+                && !OptimiserPlanChecks.isUniqueOnKeys(step.getInput(), step.getKeys(), join.getOutput(), source, uniqueKeyIds, uniqueNextKeyIds)) {
             return false;
         }
         return !isStepReferencedBySourceRead(step) && OptimiserPlanChecks.isSafeDroppableSubtree(step.getInput());
@@ -458,6 +482,13 @@ final class ColumnPruning implements OptimiserPass {
                     final int idx = joinOut.getColumnIndexById(stepOut.getColumnId(c));
                     if (idx >= 0) {
                         joinOut.remove(idx);
+                    }
+                }
+                if (context.getRewriter().isPreservingViewSubqueries()) {
+                    final Subquery droppedSubquery = step.getExpressionSubquery();
+                    if (droppedSubquery != null) {
+                        droppedSubquery.setRoot(step.getInput());
+                        droppedExpressionSubqueries.add(droppedSubquery);
                     }
                 }
                 join.removeInput(step);
@@ -542,13 +573,32 @@ final class ColumnPruning implements OptimiserPass {
             columnReads.of(root, requiredColumnIds);
         }
         requireSharedColumns();
+        final LogicalPlan result;
+        boolean isRootPruned = false;
         try {
             pruneColumns(root);
-            return prunedRoot;
+            result = prunedRoot;
+            isRootPruned = true;
         } finally {
             prunedRoot = null;
             columnReads.clear();
+            if (!isRootPruned && !isPruningDroppedSubqueries) {
+                droppedExpressionSubqueries.clear();
+            }
         }
+        if (!isPruningDroppedSubqueries && droppedExpressionSubqueries.size() > 0) {
+            isPruningDroppedSubqueries = true;
+            try {
+                for (int i = 0; i < droppedExpressionSubqueries.size(); i++) {
+                    final Subquery subquery = droppedExpressionSubqueries.getQuick(i);
+                    subquery.setRoot(prune(subquery.getRoot(), null));
+                }
+            } finally {
+                isPruningDroppedSubqueries = false;
+                droppedExpressionSubqueries.clear();
+            }
+        }
+        return result;
     }
 
     private void pruneColumns(LogicalPlan plan) throws SqlException {

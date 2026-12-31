@@ -35,6 +35,7 @@ import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.std.Rnd;
+import io.questdb.std.datetime.microtime.MicrosFormatUtils;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.std.TestFilesFacadeImpl;
@@ -103,7 +104,7 @@ public class Round2BatchBinderAndCsvFixesTest extends AbstractCairoTest {
                 assertCtasParity("q_u8000", "SELECT s::SYMBOL y FROM cn WHERE id > 0 LIMIT -1",
                         "y\n\u8000\n", false);
 
-                // 4. Positive constant LIMIT keeps working and matches LEGACY.
+                // 4. Positive constant LIMIT keeps working on both engines.
                 assertCtasParity("n_pos", "SELECT s::SYMBOL y, id FROM n1 WHERE id > 5 LIMIT 3",
                         "y\tid\nv6\t6\nv0\t7\nv1\t8\n", false);
                 assertCtasParity("n_pos_range", "SELECT s::SYMBOL y, id FROM n1 WHERE id > 5 LIMIT 2, 5",
@@ -133,7 +134,7 @@ public class Round2BatchBinderAndCsvFixesTest extends AbstractCairoTest {
                         TestUtils.assertEquals(
                                 eng + " negative LIMIT",
                                 "y\tid\nv6\t48\nv0\t49\nv1\t50\n",
-                                runSql(QueryEngine.LEGACY, "SELECT * FROM " + tbl)
+                                runSql(eng, "SELECT * FROM " + tbl)
                         );
 
                         execute("TRUNCATE TABLE " + tbl);
@@ -143,7 +144,7 @@ public class Round2BatchBinderAndCsvFixesTest extends AbstractCairoTest {
                         TestUtils.assertEquals(
                                 eng + " bind -2",
                                 "y\tid\nv0\t49\nv1\t50\n",
-                                runSql(QueryEngine.LEGACY, "SELECT * FROM " + tbl)
+                                runSql(eng, "SELECT * FROM " + tbl)
                         );
 
                         execute("TRUNCATE TABLE " + tbl);
@@ -153,7 +154,7 @@ public class Round2BatchBinderAndCsvFixesTest extends AbstractCairoTest {
                         TestUtils.assertEquals(
                                 eng + " bind +2",
                                 "y\tid\nv6\t6\nv0\t7\n",
-                                runSql(QueryEngine.LEGACY, "SELECT * FROM " + tbl)
+                                runSql(eng, "SELECT * FROM " + tbl)
                         );
                     } finally {
                         sqlExecutionContext.getBindVariableService().clear();
@@ -173,16 +174,28 @@ public class Round2BatchBinderAndCsvFixesTest extends AbstractCairoTest {
                 try (SqlExecutionContextImpl parCtx = new SqlExecutionContextImpl(engine, 4).with(sqlExecutionContext.getSecurityContext())) {
                     parCtx.setQueryEngine(QueryEngine.BATCH);
                     execute("CREATE TABLE n_par_ctas AS (SELECT s::SYMBOL y, id FROM n1 WHERE id > 5 LIMIT -3)", parCtx);
-                    TestUtils.assertEquals("y\tid\nv6\t48\nv0\t49\nv1\t50\n", runSql(QueryEngine.LEGACY, "SELECT * FROM n_par_ctas"));
+                    TestUtils.assertEquals("y\tid\nv6\t48\nv0\t49\nv1\t50\n", runSql(QueryEngine.BATCH, "SELECT * FROM n_par_ctas"));
                 }
 
-                // 9. Deferred unstable projection under negative LIMIT still matches LEGACY.
+                // 9. Deferred unstable projection under negative LIMIT evaluates only the 4 emitted tail rows.
                 final String deferredSql = "SELECT x, timestamp_sequence(0, 7) t, rnd_long(0, 50, 3) r FROM long_sequence(15) WHERE x > 2 LIMIT -4";
-                sqlExecutionContext.setRandom(new Rnd());
-                final String legacyDeferred = runSql(QueryEngine.LEGACY, deferredSql);
+                final Rnd refRnd = new Rnd();
+                final StringSink expectedDeferred = new StringSink();
+                expectedDeferred.put("x\tt\tr\n");
+                for (int i = 0; i < 4; i++) {
+                    expectedDeferred.put(12L + i).put('\t');
+                    MicrosFormatUtils.appendDateTimeUSec(expectedDeferred, i * 7L);
+                    expectedDeferred.put('\t');
+                    if ((refRnd.nextInt() % 4) == 1) {
+                        expectedDeferred.put("null");
+                    } else {
+                        expectedDeferred.put(refRnd.nextPositiveLong() % 51);
+                    }
+                    expectedDeferred.put('\n');
+                }
                 sqlExecutionContext.setRandom(new Rnd());
                 final String batchDeferred = runSql(QueryEngine.BATCH, deferredSql);
-                TestUtils.assertEquals(legacyDeferred, batchDeferred);
+                TestUtils.assertEquals(expectedDeferred.toString(), batchDeferred);
             });
         } finally {
             ParanoiaState.PLAN_PARANOIA_MODE = prevParanoia;
@@ -482,7 +495,7 @@ public class Round2BatchBinderAndCsvFixesTest extends AbstractCairoTest {
                 execute("CREATE VIEW v_pruned AS (SELECT v > (SELECT 6) p, count() n FROM t GROUP BY 1)");
                 final String viewPrunedSql = "SELECT count() c FROM v_pruned";
 
-                // Verify both serial (1 worker) and parallel (4 workers) execution paths + LEGACY parity.
+                // Verify both serial (1 worker) and parallel (4 workers) execution paths.
                 for (int workers : new int[]{1, 4}) {
                     try (SqlExecutionContextImpl ctx = new SqlExecutionContextImpl(engine, workers).with(sqlExecutionContext.getSecurityContext())) {
                         ctx.setQueryEngine(QueryEngine.BATCH);
@@ -516,10 +529,13 @@ public class Round2BatchBinderAndCsvFixesTest extends AbstractCairoTest {
                     }
                 }
 
-                // LEGACY parity on every query.
-                for (String sql : new String[]{countSql, sumSql, topNSql, oneGroupSql, emptySql, aggFilterSubquerySql}) {
-                    TestUtils.assertEquals("LEGACY vs BATCH: " + sql, runSql(QueryEngine.LEGACY, sql), runSql(QueryEngine.BATCH, sql));
-                }
+                // Two-pass cursor verification on every query under BATCH.
+                assertBatchExact(countSql, "c\n2\n");
+                assertBatchExact(sumSql, "s\n20\n");
+                assertBatchExact(topNSql, "p\tn\ntrue\t14\nfalse\t6\n");
+                assertBatchExact(oneGroupSql, "c\n1\n");
+                assertBatchExact(emptySql, "c\n0\n");
+                assertBatchExact(aggFilterSubquerySql, "s\n14\n");
             });
         } finally {
             ParanoiaState.PLAN_PARANOIA_MODE = prevParanoia;
@@ -833,10 +849,10 @@ public class Round2BatchBinderAndCsvFixesTest extends AbstractCairoTest {
                 if (isWal) {
                     execute("CREATE TABLE " + tbl + " AS (" + selectSql + ") TIMESTAMP(ts) PARTITION BY DAY WAL");
                     drainWalQueue();
-                    TestUtils.assertEquals(eng + " WAL CTAS " + selectSql, expected, runSql(QueryEngine.LEGACY, "SELECT y FROM " + tbl));
+                    TestUtils.assertEquals(eng + " WAL CTAS " + selectSql, expected, runSql(eng, "SELECT y FROM " + tbl));
                 } else {
                     execute("CREATE TABLE " + tbl + " AS (" + selectSql + ")");
-                    TestUtils.assertEquals(eng + " CTAS " + selectSql, expected, runSql(QueryEngine.LEGACY, "SELECT * FROM " + tbl));
+                    TestUtils.assertEquals(eng + " CTAS " + selectSql, expected, runSql(eng, "SELECT * FROM " + tbl));
                 }
             } finally {
                 sqlExecutionContext.setQueryEngine(prev);

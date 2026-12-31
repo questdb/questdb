@@ -98,6 +98,7 @@ steps:
   - bash: |
       set -eux
       LINKER_FLAG="$(RUST_LINKER_FLAG)"
+      export CARGO_PROFILE_TEST_OPT_LEVEL=1
       export RUSTFLAGS="-C instrument-coverage -D warnings${LINKER_FLAG:+ ${LINKER_FLAG}}"
       export LLVM_PROFILE_FILE="$(Build.SourcesDirectory)/rust-lint-profraw/qdbr-%m.profraw"
       cd core/rust/qdbr

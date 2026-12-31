@@ -27,6 +27,7 @@ package io.questdb.test.griffin.batch;
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.CursorPrinter;
+import io.questdb.cairo.MicrosTimestampDriver;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.QueryEngine;
@@ -40,9 +41,11 @@ import io.questdb.std.Unsafe;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8String;
 import io.questdb.test.AbstractCairoTest;
-import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
+
+import java.util.ArrayList;
+import java.util.List;
 
 /**
  * Tests {@link io.questdb.griffin.batch.ExecutionMemory} reuse, bind-constant updates,
@@ -91,15 +94,18 @@ public class FillExecutionMemoryTest extends AbstractCairoTest {
             final long[] fillLongs = {100, -50, 0, 999, 7, 42};
             final String[] fillStrs = {"alpha", "", "a_longer_constant_fill_string_payload", null, "beta", "gamma"};
 
+            final long baseTs = MicrosTimestampDriver.INSTANCE.parseFloorLiteral("2024-01-01");
+            final QueryEngine prevEngine = sqlExecutionContext.getQueryEngine();
             try (SqlCompiler compiler = engine.getSqlCompiler()) {
-                for (String sql : queries) {
+                sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+                for (int q = 0; q < queries.length; q++) {
+                    final String sql = queries[q];
                     final String[] expected = new String[rowBounds.length];
                     for (int i = 0; i < rowBounds.length; i++) {
-                        setBinds(rowBounds[i], fillLongs[i], fillStrs[i]);
-                        expected[i] = runSql(compiler, QueryEngine.LEGACY, sql);
+                        expected[i] = expectedFill(q, baseTs, rowBounds[i], fillLongs[i], fillStrs[i]);
                     }
 
-                    sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+                    setBinds(rowBounds[0], fillLongs[0], fillStrs[0]);
                     final long beforeCompile = keptFillBytes();
                     try (RecordCursorFactory factory = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory()) {
                         final long compiled = keptFillBytes();
@@ -164,6 +170,9 @@ public class FillExecutionMemoryTest extends AbstractCairoTest {
                     }
                     Assert.assertEquals("fill memory leak for " + sql, beforeCompile, keptFillBytes());
                 }
+            } finally {
+                sqlExecutionContext.getBindVariableService().clear();
+                sqlExecutionContext.setQueryEngine(prevEngine);
             }
         });
     }
@@ -196,10 +205,9 @@ public class FillExecutionMemoryTest extends AbstractCairoTest {
             // Full blocking downstream ORDER BY (no small LIMIT) forces KeyedFill to complete and call
             // RoundsInput#finishRead() -> KeyedFill#release() before row 0 is yielded by cursor.hasNext().
             final String sql = "SELECT ts, k, last(w) AS lw FROM wide_fill SAMPLE BY 1h FILL(PREV) ORDER BY lw DESC, ts DESC";
-            final String expected;
+            final String expected = expectedWideFill(MicrosTimestampDriver.INSTANCE.parseFloorLiteral("2024-01-01"));
+            final QueryEngine prevEngine = sqlExecutionContext.getQueryEngine();
             try (SqlCompiler compiler = engine.getSqlCompiler()) {
-                expected = runSql(compiler, QueryEngine.LEGACY, sql);
-
                 sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
                 try (RecordCursorFactory factory = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory()) {
                     for (int pass = 0; pass < 3; pass++) {
@@ -236,6 +244,9 @@ public class FillExecutionMemoryTest extends AbstractCairoTest {
                         Assert.assertTrue("idle fill bytes=" + keptFillBytes(), keptFillBytes() <= MAX_IDLE_BYTES);
                     }
                 }
+            } finally {
+                sqlExecutionContext.getBindVariableService().clear();
+                sqlExecutionContext.setQueryEngine(prevEngine);
             }
         });
     }
@@ -249,20 +260,180 @@ public class FillExecutionMemoryTest extends AbstractCairoTest {
         return sink.toString();
     }
 
+    private static String expectedFill(int queryIndex, long baseTs, long bound, long fillLong, String fillStr) {
+        final long hourMicros = 3_600_000_000L;
+        final StringSink sink = new StringSink();
+        switch (queryIndex) {
+            case 0 -> sink.put("ts\tsum\tavg\tlast\n");
+            case 1 -> sink.put("ts\tsum\tlast\n");
+            case 2 -> sink.put("ts\tk\tsum\tavg\n");
+            default -> sink.put("ts\tk\tsum\tlast\n");
+        }
+        if (bound <= 0) {
+            return sink.toString();
+        }
+        final int maxHour = (int) (2 * bound);
+        if (queryIndex == 0) {
+            for (int h = 2; h <= maxHour; h++) {
+                MicrosTimestampDriver.INSTANCE.append(sink, baseTs + h * hourMicros);
+                final int x = h / 2;
+                final double avg = (h & 1) == 0 ? x * 1.5 : x * 1.5 + 0.75;
+                sink.put('\t').put((long) x).put('\t').put(avg).put("\ttxt_").put(x).put('\n');
+            }
+            return sink.toString();
+        }
+        if (queryIndex == 1) {
+            for (int h = 2; h <= maxHour; h++) {
+                MicrosTimestampDriver.INSTANCE.append(sink, baseTs + h * hourMicros);
+                if ((h & 1) == 0) {
+                    final int x = h / 2;
+                    sink.put('\t').put(x + fillLong).put('\t').put(fillStr != null ? fillStr : "txt_" + x).put('\n');
+                } else {
+                    sink.put("\t999\tfill_const_payload_text\n");
+                }
+            }
+            return sink.toString();
+        }
+
+        final int numKeys = (int) Math.min(bound, 4);
+        final int rowLimit = queryIndex == 5 ? 7 : Integer.MAX_VALUE;
+        // FillPlan over AggregatePlan (PREV / constant FILL) emits observed data rows of each bucket before filled rows.
+        final boolean isDataFirst = queryIndex >= 3;
+        final int[] keyOrder = new int[numKeys];
+        int emitted = 0;
+        for (int h = 2; h <= maxHour && emitted < rowLimit; h++) {
+            final int obsKi = isDataFirst && (h & 1) == 0 ? ((h / 2 - 1) % 4) : -1;
+            int pos = 0;
+            if (obsKi >= 0) {
+                keyOrder[pos++] = obsKi;
+            }
+            for (int ki = 0; ki < numKeys; ki++) {
+                if (ki != obsKi) {
+                    keyOrder[pos++] = ki;
+                }
+            }
+            for (int ko = 0; ko < numKeys && emitted < rowLimit; ko++) {
+                final int ki = keyOrder[ko];
+                final int x0 = ki + 1;
+                final String key = "k" + (x0 % 4);
+                MicrosTimestampDriver.INSTANCE.append(sink, baseTs + h * hourMicros);
+                sink.put('\t').put(key).put('\t');
+                final boolean isObserved = (h & 1) == 0 && (h / 2) >= x0 && (((h / 2) - x0) % 4 == 0);
+                if (queryIndex == 2) {
+                    if (isObserved) {
+                        final int x = h / 2;
+                        sink.put((long) x).put('\t').put(x * 1.5).put('\n');
+                    } else {
+                        final int obsCount = (int) ((bound - x0) / 4 + 1);
+                        if (obsCount < 2) {
+                            sink.put("null\tnull\n");
+                        } else {
+                            final int firstObsHour = 2 * x0;
+                            final int lastObsX = x0 + 4 * (obsCount - 1);
+                            final int lastObsHour = 2 * lastObsX;
+                            final long interpV;
+                            final double interpD;
+                            if (h < firstObsHour) {
+                                final int x1 = x0;
+                                final int x2 = x0 + 4;
+                                interpV = lerpLong(h, 2 * x1, x1, 2 * x2, x2);
+                                interpD = lerpDouble(h, 2 * x1, x1 * 1.5, 2 * x2, x2 * 1.5);
+                            } else if (h > lastObsHour) {
+                                final int x1 = lastObsX - 4;
+                                final int x2 = lastObsX;
+                                final int near = 2 * x2 - 1;
+                                final long vNear = lerpLong(near, 2 * x1, x1, 2 * x2, x2);
+                                final double dNear = lerpDouble(near, 2 * x1, x1 * 1.5, 2 * x2, x2 * 1.5);
+                                interpV = lerpLong(h, near, vNear, 2 * x2, x2);
+                                interpD = lerpDouble(h, near, dNear, 2 * x2, x2 * 1.5);
+                            } else {
+                                final int idx = ((h - firstObsHour) / 8);
+                                final int x1 = x0 + 4 * idx;
+                                final int x2 = x1 + 4;
+                                interpV = lerpLong(h, 2 * x1, x1, 2 * x2, x2);
+                                interpD = lerpDouble(h, 2 * x1, x1 * 1.5, 2 * x2, x2 * 1.5);
+                            }
+                            sink.put(interpV).put('\t').put(interpD).put('\n');
+                        }
+                    }
+                } else if (queryIndex == 3 || queryIndex == 5) {
+                    if (h < 2 * x0) {
+                        sink.put("null\t\n");
+                    } else {
+                        final int lastX = x0 + 4 * (((h / 2) - x0) / 4);
+                        sink.put((long) lastX).put("\ttxt_").put(lastX).put('\n');
+                    }
+                } else {
+                    if (isObserved) {
+                        final int x = h / 2;
+                        sink.put(x + fillLong).put('\t').put(fillStr != null ? fillStr : "txt_" + x).put('\n');
+                    } else {
+                        sink.put("999\tfill_const_payload_text\n");
+                    }
+                }
+                emitted++;
+            }
+        }
+        return sink.toString();
+    }
+
+    private static String expectedWideFill(long baseTs) {
+        final long hourMicros = 3_600_000_000L;
+        record WideRow(long ts, String k, String lw) {
+        }
+        final List<WideRow> rows = new ArrayList<>(101 * 20);
+        for (int h = 0; h <= 100; h++) {
+            final long ts = baseTs + h * hourMicros;
+            for (int r = 0; r < 20; r++) {
+                final String k = "k" + r;
+                final String lw;
+                if (h == 0 && r == 0) {
+                    lw = null;
+                } else {
+                    final int srcX = (h == 100 && r > 0) ? (1_980 + r) : (20 * h + r);
+                    final String prefix = "v" + srcX + "_";
+                    lw = prefix + "x".repeat(2_000 - prefix.length());
+                }
+                rows.add(new WideRow(ts, k, lw));
+            }
+        }
+        // ORDER BY lw DESC, ts DESC (QuestDB DESC places NULLs last)
+        rows.sort((a, b) -> {
+            if (a.lw == null && b.lw == null) {
+                return Long.compare(b.ts, a.ts);
+            }
+            if (a.lw == null) {
+                return 1;
+            }
+            if (b.lw == null) {
+                return -1;
+            }
+            final int cmp = b.lw.compareTo(a.lw);
+            return cmp != 0 ? cmp : Long.compare(b.ts, a.ts);
+        });
+        final StringSink sink = new StringSink();
+        sink.put("ts\tk\tlw\n");
+        for (WideRow row : rows) {
+            MicrosTimestampDriver.INSTANCE.append(sink, row.ts);
+            sink.put('\t').put(row.k).put('\t');
+            if (row.lw != null) {
+                sink.put(row.lw);
+            }
+            sink.put('\n');
+        }
+        return sink.toString();
+    }
+
     private static long keptFillBytes() {
         return Unsafe.getMemUsedByTag(MemoryTag.NATIVE_SAMPLE_BY_LONG_LIST);
     }
 
-    private static String runSql(SqlCompiler compiler, QueryEngine qe, String sql) throws Exception {
-        final QueryEngine prev = sqlExecutionContext.getQueryEngine();
-        try {
-            sqlExecutionContext.setQueryEngine(qe);
-            final StringSink sink = new StringSink();
-            TestUtils.printSql(compiler, sqlExecutionContext, sql, sink);
-            return sink.toString();
-        } finally {
-            sqlExecutionContext.setQueryEngine(prev);
-        }
+    private static double lerpDouble(long x, long x1, double y1, long x2, double y2) {
+        return (y1 * (x2 - x) + y2 * (x - x1)) / (double) (x2 - x1);
+    }
+
+    private static long lerpLong(long x, long x1, long y1, long x2, long y2) {
+        return (long) lerpDouble(x, x1, (double) y1, x2, (double) y2);
     }
 
     private static void setBinds(long bound, long fillLong, String fillStr) throws Exception {

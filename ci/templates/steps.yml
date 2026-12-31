@@ -10,6 +10,12 @@ parameters:
   - name: prebuiltRustArtifact
     type: string
     default: ''
+  # Name of a pipeline artifact holding the coverage-instrumented Rust library
+  # (rust-build-job.yml with isCoverage: true). Reused by coverage legs when
+  # RUST_SOURCE_CODE_CHANGED is true instead of compiling qdbr 6 times in parallel.
+  - name: prebuiltRustCoverageArtifact
+    type: string
+    default: ''
   - name: testTimeoutInMinutes
     type: number
     default: 55
@@ -28,17 +34,6 @@ parameters:
     default: ""
   # This job's name within testCommitModeGroup.
   - name: testCommitModeMember
-    type: string
-    default: ""
-  # How the batch engine's scans read column files in the tests (-Dquestdb.test.batch.read.mode:
-  # mmap, io, direct_io, or random). Empty leaves the suite default, mapped files, and lets
-  # QueryFuzzTest draw the mode from its seed.
-  - name: testBatchReadMode
-    type: string
-    default: ""
-  # Which SQL query engine the tests run under (-Dquestdb.test.query.engine: legacy, batch, or
-  # random). Empty leaves the suite default (legacy).
-  - name: testQueryEngine
     type: string
     default: ""
 
@@ -90,12 +85,6 @@ steps:
       # Empty unless the Windows-only step before the tests moves the test root. Defined here for the
       # same reason.
       echo "##vso[task.setvariable variable=TEST_TMPDIR_OPT]"
-      # The flag of testBatchReadMode, empty when the suite default applies.
-      batchReadMode="${{ parameters.testBatchReadMode }}"
-      echo "##vso[task.setvariable variable=TEST_BATCH_READ_MODE_OPT]${batchReadMode:+-Dquestdb.test.batch.read.mode=$batchReadMode}"
-      # The flag of testQueryEngine, empty when the suite default applies.
-      queryEngine="${{ parameters.testQueryEngine }}"
-      echo "##vso[task.setvariable variable=TEST_QUERY_ENGINE_OPT]${queryEngine:+-Dquestdb.test.query.engine=$queryEngine}"
     displayName: "Select Maven settings (local proxy vs default)"
   - bash: |
       rm -rf /tmp/junit* /tmp/surefire-agent /tmp/libquestdbr* /tmp/libqdbsqllogic*
@@ -271,7 +260,8 @@ steps:
   # library a rust-build-job.yml job published instead of compiling the crate; RUST_NATIVE_ARGS
   # carries the Maven flags for that. It is set on every agent, empty where Maven compiles the
   # crate itself, because an undefined $(VAR) would reach Maven as literal text. Coverage legs
-  # never pass an artifact: they need the library instrumented for coverage (qdbr-coverage).
+  # download prebuiltRustCoverageArtifact when Rust code changed on non-fork PRs, falling back
+  # to Maven's qdbr-coverage profile otherwise.
   - ${{ if ne(parameters.prebuiltRustArtifact, '') }}:
       - task: DownloadPipelineArtifact@2
         displayName: "Download prebuilt Rust library"
@@ -284,12 +274,39 @@ steps:
   - ${{ else }}:
       - bash: echo "##vso[task.setvariable variable=RUST_NATIVE_ARGS]"
         displayName: "Use Maven-built Rust library"
+      - ${{ if ne(parameters.prebuiltRustCoverageArtifact, '') }}:
+          - task: DownloadPipelineArtifact@2
+            displayName: "Download prebuilt coverage Rust library"
+            inputs:
+              buildType: current
+              artifactName: ${{ parameters.prebuiltRustCoverageArtifact }}
+              targetPath: $(Pipeline.Workspace)/qdbr-coverage
+            condition: |
+              and(
+                succeeded(),
+                startsWith(variables['testset'], 'coverage'),
+                eq(variables['RUST_SOURCE_CODE_CHANGED'], 'true'),
+                ne(variables['System.PullRequest.IsFork'], 'true')
+              )
+          - bash: |
+              if [ -s "$(Pipeline.Workspace)/qdbr-coverage/libquestdbr.so" ]; then
+                echo "##vso[task.setvariable variable=RUST_NATIVE_ARGS]-DskipNative -Dqdbr.prebuilt.dir=$(Pipeline.Workspace)/qdbr-coverage"
+                echo "##vso[task.setvariable variable=QDBR_COVERAGE_SO]$(Pipeline.Workspace)/qdbr-coverage/libquestdbr.so"
+              fi
+            displayName: "Use prebuilt coverage Rust library"
+            condition: |
+              and(
+                succeeded(),
+                startsWith(variables['testset'], 'coverage'),
+                eq(variables['RUST_SOURCE_CODE_CHANGED'], 'true'),
+                ne(variables['System.PullRequest.IsFork'], 'true')
+              )
       - script: python3 .github/prepare_rust_env.py --export-cargo-install-env --match core/rust/qdbr/rust-toolchain.toml
         displayName: "Ensure Rust is installed"
         # Note, the `prepare_rust_env.py` script exports a number of variables.
       # A PR that changes no Rust file tests against the cached release library (qdbr-cache.yml).
-      # A PR that changes Rust neither reads nor writes the cache: its legs compile the library
-      # instrumented for coverage (qdbr-coverage).
+      # A PR that changes Rust neither reads nor writes the cache: non-fork PR coverage legs
+      # download the BuildRustCoverage artifact (or fall back to Maven's qdbr-coverage profile).
       - template: qdbr-cache.yml
         parameters:
           condition: |
@@ -384,7 +401,7 @@ steps:
         -DfailIfNoTests=false
         -Dsurefire.failIfNoSpecifiedTests=false
         $(WEB_CONSOLE_PROFILE)
-        $(CLIENT_PROFILE) $(MAVEN_RUN_OPTS) $(RUST_NATIVE_ARGS) $(TEST_COMMIT_MODE_OPT) $(TEST_TMPDIR_OPT) $(TEST_BATCH_READ_MODE_OPT) $(TEST_QUERY_ENGINE_OPT)"
+        $(CLIENT_PROFILE) $(MAVEN_RUN_OPTS) $(RUST_NATIVE_ARGS) $(TEST_COMMIT_MODE_OPT) $(TEST_TMPDIR_OPT)"
       jdkVersionOption: $(jdk)
       ${{ if ne(parameters.testCommitModeGroup, '') }}:
         testRunTitle: "$(TEST_RUN_TITLE)"
@@ -416,7 +433,7 @@ steps:
         -DfailIfNoTests=false
         -Dsurefire.failIfNoSpecifiedTests=false
         $(WEB_CONSOLE_PROFILE)
-        $(CLIENT_PROFILE) $(MAVEN_RUN_OPTS) $(RUST_NATIVE_ARGS) $(TEST_COMMIT_MODE_OPT) $(TEST_BATCH_READ_MODE_OPT) $(TEST_QUERY_ENGINE_OPT)"
+        $(CLIENT_PROFILE) $(MAVEN_RUN_OPTS) $(RUST_NATIVE_ARGS) $(TEST_COMMIT_MODE_OPT)"
       jdkVersionOption: $(jdk)
       ${{ if ne(parameters.testCommitModeGroup, '') }}:
         testRunTitle: "$(TEST_RUN_TITLE)"
@@ -469,7 +486,7 @@ steps:
   # during Pre-build for Coverage too so Rust-changing PRs compile the instrumented debug
   # library once instead of building a release library and immediately overwriting it.
   - bash: |
-      if [ "$(RUST_SOURCE_CODE_CHANGED)" = "true" ]; then
+      if [ "$(RUST_SOURCE_CODE_CHANGED)" = "true" ] && [ -z "${QDBR_COVERAGE_SO:-}" ]; then
         echo "##vso[task.setvariable variable=PREBUILD_PROFILES]build-web-console,qdbr-coverage"
         echo "##vso[task.setvariable variable=COVERAGE_PROFILES]jacoco,qdbr-coverage,build-web-console"
       else
@@ -538,7 +555,7 @@ steps:
         -Dsurefire.failIfNoSpecifiedTests=false
         -P $(COVERAGE_PROFILES)
         -Dcoverage.includes=$(COVERAGE_INCLUDES)
-        $(CLIENT_PROFILE) $(MAVEN_RUN_OPTS) $(RUST_NATIVE_ARGS) $(TEST_COMMIT_MODE_OPT) $(TEST_BATCH_READ_MODE_OPT) $(TEST_QUERY_ENGINE_OPT)"
+        $(CLIENT_PROFILE) $(MAVEN_RUN_OPTS) $(RUST_NATIVE_ARGS) $(TEST_COMMIT_MODE_OPT)"
       jdkVersionOption: $(jdk)
     env:
       QDB_TEST_WINDOWS_SYMLINKS: "1"
@@ -559,14 +576,6 @@ steps:
             eq(variables['RUST_SOURCE_CODE_CHANGED'], 'true')
         )
       )
-  - ${{ if ne(parameters.testBatchReadMode, '') }}:
-      - template: verify-test-batch-read-mode.yml
-        parameters:
-          mode: ${{ parameters.testBatchReadMode }}
-  - ${{ if ne(parameters.testQueryEngine, '') }}:
-      - template: verify-test-query-engine.yml
-        parameters:
-          mode: ${{ parameters.testQueryEngine }}
 
   # On a cache miss Maven compiled the library; put it where the cache task saves it from when
   # the job ends. The task saves only after a job that succeeded. A failed copy must not fail
@@ -691,7 +700,7 @@ steps:
       llvm-profdata merge -sparse -o $(testset).profdata "$PROFRAW"
 
       IGNORE_RE='(.cargo/registry|rustc/.*\.rs)'
-      OBJECTS="--object core/target/rust-maven-plugin/qdbr/debug/libquestdbr.so"
+      OBJECTS="--object ${QDBR_COVERAGE_SO:-core/target/rust-maven-plugin/qdbr/debug/libquestdbr.so}"
 
       llvm-cov export \
         --format=lcov \

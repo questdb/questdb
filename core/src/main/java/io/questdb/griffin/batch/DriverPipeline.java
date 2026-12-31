@@ -363,10 +363,12 @@ public final class DriverPipeline extends StageChain {
         BatchView input;
         boolean isResumed = false;
         NativeRun resumedRun = null;
+        SlicedInput resumedSlice = null;
         if (resumableStages.notEmpty()) {
             stage = resumableStages.pop();
             input = pendingInputs.popLast();
             resumedRun = pendingRuns.popLast();
+            resumedSlice = pendingSlices.popLast();
             isResumed = true;
         } else if (drainingStage >= 0 || endingStage >= 0) {
             return advanceTailLoop(drainingStage >= 0, sink, stageOutputs, stageCount);
@@ -397,7 +399,7 @@ public final class DriverPipeline extends StageChain {
                 return Step.NO_OUTPUT;
             }
         }
-        return runAndDeliver(stage, input, sink, stageOutputs, stageCount, isResumed, resumedRun);
+        return runAndDeliver(stage, input, sink, stageOutputs, stageCount, isResumed, resumedRun, resumedSlice);
     }
 
     private Step advanceTailLoop(boolean isDrain, Consumer<BatchView> sink, ObjList<BatchView> stageOutputs, int stageCount) {
@@ -420,7 +422,7 @@ public final class DriverPipeline extends StageChain {
                 return Step.NO_OUTPUT;
             }
             if (output != null) {
-                return runAndDeliver(tailNextStage, output, sink, stageOutputs, stageCount, false, null);
+                return runAndDeliver(tailNextStage, output, sink, stageOutputs, stageCount, false, null, null);
             }
         }
     }
@@ -432,9 +434,10 @@ public final class DriverPipeline extends StageChain {
             ObjList<BatchView> stageOutputs,
             int stageCount,
             boolean isResumed,
-            @Nullable NativeRun resumedRun
+            @Nullable NativeRun resumedRun,
+            @Nullable SlicedInput resumedSlice
     ) {
-        final BatchView output = runOrDrain(stage, input, stageOutputs, stageCount, isResumed, resumedRun);
+        final BatchView output = runOrDrain(stage, input, stageOutputs, stageCount, isResumed, resumedRun, resumedSlice);
         if (output == DRAIN_STARTED) {
             return advanceTailLoop(true, sink, stageOutputs, stageCount);
         }

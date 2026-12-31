@@ -37,6 +37,7 @@ import io.questdb.cairo.arr.ArrayView;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.SqlExecutionRequirements;
 import io.questdb.griffin.SqlKeywords;
 import io.questdb.griffin.WindowLowering;
 import io.questdb.griffin.engine.functions.window.EmaDoubleWindowFunctionFactory;
@@ -44,9 +45,13 @@ import io.questdb.griffin.engine.functions.window.LttbFunctionFactory;
 import io.questdb.griffin.engine.functions.window.VwemaDoubleWindowFunctionFactory;
 import io.questdb.griffin.model.WindowExpression;
 import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
+import io.questdb.griffin.plan.logical.CursorExpression;
+import io.questdb.griffin.plan.logical.ExpressionVisitor;
 import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.SortDirection;
+import io.questdb.griffin.plan.logical.TreeWalk;
 import io.questdb.griffin.plan.logical.WindowPlan;
 import io.questdb.griffin.plan.logical.WindowSpec;
 import io.questdb.std.DoubleList;
@@ -61,6 +66,14 @@ import org.jetbrains.annotations.Nullable;
  * keys each family reads, and the frames its rows stream through.
  */
 public final class BatchWindowCompiler {
+    // constant-result classification codes for zero-allocation planning checks
+    private static final int CONST_DOUBLE_0 = 4;
+    private static final int CONST_DOUBLE_1 = 5;
+    private static final int CONST_LONG_0 = 2;
+    private static final int CONST_LONG_1 = 3;
+    private static final int CONST_NONE = 0;
+    private static final int CONST_NULL = 1;
+    private static final ExpressionVisitor HAS_CURSOR_EXPRESSION = expr -> expr instanceof CursorExpression ? TreeWalk.STOP : TreeWalk.CONTINUE;
     // the arguments a kernel reads of a row at most
     static final int ARGUMENTS = 2;
     private static final ObjList<BoundExpression> NO_PARTITION_KEYS = new ObjList<>(0);
@@ -102,11 +115,80 @@ public final class BatchWindowCompiler {
     }
 
     /**
-     * Whether {@code call}'s frame ends before it starts (e.g. {@code ROWS BETWEEN 1 PRECEDING AND 2 PRECEDING}),
-     * so every row sees an empty frame and evaluates to a constant without invoking a window kernel.
+     * Returns the constant result of {@code call} when every row evaluates to the same value without reading any
+     * argument or partition rows (empty frames, {@code nth_value(x, n)} with constant {@code n} exceeding a bounded
+     * ROWS frame's capacity, and unordered ranking functions without observed side effects or subqueries), or
+     * {@code null} when a window kernel must execute.
+     */
+    public static @Nullable ConstantExpression constantResult(FunctionExpression call, WindowSpec spec, int timestampType) {
+        final int kind = constantKind(call, spec, timestampType);
+        final int position = call.getPosition();
+        return switch (kind) {
+            case CONST_NULL -> new ConstantExpression().ofNullOfType(call.getDataType(), position);
+            case CONST_LONG_0 -> new ConstantExpression().ofLong(0L, position);
+            case CONST_LONG_1 -> new ConstantExpression().ofLong(1L, position);
+            case CONST_DOUBLE_0 -> new ConstantExpression().ofDouble(0.0, position);
+            case CONST_DOUBLE_1 -> new ConstantExpression().ofDouble(1.0, position);
+            default -> null;
+        };
+    }
+
+    /**
+     * Whether {@code call} evaluates to a constant in every row without invoking a window kernel.
+     */
+    public static boolean isConstantCall(FunctionExpression call, WindowSpec spec, int timestampType) {
+        return constantKind(call, spec, timestampType) != CONST_NONE;
+    }
+
+    /**
+     * Whether {@code call}'s frame is statically empty.
      */
     public static boolean isEmptyFrame(FunctionExpression call, WindowSpec spec, int timestampType) {
         return WindowFrame.of(call, spec, timestampType).isEmpty();
+    }
+
+    private static int constantKind(FunctionExpression call, WindowSpec spec, int timestampType) {
+        final WindowLowering.Family family = call.getOverload().getWindowLowering();
+        if (family == null || isObservedOrSubquery(call, spec)) {
+            return CONST_NONE;
+        }
+        final WindowFrame frame = WindowFrame.of(call, spec, timestampType);
+        if (frame.isEmpty()) {
+            return family == WindowLowering.Family.COUNT ? CONST_LONG_0 : CONST_NULL;
+        }
+        return switch (family) {
+            case NTH_VALUE -> {
+                if (call.getArgumentCount() >= 2 && call.argumentAt(1) instanceof ConstantExpression number && !number.isNull()) {
+                    final long rowNumber = number.getLong();
+                    if (rowNumber > 0 && frame.maxRowCount() < rowNumber) {
+                        yield CONST_NULL;
+                    }
+                }
+                yield CONST_NONE;
+            }
+            case CUME_DIST -> spec.getOrderByColumnIds().size() == 0 ? CONST_DOUBLE_1 : CONST_NONE;
+            case DENSE_RANK, RANK -> spec.getOrderByColumnIds().size() == 0 ? CONST_LONG_1 : CONST_NONE;
+            case PERCENT_RANK -> spec.getOrderByColumnIds().size() == 0 ? CONST_DOUBLE_0 : CONST_NONE;
+            default -> CONST_NONE;
+        };
+    }
+
+    private static boolean hasObservedOrSubquery(BoundExpression expr) {
+        return SqlExecutionRequirements.isObservedIncludingSubqueries(expr)
+                || !expr.walk(HAS_CURSOR_EXPRESSION);
+    }
+
+    private static boolean isObservedOrSubquery(FunctionExpression call, WindowSpec spec) {
+        if (hasObservedOrSubquery(call)) {
+            return true;
+        }
+        final ObjList<BoundExpression> partitionBy = spec.getPartitionBy();
+        for (int i = 0, n = partitionBy.size(); i < n; i++) {
+            if (hasObservedOrSubquery(partitionBy.getQuick(i))) {
+                return true;
+            }
+        }
+        return spec.getAnchor() != null && hasObservedOrSubquery(spec.getAnchor());
     }
 
     /**

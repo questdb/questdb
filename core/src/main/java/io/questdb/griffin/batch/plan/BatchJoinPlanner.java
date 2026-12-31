@@ -322,9 +322,11 @@ final class BatchJoinPlanner {
             // Lower the streaming sweep fallback under a hint-free ReadPathPolicy so it does not double-record
             // outcomes against the same PlanHints.ReadModeRule already tracked by the primary parallel scan.
             final ReadPathPolicy savedReadPaths = generator.readPaths;
-            generator.readPaths = savedReadPaths.withoutHints(
+            generator.readPaths = new ReadPathPolicy(
+                    generator.configuration,
                     state.context().isPageFrameRead(),
-                    state.context().isPartitionFormatChangeTolerated()
+                    state.context().isPartitionFormatChangeTolerated(),
+                    null
             );
             try {
                 final Subplan sweepMaster = generator.subplan(join.getOrderedInputs().getQuick(0).getInput());

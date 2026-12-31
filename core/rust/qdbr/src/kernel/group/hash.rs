@@ -1448,8 +1448,11 @@ impl GroupDriver {
             // Driver 0 already holds `cap` admitted state rows from Phase 1; append the single
             // unused dummy sink row at index `cap` now that `STATE_FROZEN` is committed.
             add_empty(groups.states_mut(), spec, 1)?;
+        } else if have != need {
+            return Err(KernelError::invalid(format!(
+                "unexpected driver group state count {have} for frozen cap {cap} (need {need})"
+            )));
         }
-        debug_assert_eq!(groups.states().len(), need);
         Ok(())
     }
 

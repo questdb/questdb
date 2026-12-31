@@ -138,9 +138,9 @@ public class FusedHorizonAggregateTest extends AbstractCairoTest {
                         FROM t
                         HORIZON JOIN q ON (sym) RANGE FROM -2s TO 2s STEP 1s AS h
                         GROUP BY h.offset
-                        ORDER BY h.offset""".formatted(hint), "direct-offset", true);
+                        ORDER BY h.offset""".formatted(hint), "direct-offset");
 
-                // Mode A0 (direct-single): ungrouped deterministic aggregates (matches Legacy) + isOrdered (Morsels path, matches Batch unfused)
+                // Mode A0 (direct-single): ungrouped deterministic aggregates + isOrdered (Morsels path)
                 assertFusedParity(compiler, context, """
                         SELECT %scount() c_all,
                                sum(q.bid) s_bid,
@@ -150,13 +150,13 @@ public class FusedHorizonAggregateTest extends AbstractCairoTest {
                                sum(q.qdec) s_dec,
                                count() FILTER (WHERE h.offset >= 0) c_nonneg
                         FROM t
-                        HORIZON JOIN q ON (sym) LIST (0s, 1s, 5s) AS h""".formatted(hint), "direct-single", true);
+                        HORIZON JOIN q ON (sym) LIST (0s, 1s, 5s) AS h""".formatted(hint), "direct-single");
                 assertFusedParity(compiler, context, """
                         SELECT %scount() c_all,
                                isOrdered(t.ts) ord_ts,
                                sum(q.bid) s_bid
                         FROM t
-                        HORIZON JOIN q ON (sym) LIST (0s, 1s, 5s) AS h""".formatted(hint), "direct-single", false);
+                        HORIZON JOIN q ON (sym) LIST (0s, 1s, 5s) AS h""".formatted(hint), "direct-single");
 
                 // Hash-keyed GROUP BY (t.sym, h.offset) falls back to ordinary HORIZON JOIN + Hash Group By
                 assertFallbackParity(compiler, context, """
@@ -172,7 +172,7 @@ public class FusedHorizonAggregateTest extends AbstractCairoTest {
                         FROM t
                         HORIZON JOIN q ON (sym) LIST (-1s, 0s, 2s) AS h
                         GROUP BY t.sym, h.offset
-                        ORDER BY t.sym, h.offset""".formatted(hint), true);
+                        ORDER BY t.sym, h.offset""".formatted(hint));
             }
 
             // Verify string_agg max buffer length error propagates cleanly in fused Mode A1.
@@ -221,12 +221,14 @@ public class FusedHorizonAggregateTest extends AbstractCairoTest {
 
             for (String hint : new String[]{"/*+ parallel(1) */ ", "/*+ parallel(4) */ "}) {
                 // K = 1 (single offset)
-                assertFusedParity(compiler, context, """
+                final String k1Out = assertFusedParity(compiler, context, """
                         SELECT %sh.offset, count() c, avg(q.bid) a, sum(q.ask - q.bid) spread
                         FROM trades t
                         HORIZON JOIN quotes q ON (sym) LIST (0s) AS h
                         GROUP BY h.offset
-                        ORDER BY h.offset""".formatted(hint), "direct-offset", true);
+                        ORDER BY h.offset""".formatted(hint), "direct-offset");
+                TestUtils.assertContains(k1Out, "0\t1200\t");
+                TestUtils.assertContains(k1Out, "\t1200.0\n");
 
                 // K = 5 with ORDER BY DESC, positive LIMIT, and negative LIMIT
                 assertFusedParity(compiler, context, """
@@ -235,7 +237,7 @@ public class FusedHorizonAggregateTest extends AbstractCairoTest {
                         HORIZON JOIN quotes q ON (sym) LIST (-5s, -1s, 0s, 1s, 5s) AS h
                         GROUP BY h.offset
                         ORDER BY h.offset DESC
-                        LIMIT 3""".formatted(hint), "direct-offset", true);
+                        LIMIT 3""".formatted(hint), "direct-offset");
 
                 assertFusedParity(compiler, context, """
                         SELECT %sh.offset, count() c, round(avg(q.bid - t.price), 6) markout
@@ -243,7 +245,7 @@ public class FusedHorizonAggregateTest extends AbstractCairoTest {
                         HORIZON JOIN quotes q ON (sym) LIST (-5s, -1s, 0s, 1s, 5s) AS h
                         GROUP BY h.offset
                         ORDER BY h.offset ASC
-                        LIMIT -2""".formatted(hint), "direct-offset", true);
+                        LIMIT -2""".formatted(hint), "direct-offset");
 
                 // K = 61 (RANGE -30s..30s STEP 1s)
                 assertFusedParity(compiler, context, """
@@ -251,7 +253,7 @@ public class FusedHorizonAggregateTest extends AbstractCairoTest {
                         FROM trades t
                         HORIZON JOIN quotes q ON (sym) RANGE FROM -30s TO 30s STEP 1s AS h
                         GROUP BY h.offset
-                        ORDER BY h.offset""".formatted(hint), "direct-offset", true);
+                        ORDER BY h.offset""".formatted(hint), "direct-offset");
 
                 // Hash-keyed GROUP BY (q.venue, h.offset) and timestamp_floor(h.timestamp) fall back cleanly
                 assertFallbackParity(compiler, context, """
@@ -259,14 +261,14 @@ public class FusedHorizonAggregateTest extends AbstractCairoTest {
                         FROM trades t
                         HORIZON JOIN quotes q ON (sym) LIST (-2s, 0s, 2s) AS h
                         GROUP BY q.venue, h.offset
-                        ORDER BY q.venue, h.offset""".formatted(hint), true);
+                        ORDER BY q.venue, h.offset""".formatted(hint));
 
                 assertFallbackParity(compiler, context, """
                         SELECT %stimestamp_floor('10m', h.timestamp) bucket, count() c, avg(q.bid) a
                         FROM trades t
                         HORIZON JOIN quotes q ON (sym) LIST (0s, 5s) AS h
                         GROUP BY bucket
-                        ORDER BY bucket""".formatted(hint), true);
+                        ORDER BY bucket""".formatted(hint));
             }
 
             // Large K = 1000 offsets (tests DirectOffset multi-chunk parallel merge + cooperative Yield)
@@ -276,7 +278,7 @@ public class FusedHorizonAggregateTest extends AbstractCairoTest {
                     HORIZON JOIN quotes q ON (sym) RANGE FROM 0s TO 999s STEP 1s AS h
                     GROUP BY h.offset
                     ORDER BY h.offset
-                    LIMIT 25""".strip(), "direct-offset", true);
+                    LIMIT 25""".strip(), "direct-offset");
         });
     }
 
@@ -304,23 +306,24 @@ public class FusedHorizonAggregateTest extends AbstractCairoTest {
                     ) TIMESTAMP(ts) PARTITION BY DAY""", context);
 
             // Empty master: Mode A0 emits 1 row (count=0, sum=null); Mode A1 and hash-keyed fallback emit 0 rows.
-            assertFusedParity(compiler, context,
+            TestUtils.assertEquals("c\ts\n0\tnull\n", assertFusedParity(compiler, context,
                     "SELECT count() c, sum(r.bid) s FROM empty_m m HORIZON JOIN non_empty_r r ON (sym) LIST (0s, 1s) AS h",
-                    "direct-single", true);
-            assertFusedParity(compiler, context,
+                    "direct-single"));
+            TestUtils.assertEquals("offset\tc\ts\n", assertFusedParity(compiler, context,
                     "SELECT h.offset, count() c, sum(r.bid) s FROM empty_m m HORIZON JOIN non_empty_r r ON (sym) LIST (0s, 1s) AS h GROUP BY h.offset ORDER BY h.offset",
-                    "direct-offset", true);
-            assertFallbackParity(compiler, context,
-                    "SELECT m.sym, h.offset, count() c FROM empty_m m HORIZON JOIN non_empty_r r ON (sym) LIST (0s, 1s) AS h GROUP BY m.sym, h.offset ORDER BY m.sym, h.offset",
-                    true);
+                    "direct-offset"));
+            TestUtils.assertEquals("sym\toffset\tc\n", assertFallbackParity(compiler, context,
+                    "SELECT m.sym, h.offset, count() c FROM empty_m m HORIZON JOIN non_empty_r r ON (sym) LIST (0s, 1s) AS h GROUP BY m.sym, h.offset ORDER BY m.sym, h.offset"));
 
             // Empty right + NULL keys
-            assertFusedParity(compiler, context,
-                    "SELECT h.offset, count() c, count(r.bid) cb, sum(r.bid) s FROM non_empty_m m HORIZON JOIN empty_r r ON (sym) LIST (-1s, 0s, 1s) AS h GROUP BY h.offset ORDER BY h.offset",
-                    "direct-offset", true);
+            TestUtils.assertEquals(
+                    "offset\tc\tcb\ts\n-1000000\t200\t0\tnull\n0\t200\t0\tnull\n1000000\t200\t0\tnull\n",
+                    assertFusedParity(compiler, context,
+                            "SELECT h.offset, count() c, count(r.bid) cb, sum(r.bid) s FROM non_empty_m m HORIZON JOIN empty_r r ON (sym) LIST (-1s, 0s, 1s) AS h GROUP BY h.offset ORDER BY h.offset",
+                            "direct-offset")
+            );
             assertFallbackParity(compiler, context,
-                    "SELECT m.sym, h.offset, count() c, sum(r.bid) s FROM non_empty_m m HORIZON JOIN non_empty_r r ON (sym) LIST (0s, 2s) AS h GROUP BY m.sym, h.offset ORDER BY m.sym, h.offset",
-                    true);
+                    "SELECT m.sym, h.offset, count() c, sum(r.bid) s FROM non_empty_m m HORIZON JOIN non_empty_r r ON (sym) LIST (0s, 2s) AS h GROUP BY m.sym, h.offset ORDER BY m.sym, h.offset");
 
             // 2. Cross-resolution TIMESTAMP (micro) x TIMESTAMP_NS (nano)
             engine.execute("""
@@ -335,15 +338,15 @@ public class FusedHorizonAggregateTest extends AbstractCairoTest {
                     FROM non_empty_m m
                     HORIZON JOIN r_ns r ON (sym) LIST (-1s, 0s, 1s) AS h
                     GROUP BY h.offset
-                    ORDER BY h.offset""", "direct-offset", true);
+                    ORDER BY h.offset""", "direct-offset");
             assertFusedParity(compiler, context, """
                     SELECT h.offset, count() c, avg(m.v) a
                     FROM r_ns r
                     HORIZON JOIN non_empty_m m ON (sym) LIST (-1s, 0s, 1s) AS h
                     GROUP BY h.offset
-                    ORDER BY h.offset""", "direct-offset", true);
+                    ORDER BY h.offset""", "direct-offset");
 
-            // 3. Filtered-slave (FrameReader EVALUATE path, matches Legacy) + Multi-slave with Collected subquery (Batch fused vs unfused)
+            // 3. Filtered-slave (FrameReader EVALUATE path) + Multi-slave with Collected subquery
             engine.execute("""
                     CREATE TABLE r2 AS (
                         SELECT ('s' || (x % 3))::SYMBOL sym,
@@ -357,7 +360,7 @@ public class FusedHorizonAggregateTest extends AbstractCairoTest {
                     HORIZON JOIN (non_empty_r WHERE bid > 100.0) r ON (sym)
                     LIST (-2s, 0s, 2s) AS h
                     GROUP BY h.offset
-                    ORDER BY h.offset""", "direct-offset", true);
+                    ORDER BY h.offset""", "direct-offset");
             assertFusedParity(compiler, context, """
                     SELECT h.offset, count() c, avg(r.bid) b, avg(r2.ask) a
                     FROM non_empty_m m
@@ -365,7 +368,7 @@ public class FusedHorizonAggregateTest extends AbstractCairoTest {
                     HORIZON JOIN (SELECT sym, ask + 1.0 ask, ts FROM r2 WHERE ask % 2 = 0) r2 ON (sym)
                     LIST (-2s, 0s, 2s) AS h
                     GROUP BY h.offset
-                    ORDER BY h.offset""", "direct-offset", false);
+                    ORDER BY h.offset""", "direct-offset");
         });
 
         // 4. WAL + O3 + Parquet partitions on a dedicated dbRoot (avoids tables.d.lock clash with AbstractCairoTest.engine)
@@ -398,7 +401,7 @@ public class FusedHorizonAggregateTest extends AbstractCairoTest {
                         FROM wm m
                         HORIZON JOIN wr r ON (sym) RANGE FROM -10s TO 10s STEP 5s AS h
                         GROUP BY h.offset
-                        ORDER BY h.offset""", "direct-offset", true);
+                        ORDER BY h.offset""", "direct-offset");
             }, walConfig, LOG);
         });
     }
@@ -422,8 +425,21 @@ public class FusedHorizonAggregateTest extends AbstractCairoTest {
                         FROM long_sequence(200)
                     ) TIMESTAMP(ts) PARTITION BY DAY""", context);
 
-            // 1. GROUPING SETS above HORIZON JOIN -> must NOT fuse, must match Legacy
-            assertFallbackParity(compiler, context, """
+            // 1. GROUPING SETS above HORIZON JOIN -> must NOT fuse
+            // Same sym appears every 3s in both t and q, so both 0s and 1s match q_x = t_x (bid = 10 + x).
+            // s0: x=3,6,...,198 (66 rows, sum=7293); s1: x=1,4,...,199 (67 rows, sum=7370); s2: x=2,5,...,200 (67 rows, sum=7437).
+            TestUtils.assertEquals("""
+                    sym\toff\tc\ts
+                    \tnull\t400\t44200.0
+                    \t0\t200\t22100.0
+                    \t1000000\t200\t22100.0
+                    s0\t0\t66\t7293.0
+                    s0\t1000000\t66\t7293.0
+                    s1\t0\t67\t7370.0
+                    s1\t1000000\t67\t7370.0
+                    s2\t0\t67\t7437.0
+                    s2\t1000000\t67\t7437.0
+                    """, assertFallbackParity(compiler, context, """
                     SELECT sym, off, count() c, sum(bid) s
                     FROM (
                         SELECT t.sym sym, h.offset off, q.bid bid
@@ -431,21 +447,24 @@ public class FusedHorizonAggregateTest extends AbstractCairoTest {
                         HORIZON JOIN q ON (sym) LIST (0s, 1s) AS h
                     )
                     GROUP BY GROUPING SETS ((sym, off), (off), ())
-                    ORDER BY sym, off""", true);
+                    ORDER BY sym, off"""));
 
             // 2. IS_ORDERED with grouping key (hasMergesInOrder with keys) -> must NOT fuse
-            assertFallbackParity(compiler, context, """
-                    SELECT off, isOrdered(ts) ord, count() c
-                    FROM (
-                        SELECT t.ts ts, h.offset off
-                        FROM t
-                        HORIZON JOIN q ON (sym) LIST (0s, 1s) AS h
-                    )
-                    GROUP BY off
-                    ORDER BY off""", true);
+            TestUtils.assertEquals(
+                    "off\tord\tc\n0\ttrue\t200\n1000000\ttrue\t200\n",
+                    assertFallbackParity(compiler, context, """
+                            SELECT off, isOrdered(ts) ord, count() c
+                            FROM (
+                                SELECT t.ts ts, h.offset off
+                                FROM t
+                                HORIZON JOIN q ON (sym) LIST (0s, 1s) AS h
+                            )
+                            GROUP BY off
+                            ORDER BY off""")
+            );
 
             // 3. HAVERSINE_DIST_DEG with grouping key (hasMergesInOrder with keys) -> must NOT fuse
-            assertFallbackParity(compiler, context, """
+            final String haversineOut = assertFallbackParity(compiler, context, """
                     SELECT off, haversine_dist_deg(lat, lon, ts) d
                     FROM (
                         SELECT t.lat lat, t.lon lon, t.ts ts, h.offset off
@@ -453,7 +472,10 @@ public class FusedHorizonAggregateTest extends AbstractCairoTest {
                         HORIZON JOIN q ON (sym) LIST (0s, 1s) AS h
                     )
                     GROUP BY off
-                    ORDER BY off""", true);
+                    ORDER BY off""");
+            final String haversineDirect = batchRows(compiler, context, "SELECT haversine_dist_deg(lat, lon, ts) d FROM t");
+            final String expectedDist = haversineDirect.split("\n")[1];
+            TestUtils.assertEquals("off\td\n0\t" + expectedDist + "\n1000000\t" + expectedDist + "\n", haversineOut);
 
             // 4. Volatile rnd_double() in post-horizon filter -> must NOT fuse
             final String volatileSql = """
@@ -468,7 +490,7 @@ public class FusedHorizonAggregateTest extends AbstractCairoTest {
                     ORDER BY off""";
             final String plan = explainBatch(compiler, context, volatileSql);
             Assert.assertFalse("volatile post-horizon filter must not fuse:\n" + plan, plan.contains("FusedHorizonAggregate"));
-            assertFallbackParity(compiler, context, volatileSql, true);
+            TestUtils.assertEquals("off\tc\n0\t200\n1000000\t200\n", assertFallbackParity(compiler, context, volatileSql));
         });
     }
 
@@ -511,10 +533,16 @@ public class FusedHorizonAggregateTest extends AbstractCairoTest {
                     SELECT agg.off, agg.c, agg.a, l.lbl
                     FROM agg
                     JOIN labels l ON agg.off = l.off_us
-                    ORDER BY agg.off""", "direct-offset", true);
+                    ORDER BY agg.off""", "direct-offset");
 
             // Subquery + UNION ALL above fused horizon aggregate
-            assertFusedParity(compiler, context, """
+            TestUtils.assertEquals("""
+                    offset\tc
+                    0\t400
+                    1000000\t400
+                    2000000\t400
+                    3000000\t400
+                    """, assertFusedParity(compiler, context, """
                     SELECT offset, c FROM (
                         SELECT h.offset offset, count() c
                         FROM t
@@ -528,7 +556,7 @@ public class FusedHorizonAggregateTest extends AbstractCairoTest {
                         HORIZON JOIN q ON (sym) LIST (2s, 3s) AS h
                         GROUP BY h.offset
                     )
-                    ORDER BY offset""", "direct-offset", true);
+                    ORDER BY offset""", "direct-offset"));
 
             // EXPLAIN ANALYZE executes cleanly and reports FusedHorizonAggregate with exact row counts (no double-counting).
             context.setQueryEngine(QueryEngine.BATCH);
@@ -570,9 +598,15 @@ public class FusedHorizonAggregateTest extends AbstractCairoTest {
                     WHERE bid > $1
                     GROUP BY off
                     ORDER BY off""";
-            assertFusedParity(compiler, context, bindSql, "direct-offset", true);
+            TestUtils.assertEquals(
+                    "off\tc\ts\n0\t247\t17290.0\n1000000\t247\t17290.0\n2000000\t247\t17290.0\n",
+                    assertFusedParity(compiler, context, bindSql, "direct-offset")
+            );
             context.getBindVariableService().setDouble(0, 72.0);
-            assertFusedParity(compiler, context, bindSql, "direct-offset", true);
+            TestUtils.assertEquals(
+                    "off\tc\ts\n0\t91\t6916.0\n1000000\t91\t6916.0\n2000000\t91\t6916.0\n",
+                    assertFusedParity(compiler, context, bindSql, "direct-offset")
+            );
         });
     }
 
@@ -602,7 +636,10 @@ public class FusedHorizonAggregateTest extends AbstractCairoTest {
                     WHERE bid > 0.0
                     GROUP BY off
                     ORDER BY off""";
-            assertFusedParity(compiler, context, guardedSql, "direct-offset", true);
+            TestUtils.assertEquals(
+                    "off\ts\tc\n1000000\t7\t1\n",
+                    assertFusedParity(compiler, context, guardedSql, "direct-offset")
+            );
 
             // Without the guard filter, offset 0s hits CAST('x' AS LONG) and MUST raise a cast error!
             final String unguardedSql = """
@@ -652,11 +689,32 @@ public class FusedHorizonAggregateTest extends AbstractCairoTest {
     public void testTheTrackerPaysForNoGroupsThatStay() throws Exception {
         setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 100);
         setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MIN_ROWS, 10);
-        final String[] queries = {
-                "SELECT count() c, sum(q.bid) s FROM @ t HORIZON JOIN q ON (sym) LIST (0s, 2s) AS h",
-                "SELECT h.offset, count() c, sum(q.bid) s FROM @ t HORIZON JOIN q ON (sym) LIST (0s, 2s) AS h GROUP BY h.offset ORDER BY h.offset",
-                "SELECT t.sym, h.offset, count() c, sum(q.bid) s FROM @ t HORIZON JOIN q ON (sym) LIST (0s, 2s) AS h"
-                        + " GROUP BY t.sym, h.offset ORDER BY t.sym, h.offset",
+        final String[][] queryCases = {
+                {
+                        "SELECT count() c, sum(q.bid) s FROM @ t HORIZON JOIN q ON (sym) LIST (0s, 2s) AS h",
+                        "c\ts\n2000\t1001000.0\n"
+                },
+                {
+                        "SELECT h.offset, count() c, sum(q.bid) s FROM @ t HORIZON JOIN q ON (sym) LIST (0s, 2s) AS h GROUP BY h.offset ORDER BY h.offset",
+                        "offset\tc\ts\n0\t1000\t500500.0\n2000000\t1000\t500500.0\n"
+                },
+                {
+                        "SELECT t.sym, h.offset, count() c, sum(q.bid) s FROM @ t HORIZON JOIN q ON (sym) LIST (0s, 2s) AS h"
+                                + " GROUP BY t.sym, h.offset ORDER BY t.sym, h.offset",
+                        """
+                                sym\toffset\tc\ts
+                                s0\t0\t200\t100500.0
+                                s0\t2000000\t200\t100500.0
+                                s1\t0\t200\t99700.0
+                                s1\t2000000\t200\t99700.0
+                                s2\t0\t200\t99900.0
+                                s2\t2000000\t200\t99900.0
+                                s3\t0\t200\t100100.0
+                                s3\t2000000\t200\t100100.0
+                                s4\t0\t200\t100300.0
+                                s4\t2000000\t200\t100300.0
+                                """
+                },
         };
         final DriverMeeting meeting = new DriverMeeting();
         TestLatchedCounterFunctionFactory.reset(meeting);
@@ -675,12 +733,14 @@ public class FusedHorizonAggregateTest extends AbstractCairoTest {
                 final List<Long> charged = new CopyOnWriteArrayList<>();
                 engine.getBatchTestHooks().setSmallDataShared(true);
                 try {
-                    for (String sql : queries) {
-                        final String expected = rows(compiler, context, QueryEngine.LEGACY, sql.replace("@", "t"));
+                    for (String[] tc : queryCases) {
+                        final String sql = tc[0];
+                        final String expected = tc[1];
                         final String shared = sql.replace("@", "(t WHERE test_latched_counter())");
                         if (!sql.contains("GROUP BY t.sym")) {
                             TestUtils.assertContains(explainBatch(compiler, context, shared), "FusedHorizonAggregate");
                         }
+                        context.setQueryEngine(QueryEngine.BATCH);
                         try (RecordCursorFactory factory = compiler.compile(shared, context).getRecordCursorFactory()) {
                             for (int i = 0; i < 3; i++) {
                                 meeting.begin();
@@ -726,13 +786,23 @@ public class FusedHorizonAggregateTest extends AbstractCairoTest {
             engine.execute("ALTER TABLE q CONVERT PARTITION TO PARQUET WHERE ts >= 0", context);
 
             // 1. Verify ZERO fiber launches on /*+ parallel(1) */ across Modes A0, A1, B!
-            final String[] singleThreadQueries = {
-                    "SELECT /*+ parallel(1) */ count() c, sum(q.bid) s FROM t HORIZON JOIN q ON (sym) LIST (0s, 1s, 5s) AS h",
-                    "SELECT /*+ parallel(1) */ h.offset, count() c, avg(q.bid) a FROM t HORIZON JOIN q ON (sym) RANGE FROM -5s TO 5s STEP 1s AS h GROUP BY h.offset ORDER BY h.offset",
-                    "SELECT /*+ parallel(1) */ t.sym, h.offset, count() c, sum(q.bid) s FROM t HORIZON JOIN q ON (sym) LIST (0s, 2s) AS h GROUP BY t.sym, h.offset ORDER BY t.sym, h.offset"
+            final String[][] singleThreadCases = {
+                    {
+                            "SELECT /*+ parallel(1) */ count() c, sum(q.bid) s FROM t HORIZON JOIN q ON (sym) LIST (0s, 1s, 5s) AS h",
+                            expectedZeroFiberSingle()
+                    },
+                    {
+                            "SELECT /*+ parallel(1) */ h.offset, count() c, avg(q.bid) a FROM t HORIZON JOIN q ON (sym) RANGE FROM -5s TO 5s STEP 1s AS h GROUP BY h.offset ORDER BY h.offset",
+                            expectedZeroFiberRangeAvg(-5, 5)
+                    },
+                    {
+                            "SELECT /*+ parallel(1) */ t.sym, h.offset, count() c, sum(q.bid) s FROM t HORIZON JOIN q ON (sym) LIST (0s, 2s) AS h GROUP BY t.sym, h.offset ORDER BY t.sym, h.offset",
+                            expectedZeroFiberBySym()
+                    }
             };
-            for (String sql : singleThreadQueries) {
-                final String expected = rows(compiler, context, QueryEngine.LEGACY, sql.replace("/*+ parallel(1) */ ", ""));
+            for (String[] tc : singleThreadCases) {
+                final String sql = tc[0];
+                final String expected = tc[1];
                 context.setQueryEngine(QueryEngine.BATCH);
                 try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
                     final long before = runtime.getLaunchCount(LaunchResult.LAUNCHED);
@@ -761,7 +831,7 @@ public class FusedHorizonAggregateTest extends AbstractCairoTest {
                     GROUP BY h.offset
                     ORDER BY h.offset""";
             assertBatchMemoryLimit(engine, context, oomSql, 16 * 1024L);
-            final String expectedOom = rows(compiler, context, QueryEngine.LEGACY, stripParallelHint(oomSql));
+            final String expectedOom = expectedZeroFiberRangeSum(-10, 10);
             try {
                 for (long limit : new long[]{64 * 1024L, 256 * 1024L, 1024 * 1024L}) {
                     setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, limit);
@@ -781,7 +851,7 @@ public class FusedHorizonAggregateTest extends AbstractCairoTest {
                 setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
             }
             // Verify clean subsequent execution after OOM breaches!
-            assertFusedParity(compiler, context, oomSql, "direct-offset", true);
+            TestUtils.assertEquals(expectedOom, assertFusedParity(compiler, context, oomSql, "direct-offset"));
 
             // 3. Cooperative Yield + CircuitBreaker cancellation during large K=1000 expansion!
             final AtomicInteger checks = new AtomicInteger();
@@ -845,19 +915,19 @@ public class FusedHorizonAggregateTest extends AbstractCairoTest {
                 assertFusedParity(compiler, context, """
                         SELECT %scount() c, sum(q.bid) s, first(q.bid) f, last(q.bid) l
                         FROM t_long t
-                        HORIZON JOIN q_long q ON (sym) LIST (0s, 2s) AS h""".formatted(hint), "direct-single", true);
+                        HORIZON JOIN q_long q ON (sym) LIST (0s, 2s) AS h""".formatted(hint), "direct-single");
                 assertFusedParity(compiler, context, """
                         SELECT %sh.offset, count() c, sum(q.bid) s, first(q.bid) f, last(q.bid) l
                         FROM t_long t
                         HORIZON JOIN q_long q ON (sym) LIST (-2s, 0s, 2s) AS h
                         GROUP BY h.offset
-                        ORDER BY h.offset""".formatted(hint), "direct-offset", true);
+                        ORDER BY h.offset""".formatted(hint), "direct-offset");
                 assertFallbackParity(compiler, context, """
                         SELECT %st.sym, h.offset, count() c, sum(q.bid) s
                         FROM t_long t
                         HORIZON JOIN q_long q ON (sym) LIST (0s, 2s) AS h
                         GROUP BY t.sym, h.offset
-                        ORDER BY t.sym, h.offset""".formatted(hint), true);
+                        ORDER BY t.sym, h.offset""".formatted(hint));
             }
 
             // 2. Parallel DirectOffset MergeChunks path (K = 300 >= DIRECT_MERGE_CHUNK = 256 on parallel(4))
@@ -872,7 +942,7 @@ public class FusedHorizonAggregateTest extends AbstractCairoTest {
                     FROM t_mc t
                     HORIZON JOIN q_long q ON (sym) RANGE FROM 0s TO 299s STEP 1s AS h
                     GROUP BY h.offset
-                    ORDER BY h.offset""", "direct-offset", true);
+                    ORDER BY h.offset""", "direct-offset");
 
             // 3. Multi-chunk DirectOffset (K = 2,100 > 2,048 BATCH_ROWS -> grid.offset > 0), unfiltered and with post-horizon WHERE
             engine.execute("""
@@ -888,7 +958,7 @@ public class FusedHorizonAggregateTest extends AbstractCairoTest {
                         HORIZON JOIN q_long q ON (sym) RANGE FROM 0s TO 2099s STEP 1s AS h
                         GROUP BY h.offset
                         ORDER BY h.offset
-                        LIMIT 20""".formatted(hint), "direct-offset", true);
+                        LIMIT 20""".formatted(hint), "direct-offset");
                 assertFusedParity(compiler, context, """
                         SELECT %soff, count() c, sum(bid) s
                         FROM (
@@ -899,30 +969,41 @@ public class FusedHorizonAggregateTest extends AbstractCairoTest {
                         WHERE bid > 120.0
                         GROUP BY off
                         ORDER BY off
-                        LIMIT 20""".formatted(hint), "direct-offset", true);
+                        LIMIT 20""".formatted(hint), "direct-offset");
             }
 
             // 4. Zero-aggregate GROUP BY (state_size == 0) across DirectOffset, hash-keyed fallback, and DirectSingle (pruned aggregate)
             for (String hint : new String[]{"/*+ parallel(1) */ ", "/*+ parallel(4) */ "}) {
-                assertFusedParity(compiler, context, """
+                TestUtils.assertEquals("offset\n-2000000\n0\n3000000\n", assertFusedParity(compiler, context, """
                         SELECT %sh.offset
                         FROM t_small t
                         HORIZON JOIN q_long q ON (sym) LIST (-2s, 0s, 3s) AS h
                         GROUP BY h.offset
-                        ORDER BY h.offset""".formatted(hint), "direct-offset", true);
-                assertFallbackParity(compiler, context, """
+                        ORDER BY h.offset""".formatted(hint), "direct-offset"));
+                TestUtils.assertEquals("""
+                        sym\toffset
+                        s0\t-2000000
+                        s0\t0
+                        s0\t3000000
+                        s1\t-2000000
+                        s1\t0
+                        s1\t3000000
+                        s2\t-2000000
+                        s2\t0
+                        s2\t3000000
+                        """, assertFallbackParity(compiler, context, """
                         SELECT %st.sym, h.offset
                         FROM t_small t
                         HORIZON JOIN q_long q ON (sym) LIST (-2s, 0s, 3s) AS h
                         GROUP BY t.sym, h.offset
-                        ORDER BY t.sym, h.offset""".formatted(hint), true);
-                assertFusedParity(compiler, context, """
+                        ORDER BY t.sym, h.offset""".formatted(hint)));
+                TestUtils.assertEquals("c\n1\n", assertFusedParity(compiler, context, """
                         SELECT %s1 AS c
                         FROM (
                             SELECT count() cnt
                             FROM t_small t
                             HORIZON JOIN q_long q ON (sym) LIST (0s, 1s) AS h
-                        )""".formatted(hint), "direct-single", true);
+                        )""".formatted(hint), "direct-single"));
             }
         });
     }
@@ -965,7 +1046,7 @@ public class FusedHorizonAggregateTest extends AbstractCairoTest {
                         HORIZON JOIN q ON (sym) LIST (0s, 2s) AS h
                     )
                     GROUP BY sym_c, off
-                    ORDER BY sym_c, off""", true);
+                    ORDER BY sym_c, off""");
             assertFusedParity(compiler, context, """
                     SELECT /*+ parallel(4) */ off,
                            first(sym_c) f_s,
@@ -978,14 +1059,15 @@ public class FusedHorizonAggregateTest extends AbstractCairoTest {
                         HORIZON JOIN q ON (sym) LIST (0s, 1s, 2s) AS h
                     )
                     GROUP BY off
-                    ORDER BY off""", "direct-offset", true);
+                    ORDER BY off""", "direct-offset");
 
             // 2. Unopened-frame / all-NULL slave SYMBOL column (empty slave & early master preceding first slave row)
             for (String hint : new String[]{"/*+ parallel(1) */ ", "/*+ parallel(4) */ "}) {
-                for (String[] pair : new String[][]{{"t", "empty_q"}, {"early_t", "q"}}) {
+                for (String[] pair : new String[][]{{"t", "empty_q", "800"}, {"early_t", "q", "200"}}) {
                     final String m = pair[0];
                     final String r = pair[1];
-                    assertFusedParity(compiler, context, """
+                    final String expectedTotal = pair[2];
+                    TestUtils.assertEquals("off\tc\n", assertFusedParity(compiler, context, """
                             SELECT %soff, count() c
                             FROM (
                                 SELECT h.offset off, r.venue venue
@@ -994,14 +1076,14 @@ public class FusedHorizonAggregateTest extends AbstractCairoTest {
                             )
                             WHERE venue = 'v0'
                             GROUP BY off
-                            ORDER BY off""".formatted(hint, m, r), "direct-offset", true);
-                    assertFallbackParity(compiler, context, """
+                            ORDER BY off""".formatted(hint, m, r), "direct-offset"));
+                    TestUtils.assertEquals("venue\tc\n\t" + expectedTotal + "\n", assertFallbackParity(compiler, context, """
                             SELECT %sr.venue, count() c
                             FROM %s m
                             HORIZON JOIN %s r ON (sym) LIST (0s, 1s) AS h
                             GROUP BY r.venue
-                            ORDER BY r.venue""".formatted(hint, m, r), true);
-                    assertFusedParity(compiler, context, """
+                            ORDER BY r.venue""".formatted(hint, m, r)));
+                    TestUtils.assertEquals("offset\tcd_v\tsa_v\tm_v\n0\t0\t\t\n1000000\t0\t\t\n", assertFusedParity(compiler, context, """
                             SELECT %sh.offset,
                                    count(DISTINCT r.venue) cd_v,
                                    string_agg(r.venue, ',') sa_v,
@@ -1009,7 +1091,7 @@ public class FusedHorizonAggregateTest extends AbstractCairoTest {
                             FROM %s m
                             HORIZON JOIN %s r ON (sym) LIST (0s, 1s) AS h
                             GROUP BY h.offset
-                            ORDER BY h.offset""".formatted(hint, m, r), "direct-offset", true);
+                            ORDER BY h.offset""".formatted(hint, m, r), "direct-offset"));
                 }
             }
 
@@ -1024,7 +1106,7 @@ public class FusedHorizonAggregateTest extends AbstractCairoTest {
                     WHERE bid > 105.0
                     GROUP BY off
                     ORDER BY off""";
-            final String expectedPending = rows(compiler, context, QueryEngine.LEGACY, stripParallelHint(pendingSql));
+            final String expectedPending = "off\tc\ts\n0\t317\t37200.0\n1000000\t317\t37200.0\n2000000\t317\t37200.0\n";
             for (String sqlVariant : new String[]{pendingSql, pendingSql.replace("parallel(4)", "parallel(1)")}) {
                 final AtomicInteger fired = new AtomicInteger();
                 engine.getBatchTestHooks().setPendingInjection((pipeline, sink, stage) -> {
@@ -1049,11 +1131,11 @@ public class FusedHorizonAggregateTest extends AbstractCairoTest {
                 });
                 try {
                     context.setQueryEngine(QueryEngine.BATCH);
-                    final String actual = rows(compiler, context, QueryEngine.BATCH, sqlVariant);
+                    final String actual = batchRows(compiler, context, sqlVariant);
                     TestUtils.assertEquals("pending resume rows: " + sqlVariant, expectedPending, actual);
                     Assert.assertTrue("expected pending injection to fire on " + sqlVariant, fired.get() > 0);
                     fired.set(0);
-                    final String analyzeOut = rows(compiler, context, QueryEngine.BATCH, "EXPLAIN ANALYZE " + sqlVariant);
+                    final String analyzeOut = batchRows(compiler, context, "EXPLAIN ANALYZE " + sqlVariant);
                     TestUtils.assertContains(analyzeOut, "expanded rows: 1200");
                 } finally {
                     engine.getBatchTestHooks().setPendingInjection(null);
@@ -1075,7 +1157,7 @@ public class FusedHorizonAggregateTest extends AbstractCairoTest {
                     GROUP BY h.offset
                     ORDER BY h.offset
                     LIMIT 25""";
-            final String expectedYieldPending = rows(compiler, context, QueryEngine.LEGACY, stripParallelHint(yieldPendingSql));
+            final String expectedYieldPending = expectedYieldPendingRows();
             for (String sqlVariant : new String[]{yieldPendingSql, yieldPendingSql.replace("parallel(4)", "parallel(1)")}) {
                 final AtomicInteger fired = new AtomicInteger();
                 engine.getBatchTestHooks().setPendingInjection((pipeline, sink, stage) -> {
@@ -1100,11 +1182,11 @@ public class FusedHorizonAggregateTest extends AbstractCairoTest {
                 });
                 try {
                     context.setQueryEngine(QueryEngine.BATCH);
-                    final String actual = rows(compiler, context, QueryEngine.BATCH, sqlVariant);
+                    final String actual = batchRows(compiler, context, sqlVariant);
                     TestUtils.assertEquals("yielding pending resume rows: " + sqlVariant, expectedYieldPending, actual);
                     Assert.assertTrue("expected stage 0 pending on initial + HAVE_MORE_OUTPUT re-entry for " + sqlVariant + ", fired=" + fired.get(), fired.get() >= 2);
                     fired.set(0);
-                    final String analyzeOut = rows(compiler, context, QueryEngine.BATCH, "EXPLAIN ANALYZE " + sqlVariant);
+                    final String analyzeOut = batchRows(compiler, context, "EXPLAIN ANALYZE " + sqlVariant);
                     TestUtils.assertContains(analyzeOut, "expanded rows: 140928");
                 } finally {
                     engine.getBatchTestHooks().setPendingInjection(null);
@@ -1122,16 +1204,19 @@ public class FusedHorizonAggregateTest extends AbstractCairoTest {
                         FROM long_sequence(400)
                     ) TIMESTAMP(ts) PARTITION BY HOUR""", context);
             // Guarded by post-horizon WHERE ok = 1 on parallel(4) -> succeeds!
-            assertFusedParity(compiler, context, """
-                    SELECT /*+ parallel(4) */ off, sum(tag::INT) s, count() c
-                    FROM (
-                        SELECT h.offset off, q.tag tag, q.ok ok
-                        FROM t
-                        HORIZON JOIN q_err q ON (sym) LIST (0s, 1s) AS h
-                    )
-                    WHERE ok = 1
-                    GROUP BY off
-                    ORDER BY off""", "direct-offset", true);
+            TestUtils.assertEquals(
+                    "off\ts\tc\n0\t2793\t399\n1000000\t2793\t399\n",
+                    assertFusedParity(compiler, context, """
+                            SELECT /*+ parallel(4) */ off, sum(tag::INT) s, count() c
+                            FROM (
+                                SELECT h.offset off, q.tag tag, q.ok ok
+                                FROM t
+                                HORIZON JOIN q_err q ON (sym) LIST (0s, 1s) AS h
+                            )
+                            WHERE ok = 1
+                            GROUP BY off
+                            ORDER BY off""", "direct-offset")
+            );
             // Unguarded CHAR->INT cast on parallel(4) (DirectOffset & fallback HashGroupBy) -> throws ImplicitCastException cleanly, 0 leaks!
             context.setQueryEngine(QueryEngine.BATCH);
             for (String errSql : new String[]{
@@ -1205,17 +1290,23 @@ public class FusedHorizonAggregateTest extends AbstractCairoTest {
         });
     }
 
-    private static void assertFallbackParity(SqlCompiler compiler, SqlExecutionContext context, String sql, boolean checkLegacy) throws SqlException {
+    private static String assertFallbackParity(SqlCompiler compiler, SqlExecutionContext context, String sql) throws SqlException {
         final String plan = explainBatch(compiler, context, sql);
         Assert.assertFalse("expected fallback to unfused for:\n" + sql + "\nplan:\n" + plan, plan.contains("FusedHorizonAggregate"));
-        final String batchOut = rows(compiler, context, QueryEngine.BATCH, sql);
-        if (checkLegacy) {
-            final String legacyOut = rows(compiler, context, QueryEngine.LEGACY, stripParallelHint(sql));
-            TestUtils.assertEquals("fallback batch vs legacy: " + sql, legacyOut, batchOut);
+        final String batchOut;
+        context.setQueryEngine(QueryEngine.BATCH);
+        try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
+            batchOut = rows(factory, context);
+            TestUtils.assertEquals("fallback second pass: " + sql, batchOut, rows(factory, context));
         }
+        if (sql.contains("/*+ parallel(4) */")) {
+            final String serialOut = batchRows(compiler, context, sql.replace("/*+ parallel(4) */", "/*+ parallel(1) */"));
+            TestUtils.assertEquals("fallback parallel(4) vs parallel(1): " + sql, serialOut, batchOut);
+        }
+        return batchOut;
     }
 
-    private static void assertFusedParity(SqlCompiler compiler, SqlExecutionContext context, String sql, String expectedMode, boolean checkLegacy) throws SqlException {
+    private static String assertFusedParity(SqlCompiler compiler, SqlExecutionContext context, String sql, String expectedMode) throws SqlException {
         BatchPlannerTestHooks.setHorizonAggFusionDisabled(false);
         final String fusedPlan = explainBatch(compiler, context, sql);
         TestUtils.assertContains("expected FusedHorizonAggregate in EXPLAIN for:\n" + sql + "\nplan:\n" + fusedPlan,
@@ -1237,16 +1328,12 @@ public class FusedHorizonAggregateTest extends AbstractCairoTest {
         try {
             final String unfusedPlan = explainBatch(compiler, context, sql);
             Assert.assertFalse("fusion toggle failed to disable fusion:\n" + unfusedPlan, unfusedPlan.contains("FusedHorizonAggregate"));
-            unfusedOut = rows(compiler, context, QueryEngine.BATCH, sql);
+            unfusedOut = batchRows(compiler, context, sql);
         } finally {
             BatchPlannerTestHooks.setHorizonAggFusionDisabled(false);
         }
         TestUtils.assertEquals("fused vs unfused batch: " + sql, unfusedOut, fusedOut);
-
-        if (checkLegacy) {
-            final String legacyOut = rows(compiler, context, QueryEngine.LEGACY, stripParallelHint(sql));
-            TestUtils.assertEquals("fused vs legacy: " + sql, legacyOut, fusedOut);
-        }
+        return fusedOut;
     }
 
     private static void assertOnWorkers(int workers, WorkerTest test) throws Exception {
@@ -1256,8 +1343,103 @@ public class FusedHorizonAggregateTest extends AbstractCairoTest {
         });
     }
 
+    private static String batchRows(SqlCompiler compiler, SqlExecutionContext context, String sql) throws SqlException {
+        context.setQueryEngine(QueryEngine.BATCH);
+        try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
+            return rows(factory, context);
+        }
+    }
+
+    private static String expectedYieldPendingRows() {
+        final StringSink sink = new StringSink();
+        sink.put("offset\tc\ts\n");
+        for (int offSec = 0; offSec < 25; offSec++) {
+            double sum = 0.0;
+            for (int tx = 1; tx <= 128; tx++) {
+                final int hi = Math.min(450, tx + offSec);
+                final int qx = hi - Math.floorMod(hi - tx, 4);
+                sum += 100.0 + (qx % 30);
+            }
+            sink.put((long) offSec * 1_000_000L).put("\t128\t").put(sum).put('\n');
+        }
+        return sink.toString();
+    }
+
+    private static String expectedZeroFiberBySym() {
+        final StringSink sink = new StringSink();
+        sink.put("sym\toffset\tc\ts\n");
+        final int[] offsets = {0, 2};
+        for (int sym = 0; sym < 5; sym++) {
+            for (int offSec : offsets) {
+                int cnt = 0;
+                double sum = 0.0;
+                for (int tx = 1; tx <= 1_500; tx++) {
+                    if (tx % 5 != sym) {
+                        continue;
+                    }
+                    cnt++;
+                    final int qx = zeroFiberMatchedQuote(tx, offSec);
+                    if (qx >= 1) {
+                        sum += 100.0 + qx;
+                    }
+                }
+                sink.put('s').put(sym).put('\t').put((long) offSec * 1_000_000L).put('\t').put(cnt).put('\t').put(sum).put('\n');
+            }
+        }
+        return sink.toString();
+    }
+
+    private static String expectedZeroFiberRangeAvg(int fromSec, int toSec) {
+        final StringSink sink = new StringSink();
+        sink.put("offset\tc\ta\n");
+        for (int offSec = fromSec; offSec <= toSec; offSec++) {
+            int matched = 0;
+            double sum = 0.0;
+            for (int tx = 1; tx <= 1_500; tx++) {
+                final int qx = zeroFiberMatchedQuote(tx, offSec);
+                if (qx >= 1) {
+                    matched++;
+                    sum += 100.0 + qx;
+                }
+            }
+            sink.put((long) offSec * 1_000_000L).put("\t1500\t").put(sum / matched).put('\n');
+        }
+        return sink.toString();
+    }
+
+    private static String expectedZeroFiberRangeSum(int fromSec, int toSec) {
+        final StringSink sink = new StringSink();
+        sink.put("offset\tc\ts\n");
+        for (int offSec = fromSec; offSec <= toSec; offSec++) {
+            double sum = 0.0;
+            for (int tx = 1; tx <= 1_500; tx++) {
+                final int qx = zeroFiberMatchedQuote(tx, offSec);
+                if (qx >= 1) {
+                    sum += 100.0 + qx;
+                }
+            }
+            sink.put((long) offSec * 1_000_000L).put("\t1500\t").put(sum).put('\n');
+        }
+        return sink.toString();
+    }
+
+    private static String expectedZeroFiberSingle() {
+        double sum = 0.0;
+        for (int offSec : new int[]{0, 1, 5}) {
+            for (int tx = 1; tx <= 1_500; tx++) {
+                final int qx = zeroFiberMatchedQuote(tx, offSec);
+                if (qx >= 1) {
+                    sum += 100.0 + qx;
+                }
+            }
+        }
+        final StringSink sink = new StringSink();
+        sink.put("c\ts\n4500\t").put(sum).put('\n');
+        return sink.toString();
+    }
+
     private static String explainBatch(SqlCompiler compiler, SqlExecutionContext context, String sql) throws SqlException {
-        return rows(compiler, context, QueryEngine.BATCH, "EXPLAIN " + sql);
+        return batchRows(compiler, context, "EXPLAIN " + sql);
     }
 
     private static String rows(RecordCursorFactory factory, SqlExecutionContext context) throws SqlException {
@@ -1268,15 +1450,14 @@ public class FusedHorizonAggregateTest extends AbstractCairoTest {
         return sink.toString();
     }
 
-    private static String rows(SqlCompiler compiler, SqlExecutionContext context, QueryEngine engine, String sql) throws SqlException {
-        context.setQueryEngine(engine);
-        try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
-            return rows(factory, context);
+    private static int zeroFiberMatchedQuote(int tx, int offSec) {
+        final int target = 2 * tx + 2 * offSec;
+        if (target < 1) {
+            return -1;
         }
-    }
-
-    private static String stripParallelHint(String sql) {
-        return sql.replace("/*+ parallel(1) */ ", "").replace("/*+ parallel(4) */ ", "");
+        final int hi = Math.min(3_000, target);
+        final int qx = hi - Math.floorMod(hi - tx, 5);
+        return qx >= 1 ? qx : -1;
     }
 
     /**

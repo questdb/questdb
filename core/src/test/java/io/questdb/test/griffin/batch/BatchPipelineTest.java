@@ -29,6 +29,7 @@ import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.CursorPrinter;
 import io.questdb.cairo.ImplicitCastException;
+import io.questdb.cairo.MicrosTimestampDriver;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
@@ -37,8 +38,10 @@ import io.questdb.griffin.QueryPendingException;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.batch.BatchPipeline;
 import io.questdb.griffin.batch.kernel.NativeKernelTestHooks;
+import io.questdb.griffin.engine.LimitBounds;
 import io.questdb.griffin.engine.functions.test.TestLatchedCounterFunctionFactory;
 import io.questdb.mp.WorkerPoolMode;
 import io.questdb.mp.continuation.FiberWaitCoordinator;
@@ -54,18 +57,23 @@ import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Comparator;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
- * Stages above an aggregate or a join, which the drivers that produce its rows run in parallel. The LEGACY engine
- * computes the expected rows.
+ * Stages above an aggregate or a join, which the drivers that produce its rows run in parallel, verified against
+ * single-driver serial batch execution and independent plain-Java reference calculations.
  */
 public class BatchPipelineTest extends AbstractCairoTest {
     // each with the operations that run on the drivers besides the scan
@@ -120,8 +128,8 @@ public class BatchPipelineTest extends AbstractCairoTest {
                     "Hash Join", "Partial Group By", "Group By"},
     };
 
-    // SEMI and ANTI joins over the rows of drivers, each with an equivalent query that LEGACY, which has no such joins, runs
-    // over the distinct keys of d, and then the operations that run on the drivers
+    // SEMI and ANTI joins over the rows of drivers, each with an equivalent JOIN/LEFT JOIN rewrite over the distinct
+    // keys of d, and then the operations that run on the drivers
     private static final String[][] SEMI_JOIN_QUERIES = {
             {"SELECT k, s FROM (SELECT k, sum(v) s FROM t GROUP BY k) WHERE k IN (SELECT k FROM d WHERE w = '1')",
                     "SELECT g.k, g.s FROM (SELECT k, sum(v) s FROM t GROUP BY k) g JOIN (SELECT k FROM d WHERE w = '1') d ON g.k = d.k",
@@ -157,7 +165,7 @@ public class BatchPipelineTest extends AbstractCairoTest {
                     "Union All", "Hash Full Join", "Hash Right Join", "Hash Build", "Partial Group By"},
             // a union within a join within a union
             {"SELECT w, count() c FROM (SELECT d.w FROM (SELECT k FROM t UNION ALL SELECT x::INT FROM t) u JOIN d ON u.k = d.k UNION ALL SELECT o FROM t) GROUP BY w",
-                    "Union All", "Hash Join", "Hash Build", "Partial Group By"},
+                    "Union All", "Hash Join", "Partial Group By"},
     };
 
     // DISTINCT and the set operations, each with the operations that run on the drivers besides the scans
@@ -240,8 +248,19 @@ public class BatchPipelineTest extends AbstractCairoTest {
                 final String sql = (String) query[0];
                 final String plan = assertOperations(compiler, context, new String[]{sql}, 1);
                 Assert.assertEquals(plan, query[1], (int) plan.lines().filter(line -> line.matches(".*[ \u2500]Group By +\\|.*") && !line.contains("Partial")).count());
-                assertMatchesLegacy(compiler, context, sql);
+                assertParallelMatchesSerial(engine, compiler, context, sql);
             }
+            // Independent exact check on the global aggregate INTERSECT query.
+            long sumV = 0;
+            for (int x = 1; x <= 3_000; x++) {
+                if (x % 13 != 0) {
+                    sumV += x % 101;
+                }
+            }
+            final StringSink intersectOut = new StringSink();
+            context.setQueryEngine(QueryEngine.BATCH);
+            TestUtils.printSql(compiler, context, (String) queries[2][0], intersectOut);
+            TestUtils.assertEquals("c\ts\n3000\t" + sumV + "\n", intersectOut);
         }, configuration, LOG));
     }
 
@@ -312,13 +331,40 @@ public class BatchPipelineTest extends AbstractCairoTest {
         final TestWorkerPool pool = new TestWorkerPool(4, WorkerPoolMode.FIBER_HOST);
         assertMemoryLeak(() -> TestUtils.execute(pool, (engine, compiler, context) -> {
             createTables(engine, context, 9_000);
-            for (String sql : new String[]{
-                    // LIMIT takes the first rows of the join, in the order of g
-                    "SELECT g.x, g.s, l.c, r.c c2 FROM (SELECT t.x x, t.v s FROM t JOIN d ON t.k = d.k) g" + LATERAL_COUNTS + " LIMIT 4_500",
-                    "SELECT g.x, g.s, l.c, r.c c2 FROM (SELECT x, v s FROM t ORDER BY ts DESC LIMIT 5_000) g" + LATERAL_COUNTS + " LIMIT 100, 4_100",
-            }) {
-                assertMatchesLegacyInOrder(compiler, context, sql);
+            final String q1 = "SELECT g.x, g.s, l.c, r.c c2 FROM (SELECT t.x x, t.v s FROM t JOIN d ON t.k = d.k) g" + LATERAL_COUNTS + " LIMIT 4_500";
+            final String q2 = "SELECT g.x, g.s, l.c, r.c c2 FROM (SELECT x, v s FROM t ORDER BY ts DESC LIMIT 5_000) g" + LATERAL_COUNTS + " LIMIT 100, 4_100";
+            // BuildSide.SMALLER builds the smaller input t (9_000 rows) and probes in d's scan order (k = 0..19_999).
+            final int[] tRowByKey = new int[20_000];
+            for (int x = 1; x <= 9_000; x++) {
+                if (x % 11 != 0) {
+                    final int k = (int) ((x * 7_919L) % 40_009L);
+                    if (k < 20_000) {
+                        tRowByKey[k] = x;
+                    }
+                }
             }
+            final StringSink exp1 = new StringSink();
+            exp1.put("x\ts\tc\tc2\n");
+            for (int dk = 0, emitted = 0; dk < 20_000 && emitted < 4_500; dk++) {
+                final int x = tRowByKey[dk];
+                if (x != 0) {
+                    final long v = x % 13 == 0 ? Numbers.LONG_NULL : x % 101;
+                    final long lc = v == Numbers.LONG_NULL ? 0 : Math.min(5L, Math.max(0L, v));
+                    final long rc = v == Numbers.LONG_NULL ? 0 : Math.min(5L, Math.max(0L, v - 1L));
+                    exp1.put(x % 17).put('\t').put(v).put('\t').put(lc).put('\t').put(rc).put('\n');
+                    emitted++;
+                }
+            }
+            final StringSink exp2 = new StringSink();
+            exp2.put("x\ts\tc\tc2\n");
+            for (int x = 9_000 - 100; x > 9_000 - 4_100; x--) {
+                final long v = x % 13 == 0 ? Numbers.LONG_NULL : x % 101;
+                final long lc = v == Numbers.LONG_NULL ? 0 : Math.min(5L, Math.max(0L, v));
+                final long rc = v == Numbers.LONG_NULL ? 0 : Math.min(5L, Math.max(0L, v - 1L));
+                exp2.put(x % 17).put('\t').put(v).put('\t').put(lc).put('\t').put(rc).put('\n');
+            }
+            assertParallelMatchesSerialInOrder(engine, compiler, context, q1, exp1.toString());
+            assertParallelMatchesSerialInOrder(engine, compiler, context, q2, exp2.toString());
         }, configuration, LOG));
     }
 
@@ -533,15 +579,12 @@ public class BatchPipelineTest extends AbstractCairoTest {
                     "SELECT count() c, sum(a.v) s FROM g a JOIN " + input + " b ON a.v = b.v",
                     "SELECT v, k FROM " + input + " ORDER BY k, v DESC"
             };
+            final List<List<String>> expectedList = buildCloseWaitsExpected();
             final Thread owner = Thread.currentThread();
             try {
-                for (String sql : queries) {
-                    TestLatchedCounterFunctionFactory.reset(null);
-                    context.setQueryEngine(QueryEngine.LEGACY);
-                    final List<String> expected;
-                    try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
-                        expected = rows(factory, context);
-                    }
+                for (int qi = 0; qi < queries.length; qi++) {
+                    final String sql = queries[qi];
+                    final List<String> expected = expectedList.get(qi);
                     // The query reports the failure of a morsel once those before it ended, so the driver that stays holds a
                     // later morsel than another one, which fails: each thread waits at its first row until there is such a pair.
                     final Object arrivals = new Object();
@@ -625,6 +668,7 @@ public class BatchPipelineTest extends AbstractCairoTest {
             createTables(engine, context, 5_000);
             context.setQueryEngine(QueryEngine.BATCH);
             final String failing = "SELECT k, n FROM (SELECT k, count() n, max(x) m FROM t GROUP BY k) WHERE m::DOUBLE::DECIMAL(3,2) > 1::DECIMAL(3,2)";
+            final String expectedQ1 = expectedSumByK(5_000, 500L);
             for (int i = 0; i < 3; i++) {
                 try {
                     TestUtils.printSql(compiler, context, failing, sink);
@@ -632,7 +676,9 @@ public class BatchPipelineTest extends AbstractCairoTest {
                 } catch (ImplicitCastException e) {
                     TestUtils.assertContains(e.getFlyweightMessage(), "[DOUBLE -> DECIMAL(3,2)]");
                 }
-                assertMatchesLegacy(compiler, context, QUERIES[1][0]);
+                final StringSink actual = new StringSink();
+                TestUtils.printSql(compiler, context, QUERIES[1][0], actual);
+                Assert.assertEquals(QUERIES[1][0], expectedQ1, sorted(actual));
             }
         }, configuration, LOG));
     }
@@ -746,12 +792,12 @@ public class BatchPipelineTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testLimitOverGroupsReturnsAsManyAsLegacy() throws Exception {
+    public void testLimitOverGroupsReturnsExactRowCount() throws Exception {
         assertGroupsUnderLimit(9_000);
     }
 
     @Test
-    public void testLimitOverPartitionedGroupsReturnsAsManyAsLegacy() throws Exception {
+    public void testLimitOverPartitionedGroupsReturnsExactRowCount() throws Exception {
         assertGroupsUnderLimit(PARTITIONED_ROWS);
     }
 
@@ -848,8 +894,27 @@ public class BatchPipelineTest extends AbstractCairoTest {
             // the first rows come from the first branch, the last ones from the rows of the last branch that nothing matched
             final String sql = "SELECT t.x, t.v FROM t UNION ALL SELECT d.k, t.v FROM t RIGHT JOIN d ON t.k = d.k";
             final StringSink expected = new StringSink();
-            context.setQueryEngine(QueryEngine.LEGACY);
-            TestUtils.printSql(compiler, context, sql, expected);
+            expected.put("x\tv\n");
+            final boolean[] matchedD = new boolean[20_000];
+            for (int x = 1; x <= 9_000; x++) {
+                final long v = x % 13 == 0 ? Numbers.LONG_NULL : x % 101;
+                // First branch: SELECT t.x, t.v FROM t
+                expected.put(x % 17).put('\t').put(v).put('\n');
+                // Second branch matched rows: SELECT d.k, t.v FROM t RIGHT JOIN d ON t.k = d.k
+                if (x % 11 != 0) {
+                    final int k = (int) ((x * 7_919L) % 40_009L);
+                    if (k < 20_000) {
+                        matchedD[k] = true;
+                        expected.put(k).put('\t').put(v).put('\n');
+                    }
+                }
+            }
+            // Second branch unmatched right rows
+            for (int dk = 0; dk < 20_000; dk++) {
+                if (!matchedD[dk]) {
+                    expected.put(dk).put('\t').put(Numbers.LONG_NULL).put('\n');
+                }
+            }
             context.setQueryEngine(QueryEngine.BATCH);
             try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
                 for (int rows : new int[]{0, 1, 5_000, 9_000, 9_001, 20_000}) {
@@ -876,12 +941,65 @@ public class BatchPipelineTest extends AbstractCairoTest {
         assertMemoryLeak(() -> TestUtils.execute(pool, (engine, compiler, context) -> {
             createTables(engine, context, 9_000);
             final String union = "SELECT k, v, ts FROM t WHERE x > 14 UNION ALL SELECT k, x, ts FROM t WHERE v = 7 UNION ALL SELECT k, v, ts FROM t WHERE x = 3";
-            for (String limit : new String[]{"7", "-7", "1_580, 1_600", "100_000", "-1_000, -990"}) {
-                assertMatchesLegacyInOrder(compiler, context, "SELECT * FROM (" + union + ") LIMIT " + limit);
+            final List<long[]> uRows = new ArrayList<>();
+            for (int i = 1; i <= 9_000; i++) {
+                if (i % 17 > 14) {
+                    uRows.add(new long[]{tKey(i), tVal(i), i * 1_000_000L});
+                }
             }
-            assertMatchesLegacyInOrder(compiler, context, "SELECT k, first(v) f, last(v) l FROM (" + union + ") GROUP BY k ORDER BY k");
-            assertMatchesLegacyInOrder(compiler, context, "SELECT * FROM (" + union + ") ORDER BY v");
-            assertMatchesLegacyInOrder(compiler, context, "SELECT * FROM (" + union + ") ORDER BY v DESC LIMIT 40");
+            for (int i = 1; i <= 9_000; i++) {
+                if (i % 13 != 0 && i % 101 == 7) {
+                    uRows.add(new long[]{tKey(i), i % 17, i * 1_000_000L});
+                }
+            }
+            for (int i = 1; i <= 9_000; i++) {
+                if (i % 17 == 3) {
+                    uRows.add(new long[]{tKey(i), tVal(i), i * 1_000_000L});
+                }
+            }
+            final int total = uRows.size();
+            final String[][] limitCases = {
+                    {"7", formatUnionSlice(uRows, 0, Math.min(7, total))},
+                    {"-7", formatUnionSlice(uRows, Math.max(0, total - 7), total)},
+                    {"1_580, 1_600", formatUnionSlice(uRows, Math.min(1_580, total), Math.min(1_600, total))},
+                    {"100_000", formatUnionSlice(uRows, 0, total)},
+                    {"-1_000, -990", formatUnionSlice(uRows, Math.max(0, total - 1_000), Math.max(0, total - 990))}
+            };
+            for (String[] limitCase : limitCases) {
+                assertParallelMatchesSerialInOrder(engine, compiler, context, "SELECT * FROM (" + union + ") LIMIT " + limitCase[0], limitCase[1]);
+            }
+            // GROUP BY k ORDER BY k with first(v) and last(v)
+            final TreeMap<Integer, long[]> firstLastByK = new TreeMap<>();
+            for (long[] row : uRows) {
+                final int k = (int) row[0];
+                final long[] fl = firstLastByK.get(k);
+                if (fl == null) {
+                    firstLastByK.put(k, new long[]{row[1], row[1]});
+                } else {
+                    fl[1] = row[1];
+                }
+            }
+            final StringSink groupExp = new StringSink();
+            groupExp.put("k\tf\tl\n");
+            for (Map.Entry<Integer, long[]> entry : firstLastByK.entrySet()) {
+                groupExp.put(entry.getKey()).put('\t').put(entry.getValue()[0]).put('\t').put(entry.getValue()[1]).put('\n');
+            }
+            assertParallelMatchesSerialInOrder(engine, compiler, context, "SELECT k, first(v) f, last(v) l FROM (" + union + ") GROUP BY k ORDER BY k", groupExp.toString());
+
+            final List<long[]> ascV = new ArrayList<>(uRows);
+            ascV.sort(Comparator.comparingLong(r -> r[1]));
+            assertParallelMatchesSerialInOrder(engine, compiler, context, "SELECT * FROM (" + union + ") ORDER BY v", formatUnionSlice(ascV, 0, ascV.size()));
+
+            final List<long[]> descV = new ArrayList<>(uRows);
+            descV.sort((a, b) -> {
+                final boolean aNull = a[1] == Numbers.LONG_NULL;
+                final boolean bNull = b[1] == Numbers.LONG_NULL;
+                if (aNull != bNull) {
+                    return aNull ? 1 : -1;
+                }
+                return Long.compare(b[1], a[1]);
+            });
+            assertParallelMatchesSerialInOrder(engine, compiler, context, "SELECT * FROM (" + union + ") ORDER BY v DESC LIMIT 40", formatUnionSlice(descV, 0, Math.min(40, descV.size())));
         }, configuration, LOG));
     }
 
@@ -898,8 +1016,41 @@ public class BatchPipelineTest extends AbstractCairoTest {
                     serial + " UNION ALL " + scan + " UNION ALL " + serial, serial + " UNION ALL " + serial}) {
                 final String[] query = {"SELECT k, count() c, sum(v) s FROM (SELECT NULL::INT k, 0L v FROM e UNION ALL " + union + ") GROUP BY k", "Partial Group By"};
                 assertOperations(compiler, context, query, 1);
-                assertMatchesLegacy(compiler, context, query[0]);
+                assertParallelMatchesSerial(engine, compiler, context, query[0]);
             }
+            // Independent exact check on (e UNION ALL serial UNION ALL serial): e contributes 5 rows (k=NULL, v=0),
+            // each serial branch contributes the first 5,000 rows of t ordered by (v ASC NULLS FIRST, ts ASC).
+            final List<long[]> tSorted = new ArrayList<>(9_000);
+            for (int i = 1; i <= 9_000; i++) {
+                tSorted.add(new long[]{tKey(i), tVal(i), i});
+            }
+            tSorted.sort(Comparator.comparingLong((long[] r) -> r[1]).thenComparingLong(r -> r[2]));
+            final Map<Integer, long[]> agg = new HashMap<>();
+            agg.put(Numbers.INT_NULL, new long[]{5L, 0L, 1L}); // count, sum, hasNonNull
+            for (int copy = 0; copy < 2; copy++) {
+                for (int i = 0; i < 5_000; i++) {
+                    final long[] r = tSorted.get(i);
+                    final long[] st = agg.computeIfAbsent((int) r[0], ignored -> new long[3]);
+                    st[0]++;
+                    if (r[1] != Numbers.LONG_NULL) {
+                        st[1] += r[1];
+                        st[2] = 1L;
+                    }
+                }
+            }
+            final StringSink expSerialTwice = new StringSink();
+            expSerialTwice.put("k\tc\ts\n");
+            for (Map.Entry<Integer, long[]> entry : agg.entrySet()) {
+                final long[] st = entry.getValue();
+                expSerialTwice.put(entry.getKey()).put('\t').put(st[0]).put('\t')
+                        .put(st[2] != 0 ? st[1] : Numbers.LONG_NULL).put('\n');
+            }
+            final StringSink actualSerialTwice = new StringSink();
+            context.setQueryEngine(QueryEngine.BATCH);
+            TestUtils.printSql(compiler, context,
+                    "SELECT k, count() c, sum(v) s FROM (SELECT NULL::INT k, 0L v FROM e UNION ALL " + serial + " UNION ALL " + serial + ") GROUP BY k",
+                    actualSerialTwice);
+            Assert.assertEquals(sorted(expSerialTwice), sorted(actualSerialTwice));
         }, configuration, LOG));
     }
 
@@ -951,17 +1102,23 @@ public class BatchPipelineTest extends AbstractCairoTest {
         assertUnions(0);
     }
 
-    private static void assertMatchesLegacy(SqlCompiler compiler, SqlExecutionContext context, String sql) throws SqlException {
-        assertMatchesLegacy(compiler, context, sql, sql);
+    private static void assertParallelMatchesSerial(CairoEngine engine, SqlCompiler compiler, SqlExecutionContext context, String sql) throws SqlException {
+        assertParallelMatchesSerial(engine, compiler, context, sql, sql);
     }
 
     /**
-     * The rows of {@code sql} equal those LEGACY computes for {@code reference}.
+     * The rows of {@code sql} under multi-driver parallel execution equal those of single-driver serial execution
+     * of {@code reference} on the same BATCH engine.
      */
-    private static void assertMatchesLegacy(SqlCompiler compiler, SqlExecutionContext context, String sql, String reference) throws SqlException {
+    private static void assertParallelMatchesSerial(CairoEngine engine, SqlCompiler compiler, SqlExecutionContext context, String sql, String reference) throws SqlException {
         final StringSink expected = new StringSink();
-        context.setQueryEngine(QueryEngine.LEGACY);
-        TestUtils.printSql(compiler, context, reference, expected);
+        engine.getBatchTestHooks().setSmallDataShared(false);
+        try (SqlExecutionContextImpl serialCtx = new SqlExecutionContextImpl(engine, 0).with(context.getSecurityContext())) {
+            serialCtx.setQueryEngine(QueryEngine.BATCH);
+            TestUtils.printSql(compiler, serialCtx, reference, expected);
+        } finally {
+            engine.getBatchTestHooks().setSmallDataShared(true);
+        }
         context.setQueryEngine(QueryEngine.BATCH);
         final StringSink actual = new StringSink();
         TestUtils.printSql(compiler, context, sql, actual);
@@ -969,14 +1126,135 @@ public class BatchPipelineTest extends AbstractCairoTest {
         Assert.assertEquals(sql, sorted(expected), sorted(actual));
     }
 
-    private static void assertMatchesLegacyInOrder(SqlCompiler compiler, SqlExecutionContext context, String sql) throws SqlException {
-        final StringSink expected = new StringSink();
-        context.setQueryEngine(QueryEngine.LEGACY);
-        TestUtils.printSql(compiler, context, sql, expected);
+    private static void assertParallelMatchesSerialInOrder(
+            CairoEngine engine,
+            SqlCompiler compiler,
+            SqlExecutionContext context,
+            String sql,
+            String expectedRef
+    ) throws SqlException {
+        final StringSink serialOut = new StringSink();
+        engine.getBatchTestHooks().setSmallDataShared(false);
+        try (SqlExecutionContextImpl serialCtx = new SqlExecutionContextImpl(engine, 0).with(context.getSecurityContext())) {
+            serialCtx.setQueryEngine(QueryEngine.BATCH);
+            TestUtils.printSql(compiler, serialCtx, sql, serialOut);
+        } finally {
+            engine.getBatchTestHooks().setSmallDataShared(true);
+        }
+        TestUtils.assertEquals(sql + " (serial vs oracle)", expectedRef, serialOut);
         context.setQueryEngine(QueryEngine.BATCH);
         final StringSink actual = new StringSink();
         TestUtils.printSql(compiler, context, sql, actual);
-        TestUtils.assertEquals(sql, expected, actual);
+        TestUtils.assertEquals(sql, expectedRef, actual);
+    }
+
+    private static List<List<String>> buildCloseWaitsExpected() {
+        final int n = 100_000;
+        final long totalSum = (long) n * (n + 1L) / 2L;
+        final List<List<String>> out = new ArrayList<>(6);
+        // 0: sum(v) s, max(v) m
+        out.add(List.of("s\tm", totalSum + "\t" + n));
+        // 1: k, sum(v) s GROUP BY k ORDER BY k
+        final long[] sumByK = new long[5];
+        for (int x = 1; x <= n; x++) {
+            sumByK[x % 5] += x;
+        }
+        final List<String> q1 = new ArrayList<>(6);
+        q1.add("k\ts");
+        for (int k = 0; k < 5; k++) {
+            q1.add(k + "\t" + sumByK[k]);
+        }
+        out.add(q1);
+        // 2: count() c FROM (SELECT DISTINCT k)
+        out.add(List.of("c", "5"));
+        // 3: ts, sum(v) s TIMESTAMP(ts) SAMPLE BY 10T (10ms = 10_000 micros)
+        final long[] bucketSums = new long[11];
+        for (int x = 1; x <= n; x++) {
+            bucketSums[x / 10_000] += x;
+        }
+        final List<String> q3 = new ArrayList<>(12);
+        q3.add("ts\ts");
+        final StringSink tsSink = new StringSink();
+        for (int bi = 0; bi < bucketSums.length; bi++) {
+            tsSink.clear();
+            MicrosTimestampDriver.INSTANCE.append(tsSink, bi * 10_000L);
+            tsSink.put('\t').put(bucketSums[bi]);
+            q3.add(tsSink.toString());
+        }
+        out.add(q3);
+        // 4: count() c, sum(a.v) s FROM g a JOIN ... b ON a.v = b.v
+        out.add(List.of("c\ts", n + "\t" + totalSum));
+        // 5: v, k ORDER BY k, v DESC
+        final List<String> q5 = new ArrayList<>(n + 1);
+        q5.add("v\tk");
+        for (int k = 0; k < 5; k++) {
+            for (int x = n; x >= 1; x--) {
+                if (x % 5 == k) {
+                    q5.add(x + "\t" + k);
+                }
+            }
+        }
+        out.add(q5);
+        return out;
+    }
+
+    private static int expectedLimitRowCount(long total, Long loObj, Long hiObj) throws SqlException {
+        final LimitBounds.Values values = new LimitBounds.Values();
+        values.of(loObj == null ? Numbers.LONG_NULL : loObj, hiObj == null ? Numbers.LONG_NULL : hiObj, true, 0);
+        final long lo = values.getLo();
+        final long hi = values.getHi();
+        if (lo == hi) {
+            return 0;
+        }
+        long rowLo = lo;
+        long rowHi = hi;
+        if (lo < 0 || hi < 0) {
+            rowLo = lo < 0 ? Math.max(0L, total + lo) : lo;
+            rowHi = total + hi;
+        }
+        rowHi = Math.min(rowHi, total);
+        return rowLo >= rowHi ? 0 : (int) (rowHi - rowLo);
+    }
+
+    private static String expectedSumByK(int rows, long minSumExclusive) {
+        final Map<Integer, long[]> map = new HashMap<>();
+        for (int x = 1; x <= rows; x++) {
+            final int k = tKey(x);
+            final long[] st = map.computeIfAbsent(k, ignored -> new long[2]); // [sum, hasNonNull]
+            if (x % 13 != 0) {
+                st[0] += x % 101;
+                st[1] = 1L;
+            }
+        }
+        final StringSink sink = new StringSink();
+        sink.put("k\ts\n");
+        for (Map.Entry<Integer, long[]> entry : map.entrySet()) {
+            final long[] st = entry.getValue();
+            if (minSumExclusive == Long.MIN_VALUE || (st[1] != 0 && st[0] > minSumExclusive)) {
+                sink.put(entry.getKey()).put('\t').put(st[1] != 0 ? st[0] : Numbers.LONG_NULL).put('\n');
+            }
+        }
+        return sorted(sink);
+    }
+
+    private static String formatUnionSlice(List<long[]> rows, int from, int to) {
+        final StringSink sink = new StringSink();
+        sink.put("k\tv\tts\n");
+        for (int i = from; i < to; i++) {
+            final long[] r = rows.get(i);
+            sink.put((int) r[0]).put('\t').put(r[1]).put('\t');
+            MicrosTimestampDriver.INSTANCE.append(sink, r[2]);
+            sink.put('\n');
+        }
+        return sink.toString();
+    }
+
+    private static int tKey(int x) {
+        return x % 11 == 0 && x <= 9_000 ? Numbers.INT_NULL : (int) ((x * 7_919L) % 40_009L);
+    }
+
+    private static long tVal(int x) {
+        return x % 13 == 0 ? Numbers.LONG_NULL : x % 101;
     }
 
     private static void await(CountDownLatch latch) {
@@ -1068,7 +1346,8 @@ public class BatchPipelineTest extends AbstractCairoTest {
     }
 
     /**
-     * Asserts that the operations of each of {@code queries} run on the drivers and its rows equal LEGACY's.
+     * Asserts that the operations of each of {@code queries} run on the drivers and its rows match single-driver
+     * serial execution plus independent plain-Java checks on representative queries.
      */
     private void assertQueries(String[][] queries, int rows) throws Exception {
         configure();
@@ -1077,7 +1356,69 @@ public class BatchPipelineTest extends AbstractCairoTest {
             createTables(engine, context, rows);
             for (String[] query : queries) {
                 assertOperations(compiler, context, query, 1);
-                assertMatchesLegacy(compiler, context, query[0]);
+                assertParallelMatchesSerial(engine, compiler, context, query[0]);
+            }
+            // Independent exact assertions on representative queries of each suite so a shared bug cannot hide.
+            final StringSink out = new StringSink();
+            context.setQueryEngine(QueryEngine.BATCH);
+            if (queries == QUERIES) {
+                TestUtils.printSql(compiler, context, QUERIES[0][0], out);
+                Assert.assertEquals(expectedSumByK(rows, Long.MIN_VALUE), sorted(out));
+                TestUtils.printSql(compiler, context, QUERIES[1][0], out);
+                Assert.assertEquals(expectedSumByK(rows, 500L), sorted(out));
+                TestUtils.printSql(compiler, context, QUERIES[2][0], out);
+                TestUtils.assertEquals("k\ts\n", out);
+            } else if (queries == SET_QUERIES) {
+                final Set<Integer> unionKeys = new HashSet<>();
+                for (int dk = 0; dk < 20_000; dk++) {
+                    unionKeys.add(dk);
+                }
+                for (int x = 1; x <= rows; x++) {
+                    unionKeys.add(tKey(x));
+                }
+                final StringSink expUnion = new StringSink();
+                expUnion.put("k\n");
+                for (int k : unionKeys) {
+                    expUnion.put(k).put('\n');
+                }
+                TestUtils.printSql(compiler, context, SET_QUERIES[1][0], out);
+                Assert.assertEquals(sorted(expUnion), sorted(out));
+            } else if (queries == SHARED_QUERIES) {
+                final Map<Integer, long[]> byK = new HashMap<>();
+                for (int x = 1; x <= rows; x++) {
+                    final long[] st = byK.computeIfAbsent(tKey(x), ignored -> new long[2]);
+                    if (x % 13 != 0) {
+                        st[0] += x % 101;
+                        st[1] = 1L;
+                    }
+                }
+                final StringSink expShared = new StringSink();
+                expShared.put("k\ts\tc\tc2\n");
+                for (Map.Entry<Integer, long[]> entry : byK.entrySet()) {
+                    final long[] st = entry.getValue();
+                    final long s = st[1] != 0 ? st[0] : Numbers.LONG_NULL;
+                    final long lc = s == Numbers.LONG_NULL ? 0 : Math.min(5L, Math.max(0L, s));
+                    final long rc = s == Numbers.LONG_NULL ? 0 : Math.min(5L, Math.max(0L, s - 1L));
+                    expShared.put(entry.getKey()).put('\t').put(s).put('\t').put(lc).put('\t').put(rc).put('\n');
+                }
+                TestUtils.printSql(compiler, context, SHARED_QUERIES[0][0], out);
+                Assert.assertEquals(sorted(expShared), sorted(out));
+                TestUtils.printSql(compiler, context, SHARED_QUERIES[5][0], out);
+                TestUtils.assertEquals("k\tn\n", out);
+            } else if (queries == SERIAL_INPUT_QUERIES) {
+                final long[] cnt7 = new long[7];
+                final long[] sum7 = new long[7];
+                for (int x = 1; x <= 20_000; x++) {
+                    cnt7[x % 7]++;
+                    sum7[x % 7] += x;
+                }
+                final StringSink expSeq = new StringSink();
+                expSeq.put("k\tc\ts\n");
+                for (int k = 0; k < 7; k++) {
+                    expSeq.put(k).put('\t').put(cnt7[k]).put('\t').put(sum7[k]).put('\n');
+                }
+                TestUtils.printSql(compiler, context, SERIAL_INPUT_QUERIES[0][0], out);
+                Assert.assertEquals(sorted(expSeq), sorted(out));
             }
         }, configuration, LOG));
     }
@@ -1089,12 +1430,52 @@ public class BatchPipelineTest extends AbstractCairoTest {
             createTables(engine, context, rows);
             for (String[] query : JOIN_QUERIES) {
                 assertNoInnerGather(query[0], assertOperations(compiler, context, query, 1));
-                assertMatchesLegacy(compiler, context, query[0]);
+                assertParallelMatchesSerial(engine, compiler, context, query[0]);
             }
             for (String[] query : SEMI_JOIN_QUERIES) {
                 assertNoInnerGather(query[0], assertOperations(compiler, context, query, 2));
-                assertMatchesLegacy(compiler, context, query[0], query[1]);
+                assertParallelMatchesSerial(engine, compiler, context, query[0], query[1]);
             }
+            // Independent exact check on FULL JOIN count and SEMI/ANTI join outputs.
+            final boolean[] matchedD = new boolean[20_000];
+            final Map<Integer, long[]> byK = new HashMap<>();
+            for (int x = 1; x <= rows; x++) {
+                final int k = tKey(x);
+                if (k != Numbers.INT_NULL && k < 20_000) {
+                    matchedD[k] = true;
+                }
+                final long[] st = byK.computeIfAbsent(k, ignored -> new long[2]);
+                if (x % 13 != 0) {
+                    st[0] += x % 101;
+                    st[1] = 1L;
+                }
+            }
+            long unmatchedD = 0;
+            for (boolean m : matchedD) {
+                if (!m) {
+                    unmatchedD++;
+                }
+            }
+            final StringSink out = new StringSink();
+            context.setQueryEngine(QueryEngine.BATCH);
+            TestUtils.printSql(compiler, context, JOIN_QUERIES[8][0], out);
+            TestUtils.assertEquals("c\n" + (rows + unmatchedD) + "\n", out);
+
+            final StringSink expSemi = new StringSink();
+            final StringSink expAnti = new StringSink();
+            expSemi.put("k\ts\n");
+            expAnti.put("k\ts\n");
+            for (Map.Entry<Integer, long[]> entry : byK.entrySet()) {
+                final int k = entry.getKey();
+                final long[] st = entry.getValue();
+                final boolean inDWithW1 = k != Numbers.INT_NULL && k >= 0 && k < 20_000 && k % 3 == 0;
+                final StringSink target = inDWithW1 ? expSemi : expAnti;
+                target.put(k).put('\t').put(st[1] != 0 ? st[0] : Numbers.LONG_NULL).put('\n');
+            }
+            TestUtils.printSql(compiler, context, SEMI_JOIN_QUERIES[0][0], out);
+            Assert.assertEquals(sorted(expSemi), sorted(out));
+            TestUtils.printSql(compiler, context, SEMI_JOIN_QUERIES[1][0], out);
+            Assert.assertEquals(sorted(expAnti), sorted(out));
         }, configuration, LOG));
     }
 
@@ -1105,13 +1486,47 @@ public class BatchPipelineTest extends AbstractCairoTest {
             createTables(engine, context, rows);
             for (String[] query : UNION_ALL_QUERIES) {
                 assertNoInnerGather(query[0], assertOperations(compiler, context, query, 1));
-                assertMatchesLegacy(compiler, context, query[0]);
+                assertParallelMatchesSerial(engine, compiler, context, query[0]);
             }
+            // Independent exact check on UNION_ALL_QUERIES[1].
+            long cnt = 0;
+            long sum = 0;
+            boolean hasV = false;
+            int minK = Integer.MAX_VALUE;
+            boolean hasK = false;
+            for (int x = 1; x <= rows; x++) {
+                final int k = tKey(x);
+                final long v = tVal(x);
+                if (v != Numbers.LONG_NULL && v < 5) {
+                    cnt++;
+                    sum += v;
+                    hasV = true;
+                    if (k != Numbers.INT_NULL) {
+                        minK = Math.min(minK, k);
+                        hasK = true;
+                    }
+                }
+                cnt++;
+                sum += x % 17;
+                hasV = true;
+                if (k != Numbers.INT_NULL) {
+                    minK = Math.min(minK, k);
+                    hasK = true;
+                }
+            }
+            final StringSink expected = new StringSink();
+            expected.put("c\ts\tm\n").put(cnt).put('\t')
+                    .put(hasV ? sum : Numbers.LONG_NULL).put('\t')
+                    .put(hasK ? minK : Numbers.INT_NULL).put('\n');
+            final StringSink out = new StringSink();
+            context.setQueryEngine(QueryEngine.BATCH);
+            TestUtils.printSql(compiler, context, UNION_ALL_QUERIES[1][0], out);
+            TestUtils.assertEquals(expected, out);
         }, configuration, LOG));
     }
 
     /**
-     * LIMIT over groups without aggregates returns as many of them as LEGACY does, none twice, whatever its bounds.
+     * LIMIT over groups without aggregates returns the exact expected row count, none twice, whatever its bounds.
      */
     private void assertGroupsUnderLimit(int rows) throws Exception {
         configure();
@@ -1129,27 +1544,35 @@ public class BatchPipelineTest extends AbstractCairoTest {
                     "SELECT d.k, t.v FROM t FULL JOIN d ON t.k = d.k AND t.v > 50 GROUP BY d.k, t.v",
                     "SELECT DISTINCT k FROM t WHERE v > 1_000"
             }) {
-                context.setQueryEngine(QueryEngine.LEGACY);
                 final StringSink all = new StringSink();
-                TestUtils.printSql(compiler, context, groups, all);
+                engine.getBatchTestHooks().setSmallDataShared(false);
+                try (SqlExecutionContextImpl serialCtx = new SqlExecutionContextImpl(engine, 0).with(context.getSecurityContext())) {
+                    serialCtx.setQueryEngine(QueryEngine.BATCH);
+                    TestUtils.printSql(compiler, serialCtx, groups, all);
+                } finally {
+                    engine.getBatchTestHooks().setSmallDataShared(true);
+                }
                 final Set<String> expected = new HashSet<>(all.toString().lines().toList());
+                final long totalGroups = expected.size() - 1L;
+                if (groups.equals("SELECT DISTINCT s FROM t")) {
+                    Assert.assertEquals(rows == 0 ? 0L : 5L, totalGroups);
+                } else if (groups.equals("SELECT DISTINCT k FROM t WHERE v > 1_000")) {
+                    Assert.assertEquals(0L, totalGroups);
+                }
                 // null: no bound
                 final Long[][] bounds = {{3L, null}, {0L, null}, {1L, 4L}, {5L, 5L}, {-3L, null}, {-5L, -2L}, {1_000_000L, null}, {2L, -1L}, {null, 7L}, {null, null}};
                 final String sql = groups + " LIMIT $1, $2";
                 context.setQueryEngine(QueryEngine.BATCH);
                 try (RecordCursorFactory batch = compiler.compile(sql, context).getRecordCursorFactory()) {
-                    context.setQueryEngine(QueryEngine.LEGACY);
-                    try (RecordCursorFactory legacy = compiler.compile(sql, context).getRecordCursorFactory()) {
-                        for (Long[] bound : bounds) {
-                            for (int i = 0; i < 2; i++) {
-                                context.getBindVariableService().setLong(i, bound[i] == null ? Numbers.LONG_NULL : bound[i]);
-                            }
-                            final String message = sql + " " + Arrays.toString(bound);
-                            final List<String> actual = rows(batch, context);
-                            Assert.assertEquals(message, rows(legacy, context).size(), actual.size());
-                            Assert.assertEquals(message, actual.size(), new HashSet<>(actual).size());
-                            Assert.assertTrue(message, expected.containsAll(actual));
+                    for (Long[] bound : bounds) {
+                        for (int i = 0; i < 2; i++) {
+                            context.getBindVariableService().setLong(i, bound[i] == null ? Numbers.LONG_NULL : bound[i]);
                         }
+                        final String message = sql + " " + Arrays.toString(bound);
+                        final List<String> actual = rows(batch, context);
+                        Assert.assertEquals(message, 1 + expectedLimitRowCount(totalGroups, bound[0], bound[1]), actual.size());
+                        Assert.assertEquals(message, actual.size(), new HashSet<>(actual).size());
+                        Assert.assertTrue(message, expected.containsAll(actual));
                     }
                 } finally {
                     context.getBindVariableService().clear();
@@ -1247,7 +1670,7 @@ public class BatchPipelineTest extends AbstractCairoTest {
             } finally {
                 context.setQueryEngine(previousEngine);
             }
-            for (String sql : new String[]{
+            final String[] queries = {
                     // Direct LIMIT (no ORDER BY) hits plannedDelivery.isBrief() -> WindowStream.canOpenLate() == false
                     directWindowLimit,
                     // Direct LIMIT over UNION ALL hits UnionInput.canOpenDriversLate() -> WindowStream.canOpenLate() == false
@@ -1271,8 +1694,66 @@ public class BatchPipelineTest extends AbstractCairoTest {
                         SELECT x FROM w2 WHERE s ~ '^v1[0-9]$'
                     ) ORDER BY x LIMIT 50
                     """
-            }) {
-                assertMatchesLegacy(compiler, context, sql);
+            };
+            final String[] expected = new String[queries.length];
+            final long[] runSum = new long[5];
+            final StringSink exp20 = new StringSink();
+            final StringSink exp40 = new StringSink();
+            final StringSink expDup40 = new StringSink();
+            exp20.put("x\tsw\n");
+            exp40.put("x\tsw\n");
+            expDup40.put("x\tsw\n");
+            for (int x = 1; x <= 40; x++) {
+                runSum[x % 5] += x;
+                final double sw = runSum[x % 5];
+                exp40.put(x).put('\t').put(sw).put('\n');
+                if (x <= 20) {
+                    exp20.put(x).put('\t').put(sw).put('\n');
+                    expDup40.put(x).put('\t').put(sw).put('\n');
+                    expDup40.put(x).put('\t').put(sw).put('\n');
+                }
+            }
+            expected[0] = exp20.toString();
+            expected[1] = exp40.toString();
+            expected[2] = expected[0];
+            expected[3] = expDup40.toString();
+
+            final StringSink expRegex1 = new StringSink();
+            expRegex1.put("x\n");
+            for (int x = 1, cnt = 0; cnt < 25; x++) {
+                if (x % 17 >= 10) {
+                    expRegex1.put(x).put('\n');
+                    cnt++;
+                }
+            }
+            expected[4] = expRegex1.toString();
+
+            final List<Integer> regexUnion = new ArrayList<>();
+            for (int x = 1; x <= 200; x++) {
+                if (x % 17 >= 10) {
+                    regexUnion.add(x);
+                }
+                if (x % 13 >= 10) {
+                    regexUnion.add(x);
+                }
+            }
+            regexUnion.sort(Integer::compareTo);
+            final StringSink expRegexUnion = new StringSink();
+            expRegexUnion.put("x\n");
+            for (int i = 0; i < 50; i++) {
+                expRegexUnion.put(regexUnion.get(i)).put('\n');
+            }
+            expected[5] = expRegexUnion.toString();
+
+            context.setQueryEngine(QueryEngine.BATCH);
+            try {
+                for (int i = 0; i < queries.length; i++) {
+                    final StringSink actual = new StringSink();
+                    TestUtils.printSql(compiler, context, queries[i], actual);
+                    TestUtils.assertEquals(queries[i], expected[i], actual);
+                }
+            } finally {
+                context.setQueryEngine(previousEngine);
             }
         }, configuration, LOG));
     }
@@ -1290,10 +1771,15 @@ public class BatchPipelineTest extends AbstractCairoTest {
             // Costly regex filter + setSmallDataShared(true) opens all 4 drivers in parallel so both gathers park drivers at enoughRows.
             final String orderedSql = "SELECT x, s FROM gp WHERE s ~ '^row_[0-9]+$' LIMIT 5";
             final String readySql = "SELECT x, count() c FROM gp WHERE s ~ '^row_[0-9]+$' GROUP BY x LIMIT 5";
-            final StringSink orderedExpected = new StringSink();
+            final String orderedExpected = """
+                    x\ts
+                    1\trow_1
+                    2\trow_2
+                    3\trow_3
+                    4\trow_4
+                    5\trow_5
+                    """;
             final QueryEngine previousEngine = context.getQueryEngine();
-            context.setQueryEngine(QueryEngine.LEGACY);
-            TestUtils.printSql(compiler, context, orderedSql, orderedExpected);
             engine.getBatchTestHooks().setSmallDataShared(true);
             context.setQueryEngine(QueryEngine.BATCH);
             try {
@@ -1314,7 +1800,7 @@ public class BatchPipelineTest extends AbstractCairoTest {
                         RecordCursorFactory readyFactory = compiler.compile(readySql, context).getRecordCursorFactory()
                 ) {
                     for (int i = 0; i < 3; i++) {
-                        TestUtils.assertEquals(orderedSql, orderedExpected.toString(), String.join("\n", rows(orderedFactory, context)) + "\n");
+                        TestUtils.assertEquals(orderedSql, orderedExpected, String.join("\n", rows(orderedFactory, context)) + "\n");
                         final List<String> readyRows = rows(readyFactory, context);
                         Assert.assertEquals(readySql, 6, readyRows.size());
                         for (int r = 1; r < readyRows.size(); r++) {
@@ -1379,10 +1865,13 @@ public class BatchPipelineTest extends AbstractCairoTest {
                 final String sql = "SELECT x, ('pad_' || lpad(x::STRING, 256, 'x'))::VARCHAR big_s "
                         + "FROM pq_gather WHERE test_latched_counter() LIMIT 5";
                 final StringSink expected = new StringSink();
+                expected.put("x\tbig_s\n");
+                final String pad255 = "x".repeat(255);
+                for (int x = 1; x <= 5; x++) {
+                    expected.put(x).put("\tpad_").put(pad255).put(x).put('\n');
+                }
                 final QueryEngine previousEngine = context.getQueryEngine();
-                context.setQueryEngine(QueryEngine.LEGACY);
                 nonHeadSeen.countDown();
-                TestUtils.printSql(compiler, context, sql, expected);
 
                 engine.getBatchTestHooks().setSmallDataShared(true);
                 context.setQueryEngine(QueryEngine.BATCH);
@@ -1511,10 +2000,12 @@ public class BatchPipelineTest extends AbstractCairoTest {
             engine.execute("CREATE TABLE wp AS (SELECT x v, (x % 8)::INT k FROM long_sequence(100_000))", context);
             final String sql = "SELECT k, v, row_number() OVER (PARTITION BY k) r FROM wp";
             final QueryEngine previousEngine = context.getQueryEngine();
-            context.setQueryEngine(QueryEngine.LEGACY);
-            final List<String> expected;
-            try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
-                expected = rows(factory, context);
+            final List<String> expected = new ArrayList<>(100_001);
+            expected.add("k\tv\tr");
+            final int[] rnByK = new int[8];
+            for (int x = 1; x <= 100_000; x++) {
+                final int k = x % 8;
+                expected.add(k + "\t" + x + "\t" + (++rnByK[k]));
             }
             engine.getBatchTestHooks().setSmallDataShared(true);
             context.setQueryEngine(QueryEngine.BATCH);
@@ -1551,11 +2042,7 @@ public class BatchPipelineTest extends AbstractCairoTest {
             final String sql = "SELECT x, v + 1 y FROM lp WHERE test_latched_counter() LIMIT 5";
             TestLatchedCounterFunctionFactory.reset(null);
             final QueryEngine previousEngine = context.getQueryEngine();
-            context.setQueryEngine(QueryEngine.LEGACY);
-            final List<String> expected;
-            try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
-                expected = rows(factory, context);
-            }
+            final List<String> expected = List.of("x\ty", "1\t2", "2\t3", "3\t4", "4\t5", "5\t6");
             final Thread owner = Thread.currentThread();
             final Object arrivals = new Object();
             final AtomicLong lowest = new AtomicLong(Long.MAX_VALUE);

@@ -158,6 +158,10 @@ public final class TableReaderSnapshot implements QuietCloseable {
         return isAllNativeOpen;
     }
 
+    boolean isPartitionOpen(int partition) {
+        return partition >= 0 && partition < opened.size() && opened.getVolatile(partition) == PARTITION_OPEN;
+    }
+
     long openPartition(int partition) {
         if (opened.getVolatile(partition) != PARTITION_OPEN) {
             synchronized (this) {

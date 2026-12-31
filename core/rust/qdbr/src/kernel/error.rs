@@ -116,7 +116,13 @@ impl KernelError {
     #[cold]
     #[inline(never)]
     pub fn out_of_memory() -> Self {
-        let failure = take_last_alloc_error();
+        Self::out_of_memory_with(take_last_alloc_error())
+    }
+
+    /// An out-of-memory error carrying an already-captured [`AllocFailure`].
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn out_of_memory_with(failure: Option<AllocFailure>) -> Self {
         let message = match &failure {
             Some(failure) => failure.to_string(),
             None => "memory allocation failed".to_string(),

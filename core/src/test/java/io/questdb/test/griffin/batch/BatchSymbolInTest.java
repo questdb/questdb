@@ -50,6 +50,7 @@ import io.questdb.griffin.engine.functions.CursorFunction;
 import io.questdb.griffin.engine.functions.constants.IntConstant;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
+import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8String;
@@ -59,6 +60,8 @@ import io.questdb.test.tools.TestUtils.CursorFunctionFactory;
 import org.jetbrains.annotations.Nullable;
 import org.junit.Assert;
 import org.junit.Test;
+
+import java.util.Objects;
 
 public class BatchSymbolInTest extends AbstractCairoTest {
     // the dictionary of each batch: one value, another appended, the two reordered under a new generation, the same
@@ -152,19 +155,19 @@ public class BatchSymbolInTest extends AbstractCairoTest {
                     for (int i = 0, n = queries.size(); i < n; i++) {
                         factories.add(select(queries.getQuick(i)));
                     }
-                    assertLegacyRows(queries, factories);
+                    assertExpectedRows(queries, factories, 0, "new");
                     execute("INSERT INTO t SELECT x + 3_000, CASE x % 3 WHEN 0 THEN NULL WHEN 1 THEN 'new' ELSE 'two' END, ((x + 3_000) * 60_000_000)::TIMESTAMP FROM long_sequence(3_000)");
                     drainWalQueue();
-                    assertLegacyRows(queries, factories);
+                    assertExpectedRows(queries, factories, 1, "new");
                     bindVariableService.setStr(0, "one");
-                    assertLegacyRows(queries, factories);
+                    assertExpectedRows(queries, factories, 1, "one");
                     bindVariableService.setStr(0, null);
-                    assertLegacyRows(queries, factories);
+                    assertExpectedRows(queries, factories, 1, null);
                     bindVariableService.setStr(0, "new");
                     execute("TRUNCATE TABLE t");
                     execute("INSERT INTO t SELECT x, CASE x % 3 WHEN 0 THEN 'new' WHEN 1 THEN 'two' ELSE 'one' END, (x * 60_000_000)::TIMESTAMP FROM long_sequence(3_000)");
                     drainWalQueue();
-                    assertLegacyRows(queries, factories);
+                    assertExpectedRows(queries, factories, 2, "new");
                 } finally {
                     sqlExecutionContext.setQueryEngine(previousEngine);
                     bindVariableService.clear();
@@ -298,21 +301,107 @@ public class BatchSymbolInTest extends AbstractCairoTest {
     }
 
     /**
-     * Expects the rows of legacy from each of {@code factories}, whose queries are {@code queries}.
+     * Asserts that each compiled factory in {@code factories} produces the exact rows independently derived from
+     * table state {@code state} and bind variable {@code bind}.
      */
-    private static void assertLegacyRows(ObjList<String> queries, ObjList<RecordCursorFactory> factories) throws Exception {
-        for (int i = 0, n = queries.size(); i < n; i++) {
-            final String sql = queries.getQuick(i);
-            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
-            sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
-            final String expected;
-            try {
-                expected = rows(sql);
-            } finally {
-                sqlExecutionContext.setQueryEngine(previousEngine);
-            }
-            TestUtils.assertEquals(sql, expected, rows(factories.getQuick(i)));
+    private static void assertExpectedRows(ObjList<String> queries, ObjList<RecordCursorFactory> factories, int state, @Nullable String bind) throws Exception {
+        final int tCount = state == 1 ? 6_000 : 3_000;
+        final String[] tSyms = new String[tCount];
+        for (int id = 1; id <= tCount; id++) {
+            tSyms[id - 1] = symbolOfT(state, id);
         }
+        final String[] uSyms = new String[3_000];
+        for (int id = 1; id <= 3_000; id++) {
+            uSyms[id - 1] = switch (id % 3) {
+                case 0 -> "two";
+                case 1 -> "new";
+                default -> "one";
+            };
+        }
+        final StringSink expected = new StringSink();
+        for (int i = 0, n = queries.size(); i < n; i++) {
+            final int cond = i / 3;
+            final int shape = i % 3;
+            expected.clear();
+            if (shape == 0) {
+                for (int id = 1; id <= tCount; id++) {
+                    final String s = tSyms[id - 1];
+                    if (matchesSymbolCondition(cond, s, bind)) {
+                        expected.put(id).put('\t').put(s).put('\n');
+                    }
+                }
+            } else if (shape == 1) {
+                for (int id = 1; id <= tCount; id++) {
+                    final String s = tSyms[id - 1];
+                    if (matchesSymbolCondition(cond, s, bind)) {
+                        expected.put(id).put('\t').put(s).put('\n');
+                    }
+                }
+                for (int id = 1; id <= 3_000; id++) {
+                    final String s = uSyms[id - 1];
+                    if (matchesSymbolCondition(cond, s, bind)) {
+                        expected.put(id + 10_000).put('\t').put(s).put('\n');
+                    }
+                }
+            } else {
+                final long[] sums = new long[7];
+                final long[] counts = new long[7];
+                for (int id = 1; id <= tCount; id++) {
+                    if (matchesSymbolCondition(cond, tSyms[id - 1], bind)) {
+                        final int k = id % 7;
+                        sums[k] += id;
+                        counts[k]++;
+                    }
+                }
+                for (int id = 1; id <= 3_000; id++) {
+                    if (matchesSymbolCondition(cond, uSyms[id - 1], bind)) {
+                        final int uid = id + 10_000;
+                        final int k = uid % 7;
+                        sums[k] += uid;
+                        counts[k]++;
+                    }
+                }
+                for (int k = 0; k < 7; k++) {
+                    expected.put(k).put('\t').put(counts[k] > 0 ? sums[k] : Numbers.LONG_NULL).put('\t').put(counts[k]).put('\n');
+                }
+            }
+            TestUtils.assertEquals(queries.getQuick(i), expected.toString(), rows(factories.getQuick(i)));
+        }
+    }
+
+    private static boolean matchesSymbolCondition(int cond, @Nullable String s, @Nullable String bind) {
+        return switch (cond) {
+            case 0 -> "new".equals(s);
+            case 1 -> !"new".equals(s);
+            case 2 -> "new".equals(s) || "two".equals(s);
+            case 3 -> s != null && !"new".equals(s) && !"two".equals(s);
+            case 4 -> s == null;
+            case 5 -> Objects.equals(s, bind) || "x".equals(s);
+            case 6 -> !Objects.equals(s, bind);
+            default -> throw new AssertionError("unexpected condition index: " + cond);
+        };
+    }
+
+    private static @Nullable String symbolOfT(int state, int id) {
+        if (state == 2) {
+            return switch (id % 3) {
+                case 0 -> "new";
+                case 1 -> "two";
+                default -> "one";
+            };
+        }
+        if (id <= 3_000) {
+            return switch (id % 4) {
+                case 0 -> null;
+                case 1 -> "one";
+                default -> "two";
+            };
+        }
+        return switch ((id - 3_000) % 3) {
+            case 0 -> null;
+            case 1 -> "new";
+            default -> "two";
+        };
     }
 
     private static String rows(String sql) throws Exception {

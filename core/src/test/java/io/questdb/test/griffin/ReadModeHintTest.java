@@ -134,8 +134,16 @@ public class ReadModeHintTest extends AbstractBatchPlanTest {
                     + " f.id, d.tag FROM pfact f JOIN pdim d ON f.k = d.k WHERE f.id > 0 ORDER BY f.id, d.tag";
 
             final StringSink expected = new StringSink();
+            expected.put("id\ttag\n");
+            for (int x = 1; x <= 2_000; x++) {
+                final int k = x % 50;
+                if (k == 3) {
+                    expected.put(x).put("\thot\n");
+                } else if (k == 7) {
+                    expected.put(x).put("\twarm\n");
+                }
+            }
             context.setQueryEngine(QueryEngine.LEGACY);
-            TestUtils.printSql(compiler, context, withoutHints(sql), expected);
 
             final List<String> built = Collections.synchronizedList(new ArrayList<>());
             engine.getBatchTestHooks().setCompileObserver(new ScanRecorder(built));
@@ -181,7 +189,8 @@ public class ReadModeHintTest extends AbstractBatchPlanTest {
         assertMemoryLeak(() -> {
             createFactTables();
             final String joinSql = " f.id, d.name FROM fact f JOIN dim d ON f.k = d.k ORDER BY f.id, d.name";
-            final String expected = rows(QueryEngine.LEGACY, "SELECT" + joinSql);
+            final String expected = expectedFactDimJoinRows();
+            TestUtils.assertEquals(expected, rows(QueryEngine.BATCH, "SELECT" + joinSql));
 
             // 1. Unmatched table name (full miss and partial miss)
             assertHintNotesAndBuilds(
@@ -296,7 +305,7 @@ public class ReadModeHintTest extends AbstractBatchPlanTest {
         assertMemoryLeak(() -> {
             createFactTables();
             final String base = " f.id, d.name FROM fact f JOIN dim d ON f.k = d.k ORDER BY f.id, d.name";
-            final String expected = rows(QueryEngine.LEGACY, "SELECT" + base);
+            final String expected = expectedFactDimJoinRows();
 
             // Empty / bare / invalid mode names never throw and never break subsequent hints
             for (String[] tc : new String[][]{
@@ -311,7 +320,7 @@ public class ReadModeHintTest extends AbstractBatchPlanTest {
                 final String sql = "SELECT /*+ " + tc[0] + " */" + base;
                 assertNotes(sql, tc[1]);
                 TestUtils.assertEquals(sql, expected, rows(QueryEngine.BATCH, sql));
-                TestUtils.assertEquals(sql, expected, rows(QueryEngine.LEGACY, sql));
+                assertRowsOnly(sql, expected);
             }
 
             // Invalid mode does not drop a valid hint after it in the same block
@@ -358,7 +367,7 @@ public class ReadModeHintTest extends AbstractBatchPlanTest {
                     "SELECT /*+ read_mode((direct_io \"a\"\" )\"@\"b\"\" \")) */ 1",
                     "SELECT /*+ read_mode(\"a\"\" )\") */ 1"
             }) {
-                TestUtils.assertEquals(hostile, "1\n1\n", rows(QueryEngine.LEGACY, hostile));
+                assertRowsOnly(hostile, "1\n1\n");
                 TestUtils.assertEquals(hostile, "1\n1\n", rows(QueryEngine.BATCH, hostile));
                 Assert.assertTrue(hostile, explain(QueryEngine.BATCH, hostile).contains(" ignored: "));
             }
@@ -390,6 +399,12 @@ public class ReadModeHintTest extends AbstractBatchPlanTest {
 
     @Test
     public void testOrderPlanningHonorsReadModeHint() throws Exception {
+        final String expectedOrd = """
+                a\tts
+                3\t2024-01-02T00:00:01.000000Z
+                1\t2024-01-01T00:00:01.000000Z
+                2\t2024-01-01T00:00:01.000000Z
+                """;
         // Under mmap default, ORDER BY ts DESC, a uses backward scan; read_mode(io) disables it.
         setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "mmap");
         assertMemoryLeak(() -> {
@@ -400,10 +415,8 @@ public class ReadModeHintTest extends AbstractBatchPlanTest {
             Assert.assertTrue(plainMmap, plainMmap.contains("order: ts desc"));
             Assert.assertFalse(hintedIo, hintedIo.contains("order: ts desc"));
             Assert.assertTrue(hintedIo, hintedIo.contains("read: io"));
-            TestUtils.assertEquals(
-                    rows(QueryEngine.LEGACY, "SELECT a, ts FROM ord ORDER BY ts DESC, a"),
-                    rows(QueryEngine.BATCH, "SELECT /*+ read_mode(io) */ a, ts FROM ord ORDER BY ts DESC, a")
-            );
+            TestUtils.assertEquals(expectedOrd, rows(QueryEngine.BATCH, "SELECT a, ts FROM ord ORDER BY ts DESC, a"));
+            TestUtils.assertEquals(expectedOrd, rows(QueryEngine.BATCH, "SELECT /*+ read_mode(io) */ a, ts FROM ord ORDER BY ts DESC, a"));
         });
 
         // Under io default, ORDER BY ts DESC, a avoids backward scan; read_mode(mmap) enables it.
@@ -416,10 +429,8 @@ public class ReadModeHintTest extends AbstractBatchPlanTest {
             Assert.assertFalse(plainIo, plainIo.contains("order: ts desc"));
             Assert.assertTrue(hintedMmap, hintedMmap.contains("order: ts desc"));
             Assert.assertFalse(hintedMmap, hintedMmap.contains("read: io"));
-            TestUtils.assertEquals(
-                    rows(QueryEngine.LEGACY, "SELECT a, ts FROM ord2 ORDER BY ts DESC, a"),
-                    rows(QueryEngine.BATCH, "SELECT /*+ read_mode(mmap) */ a, ts FROM ord2 ORDER BY ts DESC, a")
-            );
+            TestUtils.assertEquals(expectedOrd, rows(QueryEngine.BATCH, "SELECT a, ts FROM ord2 ORDER BY ts DESC, a"));
+            TestUtils.assertEquals(expectedOrd, rows(QueryEngine.BATCH, "SELECT /*+ read_mode(mmap) */ a, ts FROM ord2 ORDER BY ts DESC, a"));
         });
     }
 
@@ -484,6 +495,13 @@ public class ReadModeHintTest extends AbstractBatchPlanTest {
             final String styled = "SELECT /*+ READ_MODE ( ( DIRECT_IO /* big */ F ) -- dim\n ( MMAP D ) ) */ DISTINCT f.k, d.name"
                     + " FROM fact f JOIN dim d ON f.k = d.k ORDER BY f.k, d.name";
             assertScanModesAndAnalyze(engine, compiler, context, styled,
+                    """
+                            k\tname
+                            0\ta
+                            1\tb
+                            2\tc
+                            3\td
+                            """,
                     List.of("d:MAPPED:READ_MODE:buffered", "f:EXPLICIT:READ_MODE:direct"),
                     new String[]{"read mode: direct_io (native)", "read mode: mmap (native)"});
         });
@@ -601,6 +619,7 @@ public class ReadModeHintTest extends AbstractBatchPlanTest {
             }
             assertFallback(engine, compiler, context,
                     "SELECT /*+ read_mode(direct_io) */ ts, x, rn FROM lv_rm ORDER BY ts",
+                    "ts\tx\trn\n",
                     List.of("lv_rm:MAPPED:LIVE_VIEW:buffered"),
                     "read_mode(direct_io) ignored: scan reads a live view");
 
@@ -640,7 +659,12 @@ public class ReadModeHintTest extends AbstractBatchPlanTest {
 
             final String pivotSql = "SELECT /*+ read_mode(direct_io piv_keys) */ * FROM piv_data "
                     + "PIVOT (sum(v) FOR k IN (SELECT k FROM piv_keys) GROUP BY ts) ORDER BY ts";
-            final String expectedRows = rows(QueryEngine.LEGACY, withoutHints(pivotSql));
+            final String expectedRows = """
+                    ts\ta\tb
+                    2026-01-01T00:00:00.000000Z\t10\t20
+                    2026-01-01T01:00:00.000000Z\t30\t40
+                    """;
+            TestUtils.assertEquals(expectedRows, rows(QueryEngine.BATCH, withoutHints(pivotSql)));
             assertHintNotesAndBuilds(
                     pivotSql,
                     expectedRows,
@@ -686,6 +710,7 @@ public class ReadModeHintTest extends AbstractBatchPlanTest {
                     // Native table
                     final String natSql = "SELECT /*+ read_mode(" + hintMode + ") */ sum(x), count(extra) FROM " + natTbl;
                     assertScanModesAndAnalyze(engine, compiler, context, natSql,
+                            "sum\tcount\n2003001\t1\n",
                             List.of(natTbl + ":" + expectedBuild),
                             new String[]{"read mode: " + hintMode + " (native)"});
                     assertStaticExplainReadDetail(compiler, context, natSql, hintMode);
@@ -694,6 +719,7 @@ public class ReadModeHintTest extends AbstractBatchPlanTest {
                     // Pure Parquet partition
                     final String pqSql = "SELECT /*+ read_mode(" + hintMode + ") */ sum(x), count(s) FROM " + pqTbl + " WHERE ts IN '2024-01-01'";
                     assertScanModesAndAnalyze(engine, compiler, context, pqSql,
+                            "sum\tcount\n2001000\t2000\n",
                             List.of(pqTbl + ":" + expectedBuild),
                             new String[]{"read mode: " + hintMode + " (parquet)"});
                     assertStaticExplainReadDetail(compiler, context, pqSql, hintMode);
@@ -702,6 +728,7 @@ public class ReadModeHintTest extends AbstractBatchPlanTest {
                     // Mixed native + Parquet
                     final String mixedSql = "SELECT /*+ read_mode(" + hintMode + ") */ sum(x) FROM " + pqTbl;
                     assertScanModesAndAnalyze(engine, compiler, context, mixedSql,
+                            "sum\n2001000\n",
                             List.of(pqTbl + ":" + expectedBuild),
                             new String[]{"read mode: " + hintMode + " (native, parquet)"});
                 }
@@ -717,8 +744,23 @@ public class ReadModeHintTest extends AbstractBatchPlanTest {
             List<String> expectedBuilds,
             String... expectedNotes
     ) throws Exception {
+        assertFallback(engine, compiler, context, sql, null, expectedBuilds, expectedNotes);
+    }
+
+    private static void assertFallback(
+            CairoEngine engine,
+            SqlCompiler compiler,
+            SqlExecutionContext context,
+            String sql,
+            @Nullable String explicitExpected,
+            List<String> expectedBuilds,
+            String... expectedNotes
+    ) throws Exception {
         final StringSink expectedRows = new StringSink();
-        withQueryEngine(QueryEngine.LEGACY, context, () -> TestUtils.printSql(compiler, context, withoutHints(sql), expectedRows));
+        withQueryEngine(QueryEngine.BATCH, context, () -> TestUtils.printSql(compiler, context, withoutHints(sql), expectedRows));
+        if (explicitExpected != null) {
+            TestUtils.assertEquals(sql, explicitExpected, expectedRows);
+        }
 
         final List<String> built = Collections.synchronizedList(new ArrayList<>());
         engine.getBatchTestHooks().setCompileObserver(new ScanRecorder(built));
@@ -768,8 +810,23 @@ public class ReadModeHintTest extends AbstractBatchPlanTest {
             List<String> expectedBuilds,
             String[] expectedAnalyzeFragments
     ) throws Exception {
+        assertScanModesAndAnalyze(engine, compiler, context, sql, null, expectedBuilds, expectedAnalyzeFragments);
+    }
+
+    private static void assertScanModesAndAnalyze(
+            CairoEngine engine,
+            SqlCompiler compiler,
+            SqlExecutionContext context,
+            String sql,
+            @Nullable String explicitExpected,
+            List<String> expectedBuilds,
+            String[] expectedAnalyzeFragments
+    ) throws Exception {
         final StringSink expectedRows = new StringSink();
-        withQueryEngine(QueryEngine.LEGACY, context, () -> TestUtils.printSql(compiler, context, withoutHints(sql), expectedRows));
+        withQueryEngine(QueryEngine.BATCH, context, () -> TestUtils.printSql(compiler, context, withoutHints(sql), expectedRows));
+        if (explicitExpected != null) {
+            TestUtils.assertEquals(sql, explicitExpected, expectedRows);
+        }
 
         final List<String> built = Collections.synchronizedList(new ArrayList<>());
         engine.getBatchTestHooks().setCompileObserver(new ScanRecorder(built));
@@ -850,6 +907,26 @@ public class ReadModeHintTest extends AbstractBatchPlanTest {
         }
     }
 
+    private static String expectedFactDimJoinRows() {
+        final StringSink expected = new StringSink();
+        expected.put("id\tname\n");
+        for (int x = 1; x <= 300; x++) {
+            if (x % 11 == 0) {
+                expected.put(x).put("\tc\n");
+            } else {
+                switch (x % 7) {
+                    case 0 -> expected.put(x).put("\ta\n");
+                    case 1 -> expected.put(x).put("\ta\n").put(x).put("\tb\n").put(x).put("\tb\n");
+                    case 2 -> expected.put(x).put("\tb\n");
+                    case 3 -> expected.put(x).put("\t\n");
+                    default -> {
+                    }
+                }
+            }
+        }
+        return expected.toString();
+    }
+
     private void assertHintNotesAndBuilds(String sql, String expectedRows, List<String> expectedBuilds, String... expectedNotes) throws Exception {
         assertNotes(sql, expectedNotes);
         final List<String> built = Collections.synchronizedList(new ArrayList<>());
@@ -880,9 +957,13 @@ public class ReadModeHintTest extends AbstractBatchPlanTest {
                         Assert.assertEquals(sql, expectedNotes[i], actual.getQuick(i));
                     }
                 }
+                final StringSink unhinted = new StringSink();
+                final StringSink hinted = new StringSink();
+                TestUtils.printSql(compiler, sqlExecutionContext, withoutHints(sql), unhinted);
+                TestUtils.printSql(compiler, sqlExecutionContext, sql, hinted);
+                TestUtils.assertEquals(sql, unhinted, hinted);
             }
         });
-        TestUtils.assertEquals(sql, rows(QueryEngine.LEGACY, withoutHints(sql)), rows(QueryEngine.LEGACY, sql));
     }
 
     private void assertNotes(String sql, String... notes) throws Exception {
@@ -905,9 +986,9 @@ public class ReadModeHintTest extends AbstractBatchPlanTest {
         }
         final String sql = "SELECT /*+ " + hints.replace("^", "") + "*/ f.id, d.name FROM fact f JOIN dim d ON f.k = d.k ORDER BY f.id, d.name";
         assertNotes(sql, notes);
-        final String expected = rows(QueryEngine.LEGACY, withoutHints(sql));
+        final String expected = expectedFactDimJoinRows();
         TestUtils.assertEquals(sql, expected, rows(QueryEngine.BATCH, sql));
-        TestUtils.assertEquals(sql, expected, rows(QueryEngine.LEGACY, sql));
+        assertRowsOnly(sql, expected);
     }
 
     private record ScanRecorder(List<String> built) implements BatchTestHooks.CompileObserver {

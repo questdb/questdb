@@ -1,6 +1,6 @@
-use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
+use parquet2::bloom_filter::BloomFilterBuilder;
 use parquet2::page::Page;
 
 use crate::parquet::error::ParquetResult;
@@ -35,11 +35,11 @@ fn encode_column_chunk<F>(
     first_partition_start: usize,
     last_partition_end: usize,
     rows_per_page: usize,
-    bloom_set: Option<Arc<Mutex<HashSet<u64>>>>,
+    bloom_set: Option<Arc<Mutex<BloomFilterBuilder>>>,
     mut emit: F,
 ) -> ParquetResult<Vec<Page>>
 where
-    F: FnMut(PageRowWindow, Option<&mut HashSet<u64>>) -> ParquetResult<Page>,
+    F: FnMut(PageRowWindow, Option<&mut BloomFilterBuilder>) -> ParquetResult<Page>,
 {
     let total_rows = column_chunk_row_count(columns, first_partition_start, last_partition_end);
     if total_rows == 0 {

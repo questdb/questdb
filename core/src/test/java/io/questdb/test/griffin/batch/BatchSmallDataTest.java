@@ -27,6 +27,7 @@ package io.questdb.test.griffin.batch;
 import io.questdb.Metrics;
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoEngine;
+import io.questdb.cairo.CursorPrinter;
 import io.questdb.cairo.sql.BindVariableService;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
@@ -48,6 +49,9 @@ import io.questdb.mp.continuation.FiberWaitCoordinator;
 import io.questdb.mp.continuation.LaunchResult;
 import io.questdb.mp.continuation.TaskWait;
 import io.questdb.std.Misc;
+import io.questdb.std.Numbers;
+import io.questdb.std.datetime.microtime.Micros;
+import io.questdb.std.datetime.microtime.MicrosFormatUtils;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.mp.TestWorkerPool;
@@ -56,13 +60,16 @@ import org.junit.After;
 import org.junit.Assert;
 import org.junit.Test;
 
+import java.util.Arrays;
+import java.util.Locale;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * A step of a parallel plan that finds at most one batch of rows, 2_048, runs on the thread of the query alone and
  * launches no task; one that finds more shares them in morsels that follow their number, between no more drivers than
- * find one. The rows of each query come from legacy, and the launches from the runtime of the workers.
+ * find one. Each query is verified against independently computed expected rows, and the launches come from the
+ * runtime of the workers.
  */
 public class BatchSmallDataTest extends AbstractCairoTest {
     private static final int MORSEL_ROWS = TableScan.MORSEL_ROW_LIMIT;
@@ -80,21 +87,24 @@ public class BatchSmallDataTest extends AbstractCairoTest {
             createIndexed(engine, context);
             // the first driver runs alone for a time, which does not pass
             setCurrentMicros(0);
-            for (String sql : new String[]{
-                    "SELECT * FROM t LIMIT 5",
-                    "SELECT v FROM t LIMIT 100_000, 100_005",
-                    "SELECT v + 1 w FROM t LIMIT 2_048",
-                    "SELECT * FROM t WHERE v % 3 = 0 LIMIT 5",
-                    "SELECT * FROM t WHERE v % 3 = 0 LIMIT 10, 15",
-                    "SELECT * FROM t WHERE s = 's7' LIMIT 5",
-                    "SELECT * FROM t WHERE s = 's7' AND v % 3 = 0 LIMIT 5",
-                    "SELECT * FROM t WHERE s IN ('s7', 's9') LIMIT 5",
-                    "SELECT * FROM t WHERE s = 's7' ORDER BY ts DESC LIMIT 5",
-                    "SELECT v, row_number() OVER () n FROM t LIMIT 5",
-                    "SELECT v FROM t UNION ALL SELECT -v FROM t LIMIT 5",
-            }) {
-                assertLaunches(true, sql, engine, compiler, context, runtime);
-                Assert.assertEquals(sql, 1, assertRows(sql, compiler, context).getMetric(Metric.ACTIVE_DRIVERS));
+            final String[][] cases = {
+                    {"SELECT * FROM t LIMIT 5", expectedIndexedRows(1, 5, 1)},
+                    {"SELECT v FROM t LIMIT 100_000, 100_005", expectedLongCol("v", 100_001, 5, 1)},
+                    {"SELECT v + 1 w FROM t LIMIT 2_048", expectedLongCol("w", 2, 2_048, 1)},
+                    {"SELECT * FROM t WHERE v % 3 = 0 LIMIT 5", expectedIndexedRows(3, 5, 3)},
+                    {"SELECT * FROM t WHERE v % 3 = 0 LIMIT 10, 15", expectedIndexedRows(33, 5, 3)},
+                    {"SELECT * FROM t WHERE s = 's7' LIMIT 5", expectedIndexedRows(7, 5, 100)},
+                    {"SELECT * FROM t WHERE s = 's7' AND v % 3 = 0 LIMIT 5", expectedIndexedRows(207, 5, 300)},
+                    {"SELECT * FROM t WHERE s IN ('s7', 's9') LIMIT 5", expectedIndexedList(7, 9, 107, 109, 207)},
+                    {"SELECT * FROM t WHERE s = 's7' ORDER BY ts DESC LIMIT 5", expectedIndexedList(2_999_907, 2_999_807, 2_999_707, 2_999_607, 2_999_507)},
+                    {"SELECT v, row_number() OVER () n FROM t LIMIT 5", "v\tn\n1\t1\n2\t2\n3\t3\n4\t4\n5\t5\n"},
+                    {"SELECT v FROM t UNION ALL SELECT -v FROM t LIMIT 5", "v\n1\n2\n3\n4\n5\n"},
+            };
+            for (String[] entry : cases) {
+                final String sql = entry[0];
+                final String expected = entry[1];
+                assertLaunches(true, sql, expected, engine, compiler, context, runtime);
+                Assert.assertEquals(sql, 1, assertRows(sql, expected, compiler, context).getMetric(Metric.ACTIVE_DRIVERS));
             }
         });
     }
@@ -128,20 +138,20 @@ public class BatchSmallDataTest extends AbstractCairoTest {
             });
             try {
                 setCurrentMicros(0);
-                for (String sql : new String[]{
-                        "SELECT * FROM t LIMIT 5",
-                        "SELECT * FROM t WHERE v % 3 = 0 LIMIT 5",
-                        "SELECT * FROM t WHERE s = 's7' LIMIT 5",
-                }) {
-                    context.setQueryEngine(QueryEngine.LEGACY);
-                    final StringSink expected = new StringSink();
-                    TestUtils.printSql(compiler, context, sql, expected);
-                    context.setQueryEngine(QueryEngine.BATCH);
+                final String[][] cases = {
+                        {"SELECT * FROM t LIMIT 5", expectedIndexedRows(1, 5, 1)},
+                        {"SELECT * FROM t WHERE v % 3 = 0 LIMIT 5", expectedIndexedRows(3, 5, 3)},
+                        {"SELECT * FROM t WHERE s = 's7' LIMIT 5", expectedIndexedRows(7, 5, 100)},
+                };
+                context.setQueryEngine(QueryEngine.BATCH);
+                for (String[] entry : cases) {
+                    final String sql = entry[0];
+                    final String expected = entry[1];
                     try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
                         for (int count = 0; count < 4; count++) {
                             waits.set(count);
                             // the columns of the filter, those of the rows it keeps, and then the others join the driver
-                            assertLaunches(count < 3, expected.toString(), factory, context, runtime);
+                            assertLaunches(count < 3, expected, factory, context, runtime);
                             Assert.assertTrue(sql, waits.get() <= 0);
                         }
                     }
@@ -156,19 +166,22 @@ public class BatchSmallDataTest extends AbstractCairoTest {
     public void testBriefReadThatFindsFewRowsGoesOnWithEveryDriver() throws Exception {
         assertOnWorkers((engine, compiler, context, runtime) -> {
             createIndexed(engine, context);
-            for (String sql : new String[]{
+            final String[][] cases = {
                     // no filter reads 24 MB in the time that the first driver runs alone
-                    "SELECT * FROM t WHERE v > 2_999_990 LIMIT 5",
-                    "SELECT * FROM t WHERE v < 0 LIMIT 5",
-                    "SELECT * FROM t WHERE v > 2_999_990 LIMIT 3, 7",
-                    "SELECT v FROM t WHERE v % 1_000_000 = 999_999 LIMIT 5",
+                    {"SELECT * FROM t WHERE v > 2_999_990 LIMIT 5", expectedIndexedRows(2_999_991, 5, 1)},
+                    {"SELECT * FROM t WHERE v < 0 LIMIT 5", "v\ts\tts\n"},
+                    {"SELECT * FROM t WHERE v > 2_999_990 LIMIT 3, 7", expectedIndexedRows(2_999_994, 4, 1)},
+                    {"SELECT v FROM t WHERE v % 1_000_000 = 999_999 LIMIT 5", "v\n999999\n1999999\n2999999\n"},
                     // these read more than a batch
-                    "SELECT * FROM t WHERE v % 3 = 0 LIMIT 5_000, 5_005",
-                    "SELECT v FROM t LIMIT 100_000",
-                    "SELECT v FROM t WHERE v % 3 = 0 LIMIT -5",
-            }) {
-                assertLaunches(false, sql, engine, compiler, context, runtime);
-                Assert.assertEquals(sql, 5, assertRows(sql, compiler, context).getMetric(Metric.ACTIVE_DRIVERS));
+                    {"SELECT * FROM t WHERE v % 3 = 0 LIMIT 5_000, 5_005", expectedIndexedRows(15_003, 5, 3)},
+                    {"SELECT v FROM t LIMIT 100_000", expectedLongCol("v", 1, 100_000, 1)},
+                    {"SELECT v FROM t WHERE v % 3 = 0 LIMIT -5", expectedLongCol("v", 2_999_988, 5, 3)},
+            };
+            for (String[] entry : cases) {
+                final String sql = entry[0];
+                final String expected = entry[1];
+                assertLaunches(false, sql, expected, engine, compiler, context, runtime);
+                Assert.assertEquals(sql, 5, assertRows(sql, expected, compiler, context).getMetric(Metric.ACTIVE_DRIVERS));
             }
         });
     }
@@ -181,13 +194,16 @@ public class BatchSmallDataTest extends AbstractCairoTest {
             engine.execute("ALTER TABLE p CONVERT PARTITION TO PARQUET WHERE ts >= 0", context);
             setCurrentMicros(0);
             setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 256L << 20);
-            for (String sql : new String[]{
-                    "SELECT * FROM p LIMIT 5",
-                    "SELECT * FROM p WHERE v % 3 = 0 LIMIT 5",
-                    "SELECT * FROM p WHERE s = 's7' LIMIT 5",
-            }) {
-                assertLaunches(true, sql, engine, compiler, context, runtime);
-                Assert.assertEquals(sql, 1, assertRows(sql, compiler, context).getMetric(Metric.ACTIVE_DRIVERS));
+            final String[][] cases = {
+                    {"SELECT * FROM p LIMIT 5", expectedIndexedRows(1, 5, 1)},
+                    {"SELECT * FROM p WHERE v % 3 = 0 LIMIT 5", expectedIndexedRows(3, 5, 3)},
+                    {"SELECT * FROM p WHERE s = 's7' LIMIT 5", expectedIndexedRows(7, 5, 100)},
+            };
+            for (String[] entry : cases) {
+                final String sql = entry[0];
+                final String expected = entry[1];
+                assertLaunches(true, sql, expected, engine, compiler, context, runtime);
+                Assert.assertEquals(sql, 1, assertRows(sql, expected, compiler, context).getMetric(Metric.ACTIVE_DRIVERS));
             }
         });
     }
@@ -198,7 +214,13 @@ public class BatchSmallDataTest extends AbstractCairoTest {
             createIndexed(engine, context);
             setCurrentMicros(0);
             final BindVariableService binds = context.getBindVariableService();
-            for (String table : new String[]{"t", "(SELECT * FROM t WHERE v % 3 = 0)"}) {
+            final String[] tables = {"t", "(SELECT * FROM t WHERE v % 3 = 0)"};
+            final long[] steps = {1L, 3L};
+            final long[] totals = {3_000_000L, 1_000_000L};
+            for (int t = 0; t < tables.length; t++) {
+                final String table = tables[t];
+                final long step = steps[t];
+                final long total = totals[t];
                 binds.clear();
                 binds.setLong("n", 1);
                 context.setQueryEngine(QueryEngine.BATCH);
@@ -206,10 +228,7 @@ public class BatchSmallDataTest extends AbstractCairoTest {
                     // one factory: few rows, many, none, the last ones, and few again
                     for (long rows : new long[]{5, 100_000, 0, -5, 2_048, 2_049}) {
                         binds.setLong("n", rows);
-                        context.setQueryEngine(QueryEngine.LEGACY);
-                        final StringSink expected = new StringSink();
-                        TestUtils.printSql(compiler, context, "SELECT v FROM " + table + " LIMIT " + rows, expected);
-                        context.setQueryEngine(QueryEngine.BATCH);
+                        final String expected = expectedLimitV(total, step, rows);
                         final PlanAnalysis evidence;
                         try (BatchMetrics scope = BatchMetrics.open(); RecordCursor cursor = factory.getCursor(context)) {
                             TestUtils.assertCursor(expected, cursor, factory.getMetadata(), true, new StringSink());
@@ -245,48 +264,63 @@ public class BatchSmallDataTest extends AbstractCairoTest {
                     {3_000_000, 3 * MorselCutTest.countMorselsOf(MORSEL_ROWS, 1_000_000), 5},
             };
             for (long[] table : tables) {
-                engine.execute("CREATE TABLE t AS (SELECT (x % 10)::INT k, x v FROM long_sequence(" + table[0] + "))", context);
-                assertDrivers("SELECT count(*) c FROM t WHERE v % 3 <> 0", table[1], (int) table[2], compiler, context);
+                final long n = table[0];
+                engine.execute("CREATE TABLE t AS (SELECT (x % 10)::INT k, x v FROM long_sequence(" + n + "))", context);
+                assertDrivers("SELECT count(*) c FROM t WHERE v % 3 <> 0", "c\n" + (n - n / 3) + "\n", table[1], (int) table[2], compiler, context);
                 engine.execute("DROP TABLE t", context);
             }
             engine.execute("CREATE TABLE t AS (SELECT (x % 10)::INT k, x v FROM long_sequence(20_000))", context);
             engine.execute("CREATE TABLE big AS (SELECT (x % 10)::INT k, x w FROM long_sequence(5_000))", context);
             // each row meets many others, which makes the morsels no shorter; the rows of big are one morsel of its own drivers
             final int twentyKMorsels = isExplicitRead() ? 1 : 2;
-            assertDrivers("SELECT count(*) c FROM t CROSS JOIN big WHERE t.v <= 20 AND big.w <= 9", twentyKMorsels + 1, twentyKMorsels, compiler, context);
-            assertDrivers("SELECT sum(v / 3.0) s FROM t", 2, 2, compiler, context);
+            assertDrivers("SELECT count(*) c FROM t CROSS JOIN big WHERE t.v <= 20 AND big.w <= 9", "c\n180\n", twentyKMorsels + 1, twentyKMorsels, compiler, context);
+            final String sumSql = "SELECT sum(v / 3.0) s FROM t";
+            context.setQueryEngine(QueryEngine.BATCH);
+            final PlanAnalysis sumEvidence;
+            try (RecordCursorFactory factory = compiler.compile(sumSql, context).getRecordCursorFactory();
+                 BatchMetrics scope = BatchMetrics.open();
+                 RecordCursor cursor = factory.getCursor(context)) {
+                Assert.assertTrue(cursor.hasNext());
+                Assert.assertEquals(66_670_000.0, cursor.getRecord().getDouble(0), 1e-4);
+                Assert.assertFalse(cursor.hasNext());
+                sumEvidence = scope.metrics();
+            }
+            Assert.assertEquals(sumSql, 2, sumEvidence.getMetric(Metric.MORSELS));
+            Assert.assertEquals(sumSql, 2, sumEvidence.getMetric(Metric.ACTIVE_DRIVERS));
         });
     }
 
     @Test
     public void testEachStepOfSmallTablesRunsOnTheThreadOfTheQuery() throws Exception {
         assertOnWorkers((engine, compiler, context, runtime) -> {
-            for (String sql : new String[]{
-                    "SELECT k, v FROM a WHERE v % 3 = 0 ORDER BY v",
-                    "SELECT count(*), sum(v) FROM a WHERE v > 7",
-                    "SELECT k, count(*) c, sum(v) s FROM a GROUP BY k ORDER BY k",
-                    "SELECT s, count(*) c FROM (SELECT k, sum(v) % 5 s FROM a GROUP BY k) GROUP BY s ORDER BY s",
-                    "SELECT k, s FROM (SELECT k, sum(v) s FROM a GROUP BY k) WHERE s > 50_000 ORDER BY k",
-                    "SELECT DISTINCT k FROM a ORDER BY k",
-                    "SELECT a.v, b.w FROM a JOIN b ON a.k = b.k ORDER BY a.v, b.w",
-                    "SELECT a.v, b.w FROM a LEFT JOIN b ON a.k = b.k AND b.w > 3 ORDER BY a.v, b.w",
-                    "SELECT a.v, b.w FROM a FULL JOIN b ON a.k = b.k AND b.w > 3 ORDER BY a.v, b.w",
-                    "SELECT count(*), sum(a.v + b.w) FROM a CROSS JOIN b",
-                    "SELECT count(*), sum(a.v) FROM a JOIN b ON a.v > b.w * 10",
-                    "SELECT k, sum(v) s FROM (SELECT k, v FROM a UNION ALL SELECT k, w FROM b) GROUP BY k ORDER BY k",
-                    "SELECT a.k, count(*) c FROM a JOIN (SELECT k, max(w) m FROM b GROUP BY k) d ON a.k = d.k GROUP BY a.k ORDER BY a.k",
-            }) {
-                assertLaunches(true, sql, engine, compiler, context, runtime);
+            final String[][] ownerCases = {
+                    {"SELECT k, v FROM a WHERE v % 3 = 0 ORDER BY v", expectedAMod3()},
+                    {"SELECT count(*), sum(v) FROM a WHERE v > 7", "count\tsum\n993\t500472\n"},
+                    {"SELECT k, count(*) c, sum(v) s FROM a GROUP BY k ORDER BY k", expectedAGroupBy()},
+                    {"SELECT s, count(*) c FROM (SELECT k, sum(v) % 5 s FROM a GROUP BY k) GROUP BY s ORDER BY s", "s\tc\n0\t10\n"},
+                    {"SELECT k, s FROM (SELECT k, sum(v) s FROM a GROUP BY k) WHERE s > 50_000 ORDER BY k", "k\ts\n0\t50500\n6\t50100\n7\t50200\n8\t50300\n9\t50400\n"},
+                    {"SELECT DISTINCT k FROM a ORDER BY k", "k\n0\n1\n2\n3\n4\n5\n6\n7\n8\n9\n"},
+                    {"SELECT a.v, b.w FROM a JOIN b ON a.k = b.k ORDER BY a.v, b.w", expectedAJoinB(0)},
+                    {"SELECT a.v, b.w FROM a LEFT JOIN b ON a.k = b.k AND b.w > 3 ORDER BY a.v, b.w", expectedAJoinB(1)},
+                    {"SELECT a.v, b.w FROM a FULL JOIN b ON a.k = b.k AND b.w > 3 ORDER BY a.v, b.w", expectedAJoinB(2)},
+                    {"SELECT count(*), sum(a.v + b.w) FROM a CROSS JOIN b", "count\tsum\n14000\t7112000\n"},
+                    {"SELECT count(*), sum(a.v) FROM a JOIN b ON a.v > b.w * 10", expectedARangeJoinB()},
+                    {"SELECT k, sum(v) s FROM (SELECT k, v FROM a UNION ALL SELECT k, w FROM b) GROUP BY k ORDER BY k", expectedAUnionAllB()},
+                    {"SELECT a.k, count(*) c FROM a JOIN (SELECT k, max(w) m FROM b GROUP BY k) d ON a.k = d.k GROUP BY a.k ORDER BY a.k", "k\tc\n0\t100\n1\t100\n2\t100\n3\t100\n4\t100\n5\t100\n6\t100\n"},
+            };
+            for (String[] entry : ownerCases) {
+                assertLaunches(true, entry[0], entry[1], engine, compiler, context, runtime);
             }
             // Queries whose work bound exceeds one batch or that open a shared result under explicit I/O stay on the
             // owner in mapped mode while explicit I/O dispatches them to a worker.
-            for (String sql : new String[]{
-                    "SELECT b.k, sum(a.v) s FROM a JOIN b ON a.k = b.k JOIN b c ON b.k = c.k GROUP BY b.k ORDER BY b.k",
+            final String[][] sharedCases = {
+                    {"SELECT b.k, sum(a.v) s FROM a JOIN b ON a.k = b.k JOIN b c ON b.k = c.k GROUP BY b.k ORDER BY b.k", expectedAJoinBB()},
                     // shared rows that their readers take as they come, and some that are stored
-                    "SELECT a.k, sum(a.v) s FROM a JOIN b ON a.k = b.k GROUP BY a.k HAVING sum(a.v) > (SELECT sum(a.v) / 9 FROM a JOIN b ON a.k = b.k) ORDER BY a.k",
-                    "WITH g AS (SELECT k, sum(v) s FROM a GROUP BY k) SELECT k FROM g WHERE s = (SELECT max(s) FROM g) ORDER BY k",
-            }) {
-                assertLaunches(!isExplicitRead(), sql, engine, compiler, context, runtime);
+                    {"SELECT a.k, sum(a.v) s FROM a JOIN b ON a.k = b.k GROUP BY a.k HAVING sum(a.v) > (SELECT sum(a.v) / 9 FROM a JOIN b ON a.k = b.k) ORDER BY a.k", expectedAJoinBHaving()},
+                    {"WITH g AS (SELECT k, sum(v) s FROM a GROUP BY k) SELECT k FROM g WHERE s = (SELECT max(s) FROM g) ORDER BY k", "k\n0\n"},
+            };
+            for (String[] entry : sharedCases) {
+                assertLaunches(!isExplicitRead(), entry[0], entry[1], engine, compiler, context, runtime);
             }
         });
     }
@@ -300,12 +334,15 @@ public class BatchSmallDataTest extends AbstractCairoTest {
                         + " x v, timestamp_sequence('2024-01-01', 14_400_000) ts FROM long_sequence(24_000)), INDEX(s TYPE " + type + ")"
                         + " TIMESTAMP(ts) PARTITION BY DAY", context);
                 final String few = "SELECT v FROM t WHERE s = 'x'";
-                assertLaunches(true, few, engine, compiler, context, runtime);
-                assertLaunches(true, "SELECT v FROM t WHERE s IN ('x', 'y')", engine, compiler, context, runtime);
+                final String expectedX = expectedLongCol("v", 250, 96, 250);
+                final String expectedY = expectedLongCol("v", 23_991, 9, 1);
+                final String expectedXY = expectedIndexXY();
+                assertLaunches(true, few, expectedX, engine, compiler, context, runtime);
+                assertLaunches(true, "SELECT v FROM t WHERE s IN ('x', 'y')", expectedXY, engine, compiler, context, runtime);
                 engine.execute("ALTER TABLE t CONVERT PARTITION TO PARQUET WHERE ts < '2024-01-04'", context);
                 // a Parquet partition decodes its pages for the few rows, unless it has none of them
-                assertLaunches(false, few, engine, compiler, context, runtime);
-                assertLaunches(true, "SELECT v FROM t WHERE s = 'y'", engine, compiler, context, runtime);
+                assertLaunches(false, few, expectedX, engine, compiler, context, runtime);
+                assertLaunches(true, "SELECT v FROM t WHERE s = 'y'", expectedY, engine, compiler, context, runtime);
                 engine.execute("DROP TABLE t", context);
             }
         });
@@ -319,11 +356,12 @@ public class BatchSmallDataTest extends AbstractCairoTest {
             engine.execute("CREATE TABLE t AS (SELECT x v, (x * 864_000_000)::TIMESTAMP ts FROM long_sequence(20_000)) TIMESTAMP(ts) PARTITION BY DAY", context);
             final long fullMorsels = isExplicitRead() ? 201 + 1 : 99 + 1;
             for (String call : new String[]{"count(*)", "sum(v)"}) {
+                final boolean isSum = call.equals("sum(v)");
                 final String sql = "SELECT ts, " + call + " c FROM t SAMPLE BY 1d";
-                Assert.assertEquals(sql, fullMorsels, assertRows(sql, compiler, context).getMetric(Metric.MORSELS));
+                Assert.assertEquals(sql, fullMorsels, assertRows(sql, expectedDailyBuckets(201, isSum), compiler, context).getMetric(Metric.MORSELS));
                 // the third bucket ends in the fourth partition, and 5 drivers run up to 20 morsels ahead of the one the query
                 // reads
-                final long morsels = assertRows(sql + " LIMIT 3", compiler, context).getMetric(Metric.MORSELS);
+                final long morsels = assertRows(sql + " LIMIT 3", expectedDailyBuckets(3, isSum), compiler, context).getMetric(Metric.MORSELS);
                 Assert.assertTrue(sql + ", morsels=" + morsels, morsels <= 4 + 20);
             }
         });
@@ -338,19 +376,20 @@ public class BatchSmallDataTest extends AbstractCairoTest {
             engine.execute("CREATE TABLE t AS (SELECT (x % 10)::INT k, x v, (x * 10_000)::TIMESTAMP ts FROM long_sequence(3_000_000)) TIMESTAMP(ts) PARTITION BY DAY", context);
             // explicit reads cut the partition for 5 drivers
             final long morsels = isExplicitRead() ? 5 * MorselCutTest.countMorselsOf(MORSEL_ROWS, 600_000) : 3 * MorselCutTest.countMorselsOf(MORSEL_ROWS, 1_000_000);
-            for (String sql : new String[]{
+            final String[][] cases = {
                     // the count looks at the rows where a bucket may end
-                    "SELECT ts, count(*) c FROM t SAMPLE BY 1h",
-                    "SELECT timestamp_floor('1h', ts) b, count(*) c, count(*) + 1 d FROM t GROUP BY b ORDER BY b",
-                    "SELECT ts, sum(v) s FROM t SAMPLE BY 1h",
-                    "SELECT ts, count(*) c, sum(v) s FROM t SAMPLE BY 1h",
-                    "SELECT ts, count(*) FILTER (WHERE v % 3 = 0) c FROM t SAMPLE BY 1h",
-                    "SELECT ts, count(*) c FROM t WHERE v % 3 = 0 SAMPLE BY 1h",
-            }) {
-                assertDrivers(sql, morsels + 1, 5, compiler, context);
+                    {"SELECT ts, count(*) c FROM t SAMPLE BY 1h", expectedHourlyBuckets(0)},
+                    {"SELECT timestamp_floor('1h', ts) b, count(*) c, count(*) + 1 d FROM t GROUP BY b ORDER BY b", expectedHourlyBuckets(1)},
+                    {"SELECT ts, sum(v) s FROM t SAMPLE BY 1h", expectedHourlyBuckets(2)},
+                    {"SELECT ts, count(*) c, sum(v) s FROM t SAMPLE BY 1h", expectedHourlyBuckets(3)},
+                    {"SELECT ts, count(*) FILTER (WHERE v % 3 = 0) c FROM t SAMPLE BY 1h", expectedHourlyBuckets(4)},
+                    {"SELECT ts, count(*) c FROM t WHERE v % 3 = 0 SAMPLE BY 1h", expectedHourlyBuckets(4)},
+            };
+            for (String[] entry : cases) {
+                assertDrivers(entry[0], entry[1], morsels + 1, 5, compiler, context);
             }
             // the drivers order the groups, and one more morsel reads the few of them
-            assertDrivers("SELECT ts, k, count(*) c FROM t SAMPLE BY 1h ORDER BY ts, k", morsels + 1 + 1, 5, compiler, context);
+            assertDrivers("SELECT ts, k, count(*) c FROM t SAMPLE BY 1h ORDER BY ts, k", expectedHourlyKeyedBuckets(), morsels + 1 + 1, 5, compiler, context);
         });
     }
 
@@ -366,7 +405,7 @@ public class BatchSmallDataTest extends AbstractCairoTest {
                         + "FROM long_sequence(" + rows + ")) TIMESTAMP(ts) PARTITION BY DAY", context);
                 // no row of the frame has a value of it
                 engine.execute("ALTER TABLE t ADD COLUMN late VARCHAR", context);
-                for (String sql : new String[]{
+                final String[] queries = {
                         "SELECT * FROM t",
                         "SELECT s, u, v FROM t",
                         "SELECT id * 2 + i x, upper(v) w, s FROM t",
@@ -383,8 +422,28 @@ public class BatchSmallDataTest extends AbstractCairoTest {
                         "SELECT * FROM t LIMIT 2, 7",
                         "SELECT * FROM t LIMIT -5",
                         "SELECT * FROM t LIMIT -7, -2",
-                }) {
-                    final PlanAnalysis evidence = assertRowsNoLaunches(sql, compiler, context, runtime);
+                };
+                for (int q = 0; q < queries.length; q++) {
+                    final String sql = queries[q];
+                    // Obtain baseline output on BATCH via the general shared-driver path (bypassing single-frame fast path)
+                    // for queries projecting rnd_bin, and independently derived exact output for all deterministic queries.
+                    final String expected;
+                    final String deterministic = expectedOneFrameQuery(q, rows);
+                    if (deterministic != null) {
+                        expected = deterministic;
+                    } else {
+                        engine.getBatchTestHooks().setSmallDataShared(true);
+                        try {
+                            context.setQueryEngine(QueryEngine.BATCH);
+                            final StringSink baseline = new StringSink();
+                            TestUtils.printSql(compiler, context, sql, baseline);
+                            expected = baseline.toString();
+                        } finally {
+                            engine.getBatchTestHooks().setSmallDataShared(false);
+                        }
+                        Assert.assertEquals(sql + " row count", expectedOneFrameStarRowCount(q, rows) + 1, expected.lines().count());
+                    }
+                    final PlanAnalysis evidence = assertRowsNoLaunches(sql, expected, compiler, context, runtime);
                     Assert.assertTrue(sql + ", drivers=" + evidence.getMetric(Metric.ACTIVE_DRIVERS), evidence.getMetric(Metric.ACTIVE_DRIVERS) <= 1);
                     Assert.assertTrue(sql + ", morsels=" + evidence.getMetric(Metric.MORSELS), evidence.getMetric(Metric.MORSELS) <= 1);
                     if (!isExplicitRead()) {
@@ -405,7 +464,7 @@ public class BatchSmallDataTest extends AbstractCairoTest {
         assertOnWorkers((engine, compiler, context, runtime) -> {
             engine.execute("CREATE TABLE t AS (SELECT x id, ('s' || x % 3)::SYMBOL s FROM long_sequence(9))", context);
             // touch() reads the page frames of the scan in place of its rows
-            assertRows("SELECT touch(SELECT * FROM t)", compiler, context);
+            assertRows("SELECT touch(SELECT * FROM t)", "touch\n{\"data_pages\": 2, \"index_key_pages\":0, \"index_values_pages\": 0}\n", compiler, context);
             context.setQueryEngine(QueryEngine.BATCH);
             try (RecordCursorFactory factory = compiler.compile("SELECT id, s FROM t WHERE id > 1", context).getRecordCursorFactory()) {
                 try (RecordCursor cursor = factory.getCursor(context)) {
@@ -443,16 +502,23 @@ public class BatchSmallDataTest extends AbstractCairoTest {
             // no time passes until a driver looked at the clock so many times, and a second for each look from there on
             final AtomicLong looksLeft = new AtomicLong();
             testMicrosClock = () -> Math.max(0, -looksLeft.getAndDecrement()) * 1_000_000;
-            for (String sql : new String[]{
+            final String[] queries = {
                     "SELECT ts, sum(v) s FROM t SAMPLE BY 7h",
                     "SELECT ts, sum(v) s, first(v) f, last(v) l FROM t SAMPLE BY 11s",
                     "SELECT ts, k, sum(v) s, string_distinct_agg(k::STRING, ',') a FROM t SAMPLE BY 1h",
                     "SELECT ts, count(*) c FROM t WHERE v % 7 = 0 SAMPLE BY 1m LIMIT 1_000",
-            }) {
-                context.setQueryEngine(QueryEngine.LEGACY);
-                final StringSink expected = new StringSink();
-                TestUtils.printSql(compiler, context, sql, expected);
-                context.setQueryEngine(QueryEngine.BATCH);
+            };
+            final String[] expectedOutputs = {
+                    expectedJoinDriver7h(),
+                    expectedJoinDriver11s(),
+                    expectedJoinDriver1hCanonical(),
+                    expectedJoinDriver1m(),
+            };
+            context.setQueryEngine(QueryEngine.BATCH);
+            for (int q = 0; q < queries.length; q++) {
+                final String sql = queries[q];
+                final String expected = expectedOutputs[q];
+                final boolean isKeyedUnordered = q == 2;
                 try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
                     int joined = 0;
                     boolean hasLed = false;
@@ -460,7 +526,13 @@ public class BatchSmallDataTest extends AbstractCairoTest {
                         looksLeft.set(looks);
                         final long launches = runtime.getLaunchCount(LaunchResult.LAUNCHED);
                         try (RecordCursor cursor = factory.getCursor(context)) {
-                            TestUtils.assertCursor(expected, cursor, factory.getMetadata(), true, new StringSink());
+                            if (isKeyedUnordered) {
+                                final StringSink actual = new StringSink();
+                                CursorPrinter.println(cursor, factory.getMetadata(), actual, true, false);
+                                TestUtils.assertEquals(sql, expected, canonicalizeHourlyKeyedBuckets(actual.toString()));
+                            } else {
+                                TestUtils.assertCursor(expected, cursor, factory.getMetadata(), true, new StringSink());
+                            }
                         }
                         hasLed = launches == runtime.getLaunchCount(LaunchResult.LAUNCHED);
                         joined += hasLed ? 0 : 1;
@@ -477,9 +549,10 @@ public class BatchSmallDataTest extends AbstractCairoTest {
         assertOnWorkers((engine, compiler, context, runtime) -> {
             engine.execute("CREATE TABLE big AS (SELECT (x % 10)::INT k, x w FROM long_sequence(5_000))", context);
             assertLaunches(false, "SELECT /*+ leading(a big) */ a.v, count(*) c, sum(big.w) s FROM a JOIN big ON a.k = big.k WHERE a.v <= 20 GROUP BY a.v ORDER BY a.v",
-                    engine, compiler, context, runtime);
+                    expectedSmallJoinBig(), engine, compiler, context, runtime);
             // the rows of the probe are one morsel, whatever each of them costs, as they are one row group in DuckDB
-            assertLaunches(true, "SELECT count(*), sum(a.v + big.w) FROM a CROSS JOIN big WHERE a.v <= 20", engine, compiler, context, runtime);
+            assertLaunches(true, "SELECT count(*), sum(a.v + big.w) FROM a CROSS JOIN big WHERE a.v <= 20",
+                    "count\tsum\n100000\t251100000\n", engine, compiler, context, runtime);
         });
     }
 
@@ -493,27 +566,30 @@ public class BatchSmallDataTest extends AbstractCairoTest {
                 engine.execute("CREATE TABLE " + table + " AS (SELECT x id, (x % 7)::INT k, (x * 1_000_000)::TIMESTAMP ts FROM long_sequence(500))"
                         + " TIMESTAMP(ts) PARTITION BY HOUR", context);
             }
-            for (String sql : new String[]{
-                    "SELECT m.id, s.id FROM m SPLICE JOIN s ON (k)",
-                    "SELECT m.id, s.id FROM m SPLICE JOIN s",
-                    "SELECT count(*), sum(m.id) a, sum(s.id) b FROM m SPLICE JOIN s ON (k)",
+            final String expectedPairs500 = expectedSplicePairs(1, 500);
+            final String[][] firstCases = {
+                    {"SELECT m.id, s.id FROM m SPLICE JOIN s ON (k)", expectedPairs500},
+                    {"SELECT m.id, s.id FROM m SPLICE JOIN s", expectedPairs500},
+                    {"SELECT count(*), sum(m.id) a, sum(s.id) b FROM m SPLICE JOIN s ON (k)", "count\ta\tb\n500\t125250\t125250\n"},
                     // its phases come before and behind those of other inputs
-                    "SELECT id FROM m UNION ALL SELECT s.id FROM m SPLICE JOIN s ON (k) UNION ALL SELECT id FROM s",
+                    {"SELECT id FROM m UNION ALL SELECT s.id FROM m SPLICE JOIN s ON (k) UNION ALL SELECT id FROM s", expectedSpliceUnion(500)},
                     // the first driver leads the others, and does not find the rows in the first round
-                    "SELECT m.id, s.id FROM m SPLICE JOIN s ON (k) WHERE s.id > 400 LIMIT 5"
-            }) {
-                assertLaunches(true, sql, engine, compiler, context, runtime);
+                    {"SELECT m.id, s.id FROM m SPLICE JOIN s ON (k) WHERE s.id > 400 LIMIT 5", expectedSplicePairs(401, 405)},
+            };
+            for (String[] entry : firstCases) {
+                assertLaunches(true, entry[0], entry[1], engine, compiler, context, runtime);
             }
             // more rows than one thread takes alone: the first driver leads for a time that does not pass
             for (String table : new String[]{"m", "s"}) {
                 engine.execute("INSERT INTO " + table + " SELECT 500 + x, x % 7, ((500 + x) * 1_000_000)::TIMESTAMP FROM long_sequence(9_500)", context);
             }
             setCurrentMicros(0);
-            for (String sql : new String[]{
-                    "SELECT m.id, s.id FROM m SPLICE JOIN s ON (k) WHERE s.id > 9_000 LIMIT 5",
-                    "SELECT m.id, s.id FROM m SPLICE JOIN s ON (k) WHERE s.id > 20_000 LIMIT 5"
-            }) {
-                assertLaunches(true, sql, engine, compiler, context, runtime);
+            final String[][] secondCases = {
+                    {"SELECT m.id, s.id FROM m SPLICE JOIN s ON (k) WHERE s.id > 9_000 LIMIT 5", expectedSplicePairs(9_001, 9_005)},
+                    {"SELECT m.id, s.id FROM m SPLICE JOIN s ON (k) WHERE s.id > 20_000 LIMIT 5", "id\tid1\n"},
+            };
+            for (String[] entry : secondCases) {
+                assertLaunches(true, entry[0], entry[1], engine, compiler, context, runtime);
             }
         });
     }
@@ -605,7 +681,7 @@ public class BatchSmallDataTest extends AbstractCairoTest {
         setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "io");
         assertOnWorkers((engine, compiler, context, runtime) -> {
             engine.execute("CREATE TABLE p AS (SELECT x v, (x * 86_400_000_000)::TIMESTAMP ts FROM long_sequence(20)) TIMESTAMP(ts) PARTITION BY DAY", context);
-            assertLaunches(false, "SELECT count(*), sum(v) FROM p WHERE v > 2", engine, compiler, context, runtime);
+            assertLaunches(false, "SELECT count(*), sum(v) FROM p WHERE v > 2", "count\tsum\n18\t207\n", engine, compiler, context, runtime);
         });
     }
 
@@ -624,11 +700,11 @@ public class BatchSmallDataTest extends AbstractCairoTest {
     }
 
     /**
-     * Expects the rows of legacy from drivers that complete {@code morsels} morsels in all, and {@code drivers} of them in
+     * Expects {@code expected} from drivers that complete {@code morsels} morsels in all, and {@code drivers} of them in
      * the step that runs the most.
      */
-    private static void assertDrivers(String sql, long morsels, int drivers, SqlCompiler compiler, SqlExecutionContext context) throws SqlException {
-        final PlanAnalysis evidence = assertRows(sql, compiler, context);
+    private static void assertDrivers(String sql, String expected, long morsels, int drivers, SqlCompiler compiler, SqlExecutionContext context) throws SqlException {
+        final PlanAnalysis evidence = assertRows(sql, expected, compiler, context);
         Assert.assertEquals(sql, morsels, evidence.getMetric(Metric.MORSELS));
         Assert.assertEquals(sql, drivers, evidence.getMetric(Metric.ACTIVE_DRIVERS));
     }
@@ -641,20 +717,17 @@ public class BatchSmallDataTest extends AbstractCairoTest {
     }
 
     /**
-     * Runs {@code sql} on both engines, and with {@code isOnOwner} expects the batch engine to launch no task, and to
-     * launch some once the data counts as large; it launches some at once otherwise.
+     * Runs {@code sql} on the batch engine against {@code expected}, and with {@code isOnOwner} expects it to launch no
+     * task, and to launch some once the data counts as large; it launches some at once otherwise.
      */
-    private static void assertLaunches(boolean isOnOwner, String sql, CairoEngine engine, SqlCompiler compiler, SqlExecutionContext context,
+    private static void assertLaunches(boolean isOnOwner, String sql, String expected, CairoEngine engine, SqlCompiler compiler, SqlExecutionContext context,
                                        FiberRuntime runtime) throws Exception {
-        context.setQueryEngine(QueryEngine.LEGACY);
-        final StringSink expected = new StringSink();
-        TestUtils.printSql(compiler, context, sql, expected);
         context.setQueryEngine(QueryEngine.BATCH);
         try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
-            assertLaunches(isOnOwner, expected.toString(), factory, context, runtime);
+            assertLaunches(isOnOwner, expected, factory, context, runtime);
             engine.getBatchTestHooks().setSmallDataShared(true);
             try {
-                assertLaunches(false, expected.toString(), factory, context, runtime);
+                assertLaunches(false, expected, factory, context, runtime);
             } finally {
                 engine.getBatchTestHooks().setSmallDataShared(false);
             }
@@ -691,17 +764,14 @@ public class BatchSmallDataTest extends AbstractCairoTest {
     }
 
     /**
-     * Expects the rows of legacy from the batch engine, and returns what its execution cost.
+     * Expects {@code expected} from the batch engine, and returns what its execution cost.
      */
-    private static PlanAnalysis assertRows(String sql, SqlCompiler compiler, SqlExecutionContext context) throws SqlException {
-        return assertRowsNoLaunches(sql, compiler, context, null);
+    private static PlanAnalysis assertRows(String sql, String expected, SqlCompiler compiler, SqlExecutionContext context) throws SqlException {
+        return assertRowsNoLaunches(sql, expected, compiler, context, null);
     }
 
-    private static PlanAnalysis assertRowsNoLaunches(String sql, SqlCompiler compiler, SqlExecutionContext context,
+    private static PlanAnalysis assertRowsNoLaunches(String sql, String expected, SqlCompiler compiler, SqlExecutionContext context,
                                                      FiberRuntime runtime) throws SqlException {
-        context.setQueryEngine(QueryEngine.LEGACY);
-        final StringSink expected = new StringSink();
-        TestUtils.printSql(compiler, context, sql, expected);
         context.setQueryEngine(QueryEngine.BATCH);
         final long launches = runtime != null ? runtime.getLaunchCount(LaunchResult.LAUNCHED) : 0;
         final PlanAnalysis evidence;
@@ -715,6 +785,463 @@ public class BatchSmallDataTest extends AbstractCairoTest {
             Assert.assertEquals(sql, launches, runtime.getLaunchCount(LaunchResult.LAUNCHED));
         }
         return evidence;
+    }
+
+    private static long sumA(int k) {
+        return k == 0 ? 50_500L : 49_500L + 100L * k;
+    }
+
+    private static String canonicalizeHourlyKeyedBuckets(String raw) {
+        final String[] lines = raw.split("\n");
+        Assert.assertTrue("expected header + 84 rows, got " + lines.length, lines.length == 1 + 28 * 3);
+        final StringBuilder out = new StringBuilder();
+        out.append(lines[0]).append('\n');
+        for (int b = 0; b < 28; b++) {
+            final int base = 1 + b * 3;
+            final String[] group = {lines[base], lines[base + 1], lines[base + 2]};
+            Arrays.sort(group);
+            for (String line : group) {
+                out.append(line).append('\n');
+            }
+        }
+        return out.toString();
+    }
+
+    private static String expectedAGroupBy() {
+        final StringSink sink = new StringSink();
+        sink.putAscii("k\tc\ts\n");
+        for (int k = 0; k < 10; k++) {
+            sink.put(k).putAscii("\t100\t").put(sumA(k)).put('\n');
+        }
+        return sink.toString();
+    }
+
+    private static String expectedAJoinB(int mode) {
+        final StringSink sink = new StringSink();
+        sink.putAscii("v\tw\n");
+        if (mode == 2) {
+            sink.putAscii("null\t1\nnull\t2\nnull\t3\n");
+        }
+        for (int v = 1; v <= 1_000; v++) {
+            final int k = v % 10;
+            boolean matched = false;
+            if (k < 7) {
+                for (int w = 1; w <= 14; w++) {
+                    if (w % 7 == k && (mode == 0 || w > 3)) {
+                        sink.put(v).put('\t').put(w).put('\n');
+                        matched = true;
+                    }
+                }
+            }
+            if (!matched && mode > 0) {
+                sink.put(v).putAscii("\tnull\n");
+            }
+        }
+        return sink.toString();
+    }
+
+    private static String expectedAJoinBB() {
+        final StringSink sink = new StringSink();
+        sink.putAscii("k\ts\n");
+        for (int k = 0; k < 7; k++) {
+            sink.put(k).put('\t').put(4L * sumA(k)).put('\n');
+        }
+        return sink.toString();
+    }
+
+    private static String expectedAJoinBHaving() {
+        final StringSink sink = new StringSink();
+        sink.putAscii("k\ts\n");
+        for (int k = 0; k < 7; k++) {
+            sink.put(k).put('\t').put(2L * sumA(k)).put('\n');
+        }
+        return sink.toString();
+    }
+
+    private static String expectedAMod3() {
+        final StringSink sink = new StringSink();
+        sink.putAscii("k\tv\n");
+        for (int x = 3; x <= 1_000; x += 3) {
+            sink.put(x % 10).put('\t').put(x).put('\n');
+        }
+        return sink.toString();
+    }
+
+    private static String expectedARangeJoinB() {
+        long count = 0;
+        long sum = 0;
+        for (int w = 1; w <= 14; w++) {
+            final long lo = 10L * w + 1;
+            final long hi = 1_000L;
+            final long n = hi - lo + 1;
+            count += n;
+            sum += n * (lo + hi) / 2;
+        }
+        return "count\tsum\n" + count + "\t" + sum + "\n";
+    }
+
+    private static String expectedAUnionAllB() {
+        final long[] sumB = {21, 9, 11, 13, 15, 17, 19};
+        final StringSink sink = new StringSink();
+        sink.putAscii("k\ts\n");
+        for (int k = 0; k < 10; k++) {
+            sink.put(k).put('\t').put(sumA(k) + (k < 7 ? sumB[k] : 0L)).put('\n');
+        }
+        return sink.toString();
+    }
+
+    private static String expectedDailyBuckets(int buckets, boolean isSum) {
+        final StringSink sink = new StringSink();
+        sink.putAscii("ts\tc\n");
+        for (int d = 0; d < buckets; d++) {
+            final long lo = d == 0 ? 1L : d * 100L;
+            final long hi = Math.min(20_000L, (d + 1L) * 100L - 1L);
+            final long count = hi - lo + 1;
+            final long val = isSum ? count * (lo + hi) / 2 : count;
+            MicrosFormatUtils.appendDateTimeUSec(sink, d * Micros.DAY_MICROS);
+            sink.put('\t').put(val).put('\n');
+        }
+        return sink.toString();
+    }
+
+    private static String expectedHourlyBuckets(int mode) {
+        final StringSink sink = new StringSink();
+        switch (mode) {
+            case 0, 4 -> sink.putAscii("ts\tc\n");
+            case 1 -> sink.putAscii("b\tc\td\n");
+            case 2 -> sink.putAscii("ts\ts\n");
+            case 3 -> sink.putAscii("ts\tc\ts\n");
+            default -> throw new AssertionError(mode);
+        }
+        for (int h = 0; h <= 8; h++) {
+            final long lo = h == 0 ? 1L : h * 360_000L;
+            final long hi = Math.min(3_000_000L, (h + 1L) * 360_000L - 1L);
+            final long count = hi - lo + 1;
+            final long sum = count * (lo + hi) / 2;
+            MicrosFormatUtils.appendDateTimeUSec(sink, h * Micros.HOUR_MICROS);
+            switch (mode) {
+                case 0 -> sink.put('\t').put(count).put('\n');
+                case 1 -> sink.put('\t').put(count).put('\t').put(count + 1).put('\n');
+                case 2 -> sink.put('\t').put(sum).put('\n');
+                case 3 -> sink.put('\t').put(count).put('\t').put(sum).put('\n');
+                case 4 -> sink.put('\t').put(hi / 3 - (lo - 1) / 3).put('\n');
+                default -> throw new AssertionError(mode);
+            }
+        }
+        return sink.toString();
+    }
+
+    private static String expectedHourlyKeyedBuckets() {
+        final StringSink sink = new StringSink();
+        sink.putAscii("ts\tk\tc\n");
+        for (int h = 0; h <= 8; h++) {
+            final long lo = h == 0 ? 1L : h * 360_000L;
+            final long hi = Math.min(3_000_000L, (h + 1L) * 360_000L - 1L);
+            for (int k = 0; k < 10; k++) {
+                final long first = lo + ((k - (lo % 10) + 10) % 10);
+                final long count = first > hi ? 0 : (hi - first) / 10 + 1;
+                MicrosFormatUtils.appendDateTimeUSec(sink, h * Micros.HOUR_MICROS);
+                sink.put('\t').put(k).put('\t').put(count).put('\n');
+            }
+        }
+        return sink.toString();
+    }
+
+    private static String expectedIndexXY() {
+        final StringSink sink = new StringSink();
+        sink.putAscii("v\n");
+        for (int x = 1; x <= 24_000; x++) {
+            if (x % 250 == 0 || x > 23_990) {
+                sink.put(x).put('\n');
+            }
+        }
+        return sink.toString();
+    }
+
+    private static String expectedIndexedList(long... xs) {
+        final StringSink sink = new StringSink();
+        sink.putAscii("v\ts\tts\n");
+        for (long x : xs) {
+            sink.put(x).putAscii("\ts").put(x % 100).put('\t');
+            MicrosFormatUtils.appendDateTimeUSec(sink, (x - 1L) * 86_400L);
+            sink.put('\n');
+        }
+        return sink.toString();
+    }
+
+    private static String expectedIndexedRows(long start, int count, long step) {
+        final StringSink sink = new StringSink();
+        sink.putAscii("v\ts\tts\n");
+        for (int i = 0; i < count; i++) {
+            final long x = start + i * step;
+            sink.put(x).putAscii("\ts").put(x % 100).put('\t');
+            MicrosFormatUtils.appendDateTimeUSec(sink, (x - 1L) * 86_400L);
+            sink.put('\n');
+        }
+        return sink.toString();
+    }
+
+    private static String expectedJoinDriver11s() {
+        final StringSink sink = new StringSink();
+        sink.putAscii("ts\ts\tf\tl\n");
+        for (int b = 0; b * 11 < 100_000; b++) {
+            final long lo = b * 11L + 1L;
+            final long hi = Math.min(100_000L, (b + 1L) * 11L);
+            final long sum = (hi - lo + 1) * (lo + hi) / 2;
+            MicrosFormatUtils.appendDateTimeUSec(sink, b * 11_000_000L);
+            sink.put('\t').put(sum).put('\t').put(lo).put('\t').put(hi).put('\n');
+        }
+        return sink.toString();
+    }
+
+    private static String expectedJoinDriver1hCanonical() {
+        final StringSink sink = new StringSink();
+        sink.putAscii("ts\tk\ts\ta\n");
+        for (int b = 0; b < 28; b++) {
+            final long lo = b * 3_600L + 1L;
+            final long hi = Math.min(100_000L, (b + 1L) * 3_600L);
+            final long[] sums = new long[3];
+            for (long x = lo; x <= hi; x++) {
+                sums[(int) (x % 3)] += x;
+            }
+            for (int k = 0; k < 3; k++) {
+                MicrosFormatUtils.appendDateTimeUSec(sink, b * Micros.HOUR_MICROS);
+                sink.put('\t').put(k).put('\t').put(sums[k]).put('\t').put(k).put('\n');
+            }
+        }
+        return sink.toString();
+    }
+
+    private static String expectedJoinDriver1m() {
+        final StringSink sink = new StringSink();
+        sink.putAscii("ts\tc\n");
+        for (int b = 0; b < 1_000; b++) {
+            final long lo = b * 60L + 1L;
+            final long hi = (b + 1L) * 60L;
+            final long count = hi / 7 - (lo - 1) / 7;
+            MicrosFormatUtils.appendDateTimeUSec(sink, b * Micros.MINUTE_MICROS);
+            sink.put('\t').put(count).put('\n');
+        }
+        return sink.toString();
+    }
+
+    private static String expectedJoinDriver7h() {
+        final StringSink sink = new StringSink();
+        sink.putAscii("ts\ts\n");
+        final long bucketSecs = 7L * 3_600L;
+        for (int b = 0; b * bucketSecs < 100_000L; b++) {
+            final long lo = b * bucketSecs + 1L;
+            final long hi = Math.min(100_000L, (b + 1L) * bucketSecs);
+            final long sum = (hi - lo + 1) * (lo + hi) / 2;
+            MicrosFormatUtils.appendDateTimeUSec(sink, b * bucketSecs * Micros.SECOND_MICROS);
+            sink.put('\t').put(sum).put('\n');
+        }
+        return sink.toString();
+    }
+
+    private static String expectedLimitV(long total, long step, long limit) {
+        final StringSink sink = new StringSink();
+        sink.putAscii("v\n");
+        if (limit > 0) {
+            final long count = Math.min(total, limit);
+            for (long i = 1; i <= count; i++) {
+                sink.put(i * step).put('\n');
+            }
+        } else if (limit < 0) {
+            final long start = Math.max(1L, total + limit + 1L);
+            for (long i = start; i <= total; i++) {
+                sink.put(i * step).put('\n');
+            }
+        }
+        return sink.toString();
+    }
+
+    private static String expectedLongCol(String col, long start, int count, long step) {
+        final StringSink sink = new StringSink();
+        sink.put(col).put('\n');
+        for (int i = 0; i < count; i++) {
+            sink.put(start + i * step).put('\n');
+        }
+        return sink.toString();
+    }
+
+    private static String expectedOneFrameQuery(int q, int rows) {
+        final StringSink sink = new StringSink();
+        switch (q) {
+            case 1 -> {
+                sink.putAscii("s\tu\tv\n");
+                for (int x = 1; x <= rows; x++) {
+                    if (x % 5 != 0) {
+                        sink.putAscii("s").put(x % 3);
+                    }
+                    sink.put('\t');
+                    if (x % 4 != 0) {
+                        sink.putAscii("r").put(x);
+                    }
+                    sink.put('\t');
+                    if (x % 6 != 0) {
+                        sink.putAscii("a text of row ").put(x);
+                    }
+                    sink.put('\n');
+                }
+                return sink.toString();
+            }
+            case 2 -> {
+                sink.putAscii("x\tw\ts\n");
+                for (int x = 1; x <= rows; x++) {
+                    if (x % 7 == 0) {
+                        sink.putAscii("null");
+                    } else {
+                        sink.put(x * 3L);
+                    }
+                    sink.put('\t');
+                    if (x % 6 != 0) {
+                        sink.put(("a text of row " + x).toUpperCase(Locale.ROOT));
+                    }
+                    sink.put('\t');
+                    if (x % 5 != 0) {
+                        sink.putAscii("s").put(x % 3);
+                    }
+                    sink.put('\n');
+                }
+                return sink.toString();
+            }
+            case 5 -> {
+                sink.putAscii("id\n");
+                for (int x = 1; x <= rows; x++) {
+                    if (x % 5 != 0 && x % 3 == 1) {
+                        sink.put(x).put('\n');
+                    }
+                }
+                return sink.toString();
+            }
+            case 6 -> {
+                sink.putAscii("s\tv\td\n");
+                for (int x = 1; x <= rows; x++) {
+                    if ((x % 5 == 0 || x % 3 == 2) && x != 2) {
+                        if (x % 5 != 0) {
+                            sink.putAscii("s").put(x % 3);
+                        }
+                        sink.put('\t');
+                        if (x % 6 != 0) {
+                            sink.putAscii("a text of row ").put(x);
+                        }
+                        sink.put('\t');
+                        Numbers.append(sink, x / 4.0);
+                        sink.put('\n');
+                    }
+                }
+                return sink.toString();
+            }
+            case 7 -> {
+                sink.putAscii("s\tlate\tw\n");
+                for (int x = 1; x <= rows; x++) {
+                    if (x % 6 == 0 || x < 9) {
+                        if (x % 5 != 0) {
+                            sink.putAscii("s").put(x % 3);
+                        }
+                        sink.putAscii("\t\t");
+                        if (x % 4 != 0) {
+                            sink.putAscii("r").put(x);
+                        }
+                        if (x % 6 != 0) {
+                            sink.putAscii("a text of row ").put(x);
+                        }
+                        sink.put('\n');
+                    }
+                }
+                return sink.toString();
+            }
+            case 8 -> {
+                sink.putAscii("x\tw\n");
+                for (int x = 1; x <= rows; x++) {
+                    if (x / 4.0 > 0.3 && x % 4 != 0) {
+                        if (x % 7 == 0) {
+                            sink.putAscii("null");
+                        } else {
+                            sink.put(x * 2L);
+                        }
+                        sink.putAscii("\tz\n");
+                    }
+                }
+                return sink.toString();
+            }
+            case 9 -> {
+                return "id\n";
+            }
+            case 10 -> {
+                sink.putAscii("id\ts\n");
+                for (int x = 1, lim = Math.min(3, rows); x <= lim; x++) {
+                    sink.put(x).put('\t');
+                    if (x % 5 != 0) {
+                        sink.putAscii("s").put(x % 3);
+                    }
+                    sink.put('\n');
+                }
+                return sink.toString();
+            }
+            case 11 -> {
+                sink.putAscii("id\ts\tv\n");
+                for (int x = Math.max(1, rows - 2); x <= rows; x++) {
+                    sink.put(x).put('\t');
+                    if (x % 5 != 0) {
+                        sink.putAscii("s").put(x % 3);
+                    }
+                    sink.put('\t');
+                    if (x % 6 != 0) {
+                        sink.putAscii("a text of row ").put(x);
+                    }
+                    sink.put('\n');
+                }
+                return sink.toString();
+            }
+            default -> {
+                return null;
+            }
+        }
+    }
+
+    private static int expectedOneFrameStarRowCount(int q, int rows) {
+        return switch (q) {
+            case 0 -> rows;
+            case 3 -> rows - rows / 7;
+            case 4 -> 0;
+            case 12, 14 -> Math.min(5, rows);
+            case 13 -> Math.max(0, Math.min(7, rows) - 2);
+            case 15 -> Math.max(0, Math.max(0, rows - 2) - Math.max(0, rows - 7));
+            default -> throw new AssertionError(q);
+        };
+    }
+
+    private static String expectedSmallJoinBig() {
+        final StringSink sink = new StringSink();
+        sink.putAscii("v\tc\ts\n");
+        for (int v = 1; v <= 20; v++) {
+            final int k = v % 10;
+            final long sum = k == 0 ? 1_252_500L : 1_247_500L + 500L * k;
+            sink.put(v).putAscii("\t500\t").put(sum).put('\n');
+        }
+        return sink.toString();
+    }
+
+    private static String expectedSplicePairs(int lo, int hi) {
+        final StringSink sink = new StringSink();
+        sink.putAscii("id\tid1\n");
+        for (int x = lo; x <= hi; x++) {
+            sink.put(x).put('\t').put(x).put('\n');
+        }
+        return sink.toString();
+    }
+
+    private static String expectedSpliceUnion(int rows) {
+        final StringSink sink = new StringSink();
+        sink.putAscii("id\n");
+        for (int pass = 0; pass < 3; pass++) {
+            for (int x = 1; x <= rows; x++) {
+                sink.put(x).put('\n');
+            }
+        }
+        return sink.toString();
     }
 
     private static boolean isExplicitRead() {

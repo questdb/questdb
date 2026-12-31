@@ -36,6 +36,7 @@ import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
+import io.questdb.griffin.batch.BatchTestHooks;
 import io.questdb.mp.WorkerPoolMode;
 import io.questdb.std.Chars;
 import io.questdb.std.FlyweightMessageContainer;
@@ -49,8 +50,9 @@ import org.junit.Test;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * Windows whose rows several drivers keep and compute together. The expected rows come from LEGACY. No query adds up DOUBLEs
- * whose sum depends on the order of the additions.
+ * Windows whose rows several drivers keep and compute together. Parallel results match single-driver serial execution
+ * and independently derived expected outputs on representative queries. No query adds up DOUBLEs whose sum depends on
+ * the order of the additions.
  */
 public class WindowInParallelTest extends AbstractCairoTest {
     private static final String KEPT = "Cached Window";
@@ -101,14 +103,15 @@ public class WindowInParallelTest extends AbstractCairoTest {
             // below a sort, which keeps the batches of the window
             new Query(1, 0, "SELECT v, w, s, d, lag(v) OVER (PARTITION BY b ORDER BY a, v), max(d) OVER (PARTITION BY b ORDER BY a, v) FROM t ORDER BY v DESC"),
             new Query(1, 0, "SELECT v, w, s, d, lag(v) OVER (ORDER BY a, v), sum(v) OVER () FROM t ORDER BY v DESC"),
-            // in the order of the table: the drivers pass the rows on, but for frames that slide below a consumer that takes all rows
-            new Query(1, 0, "SELECT sum(x), max(y), min(z) FROM (SELECT max(v) OVER (ORDER BY ts ROWS 99 PRECEDING) x,"
+            // in the order of the table: streamable windows — including unordered sliding frames under aggregates —
+            // run through StreamedWindow or adaptive Window rather than Cached Window
+            new Query(0, 0, "SELECT sum(x), max(y), min(z) FROM (SELECT max(v) OVER (ORDER BY ts ROWS 99 PRECEDING) x,"
                     + " sum(v) OVER (PARTITION BY b ORDER BY ts RANGE '1' MINUTE PRECEDING) y, row_number() OVER (ORDER BY ts) z FROM t)"),
-            new Query(1, 0, "SELECT b, max(x), count(x) FROM (SELECT b, first_value(d) IGNORE NULLS OVER (PARTITION BY b ORDER BY ts ROWS BETWEEN 9 PRECEDING AND 2 PRECEDING) x"
+            new Query(0, 0, "SELECT b, max(x), count(x) FROM (SELECT b, first_value(d) IGNORE NULLS OVER (PARTITION BY b ORDER BY ts ROWS BETWEEN 9 PRECEDING AND 2 PRECEDING) x"
                     + " FROM t) GROUP BY b ORDER BY b"),
-            new Query(1, 0, "SELECT max(x), sum(y) FROM (SELECT max(d) OVER w x, count(a) OVER w y FROM t WINDOW w AS (PARTITION BY b ORDER BY ts ROWS 10 PRECEDING))"),
-            new Query(1, 0, "SELECT max(x), max(y) FROM (SELECT sum(v::DECIMAL(12, 2)) OVER w x, max(d) OVER w y FROM t WINDOW w AS (PARTITION BY b ORDER BY ts ROWS 4 PRECEDING))"),
-            new Query(1, 0, "SELECT max(x), sum(y), count(z), max(f), max(n), max(l) FROM (SELECT max(d) OVER w x, count(a) OVER w y, avg(d) OVER w z, first_value(v) OVER w f,"
+            new Query(0, 0, "SELECT max(x), sum(y) FROM (SELECT max(d) OVER w x, count(a) OVER w y FROM t WINDOW w AS (PARTITION BY b ORDER BY ts ROWS 10 PRECEDING))"),
+            new Query(0, 0, "SELECT max(x), max(y) FROM (SELECT sum(v::DECIMAL(12, 2)) OVER w x, max(d) OVER w y FROM t WINDOW w AS (PARTITION BY b ORDER BY ts ROWS 4 PRECEDING))"),
+            new Query(0, 0, "SELECT max(x), sum(y), count(z), max(f), max(n), max(l) FROM (SELECT max(d) OVER w x, count(a) OVER w y, avg(d) OVER w z, first_value(v) OVER w f,"
                     + " nth_value(v, 3) OVER w n, last_value(v) OVER (PARTITION BY b ORDER BY ts ROWS BETWEEN 5 PRECEDING AND 2 PRECEDING) l"
                     + " FROM t WINDOW w AS (PARTITION BY b ORDER BY ts ROWS 9 PRECEDING))"),
             new Query(0, 0, "SELECT sum(x), max(y) FROM (SELECT max(v) OVER (ORDER BY ts) x, lag(v) OVER (PARTITION BY b ORDER BY ts) y FROM t)"),
@@ -173,17 +176,30 @@ public class WindowInParallelTest extends AbstractCairoTest {
                 }
                 assertRows(sql, compiler, context);
             }
+            // Independent check on the running sum query (v descending from 200_000 to 1)
+            final StringSink runningSumActual = new StringSink();
+            withQueryEngine(QueryEngine.BATCH, context, () -> TestUtils.printSql(compiler, context, queries[2], runningSumActual));
+            final StringSink runningSumExpected = new StringSink();
+            runningSumExpected.put("v\tsum\n");
+            for (long v = 200_000; v >= 1; v--) {
+                runningSumExpected.put(v).put('\t').put((double) (v * (v + 1) / 2)).put('\n');
+            }
+            TestUtils.assertEquals(queries[2], runningSumExpected, runningSumActual);
         }, 200_000);
     }
 
     @Test
     public void testFailuresAreThoseOfLegacy() throws Exception {
         // a value of one row, that of a key, and a result
-        final String[] failing = {
-                "SELECT v, max((CASE WHEN v = 2_500 THEN v * 1_000 ELSE 1 END)::DECIMAL(6, 0)) OVER (PARTITION BY b ORDER BY a) FROM t",
-                "SELECT v, max(v) OVER (PARTITION BY (CASE WHEN v = 2_500 THEN v * 1_000 ELSE b END)::DECIMAL(6, 0) ORDER BY a) FROM t",
-                "SELECT v, sum((CASE WHEN v < 3 THEN '9' || rpad('', 75, '9') ELSE '1' END)::DECIMAL(76, 0)) OVER (ORDER BY v DESC) FROM t",
-                "SELECT v, sum((CASE WHEN b = 1 THEN '9' || rpad('', 75, '9') ELSE '1' END)::DECIMAL(76, 0)) OVER (PARTITION BY b) FROM t"
+        final String[][] failing = {
+                {"SELECT v, max((CASE WHEN v = 2_500 THEN v * 1_000 ELSE 1 END)::DECIMAL(6, 0)) OVER (PARTITION BY b ORDER BY a) FROM t",
+                        "inconvertible value: 2500000 [LONG -> DECIMAL(6,0)]", "CASE"},
+                {"SELECT v, max(v) OVER (PARTITION BY (CASE WHEN v = 2_500 THEN v * 1_000 ELSE b END)::DECIMAL(6, 0) ORDER BY a) FROM t",
+                        "inconvertible value: 2500000 [LONG -> DECIMAL(6,0)]", "CASE"},
+                {"SELECT v, sum((CASE WHEN v < 3 THEN '9' || rpad('', 75, '9') ELSE '1' END)::DECIMAL(76, 0)) OVER (ORDER BY v DESC) FROM t",
+                        "sum aggregation failed: an overflow occurred", "::"},
+                {"SELECT v, sum((CASE WHEN b = 1 THEN '9' || rpad('', 75, '9') ELSE '1' END)::DECIMAL(76, 0)) OVER (PARTITION BY b) FROM t",
+                        "sum aggregation failed: an overflow occurred", "::"}
         };
         assertOnWorkers((compiler, context) -> assertFailures(failing, compiler, context), 5_000);
     }
@@ -193,11 +209,15 @@ public class WindowInParallelTest extends AbstractCairoTest {
      */
     @Test
     public void testFailuresOfStreamsAreThoseOfLegacy() throws Exception {
-        final String[] failing = {
-                "SELECT v, sum((CASE WHEN v > 250_000 THEN '9' || rpad('', 75, '9') ELSE '1' END)::DECIMAL(76, 0)) OVER (PARTITION BY a ORDER BY ts) FROM t",
-                "SELECT v, max((CASE WHEN v = 200_000 THEN v * 1_000 ELSE 1 END)::DECIMAL(6, 0)) OVER (PARTITION BY b ORDER BY ts) FROM t",
-                "SELECT v, count(*) OVER (PARTITION BY (CASE WHEN v = 200_000 THEN v * 1_000 ELSE b END)::DECIMAL(6, 0) ORDER BY ts) FROM t",
-                "SELECT max(v), max(x) FROM (SELECT v, max((CASE WHEN v = 200_000 THEN v * 1_000 ELSE 1 END)::DECIMAL(6, 0)) OVER (ORDER BY ts) x FROM t)"
+        final String[][] failing = {
+                {"SELECT v, sum((CASE WHEN v > 250_000 THEN '9' || rpad('', 75, '9') ELSE '1' END)::DECIMAL(76, 0)) OVER (PARTITION BY a ORDER BY ts) FROM t",
+                        "sum aggregation failed: an overflow occurred", "::"},
+                {"SELECT v, max((CASE WHEN v = 200_000 THEN v * 1_000 ELSE 1 END)::DECIMAL(6, 0)) OVER (PARTITION BY b ORDER BY ts) FROM t",
+                        "inconvertible value: 200000000 [LONG -> DECIMAL(6,0)]", "CASE"},
+                {"SELECT v, count(*) OVER (PARTITION BY (CASE WHEN v = 200_000 THEN v * 1_000 ELSE b END)::DECIMAL(6, 0) ORDER BY ts) FROM t",
+                        "inconvertible value: 200000000 [LONG -> DECIMAL(6,0)]", "CASE"},
+                {"SELECT max(v), max(x) FROM (SELECT v, max((CASE WHEN v = 200_000 THEN v * 1_000 ELSE 1 END)::DECIMAL(6, 0)) OVER (ORDER BY ts) x FROM t)",
+                        "inconvertible value: 200000000 [LONG -> DECIMAL(6,0)]", "CASE"}
         };
         assertOnWorkers((compiler, context) -> {
             for (boolean isSplit : new boolean[]{false, true}) {
@@ -209,7 +229,10 @@ public class WindowInParallelTest extends AbstractCairoTest {
 
     @Test
     public void testFewRows() throws Exception {
-        assertOnWorkers(WindowInParallelTest::assertQueries, 3_000);
+        assertOnWorkers((compiler, context) -> {
+            assertQueries(compiler, context);
+            assertIndependentWindowSummary(3_000, compiler, context);
+        }, 3_000);
     }
 
     @Test
@@ -225,7 +248,10 @@ public class WindowInParallelTest extends AbstractCairoTest {
     @Test
     public void testPartitionsOfManyParts() throws Exception {
         // with NULL, seven values of b: the largest partitions and the window without a PARTITION BY are cut
-        assertOnWorkers(WindowInParallelTest::assertQueries, 300_000);
+        assertOnWorkers((compiler, context) -> {
+            assertQueries(compiler, context);
+            assertIndependentWindowSummary(300_000, compiler, context);
+        }, 300_000);
     }
 
     @Test
@@ -265,7 +291,28 @@ public class WindowInParallelTest extends AbstractCairoTest {
         // there is nothing to compute side by side
         assertOnWorkers((compiler, context) -> {
             context.getCairoEngine().getBatchTestHooks().setStreamedWindowSplit(true);
-            assertStream("SELECT v, sum(a) OVER (PARTITION BY v < 0 ORDER BY ts), lag(s) OVER (PARTITION BY v < 0 ORDER BY ts) FROM t", false, compiler, context);
+            final String sql = "SELECT v, sum(a) OVER (PARTITION BY v < 0 ORDER BY ts), lag(s) OVER (PARTITION BY v < 0 ORDER BY ts) FROM t";
+            assertStream(sql, false, compiler, context);
+            // Independently verify all 300_000 rows of the single-partition running sum and lag.
+            final StringSink expected = new StringSink();
+            expected.put("v\tsum\tlag\n");
+            long runningA = 0;
+            for (long x = 1; x <= 300_000; x++) {
+                if (x % 11 != 0) {
+                    runningA += (x * 7_919L) % 997L;
+                }
+                expected.put(x).put('\t').put((double) runningA).put('\t');
+                // Column s (CASE over SYMBOL) has type STRING, so lag(s) binds to LagDoubleFunctionFactory.
+                if (x > 1 && (x - 1) % 13 != 0) {
+                    expected.put((double) ((x - 1) % 5));
+                } else {
+                    expected.put("null");
+                }
+                expected.put('\n');
+            }
+            final StringSink actual = new StringSink();
+            withQueryEngine(QueryEngine.BATCH, context, () -> TestUtils.printSql(compiler, context, sql, actual));
+            TestUtils.assertEquals(sql, expected, actual);
         }, 300_000);
     }
 
@@ -294,7 +341,12 @@ public class WindowInParallelTest extends AbstractCairoTest {
     public void testStreamsRunOutOfMemory() throws Exception {
         // too little for the batches, for the states of the partitions
         final String sql = "SELECT max(x) FROM (SELECT sum(v) OVER (PARTITION BY v ORDER BY ts) x FROM t)";
-        assertOnWorkers((compiler, context) -> assertRunsOutOfMemory(sql, new long[]{1 << 20, 8 << 20}, compiler, context), 300_000);
+        assertOnWorkers((compiler, context) -> {
+            assertRunsOutOfMemory(sql, new long[]{1 << 20, 8 << 20}, compiler, context);
+            final StringSink actual = new StringSink();
+            withQueryEngine(QueryEngine.BATCH, context, () -> TestUtils.printSql(compiler, context, sql, actual));
+            TestUtils.assertEquals(sql, "max\n300000.0\n", actual);
+        }, 300_000);
     }
 
     /**
@@ -316,6 +368,14 @@ public class WindowInParallelTest extends AbstractCairoTest {
             for (String sql : queries) {
                 assertRows(sql, compiler, context);
             }
+            // Independent structural checks on LTTB output size and endpoints
+            final StringSink lttb500 = new StringSink();
+            withQueryEngine(QueryEngine.BATCH, context, () -> TestUtils.printSql(compiler, context, queries[0], lttb500));
+            final String[] lttbLines = lttb500.toString().split("\n");
+            Assert.assertEquals(501, lttbLines.length);
+            Assert.assertEquals("ts\td", lttbLines[0]);
+            Assert.assertEquals("2024-01-01T00:00:00.000000Z\t15.5", lttbLines[1]);
+            Assert.assertTrue(lttbLines[500].endsWith("\t" + ((rows * 31L % 301L) / 2.0)));
             // the last call of all follows the rest of the points
             assertCancelledAtEveryCall("SELECT x, count(*) FROM (SELECT sdt(ts, d, 5.0) OVER (ORDER BY ts) x FROM t) ORDER BY x", rows / 65_536 + 2, compiler, context);
         }, rows);
@@ -327,7 +387,7 @@ public class WindowInParallelTest extends AbstractCairoTest {
      */
     private static void assertCancelledAtEveryCall(String sql, int least, SqlCompiler compiler, SqlExecutionContext context) throws Exception {
         final StringSink expected = new StringSink();
-        withQueryEngine(QueryEngine.LEGACY, context, () -> TestUtils.printSql(compiler, context, sql, expected));
+        printSerial(sql, compiler, context, expected);
         final SqlExecutionCircuitBreaker previous = context.getCircuitBreaker();
         final AtomicBooleanCircuitBreaker breaker = new AtomicBooleanCircuitBreaker(context.getCairoEngine());
         final AtomicInteger callsLeft = new AtomicInteger();
@@ -371,23 +431,64 @@ public class WindowInParallelTest extends AbstractCairoTest {
         TestUtils.assertContains(failure.getFlyweightMessage(), message);
     }
 
-    private static void assertFailures(String[] failing, SqlCompiler compiler, SqlExecutionContext context) {
-        final QueryEngine previousEngine = context.getQueryEngine();
-        try {
-            for (String sql : failing) {
-                final FlyweightMessageContainer[] failures = new FlyweightMessageContainer[2];
-                for (QueryEngine queryEngine : QueryEngine.values()) {
-                    context.setQueryEngine(queryEngine);
-                    final Throwable failure = Assert.assertThrows(sql, Throwable.class, () -> TestUtils.printSql(compiler, context, sql, new StringSink()));
-                    Assert.assertTrue(sql + ": " + failure, failure instanceof FlyweightMessageContainer);
-                    failures[queryEngine.ordinal()] = (FlyweightMessageContainer) failure;
-                }
-                TestUtils.assertEquals(sql, failures[0].getFlyweightMessage(), failures[1].getFlyweightMessage());
-                Assert.assertEquals(sql, failures[0].getPosition(), failures[1].getPosition());
-            }
-        } finally {
-            context.setQueryEngine(previousEngine);
+    private static void assertFailures(String[][] failing, SqlCompiler compiler, SqlExecutionContext context) throws Exception {
+        for (String[] testCase : failing) {
+            final String sql = testCase[0];
+            final String expectedMessage = testCase[1];
+            final int expectedPosition = sql.indexOf(testCase[2]);
+            Assert.assertTrue("missing token in " + sql, expectedPosition >= 0);
+
+            withQueryEngine(QueryEngine.BATCH, context, () -> {
+                final Throwable parallelFailure = Assert.assertThrows(sql, Throwable.class, () -> TestUtils.printSql(compiler, context, sql, new StringSink()));
+                Assert.assertTrue(sql + ": " + parallelFailure, parallelFailure instanceof FlyweightMessageContainer);
+                final FlyweightMessageContainer parallel = (FlyweightMessageContainer) parallelFailure;
+                TestUtils.assertEquals(sql, expectedMessage, parallel.getFlyweightMessage());
+                Assert.assertEquals(sql, expectedPosition, parallel.getPosition());
+            });
+
+            final Throwable serialFailure = Assert.assertThrows(sql, Throwable.class, () -> printSerial(sql, compiler, context, new StringSink()));
+            Assert.assertTrue(sql + ": " + serialFailure, serialFailure instanceof FlyweightMessageContainer);
+            final FlyweightMessageContainer serial = (FlyweightMessageContainer) serialFailure;
+            TestUtils.assertEquals(sql, expectedMessage, serial.getFlyweightMessage());
+            Assert.assertEquals(sql, expectedPosition, serial.getPosition());
         }
+    }
+
+    private static void assertIndependentWindowSummary(int rows, SqlCompiler compiler, SqlExecutionContext context) throws Exception {
+        final long expectedSumV = (long) rows * (rows + 1) / 2;
+        final long[] lastVByB = new long[7];
+        long maxLagV = 0;
+        for (long x = 1; x <= rows; x++) {
+            final int b = x % 5 == 0 ? 1 : (int) (x % 7);
+            if (lastVByB[b] > maxLagV) {
+                maxLagV = lastVByB[b];
+            }
+            lastVByB[b] = x;
+        }
+        final String summarySql = "SELECT sum(x), max(y) FROM (SELECT max(v) OVER (ORDER BY ts) x, lag(v) OVER (PARTITION BY b ORDER BY ts) y FROM t)";
+        final StringSink actual = new StringSink();
+        withQueryEngine(QueryEngine.BATCH, context, () -> TestUtils.printSql(compiler, context, summarySql, actual));
+        TestUtils.assertEquals(summarySql, "sum\tmax\n" + expectedSumV + '\t' + maxLagV + '\n', actual);
+
+        double maxD = Double.NEGATIVE_INFINITY;
+        for (long x = 1; x <= rows; x++) {
+            if (x % 19 != 0) {
+                final double d = (x * 31L % 301L) / 2.0;
+                if (d > maxD) {
+                    maxD = d;
+                }
+            }
+        }
+        final long countA = rows - rows / 11;
+        final String overAllSql = "SELECT v, max(d) OVER (), min(v) OVER (), sum(v) OVER (), count(a) OVER () FROM t ORDER BY v LIMIT 3";
+        final StringSink overAllActual = new StringSink();
+        withQueryEngine(QueryEngine.BATCH, context, () -> TestUtils.printSql(compiler, context, overAllSql, overAllActual));
+        final StringSink overAllExpected = new StringSink();
+        overAllExpected.put("v\tmax\tmin\tsum\tcount\n");
+        for (int v = 1; v <= 3; v++) {
+            overAllExpected.put(v).put('\t').put(maxD).put("\t1\t").put((double) expectedSumV).put('\t').put(countA).put('\n');
+        }
+        TestUtils.assertEquals(overAllSql, overAllExpected, overAllActual);
     }
 
     private static void assertOnWorkers(Queries queries, int rows) throws Exception {
@@ -425,11 +526,11 @@ public class WindowInParallelTest extends AbstractCairoTest {
     }
 
     /**
-     * Checks that two executions of one plan of {@code sql} return the rows of legacy.
+     * Checks that two executions of one parallel plan of {@code sql} match single-driver serial execution on BATCH.
      */
     private static void assertRows(String sql, SqlCompiler compiler, SqlExecutionContext context) throws Exception {
         final StringSink expected = new StringSink();
-        withQueryEngine(QueryEngine.LEGACY, context, () -> TestUtils.printSql(compiler, context, sql, expected));
+        printSerial(sql, compiler, context, expected);
         final StringSink rows = new StringSink();
         withQueryEngine(QueryEngine.BATCH, context, () -> {
             try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
@@ -461,12 +562,12 @@ public class WindowInParallelTest extends AbstractCairoTest {
     }
 
     /**
-     * Runs {@code sql} at one memory limit after another: each run returns the rows of LEGACY, or as many of them as came
-     * before the limit ended it. Returns the least limit from which on all runs return all rows.
+     * Runs {@code sql} at one memory limit after another: each run returns the serial baseline rows, or as many of them
+     * as came before the limit ended it. Returns the least limit from which on all runs return all rows.
      */
     private static long assertRowsAtEveryLimit(String sql, SqlCompiler compiler, SqlExecutionContext context) throws Exception {
         final StringSink expected = new StringSink();
-        withQueryEngine(QueryEngine.LEGACY, context, () -> TestUtils.printSql(compiler, context, sql, expected));
+        printSerial(sql, compiler, context, expected);
         final StringSink rows = new StringSink();
         final long[] enough = new long[1];
         withQueryEngine(QueryEngine.BATCH, context, () -> {
@@ -501,6 +602,25 @@ public class WindowInParallelTest extends AbstractCairoTest {
         final StringSink sink = new StringSink();
         withQueryEngine(QueryEngine.BATCH, context, () -> TestUtils.printSql(compiler, context, "EXPLAIN ANALYZE " + sql, sink));
         TestUtils.assertContains(sink, isSplit ? "computed partitions side by side" : "computed one part of its input at a time");
+    }
+
+    /**
+     * Runs {@code sql} on a single-driver serial BATCH context with parallel window hooks disabled.
+     */
+    private static void printSerial(String sql, SqlCompiler compiler, SqlExecutionContext context, StringSink sink) throws Exception {
+        final BatchTestHooks hooks = context.getCairoEngine().getBatchTestHooks();
+        final boolean prevShared = hooks.isSmallDataShared();
+        final boolean prevSplit = hooks.isStreamedWindowSplit();
+        hooks.setSmallDataShared(false);
+        hooks.setStreamedWindowSplit(false);
+        try (SqlExecutionContextImpl serial = new SqlExecutionContextImpl(context.getCairoEngine(), 0)) {
+            serial.with(context.getSecurityContext(), context.getBindVariableService(), null, -1, SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER);
+            serial.setQueryEngine(QueryEngine.BATCH);
+            TestUtils.printSql(compiler, serial, sql, sink);
+        } finally {
+            hooks.setSmallDataShared(prevShared);
+            hooks.setStreamedWindowSplit(prevSplit);
+        }
     }
 
     @FunctionalInterface

@@ -89,7 +89,7 @@ public class ReadParquetFunctionFactory implements FunctionFactory {
             final Path path = Path.getThreadLocal2("");
             checkPathIsSafeToRead(path, filePath, argPos.getQuick(0), configuration);
             final FilesFacade ff = configuration.getFilesFacade();
-            final ScanReadMode readMode = configuration.resolveBatchReadMode();
+            final ScanReadMode readMode = configuration.getBatchReadMode();
             final CairoEngine engine = context.getCairoEngine();
             final ParquetFooterCache footerCache = engine != null ? engine.getParquetFooterCache() : null;
             final CachedParquetFile cached = ParquetFooterCache.openFooter(

@@ -98,44 +98,31 @@ import java.util.concurrent.atomic.AtomicReference;
  */
 public class ParquetMmapColdReadOptimizationTest extends AbstractBatchEngineTest {
 
-    private static void assertMatchesLegacy(
+    private static void assertBatch(
             SqlCompiler compiler,
             SqlExecutionContext context,
-            String sql
+            String sql,
+            CharSequence expected
     ) throws Exception {
-        assertMatchesLegacy(compiler, context, sql, sql);
-    }
-
-    private static void assertMatchesLegacy(
-            SqlCompiler compiler,
-            SqlExecutionContext context,
-            String batchSql,
-            String legacySql
-    ) throws Exception {
-        final StringSink legacyOut = new StringSink();
         final StringSink batchOut = new StringSink();
         final QueryEngine prev = context.getQueryEngine();
         try {
-            context.setQueryEngine(QueryEngine.LEGACY);
-            try (RecordCursorFactory f = compiler.compile(legacySql, context).getRecordCursorFactory();
-                 RecordCursor c = f.getCursor(context)) {
-                CursorPrinter.println(f.getMetadata(), legacyOut);
-                while (c.hasNext()) {
-                    CursorPrinter.println(c.getRecord(), f.getMetadata(), legacyOut);
-                }
-            }
             context.setQueryEngine(QueryEngine.BATCH);
-            try (RecordCursorFactory f = compiler.compile(batchSql, context).getRecordCursorFactory();
+            try (RecordCursorFactory f = compiler.compile(sql, context).getRecordCursorFactory();
                  RecordCursor c = f.getCursor(context)) {
                 CursorPrinter.println(f.getMetadata(), batchOut);
                 while (c.hasNext()) {
                     CursorPrinter.println(c.getRecord(), f.getMetadata(), batchOut);
                 }
             }
-            TestUtils.assertEquals(batchSql, legacyOut, batchOut);
+            TestUtils.assertEquals(sql, expected, batchOut);
         } finally {
             context.setQueryEngine(prev);
         }
+    }
+
+    private static String rpad(String value, int length, char pad) {
+        return value.length() >= length ? value.substring(0, length) : value + String.valueOf(pad).repeat(length - value.length());
     }
 
     @Test
@@ -230,6 +217,56 @@ public class ParquetMmapColdReadOptimizationTest extends AbstractBatchEngineTest
                 setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_DATA_PAGE_SIZE, 1_048_576);
             }
 
+            final String expectedNeedleMidCountSum = "count\tsum\n402\t10039950\n";
+            final StringBuilder expectedNeedleMidDesc = new StringBuilder("id\tsym_tag\n");
+            for (long id = 30_200; id >= 30_000; id--) {
+                expectedNeedleMidDesc.append(id).append("\tneedle_mid\n");
+            }
+            for (long id = 19_950; id >= 19_750; id--) {
+                expectedNeedleMidDesc.append(id).append("\tneedle_mid\n");
+            }
+            final StringBuilder expectedNeedleStartLim5 = new StringBuilder("id\tsym_tag\tpayload\n");
+            for (long id = 1; id <= 5; id++) {
+                expectedNeedleStartLim5.append(id).append("\tneedle_start\t").append(rpad("wide_payload_" + id, 128, 'w')).append('\n');
+            }
+            final StringBuilder expectedNeedleEndLim5 = new StringBuilder("id\tsym_tag\tpayload\n");
+            for (long id = 39_980; id <= 39_984; id++) {
+                expectedNeedleEndLim5.append(id).append("\tneedle_end\t").append(rpad("wide_payload_" + id, 128, 'w')).append('\n');
+            }
+            long rfJoinCount = 0;
+            long rfJoinSum = 0;
+            final StringBuilder expectedChainedRf = new StringBuilder("id\tlbl\n");
+            for (long x = 1; x <= 20_000; x++) {
+                if ((x - 1) % 500 != 0 && (x - 1) % 500 != 1 && x >= 19_750 && x <= 19_950) {
+                    rfJoinCount++;
+                    rfJoinSum += x;
+                    if (x % 12 == 2) {
+                        expectedChainedRf.append(x).append("\tmatched_mid\n");
+                    }
+                }
+            }
+            for (long x = 1; x <= 20_000; x++) {
+                final long id = 20_000 + x;
+                if ((x - 1) % 500 != 0 && (x - 1) % 500 != 1) {
+                    final String lbl;
+                    if (x >= 10_000 && x <= 10_200) {
+                        lbl = "matched_mid";
+                    } else if (x >= 19_980) {
+                        lbl = "matched_end";
+                    } else {
+                        lbl = null;
+                    }
+                    if (lbl != null) {
+                        rfJoinCount++;
+                        rfJoinSum += id;
+                        if (id % 12 == 2) {
+                            expectedChainedRf.append(id).append('\t').append(lbl).append('\n');
+                        }
+                    }
+                }
+            }
+            final String expectedRfJoinCountSum = "count\tsum\n" + rfJoinCount + '\t' + rfJoinSum + '\n';
+
             final String prevMode = configuration.getBatchReadMode().getName();
             setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "mmap");
             try {
@@ -237,10 +274,11 @@ public class ParquetMmapColdReadOptimizationTest extends AbstractBatchEngineTest
                 //    DictionaryConjuncts must coordinate MADV_WILLNEED and advance frontier past initial 32 RGs.
                 MmapPrefetchCoordinator.resetGlobalCounters();
                 DictionaryConjuncts.resetGlobalPrefetchCounters();
-                assertMatchesLegacy(
+                assertBatch(
                         compiler,
                         context,
-                        "SELECT count(), sum(id) FROM dict_prefetch_pq WHERE sym_tag = 'needle_mid'"
+                        "SELECT count(), sum(id) FROM dict_prefetch_pq WHERE sym_tag = 'needle_mid'",
+                        expectedNeedleMidCountSum
                 );
                 Assert.assertTrue(
                         "expected DictionaryConjuncts mmap prefetch calls > 0",
@@ -258,10 +296,11 @@ public class ParquetMmapColdReadOptimizationTest extends AbstractBatchEngineTest
                 // 2. Full backward dictionary-filtered scan (ORDER BY ts DESC):
                 MmapPrefetchCoordinator.resetGlobalCounters();
                 DictionaryConjuncts.resetGlobalPrefetchCounters();
-                assertMatchesLegacy(
+                assertBatch(
                         compiler,
                         context,
-                        "SELECT id, sym_tag FROM dict_prefetch_pq WHERE sym_tag = 'needle_mid' ORDER BY ts DESC"
+                        "SELECT id, sym_tag FROM dict_prefetch_pq WHERE sym_tag = 'needle_mid' ORDER BY ts DESC",
+                        expectedNeedleMidDesc
                 );
                 Assert.assertTrue(
                         "backward dictionary scan must invoke mmap prefetch",
@@ -275,10 +314,11 @@ public class ParquetMmapColdReadOptimizationTest extends AbstractBatchEngineTest
                 // 3. Brief small-LIMIT dictionary scan finishing in RG 0: lookahead must stay 0!
                 MmapPrefetchCoordinator.resetGlobalCounters();
                 DictionaryConjuncts.resetGlobalPrefetchCounters();
-                assertMatchesLegacy(
+                assertBatch(
                         compiler,
                         context,
-                        "SELECT id, sym_tag, payload FROM dict_prefetch_pq WHERE sym_tag = 'needle_start' LIMIT 5"
+                        "SELECT id, sym_tag, payload FROM dict_prefetch_pq WHERE sym_tag = 'needle_start' LIMIT 5",
+                        expectedNeedleStartLim5
                 );
                 Assert.assertEquals(
                         "brief LIMIT 5 finishing in RG 0 must keep lookahead at 0",
@@ -294,10 +334,11 @@ public class ParquetMmapColdReadOptimizationTest extends AbstractBatchEngineTest
                 //    lookahead must ramp up > 0 cleanly!
                 MmapPrefetchCoordinator.resetGlobalCounters();
                 DictionaryConjuncts.resetGlobalPrefetchCounters();
-                assertMatchesLegacy(
+                assertBatch(
                         compiler,
                         context,
-                        "SELECT id, sym_tag, payload FROM dict_prefetch_pq WHERE sym_tag = 'needle_end' LIMIT 5"
+                        "SELECT id, sym_tag, payload FROM dict_prefetch_pq WHERE sym_tag = 'needle_end' LIMIT 5",
+                        expectedNeedleEndLim5
                 );
                 Assert.assertTrue(
                         "selective small-LIMIT dictionary scan across many RGs must ramp lookahead > 0",
@@ -314,10 +355,7 @@ public class ParquetMmapColdReadOptimizationTest extends AbstractBatchEngineTest
                 final String rfJoinSql = "SELECT /*+ leading(f d) runtime_filter */ count(), sum(f.id) "
                         + "FROM dict_prefetch_pq f JOIN dict_prefetch_dim d ON f.rf_tag = d.rf_tag "
                         + "WHERE f.ts < '2024-01-03'";
-                final String rfJoinLegacy = "SELECT count(), sum(f.id) "
-                        + "FROM dict_prefetch_pq f JOIN dict_prefetch_dim d ON f.rf_tag = d.rf_tag "
-                        + "WHERE f.ts < '2024-01-03'";
-                assertMatchesLegacy(compiler, context, rfJoinSql, rfJoinLegacy);
+                assertBatch(compiler, context, rfJoinSql, expectedRfJoinCountSum);
                 Assert.assertTrue(
                         "dynamic runtime filter dictionary scan must invoke mmap prefetch",
                         DictionaryConjuncts.getGlobalMmapPrefetchCalls() > 0
@@ -333,10 +371,7 @@ public class ParquetMmapColdReadOptimizationTest extends AbstractBatchEngineTest
                 final String chainedRfSql = "SELECT /*+ leading(f d) runtime_filter */ f.id, d.lbl "
                         + "FROM dict_prefetch_pq f JOIN dict_prefetch_dim d ON f.rf_tag = d.rf_tag "
                         + "WHERE f.cat = 'cat_2' ORDER BY f.id";
-                final String chainedRfLegacy = "SELECT f.id, d.lbl "
-                        + "FROM dict_prefetch_pq f JOIN dict_prefetch_dim d ON f.rf_tag = d.rf_tag "
-                        + "WHERE f.cat = 'cat_2' ORDER BY f.id";
-                assertMatchesLegacy(compiler, context, chainedRfSql, chainedRfLegacy);
+                assertBatch(compiler, context, chainedRfSql, expectedChainedRf);
                 Assert.assertTrue(
                         "chained RF + static dictionary scan must invoke mmap prefetch",
                         DictionaryConjuncts.getGlobalMmapPrefetchCalls() > 0
@@ -348,19 +383,21 @@ public class ParquetMmapColdReadOptimizationTest extends AbstractBatchEngineTest
 
                 // 7. Schema evolution (column added after Parquet conversion -> absent in Parquet partitions):
                 engine.execute("ALTER TABLE dict_prefetch_pq ADD COLUMN added_tag VARCHAR", context);
-                assertMatchesLegacy(
+                assertBatch(
                         compiler,
                         context,
-                        "SELECT count(), sum(id) FROM dict_prefetch_pq WHERE sym_tag = 'needle_mid' AND added_tag IS NULL"
+                        "SELECT count(), sum(id) FROM dict_prefetch_pq WHERE sym_tag = 'needle_mid' AND added_tag IS NULL",
+                        expectedNeedleMidCountSum
                 );
 
                 // 8. Explicit IO mode (chunks != null): DictionaryConjuncts must NOT trigger mmap prefetch!
                 setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "io");
                 DictionaryConjuncts.resetGlobalPrefetchCounters();
-                assertMatchesLegacy(
+                assertBatch(
                         compiler,
                         context,
-                        "SELECT count(), sum(id) FROM dict_prefetch_pq WHERE sym_tag = 'needle_mid'"
+                        "SELECT count(), sum(id) FROM dict_prefetch_pq WHERE sym_tag = 'needle_mid'",
+                        expectedNeedleMidCountSum
                 );
                 Assert.assertEquals(
                         "explicit io mode must never invoke mmap dictionary prefetch",
@@ -585,13 +622,18 @@ public class ParquetMmapColdReadOptimizationTest extends AbstractBatchEngineTest
                 }
 
                 // 7. End-to-end SQL query exercising mmap Page Index pruning on a cold reader.
+                final StringBuilder expectedPiRows = new StringBuilder("k\tpayload\n");
+                for (long k = 10_000; k <= 10_020; k++) {
+                    expectedPiRows.append(k).append('\t').append(rpad("p_" + k, 96, 'x')).append('\n');
+                }
                 engine.releaseAllReaders();
                 ParquetPartitionDecoder.resetGlobalPageIndexPrefetchCounters();
                 try (SqlCompiler compiler = engine.getSqlCompiler()) {
-                    assertMatchesLegacy(
+                    assertBatch(
                             compiler,
                             sqlExecutionContext,
-                            "SELECT k, payload FROM pi_prefetch_pq WHERE ts IN '2024-01-01' AND k BETWEEN 10_000 AND 10_020 ORDER BY k"
+                            "SELECT k, payload FROM pi_prefetch_pq WHERE ts IN '2024-01-01' AND k BETWEEN 10_000 AND 10_020 ORDER BY k",
+                            expectedPiRows
                     );
                 }
                 Assert.assertTrue(
@@ -1037,42 +1079,19 @@ public class ParquetMmapColdReadOptimizationTest extends AbstractBatchEngineTest
         }
     }
 
-    private static void assertBatchMatchesLegacyWithColdReset(
+    private static void assertBatchWithColdReset(
             CairoEngine engine,
             SqlCompiler compiler,
             SqlExecutionContext context,
             PartitionOpenTrackingFilesFacade trackingFf,
-            String sql
+            String sql,
+            CharSequence expected
     ) throws Exception {
-        final StringSink legacyOut = new StringSink();
-        final StringSink batchOut = new StringSink();
-        final QueryEngine prev = context.getQueryEngine();
-        try {
-            context.setQueryEngine(QueryEngine.LEGACY);
-            try (RecordCursorFactory f = compiler.compile(sql, context).getRecordCursorFactory();
-                 RecordCursor c = f.getCursor(context)) {
-                CursorPrinter.println(f.getMetadata(), legacyOut);
-                while (c.hasNext()) {
-                    CursorPrinter.println(c.getRecord(), f.getMetadata(), legacyOut);
-                }
-            }
-            engine.releaseAllReaders();
-            trackingFf.reset();
-            MmapPrefetchCoordinator.resetGlobalCounters();
-            TableScan.resetGlobalInitialPrefetchCounters();
-
-            context.setQueryEngine(QueryEngine.BATCH);
-            try (RecordCursorFactory f = compiler.compile(sql, context).getRecordCursorFactory();
-                 RecordCursor c = f.getCursor(context)) {
-                CursorPrinter.println(f.getMetadata(), batchOut);
-                while (c.hasNext()) {
-                    CursorPrinter.println(c.getRecord(), f.getMetadata(), batchOut);
-                }
-            }
-            TestUtils.assertEquals(sql, legacyOut, batchOut);
-        } finally {
-            context.setQueryEngine(prev);
-        }
+        engine.releaseAllReaders();
+        trackingFf.reset();
+        MmapPrefetchCoordinator.resetGlobalCounters();
+        TableScan.resetGlobalInitialPrefetchCounters();
+        assertBatch(compiler, context, sql, expected);
     }
 
     @Test
@@ -1122,7 +1141,17 @@ public class ParquetMmapColdReadOptimizationTest extends AbstractBatchEngineTest
                         engine.execute("ALTER TABLE init_claim_pq CONVERT PARTITION TO PARQUET WHERE ts < '2024-01-05'", context);
 
                         // 1. Small LIMIT 5: MUST open ONLY partition 0 (2024-01-01) and prefetch ONLY RG 0 (lookahead = 0).
-                        assertBatchMatchesLegacyWithColdReset(engine, compiler, context, trackingFf, "SELECT ts, a, url FROM init_claim_pq LIMIT 5");
+                        final StringBuilder expectedLim5 = new StringBuilder("ts\ta\turl\n");
+                        for (int x = 1; x <= 5; x++) {
+                            final int sec = (x - 1) * 8;
+                            expectedLim5.append("2024-01-01T00:00:");
+                            if (sec < 10) {
+                                expectedLim5.append('0');
+                            }
+                            expectedLim5.append(sec).append(".000000Z\t").append(x).append('\t')
+                                    .append(rpad("https://example.org/p1/" + x, 96, 'u')).append('\n');
+                        }
+                        assertBatchWithColdReset(engine, compiler, context, trackingFf, "SELECT ts, a, url FROM init_claim_pq LIMIT 5", expectedLim5);
                         Assert.assertEquals(
                                 "LIMIT 5 must open ONLY the first Parquet partition, opened=" + trackingFf.openedParquetDirs,
                                 1,
@@ -1146,12 +1175,13 @@ public class ParquetMmapColdReadOptimizationTest extends AbstractBatchEngineTest
 
                         // 2. Full parallel scan across all 4 Parquet partitions (40 RGs):
                         //    initial claim prefetches each partition's 10 RGs immediately, with 0 duplicate decode prefetches.
-                        assertBatchMatchesLegacyWithColdReset(
+                        assertBatchWithColdReset(
                                 engine,
                                 compiler,
                                 context,
                                 trackingFf,
-                                "SELECT count(), sum(a) FROM init_claim_pq WHERE ts < '2024-01-05'"
+                                "SELECT count(), sum(a) FROM init_claim_pq WHERE ts < '2024-01-05'",
+                                "count\tsum\n40000\t800020000\n"
                         );
                         Assert.assertEquals(4, trackingFf.openedParquetDirs.size());
                         Assert.assertEquals(
@@ -1171,12 +1201,17 @@ public class ParquetMmapColdReadOptimizationTest extends AbstractBatchEngineTest
                         );
 
                         // 3. Backward scan across 2.5 partitions (LIMIT 25_000): opens 3 partitions (04, 03, 02), NEVER 01!
-                        assertBatchMatchesLegacyWithColdReset(
+                        final StringBuilder expectedDesc25k = new StringBuilder("a\n");
+                        for (long a = 40_000; a >= 15_001; a--) {
+                            expectedDesc25k.append(a).append('\n');
+                        }
+                        assertBatchWithColdReset(
                                 engine,
                                 compiler,
                                 context,
                                 trackingFf,
-                                "SELECT a FROM init_claim_pq WHERE ts < '2024-01-05' ORDER BY ts DESC LIMIT 25_000"
+                                "SELECT a FROM init_claim_pq WHERE ts < '2024-01-05' ORDER BY ts DESC LIMIT 25_000",
+                                expectedDesc25k
                         );
                         Assert.assertEquals(
                                 "backward LIMIT 25_000 must open only 3 Parquet partitions, opened=" + trackingFf.openedParquetDirs,
@@ -1215,21 +1250,28 @@ public class ParquetMmapColdReadOptimizationTest extends AbstractBatchEngineTest
                         }
 
                         // 5. Selective filter, dictionary filter, and Top-K queries prefetch Phase-1 columns cleanly.
-                        assertBatchMatchesLegacyWithColdReset(
+                        assertBatchWithColdReset(
                                 engine,
                                 compiler,
                                 context,
                                 trackingFf,
-                                "SELECT a, url FROM init_claim_pq WHERE ts < '2024-01-05' AND sym_tag = 'rare_d3'"
+                                "SELECT a, url FROM init_claim_pq WHERE ts < '2024-01-05' AND sym_tag = 'rare_d3'",
+                                "a\turl\n20500\t" + rpad("https://example.org/p3/500", 96, 'u') + "\n"
                         );
                         Assert.assertTrue(TableScan.getGlobalInitialPartitionPrefetchCalls() >= 1);
 
-                        assertBatchMatchesLegacyWithColdReset(
+                        final StringBuilder expectedTop10 = new StringBuilder("a\turl\n");
+                        for (int x = 10_000; x >= 9_991; x--) {
+                            expectedTop10.append(30_000 + x).append('\t')
+                                    .append(rpad("https://example.org/p4/" + x, 96, 'u')).append('\n');
+                        }
+                        assertBatchWithColdReset(
                                 engine,
                                 compiler,
                                 context,
                                 trackingFf,
-                                "SELECT a, url FROM init_claim_pq WHERE ts < '2024-01-05' ORDER BY a DESC LIMIT 10"
+                                "SELECT a, url FROM init_claim_pq WHERE ts < '2024-01-05' ORDER BY a DESC LIMIT 10",
+                                expectedTop10
                         );
                         Assert.assertTrue(TableScan.getGlobalInitialPartitionPrefetchCalls() >= 1);
                     }

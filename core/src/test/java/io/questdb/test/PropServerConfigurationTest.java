@@ -3600,6 +3600,41 @@ public class PropServerConfigurationTest {
     }
 
     @Test
+    public void testPartitionEncoderParquetRowGroupDualThresholdDefaultsAndValidation() throws Exception {
+        final Properties defaults = new Properties();
+        final PropServerConfiguration defaultConfig = newPropServerConfiguration(defaults);
+        Assert.assertEquals(262_144, defaultConfig.getCairoConfiguration().getPartitionEncoderParquetRowGroupSize());
+        Assert.assertEquals(256L * 1024L * 1024L, defaultConfig.getCairoConfiguration().getPartitionEncoderParquetRowGroupMaxBytes());
+
+        final Properties custom = new Properties();
+        custom.setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE.getPropertyPath(), "524288");
+        custom.setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_MAX_BYTES.getPropertyPath(), "128m");
+        final PropServerConfiguration customConfig = newPropServerConfiguration(custom);
+        Assert.assertEquals(524_288, customConfig.getCairoConfiguration().getPartitionEncoderParquetRowGroupSize());
+        Assert.assertEquals(128L * 1024L * 1024L, customConfig.getCairoConfiguration().getPartitionEncoderParquetRowGroupMaxBytes());
+
+        // 0 disables the byte cap (row-count threshold only).
+        final Properties disabledCap = new Properties();
+        disabledCap.setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_MAX_BYTES.getPropertyPath(), "0");
+        Assert.assertEquals(0L, newPropServerConfiguration(disabledCap).getCairoConfiguration().getPartitionEncoderParquetRowGroupMaxBytes());
+
+        // Row group size clamps to the minimum floor of 4.
+        final Properties minRows = new Properties();
+        minRows.setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE.getPropertyPath(), "1");
+        Assert.assertEquals(4, newPropServerConfiguration(minRows).getCairoConfiguration().getPartitionEncoderParquetRowGroupSize());
+
+        // Negative byte cap is rejected.
+        final Properties invalidCap = new Properties();
+        invalidCap.setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_MAX_BYTES.getPropertyPath(), "-1");
+        try {
+            newPropServerConfiguration(invalidCap);
+            Assert.fail("expected negative row.group.max.bytes to fail");
+        } catch (ServerConfigurationException e) {
+            TestUtils.assertContains(e.getMessage(), PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_MAX_BYTES.getPropertyPath());
+        }
+    }
+
+    @Test
     public void testSqlLatestByJitEnabled() throws Exception {
         Properties properties = new Properties();
         properties.setProperty("cairo.sql.latest.by.jit.enabled", "false");

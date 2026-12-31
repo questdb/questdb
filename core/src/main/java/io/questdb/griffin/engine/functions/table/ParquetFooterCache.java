@@ -43,6 +43,7 @@ import io.questdb.std.Utf8SequenceObjHashMap;
 import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Utf8String;
 import org.jetbrains.annotations.Nullable;
+import org.jetbrains.annotations.TestOnly;
 
 /**
  * Bounded LRU cache of parsed external Parquet file footers and explicit-read snapshot buffers
@@ -66,6 +67,7 @@ public final class ParquetFooterCache implements QuietCloseable {
     private static final long READ_CHUNK_BYTES = 4L << 20;
     private static final int STAT_BUF_LONGS = FILE_IDENTITY_LONGS;
     private static final long STAT_BUF_BYTES = FILE_IDENTITY_BYTES;
+    private static volatile @Nullable Runnable freeHookForTesting;
     private static volatile long maxSnapshotFileBytes = DEFAULT_MAX_SNAPSHOT_FILE_BYTES;
     private final Utf8SequenceObjHashMap<Entry> entries = new Utf8SequenceObjHashMap<>();
     private final int maxEntries;
@@ -148,6 +150,16 @@ public final class ParquetFooterCache implements QuietCloseable {
             return cache.acquireSmallSnapshot(ff, path, log);
         }
         return openFreshBuffered(ff, path, log, false, null);
+    }
+
+    /**
+     * Test hook invoked in {@link CachedParquetFile#free(Throwable)} after native resources are
+     * released, allowing tests to inject a deterministic close failure on external
+     * {@code read_parquet()} cursors without relying on external {@code mmap}.
+     */
+    @TestOnly
+    public static void setFreeHookForTesting(@Nullable Runnable hook) {
+        freeHookForTesting = hook;
     }
 
     public static void setMaxSnapshotFileBytesForTest(long maxBytes) {
@@ -798,6 +810,14 @@ public final class ParquetFooterCache implements QuietCloseable {
                 cachedTailAddr = 0;
                 cachedTailOffset = 0;
                 cachedTailLen = 0;
+            }
+            final Runnable hook = freeHookForTesting;
+            if (hook != null) {
+                try {
+                    hook.run();
+                } catch (Throwable th) {
+                    failure = Misc.foldCleanupFailure(failure, th);
+                }
             }
             return failure;
         }

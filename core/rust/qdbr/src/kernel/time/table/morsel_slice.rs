@@ -1125,6 +1125,14 @@ impl MorselDriver {
         total
     }
 
+    fn is_mem_tight(&self, rows: usize) -> bool {
+        let alloc = self.matches.allocator();
+        alloc.query_limit().is_some_and(|_| {
+            let need = (16 << 20).max(rows.saturating_mul(256));
+            !alloc.has_room(need)
+        })
+    }
+
     fn exceeds_soft_budget(&self, columns: &[ColumnDesc], incoming_rows: usize) -> bool {
         let alloc = self.matches.allocator();
         let kept_bytes = self.left_kept.as_ref().map_or(0, KeptRows::memory_bytes);
@@ -1141,12 +1149,13 @@ impl MorselDriver {
             .saturating_add(self.own_slice.byte_len());
         match alloc.query_limit() {
             Some(limit) => {
+                let headroom = (limit / 4).min(16 << 20);
                 projected > (limit / 8).min(DEFAULT_SOFT_BUFFER_BYTES)
                     || !alloc.has_room(
                         incoming_rows
                             .saturating_mul(row_stride.saturating_add(64))
                             .saturating_add(incoming_var)
-                            .saturating_add(limit / 8),
+                            .saturating_add(headroom),
                     )
             }
             None => projected > DEFAULT_SOFT_BUFFER_BYTES,
@@ -1281,6 +1290,9 @@ impl MorselDriver {
 
         (self.batch_rows, self.batch_row_cursor) = (rows, 0);
         if self.phase == DriverPhase::Streaming {
+            if self.is_mem_tight(rows) && search.spec().has_variable_output() {
+                return Ok(self.abort_for_fallback(table, false));
+            }
             self.matches.clear();
             if ok_or_clear_oom(self.matches.resize(rows, NO_POS)).is_none()
                 || !table
@@ -1733,7 +1745,13 @@ impl MorselDriver {
             self.end_sub = EndSubPhase::Emit;
         }
         if !self.emit_is_prepared {
-            self.emit_end = (self.emit_pos + BATCH_ROWS).min(self.buffered_rows);
+            let chunk_rows = if self.is_mem_tight(BATCH_ROWS) && search.spec().has_variable_output()
+            {
+                READ_ROWS
+            } else {
+                BATCH_ROWS
+            };
+            self.emit_end = (self.emit_pos + chunk_rows).min(self.buffered_rows);
         }
         batch.clear();
         // SAFETY: forwarded to the caller.

@@ -1,8 +1,7 @@
-use std::collections::HashSet;
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
-use parquet2::bloom_filter::hash_byte;
+use parquet2::bloom_filter::{hash_byte, BloomFilterBuilder};
 use parquet2::page::Page;
 use parquet2::schema::types::PrimitiveType;
 use rapidhash::RapidHashMap;
@@ -31,7 +30,7 @@ pub fn encode_string(
     last_partition_end: usize,
     primitive_type: &PrimitiveType,
     options: WriteOptions,
-    bloom_set: Option<Arc<Mutex<HashSet<u64>>>>,
+    bloom_set: Option<Arc<Mutex<BloomFilterBuilder>>>,
 ) -> ParquetResult<Vec<Page>> {
     encode_string_inner(
         columns,
@@ -53,7 +52,7 @@ pub fn encode_string_adaptive(
     last_partition_end: usize,
     primitive_type: &PrimitiveType,
     options: WriteOptions,
-    bloom_set: Option<Arc<Mutex<HashSet<u64>>>>,
+    bloom_set: Option<Arc<Mutex<BloomFilterBuilder>>>,
     limits: AdaptiveDictLimits,
 ) -> ParquetResult<Option<Vec<Page>>> {
     encode_string_inner(
@@ -74,7 +73,7 @@ fn encode_string_inner(
     last_partition_end: usize,
     primitive_type: &PrimitiveType,
     options: WriteOptions,
-    bloom_set: Option<Arc<Mutex<HashSet<u64>>>>,
+    bloom_set: Option<Arc<Mutex<BloomFilterBuilder>>>,
     adaptive: Option<AdaptiveDictLimits>,
 ) -> ParquetResult<Option<Vec<Page>>> {
     let num_partitions = columns.len();
@@ -193,13 +192,14 @@ fn encode_string_inner(
         }
     }
 
-    if let Some(bloom_set) = bloom_set.as_ref() {
-        let mut bloom_guard = lock_bloom_set(Some(bloom_set))?;
-        if let Some(ref mut h) = bloom_guard.as_deref_mut() {
-            for range in &value_ranges {
-                h.insert(hash_byte(&dict_buffer[range.clone()]));
-            }
-        }
+    if let Some(mut bloom_guard) = lock_bloom_set(bloom_set.as_ref())? {
+        bloom_guard.build_from_unique(
+            value_ranges.len(),
+            options.bloom_filter_fpp,
+            value_ranges
+                .iter()
+                .map(|range| hash_byte(&dict_buffer[range.clone()])),
+        );
     }
 
     // Emit data pages while `dict_buffer` is borrowed for exact per-page stats, then move
@@ -270,7 +270,7 @@ pub fn encode_binary(
     last_partition_end: usize,
     primitive_type: &PrimitiveType,
     options: WriteOptions,
-    bloom_set: Option<Arc<Mutex<HashSet<u64>>>>,
+    bloom_set: Option<Arc<Mutex<BloomFilterBuilder>>>,
 ) -> ParquetResult<Vec<Page>> {
     encode_binary_inner(
         columns,
@@ -292,7 +292,7 @@ pub fn encode_binary_adaptive(
     last_partition_end: usize,
     primitive_type: &PrimitiveType,
     options: WriteOptions,
-    bloom_set: Option<Arc<Mutex<HashSet<u64>>>>,
+    bloom_set: Option<Arc<Mutex<BloomFilterBuilder>>>,
     limits: AdaptiveDictLimits,
 ) -> ParquetResult<Option<Vec<Page>>> {
     encode_binary_inner(
@@ -313,7 +313,7 @@ fn encode_binary_inner(
     last_partition_end: usize,
     primitive_type: &PrimitiveType,
     options: WriteOptions,
-    bloom_set: Option<Arc<Mutex<HashSet<u64>>>>,
+    bloom_set: Option<Arc<Mutex<BloomFilterBuilder>>>,
     adaptive: Option<AdaptiveDictLimits>,
 ) -> ParquetResult<Option<Vec<Page>>> {
     encode_byte_slices(
@@ -354,7 +354,7 @@ pub fn encode_varchar(
     last_partition_end: usize,
     primitive_type: &PrimitiveType,
     options: WriteOptions,
-    bloom_set: Option<Arc<Mutex<HashSet<u64>>>>,
+    bloom_set: Option<Arc<Mutex<BloomFilterBuilder>>>,
     check_ascii: bool,
 ) -> ParquetResult<(Vec<Page>, bool)> {
     let mut is_ascii = false;
@@ -380,7 +380,7 @@ pub fn encode_varchar_adaptive(
     last_partition_end: usize,
     primitive_type: &PrimitiveType,
     options: WriteOptions,
-    bloom_set: Option<Arc<Mutex<HashSet<u64>>>>,
+    bloom_set: Option<Arc<Mutex<BloomFilterBuilder>>>,
     check_ascii: bool,
     limits: AdaptiveDictLimits,
 ) -> ParquetResult<Option<(Vec<Page>, bool)>> {
@@ -408,7 +408,7 @@ fn encode_varchar_inner(
     last_partition_end: usize,
     primitive_type: &PrimitiveType,
     options: WriteOptions,
-    bloom_set: Option<Arc<Mutex<HashSet<u64>>>>,
+    bloom_set: Option<Arc<Mutex<BloomFilterBuilder>>>,
     is_ascii: Option<&mut bool>,
     adaptive: Option<AdaptiveDictLimits>,
 ) -> ParquetResult<Option<Vec<Page>>> {
@@ -449,7 +449,7 @@ fn encode_byte_slices<'a, S, V>(
     last_partition_end: usize,
     primitive_type: &PrimitiveType,
     options: WriteOptions,
-    bloom_set: Option<Arc<Mutex<HashSet<u64>>>>,
+    bloom_set: Option<Arc<Mutex<BloomFilterBuilder>>>,
     is_ascii: Option<&mut bool>,
     adaptive: Option<AdaptiveDictLimits>,
     mut get_at: S,

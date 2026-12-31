@@ -54,6 +54,8 @@ import org.jetbrains.annotations.Nullable;
 import org.junit.Assert;
 import org.junit.Test;
 
+import java.util.Arrays;
+import java.util.Comparator;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
@@ -113,7 +115,12 @@ public class BatchM4StorageFixesTest extends AbstractCairoTest {
                 // End-to-end multi-partition scan with late filter + retained wide column (unread by scan).
                 final String sql = "SELECT k, v, wide FROM t_unread WHERE k % 17 = 0 ORDER BY k";
                 final StringSink expected = new StringSink();
-                withQueryEngine(QueryEngine.LEGACY, () -> printSql(sql, expected));
+                expected.put("k\tv\twide\n");
+                for (int k = 17; k <= 6_000; k += 17) {
+                    expected.put(k).put("\tshort_").put(k % 10).put('\t');
+                    appendRpad(expected, k, 256, 'w');
+                    expected.put('\n');
+                }
                 withQueryEngine(QueryEngine.BATCH, () -> {
                     final StringSink actual = new StringSink();
                     printSql(sql, actual);
@@ -151,17 +158,17 @@ public class BatchM4StorageFixesTest extends AbstractCairoTest {
                 // End-to-end SQL check under batchReadWindowByteLimit = 1 (M4-H3 under both -ea and -da!).
                 node1.getConfigurationOverrides().setBatchReadWindowByteLimit(1);
                 try {
-                    for (String sql : new String[]{
-                            "SELECT v, wide FROM t_empty_payload WHERE length(v) > 6",
-                            "SELECT v, wide FROM t_empty_payload WHERE length(v) > 6 ORDER BY ts DESC",
-                            "SELECT v, wide FROM t_empty_payload WHERE length(v) > 6 ORDER BY v"
+                    final String ascExpected = expectedEmptyPayloadRows(true);
+                    final String descExpected = expectedEmptyPayloadRows(false);
+                    for (String[] testCase : new String[][]{
+                            {"SELECT v, wide FROM t_empty_payload WHERE length(v) > 6", ascExpected},
+                            {"SELECT v, wide FROM t_empty_payload WHERE length(v) > 6 ORDER BY ts DESC", descExpected},
+                            {"SELECT v, wide FROM t_empty_payload WHERE length(v) > 6 ORDER BY v", ascExpected}
                     }) {
-                        final StringSink expected = new StringSink();
-                        withQueryEngine(QueryEngine.LEGACY, () -> printSql(sql, expected));
                         withQueryEngine(QueryEngine.BATCH, () -> {
                             final StringSink actual = new StringSink();
-                            printSql(sql, actual);
-                            TestUtils.assertEquals("direct=" + isDirect + " sql=" + sql, expected, actual);
+                            printSql(testCase[0], actual);
+                            TestUtils.assertEquals("direct=" + isDirect + " sql=" + testCase[0], testCase[1], actual);
                         });
                     }
                 } finally {
@@ -296,18 +303,37 @@ public class BatchM4StorageFixesTest extends AbstractCairoTest {
                     SELECT ('k' || (x % 2))::SYMBOL, 2_000 + x, 'g2_' || x, ('2024-01-01T02:00:00Z'::TIMESTAMP + x * 1_000_000L)::TIMESTAMP
                     FROM long_sequence(40)""");
 
-            for (String sql : new String[]{
-                    "SELECT s, v, ts FROM t_ef_latest LATEST ON ts PARTITION BY s ORDER BY s",
-                    "SELECT s, v, extra, ts FROM t_ef_latest LATEST ON ts PARTITION BY s ORDER BY s",
-                    "SELECT s, v, ts FROM t_ef_latest WHERE s IN ('k0', 'k1', 'k2', 'k3') LATEST ON ts PARTITION BY s ORDER BY s",
-                    "SELECT s, v, ts FROM t_ef_latest WHERE ts < '2024-01-01T01:30:00Z' LATEST ON ts PARTITION BY s ORDER BY s"
+            final String expectedLatest = """
+                    s\tv\tts
+                    k0\t2040\t2024-01-01T02:00:40.000000Z
+                    k1\t2039\t2024-01-01T02:00:39.000000Z
+                    k2\t1059\t2024-01-01T01:00:59.000000Z
+                    k3\t79\t2024-01-01T00:01:19.000000Z
+                    """;
+            final String expectedLatestExtra = """
+                    s\tv\textra\tts
+                    k0\t2040\tg2_40\t2024-01-01T02:00:40.000000Z
+                    k1\t2039\tg2_39\t2024-01-01T02:00:39.000000Z
+                    k2\t1059\tg1_59\t2024-01-01T01:00:59.000000Z
+                    k3\t79\tg0_79\t2024-01-01T00:01:19.000000Z
+                    """;
+            final String expectedBefore0130 = """
+                    s\tv\tts
+                    k0\t1060\t2024-01-01T01:01:00.000000Z
+                    k1\t1058\t2024-01-01T01:00:58.000000Z
+                    k2\t1059\t2024-01-01T01:00:59.000000Z
+                    k3\t79\t2024-01-01T00:01:19.000000Z
+                    """;
+            for (String[] testCase : new String[][]{
+                    {"SELECT s, v, ts FROM t_ef_latest LATEST ON ts PARTITION BY s ORDER BY s", expectedLatest},
+                    {"SELECT s, v, extra, ts FROM t_ef_latest LATEST ON ts PARTITION BY s ORDER BY s", expectedLatestExtra},
+                    {"SELECT s, v, ts FROM t_ef_latest WHERE s IN ('k0', 'k1', 'k2', 'k3') LATEST ON ts PARTITION BY s ORDER BY s", expectedLatest},
+                    {"SELECT s, v, ts FROM t_ef_latest WHERE ts < '2024-01-01T01:30:00Z' LATEST ON ts PARTITION BY s ORDER BY s", expectedBefore0130}
             }) {
-                final StringSink expected = new StringSink();
-                withQueryEngine(QueryEngine.LEGACY, () -> printSql(sql, expected));
                 withQueryEngine(QueryEngine.BATCH, () -> {
                     final StringSink actual = new StringSink();
-                    printSql(sql, actual);
-                    TestUtils.assertEquals(sql, expected, actual);
+                    printSql(testCase[0], actual);
+                    TestUtils.assertEquals(testCase[0], testCase[1], actual);
                 });
             }
             execute("DROP TABLE t_ef_latest");
@@ -330,10 +356,19 @@ public class BatchM4StorageFixesTest extends AbstractCairoTest {
                             FROM long_sequence(500)
                         ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL""");
 
+                final Integer[] sortedXs = new Integer[500];
+                for (int i = 0; i < 500; i++) {
+                    sortedXs[i] = i + 1;
+                }
+                Arrays.sort(sortedXs, Comparator.comparing((Integer x) -> "a" + (x % 100)));
+
                 // 1. Short/inlined VARCHAR-only ORDER BY: must NOT locate or refetch from disk!
                 final String shortSql = "SELECT a_vc, b_vc FROM t_vc ORDER BY a_vc, b_vc";
                 final StringSink expectedShort = new StringSink();
-                withQueryEngine(QueryEngine.LEGACY, () -> printSql(shortSql, expectedShort));
+                expectedShort.put("a_vc\tb_vc\n");
+                for (int x : sortedXs) {
+                    expectedShort.put('a').put(x % 100).put("\tb").put(x % 50).put('\n');
+                }
                 withQueryEngine(QueryEngine.BATCH, () -> {
                     final PlanAnalysis evidence;
                     try (RecordCursorFactory factory = select(shortSql);
@@ -350,7 +385,12 @@ public class BatchM4StorageFixesTest extends AbstractCairoTest {
                 // 2. Wide VARCHAR in non-scan-order ORDER BY: MUST still locate and refetch from disk!
                 final String wideSql = "SELECT a_vc, wide_vc FROM t_vc ORDER BY a_vc";
                 final StringSink expectedWide = new StringSink();
-                withQueryEngine(QueryEngine.LEGACY, () -> printSql(wideSql, expectedWide));
+                expectedWide.put("a_vc\twide_vc\n");
+                for (int x : sortedXs) {
+                    expectedWide.put('a').put(x % 100).put('\t');
+                    appendRpad(expectedWide, x, 256, 'w');
+                    expectedWide.put('\n');
+                }
                 withQueryEngine(QueryEngine.BATCH, () -> {
                     final PlanAnalysis evidence;
                     try (RecordCursorFactory factory = select(wideSql);
@@ -387,14 +427,19 @@ public class BatchM4StorageFixesTest extends AbstractCairoTest {
                             FROM long_sequence(2_000)
                         ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL""");
 
+                final StringSink expectedEvery50 = new StringSink();
+                expectedEvery50.put("x\tv\n");
+                for (int x = 50; x <= 2_000; x += 50) {
+                    expectedEvery50.put(x).put("\tv_").put(x).put('\n');
+                }
                 final String expectedMode = isDirect ? "direct_io" : "io";
-                for (String sql : new String[]{
-                        "SELECT count(), sum(x), max(v) FROM t_inline WHERE x > 10",
-                        "SELECT count(), sum(x) FROM t_inline WHERE ts BETWEEN '2024-01-01T01:00:00Z' AND '2024-01-01T23:00:00Z'",
-                        "SELECT x, v FROM t_inline WHERE x % 50 = 0 ORDER BY x"
+                for (String[] testCase : new String[][]{
+                        {"SELECT count(), sum(x), max(v) FROM t_inline WHERE x > 10", "count\tsum\tmax\n1990\t2000945\tv_999\n"},
+                        {"SELECT count(), sum(x) FROM t_inline WHERE ts BETWEEN '2024-01-01T01:00:00Z' AND '2024-01-01T23:00:00Z'", "count\tsum\n1321\t952441\n"},
+                        {"SELECT x, v FROM t_inline WHERE x % 50 = 0 ORDER BY x", expectedEvery50.toString()}
                 }) {
-                    final StringSink expected = new StringSink();
-                    withQueryEngine(QueryEngine.LEGACY, () -> printSql(sql, expected));
+                    final String sql = testCase[0];
+                    final String expected = testCase[1];
                     withQueryEngine(QueryEngine.BATCH, () -> {
                         final StringSink actual = new StringSink();
                         printSql(sql, actual);
@@ -457,43 +502,37 @@ public class BatchM4StorageFixesTest extends AbstractCairoTest {
                                 FROM long_sequence(3_000)
                             ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL""", ctx);
 
-                    final StringSink expected = new StringSink();
+                    final StringSink expectedSmallWide = new StringSink();
+                    expectedSmallWide.put("x\twide\n");
+                    for (int x = 50; x <= 1_500; x += 50) {
+                        expectedSmallWide.put(x).put('\t');
+                        appendRpad(expectedSmallWide, x, 200, 'w');
+                        expectedSmallWide.put('\n');
+                    }
                     final StringSink actual = new StringSink();
-                    for (String sql : new String[]{
-                            "SELECT count(), sum(x), max(v) FROM t_mc_small WHERE x > 10",
-                            "SELECT x, wide FROM t_mc_small WHERE x % 50 = 0 ORDER BY x"
+                    ctx.setQueryEngine(QueryEngine.BATCH);
+                    for (String[] testCase : new String[][]{
+                            {"SELECT count(), sum(x), max(v) FROM t_mc_small WHERE x > 10", "count\tsum\tmax\n1490\t1125695\tv_999\n"},
+                            {"SELECT x, wide FROM t_mc_small WHERE x % 50 = 0 ORDER BY x", expectedSmallWide.toString()}
                     }) {
-                        expected.clear();
-                        ctx.setQueryEngine(QueryEngine.LEGACY);
-                        try (RecordCursorFactory f = compiler.compile(sql, ctx).getRecordCursorFactory();
-                             RecordCursor c = f.getCursor(ctx)) {
-                            CursorPrinter.println(c, f.getMetadata(), expected);
-                        }
+                        final String sql = testCase[0];
                         actual.clear();
-                        ctx.setQueryEngine(QueryEngine.BATCH);
                         try (RecordCursorFactory f = compiler.compile(sql, ctx).getRecordCursorFactory();
                              RecordCursor c = f.getCursor(ctx)) {
                             CursorPrinter.println(c, f.getMetadata(), actual);
                         }
-                        TestUtils.assertEquals("direct=" + isDirect + " sql=" + sql, expected, actual);
+                        TestUtils.assertEquals("direct=" + isDirect + " sql=" + sql, testCase[1], actual);
                     }
 
                     // Larger scan (> INLINE_MAX_ROWS == 2_048) must continue using the async FileReadPool queue.
                     final String largeSql = "SELECT count(), sum(x) FROM t_mc_large WHERE x > 10";
-                    expected.clear();
-                    ctx.setQueryEngine(QueryEngine.LEGACY);
-                    try (RecordCursorFactory f = compiler.compile(largeSql, ctx).getRecordCursorFactory();
-                         RecordCursor c = f.getCursor(ctx)) {
-                        CursorPrinter.println(c, f.getMetadata(), expected);
-                    }
                     final long locksBeforeLarge = e.getFileReadPool().getSubmitLockCount();
                     actual.clear();
-                    ctx.setQueryEngine(QueryEngine.BATCH);
                     try (RecordCursorFactory f = compiler.compile(largeSql, ctx).getRecordCursorFactory();
                          RecordCursor c = f.getCursor(ctx)) {
                         CursorPrinter.println(c, f.getMetadata(), actual);
                     }
-                    TestUtils.assertEquals("direct=" + isDirect + " largeSql", expected, actual);
+                    TestUtils.assertEquals("direct=" + isDirect + " largeSql", "count\tsum\n2990\t4501445\n", actual);
                     Assert.assertTrue(
                             "scan above 2_048 rows should use FileReadPool async queue (direct=" + isDirect + ")",
                             e.getFileReadPool().getSubmitLockCount() > locksBeforeLarge
@@ -568,16 +607,36 @@ public class BatchM4StorageFixesTest extends AbstractCairoTest {
 
                 // Confirm normal unbounded execution still succeeds cleanly after tiny-limit failures.
                 final String verifySql = "SELECT count(), sum(length(wide)) FROM t_r2h1 WHERE absent_f IS NULL";
-                final StringSink expected = new StringSink();
-                withQueryEngine(QueryEngine.LEGACY, () -> printSql(verifySql, expected));
                 withQueryEngine(QueryEngine.BATCH, () -> {
                     final StringSink actual = new StringSink();
                     printSql(verifySql, actual);
-                    TestUtils.assertEquals("direct=" + isDirect, expected, actual);
+                    TestUtils.assertEquals("direct=" + isDirect, "count\tsum\n200\t51200\n", actual);
                 });
 
                 execute("DROP TABLE t_r2h1");
             });
         }
+    }
+
+    private static void appendRpad(StringSink sink, int value, int width, char pad) {
+        final int start = sink.length();
+        sink.put(value);
+        for (int n = width - (sink.length() - start); n > 0; n--) {
+            sink.put(pad);
+        }
+    }
+
+    private static String expectedEmptyPayloadRows(boolean isAscending) {
+        final StringSink sink = new StringSink();
+        sink.put("v\twide\n");
+        final int start = isAscending ? 100 : 200;
+        final int end = isAscending ? 200 : 100;
+        final int step = isAscending ? 1 : -1;
+        for (int x = start; x != end + step; x += step) {
+            sink.put("val_").put(x).put('\t');
+            appendRpad(sink, x, 256, 'p');
+            sink.put('\n');
+        }
+        return sink.toString();
     }
 }

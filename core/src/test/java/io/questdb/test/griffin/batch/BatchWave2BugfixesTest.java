@@ -28,7 +28,9 @@ import io.questdb.Metrics;
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.CursorPrinter;
+import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.sql.AtomicBooleanCircuitBreaker;
 import io.questdb.cairo.sql.NetworkSqlExecutionCircuitBreaker;
@@ -64,7 +66,9 @@ import org.junit.BeforeClass;
 import org.junit.Test;
 
 import java.io.File;
+import java.util.Arrays;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.IntUnaryOperator;
 
 /**
  * Direct {@link QueryEngine#BATCH} regression tests for Wave-2 batch engine bugfixes:
@@ -273,7 +277,8 @@ public class BatchWave2BugfixesTest extends AbstractCairoTest {
                 }
 
                 // Mixed fixed + growing aggregates (sum, count, approx_percentile, count_distinct, string_agg)
-                // with INCLUDE PREVAILING and empty windows must match LEGACY under a 512 KiB limit.
+                // with INCLUDE PREVAILING and empty windows must match an equivalent plain-SQL reference
+                // and independent Java checks under a 512 KiB limit.
                 execute("CREATE TABLE m_small AS (SELECT x, dateadd('s', 10 * x::INT, '2024-01-01')::TIMESTAMP ts FROM long_sequence(200)) TIMESTAMP(ts) PARTITION BY DAY");
                 execute("""
                         CREATE TABLE p_small AS (
@@ -293,9 +298,33 @@ public class BatchWave2BugfixesTest extends AbstractCairoTest {
                         RANGE BETWEEN 15 SECONDS PRECEDING AND CURRENT ROW
                         INCLUDE PREVAILING
                         """;
-                final String legacyMixed = rowsOnEngine(QueryEngine.LEGACY, mixedSql);
-                final String batchMixed = rowsOnEngine(QueryEngine.BATCH, mixedSql);
-                TestUtils.assertEquals(legacyMixed, batchMixed);
+                final String mixedNonEmptyRefSql = """
+                        SELECT x,
+                            sum(d) sd,
+                            approx_percentile(d, 0.5, 4) ap,
+                            count() cnt,
+                            count_distinct(l) cd,
+                            string_agg(s, ',') sa
+                        FROM (
+                            SELECT m.x x, p.d d, p.l l, p.s s, p.ts pts
+                            FROM m_small m CROSS JOIN p_small p
+                            WHERE p.ts >= dateadd('s', (CASE WHEN 10 * m.x - 15 < 28 THEN 10 * m.x - 15 ELSE 3 * ((10 * m.x - 40) / 3) + 25 END)::INT, '2024-01-01'::TIMESTAMP)
+                              AND p.ts <= m.ts
+                            ORDER BY m.x, pts
+                        )
+                        GROUP BY x
+                        ORDER BY x
+                        """;
+                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
+                final String nonEmptyMixedRef = batchRows(mixedNonEmptyRefSql);
+                final int mixedHeaderEnd = nonEmptyMixedRef.indexOf('\n') + 1;
+                final String expectedMixed = nonEmptyMixedRef.substring(0, mixedHeaderEnd)
+                        + "1\tnull\tnull\t0\t0\t\n2\tnull\tnull\t0\t0\t\n"
+                        + nonEmptyMixedRef.substring(mixedHeaderEnd);
+                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 512 * 1024L);
+                final String batchMixed = batchRows(mixedSql);
+                TestUtils.assertEquals(expectedMixed, batchMixed);
+                assertMixedWindowJoinExactColumns(batchMixed);
 
                 // Negative value in approx_percentile must raise a query error cleanly without leaking memory.
                 execute("CREATE TABLE p_neg (d DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
@@ -321,7 +350,8 @@ public class BatchWave2BugfixesTest extends AbstractCairoTest {
                 }
 
                 // Paired WINDOW JOIN with FILTER (WHERE ...) and non-equi ON over precision-4 approx_percentile
-                // must also stay within 512 KiB (processing one master row at a time) and match LEGACY results.
+                // must also stay within 512 KiB (processing one master row at a time) and match the plain-SQL
+                // CROSS JOIN reference and independent Java checks.
                 final String pairedFilterSql = """
                         SELECT m.x,
                             approx_percentile(p.d, 0.5) FILTER (WHERE p.l % 2 = 0) a1,
@@ -334,11 +364,24 @@ public class BatchWave2BugfixesTest extends AbstractCairoTest {
                         RANGE BETWEEN 20 SECONDS PRECEDING AND CURRENT ROW
                         EXCLUDE PREVAILING
                         """;
+                final String pairedFilterRefSql = """
+                        SELECT m.x,
+                            approx_percentile(p.d, 0.5) FILTER (WHERE p.l % 2 = 0) a1,
+                            approx_percentile(p.d, 0.9, 3) FILTER (WHERE p.l % 2 = 0) a3,
+                            approx_percentile(p.d, ARRAY[0.25, 0.75]) FILTER (WHERE p.l % 2 = 0) am,
+                            approx_percentile(p.d, ARRAY[0.5], 4) FILTER (WHERE p.l % 2 = 0) amp,
+                            approx_percentile(p.l, 0.5, 4) l4,
+                            sum(p.d) FILTER (WHERE p.l % 2 = 0) sd
+                        FROM m CROSS JOIN p
+                        WHERE p.ts >= dateadd('s', -20, m.ts) AND p.ts <= m.ts
+                        GROUP BY m.x
+                        ORDER BY m.x
+                        """;
                 setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
-                final String pairedFilterRef = rowsOnEngine(QueryEngine.LEGACY, pairedFilterSql);
+                final String pairedFilterRef = batchRows(pairedFilterRefSql);
                 setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 512 * 1024L);
-                final String pairedFilterBatch = rowsOnEngine(QueryEngine.BATCH, pairedFilterSql);
-                TestUtils.assertEquals(pairedFilterRef, pairedFilterBatch);
+                final String pairedFilterBatch = batchRows(pairedFilterSql);
+                assertPairedFilterMatches(pairedFilterRef, pairedFilterBatch);
 
                 // Paired WINDOW JOIN with non-equi ON predicate referencing both sides under 512 KiB.
                 final String pairedOnSql = """
@@ -350,11 +393,22 @@ public class BatchWave2BugfixesTest extends AbstractCairoTest {
                         RANGE BETWEEN 20 SECONDS PRECEDING AND CURRENT ROW
                         EXCLUDE PREVAILING
                         """;
+                final String pairedOnRefSql = """
+                        SELECT m.x,
+                            approx_percentile(p.d, 0.5, 4) ap4,
+                            approx_percentile(p.d, ARRAY[0.25, 0.75], 4) apa4,
+                            count() c
+                        FROM m CROSS JOIN p
+                        WHERE p.ts >= dateadd('s', -20, m.ts) AND p.ts <= m.ts AND p.l >= m.x
+                        GROUP BY m.x
+                        ORDER BY m.x
+                        """;
                 setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
-                final String pairedOnRef = rowsOnEngine(QueryEngine.LEGACY, pairedOnSql);
+                final String pairedOnRef = batchRows(pairedOnRefSql);
                 setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 512 * 1024L);
-                final String pairedOnBatch = rowsOnEngine(QueryEngine.BATCH, pairedOnSql);
+                final String pairedOnBatch = batchRows(pairedOnSql);
                 TestUtils.assertEquals(pairedOnRef, pairedOnBatch);
+                assertPairedOnCounts(pairedOnBatch);
 
                 // Query error on paired growing WINDOW JOIN must propagate cleanly without leaking memory.
                 sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
@@ -562,8 +616,9 @@ public class BatchWave2BugfixesTest extends AbstractCairoTest {
                     }
 
                     // 2. Unordered TIMESTAMP(ts) clauses (descending, interior dip, and cross-batch dip)
-                    //    are sorted by TimeOrder under BATCH and must match the LEGACY ascending ORDER BY ts
-                    //    reference without silent corruption.
+                    //    are sorted by TimeOrder under BATCH and must match both the independently computed
+                    //    hourly averages and the explicit ascending ORDER BY ts query.
+                    final int tsColType = "timestamp_ns".equals(tsType) ? ColumnType.TIMESTAMP_NANO : ColumnType.TIMESTAMP_MICRO;
                     final String[] unorderedSources = {
                             "SELECT (" + (3 * hour) + " - x * " + hour + ")::" + tsType + " ts, x::DOUBLE v FROM long_sequence(3)",
                             "SELECT (CASE WHEN x = 101 THEN " + (2 * hour) + " ELSE (x / 20) * " + hour + " END)::" + tsType
@@ -571,11 +626,17 @@ public class BatchWave2BugfixesTest extends AbstractCairoTest {
                             "SELECT (CASE WHEN x = 1_026 THEN " + (5 * hour) + " ELSE (x / 50) * " + hour + " END)::" + tsType
                                     + " ts, x::DOUBLE v FROM long_sequence(1_100)",
                     };
-                    for (String src : unorderedSources) {
+                    final String[] unorderedExpected = {
+                            expectedHourlyAvg(3, tsColType, x -> 3 - x),
+                            expectedHourlyAvg(200, tsColType, x -> x == 101 ? 2 : x / 20),
+                            expectedHourlyAvg(1_100, tsColType, x -> x == 1_026 ? 5 : x / 50),
+                    };
+                    for (int i = 0; i < unorderedSources.length; i++) {
+                        final String src = unorderedSources[i];
                         final String actualSql = "SELECT ts, avg(v) a FROM (" + src + ") TIMESTAMP(ts) SAMPLE BY 1h FILL(LINEAR) ALIGN TO CALENDAR";
-                        final String expectedSql = "SELECT ts, avg(v) a FROM (" + src + " ORDER BY ts ASC) TIMESTAMP(ts) SAMPLE BY 1h FILL(LINEAR) ALIGN TO CALENDAR";
-                        final String expected = rowsOnEngine(QueryEngine.LEGACY, expectedSql);
-                        assertBatchRows(engine, sqlExecutionContext, actualSql, expected);
+                        final String ascSql = "SELECT ts, avg(v) a FROM (" + src + " ORDER BY ts ASC) TIMESTAMP(ts) SAMPLE BY 1h FILL(LINEAR) ALIGN TO CALENDAR";
+                        assertBatchRows(engine, sqlExecutionContext, actualSql, unorderedExpected[i]);
+                        assertBatchRows(engine, sqlExecutionContext, ascSql, unorderedExpected[i]);
                     }
 
                     // 3. NULL timestamp after non-NULL timestamp is sorted first by TimeOrder and rejected cleanly.
@@ -594,7 +655,7 @@ public class BatchWave2BugfixesTest extends AbstractCairoTest {
                 }
 
                 // 4. Parallel multi-driver execution with tiny page frames sorts unordered TIMESTAMP(ts)
-                //    inputs cleanly and matches the LEGACY ascending reference.
+                //    inputs cleanly and matches the independently computed ascending averages.
                 setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MIN_ROWS, 1);
                 setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 2);
                 runOnWorkers(4, (parEngine, compiler, ctx) -> {
@@ -613,14 +674,9 @@ public class BatchWave2BugfixesTest extends AbstractCairoTest {
                             ) TIMESTAMP(ts)
                             SAMPLE BY 1h FILL(LINEAR) ALIGN TO CALENDAR
                             """;
-                    final String expected;
-                    ctx.setQueryEngine(QueryEngine.LEGACY);
-                    try (RecordCursorFactory factory = parEngine.select(parAsc, ctx)) {
-                        expected = drain(factory, ctx);
-                    } finally {
-                        ctx.setQueryEngine(QueryEngine.BATCH);
-                    }
+                    final String expected = expectedHourlyAvg(20, ColumnType.TIMESTAMP_MICRO, x -> 25 - x);
                     assertBatchRows(parEngine, ctx, parDesc, expected);
+                    assertBatchRows(parEngine, ctx, parAsc, expected);
                 });
 
                 // 5. Valid ascending timestamps (including out-of-order timestamps inside the SAME bucket) must succeed.
@@ -805,7 +861,7 @@ public class BatchWave2BugfixesTest extends AbstractCairoTest {
 
                 // 1. Direct BATCH_COLUMNS export of ORDER BY other_ts DESC over both retyped (r) and native (nr) tables
                 //    must write other_ts as OPTIONAL (maxDefLevel = 1) and preserve both NULLs.
-                final String expectedDescRows = rowsOnEngine(QueryEngine.BATCH, "SELECT * FROM nr ORDER BY other_ts DESC");
+                final String expectedDescRows = batchRows("SELECT * FROM nr ORDER BY other_ts DESC");
                 for (String table : new String[]{"r", "nr"}) {
                     final String fileName = "a19_direct_" + table;
                     copyToParquet("COPY (SELECT * FROM " + table + " ORDER BY other_ts DESC) TO '" + fileName + "' WITH FORMAT PARQUET");
@@ -861,7 +917,7 @@ public class BatchWave2BugfixesTest extends AbstractCairoTest {
                         engine,
                         sqlExecutionContext,
                         "SELECT * FROM read_parquet('" + viewTsDescPath + "')",
-                        rowsOnEngine(QueryEngine.BATCH, "SELECT * FROM nr WHERE x > 0 ORDER BY ts DESC")
+                        batchRows("SELECT * FROM nr WHERE x > 0 ORDER BY ts DESC")
                 );
 
                 // 3. Ascending non-null TIMESTAMP(other_ts) export still preserves designated timestamp metadata.
@@ -1146,10 +1202,40 @@ public class BatchWave2BugfixesTest extends AbstractCairoTest {
                 }
 
                 // Hidden-bucket SAMPLE BY branch in GroupSpec.ofSampleBy() (bucket timestamp omitted from SELECT list):
-                // v must retain PARQUET(RLE_DICTIONARY), results must match LEGACY, and Parquet export must succeed.
+                // v must retain PARQUET(RLE_DICTIONARY), results must match exact filled counts, and Parquet export must succeed.
                 final String hiddenBucketSql = "SELECT v, count() c FROM kt SAMPLE BY 1d FILL(0) ALIGN TO FIRST OBSERVATION";
-                final String expectedHiddenRows = rowsOnEngine(QueryEngine.LEGACY, hiddenBucketSql);
-                assertBatchRows(engine, sqlExecutionContext, hiddenBucketSql, expectedHiddenRows);
+                TestUtils.assertEquals(
+                        """
+                                v\tc
+                                1\t0
+                                1\t1
+                                1\t1
+                                2\t0
+                                2\t1
+                                2\t1
+                                null\t0
+                                null\t0
+                                null\t1
+                                """,
+                        sortedLines(batchRows(hiddenBucketSql))
+                );
+                assertBatchRows(
+                        engine,
+                        sqlExecutionContext,
+                        "SELECT ts, v, count() c FROM kt SAMPLE BY 1d FILL(0) ALIGN TO FIRST OBSERVATION ORDER BY ts, v NULLS FIRST",
+                        """
+                                ts\tv\tc
+                                2024-01-01T00:00:00.000000Z\tnull\t0
+                                2024-01-01T00:00:00.000000Z\t1\t1
+                                2024-01-01T00:00:00.000000Z\t2\t1
+                                2024-01-02T00:00:00.000000Z\tnull\t1
+                                2024-01-02T00:00:00.000000Z\t1\t1
+                                2024-01-02T00:00:00.000000Z\t2\t0
+                                2024-01-03T00:00:00.000000Z\tnull\t0
+                                2024-01-03T00:00:00.000000Z\t1\t0
+                                2024-01-03T00:00:00.000000Z\t2\t1
+                                """
+                );
                 try (RecordCursorFactory factory = select(hiddenBucketSql)) {
                     Assert.assertNotEquals(0, factory.getMetadata().getColumnMetadata(0).getParquetEncodingConfig());
                 }
@@ -1248,9 +1334,154 @@ public class BatchWave2BugfixesTest extends AbstractCairoTest {
         }, configuration, LOG);
     }
 
-    private String rowsOnEngine(QueryEngine queryEngine, String sql) throws SqlException {
+    private static void assertMixedWindowJoinExactColumns(String output) {
+        final String[] lines = output.split("\n");
+        Assert.assertEquals("x\tsd\tap\tcnt\tcd\tsa", lines[0]);
+        Assert.assertEquals(201, lines.length);
+        final StringSink expectedSa = new StringSink();
+        final StringSink expectedSd = new StringSink();
+        for (int mx = 1; mx <= 200; mx++) {
+            final int hi = 10 * mx;
+            final int lo = hi - 15;
+            final int winLo = lo < 28 ? lo : 3 * ((lo - 25) / 3) + 25;
+            double sum = 0.0;
+            int cnt = 0;
+            int distinctMask = 0;
+            expectedSa.clear();
+            for (int px = 1; px <= 700; px++) {
+                final int pts = 3 * px + 25;
+                if (pts >= winLo && pts <= hi) {
+                    sum += (px * 13) % 50;
+                    cnt++;
+                    distinctMask |= 1 << (px % 7);
+                    if (expectedSa.length() > 0) {
+                        expectedSa.put(',');
+                    }
+                    expectedSa.put('v').put(px % 5);
+                }
+            }
+            final String[] cols = lines[mx].split("\t", -1);
+            Assert.assertEquals("row " + mx, 6, cols.length);
+            Assert.assertEquals("x at row " + mx, String.valueOf(mx), cols[0]);
+            if (cnt == 0) {
+                Assert.assertEquals("sd at row " + mx, "null", cols[1]);
+                Assert.assertEquals("ap at row " + mx, "null", cols[2]);
+            } else {
+                expectedSd.clear();
+                expectedSd.put(sum);
+                Assert.assertEquals("sd at row " + mx, expectedSd.toString(), cols[1]);
+            }
+            Assert.assertEquals("cnt at row " + mx, String.valueOf(cnt), cols[3]);
+            Assert.assertEquals("cd at row " + mx, String.valueOf(Integer.bitCount(distinctMask)), cols[4]);
+            Assert.assertEquals("sa at row " + mx, expectedSa.toString(), cols[5]);
+        }
+    }
+
+    private static void assertPairedFilterMatches(String expected, String actual) {
+        final String[] expLines = expected.split("\n");
+        final String[] actLines = actual.split("\n");
+        Assert.assertEquals("row count", expLines.length, actLines.length);
+        Assert.assertEquals("header", expLines[0], actLines[0]);
+        Assert.assertEquals(2_001, actLines.length);
+        for (int mx = 1; mx <= 2_000; mx++) {
+            final String[] expCols = expLines[mx].split("\t", -1);
+            final String[] actCols = actLines[mx].split("\t", -1);
+            Assert.assertEquals("col count at row " + mx, 7, actCols.length);
+            Assert.assertEquals("ref col count at row " + mx, 7, expCols.length);
+            for (int c = 0; c < 6; c++) {
+                Assert.assertEquals("col " + c + " at row " + mx, expCols[c], actCols[c]);
+            }
+            final int hi = 3 * mx;
+            final int lo = Math.max(1, hi - 20);
+            double javaSum = 0.0;
+            int cnt = 0;
+            for (int px = lo; px <= hi; px++) {
+                final long pl = ((long) px * 104_729L) % 100_000L;
+                if ((pl & 1L) == 0L) {
+                    javaSum += (double) (((long) px * 7_919L) % 1_000L) / (px % 13 + 1);
+                    cnt++;
+                }
+            }
+            if (cnt == 0) {
+                Assert.assertEquals("sd null at row " + mx, "null", actCols[6]);
+            } else {
+                final double refSd = Double.parseDouble(expCols[6]);
+                final double actSd = Double.parseDouble(actCols[6]);
+                Assert.assertEquals("sd vs ref at row " + mx, refSd, actSd, 1e-9);
+                Assert.assertEquals("sd vs java at row " + mx, javaSum, actSd, 1e-9);
+            }
+        }
+    }
+
+    private static void assertPairedOnCounts(String output) {
+        final String[] lines = output.split("\n");
+        Assert.assertEquals("x\tap4\tapa4\tc", lines[0]);
+        Assert.assertEquals(2_001, lines.length);
+        for (int mx = 1; mx <= 2_000; mx++) {
+            final int hi = 3 * mx;
+            final int lo = Math.max(1, hi - 20);
+            int expectedCount = 0;
+            for (int px = lo; px <= hi; px++) {
+                final long pl = ((long) px * 104_729L) % 100_000L;
+                if (pl >= mx) {
+                    expectedCount++;
+                }
+            }
+            final String[] cols = lines[mx].split("\t", -1);
+            Assert.assertEquals("row " + mx, 4, cols.length);
+            Assert.assertEquals("x at row " + mx, String.valueOf(mx), cols[0]);
+            Assert.assertEquals("c at row " + mx, String.valueOf(expectedCount), cols[3]);
+        }
+    }
+
+    private static String expectedHourlyAvg(int count, int tsType, IntUnaryOperator hourForX) {
+        int minH = Integer.MAX_VALUE;
+        int maxH = Integer.MIN_VALUE;
+        for (int x = 1; x <= count; x++) {
+            final int h = hourForX.applyAsInt(x);
+            if (h < minH) {
+                minH = h;
+            }
+            if (h > maxH) {
+                maxH = h;
+            }
+        }
+        final int len = maxH - minH + 1;
+        final double[] sums = new double[len];
+        final int[] counts = new int[len];
+        for (int x = 1; x <= count; x++) {
+            final int idx = hourForX.applyAsInt(x) - minH;
+            sums[idx] += x;
+            counts[idx]++;
+        }
+        final TimestampDriver driver = ColumnType.getTimestampDriver(tsType);
+        final long hourUnit = tsType == ColumnType.TIMESTAMP_NANO ? 3_600_000_000_000L : 3_600_000_000L;
+        final StringSink sink = new StringSink();
+        sink.put("ts\ta\n");
+        for (int i = 0; i < len; i++) {
+            Assert.assertTrue("unexpected empty bucket in test fixture", counts[i] > 0);
+            driver.append(sink, (minH + i) * hourUnit);
+            sink.put('\t').put(sums[i] / counts[i]).put('\n');
+        }
+        return sink.toString();
+    }
+
+    private static String sortedLines(String output) {
+        final String[] lines = output.split("\n");
+        if (lines.length <= 2) {
+            return output;
+        }
+        Arrays.sort(lines, 1, lines.length);
+        final StringSink sink = new StringSink();
+        for (String line : lines) {
+            sink.put(line).put('\n');
+        }
+        return sink.toString();
+    }
+
+    private String batchRows(String sql) throws SqlException {
         final QueryEngine prev = sqlExecutionContext.getQueryEngine();
-        sqlExecutionContext.setQueryEngine(queryEngine);
+        sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
         try (RecordCursorFactory factory = select(sql)) {
             return drain(factory, sqlExecutionContext);
         } finally {

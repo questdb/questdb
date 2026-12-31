@@ -798,7 +798,8 @@ final class IoRetainedRows implements RetainedRows {
                     continue;
                 }
                 final boolean isEarly = earlyColumns == null || earlyColumns.contains(scanCol);
-                if (publishing == RowRetention.Publishing.SORTED && isEarly) {
+                final boolean isDecidedEarly = decidedEarlyColumns == null ? isEarly : decidedEarlyColumns.contains(scanCol);
+                if (publishing == RowRetention.Publishing.SORTED && isDecidedEarly) {
                     final int type = metadata.getColumnType(scanCol);
                     if (ColumnType.isVarSize(type) && !isVarColWide(decoder, scanMapping.getColumnIndex(scanCol), rgCount, offset)) {
                         locatedColumns.add(-1);

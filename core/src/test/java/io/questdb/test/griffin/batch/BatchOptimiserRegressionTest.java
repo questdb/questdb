@@ -74,7 +74,7 @@ public class BatchOptimiserRegressionTest extends AbstractCairoTest {
     @After
     @Override
     public void tearDown() throws Exception {
-        sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+        sqlExecutionContext.setQueryEngine(configuration.getSqlQueryEngine());
         super.tearDown();
     }
 
@@ -151,7 +151,7 @@ public class BatchOptimiserRegressionTest extends AbstractCairoTest {
                 }
             }
 
-            // Multi-worker parallel execution across many rows must remain safe and match LEGACY
+            // Multi-worker parallel execution across many rows must remain safe and return exact results
             try (WorkerPool pool = new TestWorkerPool(4, WorkerPoolMode.FIBER_HOST)) {
                 TestUtils.execute(pool, (engine, compiler, context) -> {
                     engine.execute("""
@@ -163,15 +163,20 @@ public class BatchOptimiserRegressionTest extends AbstractCairoTest {
                                     ('n' || (x % 4))::SYMBOL sym2
                                 FROM long_sequence(10_000)
                             )""", context);
-                    for (String sql : new String[]{
-                            "SELECT k, first((s::DECIMAL(10, 2)::STRING)::SYMBOL) FILTER (WHERE s != 'bad') a, last((s::DECIMAL(10, 2)::STRING)::SYMBOL) FILTER (WHERE s != 'bad') b FROM sym_big GROUP BY k ORDER BY k",
-                            "SELECT k, first(CASE WHEN s::DECIMAL(10, 2) > 0m THEN sym1 ELSE sym2 END) FILTER (WHERE s != 'bad') a, last(CASE WHEN s::DECIMAL(10, 2) > 0m THEN sym1 ELSE sym2 END) FILTER (WHERE s != 'bad') b FROM sym_big GROUP BY k ORDER BY k"
-                    }) {
-                        context.setQueryEngine(QueryEngine.LEGACY);
-                        final String expected = TestUtils.printSqlToString(engine, context, sql, new StringSink()).toString();
-                        context.setQueryEngine(QueryEngine.BATCH);
-                        final String actual = TestUtils.printSqlToString(engine, context, sql, new StringSink()).toString();
-                        TestUtils.assertEquals(sql, expected, actual);
+                    final String[][] cases = {
+                            {
+                                    "SELECT k, first((s::DECIMAL(10, 2)::STRING)::SYMBOL) FILTER (WHERE s != 'bad') a, last((s::DECIMAL(10, 2)::STRING)::SYMBOL) FILTER (WHERE s != 'bad') b FROM sym_big GROUP BY k ORDER BY k",
+                                    "k\ta\tb\n0\t2.00\t1.00\n1\t-2.00\t-1.00\n2\t-1.00\t-2.00\n3\t-2.00\t-1.00\n4\t1.00\t2.00\n"
+                            },
+                            {
+                                    "SELECT k, first(CASE WHEN s::DECIMAL(10, 2) > 0m THEN sym1 ELSE sym2 END) FILTER (WHERE s != 'bad') a, last(CASE WHEN s::DECIMAL(10, 2) > 0m THEN sym1 ELSE sym2 END) FILTER (WHERE s != 'bad') b FROM sym_big GROUP BY k ORDER BY k",
+                                    "k\ta\tb\n0\tp1\tp0\n1\tn1\tn3\n2\tn2\tn1\n3\tn0\tn2\n4\tp0\tp2\n"
+                            },
+                    };
+                    context.setQueryEngine(QueryEngine.BATCH);
+                    for (String[] entry : cases) {
+                        final String actual = TestUtils.printSqlToString(engine, context, entry[0], new StringSink()).toString();
+                        TestUtils.assertEquals(entry[0], entry[1], actual);
                     }
                 }, configuration, LOG);
             }
@@ -264,23 +269,23 @@ public class BatchOptimiserRegressionTest extends AbstractCairoTest {
             try {
                 // DISTINCT: 7 input rows, 3 distinct keys -> obs_int must be invoked 3 times (not 7),
                 // and a trailing conjunct (k > 1) must not reorder ahead of obs_int.
-                assertObservedParity(intCalls, 3, "SELECT k FROM (SELECT DISTINCT k FROM obs_t) WHERE obs_int(k) ORDER BY k");
-                assertObservedParity(intCalls, 3, "SELECT k FROM (SELECT DISTINCT k FROM obs_t) WHERE obs_int(k) AND k > 1 ORDER BY k");
+                assertBatchObserved(intCalls, 3, "k\n1\n2\n", "SELECT k FROM (SELECT DISTINCT k FROM obs_t) WHERE obs_int(k) ORDER BY k");
+                assertBatchObserved(intCalls, 3, "k\n2\n", "SELECT k FROM (SELECT DISTINCT k FROM obs_t) WHERE obs_int(k) AND k > 1 ORDER BY k");
 
                 // LATEST ON: 7 input rows, 3 distinct symbols -> obs_sym must be invoked 3 times (not 7).
-                assertObservedParity(symCalls, 3, "SELECT s FROM (SELECT ts, s FROM obs_t LATEST ON ts PARTITION BY s) WHERE obs_sym(s) ORDER BY s");
-                assertObservedParity(symCalls, 3, "SELECT s FROM (SELECT ts, s FROM obs_t LATEST ON ts PARTITION BY s) WHERE obs_sym(s) AND s != 'b' ORDER BY s");
+                assertBatchObserved(symCalls, 3, "s\na\nb\n", "SELECT s FROM (SELECT ts, s FROM obs_t LATEST ON ts PARTITION BY s) WHERE obs_sym(s) ORDER BY s");
+                assertBatchObserved(symCalls, 3, "s\na\n", "SELECT s FROM (SELECT ts, s FROM obs_t LATEST ON ts PARTITION BY s) WHERE obs_sym(s) AND s != 'b' ORDER BY s");
 
                 // Same-type set operations: obs_int must stay above UNION / INTERSECT / EXCEPT / UNION ALL
                 // UNION has 4 distinct keys (0, 1, 2, 3), NOT 7 + 4 = 11 branch rows.
-                assertObservedParity(intCalls, 4, "SELECT k FROM (SELECT k FROM obs_t UNION SELECT k FROM obs_t2) WHERE obs_int(k) ORDER BY k");
-                assertObservedParity(intCalls, 4, "SELECT k FROM (SELECT k FROM obs_t UNION SELECT k FROM obs_t2) WHERE obs_int(k) AND k = 2 ORDER BY k");
+                assertBatchObserved(intCalls, 4, "k\n1\n2\n3\n", "SELECT k FROM (SELECT k FROM obs_t UNION SELECT k FROM obs_t2) WHERE obs_int(k) ORDER BY k");
+                assertBatchObserved(intCalls, 4, "k\n2\n", "SELECT k FROM (SELECT k FROM obs_t UNION SELECT k FROM obs_t2) WHERE obs_int(k) AND k = 2 ORDER BY k");
                 // INTERSECT has 2 rows (1, 2)
-                assertObservedParity(intCalls, 2, "SELECT k FROM (SELECT k FROM obs_t INTERSECT SELECT k FROM obs_t2) WHERE obs_int(k) ORDER BY k");
+                assertBatchObserved(intCalls, 2, "k\n1\n2\n", "SELECT k FROM (SELECT k FROM obs_t INTERSECT SELECT k FROM obs_t2) WHERE obs_int(k) ORDER BY k");
                 // EXCEPT has 1 row (0)
-                assertObservedParity(intCalls, 1, "SELECT k FROM (SELECT k FROM obs_t EXCEPT SELECT k FROM obs_t2) WHERE obs_int(k) ORDER BY k");
+                assertBatchObserved(intCalls, 1, "k\n", "SELECT k FROM (SELECT k FROM obs_t EXCEPT SELECT k FROM obs_t2) WHERE obs_int(k) ORDER BY k");
                 // UNION ALL has 11 rows; k = 2 must not push ahead of obs_int(k)
-                assertObservedParity(intCalls, 11, "SELECT k FROM (SELECT k FROM obs_t UNION ALL SELECT k FROM obs_t2) WHERE obs_int(k) AND k = 2 ORDER BY k");
+                assertBatchObserved(intCalls, 11, "k\n2\n2\n2\n", "SELECT k FROM (SELECT k FROM obs_t UNION ALL SELECT k FROM obs_t2) WHERE obs_int(k) AND k = 2 ORDER BY k");
             } finally {
                 engine.getFunctionFactoryCache().getFactories().remove("obs_int");
                 engine.getFunctionFactoryCache().getFactories().remove("obs_sym");
@@ -383,19 +388,19 @@ public class BatchOptimiserRegressionTest extends AbstractCairoTest {
             try {
                 // 1. INNER JOIN wrapped subquery (pushSingleSourceJoinFilter + deriveTransitiveFiltersFromPushedPredicate + deriveEquivalentPushedFilters):
                 // 4 joined rows must all reach obs_int with post-join multiset [1, 1, 2, 3] (NOT pre-join ja [1, 2, 3, 4]).
-                assertObservedArgsParity(intCalls, observedArgs,
+                assertBatchObservedArgs(intCalls, observedArgs, "aid\tbw\n1\t1\n",
                         "SELECT aid, bw FROM (SELECT a.id aid, b.w bw FROM ja a JOIN jb b ON a.id = b.id) WHERE obs_int(aid) AND bw = 1 ORDER BY aid, bw",
                         1, 1, 2, 3);
-                assertObservedArgsParity(intCalls, observedArgs,
+                assertBatchObservedArgs(intCalls, observedArgs, "aid\tbid\n1\t1\n1\t1\n",
                         "SELECT aid, bid FROM (SELECT a.id aid, b.id bid FROM ja a JOIN jb b ON a.id = b.id) WHERE obs_int(aid) AND aid = 1 ORDER BY aid, bid",
                         1, 1, 2, 3);
 
                 // Direct WHERE on INNER JOIN (JoinOrdering.place + pushSingleSourceJoinFilter + collectTransitiveFacts):
-                assertObservedArgsParity(intCalls, observedArgs,
+                assertBatchObservedArgs(intCalls, observedArgs, "id\tw\n1\t1\n1\t2\n",
                         "SELECT a.id, b.w FROM ja a JOIN jb b ON a.id = b.id WHERE obs_int(b.id) AND b.id = 1 ORDER BY a.id, b.w",
                         1, 1, 2, 3);
                 // Trailing b.id = 1 after obs_int(a.id): must evaluate post-join [1, 1, 2, 3], NOT pre-join ja [1, 2, 3, 4].
-                assertObservedArgsParity(intCalls, observedArgs,
+                assertBatchObservedArgs(intCalls, observedArgs, "id\tw\n1\t1\n1\t2\n",
                         "SELECT a.id, b.w FROM ja a JOIN jb b ON a.id = b.id WHERE obs_int(a.id) AND b.id = 1 ORDER BY a.id, b.w",
                         1, 1, 2, 3);
 
@@ -403,124 +408,124 @@ public class BatchOptimiserRegressionTest extends AbstractCairoTest {
                 // 5 LEFT JOIN rows [1, 1, 2, 3, 4] (including NULL-extended id=4) must all reach obs_int;
                 // trailing b.v = 1 must NOT reduce LEFT JOIN to INNER JOIN.
                 final String leftWrapped = "SELECT aid, bv FROM (SELECT a.id aid, b.v bv FROM ja a LEFT JOIN jb b ON a.id = b.id) WHERE obs_int(aid) AND bv = 1 ORDER BY aid, bv";
-                assertObservedArgsParity(intCalls, observedArgs, leftWrapped, 1, 1, 2, 3, 4);
+                assertBatchObservedArgs(intCalls, observedArgs, "aid\tbv\n1\t1\n", leftWrapped, 1, 1, 2, 3, 4);
                 TestUtils.assertContains(batchExplain(leftWrapped), "Hash Left Join");
 
                 final String leftDirectB = "SELECT a.id, b.v FROM ja a LEFT JOIN jb b ON a.id = b.id WHERE obs_int(b.id) AND b.v = 1 ORDER BY a.id, b.v";
-                assertObservedParity(intCalls, 5, leftDirectB);
+                assertBatchObserved(intCalls, 5, "id\tv\n1\t1\n", leftDirectB);
                 TestUtils.assertContains(batchExplain(leftDirectB), "Hash Left Join");
 
                 final String leftDirectA = "SELECT a.id, b.v FROM ja a LEFT JOIN jb b ON a.id = b.id WHERE obs_int(a.id) AND b.v = 1 ORDER BY a.id, b.v";
-                assertObservedArgsParity(intCalls, observedArgs, leftDirectA, 1, 1, 2, 3, 4);
+                assertBatchObservedArgs(intCalls, observedArgs, "id\tv\n1\t1\n", leftDirectA, 1, 1, 2, 3, 4);
                 TestUtils.assertContains(batchExplain(leftDirectA), "Hash Left Join");
 
                 // 3. JoinOrdering.place(): observed WHERE on single side must NOT push into step[0] or slaveFilter.
-                assertObservedArgsParity(intCalls, observedArgs,
+                assertBatchObservedArgs(intCalls, observedArgs, "id\n",
                         "SELECT a.id FROM ja a JOIN jempty e ON a.id = e.id WHERE obs_int(a.id) ORDER BY a.id");
-                assertObservedArgsParity(intCalls, observedArgs,
+                assertBatchObservedArgs(intCalls, observedArgs, "id\n",
                         "SELECT a.id FROM jempty e JOIN ja a ON e.id = a.id WHERE obs_int(a.id) ORDER BY a.id");
                 // Trailing WHERE targeting earlier steps must NOT run ahead of earlier observed WHERE or ON conjuncts.
-                assertObservedArgsParity(intCalls, observedArgs,
+                assertBatchObservedArgs(intCalls, observedArgs, "id\tw\n",
                         "SELECT a.id, b.w FROM ja a JOIN jb b ON a.id = b.id WHERE obs_int(a.id + b.id) AND a.w = 100 ORDER BY a.id, b.w",
                         2, 2, 4, 6);
-                assertObservedArgsParity(intCalls, observedArgs,
+                assertBatchObservedArgs(intCalls, observedArgs, "id\tw\n1\t1\n",
                         "SELECT a.id, b.w FROM ja a LEFT JOIN jb b ON a.id = b.id AND obs_int(b.v) WHERE a.k = 10 ORDER BY a.id, b.w",
                         1, 1, 2, 2);
-                assertObservedArgsParity(intCalls, observedArgs,
+                assertBatchObservedArgs(intCalls, observedArgs, "id\tw\tcid\n1\t2\t1\n3\t2\t3\n",
                         "SELECT a.id, b.w, c.id cid FROM ja a JOIN jb b ON a.id = b.id JOIN jc c ON b.m = c.m WHERE obs_int(c.id) AND a.v < b.v ORDER BY a.id, b.w, cid",
                         1, 1, 2, 3);
 
                 // 4. LEFT JOIN ON (pushOuterStepFilter + hasObservedOn + NullExtendedFilterCopy):
                 // 4 key-matched pairs must all reach obs_int(b.v) before b.w = 1 (in ON or in WHERE).
                 final String leftOn = "SELECT a.id, b.w FROM ja a LEFT JOIN jb b ON a.id = b.id AND obs_int(b.v) AND b.w = 1 ORDER BY a.id, b.w";
-                assertObservedExactLegacyParity(intCalls, 4, leftOn);
-                assertObservedArgsParity(intCalls, observedArgs,
+                assertBatchObserved(intCalls, 4, "id\tw\n1\t1\n2\t1\n3\tnull\n4\tnull\n", leftOn);
+                assertBatchObservedArgs(intCalls, observedArgs, "id\tw\n1\t1\n2\t1\n",
                         "SELECT a.id, b.w FROM ja a LEFT JOIN jb b ON a.id = b.id AND obs_int(b.v) WHERE b.w = 1 ORDER BY a.id, b.w",
                         1, 1, 2, 2);
 
                 // 5. keySteps + JoinKeyProjection + StepKeyProjection: trailing equality after obs_int must NOT promote into a hash join key (16 pairs).
-                assertObservedParity(intCalls, 16,
+                assertBatchObserved(intCalls, 16, "id\tbid\n2\t2\n3\t3\n",
                         "SELECT a.id, b.id bid FROM ja a LEFT JOIN jb b ON true WHERE b.id IS NOT NULL AND obs_int(a.id + b.id) AND a.k = b.k ORDER BY a.id, bid");
-                assertObservedParity(intCalls, 16,
+                assertBatchObserved(intCalls, 16, "aid\tbid\n2\t2\n3\t3\n",
                         "SELECT aid, bid FROM (SELECT a.id aid, a.k ak, b.id bid, b.k bk FROM ja a CROSS JOIN jb b) WHERE obs_int(aid + bid) AND ak = bk ORDER BY aid, bid");
-                assertObservedExactLegacyParity(intCalls, 16,
+                assertBatchObserved(intCalls, 16, "id\tbid\n2\t2\n3\t3\n",
                         "SELECT a.id, b.id bid FROM ja a CROSS JOIN jb b WHERE obs_int(a.id + b.id) AND a.k + 0 = b.k ORDER BY a.id, bid");
-                assertObservedExactLegacyParity(intCalls, 16,
+                assertBatchObserved(intCalls, 16, "id\tbid\n1\tnull\n2\t2\n3\t3\n4\tnull\n",
                         "SELECT a.id, b.id bid FROM ja a LEFT JOIN jb b ON obs_int(a.id + b.id) AND a.k + 0 = b.k ORDER BY a.id, bid");
-                assertObservedExactLegacyParity(intCalls, 16,
+                assertBatchObserved(intCalls, 16, "aid\tbid\n2\t2\n3\t3\n",
                         "SELECT aid, bid FROM (SELECT a.id aid, a.k ak, b.id bid, b.k bk FROM ja a CROSS JOIN jb b) WHERE obs_int(aid + bid) AND ak + 0 = bk ORDER BY aid, bid");
 
                 // 6. pushKeySubstitutedConjuncts: trailing a.id + b.w = 2 must NOT rewrite to b.id + b.w = 2 and push into jb.
-                assertObservedArgsParity(intCalls, observedArgs,
+                assertBatchObservedArgs(intCalls, observedArgs, "id\tw\n",
                         "SELECT a.id, b.w FROM ja a JOIN jb b ON a.id = b.id WHERE obs_int(a.id + b.w) AND a.id + b.w = 2 ORDER BY a.id, b.w",
                         2, 3, 3, 5);
-                assertObservedArgsParity(intCalls, observedArgs,
+                assertBatchObservedArgs(intCalls, observedArgs, "aid\tbw\n",
                         "SELECT aid, bw FROM (SELECT a.id aid, b.w bw FROM ja a JOIN jb b ON a.id = b.id) WHERE obs_int(aid + bw) AND aid + bw = 2 ORDER BY aid, bw",
                         2, 3, 3, 5);
 
                 // 7. 3-way JOIN hoisting (hoistEarlierJoinConjuncts via pushDownFilterIntoJoin, pushStepFilters, pushOuterStepFilter):
-                assertObservedArgsParity(intCalls, observedArgs,
+                assertBatchObservedArgs(intCalls, observedArgs, "aid\tbw\tcid\n1\t2\t1\n3\t2\t3\n",
                         "SELECT aid, bw, cid FROM (SELECT a.id aid, a.v av, b.v bv, b.w bw, c.id cid FROM ja a JOIN jb b ON a.id = b.id JOIN jc c ON b.m = c.m) WHERE obs_int(cid) AND av < bv ORDER BY aid, bw, cid",
                         1, 1, 2, 3);
-                assertObservedArgsParity(intCalls, observedArgs,
+                assertBatchObservedArgs(intCalls, observedArgs, "id\tw\tcid\n1\t2\t1\n3\t2\t3\n",
                         "SELECT a.id, b.w, c.id cid FROM ja a JOIN jb b ON a.id = b.id RIGHT JOIN jc c ON b.m = c.m WHERE a.id IS NOT NULL AND obs_int(c.id) AND a.v < b.v ORDER BY a.id, b.w, cid",
                         1, 1, 2, 3);
-                assertObservedExactLegacyParity(intCalls, 4,
+                assertBatchObserved(intCalls, 4, "id\tw\tcid\nnull\tnull\t1\nnull\tnull\t2\n3\t2\t3\n",
                         "SELECT a.id, b.w, c.id cid FROM ja a JOIN jb b ON a.id = b.id RIGHT JOIN jc c ON b.m = c.m AND obs_int(a.id + b.id) AND a.v < b.v ORDER BY a.id, b.w, cid");
 
                 // 8. deriveBranchFilters (intra-conjunction and cross-step over observed ON):
-                assertObservedArgsParity(intCalls, observedArgs,
+                assertBatchObservedArgs(intCalls, observedArgs, "id\tw\n3\t2\n",
                         "SELECT a.id, b.w FROM ja a JOIN jb b ON a.id = b.id WHERE obs_int(a.id + b.id) AND ((a.k = 10 AND b.w = 1) OR (a.k = 30 AND b.w = 2)) ORDER BY a.id, b.w",
                         2, 2, 4, 6);
-                assertObservedArgsParity(intCalls, observedArgs,
+                assertBatchObservedArgs(intCalls, observedArgs, "id\tw\n3\t2\n",
                         "SELECT a.id, b.w FROM ja a JOIN jb b ON a.id = b.id WHERE (obs_int(a.id + b.id) AND a.k = 10 AND b.w = 1) OR (a.k = 30 AND b.w = 2) ORDER BY a.id, b.w",
                         2, 2, 4, 6);
-                assertObservedArgsParity(intCalls, observedArgs,
+                assertBatchObservedArgs(intCalls, observedArgs, "id\tw\n1\tnull\n3\t2\n",
                         "SELECT a.id, b.w FROM ja a LEFT JOIN jb b ON a.id = b.id AND obs_int(a.id + b.id) WHERE (a.k = 10 AND b.w IS NULL) OR (a.k = 30 AND b.w = 2) ORDER BY a.id, b.w",
                         2, 2, 4, 6);
 
                 // 9. FilterPushdown.pushDownFilterIntoJoin(): outer non-observed WHERE over inner JoinPlan carrying observed WHERE or ON.
-                assertObservedArgsParity(intCalls, observedArgs,
+                assertBatchObservedArgs(intCalls, observedArgs, "aid\tbw\n1\t1\n",
                         "SELECT aid, bw FROM (SELECT a.id aid, b.w bw FROM ja a JOIN jb b ON a.id = b.id WHERE obs_int(a.id)) WHERE bw = 1 ORDER BY aid, bw",
                         1, 1, 2, 3);
                 final String outerOverObservedLeft = "SELECT aid, bv FROM (SELECT a.id aid, b.v bv FROM ja a LEFT JOIN jb b ON a.id = b.id WHERE obs_int(a.id)) WHERE bv = 1 ORDER BY aid, bv";
-                assertObservedArgsParity(intCalls, observedArgs, outerOverObservedLeft, 1, 1, 2, 3, 4);
+                assertBatchObservedArgs(intCalls, observedArgs, "aid\tbv\n1\t1\n", outerOverObservedLeft, 1, 1, 2, 3, 4);
                 TestUtils.assertContains(batchExplain(outerOverObservedLeft), "Hash Left Join");
-                assertObservedArgsParity(intCalls, observedArgs,
+                assertBatchObservedArgs(intCalls, observedArgs, "aid\tbw\n1\t1\n2\t1\n",
                         "SELECT aid, bw FROM (SELECT a.id aid, b.w bw FROM ja a LEFT JOIN jb b ON a.id = b.id AND obs_int(b.v)) WHERE bw = 1 ORDER BY aid, bw",
                         1, 1, 2, 2);
-                assertObservedArgsParity(intCalls, observedArgs,
+                assertBatchObservedArgs(intCalls, observedArgs, "aid\tbid\n",
                         "SELECT aid, bid FROM (SELECT a.id aid, b.id bid FROM ja a JOIN jb b ON a.id = b.id WHERE obs_int(a.id + b.id)) WHERE aid = 1 ORDER BY aid, bid",
                         2, 2, 4, 6);
-                assertObservedArgsParity(intCalls, observedArgs,
+                assertBatchObservedArgs(intCalls, observedArgs, "aid\tbw\tcid\n1\t2\t1\n3\t2\t3\n",
                         "SELECT aid, bw, cid FROM (SELECT a.id aid, a.v av, b.v bv, b.w bw, c.id cid FROM ja a JOIN jb b ON a.id = b.id JOIN jc c ON b.m = c.m WHERE obs_int(c.id)) WHERE av < bv ORDER BY aid, bw, cid",
                         1, 1, 2, 3);
                 // Middle step has observed ON (0 <= obsPos < lastInput): outer av < bv must NOT hoist to step 1 ahead of step 1's ON.
-                assertObservedArgsParity(intCalls, observedArgs,
+                assertBatchObservedArgs(intCalls, observedArgs, "aid\tbw\tcid\n3\t2\t3\n",
                         "SELECT aid, bw, cid FROM (SELECT a.id aid, a.v av, b.v bv, b.w bw, c.id cid FROM ja a LEFT JOIN jb b ON a.id = b.id AND obs_int(a.id + b.id) JOIN jc c ON a.id = c.id) WHERE av < bv ORDER BY aid, bw, cid",
                         2, 2, 4, 6);
 
                 // 10. Cross-step FilterPushdown (pushStepFilters, filterReducedStep guard order, 4-table reduceFilteredSteps):
-                assertObservedArgsParity(intCalls, observedArgs,
+                assertBatchObservedArgs(intCalls, observedArgs, "id\tw\tcid\n1\tnull\t1\n",
                         "SELECT a.id, b.w, c.id cid FROM ja a LEFT JOIN jb b ON a.id = b.id AND obs_int(a.id + b.id) JOIN jc c ON a.id = c.id AND a.w = 100 ORDER BY a.id, b.w, cid",
                         2, 2, 4, 6);
                 // obs_int(a.id) returns false for id=2, guarding both 1/(a.id - 2) > 0 and fallible a.s::INT > 0 ('bad' on id=2).
-                assertObservedArgsParity(intCalls, observedArgs,
+                assertBatchObservedArgs(intCalls, observedArgs, "id\tv\n",
                         "SELECT a.id, b.v FROM ja a LEFT JOIN jb b ON a.id = b.id AND obs_int(a.id) AND (1 / (a.id - 2) > 0) WHERE b.v = 1 ORDER BY a.id, b.v",
                         1, 1, 2, 3);
-                assertObservedArgsParity(intCalls, observedArgs,
+                assertBatchObservedArgs(intCalls, observedArgs, "id\tv\n1\t1\n",
                         "SELECT a.id, b.v FROM ja a LEFT JOIN jb b ON a.id = b.id AND obs_int(a.id) AND (a.s::INT > 0) WHERE b.v = 1 ORDER BY a.id, b.v",
                         1, 1, 2, 3);
                 // 4-table reduceFilteredSteps across intermediate observed ON on jc4:
                 // b.v + d.id > 0 must NOT reduce earlier LEFT JOIN jb ahead of jc4's observed ON (5 pairs incl. id=4 -> [2, 2, 4, 6, 8]).
-                assertObservedArgsParity(intCalls, observedArgs,
+                assertBatchObservedArgs(intCalls, observedArgs, "id\tv\tcid\tdid\n1\t1\tnull\t1\n1\t2\tnull\t1\n2\t1\t2\t2\n3\t2\t3\t3\n",
                         "SELECT a.id, b.v, c.id cid, d.id did FROM ja a LEFT JOIN jb b ON a.id = b.id LEFT JOIN jc4 c ON a.id = c.id AND obs_int(a.id + c.id) JOIN jd d ON a.id = d.id WHERE b.v + d.id > 0 ORDER BY a.id, b.v, cid, did",
                         2, 2, 4, 6, 8);
 
                 // 11. NullExtendedFilterCopy: outer FilterPlan with bind variable ($1 = 2) over subquery LEFT JOIN with inner observed WHERE.
                 bindVariableService.clear();
                 bindVariableService.setInt(0, 2);
-                assertObservedArgsParity(intCalls, observedArgs,
+                assertBatchObservedArgs(intCalls, observedArgs, "aid\tbv\n2\t1\n",
                         "SELECT aid, bv FROM (SELECT a.id aid, b.v bv FROM ja a LEFT JOIN jb b ON a.id = b.id WHERE obs_int(a.id + coalesce(b.v, 0))) WHERE coalesce(bv, $1) = 1 ORDER BY aid, bv",
                         2, 3, 3, 4, 5);
                 bindVariableService.clear();
@@ -550,11 +555,11 @@ public class BatchOptimiserRegressionTest extends AbstractCairoTest {
                 execute("INSERT INTO sjr_dim VALUES (1, 1), (2, 2), (3, 2), (4, 2)");
                 execute("INSERT INTO sjr_fact VALUES (1, 10), (1, 11), (2, 20), (2, 21), (3, 30), (3, 31), (4, 40), (4, 41), (5, 50), (5, 51)");
                 execute("INSERT INTO sjr_extra VALUES (1, 1), (2, 2), (3, 3), (4, 4), (5, 5)");
-                assertObservedExactLegacyParity(valCalls, 10,
+                assertBatchObserved(valCalls, 10, "k\ts\n1\t21\n",
                         "SELECT d.k, g.s FROM (SELECT k FROM sjr_dim WHERE tag = 1) d JOIN (SELECT k, sum(obs_val(v)) s FROM sjr_fact GROUP BY k) g ON d.k = g.k ORDER BY d.k");
-                assertObservedExactLegacyParity(intCalls, 10,
+                assertBatchObserved(intCalls, 10, "k\tc\n",
                         "SELECT d.k, g.c FROM (SELECT k FROM sjr_dim WHERE tag = 99) d JOIN (SELECT k, count() c FROM sjr_fact WHERE obs_int(v) GROUP BY k) g ON d.k = g.k ORDER BY d.k");
-                assertObservedExactLegacyParity(intCalls, 10,
+                assertBatchObserved(intCalls, 10, "k\tc\n1\t2\n",
                         "SELECT d.k, g.c FROM (SELECT k FROM sjr_dim WHERE tag = 1) d JOIN (SELECT f.k, count() c FROM sjr_fact f JOIN sjr_extra e ON f.k = e.k WHERE obs_int(f.v + e.w) GROUP BY f.k) g ON d.k = g.k ORDER BY d.k");
             } finally {
                 engine.getFunctionFactoryCache().getFactories().remove("obs_int");
@@ -618,16 +623,15 @@ public class BatchOptimiserRegressionTest extends AbstractCairoTest {
             try {
                 // M3: LIMIT -(CASE WHEN (SELECT ...) ...) and LIMIT -(obs_limit()) over SAMPLE BY FILL must NOT
                 // share a CursorExpression or observed expression across inner and outer LimitPlans (executes once).
+                final String expectedTail2 = """
+                        ts\tc
+                        2024-01-01T03:00:00.000000Z\t0
+                        2024-01-01T04:00:00.000000Z\t1
+                        """;
                 for (String limitSql : new String[]{
                         "SELECT ts, count() c FROM fill_t SAMPLE BY 1h FILL(0) LIMIT -(CASE WHEN (SELECT obs_limit() = 2) THEN 2 ELSE 3 END)",
                         "SELECT ts, count() c FROM fill_t SAMPLE BY 1h FILL(0) LIMIT -(obs_limit())"
                 }) {
-                    final StringSink expected = new StringSink();
-                    limitCalls.set(0);
-                    sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
-                    printSql(limitSql, expected);
-                    final int legacyCalls = limitCalls.get();
-
                     final StringSink actual = new StringSink();
                     limitCalls.set(0);
                     sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
@@ -637,9 +641,8 @@ public class BatchOptimiserRegressionTest extends AbstractCairoTest {
                     printSql("EXPLAIN " + limitSql, explainSink);
                     sqlExecutionContext.setQueryEngine(previous);
 
-                    TestUtils.assertEquals(limitSql, expected, actual);
+                    TestUtils.assertEquals(limitSql, expectedTail2, actual);
                     Assert.assertEquals(limitSql + " (BATCH calls)", 1, batchCalls);
-                    Assert.assertEquals(limitSql + " (LEGACY calls)", legacyCalls, batchCalls);
                     if (limitSql.contains("SELECT obs_limit()")) {
                         TestUtils.assertContains(explainSink, "Subquery #");
                     }
@@ -716,23 +719,6 @@ public class BatchOptimiserRegressionTest extends AbstractCairoTest {
         Assert.assertEquals(sql + " (BATCH observed args)", expectedList, actualSorted);
     }
 
-    private void assertObservedArgsParity(AtomicInteger counter, IntList observedArgs, String sql, int... expectedSortedArgs) throws Exception {
-        final StringSink expected = new StringSink();
-        counter.set(0);
-        synchronized (observedArgs) {
-            observedArgs.clear();
-        }
-        final QueryEngine previous = sqlExecutionContext.getQueryEngine();
-        sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
-        try {
-            printSql(sql, expected);
-        } finally {
-            sqlExecutionContext.setQueryEngine(previous);
-        }
-
-        assertBatchObservedArgs(counter, observedArgs, expected.toString(), sql, expectedSortedArgs);
-    }
-
     private static void sortInts(IntList list) {
         for (int i = 1, n = list.size(); i < n; i++) {
             final int v = list.getQuick(i);
@@ -745,18 +731,11 @@ public class BatchOptimiserRegressionTest extends AbstractCairoTest {
         }
     }
 
-    private void assertObservedExactLegacyParity(AtomicInteger counter, int expectedCalls, String sql) throws Exception {
-        final StringSink expected = new StringSink();
+    private void assertBatchObserved(AtomicInteger counter, int expectedCalls, String expectedOutput, String sql) throws Exception {
         final StringSink actual = new StringSink();
-        final int legacyCalls;
         final int batchCalls;
         final QueryEngine previous = sqlExecutionContext.getQueryEngine();
         try {
-            counter.set(0);
-            sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
-            printSql(sql, expected);
-            legacyCalls = counter.get();
-
             counter.set(0);
             sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
             printSql(sql, actual);
@@ -765,30 +744,7 @@ public class BatchOptimiserRegressionTest extends AbstractCairoTest {
             sqlExecutionContext.setQueryEngine(previous);
         }
 
-        TestUtils.assertEquals(sql, expected, actual);
-        Assert.assertEquals(sql + " (BATCH calls)", expectedCalls, batchCalls);
-        Assert.assertEquals(sql + " (LEGACY calls)", legacyCalls, batchCalls);
-    }
-
-    private void assertObservedParity(AtomicInteger counter, int expectedCalls, String sql) throws Exception {
-        final StringSink expected = new StringSink();
-        final StringSink actual = new StringSink();
-        final int batchCalls;
-        final QueryEngine previous = sqlExecutionContext.getQueryEngine();
-        try {
-            counter.set(0);
-            sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
-            printSql(sql, expected);
-
-            counter.set(0);
-            sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
-            printSql(sql, actual);
-            batchCalls = counter.get();
-        } finally {
-            sqlExecutionContext.setQueryEngine(previous);
-        }
-
-        TestUtils.assertEquals(sql, expected, actual);
+        TestUtils.assertEquals(sql, expectedOutput, actual);
         Assert.assertEquals(sql + " (BATCH calls)", expectedCalls, batchCalls);
     }
 

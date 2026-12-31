@@ -186,8 +186,6 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
     private int bufferRemainingSize = 0;
     private PGConnectionFiberTask fiberTask;
     private boolean freezeRecvBuffer;
-    private boolean isMessageQueryEngineResolved;
-    private boolean isQueryEnginePinned;
     private int namedStatementLimit;
     // PG wire protocol has two phases:
     // phase 1 - fill up the pipeline. In this case the current entry is the entry being populated
@@ -352,8 +350,6 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
         Misc.clear(responseUtf8Sink);
         Misc.clear(pendingWriters);
         Misc.clear(authenticator);
-        isMessageQueryEngineResolved = false;
-        isQueryEnginePinned = false;
         if (sqlExecutionContext != null) {
             sqlExecutionContext.setQueryEngine(engine.getConfiguration().getSqlQueryEngine());
         }
@@ -535,7 +531,6 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
 
     @Override
     public void setQueryEngine(QueryEngine queryEngine) {
-        isQueryEnginePinned = true;
         sqlExecutionContext.setQueryEngine(queryEngine);
     }
 
@@ -1535,7 +1530,6 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
                         return false;
                     }
                 } catch (QueryHostUnavailableException e) {
-                    isMessageQueryEngineResolved = false;
                     recvBufferReadOffset += msgLen + 1;
                     failPendingQueryHostWork(e);
                     if (type == 'Q' || type == 'S') {
@@ -1552,7 +1546,6 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
 
         // we have enough to read entire message
         final long savedReadOffset = recvBufferReadOffset;
-        isMessageQueryEngineResolved = false;
         recvBufferReadOffset += msgLen + 1;
 
         // this check is exactly the same as the one run inside security context on every permission checks.
@@ -1751,7 +1744,6 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
         circuitBreaker.unsetTimer();
         Misc.clear(bindVariableService);
         freezeRecvBuffer = false;
-        isMessageQueryEngineResolved = false;
         sqlExecutionContext.setCacheHit(false);
         sqlExecutionContext.containsSecret(false);
         Misc.clear(sqlTextCharacterStore);
@@ -1825,14 +1817,6 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
             case 'P', 'Q' -> {
                 if (pipelineCurrentEntry != null && pipelineCurrentEntry.isError()) {
                     yield null;
-                }
-                if (!isMessageQueryEngineResolved) {
-                    if (!isQueryEnginePinned) {
-                        sqlExecutionContext.setQueryEngine(
-                                engine.getConfiguration().resolveSqlQueryEngine(sqlExecutionContext.getQueryEngine())
-                        );
-                    }
-                    isMessageQueryEngineResolved = true;
                 }
                 yield sqlExecutionContext.getQueryEngine();
             }

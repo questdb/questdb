@@ -30,6 +30,8 @@ import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.MicrosTimestampDriver;
+import io.questdb.cairo.NanosTimestampDriver;
 import io.questdb.cairo.PartitionBy;
 import io.questdb.cairo.PartitionDeltaStats;
 import io.questdb.cairo.TableReader;
@@ -52,7 +54,6 @@ import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
-import io.questdb.griffin.batch.BatchTestHooks;
 import io.questdb.griffin.batch.ExecutionMemory;
 import io.questdb.griffin.batch.PlanAnalysis;
 import io.questdb.griffin.batch.join.JoinTestHooks;
@@ -63,6 +64,8 @@ import io.questdb.test.mp.TestWorkerPool;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.IntList;
 import io.questdb.std.MemoryTag;
+import io.questdb.std.Numbers;
+import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
 import io.questdb.std.Unsafe;
 import io.questdb.std.str.Path;
@@ -77,8 +80,15 @@ import org.junit.Test;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.file.Files;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
@@ -110,7 +120,7 @@ public class TimeJoinWave3Test extends AbstractCairoTest {
      * non-designated timestamp columns (both ts2 < ts1 and ts2 > ts1, native and Parquet, across
      * SPLICE, ASOF, and WINDOW JOIN through FrameTable) must never invoke unguarded
      * rowGroupMinTimestamp() or use ts1 partitionTimestamps, must exercise multi-range TimeRanges
-     * (morsels > 1), and must match LEGACY exactly.
+     * (morsels > 1), and must match exact independently computed results.
      */
     @Test
     public void testSpliceJoinParquetDeltaModifiedAndNonDesignatedTimestamp() throws Exception {
@@ -143,9 +153,8 @@ public class TimeJoinWave3Test extends AbstractCairoTest {
                         context
                 );
 
-                // Reference tables whose designated timestamp equals ts2_early / ts2_late so LEGACY
-                // can serve as an independent oracle for WINDOW JOIN (LEGACY forbids `(tbl TIMESTAMP(col))`
-                // on the right side of WINDOW JOIN, whereas BATCH supports it through FrameTable/WindowSlices).
+                // Reference tables whose designated timestamp equals ts2_early / ts2_late for
+                // designated-vs-non-designated WINDOW JOIN parity on BATCH.
                 engine.execute(
                         "CREATE TABLE l_nd_early AS (SELECT id, k, ts2_early ts FROM l_nd) TIMESTAMP(ts) PARTITION BY DAY",
                         context
@@ -163,6 +172,20 @@ public class TimeJoinWave3Test extends AbstractCairoTest {
                         context
                 );
 
+                // Precompute independent expected results for ts2_early and ts2_late.
+                final long earlyBase = parseMicros("2024-01-01");
+                final long lateBase = parseMicros("2024-12-01");
+                final TimeRow[] lEarly = seqRows(12_000, 17, earlyBase, 30_000_000L);
+                final TimeRow[] rEarly = seqRows(12_000, 17, earlyBase + 15_000_000L, 30_000_000L);
+                final TimeRow[] lLate = seqRows(12_000, 17, lateBase, 30_000_000L);
+                final TimeRow[] rLate = seqRows(12_000, 17, lateBase + 15_000_000L, 30_000_000L);
+                final String expectedSpliceAgg = spliceAggRef(lEarly, rEarly, false);
+                final String expectedAsofAgg = asofAggRef(lEarly, rEarly, true, false, -1L);
+                final String expectedLtAgg = asofAggRef(lEarly, rEarly, true, true, -1L);
+                final String expectedWinAgg = windowJoinSummaryRef(lEarly, rEarly, -300_000_000L, 300_000_000L, true);
+                final String expectedOrdEarly = spliceRowsRef(lEarly, rEarly, "ts2_early", 200);
+                final String expectedOrdLate = spliceRowsRef(lLate, rLate, "ts2_late", 200);
+
                 // Verify both native and Parquet formats, and both ts2_early < ts1 and ts2_late > ts1.
                 for (boolean isParquet : new boolean[]{false, true}) {
                     if (isParquet) {
@@ -174,31 +197,32 @@ public class TimeJoinWave3Test extends AbstractCairoTest {
                         final String spliceAgg = "SELECT count(), sum(l.id), sum(r.id) "
                                 + "FROM (l_nd TIMESTAMP(" + col + ")) l "
                                 + "SPLICE JOIN (r_nd TIMESTAMP(" + col + ")) r ON (k)";
-                        final String splicePlan = printSql(engine, compiler, context, "EXPLAIN " + spliceAgg, QueryEngine.BATCH);
+                        final String splicePlan = printSql(compiler, context, "EXPLAIN " + spliceAgg);
                         Assert.assertTrue("expected parallel Splice Join for " + col + " parquet=" + isParquet + "\n" + splicePlan,
                                 splicePlan.contains("Splice Join"));
-                        assertMatchesLegacyParallel(engine, compiler, context, spliceAgg);
+                        assertBatchParallelMatchesExpected(compiler, context, spliceAgg, expectedSpliceAgg);
 
                         final String spliceOrd = "SELECT l.id, r.id, l." + col + ", r." + col + " "
                                 + "FROM (l_nd TIMESTAMP(" + col + ")) l "
                                 + "SPLICE JOIN (r_nd TIMESTAMP(" + col + ")) r ON (k) LIMIT 200";
-                        assertMatchesLegacy(engine, compiler, context, spliceOrd);
+                        assertBatchMatchesExpected(compiler, context, spliceOrd,
+                                col.equals("ts2_early") ? expectedOrdEarly : expectedOrdLate);
 
                         final String asofSql = "SELECT count(), sum(l.id), sum(r.id) "
                                 + "FROM (l_nd TIMESTAMP(" + col + ")) l "
                                 + "ASOF JOIN (r_nd TIMESTAMP(" + col + ")) r ON (k)";
-                        final String asofPlan = printSql(engine, compiler, context, "EXPLAIN " + asofSql, QueryEngine.BATCH);
+                        final String asofPlan = printSql(compiler, context, "EXPLAIN " + asofSql);
                         Assert.assertTrue("expected Frame Lookup on ASOF for " + col + " parquet=" + isParquet + "\n" + asofPlan,
                                 asofPlan.contains("Frame Lookup"));
-                        assertMatchesLegacy(engine, compiler, context, asofSql);
+                        assertBatchMatchesExpected(compiler, context, asofSql, expectedAsofAgg);
 
                         final String ltSql = "SELECT count(), sum(l.id), sum(r.id) "
                                 + "FROM (l_nd TIMESTAMP(" + col + ")) l "
                                 + "LT JOIN (r_nd TIMESTAMP(" + col + ")) r ON (k)";
-                        final String ltPlan = printSql(engine, compiler, context, "EXPLAIN " + ltSql, QueryEngine.BATCH);
+                        final String ltPlan = printSql(compiler, context, "EXPLAIN " + ltSql);
                         Assert.assertTrue("expected Frame Lookup on LT for " + col + " parquet=" + isParquet + "\n" + ltPlan,
                                 ltPlan.contains("Frame Lookup"));
-                        assertMatchesLegacy(engine, compiler, context, ltSql);
+                        assertBatchMatchesExpected(compiler, context, ltSql, expectedLtAgg);
 
                         final String suffix = col.equals("ts2_early") ? "early" : "late";
                         final String windowRefSql = "SELECT count(), sum(c), sum(s) FROM ("
@@ -211,12 +235,13 @@ public class TimeJoinWave3Test extends AbstractCairoTest {
                                 + "FROM ((SELECT id, k, " + col + " FROM l_nd ORDER BY " + col + ") TIMESTAMP(" + col + ")) l "
                                 + "WINDOW JOIN (r_nd TIMESTAMP(" + col + ")) r ON (k) "
                                 + "RANGE BETWEEN 5 MINUTES PRECEDING AND 5 MINUTES FOLLOWING INCLUDE PREVAILING)";
-                        final String windowPlan = printSql(engine, compiler, context, "EXPLAIN " + windowSql, QueryEngine.BATCH);
+                        final String windowPlan = printSql(compiler, context, "EXPLAIN " + windowSql);
                         Assert.assertFalse("expected WindowSlices (no Ordered Build) for " + col + " parquet=" + isParquet + "\n" + windowPlan,
                                 windowPlan.contains("Ordered Build"));
-                        final String expectedWin = printSql(engine, compiler, context, windowRefSql, QueryEngine.LEGACY);
-                        final String actualWin = printSql(engine, compiler, context, windowSql, QueryEngine.BATCH);
-                        TestUtils.assertEquals("WINDOW JOIN " + col + " parquet=" + isParquet, expectedWin, actualWin);
+                        TestUtils.assertEquals("WINDOW JOIN ref " + col + " parquet=" + isParquet,
+                                expectedWinAgg, printSql(compiler, context, windowRefSql));
+                        TestUtils.assertEquals("WINDOW JOIN " + col + " parquet=" + isParquet,
+                                expectedWinAgg, printSql(compiler, context, windowSql));
                     }
                 }
 
@@ -244,24 +269,29 @@ public class TimeJoinWave3Test extends AbstractCairoTest {
                 final String deltaSql = "SELECT count(), sum(l.id), sum(r.id) FROM l_dp l SPLICE JOIN r_dp r ON (k)";
                 final String deltaOrderedSql = "SELECT l.id, r.id, l.ts, r.ts FROM l_dp l SPLICE JOIN r_dp r ON (k) LIMIT 4_500";
                 final String deltaSmallLimitSql = "SELECT l.id, r.id, l.ts, r.ts FROM l_dp l SPLICE JOIN r_dp r ON (k) LIMIT 150";
-                // Capture LEGACY results before activating the synthetic delta flag on partition 0.
-                final String expectedAgg = printSql(engine, compiler, context, deltaSql, QueryEngine.LEGACY);
-                final String expectedOrd = printSql(engine, compiler, context, deltaOrderedSql, QueryEngine.LEGACY);
-                final String expectedSmall = printSql(engine, compiler, context, deltaSmallLimitSql, QueryEngine.LEGACY);
+                final TimeRow[] lDp = seqRows(15_000, 13, earlyBase, 30_000_000L);
+                final TimeRow[] rDp = seqRows(15_000, 13, earlyBase + 10_000_000L, 30_000_000L);
+                final String expectedAgg = spliceAggRef(lDp, rDp, false);
+                final String expectedOrd = spliceRowsRef(lDp, rDp, "ts", 4_500);
+                final String expectedSmall = spliceRowsRef(lDp, rDp, "ts", 150);
+                // Verify pre-delta Parquet matches the independent reference too.
+                TestUtils.assertEquals(expectedAgg, printSql(compiler, context, deltaSql));
+                TestUtils.assertEquals(expectedOrd, printSql(compiler, context, deltaOrderedSql));
+                TestUtils.assertEquals(expectedSmall, printSql(compiler, context, deltaSmallLimitSql));
 
                 isParquetDeltaActive = true;
                 try {
                     markPartitionHasDelta(engine, "l_dp");
                     markPartitionHasDelta(engine, "r_dp");
                     final PlanAnalysis aggEv = PlanAnalysis.forMetrics();
-                    TestUtils.assertEquals(expectedAgg, printSqlWithEvidence(engine, compiler, context, deltaSql, QueryEngine.BATCH, aggEv));
+                    TestUtils.assertEquals(expectedAgg, printSqlWithEvidence(compiler, context, deltaSql, aggEv));
                     Assert.assertTrue("expected multi-range parallel SPLICE on Delta Parquet, morsels=" + aggEv.getMetric(PlanAnalysis.Metric.MORSELS),
                             aggEv.getMetric(PlanAnalysis.Metric.MORSELS) > 1);
                     final PlanAnalysis ordEv = PlanAnalysis.forMetrics();
-                    TestUtils.assertEquals(expectedOrd, printSqlWithEvidence(engine, compiler, context, deltaOrderedSql, QueryEngine.BATCH, ordEv));
+                    TestUtils.assertEquals(expectedOrd, printSqlWithEvidence(compiler, context, deltaOrderedSql, ordEv));
                     Assert.assertTrue("expected multi-range ordered SPLICE on Delta Parquet, morsels=" + ordEv.getMetric(PlanAnalysis.Metric.MORSELS),
                             ordEv.getMetric(PlanAnalysis.Metric.MORSELS) > 1);
-                    TestUtils.assertEquals(expectedSmall, printSql(engine, compiler, context, deltaSmallLimitSql, QueryEngine.BATCH));
+                    TestUtils.assertEquals(expectedSmall, printSql(compiler, context, deltaSmallLimitSql));
                 } finally {
                     isParquetDeltaActive = false;
                     engine.releaseAllReaders();
@@ -296,11 +326,14 @@ public class TimeJoinWave3Test extends AbstractCairoTest {
             final String wideSql = "SELECT wl.id, count(wr.payload) c, sum(wr.v) s "
                     + "FROM wl WINDOW JOIN wr ON (k) "
                     + "RANGE BETWEEN CURRENT ROW AND 2 SECONDS FOLLOWING EXCLUDE PREVAILING";
-            final String expectedWide = printSql(engine, sqlExecutionContext, wideSql, QueryEngine.LEGACY);
+            final long baseTs = parseMicros("2024-01-01");
+            final TimeRow[] wlRows = seqRows(40, 3, baseTs, 4_000_000L);
+            final TimeRow[] wrRows = seqRows(160, 3, baseTs, 1_000_000L);
+            final String expectedWide = windowJoinBasicRef(wlRows, wrRows, 0L, 2_000_000L, false, false);
 
             setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 1L << 20);
             try {
-                TestUtils.assertEquals(expectedWide, printSql(engine, sqlExecutionContext, wideSql, QueryEngine.BATCH));
+                TestUtils.assertEquals(expectedWide, printSql(engine, sqlExecutionContext, wideSql));
             } finally {
                 setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
             }
@@ -321,11 +354,19 @@ public class TimeJoinWave3Test extends AbstractCairoTest {
             final String blocksSql = "SELECT ml.id, count(mr.v) c, sum(mr.v) s, min(mr.v) mn, max(mr.v) mx "
                     + "FROM ml WINDOW JOIN mr ON (k) "
                     + "RANGE BETWEEN 300 SECONDS PRECEDING AND 300 SECONDS FOLLOWING EXCLUDE PREVAILING";
-            final String expectedBlocks = printSql(engine, sqlExecutionContext, blocksSql, QueryEngine.LEGACY);
+            final long mlStart1 = parseMicros("2024-01-01T00:05:00");
+            final long mlStart2 = parseMicros("2024-01-01T00:20:00");
+            final TimeRow[] mlRows = new TimeRow[150];
+            for (int x = 1; x <= 150; x++) {
+                final long ts = x <= 10 ? mlStart1 + (x - 1L) * 1_000_000L : mlStart2 + (x - 11L) * 10_000_000L;
+                mlRows[x - 1] = new TimeRow(x, x % 2, ts, x, null);
+            }
+            final TimeRow[] mrRows = seqRows(3_000, 2, baseTs, 1_000_000L);
+            final String expectedBlocks = windowJoinBasicRef(mlRows, mrRows, -300_000_000L, 300_000_000L, false, true);
 
             setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 1L << 20);
             try {
-                TestUtils.assertEquals(expectedBlocks, printSql(engine, sqlExecutionContext, blocksSql, QueryEngine.BATCH));
+                TestUtils.assertEquals(expectedBlocks, printSql(engine, sqlExecutionContext, blocksSql));
             } finally {
                 setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
             }
@@ -410,15 +451,51 @@ public class TimeJoinWave3Test extends AbstractCairoTest {
                             + "FROM (el_ns TIMESTAMP(ts)) WINDOW JOIN er ON (k) "
                             + "RANGE BETWEEN 5 SECONDS PRECEDING AND 5 SECONDS FOLLOWING EXCLUDE PREVAILING",
             };
+            final long tJan1 = parseMicros("2024-01-01T00:00:00");
+            final long tJan5 = parseMicros("2024-01-05T00:00:00");
+            final TimeRow[] elRows = new TimeRow[120];
+            for (int x = 1; x <= 120; x++) {
+                final long ts = x <= 6 ? Numbers.LONG_NULL
+                        : x <= 12 ? tJan1 + (x - 7L) * 5_000_000L
+                        : tJan5 + (x - 13L) * 10_000_000L;
+                elRows[x - 1] = new TimeRow(x, x % 3, ts, x, null);
+            }
+            final TimeRow[] erRows = new TimeRow[12];
+            for (int x = 1; x <= 12; x++) {
+                erRows[x - 1] = new TimeRow(x, x % 3, tJan1 + (x - 1L) * 10_000_000L, x * 10L, "tag" + x);
+            }
+            final TimeRow[] elOrdRows = new TimeRow[2_500];
+            for (int x = 1; x <= 2_500; x++) {
+                final long ts = x <= 12 ? tJan1 + (x - 1L) * 5_000_000L : tJan5 + (x - 13L) * 10_000_000L;
+                elOrdRows[x - 1] = new TimeRow(x, x % 3, ts, x, null);
+            }
+
+            final String[] slicedExpected = {
+                    windowJoinDetailRef(elOrdRows, erRows, -5_000_000L, 5_000_000L, true, true),
+                    windowJoinDetailRef(elOrdRows, erRows, -5_000_000L, 5_000_000L, false, true),
+                    windowJoinDetailRef(elOrdRows, erRows, 10_000_000L, 20_000_000L, false, false),
+                    windowJoinDetailRef(elOrdRows, erRows, 10_000_000L, 20_000_000L, true, false),
+                    windowJoinDetailRef(elRows, erRows, -5_000_000L, 5_000_000L, true, true),
+                    windowJoinDetailRef(elRows, erRows, -5_000_000L, 5_000_000L, false, true),
+                    windowJoinDetailRef(elOrdRows, erRows, -5_000_000L, 5_000_000L, true, false),
+                    windowJoinDetailRef(elOrdRows, erRows, -5_000_000L, 5_000_000L, false, false),
+            };
+            final String[] buildExpected = {
+                    windowJoinDetailRef(elRows, erRows, -5_000_000L, 5_000_000L, true, true),
+                    windowJoinDetailRef(elRows, erRows, -5_000_000L, 5_000_000L, false, true),
+                    windowJoinDetailRef(elRows, erRows, -5_000_000L, 5_000_000L, true, false),
+                    windowJoinDetailRef(elRows, erRows, -5_000_000L, 5_000_000L, false, false),
+            };
             try (SqlCompiler compiler = engine.getSqlCompiler()) {
-                for (String sql : slicedQueries) {
-                    final String plan = printSql(engine, compiler, sqlExecutionContext, "EXPLAIN " + sql, QueryEngine.BATCH);
+                for (int i = 0; i < slicedQueries.length; i++) {
+                    final String sql = slicedQueries[i];
+                    final String plan = printSql(compiler, sqlExecutionContext, "EXPLAIN " + sql);
                     Assert.assertFalse("expected WindowSlices (no Ordered Build) for: " + sql + "\n" + plan,
                             plan.contains("Ordered Build"));
-                    assertMatchesLegacy(engine, compiler, sqlExecutionContext, sql);
+                    assertBatchMatchesExpected(compiler, sqlExecutionContext, sql, slicedExpected[i]);
                 }
-                for (String sql : buildQueries) {
-                    assertMatchesLegacy(engine, compiler, sqlExecutionContext, sql);
+                for (int i = 0; i < buildQueries.length; i++) {
+                    assertBatchMatchesExpected(compiler, sqlExecutionContext, buildQueries[i], buildExpected[i]);
                 }
             }
 
@@ -457,7 +534,7 @@ public class TimeJoinWave3Test extends AbstractCairoTest {
      * Test #6 (M1): All-Parquet SPLICE JOIN with 3 large row groups per side (300k rows at 100k
      * rows/RG) must fall back to a single range (morsels == 1) under a tight 32 MiB limit where
      * MIN_LIMITED_RANGE_ROWS <= limitedRows < rgRows, and run parallel ranges (morsels > 1) under
-     * a generous 1 GiB limit, both matching LEGACY.
+     * a generous 1 GiB limit, both matching exact closed-form results.
      */
     @Test
     public void testSpliceJoinParquetLargeRowGroupsTightMemoryLimit() throws Exception {
@@ -486,13 +563,18 @@ public class TimeJoinWave3Test extends AbstractCairoTest {
                 engine.execute("ALTER TABLE rp CONVERT PARTITION TO PARQUET WHERE ts >= 0", context);
 
                 final String sql = "SELECT count(), sum(lp.id), sum(rp.id) FROM lp SPLICE JOIN rp ON (k)";
-                final String expected = printSql(engine, compiler, context, sql, QueryEngine.LEGACY);
+                // L[x] at (x-1)s and R[x] at (x-1)s+0.5s strictly alternate with key x % 32:
+                // L[x] pairs with R[x-32] (for x > 32) and R[x] pairs with L[x].
+                final long n = 300_000L;
+                final long sum1ToN = n * (n + 1L) / 2L;
+                final long sum1ToNMinus32 = (n - 32L) * (n - 31L) / 2L;
+                final String expected = "count\tsum\tsum1\n" + (2L * n) + "\t" + (2L * sum1ToN) + "\t" + (sum1ToN + sum1ToNMinus32) + "\n";
 
                 // Tight 32 MiB limit: limitedRows < maxParquetFrameRows (100_000) -> M1 falls back to single range (morsels == 1).
                 setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 32L << 20);
                 try {
                     final PlanAnalysis tightEv = PlanAnalysis.forMetrics();
-                    TestUtils.assertEquals(expected, printSqlWithEvidence(engine, compiler, context, sql, QueryEngine.BATCH, tightEv));
+                    TestUtils.assertEquals(expected, printSqlWithEvidence(compiler, context, sql, tightEv));
                     Assert.assertEquals("expected M1 single-range fallback under 32 MiB limit", 1, tightEv.getMetric(PlanAnalysis.Metric.MORSELS));
                 } finally {
                     setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
@@ -502,7 +584,7 @@ public class TimeJoinWave3Test extends AbstractCairoTest {
                 setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 1L << 30);
                 try {
                     final PlanAnalysis wideEv = PlanAnalysis.forMetrics();
-                    TestUtils.assertEquals(expected, printSqlWithEvidence(engine, compiler, context, sql, QueryEngine.BATCH, wideEv));
+                    TestUtils.assertEquals(expected, printSqlWithEvidence(compiler, context, sql, wideEv));
                     Assert.assertTrue("expected parallel ranges under 1 GiB limit, morsels=" + wideEv.getMetric(PlanAnalysis.Metric.MORSELS),
                             wideEv.getMetric(PlanAnalysis.Metric.MORSELS) > 1);
                 } finally {
@@ -555,12 +637,29 @@ public class TimeJoinWave3Test extends AbstractCairoTest {
                 engine.execute("ALTER TABLE bl CONVERT PARTITION TO PARQUET LIST '1970-01-01', '1970-01-02'", context);
                 engine.execute("ALTER TABLE br CONVERT PARTITION TO PARQUET LIST '1970-01-01', '1970-01-03'", context);
 
-                assertMatchesLegacyParallel(engine, compiler, context,
-                        "SELECT count(), sum(bl.id), sum(br.id) FROM bl SPLICE JOIN br ON (k)");
-                assertMatchesLegacyParallel(engine, compiler, context,
-                        "SELECT bl.id, br.id, bl.ts, br.ts FROM bl SPLICE JOIN br ON (k) LIMIT 3_500");
-                assertMatchesLegacy(engine, compiler, context,
-                        "SELECT bl.id, br.id, bl.ts, br.ts FROM bl SPLICE JOIN br ON (k) LIMIT 300");
+                final TimeRow[] bRows = new TimeRow[6_500];
+                final long t1970Jan1 = parseMicros("1970-01-01T00:00:00");
+                final long t1970Jan2End = parseMicros("1970-01-02T23:59:59.999000");
+                final long t1970Jan5 = parseMicros("1970-01-05T00:00:00");
+                int bIdx = 0;
+                for (int x = 1; x <= 2_000; x++) {
+                    bRows[bIdx++] = new TimeRow(x, x % 7, t1970Jan1 + (x / 5L) * 1_000_000L, x, null);
+                }
+                for (int x = 1; x <= 2_500; x++) {
+                    bRows[bIdx++] = new TimeRow(10_000 + x, x % 7, t1970Jan2End + (x / 20L) * 1_000L, 10_000 + x, null);
+                }
+                for (int x = 1; x <= 2_000; x++) {
+                    bRows[bIdx++] = new TimeRow(20_000 + x, x % 7, t1970Jan5 + (x / 10L) * 1_000_000L, 20_000 + x, null);
+                }
+                assertBatchParallelMatchesExpected(compiler, context,
+                        "SELECT count(), sum(bl.id), sum(br.id) FROM bl SPLICE JOIN br ON (k)",
+                        spliceAggRef(bRows, bRows, false));
+                assertBatchParallelMatchesExpected(compiler, context,
+                        "SELECT bl.id, br.id, bl.ts, br.ts FROM bl SPLICE JOIN br ON (k) LIMIT 3_500",
+                        spliceRowsRef(bRows, bRows, "ts", 3_500));
+                assertBatchMatchesExpected(compiler, context,
+                        "SELECT bl.id, br.id, bl.ts, br.ts FROM bl SPLICE JOIN br ON (k) LIMIT 300",
+                        spliceRowsRef(bRows, bRows, "ts", 300));
 
                 // Pre-1970 timestamps via direct non-designated timestamp column on Parquet tables.
                 engine.execute(
@@ -581,10 +680,18 @@ public class TimeJoinWave3Test extends AbstractCairoTest {
                 );
                 engine.execute("ALTER TABLE pre_l CONVERT PARTITION TO PARQUET WHERE ts >= 0", context);
                 engine.execute("ALTER TABLE pre_r CONVERT PARTITION TO PARQUET WHERE ts >= 0", context);
-                assertMatchesLegacyParallel(engine, compiler, context,
+                final long t1969Dec1 = parseMicros("1969-12-01T00:00:00");
+                final TimeRow[] preLRows = new TimeRow[3_000];
+                final TimeRow[] preRRows = new TimeRow[3_000];
+                for (int x = 1; x <= 3_000; x++) {
+                    preLRows[x - 1] = new TimeRow(x, x % 5, t1969Dec1 + x * 1_000_000L, x, null);
+                    preRRows[x - 1] = new TimeRow(x, x % 5, t1969Dec1 + 500_000L + x * 1_000_000L, x, null);
+                }
+                assertBatchParallelMatchesExpected(compiler, context,
                         "SELECT count(), sum(l.id), sum(r.id) "
                                 + "FROM (pre_l TIMESTAMP(pre_ts)) l "
-                                + "SPLICE JOIN (pre_r TIMESTAMP(pre_ts)) r ON (k)");
+                                + "SPLICE JOIN (pre_r TIMESTAMP(pre_ts)) r ON (k)",
+                        spliceAggRef(preLRows, preRRows, false));
 
                 // 2) Single-row Parquet RGs across many days + empty days interspersed.
                 engine.execute("CREATE TABLE sr_l (id INT, k INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY", context);
@@ -599,8 +706,16 @@ public class TimeJoinWave3Test extends AbstractCairoTest {
                 );
                 engine.execute("ALTER TABLE sr_l CONVERT PARTITION TO PARQUET WHERE ts >= 0", context);
                 engine.execute("ALTER TABLE sr_r CONVERT PARTITION TO PARQUET WHERE ts >= 0", context);
-                assertMatchesLegacy(engine, compiler, context,
-                        "SELECT sr_l.id, sr_r.id, sr_l.ts, sr_r.ts FROM sr_l SPLICE JOIN sr_r ON (k)");
+                final long t2024Jan1 = parseMicros("2024-01-01");
+                final TimeRow[] srLRows = new TimeRow[20];
+                final TimeRow[] srRRows = new TimeRow[20];
+                for (int x = 1; x <= 20; x++) {
+                    srLRows[x - 1] = new TimeRow(x, x % 3, t2024Jan1 + x * 2L * 86_400_000_000L, x, null);
+                    srRRows[x - 1] = new TimeRow(x, x % 3, t2024Jan1 + (x * 2L + 1L) * 86_400_000_000L, x, null);
+                }
+                assertBatchMatchesExpected(compiler, context,
+                        "SELECT sr_l.id, sr_r.id, sr_l.ts, sr_r.ts FROM sr_l SPLICE JOIN sr_r ON (k)",
+                        spliceRowsRef(srLRows, srRRows, "ts", Integer.MAX_VALUE));
 
                 // 3) Mixed TIMESTAMP x TIMESTAMP_NS (including far-future microsecond timestamps past year 2262 testing L5 clamping).
                 engine.execute(
@@ -626,10 +741,23 @@ public class TimeJoinWave3Test extends AbstractCairoTest {
                 );
                 engine.execute("ALTER TABLE mp_u CONVERT PARTITION TO PARQUET WHERE ts >= 0", context);
                 engine.execute("ALTER TABLE mp_n CONVERT PARTITION TO PARQUET WHERE ts >= 0", context);
-                assertMatchesLegacyParallel(engine, compiler, context,
-                        "SELECT count(), sum(mp_u.id), sum(mp_n.id) FROM mp_u SPLICE JOIN mp_n ON (k)");
-                assertMatchesLegacyParallel(engine, compiler, context,
-                        "SELECT count(), sum(mp_n.id), sum(mp_u.id) FROM mp_n SPLICE JOIN mp_u ON (k)");
+                final long t2500Jan1 = parseMicros("2500-01-01");
+                final TimeRow[] mpURows = new TimeRow[9_500];
+                final TimeRow[] mpNRows = new TimeRow[8_000];
+                for (int x = 1; x <= 8_000; x++) {
+                    final long ts = t2024Jan1 + (x - 1L) * 10_000_000L;
+                    mpURows[x - 1] = new TimeRow(x, x % 11, ts, x, null);
+                    mpNRows[x - 1] = new TimeRow(x, x % 11, ts, x, null);
+                }
+                for (int x = 1; x <= 1_500; x++) {
+                    mpURows[8_000 + x - 1] = new TimeRow(10_000 + x, x % 11, t2500Jan1 + (x - 1L) * 10_000_000L, 10_000 + x, null);
+                }
+                assertBatchParallelMatchesExpected(compiler, context,
+                        "SELECT count(), sum(mp_u.id), sum(mp_n.id) FROM mp_u SPLICE JOIN mp_n ON (k)",
+                        spliceAggRef(mpURows, mpNRows, false));
+                assertBatchParallelMatchesExpected(compiler, context,
+                        "SELECT count(), sum(mp_n.id), sum(mp_u.id) FROM mp_n SPLICE JOIN mp_u ON (k)",
+                        spliceAggRef(mpNRows, mpURows, false));
 
                 // 4) Sparse Round 0 (<= FEW_KEYS) -> high-cardinality Rounds 1..N (M2) + all-NULL Round 0 -> non-NULL Round 1.
                 engine.execute(
@@ -654,8 +782,16 @@ public class TimeJoinWave3Test extends AbstractCairoTest {
                 );
                 engine.execute("ALTER TABLE sk_l CONVERT PARTITION TO PARQUET WHERE ts >= 0", context);
                 engine.execute("ALTER TABLE sk_r CONVERT PARTITION TO PARQUET WHERE ts >= 0", context);
-                assertMatchesLegacyParallel(engine, compiler, context,
-                        "SELECT count(), sum(sk_l.id), sum(sk_r.id), count(sk_l.p), count(sk_r.p) FROM sk_l SPLICE JOIN sk_r ON (k)");
+                final TimeRow[] skLRows = new TimeRow[32_000];
+                final TimeRow[] skRRows = new TimeRow[32_000];
+                for (int x = 1; x <= 32_000; x++) {
+                    final int k = x <= 4_000 ? x % 3 : x % 3_000;
+                    skLRows[x - 1] = new TimeRow(x, k, t2024Jan1 + (x - 1L) * 5_000_000L, x, null);
+                    skRRows[x - 1] = new TimeRow(x, k, t2024Jan1 + 2_000_000L + (x - 1L) * 5_000_000L, x, null);
+                }
+                assertBatchParallelMatchesExpected(compiler, context,
+                        "SELECT count(), sum(sk_l.id), sum(sk_r.id), count(sk_l.p), count(sk_r.p) FROM sk_l SPLICE JOIN sk_r ON (k)",
+                        spliceAggRef(skLRows, skRRows, true));
 
                 engine.execute(
                         "CREATE TABLE nl_l AS ("
@@ -673,8 +809,16 @@ public class TimeJoinWave3Test extends AbstractCairoTest {
                 );
                 engine.execute("ALTER TABLE nl_l CONVERT PARTITION TO PARQUET WHERE ts >= 0", context);
                 engine.execute("ALTER TABLE nl_r CONVERT PARTITION TO PARQUET WHERE ts >= 0", context);
-                assertMatchesLegacyParallel(engine, compiler, context,
-                        "SELECT count(), sum(nl_l.id), sum(nl_r.id) FROM nl_l SPLICE JOIN nl_r ON (k)");
+                final TimeRow[] nlLRows = new TimeRow[20_000];
+                final TimeRow[] nlRRows = new TimeRow[20_000];
+                for (int x = 1; x <= 20_000; x++) {
+                    final int k = x <= 6_000 ? Numbers.INT_NULL : x % 500;
+                    nlLRows[x - 1] = new TimeRow(x, k, t2024Jan1 + (x - 1L) * 5_000_000L, x, null);
+                    nlRRows[x - 1] = new TimeRow(x, k, t2024Jan1 + 2_000_000L + (x - 1L) * 5_000_000L, x, null);
+                }
+                assertBatchParallelMatchesExpected(compiler, context,
+                        "SELECT count(), sum(nl_l.id), sum(nl_r.id) FROM nl_l SPLICE JOIN nl_r ON (k)",
+                        spliceAggRef(nlLRows, nlRRows, false));
 
                 // 5) Cancellation mid-execution on multi-range parallel Parquet SPLICE JOIN leaves zero leaks & factory reusable.
                 final SqlExecutionCircuitBreaker prevBreaker = context.getCircuitBreaker();
@@ -750,31 +894,54 @@ public class TimeJoinWave3Test extends AbstractCairoTest {
                         + "FROM dl WINDOW JOIN dr ON (k) "
                         + "RANGE BETWEEN 10 MINUTES PRECEDING AND 10 MINUTES FOLLOWING EXCLUDE PREVAILING";
 
+                final long jan1 = parseMicros("2024-01-01");
+                final long jan2 = parseMicros("2024-01-02");
+                final long jan3 = parseMicros("2024-01-03");
+                final long jan4 = parseMicros("2024-01-04");
+                final TimeRow[] dlInitial = seqRows(5_000, 9, jan1, 60_000_000L);
+                final TimeRow[] drInitial = seqRows(5_000, 9, jan1 + 30_000_000L, 60_000_000L);
+                final String expectedSpliceInitial = spliceAggRef(dlInitial, drInitial, false);
+                final String expectedWindowInitial = windowJoinBasicRef(dlInitial, drInitial, -600_000_000L, 600_000_000L, false, false);
+
+                final TimeRow[] dlAfterDrop = Arrays.stream(dlInitial).filter(r -> r.ts < jan2 || r.ts >= jan3).toArray(TimeRow[]::new);
+                final TimeRow[] drAfterDrop = Arrays.stream(drInitial).filter(r -> r.ts < jan3 || r.ts >= jan4).toArray(TimeRow[]::new);
+                final String expectedSpliceAfterDrop = spliceAggRef(dlAfterDrop, drAfterDrop, false);
+                final String expectedWindowAfterDrop = windowJoinBasicRef(dlAfterDrop, drAfterDrop, -600_000_000L, 600_000_000L, false, false);
+
+                final String expectedSpliceEmpty = "count\tsum\tsum1\n0\tnull\tnull\n";
+                final String expectedWindowEmpty = "id\tc\ts\n";
+
+                final long feb1 = parseMicros("2024-02-01");
+                final TimeRow[] dlReloaded = seqRows(2_400, 5, feb1, 120_000_000L);
+                final TimeRow[] drReloaded = seqRows(2_400, 5, feb1 + 60_000_000L, 120_000_000L);
+                final String expectedSpliceReloaded = spliceAggRef(dlReloaded, drReloaded, false);
+                final String expectedWindowReloaded = windowJoinBasicRef(dlReloaded, drReloaded, -600_000_000L, 600_000_000L, false, false);
+
                 final QueryEngine previousEngine = context.getQueryEngine();
                 context.setQueryEngine(QueryEngine.BATCH);
                 try (RecordCursorFactory spliceFactory = compiler.compile(spliceSql, context).getRecordCursorFactory();
                      RecordCursorFactory windowFactory = compiler.compile(windowSql, context).getRecordCursorFactory()) {
                     // 1) Initial native run (multi-range SPLICE)
-                    assertFactoryMatchesLegacy(engine, compiler, context, spliceFactory, spliceSql, true);
-                    assertFactoryMatchesLegacy(engine, compiler, context, windowFactory, windowSql, false);
+                    assertFactoryMatchesExpected(context, spliceFactory, expectedSpliceInitial, spliceSql, true);
+                    assertFactoryMatchesExpected(context, windowFactory, expectedWindowInitial, windowSql, false);
 
                     // 2) Convert to Parquet and reuse same compiled factories
                     engine.execute("ALTER TABLE dl CONVERT PARTITION TO PARQUET WHERE ts >= 0", context);
                     engine.execute("ALTER TABLE dr CONVERT PARTITION TO PARQUET WHERE ts >= 0", context);
-                    assertFactoryMatchesLegacy(engine, compiler, context, spliceFactory, spliceSql, true);
-                    assertFactoryMatchesLegacy(engine, compiler, context, windowFactory, windowSql, false);
+                    assertFactoryMatchesExpected(context, spliceFactory, expectedSpliceInitial, spliceSql, true);
+                    assertFactoryMatchesExpected(context, windowFactory, expectedWindowInitial, windowSql, false);
 
                     // 3) Convert back to native and reuse
                     engine.execute("ALTER TABLE dl CONVERT PARTITION TO NATIVE WHERE ts >= 0", context);
                     engine.execute("ALTER TABLE dr CONVERT PARTITION TO NATIVE WHERE ts >= 0", context);
-                    assertFactoryMatchesLegacy(engine, compiler, context, spliceFactory, spliceSql, true);
-                    assertFactoryMatchesLegacy(engine, compiler, context, windowFactory, windowSql, false);
+                    assertFactoryMatchesExpected(context, spliceFactory, expectedSpliceInitial, spliceSql, true);
+                    assertFactoryMatchesExpected(context, windowFactory, expectedWindowInitial, windowSql, false);
 
                     // 4) Drop a partition and reuse
                     engine.execute("ALTER TABLE dl DROP PARTITION LIST '2024-01-02'", context);
                     engine.execute("ALTER TABLE dr DROP PARTITION LIST '2024-01-03'", context);
-                    assertFactoryMatchesLegacy(engine, compiler, context, spliceFactory, spliceSql, true);
-                    assertFactoryMatchesLegacy(engine, compiler, context, windowFactory, windowSql, false);
+                    assertFactoryMatchesExpected(context, spliceFactory, expectedSpliceAfterDrop, spliceSql, true);
+                    assertFactoryMatchesExpected(context, windowFactory, expectedWindowAfterDrop, windowSql, false);
 
                     // 5) Force an OOM failure under an impossibly tiny limit, then reuse after restoring limit
                     setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 1024L);
@@ -785,14 +952,14 @@ public class TimeJoinWave3Test extends AbstractCairoTest {
                     } finally {
                         setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
                     }
-                    assertFactoryMatchesLegacy(engine, compiler, context, spliceFactory, spliceSql, true);
-                    assertFactoryMatchesLegacy(engine, compiler, context, windowFactory, windowSql, false);
+                    assertFactoryMatchesExpected(context, spliceFactory, expectedSpliceAfterDrop, spliceSql, true);
+                    assertFactoryMatchesExpected(context, windowFactory, expectedWindowAfterDrop, windowSql, false);
 
                     // 6) Truncate, insert new rows with different symbols, and reuse
                     engine.execute("TRUNCATE TABLE dl", context);
                     engine.execute("TRUNCATE TABLE dr", context);
-                    assertFactoryMatchesLegacy(engine, compiler, context, spliceFactory, spliceSql, false);
-                    assertFactoryMatchesLegacy(engine, compiler, context, windowFactory, windowSql, false);
+                    assertFactoryMatchesExpected(context, spliceFactory, expectedSpliceEmpty, spliceSql, false);
+                    assertFactoryMatchesExpected(context, windowFactory, expectedWindowEmpty, windowSql, false);
 
                     engine.execute(
                             "INSERT INTO dl SELECT x::INT, ('z' || (x % 5))::SYMBOL, 'new' || x, "
@@ -804,8 +971,8 @@ public class TimeJoinWave3Test extends AbstractCairoTest {
                                     + "timestamp_sequence('2024-02-01T00:01:00', 120_000_000L) FROM long_sequence(2_400)",
                             context
                     );
-                    assertFactoryMatchesLegacy(engine, compiler, context, spliceFactory, spliceSql, true);
-                    assertFactoryMatchesLegacy(engine, compiler, context, windowFactory, windowSql, false);
+                    assertFactoryMatchesExpected(context, spliceFactory, expectedSpliceReloaded, spliceSql, true);
+                    assertFactoryMatchesExpected(context, windowFactory, expectedWindowReloaded, windowSql, false);
                 } finally {
                     context.setQueryEngine(previousEngine);
                 }
@@ -906,23 +1073,38 @@ public class TimeJoinWave3Test extends AbstractCairoTest {
             );
             engine.execute("CREATE TABLE ar (v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY HOUR", context);
 
+            final long tDec31 = parseMicros("2023-12-31T00:00:00");
+            final long tJan1 = parseMicros("2024-01-01T00:00:00");
+            final long tJan2 = parseMicros("2024-01-02T00:00:00");
+            final TimeRow[] alRows = new TimeRow[1_600];
+            for (int x = 1; x <= 1_600; x++) {
+                final long ts = x <= 20 ? Numbers.LONG_NULL
+                        : x <= 120 ? tDec31 + x * 1_000_000L
+                        : x <= 1_300 ? tJan1 + (x - 120L) * 5_000_000L
+                        : tJan2 + (x - 1_300L) * 10_000_000L;
+                alRows[x - 1] = new TimeRow(x, 0, ts, x, null);
+            }
             final String[] queries = {
                     "SELECT al.id, ar.v, al.ts FROM (al TIMESTAMP(ts)) ASOF JOIN ar",
                     "SELECT al.id, ar.v, al.ts FROM (al TIMESTAMP(ts)) LT JOIN ar",
                     "SELECT al.id, ar.v, al.ts FROM (al TIMESTAMP(ts)) ASOF JOIN ar TOLERANCE 10s",
                     "SELECT al.id, ar.v, al.ts FROM (al TIMESTAMP(ts)) LT JOIN ar TOLERANCE 10s",
             };
+            final boolean[] isLtFlags = {false, true, false, true};
+            final long[] tolerances = {-1L, -1L, 10_000_000L, 10_000_000L};
+            final TimeRow[] emptyAr = new TimeRow[0];
             // Empty right table
-            for (String sql : queries) {
-                assertMatchesLegacy(engine, compiler, context, sql);
+            for (int i = 0; i < queries.length; i++) {
+                assertBatchMatchesExpected(compiler, context, queries[i], asofRowsRef(alRows, emptyAr, isLtFlags[i], tolerances[i]));
             }
             // Populated right table with exact matches, between-row timestamps, and tolerance misses
             engine.execute(
                     "INSERT INTO ar SELECT x::INT, timestamp_sequence('2024-01-01T00:00:00', 10_000_000L) FROM long_sequence(650)",
                     context
             );
-            for (String sql : queries) {
-                assertMatchesLegacy(engine, compiler, context, sql);
+            final TimeRow[] arRows = seqRows(650, 1, tJan1, 10_000_000L);
+            for (int i = 0; i < queries.length; i++) {
+                assertBatchMatchesExpected(compiler, context, queries[i], asofRowsRef(alRows, arRows, isLtFlags[i], tolerances[i]));
             }
         }, configuration, LOG));
     }
@@ -1032,7 +1214,12 @@ public class TimeJoinWave3Test extends AbstractCairoTest {
                         context
                 );
                 final String sql = "SELECT fl.id, fr.v, driver_open_fault() f FROM fl ASOF JOIN fr ON (k)";
-                final String expected = printSql(engine, compiler, context, sql, QueryEngine.LEGACY);
+                final StringSink expectedSink = new StringSink();
+                expectedSink.put("id\tv\tf\n");
+                for (int x = 1; x <= 20_000; x++) {
+                    expectedSink.put(x).put('\t').put(x).put("\ttrue\n");
+                }
+                final String expected = expectedSink.toString();
 
                 final QueryEngine previousEngine = context.getQueryEngine();
                 context.setQueryEngine(QueryEngine.BATCH);
@@ -1182,15 +1369,37 @@ public class TimeJoinWave3Test extends AbstractCairoTest {
         });
     }
 
-    private static void assertFactoryMatchesLegacy(
-            CairoEngine engine,
+    private static void assertBatchMatchesExpected(
             SqlCompiler compiler,
             SqlExecutionContext context,
+            String sql,
+            String expected
+    ) throws SqlException {
+        final String actual = printSql(compiler, context, sql);
+        TestUtils.assertEquals(sql, expected, actual);
+    }
+
+    private static void assertBatchParallelMatchesExpected(
+            SqlCompiler compiler,
+            SqlExecutionContext context,
+            String sql,
+            String expected
+    ) throws SqlException {
+        final PlanAnalysis evidence = PlanAnalysis.forMetrics();
+        final String actual = printSqlWithEvidence(compiler, context, sql, evidence);
+        TestUtils.assertEquals(sql, expected, actual);
+        final long morsels = evidence.getMetric(PlanAnalysis.Metric.MORSELS);
+        Assert.assertTrue("expected multi-range parallel execution (morsels > 1) for: " + sql
+                + ", got morsels=" + morsels, morsels > 1);
+    }
+
+    private static void assertFactoryMatchesExpected(
+            SqlExecutionContext context,
             RecordCursorFactory batchFactory,
+            String expected,
             String sql,
             boolean expectParallel
     ) throws SqlException {
-        final String expected = printSql(engine, compiler, context, sql, QueryEngine.LEGACY);
         final QueryEngine previousEngine = context.getQueryEngine();
         context.setQueryEngine(QueryEngine.BATCH);
         try {
@@ -1206,30 +1415,482 @@ public class TimeJoinWave3Test extends AbstractCairoTest {
         }
     }
 
-    private static void assertMatchesLegacy(
-            CairoEngine engine,
-            SqlCompiler compiler,
-            SqlExecutionContext context,
-            String sql
-    ) throws SqlException {
-        final String expected = printSql(engine, compiler, context, sql, QueryEngine.LEGACY);
-        final String actual = printSql(engine, compiler, context, sql, QueryEngine.BATCH);
-        TestUtils.assertEquals(sql, expected, actual);
+    private static String asofAggRef(TimeRow[] left, TimeRow[] right, boolean keyed, boolean isLt, long tolerance) {
+        final Map<Integer, List<TimeRow>> byKey = groupByKey(right, keyed);
+        long count = 0;
+        long sumL = 0;
+        long sumR = 0;
+        boolean hasL = false;
+        boolean hasR = false;
+        for (TimeRow l : left) {
+            count++;
+            sumL += l.id;
+            hasL = true;
+            final TimeRow match = findAsofMatch(byKey.get(keyed ? l.key : 0), l.ts, isLt, tolerance);
+            if (match != null) {
+                sumR += match.id;
+                hasR = true;
+            }
+        }
+        final StringSink sink = new StringSink();
+        sink.put("count\tsum\tsum1\n");
+        sink.put(count).put('\t')
+                .put(hasL ? sumL : Numbers.LONG_NULL).put('\t')
+                .put(hasR ? sumR : Numbers.LONG_NULL).put('\n');
+        return sink.toString();
     }
 
-    private static void assertMatchesLegacyParallel(
-            CairoEngine engine,
-            SqlCompiler compiler,
-            SqlExecutionContext context,
-            String sql
-    ) throws SqlException {
-        final String expected = printSql(engine, compiler, context, sql, QueryEngine.LEGACY);
-        final PlanAnalysis evidence = PlanAnalysis.forMetrics();
-        final String actual = printSqlWithEvidence(engine, compiler, context, sql, QueryEngine.BATCH, evidence);
-        TestUtils.assertEquals(sql, expected, actual);
-        final long morsels = evidence.getMetric(PlanAnalysis.Metric.MORSELS);
-        Assert.assertTrue("expected multi-range parallel execution (morsels > 1) for: " + sql
-                + ", got morsels=" + morsels, morsels > 1);
+    private static String asofRefNanos(
+            long[] leftIds,
+            long[] leftNanos,
+            long[] rightIds,
+            long[] rightNanos,
+            boolean isLt,
+            long tolNanos
+    ) {
+        final Integer[] order = new Integer[leftIds.length];
+        for (int i = 0; i < leftIds.length; i++) {
+            order[i] = i;
+        }
+        Arrays.sort(order, Comparator.comparingLong(i -> leftIds[i]));
+        final StringSink sink = new StringSink();
+        sink.put("id\trid\n");
+        for (int idx : order) {
+            final long lTs = leftNanos[idx];
+            long bestTs = Long.MIN_VALUE;
+            long matchedId = Numbers.LONG_NULL;
+            for (int j = 0; j < rightIds.length; j++) {
+                final long rTs = rightNanos[j];
+                final boolean before = isLt ? rTs < lTs : rTs <= lTs;
+                if (before && (matchedId == Numbers.LONG_NULL || rTs >= bestTs)) {
+                    bestTs = rTs;
+                    matchedId = rightIds[j];
+                }
+            }
+            if (matchedId != Numbers.LONG_NULL && tolNanos >= 0 && lTs - bestTs > tolNanos) {
+                matchedId = Numbers.LONG_NULL;
+            }
+            sink.put(leftIds[idx]).put('\t').put(matchedId).put('\n');
+        }
+        return sink.toString();
+    }
+
+    private static String asofRowsRef(TimeRow[] left, TimeRow[] right, boolean isLt, long tolerance) {
+        final List<TimeRow> rightList = Arrays.asList(right);
+        final StringSink sink = new StringSink();
+        sink.put("id\tv\tts\n");
+        for (TimeRow l : left) {
+            final TimeRow match = findAsofMatch(rightList, l.ts, isLt, tolerance);
+            sink.put(l.id).put('\t')
+                    .put(match != null ? match.id : Numbers.INT_NULL).put('\t');
+            MicrosTimestampDriver.INSTANCE.append(sink, l.ts);
+            sink.put('\n');
+        }
+        return sink.toString();
+    }
+
+    private static TimeRow findAsofMatch(List<TimeRow> right, long lTs, boolean isLt, long tolerance) {
+        if (right == null || right.isEmpty() || lTs == Numbers.LONG_NULL) {
+            return null;
+        }
+        final long bound = isLt ? lTs - 1L : lTs;
+        int lo = 0;
+        int hi = right.size();
+        while (lo < hi) {
+            final int mid = (lo + hi) >>> 1;
+            if (right.get(mid).ts <= bound) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        if (lo == 0) {
+            return null;
+        }
+        final TimeRow candidate = right.get(lo - 1);
+        if (tolerance >= 0 && lTs - candidate.ts > tolerance) {
+            return null;
+        }
+        return candidate;
+    }
+
+    private static Map<Integer, List<TimeRow>> groupByKey(TimeRow[] rows, boolean keyed) {
+        final Map<Integer, List<TimeRow>> map = new HashMap<>();
+        for (TimeRow r : rows) {
+            map.computeIfAbsent(keyed ? r.key : 0, ignored -> new ArrayList<>()).add(r);
+        }
+        return map;
+    }
+
+    private static int lowerBound(List<TimeRow> list, long target) {
+        int lo = 0;
+        int hi = list.size();
+        while (lo < hi) {
+            final int mid = (lo + hi) >>> 1;
+            if (list.get(mid).ts < target) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        return lo;
+    }
+
+    private static long parseMicros(String literal) {
+        try {
+            return MicrosTimestampDriver.INSTANCE.parseFloorLiteral(literal);
+        } catch (NumericException e) {
+            throw new AssertionError(e);
+        }
+    }
+
+    private static long parseNanos(String literal) {
+        try {
+            return NanosTimestampDriver.INSTANCE.parseFloorLiteral(literal);
+        } catch (NumericException e) {
+            throw new AssertionError(e);
+        }
+    }
+
+    private static void runSplice(TimeRow[] left, TimeRow[] right, SpliceConsumer consumer) {
+        final Map<Integer, Integer> lastL = new HashMap<>();
+        final Map<Integer, Integer> lastR = new HashMap<>();
+        final List<Integer> pendingOrder = new ArrayList<>();
+        final List<Boolean> consumed = new ArrayList<>();
+        final Map<Integer, ArrayDeque<Integer>> pendingSlotByKey = new HashMap<>();
+        int li = 0;
+        int ri = 0;
+        final int ln = left.length;
+        final int rn = right.length;
+        while (li < ln || ri < rn) {
+            if (li < ln && (ri >= rn || left[li].ts < right[ri].ts)) {
+                final int key = left[li].key;
+                lastL.put(key, li);
+                consumer.accept(li, lastR.getOrDefault(key, -1));
+                li++;
+            } else if (ri < rn && (li >= ln || right[ri].ts < left[li].ts)) {
+                final int key = right[ri].key;
+                consumer.accept(lastL.getOrDefault(key, -1), ri);
+                lastR.put(key, ri);
+                ri++;
+            } else {
+                final long groupTs = left[li].ts;
+                pendingOrder.clear();
+                consumed.clear();
+                pendingSlotByKey.clear();
+                while (li < ln && left[li].ts == groupTs && ri < rn && right[ri].ts == groupTs) {
+                    final int rKey = right[ri].key;
+                    final ArrayDeque<Integer> q = pendingSlotByKey.get(rKey);
+                    if (q != null && !q.isEmpty()) {
+                        final int slot = q.pollFirst();
+                        consumed.set(slot, Boolean.TRUE);
+                        lastR.put(rKey, ri);
+                        consumer.accept(pendingOrder.get(slot), ri);
+                        ri++;
+                    } else {
+                        final int lKey = left[li].key;
+                        final int curL = li++;
+                        lastL.put(lKey, curL);
+                        if (lKey == rKey) {
+                            lastR.put(rKey, ri);
+                            consumer.accept(curL, ri);
+                            ri++;
+                        } else {
+                            final int slot = pendingOrder.size();
+                            pendingOrder.add(curL);
+                            consumed.add(Boolean.FALSE);
+                            pendingSlotByKey.computeIfAbsent(lKey, ignored -> new ArrayDeque<>()).addLast(slot);
+                        }
+                    }
+                }
+                while (ri < rn && right[ri].ts == groupTs) {
+                    final int rKey = right[ri].key;
+                    final ArrayDeque<Integer> q = pendingSlotByKey.get(rKey);
+                    final int pairedL;
+                    if (q != null && !q.isEmpty()) {
+                        final int slot = q.pollFirst();
+                        consumed.set(slot, Boolean.TRUE);
+                        pairedL = pendingOrder.get(slot);
+                    } else {
+                        pairedL = lastL.getOrDefault(rKey, -1);
+                    }
+                    consumer.accept(pairedL, ri);
+                    lastR.put(rKey, ri);
+                    ri++;
+                }
+                for (int slot = 0, n = pendingOrder.size(); slot < n; slot++) {
+                    if (!consumed.get(slot)) {
+                        final int mIdx = pendingOrder.get(slot);
+                        consumer.accept(mIdx, lastR.getOrDefault(left[mIdx].key, -1));
+                    }
+                }
+                while (li < ln && left[li].ts == groupTs) {
+                    final int lKey = left[li].key;
+                    lastL.put(lKey, li);
+                    consumer.accept(li, lastR.getOrDefault(lKey, -1));
+                    li++;
+                }
+            }
+        }
+    }
+
+    private static TimeRow[] seqRows(int count, int keyMod, long startTs, long stepMicros) {
+        final TimeRow[] rows = new TimeRow[count];
+        for (int x = 1; x <= count; x++) {
+            rows[x - 1] = new TimeRow(x, x % keyMod, startTs + (x - 1L) * stepMicros, x, null);
+        }
+        return rows;
+    }
+
+    private static String spliceAggRef(TimeRow[] left, TimeRow[] right, boolean includePayloadCounts) {
+        final long[] stats = new long[5]; // [count, sumL, sumR, cntL, cntR]
+        runSplice(left, right, (li, ri) -> {
+            stats[0]++;
+            if (li >= 0) {
+                stats[1] += left[li].id;
+                stats[3]++;
+            }
+            if (ri >= 0) {
+                stats[2] += right[ri].id;
+                stats[4]++;
+            }
+        });
+        final StringSink sink = new StringSink();
+        if (includePayloadCounts) {
+            sink.put("count\tsum\tsum1\tcount1\tcount2\n");
+            sink.put(stats[0]).put('\t')
+                    .put(stats[3] > 0 ? stats[1] : Numbers.LONG_NULL).put('\t')
+                    .put(stats[4] > 0 ? stats[2] : Numbers.LONG_NULL).put('\t')
+                    .put(stats[3]).put('\t')
+                    .put(stats[4]).put('\n');
+        } else {
+            sink.put("count\tsum\tsum1\n");
+            sink.put(stats[0]).put('\t')
+                    .put(stats[3] > 0 ? stats[1] : Numbers.LONG_NULL).put('\t')
+                    .put(stats[4] > 0 ? stats[2] : Numbers.LONG_NULL).put('\n');
+        }
+        return sink.toString();
+    }
+
+    private static String spliceRowsRef(TimeRow[] left, TimeRow[] right, String tsColName, int limit) {
+        final StringSink sink = new StringSink();
+        sink.put("id\tid1\t").put(tsColName).put('\t').put(tsColName).put("1\n");
+        final int[] emitted = new int[1];
+        runSplice(left, right, (li, ri) -> {
+            if (emitted[0] >= limit) {
+                return;
+            }
+            emitted[0]++;
+            sink.put(li >= 0 ? left[li].id : Numbers.INT_NULL).put('\t')
+                    .put(ri >= 0 ? right[ri].id : Numbers.INT_NULL).put('\t');
+            MicrosTimestampDriver.INSTANCE.append(sink, li >= 0 ? left[li].ts : Numbers.LONG_NULL);
+            sink.put('\t');
+            MicrosTimestampDriver.INSTANCE.append(sink, ri >= 0 ? right[ri].ts : Numbers.LONG_NULL);
+            sink.put('\n');
+        });
+        return sink.toString();
+    }
+
+    private static int upperBound(List<TimeRow> list, long target) {
+        int lo = 0;
+        int hi = list.size();
+        while (lo < hi) {
+            final int mid = (lo + hi) >>> 1;
+            if (list.get(mid).ts <= target) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        return lo;
+    }
+
+    private static String windowJoinBasicRef(
+            TimeRow[] left,
+            TimeRow[] right,
+            long loDelta,
+            long hiDelta,
+            boolean includePrevailing,
+            boolean includeMinMax
+    ) {
+        final Map<Integer, List<TimeRow>> byKey = groupByKey(right, true);
+        final StringSink sink = new StringSink();
+        sink.put(includeMinMax ? "id\tc\ts\tmn\tmx\n" : "id\tc\ts\n");
+        for (TimeRow l : left) {
+            long c = 0;
+            long s = 0;
+            long mn = Long.MAX_VALUE;
+            long mx = Long.MIN_VALUE;
+            final List<TimeRow> list = l.ts == Numbers.LONG_NULL ? null : byKey.get(l.key);
+            if (list != null) {
+                final long lo = l.ts + loDelta;
+                final long hi = l.ts + hiDelta;
+                int rowLo = lowerBound(list, lo);
+                final int rowHi = upperBound(list, hi);
+                if (includePrevailing && (rowLo >= rowHi || list.get(rowLo).ts > lo) && rowLo > 0) {
+                    rowLo--;
+                }
+                for (int j = rowLo; j < rowHi; j++) {
+                    final long v = list.get(j).val;
+                    c++;
+                    s += v;
+                    if (v < mn) {
+                        mn = v;
+                    }
+                    if (v > mx) {
+                        mx = v;
+                    }
+                }
+            }
+            sink.put(l.id).put('\t').put(c).put('\t').put(c > 0 ? s : Numbers.LONG_NULL);
+            if (includeMinMax) {
+                sink.put('\t').put(c > 0 ? mn : Numbers.LONG_NULL)
+                        .put('\t').put(c > 0 ? mx : Numbers.LONG_NULL);
+            }
+            sink.put('\n');
+        }
+        return sink.toString();
+    }
+
+    private static String windowJoinDetailRef(
+            TimeRow[] left,
+            TimeRow[] right,
+            long loDelta,
+            long hiDelta,
+            boolean includePrevailing,
+            boolean includeTag
+    ) {
+        final Map<Integer, List<TimeRow>> byKey = groupByKey(right, true);
+        final StringSink sink = new StringSink();
+        sink.put(includeTag ? "id\tc\ts\tf\tl\tt\n" : "id\tc\ts\tf\tl\n");
+        for (TimeRow l : left) {
+            long c = 0;
+            long s = 0;
+            long firstV = Numbers.LONG_NULL;
+            long lastV = Numbers.LONG_NULL;
+            String lastTag = null;
+            final List<TimeRow> list = l.ts == Numbers.LONG_NULL ? null : byKey.get(l.key);
+            if (list != null) {
+                final long lo = l.ts + loDelta;
+                final long hi = l.ts + hiDelta;
+                int rowLo = lowerBound(list, lo);
+                final int rowHi = upperBound(list, hi);
+                if (includePrevailing && (rowLo >= rowHi || list.get(rowLo).ts > lo) && rowLo > 0) {
+                    rowLo--;
+                }
+                for (int j = rowLo; j < rowHi; j++) {
+                    final TimeRow r = list.get(j);
+                    if (c == 0) {
+                        firstV = r.val;
+                    }
+                    lastV = r.val;
+                    lastTag = r.sym;
+                    c++;
+                    s += r.val;
+                }
+            }
+            sink.put(l.id).put('\t').put(c).put('\t')
+                    .put(c > 0 ? s : Numbers.LONG_NULL).put('\t')
+                    .put(firstV).put('\t')
+                    .put(lastV);
+            if (includeTag) {
+                sink.put('\t').put(lastTag);
+            }
+            sink.put('\n');
+        }
+        return sink.toString();
+    }
+
+    private static String windowJoinSummaryRef(
+            TimeRow[] left,
+            TimeRow[] right,
+            long loDelta,
+            long hiDelta,
+            boolean includePrevailing
+    ) {
+        final Map<Integer, List<TimeRow>> byKey = groupByKey(right, true);
+        long totalRows = 0;
+        long totalC = 0;
+        long totalS = 0;
+        boolean hasS = false;
+        for (TimeRow l : left) {
+            totalRows++;
+            long c = 0;
+            long s = 0;
+            final List<TimeRow> list = l.ts == Numbers.LONG_NULL ? null : byKey.get(l.key);
+            if (list != null) {
+                final long lo = l.ts + loDelta;
+                final long hi = l.ts + hiDelta;
+                int rowLo = lowerBound(list, lo);
+                final int rowHi = upperBound(list, hi);
+                if (includePrevailing && (rowLo >= rowHi || list.get(rowLo).ts > lo) && rowLo > 0) {
+                    rowLo--;
+                }
+                for (int j = rowLo; j < rowHi; j++) {
+                    c++;
+                    s += list.get(j).val;
+                }
+            }
+            totalC += c;
+            if (c > 0) {
+                totalS += s;
+                hasS = true;
+            }
+        }
+        final StringSink sink = new StringSink();
+        sink.put("count\tsum\tsum1\n");
+        sink.put(totalRows).put('\t').put(totalC).put('\t').put(hasS ? totalS : Numbers.LONG_NULL).put('\n');
+        return sink.toString();
+    }
+
+    private static String windowJoinSymbolRef(
+            TimeRow[] left,
+            TimeRow[] right,
+            boolean keyed,
+            long loDelta,
+            long hiDelta,
+            boolean includePrevailing,
+            boolean includeDistinct
+    ) {
+        final Map<Integer, List<TimeRow>> byKey = groupByKey(right, keyed);
+        final StringSink sink = new StringSink();
+        sink.put(includeDistinct ? "id\tfs\tls\tds\n" : "id\tfs\tls\n");
+        final Set<String> distinct = includeDistinct ? new HashSet<>() : null;
+        for (TimeRow l : left) {
+            String firstSym = null;
+            String lastSym = null;
+            if (distinct != null) {
+                distinct.clear();
+            }
+            final List<TimeRow> list = l.ts == Numbers.LONG_NULL ? null : byKey.get(keyed ? l.key : 0);
+            if (list != null) {
+                final long lo = l.ts + loDelta;
+                final long hi = l.ts + hiDelta;
+                int rowLo = lowerBound(list, lo);
+                final int rowHi = upperBound(list, hi);
+                if (includePrevailing && (rowLo >= rowHi || list.get(rowLo).ts > lo) && rowLo > 0) {
+                    rowLo--;
+                }
+                if (rowLo < rowHi) {
+                    firstSym = list.get(rowLo).sym;
+                    lastSym = list.get(rowHi - 1).sym;
+                    if (distinct != null) {
+                        for (int j = rowLo; j < rowHi; j++) {
+                            final String sym = list.get(j).sym;
+                            if (sym != null) {
+                                distinct.add(sym);
+                            }
+                        }
+                    }
+                }
+            }
+            sink.put(l.id).put('\t').put(firstSym).put('\t').put(lastSym);
+            if (includeDistinct) {
+                sink.put('\t').put(distinct.size());
+            }
+            sink.put('\n');
+        }
+        return sink.toString();
     }
 
     private static void drainFactory(RecordCursorFactory factory, SqlExecutionContext context) throws SqlException {
@@ -1252,7 +1913,7 @@ public class TimeJoinWave3Test extends AbstractCairoTest {
     }
 
     @Test
-    public void testMixedPrecisionToleranceIntraBatchAndBoundariesMatchesLegacy() throws Exception {
+    public void testMixedPrecisionToleranceIntraBatchAndBoundaries() throws Exception {
         for (int workers : new int[]{1, 4}) {
             final TestWorkerPool pool = new TestWorkerPool("time-mix-tol", workers, Metrics.DISABLED, WorkerPoolMode.FIBER_HOST);
             assertMemoryLeak(() -> TestUtils.execute(pool, (engine, compiler, context) -> {
@@ -1366,7 +2027,7 @@ public class TimeJoinWave3Test extends AbstractCairoTest {
 
                 // Exact intra-batch repro of High #1: `l_ns_unsorted` has equal-microsecond `through`
                 // with inverted `after` (791_000_008 ns before 791_000_005 ns under TOLERANCE 7n) in a
-                // single batch. Compare against the sorted-input LEGACY oracle AND explicit expected rows
+                // single batch. Assert exact expected rows:
                 // (10: 8ns diff -> null, 11: 5ns diff -> 4, 12: 9ns diff -> null, 13: 1ns diff -> 4).
                 final String exactIntraBatchLt = "id\trid\n"
                         + "10\tnull\n"
@@ -1381,64 +2042,112 @@ public class TimeJoinWave3Test extends AbstractCairoTest {
                         "SELECT l.id, r.id rid FROM (l_ns_unsorted TIMESTAMP(ts)) l LT JOIN (r_us WHERE flag = 1) r TOLERANCE 7n ORDER BY l.id",
                         "SELECT l.id, r.id rid FROM (l_ns_unsorted TIMESTAMP(ts)) l LT JOIN r_us r ON (k) TOLERANCE 7n ORDER BY l.id",
                 }) {
-                    final String actual = printSql(engine, compiler, context, sql, QueryEngine.BATCH);
+                    final String actual = printSql(compiler, context, sql);
                     TestUtils.assertEquals("workers=" + workers + " " + sql, exactIntraBatchLt, actual);
                 }
 
-                // [batchSql, legacyOracleSql] pairs covering sorted and unsorted inputs, ASOF and LT,
-                // NANO x MICRO and MICRO x NANO, tolerance = 0, large tolerance, and pre-1970 timestamps.
-                final String[][] sqlPairs = {
+                final long[] rUsIds = {3, 4, 5, 6};
+                final long[] rUsNanos = {790_000L, 791_000L, 792_000L, 1_000_000L};
+                final long[] rUsFlag1Ids = {3, 4, 6};
+                final long[] rUsFlag1Nanos = {790_000L, 791_000L, 1_000_000L};
+                final long[] rUsPreIds = {1, 2, 3, 4};
+                final long[] rUsPreNanos = {
+                        parseMicros("1969-12-31T23:59:59.999208Z") * 1_000L,
+                        parseMicros("1969-12-31T23:59:59.999209Z") * 1_000L,
+                        790_000L,
+                        791_000L,
+                };
+                final long[] lNsUnsortedIds = {10, 11, 12, 13, 14, 15, 16, 17};
+                final long[] lNsUnsortedNanos = {
+                        791_008L,
+                        791_005L,
+                        791_009L,
+                        791_001L,
+                        parseNanos("1969-12-31T23:59:59.999209008Z"),
+                        parseNanos("1969-12-31T23:59:59.999209005Z"),
+                        1_000_000L,
+                        790_000L,
+                };
+                final long[] lNsOrdIds = {17, 13, 11, 10, 12, 16};
+                final long[] lNsOrdNanos = {790_000L, 791_001L, 791_005L, 791_008L, 791_009L, 1_000_000L};
+                final long[] rNsIds = {2, 3, 4};
+                final long[] rNsNanos = {100_000L, 100_500L, 102_000L};
+                final long[] lUsUnsortedIds = {1, 2, 3, 4};
+                final long[] lUsUnsortedNanos = {
+                        102_000L,
+                        100_000L,
+                        101_000L,
+                        parseMicros("1969-12-31T23:59:59.999999Z") * 1_000L,
+                };
+
+                // [batchSql, sortedBatchSql, expected] covering sorted and unsorted inputs, ASOF and LT,
+                // NANO x MICRO and MICRO x NANO, tolerance = 1ns/7ns/2us/36500d, and pre-1970 timestamps.
+                final String[][] sqlCases = {
                         {
                                 "SELECT l.id, r.id rid FROM l_ns_ord l LT JOIN (r_us WHERE flag = 1) r TOLERANCE 7n ORDER BY l.id",
-                                "SELECT l.id, r.id rid FROM l_ns_ord l LT JOIN (r_us WHERE flag = 1) r TOLERANCE 7n ORDER BY l.id"
+                                null,
+                                asofRefNanos(lNsOrdIds, lNsOrdNanos, rUsFlag1Ids, rUsFlag1Nanos, true, 7L)
                         },
                         {
                                 "SELECT l.id, r.id rid FROM l_ns_ord l LT JOIN r_us r ON (k) TOLERANCE 7n ORDER BY l.id",
-                                "SELECT l.id, r.id rid FROM l_ns_ord l LT JOIN r_us r ON (k) TOLERANCE 7n ORDER BY l.id"
+                                null,
+                                asofRefNanos(lNsOrdIds, lNsOrdNanos, rUsIds, rUsNanos, true, 7L)
                         },
                         {
                                 "SELECT l.id, r.id rid FROM (l_ns_unsorted TIMESTAMP(ts)) l ASOF JOIN (r_us WHERE flag = 1) r TOLERANCE 7n ORDER BY l.id",
-                                "SELECT l.id, r.id rid FROM ((SELECT * FROM l_ns_unsorted ORDER BY ts) TIMESTAMP(ts)) l ASOF JOIN (r_us WHERE flag = 1) r TOLERANCE 7n ORDER BY l.id"
+                                "SELECT l.id, r.id rid FROM ((SELECT * FROM l_ns_unsorted ORDER BY ts) TIMESTAMP(ts)) l ASOF JOIN (r_us WHERE flag = 1) r TOLERANCE 7n ORDER BY l.id",
+                                asofRefNanos(lNsUnsortedIds, lNsUnsortedNanos, rUsFlag1Ids, rUsFlag1Nanos, false, 7L)
                         },
                         {
                                 "SELECT l.id, r.id rid FROM (l_ns_unsorted TIMESTAMP(ts)) l ASOF JOIN r_us r ON (k) TOLERANCE 7n ORDER BY l.id",
-                                "SELECT l.id, r.id rid FROM ((SELECT * FROM l_ns_unsorted ORDER BY ts) TIMESTAMP(ts)) l ASOF JOIN r_us r ON (k) TOLERANCE 7n ORDER BY l.id"
+                                "SELECT l.id, r.id rid FROM ((SELECT * FROM l_ns_unsorted ORDER BY ts) TIMESTAMP(ts)) l ASOF JOIN r_us r ON (k) TOLERANCE 7n ORDER BY l.id",
+                                asofRefNanos(lNsUnsortedIds, lNsUnsortedNanos, rUsIds, rUsNanos, false, 7L)
                         },
                         {
                                 "SELECT l.id, r.id rid FROM l_ns_ord l ASOF JOIN r_us r ON (k) TOLERANCE 1n ORDER BY l.id",
-                                "SELECT l.id, r.id rid FROM l_ns_ord l ASOF JOIN r_us r ON (k) TOLERANCE 1n ORDER BY l.id"
+                                null,
+                                asofRefNanos(lNsOrdIds, lNsOrdNanos, rUsIds, rUsNanos, false, 1L)
                         },
                         {
                                 "SELECT l.id, r.id rid FROM (l_ns_unsorted TIMESTAMP(ts)) l ASOF JOIN r_us r ON (k) TOLERANCE 36500d ORDER BY l.id",
-                                "SELECT l.id, r.id rid FROM ((SELECT * FROM l_ns_unsorted ORDER BY ts) TIMESTAMP(ts)) l ASOF JOIN r_us r ON (k) TOLERANCE 36500d ORDER BY l.id"
+                                "SELECT l.id, r.id rid FROM ((SELECT * FROM l_ns_unsorted ORDER BY ts) TIMESTAMP(ts)) l ASOF JOIN r_us r ON (k) TOLERANCE 36500d ORDER BY l.id",
+                                asofRefNanos(lNsUnsortedIds, lNsUnsortedNanos, rUsIds, rUsNanos, false, 36_500L * 86_400_000_000_000L)
                         },
                         // Pre-1970 negative timestamps across NANO x MICRO with inverted `after` ties.
                         {
                                 "SELECT l.id, r.id rid FROM (l_ns_unsorted TIMESTAMP(ts)) l ASOF JOIN (r_us_pre1970 TIMESTAMP(ts)) r ON (k) TOLERANCE 7n ORDER BY l.id",
-                                "SELECT l.id, r.id rid FROM ((SELECT * FROM l_ns_unsorted ORDER BY ts) TIMESTAMP(ts)) l ASOF JOIN ((SELECT * FROM r_us_pre1970 ORDER BY ts) TIMESTAMP(ts)) r ON (k) TOLERANCE 7n ORDER BY l.id"
+                                "SELECT l.id, r.id rid FROM ((SELECT * FROM l_ns_unsorted ORDER BY ts) TIMESTAMP(ts)) l ASOF JOIN ((SELECT * FROM r_us_pre1970 ORDER BY ts) TIMESTAMP(ts)) r ON (k) TOLERANCE 7n ORDER BY l.id",
+                                asofRefNanos(lNsUnsortedIds, lNsUnsortedNanos, rUsPreIds, rUsPreNanos, false, 7L)
                         },
                         {
                                 "SELECT l.id, r.id rid FROM (l_ns_unsorted TIMESTAMP(ts)) l LT JOIN (r_us_pre1970 TIMESTAMP(ts)) r ON (k) TOLERANCE 7n ORDER BY l.id",
-                                "SELECT l.id, r.id rid FROM ((SELECT * FROM l_ns_unsorted ORDER BY ts) TIMESTAMP(ts)) l LT JOIN ((SELECT * FROM r_us_pre1970 ORDER BY ts) TIMESTAMP(ts)) r ON (k) TOLERANCE 7n ORDER BY l.id"
+                                "SELECT l.id, r.id rid FROM ((SELECT * FROM l_ns_unsorted ORDER BY ts) TIMESTAMP(ts)) l LT JOIN ((SELECT * FROM r_us_pre1970 ORDER BY ts) TIMESTAMP(ts)) r ON (k) TOLERANCE 7n ORDER BY l.id",
+                                asofRefNanos(lNsUnsortedIds, lNsUnsortedNanos, rUsPreIds, rUsPreNanos, true, 7L)
                         },
                         // MICRO x NANO ASOF & LT with small tolerances.
                         {
                                 "SELECT l.id, r.id rid FROM (l_us_unsorted TIMESTAMP(ts)) l ASOF JOIN r_ns r ON (k) TOLERANCE 2U ORDER BY l.id",
-                                "SELECT l.id, r.id rid FROM ((SELECT * FROM l_us_unsorted ORDER BY ts) TIMESTAMP(ts)) l ASOF JOIN r_ns r ON (k) TOLERANCE 2U ORDER BY l.id"
+                                "SELECT l.id, r.id rid FROM ((SELECT * FROM l_us_unsorted ORDER BY ts) TIMESTAMP(ts)) l ASOF JOIN r_ns r ON (k) TOLERANCE 2U ORDER BY l.id",
+                                asofRefNanos(lUsUnsortedIds, lUsUnsortedNanos, rNsIds, rNsNanos, false, 2_000L)
                         },
                         {
                                 "SELECT l.id, r.id rid FROM (l_us_unsorted TIMESTAMP(ts)) l LT JOIN r_ns r ON (k) TOLERANCE 2U ORDER BY l.id",
-                                "SELECT l.id, r.id rid FROM ((SELECT * FROM l_us_unsorted ORDER BY ts) TIMESTAMP(ts)) l LT JOIN r_ns r ON (k) TOLERANCE 2U ORDER BY l.id"
+                                "SELECT l.id, r.id rid FROM ((SELECT * FROM l_us_unsorted ORDER BY ts) TIMESTAMP(ts)) l LT JOIN r_ns r ON (k) TOLERANCE 2U ORDER BY l.id",
+                                asofRefNanos(lUsUnsortedIds, lUsUnsortedNanos, rNsIds, rNsNanos, true, 2_000L)
                         },
                         {
                                 "SELECT l.id, r.id rid FROM (l_us_unsorted TIMESTAMP(ts)) l ASOF JOIN r_ns r ON (k) TOLERANCE 1n ORDER BY l.id",
-                                "SELECT l.id, r.id rid FROM ((SELECT * FROM l_us_unsorted ORDER BY ts) TIMESTAMP(ts)) l ASOF JOIN r_ns r ON (k) TOLERANCE 1n ORDER BY l.id"
+                                "SELECT l.id, r.id rid FROM ((SELECT * FROM l_us_unsorted ORDER BY ts) TIMESTAMP(ts)) l ASOF JOIN r_ns r ON (k) TOLERANCE 1n ORDER BY l.id",
+                                asofRefNanos(lUsUnsortedIds, lUsUnsortedNanos, rNsIds, rNsNanos, false, 1L)
                         },
                 };
-                for (String[] pair : sqlPairs) {
-                    final String expected = printSql(engine, compiler, context, pair[1], QueryEngine.LEGACY);
-                    final String actual = printSql(engine, compiler, context, pair[0], QueryEngine.BATCH);
-                    TestUtils.assertEquals("workers=" + workers + " " + pair[0], expected, actual);
+                for (String[] sqlCase : sqlCases) {
+                    TestUtils.assertEquals("workers=" + workers + " " + sqlCase[0],
+                            sqlCase[2], printSql(compiler, context, sqlCase[0]));
+                    if (sqlCase[1] != null) {
+                        TestUtils.assertEquals("workers=" + workers + " " + sqlCase[1],
+                                sqlCase[2], printSql(compiler, context, sqlCase[1]));
+                    }
                 }
                 engine.execute("DROP TABLE r_us", context);
                 engine.execute("DROP TABLE r_us_pre1970", context);
@@ -1451,7 +2160,7 @@ public class TimeJoinWave3Test extends AbstractCairoTest {
     }
 
     @Test
-    public void testWindowJoinSymbolAggregateAcrossEmptyAndNonEmptySlicesMatchesLegacy() throws Exception {
+    public void testWindowJoinSymbolAggregateAcrossEmptyAndNonEmptySlices() throws Exception {
         for (int workers : new int[]{1, 4}) {
             final TestWorkerPool pool = new TestWorkerPool("time-win-sym", workers, Metrics.DISABLED, WorkerPoolMode.FIBER_HOST);
             setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 64);
@@ -1488,22 +2197,38 @@ public class TimeJoinWave3Test extends AbstractCairoTest {
                             context
                     );
 
-                    final String[][] sqlPairs = {
+                    final TimeRow[] wlSym = new TimeRow[300];
+                    for (int x = 1; x <= 300; x++) {
+                        final long ts = x % 3 == 0 ? x * 60_000_000L : x * 1_000_000L;
+                        wlSym[x - 1] = new TimeRow(x, x % 4, ts, x, null);
+                    }
+                    Arrays.sort(wlSym, Comparator.comparingLong(r -> r.ts));
+                    final TimeRow[] wrSym = new TimeRow[400];
+                    final List<TimeRow> wrSymF1List = new ArrayList<>();
+                    for (int x = 1; x <= 400; x++) {
+                        final String sym = x % 7 == 0 ? null : "sym_" + (x % 19);
+                        final TimeRow row = new TimeRow(x, x % 4, x * 1_500_000L, x, sym);
+                        wrSym[x - 1] = row;
+                        if (x % 5 == 1) {
+                            wrSymF1List.add(row);
+                        }
+                    }
+                    final TimeRow[] wrSymF1 = wrSymF1List.toArray(new TimeRow[0]);
+
+                    final String[][] sqlCases = {
                             {
                                     "SELECT l.id, first(r.sym) fs, last(r.sym) ls, count_distinct(r.sym) ds "
                                             + "FROM wl_sym_ord l WINDOW JOIN wr_sym r ON (k) "
                                             + "RANGE BETWEEN 2 SECONDS PRECEDING AND 2 SECONDS FOLLOWING INCLUDE PREVAILING",
-                                    "SELECT l.id, first(r.sym) fs, last(r.sym) ls, count_distinct(r.sym) ds "
-                                            + "FROM wl_sym_ord l WINDOW JOIN wr_sym r ON (k) "
-                                            + "RANGE BETWEEN 2 SECONDS PRECEDING AND 2 SECONDS FOLLOWING INCLUDE PREVAILING"
+                                    null,
+                                    windowJoinSymbolRef(wlSym, wrSym, true, -2_000_000L, 2_000_000L, true, true)
                             },
                             {
                                     "SELECT l.id, first(r.sym) fs, last(r.sym) ls, count_distinct(r.sym) ds "
                                             + "FROM wl_sym_ord l WINDOW JOIN wr_sym r ON (k) "
                                             + "RANGE BETWEEN 2 SECONDS PRECEDING AND 2 SECONDS FOLLOWING EXCLUDE PREVAILING",
-                                    "SELECT l.id, first(r.sym) fs, last(r.sym) ls, count_distinct(r.sym) ds "
-                                            + "FROM wl_sym_ord l WINDOW JOIN wr_sym r ON (k) "
-                                            + "RANGE BETWEEN 2 SECONDS PRECEDING AND 2 SECONDS FOLLOWING EXCLUDE PREVAILING"
+                                    null,
+                                    windowJoinSymbolRef(wlSym, wrSym, true, -2_000_000L, 2_000_000L, false, true)
                             },
                             {
                                     "SELECT l.id, first(r.sym) fs, last(r.sym) ls, count_distinct(r.sym) ds "
@@ -1511,21 +2236,24 @@ public class TimeJoinWave3Test extends AbstractCairoTest {
                                             + "RANGE BETWEEN 10 SECONDS PRECEDING AND 10 SECONDS FOLLOWING EXCLUDE PREVAILING",
                                     "SELECT l.id, first(r.sym) fs, last(r.sym) ls, count_distinct(r.sym) ds "
                                             + "FROM wl_sym_ord l WINDOW JOIN wr_sym_f1 r ON (k) "
-                                            + "RANGE BETWEEN 10 SECONDS PRECEDING AND 10 SECONDS FOLLOWING EXCLUDE PREVAILING"
+                                            + "RANGE BETWEEN 10 SECONDS PRECEDING AND 10 SECONDS FOLLOWING EXCLUDE PREVAILING",
+                                    windowJoinSymbolRef(wlSym, wrSymF1, true, -10_000_000L, 10_000_000L, false, true)
                             },
                             {
                                     "SELECT l.id, first(r.sym) fs, last(r.sym) ls "
                                             + "FROM wl_sym_ord l WINDOW JOIN wr_sym r "
                                             + "RANGE BETWEEN 500 MILLISECONDS PRECEDING AND 500 MILLISECONDS FOLLOWING EXCLUDE PREVAILING",
-                                    "SELECT l.id, first(r.sym) fs, last(r.sym) ls "
-                                            + "FROM wl_sym_ord l WINDOW JOIN wr_sym r "
-                                            + "RANGE BETWEEN 500 MILLISECONDS PRECEDING AND 500 MILLISECONDS FOLLOWING EXCLUDE PREVAILING"
+                                    null,
+                                    windowJoinSymbolRef(wlSym, wrSym, false, -500_000L, 500_000L, false, false)
                             },
                     };
-                    for (String[] pair : sqlPairs) {
-                        final String expected = printSql(engine, compiler, context, pair[1], QueryEngine.LEGACY);
-                        final String actual = printSql(engine, compiler, context, pair[0], QueryEngine.BATCH);
-                        TestUtils.assertEquals("workers=" + workers + " " + pair[0], expected, actual);
+                    for (String[] sqlCase : sqlCases) {
+                        TestUtils.assertEquals("workers=" + workers + " " + sqlCase[0],
+                                sqlCase[2], printSql(compiler, context, sqlCase[0]));
+                        if (sqlCase[1] != null) {
+                            TestUtils.assertEquals("workers=" + workers + " " + sqlCase[1],
+                                    sqlCase[2], printSql(compiler, context, sqlCase[1]));
+                        }
                     }
                     engine.execute("DROP TABLE wl_sym_ord", context);
                     engine.execute("DROP TABLE wr_sym", context);
@@ -1557,25 +2285,31 @@ public class TimeJoinWave3Test extends AbstractCairoTest {
     }
 
     private static String printSql(
-            CairoEngine engine,
             SqlCompiler compiler,
             SqlExecutionContext context,
-            String sql,
-            QueryEngine mode
+            String sql
     ) throws SqlException {
-        return printSqlWithEvidence(engine, compiler, context, sql, mode, null);
+        return printSqlWithEvidence(compiler, context, sql, null);
+    }
+
+    private static String printSql(
+            CairoEngine engine,
+            SqlExecutionContext context,
+            String sql
+    ) throws SqlException {
+        try (SqlCompiler compiler = engine.getSqlCompiler()) {
+            return printSql(compiler, context, sql);
+        }
     }
 
     private static String printSqlWithEvidence(
-            CairoEngine engine,
             SqlCompiler compiler,
             SqlExecutionContext context,
             String sql,
-            QueryEngine mode,
             PlanAnalysis evidence
     ) throws SqlException {
         final QueryEngine prev = context.getQueryEngine();
-        context.setQueryEngine(mode);
+        context.setQueryEngine(QueryEngine.BATCH);
         try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
             return printFactory(factory, context, evidence);
         } finally {
@@ -1583,15 +2317,12 @@ public class TimeJoinWave3Test extends AbstractCairoTest {
         }
     }
 
-    private static String printSql(
-            CairoEngine engine,
-            SqlExecutionContext context,
-            String sql,
-            QueryEngine mode
-    ) throws SqlException {
-        try (SqlCompiler compiler = engine.getSqlCompiler()) {
-            return printSql(engine, compiler, context, sql, mode);
-        }
+    @FunctionalInterface
+    private interface SpliceConsumer {
+        void accept(int leftIndex, int rightIndex);
+    }
+
+    private record TimeRow(int id, int key, long ts, long val, String sym) {
     }
 
     private static final class DriverOpenFaultFactory implements RecordFreeFunctionFactory {

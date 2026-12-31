@@ -1145,7 +1145,7 @@ public final class BatchTestHooks {
         /**
          * Told of each aggregate call that the build of a GROUP BY, its grouping sets, a SAMPLE BY, their partial states
          * or a WINDOW JOIN step evaluates through its legacy function, as an aggregation whose calls do not all have
-         * kernels does, see {@link BatchAggregateCompiler#isRouted}.
+         * kernels does, see {@code BatchAggregateCompiler.isRouted}.
          */
         default void onLegacyAggregate() {
         }

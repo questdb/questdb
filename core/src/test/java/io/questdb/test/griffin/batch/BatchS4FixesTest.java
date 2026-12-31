@@ -30,6 +30,7 @@ import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.CursorPrinter;
+import io.questdb.cairo.MicrosTimestampDriver;
 import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
@@ -42,16 +43,15 @@ import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
+import io.questdb.griffin.SqlUtil;
 import io.questdb.griffin.batch.agg.AggTestHooks;
 import io.questdb.griffin.batch.agg.AggregateCall;
 import io.questdb.griffin.batch.BatchTestHooks;
 import io.questdb.griffin.engine.functions.DoubleFunction;
 import io.questdb.mp.WorkerPoolMode;
 import io.questdb.std.IntList;
-import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
-import io.questdb.std.QuietCloseable;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.mp.TestWorkerPool;
@@ -60,6 +60,9 @@ import org.junit.Assert;
 import org.junit.Test;
 
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Map;
+import java.util.TreeMap;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
@@ -103,11 +106,46 @@ public class BatchS4FixesTest extends AbstractCairoTest {
             engine.execute("INSERT INTO ft_ml SELECT ('2024-01-01'::TIMESTAMP + x * 3_600_000_000L)::TIMESTAMP, 'k' || (x % 4), x FROM long_sequence(100)", context);
             engine.execute("INSERT INTO ft_mr SELECT ('2024-01-01'::TIMESTAMP + x * 3_600_000_000L)::TIMESTAMP, 'k' || (x % 4), x * 2.0 FROM long_sequence(100)", context);
 
+            final long baseTs = MicrosTimestampDriver.floor("2024-01-01");
+            final StringSink expAsof = new StringSink();
+            expAsof.put("ts\tk\trv\n");
+            final StringSink expWindow = new StringSink();
+            expWindow.put("ts\tk\tsum\n");
+            for (int x = 1; x <= 100; x++) {
+                final long ts = baseTs + x * 3_600_000_000L;
+                final int key = x % 4;
+                MicrosTimestampDriver.INSTANCE.append(expAsof, ts);
+                expAsof.put("\tk").put(key).put('\t').put(x * 2.0).put('\n');
+
+                double winSum = 0.0;
+                final int lo = x - 2;
+                boolean hasAtLo = false;
+                int prevailingY = -1;
+                for (int y = 1; y <= x; y++) {
+                    if (y % 4 == key) {
+                        if (y < lo) {
+                            prevailingY = y;
+                        } else {
+                            if (y == lo) {
+                                hasAtLo = true;
+                            }
+                            winSum += y * 2.0;
+                        }
+                    }
+                }
+                if (!hasAtLo && prevailingY > 0) {
+                    winSum += prevailingY * 2.0;
+                }
+                MicrosTimestampDriver.INSTANCE.append(expWindow, ts);
+                expWindow.put("\tk").put(key).put('\t').put(winSum).put('\n');
+            }
             final String[] queries = {
                     "SELECT l.ts, l.k, r.rv FROM ft_ml l ASOF JOIN ft_mr r ON (k)",
                     "SELECT l.ts, l.k, sum(r.rv) FROM ft_ml l WINDOW JOIN ft_mr r ON (k) RANGE BETWEEN 2 HOURS PRECEDING AND CURRENT ROW"
             };
-            for (String sql : queries) {
+            final CharSequence[] expectedResults = {expAsof, expWindow};
+            for (int qIdx = 0; qIdx < queries.length; qIdx++) {
+                final String sql = queries[qIdx];
                 context.setQueryEngine(QueryEngine.BATCH);
                 final AtomicInteger count = new AtomicInteger();
                 engine.getBatchTestHooks().setCompileObserver(new BatchTestHooks.CompileObserver() {
@@ -158,8 +196,8 @@ public class BatchS4FixesTest extends AbstractCairoTest {
                         engine.getBatchTestHooks().setCompileObserver(null);
                     }
                 }
-                // After every fault, normal execution succeeds with exact LEGACY parity.
-                assertBatchMatchesLegacy(compiler, context, sql);
+                // After every fault, normal execution succeeds with exact expected results.
+                assertBatch(compiler, context, sql, expectedResults[qIdx]);
             }
         }, configuration, LOG));
     }
@@ -206,6 +244,41 @@ public class BatchS4FixesTest extends AbstractCairoTest {
                     """
             };
 
+            // Independently compute expected totals for each key k0..k4 across ho_t (1..500) JOIN ho_r (1..25).
+            final StringSink expUnion = new StringSink();
+            expUnion.put("k\tc\ttotal\n");
+            final StringSink expJoin = new StringSink();
+            expJoin.put("k\ttotal\tc\n");
+            for (int key = 0; key < 5; key++) {
+                long sumV = 0;
+                long maxV = Long.MIN_VALUE;
+                long cntT = 0;
+                for (long x = 1; x <= 500; x++) {
+                    if (x % 5 == key) {
+                        sumV += x;
+                        maxV = x;
+                        cntT++;
+                    }
+                }
+                long sumW = 0;
+                long maxW = Long.MIN_VALUE;
+                long cntR = 0;
+                for (long y = 1; y <= 25; y++) {
+                    if (y % 5 == key) {
+                        sumW += y * 10L;
+                        maxW = y * 10L;
+                        cntR++;
+                    }
+                }
+                final long joinCount = cntT * cntR;
+                final long joinSum = cntR * sumV + cntT * sumW;
+                final long joinMax = maxV + maxW;
+                expUnion.put('k').put(key).put('\t').put(joinCount).put('\t').put(joinSum).put('\n');
+                expUnion.put('k').put(key).put('\t').put(joinCount).put('\t').put(joinMax).put('\n');
+                expJoin.put('k').put(key).put('\t').put(joinSum).put('\t').put(joinCount).put('\n');
+            }
+            final CharSequence[] expectedResults = {expUnion, expJoin, "k\tc\ttotal\n"};
+
             // Verify EXPLAIN on the first query uses shared HandedOutInput ("handed out to")!
             context.setQueryEngine(QueryEngine.BATCH);
             final StringSink plan = new StringSink();
@@ -219,9 +292,9 @@ public class BatchS4FixesTest extends AbstractCairoTest {
             for (boolean smallShared : new boolean[]{false, true}) {
                 engine.getBatchTestHooks().setSmallDataShared(smallShared);
                 try {
-                    for (String sql : queries) {
-                        assertBatchMatchesLegacySorted(compiler, context, sql);
-                    }
+                    assertBatchSorted(compiler, context, queries[0], expectedResults[0]);
+                    assertBatch(compiler, context, queries[1], expectedResults[1]);
+                    assertBatchSorted(compiler, context, queries[2], expectedResults[2]);
                 } finally {
                     engine.getBatchTestHooks().setSmallDataShared(false);
                 }
@@ -239,7 +312,37 @@ public class BatchS4FixesTest extends AbstractCairoTest {
             execute("CREATE TABLE wj_r (ts TIMESTAMP, k SYMBOL, tag SYMBOL, rv DOUBLE) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
             execute("INSERT INTO wj_l SELECT ('2024-01-01'::TIMESTAMP + x * 60_000_000L)::TIMESTAMP, 'k' || (x % 3), x::INT FROM long_sequence(40)");
             execute("INSERT INTO wj_r SELECT ('2024-01-01'::TIMESTAMP + x * 60_000_000L)::TIMESTAMP, 'k' || (x % 3), 'tag_' || (x % 5), x * 1.0 FROM long_sequence(40)");
-            assertBatchMatchesLegacy("SELECT l.ts, l.k, count(r.tag), sum(r.rv) FROM wj_l l WINDOW JOIN wj_r r ON (k) RANGE BETWEEN 5 MINUTES PRECEDING AND CURRENT ROW");
+            final long baseTs = MicrosTimestampDriver.floor("2024-01-01");
+            final StringSink expWj = new StringSink();
+            expWj.put("ts\tk\tcount\tsum\n");
+            for (int x = 1; x <= 40; x++) {
+                final int key = x % 3;
+                final int lo = x - 5;
+                long cnt = 0;
+                double sum = 0.0;
+                boolean hasAtLo = false;
+                int prevailingY = -1;
+                for (int y = 1; y <= x; y++) {
+                    if (y % 3 == key) {
+                        if (y < lo) {
+                            prevailingY = y;
+                        } else {
+                            if (y == lo) {
+                                hasAtLo = true;
+                            }
+                            cnt++;
+                            sum += y;
+                        }
+                    }
+                }
+                if (!hasAtLo && prevailingY > 0) {
+                    cnt++;
+                    sum += prevailingY;
+                }
+                MicrosTimestampDriver.INSTANCE.append(expWj, baseTs + x * 60_000_000L);
+                expWj.put("\tk").put(key).put('\t').put(cnt).put('\t').put(sum).put('\n');
+            }
+            assertBatch("SELECT l.ts, l.k, count(r.tag), sum(r.rv) FROM wj_l l WINDOW JOIN wj_r r ON (k) RANGE BETWEEN 5 MINUTES PRECEDING AND CURRENT ROW", expWj);
 
             // CoveredIndexRows with ObjList<SymbolTable> & ObjList<ColumnBuffer> (S3-L15) across multiple SYMBOL columns.
             execute("""
@@ -258,7 +361,15 @@ public class BatchS4FixesTest extends AbstractCairoTest {
                            x
                     FROM long_sequence(100)
                     """);
-            assertBatchMatchesLegacy("SELECT ts, sym, s2, v FROM cov_obj WHERE sym IN ('a1', 'a3')");
+            final StringSink expCov = new StringSink();
+            expCov.put("ts\tsym\ts2\tv\n");
+            for (int x = 1; x <= 100; x++) {
+                if (x % 4 == 1 || x % 4 == 3) {
+                    MicrosTimestampDriver.INSTANCE.append(expCov, baseTs + x * 1_000_000L);
+                    expCov.put("\ta").put(x % 4).put("\tb").put(x % 7).put('\t').put(x).put('\n');
+                }
+            }
+            assertBatch("SELECT ts, sym, s2, v FROM cov_obj WHERE sym IN ('a1', 'a3')", expCov);
 
             // BatchFilter scratch release after mid-batch row error (rest.clearViews()), including negative LIMIT:
             // LIMIT -1 enables isResumingAfterErrors so row 2 error allocates rest (from = 2) and returns tail row 3 cleanly;
@@ -298,7 +409,7 @@ public class BatchS4FixesTest extends AbstractCairoTest {
             } finally {
                 sqlExecutionContext.setQueryEngine(previousEngine);
             }
-            assertBatchMatchesLegacy("SELECT id FROM bf_err WHERE id <> 2");
+            assertBatch("SELECT id FROM bf_err WHERE id <> 2", "id\n1\n3\n");
         });
     }
 
@@ -314,12 +425,35 @@ public class BatchS4FixesTest extends AbstractCairoTest {
                     SELECT ('2024-01-01'::TIMESTAMP + x * 1_000_000L)::TIMESTAMP, x, x * 3
                     FROM long_sequence(6_000)
                     """, context);
+            final TreeMap<String, long[]> grouped = new TreeMap<>();
+            final StringSink expOrdered = new StringSink();
+            expOrdered.put("id\ts\n");
+            for (long x = 1; x <= 6_000; x++) {
+                final String sym = "sym_" + (x % 3000);
+                final long[] acc = grouped.computeIfAbsent(sym, ignored -> new long[2]);
+                acc[0] += x * 3L;
+                acc[1]++;
+                expOrdered.put(x).put('\t').put(sym).put('\n');
+            }
+            final StringSink expGrouped = new StringSink();
+            expGrouped.put("s\ttotal\tc\n");
+            for (Map.Entry<String, long[]> e : grouped.entrySet()) {
+                expGrouped.put(e.getKey()).put('\t').put(e.getValue()[0]).put('\t').put(e.getValue()[1]).put('\n');
+            }
             engine.getBatchTestHooks().setSmallDataShared(true);
             try {
-                assertBatchMatchesLegacy(compiler, context,
-                        "SELECT ('sym_' || (id % 3000))::SYMBOL s, sum(v) total, count() c FROM ns_t GROUP BY s ORDER BY s");
-                assertBatchMatchesLegacy(compiler, context,
-                        "SELECT id, ('sym_' || (id % 3000))::SYMBOL s FROM ns_t ORDER BY id");
+                assertBatch(
+                        compiler,
+                        context,
+                        "SELECT ('sym_' || (id % 3000))::SYMBOL s, sum(v) total, count() c FROM ns_t GROUP BY s ORDER BY s",
+                        expGrouped
+                );
+                assertBatch(
+                        compiler,
+                        context,
+                        "SELECT id, ('sym_' || (id % 3000))::SYMBOL s FROM ns_t ORDER BY id",
+                        expOrdered
+                );
             } finally {
                 engine.getBatchTestHooks().setSmallDataShared(false);
             }
@@ -423,8 +557,10 @@ public class BatchS4FixesTest extends AbstractCairoTest {
                             "SELECT l.ts, percentile_cont(r.v, tracked_pct($1)) FROM pct_t l WINDOW JOIN pct_t r ON (k) RANGE BETWEEN 30 SECONDS PRECEDING AND CURRENT ROW"
                     };
 
+                    final long baseTs = MicrosTimestampDriver.floor("2024-01-01");
                     final double[] percentiles = {0.25, 0.5, 0.75};
-                    for (String sql : queries) {
+                    for (int qIdx = 0; qIdx < queries.length; qIdx++) {
+                        final String sql = queries[qIdx];
                         int batchInits = 0;
                         int batchCloses = 0;
                         ctx.setQueryEngine(QueryEngine.BATCH);
@@ -435,12 +571,7 @@ public class BatchS4FixesTest extends AbstractCairoTest {
                                 bindVariableService.clear();
                                 bindVariableService.setDouble(0, p);
 
-                                final StringSink expected = new StringSink();
-                                ctx.setQueryEngine(QueryEngine.LEGACY);
-                                try (RecordCursorFactory legFactory = compiler.compile(sql, ctx).getRecordCursorFactory();
-                                     RecordCursor legCursor = legFactory.getCursor(ctx)) {
-                                    CursorPrinter.println(legCursor, legFactory.getMetadata(), expected);
-                                }
+                                final StringSink expected = computePercentileExpected(qIdx, p, baseTs);
 
                                 initCount.set(0);
                                 closeCount.set(0);
@@ -547,15 +678,50 @@ public class BatchS4FixesTest extends AbstractCairoTest {
 
             // Force TimeBuild path by joining against a non-empty right subquery selecting the LAYOUT_ABSENT t2 column
             // with t2 = NULL / t2 = $1 (NULL) filter so rows arrive with address == 0 in TimeBuild.isTooLate().
-            // Must NEVER SIGSEGV (Unsafe.getLong(0)) and must match LEGACY (either identical rows or identical NULL-ts error).
-            final String[] queries = {
+            // Must NEVER SIGSEGV (Unsafe.getLong(0)) and must raise the exact NULL-timestamp error on ASOF/LT,
+            // while HORIZON and WINDOW JOIN return exact expected results.
+            final String[] nullTsQueries = {
                     "SELECT l.ts, l.k, r.rv FROM tb_l l ASOF JOIN ((SELECT t2, k, rv FROM tb_r WHERE t2 IS NULL) TIMESTAMP(t2)) r ON (k)",
                     "SELECT l.ts, l.k, r.rv FROM tb_l l LT JOIN ((SELECT t2, k, rv FROM tb_r WHERE t2 IS NULL) TIMESTAMP(t2)) r ON (k)",
                     "SELECT l.ts, l.k, r.rv FROM tb_l l ASOF JOIN ((SELECT t2, k, rv FROM tb_r WHERE t2 = $1) TIMESTAMP(t2)) r ON (k)",
-                    "SELECT l.ts, l.k, r.rv FROM tb_l l LT JOIN ((SELECT t2, k, rv FROM tb_r WHERE t2 = $1) TIMESTAMP(t2)) r ON (k)",
-                    "SELECT h.timestamp, count(r.rv) FROM tb_l l HORIZON JOIN (tb_r WHERE t2 IS NULL) r ON (k) RANGE FROM 0s TO 1m STEP 1m AS h ORDER BY h.timestamp",
-                    "SELECT l.ts, l.k, sum(r.rv) FROM tb_l l WINDOW JOIN tb_r r ON (k) RANGE BETWEEN 5 MINUTES PRECEDING AND CURRENT ROW"
+                    "SELECT l.ts, l.k, r.rv FROM tb_l l LT JOIN ((SELECT t2, k, rv FROM tb_r WHERE t2 = $1) TIMESTAMP(t2)) r ON (k)"
             };
+            final String horizonSql = "SELECT h.timestamp, count(r.rv) FROM tb_l l HORIZON JOIN (tb_r WHERE t2 IS NULL) r ON (k) RANGE FROM 0s TO 1m STEP 1m AS h ORDER BY h.timestamp";
+            final String windowSql = "SELECT l.ts, l.k, sum(r.rv) FROM tb_l l WINDOW JOIN tb_r r ON (k) RANGE BETWEEN 5 MINUTES PRECEDING AND CURRENT ROW";
+
+            final long baseTs = MicrosTimestampDriver.floor("2024-01-01");
+            final StringSink expHorizon = new StringSink();
+            expHorizon.put("timestamp\tcount\n");
+            for (int m = 1; m <= 31; m++) {
+                MicrosTimestampDriver.INSTANCE.append(expHorizon, baseTs + m * 60_000_000L);
+                expHorizon.put('\t').put((m == 1 || m == 31) ? 1 : 2).put('\n');
+            }
+            final StringSink expWindow = new StringSink();
+            expWindow.put("ts\tk\tsum\n");
+            for (int x = 1; x <= 30; x++) {
+                final int key = x % 3;
+                final int lo = x - 5;
+                double sum = 0.0;
+                boolean hasAtLo = false;
+                int prevailingY = -1;
+                for (int y = 1; y <= x; y++) {
+                    if (y % 3 == key) {
+                        if (y < lo) {
+                            prevailingY = y;
+                        } else {
+                            if (y == lo) {
+                                hasAtLo = true;
+                            }
+                            sum += y * 10.0;
+                        }
+                    }
+                }
+                if (!hasAtLo && prevailingY > 0) {
+                    sum += prevailingY * 10.0;
+                }
+                MicrosTimestampDriver.INSTANCE.append(expWindow, baseTs + x * 60_000_000L);
+                expWindow.put("\tk").put(key).put('\t').put(sum).put('\n');
+            }
 
             context.getBindVariableService().clear();
             context.getBindVariableService().setTimestamp(0, Numbers.LONG_NULL);
@@ -563,9 +729,11 @@ public class BatchS4FixesTest extends AbstractCairoTest {
                 for (boolean smallShared : new boolean[]{false, true}) {
                     engine.getBatchTestHooks().setSmallDataShared(smallShared);
                     try {
-                        for (String sql : queries) {
-                            assertBatchMatchesLegacyOrSameError(compiler, context, sql);
+                        for (String sql : nullTsQueries) {
+                            assertBatchFailsWith(compiler, context, sql, "designated timestamp column cannot be NULL");
                         }
+                        assertBatch(compiler, context, horizonSql, expHorizon);
+                        assertBatch(compiler, context, windowSql, expWindow);
                     } finally {
                         engine.getBatchTestHooks().setSmallDataShared(false);
                     }
@@ -576,53 +744,15 @@ public class BatchS4FixesTest extends AbstractCairoTest {
         }, configuration, LOG));
     }
 
-    private void assertBatchMatchesLegacy(String sql) throws Exception {
+    private void assertBatch(String sql, CharSequence expected) throws Exception {
         try (SqlCompiler compiler = engine.getSqlCompiler()) {
-            assertBatchMatchesLegacy(compiler, sqlExecutionContext, sql);
+            assertBatch(compiler, sqlExecutionContext, sql, expected);
         }
     }
 
-    private static void assertBatchMatchesLegacyOrSameError(SqlCompiler compiler, SqlExecutionContext context, String sql) throws Exception {
-        final StringSink legacy = new StringSink();
-        final StringSink batch = new StringSink();
-        String legacyError = null;
-        String batchError = null;
-        final QueryEngine previousEngine = context.getQueryEngine();
-        context.setQueryEngine(QueryEngine.LEGACY);
-        try (RecordCursorFactory f = compiler.compile(sql, context).getRecordCursorFactory();
-             RecordCursor c = f.getCursor(context)) {
-            CursorPrinter.println(c, f.getMetadata(), legacy);
-        } catch (CairoException e) {
-            legacyError = e.getFlyweightMessage().toString();
-        }
-        context.setQueryEngine(QueryEngine.BATCH);
-        try (RecordCursorFactory f = compiler.compile(sql, context).getRecordCursorFactory();
-             RecordCursor c = f.getCursor(context)) {
-            CursorPrinter.println(c, f.getMetadata(), batch);
-        } catch (CairoException e) {
-            batchError = e.getFlyweightMessage().toString();
-        } finally {
-            context.setQueryEngine(previousEngine);
-        }
-        if (legacyError != null || batchError != null) {
-            Assert.assertNotNull("LEGACY threw [" + legacyError + "] but BATCH returned rows for: " + sql, batchError);
-            Assert.assertNotNull("BATCH threw [" + batchError + "] but LEGACY returned rows for: " + sql, legacyError);
-            Assert.assertTrue("error mismatch: legacy=" + legacyError + ", batch=" + batchError,
-                    batchError.contains("NULL") || batchError.equals(legacyError));
-        } else {
-            TestUtils.assertEquals(sql, legacy, batch);
-        }
-    }
-
-    private static void assertBatchMatchesLegacySorted(SqlCompiler compiler, SqlExecutionContext context, String sql) throws Exception {
-        final StringSink legacy = new StringSink();
+    private static void assertBatch(SqlCompiler compiler, SqlExecutionContext context, String sql, CharSequence expected) throws Exception {
         final StringSink batch = new StringSink();
         final QueryEngine previousEngine = context.getQueryEngine();
-        context.setQueryEngine(QueryEngine.LEGACY);
-        try (RecordCursorFactory f = compiler.compile(sql, context).getRecordCursorFactory();
-             RecordCursor c = f.getCursor(context)) {
-            CursorPrinter.println(c, f.getMetadata(), legacy);
-        }
         context.setQueryEngine(QueryEngine.BATCH);
         try (RecordCursorFactory f = compiler.compile(sql, context).getRecordCursorFactory();
              RecordCursor c = f.getCursor(context)) {
@@ -630,29 +760,119 @@ public class BatchS4FixesTest extends AbstractCairoTest {
         } finally {
             context.setQueryEngine(previousEngine);
         }
-        final String[] legacyLines = legacy.toString().split("\n");
+        TestUtils.assertEquals(sql, expected, batch);
+    }
+
+    private static void assertBatchFailsWith(SqlCompiler compiler, SqlExecutionContext context, String sql, String expectedError) throws Exception {
+        final QueryEngine previousEngine = context.getQueryEngine();
+        context.setQueryEngine(QueryEngine.BATCH);
+        try (RecordCursorFactory f = compiler.compile(sql, context).getRecordCursorFactory();
+             RecordCursor c = f.getCursor(context)) {
+            while (c.hasNext()) {
+                // drain
+            }
+            Assert.fail("expected CairoException [" + expectedError + "] for: " + sql);
+        } catch (CairoException e) {
+            TestUtils.assertContains(sql, e.getFlyweightMessage(), expectedError);
+        } finally {
+            context.setQueryEngine(previousEngine);
+        }
+    }
+
+    private static void assertBatchSorted(SqlCompiler compiler, SqlExecutionContext context, String sql, CharSequence expected) throws Exception {
+        final StringSink batch = new StringSink();
+        final QueryEngine previousEngine = context.getQueryEngine();
+        context.setQueryEngine(QueryEngine.BATCH);
+        try (RecordCursorFactory f = compiler.compile(sql, context).getRecordCursorFactory();
+             RecordCursor c = f.getCursor(context)) {
+            CursorPrinter.println(c, f.getMetadata(), batch);
+        } finally {
+            context.setQueryEngine(previousEngine);
+        }
+        final String[] expectedLines = expected.toString().split("\n");
         final String[] batchLines = batch.toString().split("\n");
-        java.util.Arrays.sort(legacyLines, 1, legacyLines.length);
-        java.util.Arrays.sort(batchLines, 1, batchLines.length);
-        Assert.assertArrayEquals(sql, legacyLines, batchLines);
+        Arrays.sort(expectedLines, 1, expectedLines.length);
+        Arrays.sort(batchLines, 1, batchLines.length);
+        Assert.assertArrayEquals(sql, expectedLines, batchLines);
     }
 
-    private static void assertBatchMatchesLegacy(SqlCompiler compiler, SqlExecutionContext context, String sql) throws Exception {
-        final StringSink legacy = new StringSink();
-        final StringSink batch = new StringSink();
-        final QueryEngine previousEngine = context.getQueryEngine();
-        context.setQueryEngine(QueryEngine.LEGACY);
-        try (RecordCursorFactory f = compiler.compile(sql, context).getRecordCursorFactory();
-             RecordCursor c = f.getCursor(context)) {
-            CursorPrinter.println(c, f.getMetadata(), legacy);
+    private static StringSink computePercentileExpected(int queryIdx, double p, long baseTs) {
+        final StringSink sink = new StringSink();
+        switch (queryIdx) {
+            case 0 -> {
+                final double[] vals = new double[100];
+                for (int i = 0; i < 100; i++) {
+                    vals[i] = i + 1;
+                }
+                sink.put("percentile_cont\tpercentile_disc\n")
+                        .put(percentileCont(vals, 100, p)).put('\t')
+                        .put(percentileDisc(vals, 100, p)).put('\n');
+            }
+            case 1 -> {
+                sink.put("k\tpercentile_cont\tpercentile_disc\n");
+                for (int key = 0; key < 3; key++) {
+                    final double[] vals = new double[40];
+                    int n = 0;
+                    for (int x = 1; x <= 100; x++) {
+                        if (x % 3 == key) {
+                            vals[n++] = x;
+                        }
+                    }
+                    sink.put('k').put(key).put('\t')
+                            .put(percentileCont(vals, n, p)).put('\t')
+                            .put(percentileDisc(vals, n, p)).put('\n');
+                }
+            }
+            case 2 -> {
+                // SAMPLE BY 5m (300s) calendar buckets over x = 1..100 at ts = baseTs + x * 10s.
+                sink.put("ts\tpercentile_cont\tpercentile_disc\n");
+                final long bucketUs = 300_000_000L;
+                final double[] vals = new double[40];
+                for (int b = 0; b < 4; b++) {
+                    final long lo = baseTs + b * bucketUs;
+                    final long hi = lo + bucketUs;
+                    int n = 0;
+                    for (int x = 1; x <= 100; x++) {
+                        final long ts = baseTs + x * 10_000_000L;
+                        if (ts >= lo && ts < hi) {
+                            vals[n++] = x;
+                        }
+                    }
+                    MicrosTimestampDriver.INSTANCE.append(sink, lo);
+                    sink.put('\t').put(percentileCont(vals, n, p)).put('\t')
+                            .put(percentileDisc(vals, n, p)).put('\n');
+                }
+            }
+            case 3 -> {
+                sink.put("ts\tpercentile_cont\n");
+                final double[] vals = new double[4];
+                for (int x = 1; x <= 100; x++) {
+                    int n = 0;
+                    for (int y = Math.max(1, x - 3); y <= x; y++) {
+                        if (y % 3 == x % 3) {
+                            vals[n++] = y;
+                        }
+                    }
+                    MicrosTimestampDriver.INSTANCE.append(sink, baseTs + x * 10_000_000L);
+                    sink.put('\t').put(percentileCont(vals, n, p)).put('\n');
+                }
+            }
+            default -> throw new AssertionError(queryIdx);
         }
-        context.setQueryEngine(QueryEngine.BATCH);
-        try (RecordCursorFactory f = compiler.compile(sql, context).getRecordCursorFactory();
-             RecordCursor c = f.getCursor(context)) {
-            CursorPrinter.println(c, f.getMetadata(), batch);
-        } finally {
-            context.setQueryEngine(previousEngine);
+        return sink;
+    }
+
+    private static double percentileCont(double[] sorted, int size, double p) {
+        final double pos = p * (size - 1);
+        final int lo = (int) Math.floor(pos);
+        final int hi = (int) Math.ceil(pos);
+        if (lo == hi) {
+            return sorted[lo];
         }
-        TestUtils.assertEquals(sql, legacy, batch);
+        return SqlUtil.interpolatePercentile(sorted[lo], sorted[hi], pos - lo);
+    }
+
+    private static double percentileDisc(double[] sorted, int size, double p) {
+        return sorted[(int) SqlUtil.getPercentileDiscIndex(p, size)];
     }
 }

@@ -30,6 +30,7 @@ import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.CursorPrinter;
+import io.questdb.cairo.MicrosTimestampDriver;
 import io.questdb.cairo.sql.AtomicBooleanCircuitBreaker;
 import io.questdb.cairo.sql.BindVariableService;
 import io.questdb.cairo.sql.RecordCursor;
@@ -61,6 +62,7 @@ import io.questdb.mp.continuation.FiberRuntime;
 import io.questdb.mp.continuation.LaunchResult;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
+import io.questdb.std.datetime.microtime.MicrosFormatUtils;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.mp.TestWorkerPool;
@@ -69,6 +71,9 @@ import org.jetbrains.annotations.Nullable;
 import org.junit.Assert;
 import org.junit.Test;
 
+import java.util.Arrays;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -104,15 +109,49 @@ public class BatchS2PipelineSlimmingTest extends AbstractCairoTest {
                         FROM long_sequence(3_000)
                     ) TIMESTAMP(ts) PARTITION BY DAY""");
 
-            final String[] queries = {
-                    "SELECT k, count(), sum(v), max(id) FROM ls GROUP BY k ORDER BY k",
-                    "SELECT count(), sum(v), min(id), max(id) FROM ls WHERE id > 100",
-                    "SELECT DISTINCT k, sym FROM ls ORDER BY k, sym",
-                    "SELECT /*+ leading(ls ls_dim) */ ls.k, sum(ls.v + ls_dim.w) FROM ls JOIN ls_dim ON ls.k = ls_dim.k GROUP BY ls.k ORDER BY ls.k",
+            final long[] lsCnt = new long[37];
+            final double[] lsSumV = new double[37];
+            final long[] lsMaxId = new long[37];
+            for (int x = 1; x <= 8_000; x++) {
+                final int k = x % 37;
+                lsCnt[k]++;
+                lsSumV[k] += x * 1.5;
+                lsMaxId[k] = x;
+            }
+            final long[] dimCnt = new long[37];
+            final long[] dimSumW = new long[37];
+            for (int x = 1; x <= 3_000; x++) {
+                final int k = x % 37;
+                dimCnt[k]++;
+                dimSumW[k] += x;
+            }
+            final StringSink expLsGroup = new StringSink();
+            expLsGroup.put("k\tcount\tsum\tmax\n");
+            final StringSink expLsJoin = new StringSink();
+            expLsJoin.put("k\tsum\n");
+            for (int k = 0; k < 37; k++) {
+                expLsGroup.put(k).put('\t').put(lsCnt[k]).put('\t').put(lsSumV[k]).put('\t').put(lsMaxId[k]).put('\n');
+                expLsJoin.put(k).put('\t').put(dimCnt[k] * lsSumV[k] + lsCnt[k] * (double) dimSumW[k]).put('\n');
+            }
+            final String[] sortedSyms11 = {"s0", "s1", "s10", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9"};
+            final StringSink expLsDistinct = new StringSink();
+            expLsDistinct.put("k\tsym\n");
+            for (int k = 0; k < 37; k++) {
+                for (String sym : sortedSyms11) {
+                    expLsDistinct.put(k).put('\t').put(sym).put('\n');
+                }
+            }
+
+            final String[][] queries = {
+                    {"SELECT k, count(), sum(v), max(id) FROM ls GROUP BY k ORDER BY k", expLsGroup.toString()},
+                    {"SELECT count(), sum(v), min(id), max(id) FROM ls WHERE id > 100", "count\tsum\tmin\tmax\n7900\t4.7998425E7\t101\t8000\n"},
+                    {"SELECT DISTINCT k, sym FROM ls ORDER BY k, sym", expLsDistinct.toString()},
+                    {"SELECT /*+ leading(ls ls_dim) */ ls.k, sum(ls.v + ls_dim.w) FROM ls JOIN ls_dim ON ls.k = ls_dim.k GROUP BY ls.k ORDER BY ls.k", expLsJoin.toString()},
             };
 
-            for (String sql : queries) {
-                final String expected = rows(QueryEngine.LEGACY, sql);
+            for (String[] tc : queries) {
+                final String sql = tc[0];
+                final String expected = tc[1];
                 final QueryEngine previous = sqlExecutionContext.getQueryEngine();
                 sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
                 try (RecordCursorFactory factory = select(sql)) {
@@ -145,14 +184,32 @@ public class BatchS2PipelineSlimmingTest extends AbstractCairoTest {
             final TestWorkerPool pool = new TestWorkerPool("s2-local", 2, Metrics.DISABLED, WorkerPoolMode.FIBER_HOST);
             TestUtils.execute(pool, (db, compiler, ctx) -> {
                 db.execute("CREATE TABLE ls2 AS (SELECT x id, (x % 29)::INT k, x::DOUBLE v, timestamp_sequence('2024-01-01', 1_000_000) ts FROM long_sequence(25_000)) TIMESTAMP(ts) PARTITION BY DAY", ctx);
-                final String[] multiToSingleQueries = {
-                        "SELECT k, count(), sum(v) FROM ls2 GROUP BY k ORDER BY k",
-                        "SELECT id, k, v FROM ls2 ORDER BY v DESC",
+                final long[] ls2Cnt = new long[29];
+                final double[] ls2SumV = new double[29];
+                for (int x = 1; x <= 25_000; x++) {
+                    final int k = x % 29;
+                    ls2Cnt[k]++;
+                    ls2SumV[k] += x;
+                }
+                final StringSink expLs2Group = new StringSink();
+                expLs2Group.put("k\tcount\tsum\n");
+                for (int k = 0; k < 29; k++) {
+                    expLs2Group.put(k).put('\t').put(ls2Cnt[k]).put('\t').put(ls2SumV[k]).put('\n');
+                }
+                final StringSink expLs2Order = new StringSink();
+                expLs2Order.put("id\tk\tv\n");
+                for (int x = 25_000; x >= 1; x--) {
+                    expLs2Order.put((long) x).put('\t').put(x % 29).put('\t').put((double) x).put('\n');
+                }
+                final String[][] multiToSingleQueries = {
+                        {"SELECT k, count(), sum(v) FROM ls2 GROUP BY k ORDER BY k", expLs2Group.toString()},
+                        {"SELECT id, k, v FROM ls2 ORDER BY v DESC", expLs2Order.toString()},
                 };
                 setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 8L << 20);
                 try {
-                    for (String sql : multiToSingleQueries) {
-                        final String expected = rows(compiler, ctx, QueryEngine.LEGACY, sql);
+                    for (String[] tc : multiToSingleQueries) {
+                        final String sql = tc[0];
+                        final String expected = tc[1];
                         ctx.setQueryEngine(QueryEngine.BATCH);
                         try (RecordCursorFactory factory = compiler.compile(sql, ctx).getRecordCursorFactory();
                              SqlExecutionContextImpl oneThread = new SqlExecutionContextImpl(db, 0).with(ctx.getSecurityContext())) {
@@ -191,7 +248,6 @@ public class BatchS2PipelineSlimmingTest extends AbstractCairoTest {
         setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MIN_ROWS, 1_000);
         final TestWorkerPool pool = new TestWorkerPool("s2-wbl", 4, Metrics.DISABLED, WorkerPoolMode.FIBER_HOST);
         assertMemoryLeak(() -> TestUtils.execute(pool, (db, compiler, ctx) -> {
-            ctx.setQueryEngine(QueryEngine.LEGACY);
             db.execute("""
                     CREATE TABLE wbl AS (
                         SELECT x id, rpad(x::VARCHAR, 64, '.') v,
@@ -202,7 +258,17 @@ public class BatchS2PipelineSlimmingTest extends AbstractCairoTest {
 
             final String multiSql = "SELECT id, v FROM wbl WHERE id > 10";
             final String limitSql = "SELECT id, v FROM wbl LIMIT 1_500";
-            final String expectedLimit = rows(compiler, ctx, QueryEngine.LEGACY, limitSql);
+            final StringSink expectedLimitSink = new StringSink();
+            expectedLimitSink.put("id\tv\n");
+            for (int x = 1; x <= 1_500; x++) {
+                final String s = Integer.toString(x);
+                expectedLimitSink.put(s).put('\t').put(s);
+                for (int p = s.length(); p < 64; p++) {
+                    expectedLimitSink.put('.');
+                }
+                expectedLimitSink.put('\n');
+            }
+            final String expectedLimit = expectedLimitSink.toString();
 
             setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 16L << 20);
             try {
@@ -271,7 +337,6 @@ public class BatchS2PipelineSlimmingTest extends AbstractCairoTest {
         final TestWorkerPool pool = new TestWorkerPool("s2-limit", 4, Metrics.DISABLED, WorkerPoolMode.FIBER_HOST);
         assertMemoryLeak(() -> TestUtils.execute(pool, (db, compiler, ctx) -> {
             final FiberRuntime runtime = pool.getFiberRuntime();
-            ctx.setQueryEngine(QueryEngine.LEGACY);
             db.execute("""
                     CREATE TABLE lim_t AS (
                         SELECT x id, ('s' || (x % 13))::SYMBOL sym, x::DOUBLE v,
@@ -279,17 +344,18 @@ public class BatchS2PipelineSlimmingTest extends AbstractCairoTest {
                         FROM long_sequence(80_000)
                     ) TIMESTAMP(ts) PARTITION BY DAY""", ctx);
 
-            final String[] staticSmallQueries = {
-                    "SELECT id, sym, v FROM lim_t LIMIT 5",
-                    "SELECT id, sym, v FROM lim_t LIMIT 2_048",
-                    "SELECT id, sym, v FROM lim_t LIMIT 40_000, 40_015",
-                    "SELECT id, sym, v FROM lim_t LIMIT -5",
-                    "SELECT id, sym, v FROM lim_t LIMIT -2_048",
-                    "SELECT id, sym, v FROM lim_t LIMIT 0",
+            final Object[][] staticSmallQueries = {
+                    {"SELECT id, sym, v FROM lim_t LIMIT 5", 1L, 5L},
+                    {"SELECT id, sym, v FROM lim_t LIMIT 2_048", 1L, 2_048L},
+                    {"SELECT id, sym, v FROM lim_t LIMIT 40_000, 40_015", 40_001L, 40_015L},
+                    {"SELECT id, sym, v FROM lim_t LIMIT -5", 79_996L, 80_000L},
+                    {"SELECT id, sym, v FROM lim_t LIMIT -2_048", 77_953L, 80_000L},
+                    {"SELECT id, sym, v FROM lim_t LIMIT 0", 1L, 0L},
             };
-            for (String sql : staticSmallQueries) {
-                final String expected = rows(compiler, ctx, QueryEngine.LEGACY, sql);
-                ctx.setQueryEngine(QueryEngine.BATCH);
+            ctx.setQueryEngine(QueryEngine.BATCH);
+            for (Object[] tc : staticSmallQueries) {
+                final String sql = (String) tc[0];
+                final String expected = expectedIdSymVRange((Long) tc[1], (Long) tc[2], 13);
                 try (RecordCursorFactory factory = compiler.compile(sql, ctx).getRecordCursorFactory()) {
                     final BatchRecordCursorFactory batchFactory = (BatchRecordCursorFactory) factory.getBaseFactory();
                     final long launchesBefore = runtime.getLaunchCount(LaunchResult.LAUNCHED);
@@ -309,12 +375,13 @@ public class BatchS2PipelineSlimmingTest extends AbstractCairoTest {
             }
 
             // Boundary: LIMIT 2_049 (> BATCH_ROW_COUNT) and filtered LIMIT 5 stay multi-driver.
-            for (String parallelSql : new String[]{
-                    "SELECT id, sym, v FROM lim_t LIMIT 2_049",
-                    "SELECT id, sym, v FROM lim_t WHERE id > 10 LIMIT 5",
-            }) {
-                final String expected = rows(compiler, ctx, QueryEngine.LEGACY, parallelSql);
-                ctx.setQueryEngine(QueryEngine.BATCH);
+            final Object[][] parallelCases = {
+                    {"SELECT id, sym, v FROM lim_t LIMIT 2_049", 1L, 2_049L},
+                    {"SELECT id, sym, v FROM lim_t WHERE id > 10 LIMIT 5", 11L, 15L},
+            };
+            for (Object[] tc : parallelCases) {
+                final String parallelSql = (String) tc[0];
+                final String expected = expectedIdSymVRange((Long) tc[1], (Long) tc[2], 13);
                 try (RecordCursorFactory factory = compiler.compile(parallelSql, ctx).getRecordCursorFactory()) {
                     final BatchRecordCursorFactory batchFactory = (BatchRecordCursorFactory) factory.getBaseFactory();
                     final StringSink actual = new StringSink();
@@ -331,13 +398,15 @@ public class BatchS2PipelineSlimmingTest extends AbstractCairoTest {
             // Same compiled factory reused across small, large, zero, negative, and boundary bind limits.
             final String bindSql = "SELECT id, sym, v FROM lim_t LIMIT $1";
             final BindVariableService binds = ctx.getBindVariableService();
-            ctx.setQueryEngine(QueryEngine.BATCH);
             try (RecordCursorFactory factory = compiler.compile(bindSql, ctx).getRecordCursorFactory()) {
                 for (long limit : new long[]{5, 10_000, 0, -5, 2_048, 2_049, 12, -2_048, -3_000}) {
                     binds.clear();
                     binds.setLong(0, limit);
-                    final String expected = rows(compiler, ctx, QueryEngine.LEGACY, "SELECT id, sym, v FROM lim_t LIMIT " + limit);
-                    ctx.setQueryEngine(QueryEngine.BATCH);
+                    final String expected = limit == 0
+                            ? expectedIdSymVRange(1, 0, 13)
+                            : limit > 0
+                            ? expectedIdSymVRange(1, limit, 13)
+                            : expectedIdSymVRange(80_000 + limit + 1, 80_000, 13);
                     final long launchesBefore = runtime.getLaunchCount(LaunchResult.LAUNCHED);
                     final String actual = rows(factory, ctx);
                     TestUtils.assertEquals("bind limit=" + limit, expected, actual);
@@ -351,9 +420,8 @@ public class BatchS2PipelineSlimmingTest extends AbstractCairoTest {
             // Static small LIMIT under a memory limit works cleanly too.
             setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 8L << 20);
             try {
-                final String expected = rows(compiler, ctx, QueryEngine.LEGACY, "SELECT id, sym, v FROM lim_t LIMIT 100");
-                ctx.setQueryEngine(QueryEngine.BATCH);
-                TestUtils.assertEquals("memory-limited small LIMIT", expected, rows(compiler, ctx, QueryEngine.BATCH, "SELECT id, sym, v FROM lim_t LIMIT 100"));
+                final String expected = expectedIdSymVRange(1, 100, 13);
+                TestUtils.assertEquals("memory-limited small LIMIT", expected, rowsBatch(compiler, ctx, "SELECT id, sym, v FROM lim_t LIMIT 100"));
             } finally {
                 setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
             }
@@ -385,7 +453,7 @@ public class BatchS2PipelineSlimmingTest extends AbstractCairoTest {
 
             // 1) Pure native multi-frame 1T scan: storages never opened, direct symbol table read works.
             final String natSql = "SELECT id, sym, v FROM nat WHERE id > 5";
-            final String expectedNat = rows(QueryEngine.LEGACY, natSql);
+            final String expectedNat = expectedIdSymVRange(6, 6_000, 17);
             final QueryEngine previous = sqlExecutionContext.getQueryEngine();
             sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
             try (RecordCursorFactory factory = select(natSql)) {
@@ -416,14 +484,62 @@ public class BatchS2PipelineSlimmingTest extends AbstractCairoTest {
             }
 
             // 2) Indexed lookup & LATEST ON over native table (lazily opens storages for index/latest selections).
-            for (String idxSql : new String[]{
-                    "SELECT id, sym, v FROM nat WHERE sym = 's3' ORDER BY id",
-                    "SELECT id, sym, v FROM nat LATEST ON ts PARTITION BY sym ORDER BY sym",
-                    // 3) Multi-phase FULL JOIN exercising lock-free MorselScheduler.openPhasesAlone / skipToAlone / stopAlone.
-                    "SELECT nat.id, nat.sym, rhs.rsym, rhs.rv FROM nat FULL JOIN rhs ON nat.id = rhs.id ORDER BY nat.id, rhs.rv",
-                    "SELECT nat.id, rhs.rv FROM nat FULL JOIN rhs ON nat.id = rhs.id LIMIT 20",
-            }) {
-                TestUtils.assertEquals(idxSql, rows(QueryEngine.LEGACY, idxSql), rows(QueryEngine.BATCH, idxSql));
+            final StringSink expectedS3 = new StringSink();
+            expectedS3.put("id\tsym\tv\n");
+            for (int x = 3; x <= 6_000; x += 17) {
+                expectedS3.put((long) x).put("\ts3\t").put((double) x).put('\n');
+            }
+            TestUtils.assertEquals(expectedS3.toString(), rowsBatch("SELECT id, sym, v FROM nat WHERE sym = 's3' ORDER BY id"));
+
+            final String[] syms17 = new String[17];
+            for (int r = 0; r < 17; r++) {
+                syms17[r] = "s" + r;
+            }
+            Arrays.sort(syms17);
+            final StringSink expectedLatest = new StringSink();
+            expectedLatest.put("id\tsym\tv\n");
+            for (String s : syms17) {
+                final int r = Integer.parseInt(s.substring(1));
+                int last = 6_000;
+                while (last % 17 != r) {
+                    last--;
+                }
+                expectedLatest.put((long) last).put('\t').put(s).put('\t').put((double) last).put('\n');
+            }
+            TestUtils.assertEquals(expectedLatest.toString(), rowsBatch("SELECT id, sym, v FROM nat LATEST ON ts PARTITION BY sym ORDER BY sym"));
+
+            // 3) Multi-phase FULL JOIN exercising lock-free MorselScheduler.openPhasesAlone / skipToAlone / stopAlone.
+            final StringSink expectedFullJoin = new StringSink();
+            expectedFullJoin.put("id\tsym\trsym\trv\n");
+            final HashMap<String, String> fullJoinOracle = new HashMap<>();
+            for (int rx = 3_001; rx <= 3_500; rx++) {
+                final double rv = rx * 10.0;
+                expectedFullJoin.put("null\t\tr").put(rx % 7).put('\t').put(rv).put('\n');
+                fullJoinOracle.put("null\t" + rv, "1");
+            }
+            for (int x = 1; x <= 6_000; x++) {
+                if (x % 2 == 0) {
+                    final int rx = x / 2;
+                    final double rv = rx * 10.0;
+                    expectedFullJoin.put((long) x).put("\ts").put(x % 17).put("\tr").put(rx % 7).put('\t').put(rv).put('\n');
+                    fullJoinOracle.put(x + "\t" + rv, "1");
+                } else {
+                    expectedFullJoin.put((long) x).put("\ts").put(x % 17).put("\t\tnull\n");
+                    fullJoinOracle.put(x + "\tnull", "1");
+                }
+            }
+            TestUtils.assertEquals(
+                    expectedFullJoin.toString(),
+                    rowsBatch("SELECT nat.id, nat.sym, rhs.rsym, rhs.rv FROM nat FULL JOIN rhs ON nat.id = rhs.id ORDER BY nat.id, rhs.rv")
+            );
+            final String limit20Full = rowsBatch("SELECT nat.id, rhs.rv FROM nat FULL JOIN rhs ON nat.id = rhs.id LIMIT 20");
+            final String[] limit20Lines = limit20Full.split("\n");
+            Assert.assertEquals("header + 20 rows", 21, limit20Lines.length);
+            TestUtils.assertEquals("id\trv", limit20Lines[0]);
+            final HashSet<String> seenLimit20 = new HashSet<>();
+            for (int i = 1; i < limit20Lines.length; i++) {
+                Assert.assertTrue("duplicate FULL JOIN LIMIT 20 row: " + limit20Lines[i], seenLimit20.add(limit20Lines[i]));
+                Assert.assertTrue("unexpected FULL JOIN LIMIT 20 row: " + limit20Lines[i], fullJoinOracle.containsKey(limit20Lines[i]));
             }
 
             // 4) Mixed native-then-Parquet scan: convert a later partition ('2024-01-05') so native partitions
@@ -432,7 +548,6 @@ public class BatchS2PipelineSlimmingTest extends AbstractCairoTest {
             execute("ALTER TABLE nat CONVERT PARTITION TO PARQUET LIST '2024-01-05'");
             execute("ALTER TABLE rhs CONVERT PARTITION TO PARQUET WHERE ts >= 0");
             final String mixedSql = "SELECT id, sym, v FROM nat WHERE id > 5";
-            final String expectedMixed = rows(QueryEngine.LEGACY, mixedSql);
             sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
             try (RecordCursorFactory factory = select(mixedSql)) {
                 final BatchRecordCursorFactory batchFactory = (BatchRecordCursorFactory) factory.getBaseFactory();
@@ -459,13 +574,22 @@ public class BatchS2PipelineSlimmingTest extends AbstractCairoTest {
                     }
                     Assert.assertTrue("Parquet partition 2024-01-05 must lazily open FrameStorages", BatchTestHooks.isStoragesOpen(driver0));
                 }
-                TestUtils.assertEquals(mixedSql, expectedMixed, actual);
+                TestUtils.assertEquals(mixedSql, expectedNat, actual);
             } finally {
                 sqlExecutionContext.setQueryEngine(previous);
             }
 
+            final long baseTs = MicrosFormatUtils.parseTimestamp("2024-01-01T00:00:00.000000Z");
+            final StringSink expectedAsof = new StringSink();
+            expectedAsof.put("id\tsym\trv\tts\n");
+            for (int x = 1; x <= 6_000; x++) {
+                final int rx = Math.min(x, 3_500);
+                expectedAsof.put((long) x).put("\ts").put(x % 17).put('\t').put(rx * 10.0).put('\t');
+                MicrosTimestampDriver.INSTANCE.append(expectedAsof, baseTs + (x - 1L) * 100_000_000L);
+                expectedAsof.put('\n');
+            }
             final String asofSql = "SELECT nat.id, nat.sym, rhs.rv, nat.ts FROM nat ASOF JOIN rhs";
-            TestUtils.assertEquals(asofSql, rows(QueryEngine.LEGACY, asofSql), rows(QueryEngine.BATCH, asofSql));
+            TestUtils.assertEquals(asofSql, expectedAsof.toString(), rowsBatch(asofSql));
         });
     }
 
@@ -478,7 +602,6 @@ public class BatchS2PipelineSlimmingTest extends AbstractCairoTest {
         setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_COMPRESSION_CODEC, "lz4_raw");
         final TestWorkerPool pool = new TestWorkerPool("s2-evict", 4, Metrics.DISABLED, WorkerPoolMode.FIBER_HOST);
         assertMemoryLeak(() -> TestUtils.execute(pool, (db, compiler, ctx) -> {
-            ctx.setQueryEngine(QueryEngine.LEGACY);
             db.execute("""
                     CREATE TABLE pq_a AS (
                         SELECT x id, (x % 200)::INT k, rpad('a' || x, 160, '.')::VARCHAR v,
@@ -507,15 +630,37 @@ public class BatchS2PipelineSlimmingTest extends AbstractCairoTest {
                     "SELECT pq_a.id, pq_a.v FROM pq_a UNION ALL SELECT pq_b.id, pq_b.v FROM pq_b LIMIT 150",
             };
 
-            final String[] expected = new String[queries.length];
-            for (int i = 0; i < queries.length; i++) {
-                expected[i] = rows(compiler, ctx, QueryEngine.LEGACY, queries[i]);
+            final StringSink exp0 = new StringSink();
+            exp0.put("id\tk\tbid\tlen\n");
+            for (int x = 5; x <= 48_000; x += 5) {
+                exp0.put((long) x).put('\t').put(x % 200).put('\t').put((long) x).put("\t320\n");
             }
+            final StringSink exp2 = new StringSink();
+            exp2.put("id\tv\n");
+            for (int i = 1; i <= 150; i++) {
+                final int x = i * 7;
+                exp2.put((long) x).put('\t');
+                appendRpad(exp2, "a" + x, 160, '.');
+                exp2.put('\n');
+            }
+            final StringSink exp3 = new StringSink();
+            exp3.put("id\tv\n");
+            for (int x = 1; x <= 150; x++) {
+                exp3.put((long) x).put('\t');
+                appendRpad(exp3, "a" + x, 160, '.');
+                exp3.put('\n');
+            }
+            final String[] expected = {
+                    exp0.toString(),
+                    "count\tsum\n32000\t5120000\n",
+                    exp2.toString(),
+                    exp3.toString(),
+            };
 
             setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 8L << 20);
             try {
                 for (int i = 0; i < queries.length; i++) {
-                    TestUtils.assertEquals("evict q" + i, expected[i], rows(compiler, ctx, QueryEngine.BATCH, queries[i]));
+                    TestUtils.assertEquals("evict q" + i, expected[i], rowsBatch(compiler, ctx, queries[i]));
                 }
 
                 // Deterministic latch-synchronized concurrent stop + cancel while drivers are actively parking in gather.
@@ -612,16 +757,21 @@ public class BatchS2PipelineSlimmingTest extends AbstractCairoTest {
                         FROM long_sequence(10)
                     ) TIMESTAMP(ts) PARTITION BY DAY""");
 
-            final String[] queries = {
-                    "SELECT * FROM sym10",
-                    "SELECT id + 1 n, s0, s9 FROM sym10 WHERE id > 3",
-                    "SELECT count(), sum(id) FROM sym10",
-                    "SELECT * FROM sym10 LIMIT 4",
-                    "SELECT * FROM sym10 LIMIT -4",
-                    "SELECT touch(SELECT * FROM sym10)",
+            final StringSink expGt3 = new StringSink();
+            expGt3.put("n\ts0\ts9\n");
+            for (int x = 4; x <= 10; x++) {
+                expGt3.put((long) (x + 1)).put("\ta").put(x % 5).put("\tj").put(x % 5).put('\n');
+            }
+            final String[][] queries = {
+                    {"SELECT * FROM sym10", expectedSym10FullRange(1, 10)},
+                    {"SELECT id + 1 n, s0, s9 FROM sym10 WHERE id > 3", expGt3.toString()},
+                    {"SELECT count(), sum(id) FROM sym10", "count\tsum\n10\t55\n"},
+                    {"SELECT * FROM sym10 LIMIT 4", expectedSym10FullRange(1, 4)},
+                    {"SELECT * FROM sym10 LIMIT -4", expectedSym10FullRange(7, 10)},
+                    {"SELECT touch(SELECT * FROM sym10)", "touch\n{\"data_pages\": 12, \"index_key_pages\":0, \"index_values_pages\": 0}\n"},
             };
-            for (String sql : queries) {
-                TestUtils.assertEquals(sql, rows(QueryEngine.LEGACY, sql), rows(QueryEngine.BATCH, sql));
+            for (String[] tc : queries) {
+                TestUtils.assertEquals(tc[0], tc[1], rowsBatch(tc[0]));
             }
 
             // Transition same compiled factory: 10 rows (single-frame) -> 2,048 rows (single-frame) ->
@@ -631,8 +781,7 @@ public class BatchS2PipelineSlimmingTest extends AbstractCairoTest {
             sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
             try (RecordCursorFactory factory = select(sql)) {
                 // 10 rows + toTop + newSymbolTable
-                final String expected10 = rows(QueryEngine.LEGACY, sql);
-                sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+                final String expected10 = expectedSym10ProjectionRange(1, 10);
                 try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                     final SymbolTable sym0 = cursor.newSymbolTable(1);
                     try {
@@ -650,7 +799,6 @@ public class BatchS2PipelineSlimmingTest extends AbstractCairoTest {
                 }
 
                 // Grow to 2,048 rows (exact single-frame upper bound)
-                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
                 execute("""
                         INSERT INTO sym10
                         SELECT x + 10,
@@ -661,41 +809,38 @@ public class BatchS2PipelineSlimmingTest extends AbstractCairoTest {
                                ('i' || ((x + 10) % 5))::SYMBOL, ('j' || ((x + 10) % 5))::SYMBOL,
                                ('2024-01-01'::TIMESTAMP + (x + 10) * 1_000_000L)
                         FROM long_sequence(2_038)""");
-                final String expected2048 = rows(QueryEngine.LEGACY, sql);
-                sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+                final String expected2048 = expectedSym10ProjectionRange(1, 2_048);
                 TestUtils.assertEquals("2048 rows", expected2048, rows(factory, sqlExecutionContext));
 
                 // Grow to 2,049 rows (exceeds single-frame batch limit)
-                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
                 execute("INSERT INTO sym10 VALUES (2049, 'a4', 'b4', 'c4', 'd4', 'e4', 'f4', 'g4', 'h4', 'i4', 'j4', '2024-01-01T01:00:00.000000Z')");
-                final String expected2049 = rows(QueryEngine.LEGACY, sql);
-                sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+                final String expected2049 = expectedSym10ProjectionRange(1, 2_049);
                 TestUtils.assertEquals("2049 rows", expected2049, rows(factory, sqlExecutionContext));
 
                 // Truncate to 0 rows
-                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
                 execute("TRUNCATE TABLE sym10");
-                final String expected0 = rows(QueryEngine.LEGACY, sql);
-                sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
-                TestUtils.assertEquals("0 rows", expected0, rows(factory, sqlExecutionContext));
+                TestUtils.assertEquals("0 rows", "id\ts0\ts9\n", rows(factory, sqlExecutionContext));
 
                 // Re-insert 5 rows (back to single-frame) and convert partition to Parquet (exits single-frame cleanly)
-                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
                 execute("""
                         INSERT INTO sym10
                         SELECT x, 'a1'::SYMBOL, 'b1'::SYMBOL, 'c1'::SYMBOL, 'd1'::SYMBOL, 'e1'::SYMBOL,
                                'f1'::SYMBOL, 'g1'::SYMBOL, 'h1'::SYMBOL, 'i1'::SYMBOL, 'j1'::SYMBOL,
                                timestamp_sequence('2024-01-01', 1_000_000)
                         FROM long_sequence(5)""");
-                final String expected5 = rows(QueryEngine.LEGACY, sql);
-                sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+                final String expected5 = """
+                        id\ts0\ts9
+                        1\ta1\tj1
+                        2\ta1\tj1
+                        3\ta1\tj1
+                        4\ta1\tj1
+                        5\ta1\tj1
+                        """;
                 TestUtils.assertEquals("5 rows native", expected5, rows(factory, sqlExecutionContext));
 
-                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
                 execute("INSERT INTO sym10 VALUES (6, 'a2', 'b2', 'c2', 'd2', 'e2', 'f2', 'g2', 'h2', 'i2', 'j2', '2024-01-02T00:00:00.000000Z')");
                 execute("ALTER TABLE sym10 CONVERT PARTITION TO PARQUET LIST '2024-01-01'");
-                final String expectedParquet = rows(QueryEngine.LEGACY, sql);
-                sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+                final String expectedParquet = expected5 + "6\ta2\tj2\n";
                 final BatchRecordCursorFactory batchFactory = (BatchRecordCursorFactory) factory.getBaseFactory();
                 final StringSink actualParquet = new StringSink();
                 try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
@@ -733,7 +878,17 @@ public class BatchS2PipelineSlimmingTest extends AbstractCairoTest {
             // single-column Parquet DictionaryConjuncts cannot decide it, and the same compiled factory transitions
             // Parquet -> native single-frame -> Parquet without plan invalidation.
             final String sql = "SELECT id, k, v1, v2, sym FROM lf WHERE (k + (id % 3)::INT) = 2";
-            final String expectedParquet = rows(QueryEngine.LEGACY, sql);
+            final StringSink expectedParquetSink = new StringSink();
+            expectedParquetSink.put("id\tk\tv1\tv2\tsym\n");
+            for (int x = 1; x <= 500; x++) {
+                final int k = x % 50;
+                if (k + (x % 3) == 2) {
+                    expectedParquetSink.put((long) x).put('\t').put(k).put('\t').put(x * 2.5).put('\t');
+                    appendRpad(expectedParquetSink, "p" + x, 32, '.');
+                    expectedParquetSink.put("\ts").put(x % 7).put('\n');
+                }
+            }
+            final String expectedParquet = expectedParquetSink.toString();
             final QueryEngine previous = sqlExecutionContext.getQueryEngine();
             sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
             try (RecordCursorFactory factory = select(sql)) {
@@ -758,15 +913,19 @@ public class BatchS2PipelineSlimmingTest extends AbstractCairoTest {
                 TestUtils.assertEquals("parquet full scan", expectedParquet, rows(factory, sqlExecutionContext));
 
                 // Run 2 (same compiled factory after TRUNCATE + 12 native rows in 1 partition <= 2,048 -> isSingleFrame == true)
-                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
                 execute("TRUNCATE TABLE lf");
                 execute("""
                         INSERT INTO lf
                         SELECT x, (x % 3)::INT, x * 1.5, 'n' || x, ('s' || (x % 3))::SYMBOL,
                                timestamp_sequence('2024-01-03', 1_000_000)
                         FROM long_sequence(12)""");
-                final String expectedNative = rows(QueryEngine.LEGACY, sql);
-                sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+                final String expectedNative = """
+                        id\tk\tv1\tv2\tsym
+                        1\t1\t1.5\tn1\ts1
+                        4\t1\t6.0\tn4\ts1
+                        7\t1\t10.5\tn7\ts1
+                        10\t1\t15.0\tn10\ts1
+                        """;
                 final StringSink actualNative = new StringSink();
                 final DriverSegment seg2;
                 try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
@@ -783,11 +942,9 @@ public class BatchS2PipelineSlimmingTest extends AbstractCairoTest {
                 TestUtils.assertEquals("native single-frame reuse", expectedNative, actualNative);
 
                 // Run 3 (same compiled factory after converting partition 2024-01-03 to Parquet -> !isSingleFrame)
-                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
                 execute("INSERT INTO lf VALUES (13, 1, 19.5, 'n13', 's1', '2024-01-04T00:00:00.000000Z')");
                 execute("ALTER TABLE lf CONVERT PARTITION TO PARQUET WHERE ts >= 0");
-                final String expectedParquet2 = rows(QueryEngine.LEGACY, sql);
-                sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+                final String expectedParquet2 = expectedNative + "13\t1\t19.5\tn13\ts1\n";
                 final StringSink actualParquet2 = new StringSink();
                 final DriverSegment seg3;
                 try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
@@ -818,7 +975,6 @@ public class BatchS2PipelineSlimmingTest extends AbstractCairoTest {
         setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MIN_ROWS, 1_000);
         final TestWorkerPool pool = new TestWorkerPool("s2-handed", 4, Metrics.DISABLED, WorkerPoolMode.FIBER_HOST);
         assertMemoryLeak(() -> TestUtils.execute(pool, (db, compiler, ctx) -> {
-            ctx.setQueryEngine(QueryEngine.LEGACY);
             db.execute("""
                     CREATE TABLE ho_t AS (
                         SELECT x id, (x % 97)::INT k, (x * 1.25) v,
@@ -832,19 +988,26 @@ public class BatchS2PipelineSlimmingTest extends AbstractCairoTest {
                         FROM long_sequence(500)
                     ) TIMESTAMP(ts) PARTITION BY DAY""", ctx);
 
-            final String[] handedQueries = {
-                    "WITH g AS (SELECT t.k, t.v, d.w FROM (SELECT * FROM ho_t LIMIT 4_000) t JOIN ho_d d ON t.k = d.k)"
-                            + " SELECT * FROM (SELECT w, sum(v) s FROM g GROUP BY w UNION ALL SELECT max(w), count(k) FROM g) ORDER BY 1, 2",
-                    "WITH g AS (SELECT x % 1_000 k, sum(x) s FROM long_sequence(20_000) GROUP BY 1)"
-                            + " SELECT * FROM (SELECT k % 7 a, max(s) m FROM g GROUP BY 1 UNION ALL SELECT count(), min(s) FROM g) ORDER BY 1, 2",
+            final String[][] handedQueries = {
+                    {
+                            "WITH g AS (SELECT t.k, t.v, d.w FROM (SELECT * FROM ho_t LIMIT 4_000) t JOIN ho_d d ON t.k = d.k)"
+                                    + " SELECT * FROM (SELECT w, sum(v) s FROM g GROUP BY w UNION ALL SELECT max(w), count(k) FROM g) ORDER BY 1, 2",
+                            expectedHandedJoinUnion(4_000)
+                    },
+                    {
+                            "WITH g AS (SELECT x % 1_000 k, sum(x) s FROM long_sequence(20_000) GROUP BY 1)"
+                                    + " SELECT * FROM (SELECT k % 7 a, max(s) m FROM g GROUP BY 1 UNION ALL SELECT count(), min(s) FROM g) ORDER BY 1, 2",
+                            expectedHandedGroupUnion()
+                    },
             };
 
-            for (String sql : handedQueries) {
-                final String plan = rows(compiler, ctx, QueryEngine.BATCH, "EXPLAIN " + sql);
+            ctx.setQueryEngine(QueryEngine.BATCH);
+            for (String[] tc : handedQueries) {
+                final String sql = tc[0];
+                final String expected = tc[1];
+                final String plan = rowsBatch(compiler, ctx, "EXPLAIN " + sql);
                 Assert.assertTrue("expected handed-out plan for " + sql + "\n" + plan, plan.contains("handed out to 2 readers"));
 
-                final String expected = rows(compiler, ctx, QueryEngine.LEGACY, sql);
-                ctx.setQueryEngine(QueryEngine.BATCH);
                 try (RecordCursorFactory factory = compiler.compile(sql, ctx).getRecordCursorFactory()) {
                     final BatchRecordCursorFactory batchFactory = (BatchRecordCursorFactory) factory.getBaseFactory();
                     final StringSink actual = new StringSink();
@@ -878,7 +1041,7 @@ public class BatchS2PipelineSlimmingTest extends AbstractCairoTest {
             // Concurrent cancellation while a 1T worker-fiber producer feeds HandedOutInput readers.
             final String cancelSql = "WITH g AS (SELECT t.k, t.v, d.w FROM (SELECT * FROM ho_t LIMIT 12_000) t JOIN ho_d d ON t.k = d.k)"
                     + " SELECT * FROM (SELECT w, sum(v) s FROM g GROUP BY w UNION ALL SELECT max(w), count(k) FROM g) ORDER BY 1, 2";
-            final String expectedCancel = rows(compiler, ctx, QueryEngine.LEGACY, cancelSql);
+            final String expectedCancel = expectedHandedJoinUnion(12_000);
             final AtomicBooleanCircuitBreaker breaker = new AtomicBooleanCircuitBreaker(db);
             ((SqlExecutionContextImpl) ctx).with(breaker);
             ctx.setQueryEngine(QueryEngine.BATCH);
@@ -935,7 +1098,6 @@ public class BatchS2PipelineSlimmingTest extends AbstractCairoTest {
         final TestWorkerPool pool = new TestWorkerPool("s2-limit-edge", 4, Metrics.DISABLED, WorkerPoolMode.FIBER_HOST);
         assertMemoryLeak(() -> TestUtils.execute(pool, (db, compiler, ctx) -> {
             final FiberRuntime runtime = pool.getFiberRuntime();
-            ctx.setQueryEngine(QueryEngine.LEGACY);
             db.execute("""
                     CREATE TABLE edge_t AS (
                         SELECT x id, ('s' || (x % 11))::SYMBOL sym, x::DOUBLE v,
@@ -954,23 +1116,23 @@ public class BatchS2PipelineSlimmingTest extends AbstractCairoTest {
                     ) TIMESTAMP(ts) PARTITION BY DAY""", ctx);
 
             // 1) EXPANDING operators (CROSS JOIN and UNNEST) with small positive, negative, zero, and offset LIMITs.
-            final String[] expandingQueries = {
-                    "SELECT a.id, b.w FROM edge_t a CROSS JOIN edge_dim b LIMIT 5",
-                    "SELECT a.id, b.w FROM edge_t a CROSS JOIN edge_dim b LIMIT 10, 15",
-                    "SELECT a.id, b.w FROM edge_t a CROSS JOIN edge_dim b LIMIT -5",
-                    "SELECT a.id, b.w FROM edge_t a CROSS JOIN edge_dim b LIMIT 0",
-                    "SELECT u.id, e.v FROM edge_arr u, UNNEST(u.arr) e(v) LIMIT 5",
-                    "SELECT u.id, e.v FROM edge_arr u, UNNEST(u.arr) e(v) LIMIT 10, 15",
-                    "SELECT u.id, e.v FROM edge_arr u, UNNEST(u.arr) e(v) LIMIT -5",
-                    "SELECT u.id, e.v FROM edge_arr u, UNNEST(u.arr) e(v) LIMIT 0",
+            final String[][] expandingQueries = {
+                    {"SELECT a.id, b.w FROM edge_t a CROSS JOIN edge_dim b LIMIT 5", "id\tw\n1\t1\n1\t2\n1\t3\n1\t4\n1\t5\n"},
+                    {"SELECT a.id, b.w FROM edge_t a CROSS JOIN edge_dim b LIMIT 10, 15", "id\tw\n3\t1\n3\t2\n3\t3\n3\t4\n3\t5\n"},
+                    {"SELECT a.id, b.w FROM edge_t a CROSS JOIN edge_dim b LIMIT -5", "id\tw\n80000\t1\n80000\t2\n80000\t3\n80000\t4\n80000\t5\n"},
+                    {"SELECT a.id, b.w FROM edge_t a CROSS JOIN edge_dim b LIMIT 0", "id\tw\n"},
+                    {"SELECT u.id, e.v FROM edge_arr u, UNNEST(u.arr) e(v) LIMIT 5", "id\tv\n1\t1.0\n1\t1.5\n1\t2.0\n2\t2.0\n2\t2.5\n"},
+                    {"SELECT u.id, e.v FROM edge_arr u, UNNEST(u.arr) e(v) LIMIT 10, 15", "id\tv\n4\t4.5\n4\t5.0\n5\t5.0\n5\t5.5\n5\t6.0\n"},
+                    {"SELECT u.id, e.v FROM edge_arr u, UNNEST(u.arr) e(v) LIMIT -5", "id\tv\n19999\t19999.5\n19999\t20000.0\n20000\t20000.0\n20000\t20000.5\n20000\t20001.0\n"},
+                    {"SELECT u.id, e.v FROM edge_arr u, UNNEST(u.arr) e(v) LIMIT 0", "id\tv\n"},
             };
-            for (String sql : expandingQueries) {
-                TestUtils.assertEquals(sql, rows(compiler, ctx, QueryEngine.LEGACY, sql), rows(compiler, ctx, QueryEngine.BATCH, sql));
+            for (String[] tc : expandingQueries) {
+                TestUtils.assertEquals(tc[0], tc[1], rowsBatch(compiler, ctx, tc[0]));
             }
 
             // 2) Filtered negative LIMIT -5 must stay multi-driver (not routed to static 1T).
             final String filteredNegSql = "SELECT id, sym, v FROM edge_t WHERE id > 10 LIMIT -5";
-            final String expectedFilteredNeg = rows(compiler, ctx, QueryEngine.LEGACY, filteredNegSql);
+            final String expectedFilteredNeg = expectedIdSymVRange(79_996, 80_000, 11);
             ctx.setQueryEngine(QueryEngine.BATCH);
             try (RecordCursorFactory factory = compiler.compile(filteredNegSql, ctx).getRecordCursorFactory()) {
                 final BatchRecordCursorFactory batchFactory = (BatchRecordCursorFactory) factory.getBaseFactory();
@@ -987,14 +1149,14 @@ public class BatchS2PipelineSlimmingTest extends AbstractCairoTest {
             }
 
             // 3) cursor.toTop() and direct DriverSegment.rewind() after routeSmallLimitToAlone().
-            final String[] rewindQueries = {
-                    "SELECT id, sym, v FROM edge_t LIMIT 10",
-                    "SELECT id, sym, v FROM edge_t LIMIT 40_000, 40_015",
-                    "SELECT id, sym, v FROM edge_t LIMIT -10",
+            final Object[][] rewindQueries = {
+                    {"SELECT id, sym, v FROM edge_t LIMIT 10", 1L, 10L},
+                    {"SELECT id, sym, v FROM edge_t LIMIT 40_000, 40_015", 40_001L, 40_015L},
+                    {"SELECT id, sym, v FROM edge_t LIMIT -10", 79_991L, 80_000L},
             };
-            for (String sql : rewindQueries) {
-                final String expected = rows(compiler, ctx, QueryEngine.LEGACY, sql);
-                ctx.setQueryEngine(QueryEngine.BATCH);
+            for (Object[] tc : rewindQueries) {
+                final String sql = (String) tc[0];
+                final String expected = expectedIdSymVRange((Long) tc[1], (Long) tc[2], 11);
                 try (RecordCursorFactory factory = compiler.compile(sql, ctx).getRecordCursorFactory()) {
                     final BatchRecordCursorFactory batchFactory = (BatchRecordCursorFactory) factory.getBaseFactory();
                     final long launchesBefore = runtime.getLaunchCount(LaunchResult.LAUNCHED);
@@ -1212,15 +1374,129 @@ public class BatchS2PipelineSlimmingTest extends AbstractCairoTest {
         }
     }
 
-    private String rows(QueryEngine mode, String sql) throws SqlException {
-        try (SqlCompiler compiler = engine.getSqlCompiler()) {
-            return rows(compiler, sqlExecutionContext, mode, sql);
+    private static void appendRpad(StringSink sink, String s, int targetLen, char padChar) {
+        sink.put(s);
+        for (int i = s.length(); i < targetLen; i++) {
+            sink.put(padChar);
         }
     }
 
-    private static String rows(SqlCompiler compiler, SqlExecutionContext ctx, QueryEngine mode, String sql) throws SqlException {
+    private static String expectedHandedGroupUnion() {
+        final long[] sumByK = new long[1_000];
+        for (int x = 1; x <= 20_000; x++) {
+            sumByK[x % 1_000] += x;
+        }
+        final long[] maxByMod7 = new long[7];
+        Arrays.fill(maxByMod7, Long.MIN_VALUE);
+        long globalMin = Long.MAX_VALUE;
+        for (int k = 0; k < 1_000; k++) {
+            maxByMod7[k % 7] = Math.max(maxByMod7[k % 7], sumByK[k]);
+            globalMin = Math.min(globalMin, sumByK[k]);
+        }
+        final long[][] rows = new long[8][];
+        for (int r = 0; r < 7; r++) {
+            rows[r] = new long[]{r, maxByMod7[r]};
+        }
+        rows[7] = new long[]{1_000L, globalMin};
+        Arrays.sort(rows, (a, b) -> {
+            final int c = Long.compare(a[0], b[0]);
+            return c != 0 ? c : Long.compare(a[1], b[1]);
+        });
+        final StringSink sink = new StringSink();
+        sink.put("a\tm\n");
+        for (long[] r : rows) {
+            sink.put(r[0]).put('\t').put(r[1]).put('\n');
+        }
+        return sink.toString();
+    }
+
+    private static String expectedHandedJoinUnion(int hoTLimit) {
+        final long[] tCnt = new long[97];
+        final double[] tSumV = new double[97];
+        for (int x = 1; x <= hoTLimit; x++) {
+            final int k = x % 97;
+            tCnt[k]++;
+            tSumV[k] += x * 1.25;
+        }
+        final double[] sumByW = new double[19];
+        final boolean[] hasW = new boolean[19];
+        long totalPairs = 0;
+        int maxW = Integer.MIN_VALUE;
+        for (int x = 1; x <= 500; x++) {
+            final int k = x % 97;
+            final int w = x % 19;
+            if (tCnt[k] > 0) {
+                hasW[w] = true;
+                sumByW[w] += tSumV[k];
+                totalPairs += tCnt[k];
+                maxW = Math.max(maxW, w);
+            }
+        }
+        final double[][] out = new double[20][];
+        int n = 0;
+        for (int w = 0; w < 19; w++) {
+            if (hasW[w]) {
+                out[n++] = new double[]{w, sumByW[w]};
+            }
+        }
+        out[n++] = new double[]{maxW, (double) totalPairs};
+        Arrays.sort(out, 0, n, (a, b) -> {
+            final int c = Integer.compare((int) a[0], (int) b[0]);
+            return c != 0 ? c : Double.compare(a[1], b[1]);
+        });
+        final StringSink sink = new StringSink();
+        sink.put("w\ts\n");
+        for (int i = 0; i < n; i++) {
+            sink.put((int) out[i][0]).put('\t').put(out[i][1]).put('\n');
+        }
+        return sink.toString();
+    }
+
+    private static String expectedIdSymVRange(long fromInclusive, long toInclusive, int symMod) {
+        final StringSink sink = new StringSink();
+        sink.put("id\tsym\tv\n");
+        for (long x = fromInclusive; x <= toInclusive; x++) {
+            sink.put(x).put("\ts").put(x % symMod).put('\t').put((double) x).put('\n');
+        }
+        return sink.toString();
+    }
+
+    private static String expectedSym10FullRange(int from, int to) throws Exception {
+        final long baseTs = MicrosFormatUtils.parseTimestamp("2024-01-01T00:00:00.000000Z");
+        final StringSink sink = new StringSink();
+        sink.put("id\ts0\ts1\ts2\ts3\ts4\ts5\ts6\ts7\ts8\ts9\tts\n");
+        for (int x = from; x <= to; x++) {
+            final int m = x % 5;
+            sink.put((long) x);
+            for (int s = 0; s < 10; s++) {
+                sink.put('\t').put((char) ('a' + s)).put(m);
+            }
+            sink.put('\t');
+            MicrosTimestampDriver.INSTANCE.append(sink, baseTs + (x - 1L) * 1_000_000L);
+            sink.put('\n');
+        }
+        return sink.toString();
+    }
+
+    private static String expectedSym10ProjectionRange(int from, int to) {
+        final StringSink sink = new StringSink();
+        sink.put("id\ts0\ts9\n");
+        for (int x = from; x <= to; x++) {
+            final int m = x % 5;
+            sink.put((long) x).put("\ta").put(m).put("\tj").put(m).put('\n');
+        }
+        return sink.toString();
+    }
+
+    private String rowsBatch(String sql) throws SqlException {
+        try (SqlCompiler compiler = engine.getSqlCompiler()) {
+            return rowsBatch(compiler, sqlExecutionContext, sql);
+        }
+    }
+
+    private static String rowsBatch(SqlCompiler compiler, SqlExecutionContext ctx, String sql) throws SqlException {
         final QueryEngine prev = ctx.getQueryEngine();
-        ctx.setQueryEngine(mode);
+        ctx.setQueryEngine(QueryEngine.BATCH);
         try {
             final StringSink sink = new StringSink();
             TestUtils.printSql(compiler, ctx, sql, sink);

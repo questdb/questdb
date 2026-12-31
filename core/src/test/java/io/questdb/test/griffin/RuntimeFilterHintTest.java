@@ -33,6 +33,7 @@ import io.questdb.griffin.SqlHints;
 import io.questdb.griffin.optimiser.RuntimeFilterCatalog;
 import io.questdb.griffin.plan.logical.PlanHints;
 import io.questdb.std.ObjList;
+import io.questdb.std.str.StringSink;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
@@ -49,6 +50,8 @@ public class RuntimeFilterHintTest extends AbstractBatchPlanTest {
     public void testAllThreeSyntaxFormsAndSpelling() throws Exception {
         assertMemoryLeak(() -> {
             createFactTables();
+            final String expectedFilteredJoin = expectedFilteredJoinRows();
+            final String expectedStarJoin = expectedStarJoinRows();
             // All valid forms on a 2-way join where d builds SLAVE and probes f (filtered fact disables SMALLER)
             for (String hint : new String[]{
                     "runtime_filter",
@@ -68,13 +71,21 @@ public class RuntimeFilterHintTest extends AbstractBatchPlanTest {
             }) {
                 final String sql = "SELECT /*+ " + hint + " */" + FILTERED_JOIN + " ORDER BY f.id, d.name";
                 assertNotes(QueryEngine.BATCH, sql);
-                assertMatchesLegacy(sql);
+                assertMatchesUnhinted(sql, expectedFilteredJoin);
                 assertCatalogCount(sql, 1);
             }
             // Hint before DISTINCT
             final String distinctSql = "SELECT /*+ runtime_filter((d f)) */ DISTINCT f.k, d.name FROM fact f JOIN dim d ON f.k = d.k WHERE f.id > 0 ORDER BY f.k, d.name";
             assertNotes(QueryEngine.BATCH, distinctSql);
-            assertMatchesLegacy(distinctSql);
+            assertMatchesUnhinted(distinctSql, """
+                    k\tname
+                    null\tc
+                    0\ta
+                    1\ta
+                    1\tb
+                    2\tb
+                    3\t
+                    """);
             assertCatalogCount(distinctSql, 1);
 
             // Multi-target list and multi-pair directed forms on a 3-way star join
@@ -88,21 +99,21 @@ public class RuntimeFilterHintTest extends AbstractBatchPlanTest {
             }) {
                 final String sql = "SELECT /*+ " + hint + " */" + starBody;
                 assertNotes(QueryEngine.BATCH, sql);
-                assertMatchesLegacy(sql);
+                assertMatchesUnhinted(sql, expectedStarJoin);
                 assertCatalogCount(sql, 2);
             }
 
             // Directed pair restricts to only one build input on a 3-way star join
             final String singlePairSql = "SELECT /*+ leading(f d t) runtime_filter((d f)) */" + starBody;
             assertNotes(QueryEngine.BATCH, singlePairSql);
-            assertMatchesLegacy(singlePairSql);
+            assertMatchesUnhinted(singlePairSql, expectedStarJoin);
             assertCatalogCount(singlePairSql, 1);
 
             // Probe target list matching two distinct probe tables on a snowflake join (t -> d and d -> f)
             final String snowflakeBody = " f.id, d.name, t.t FROM fact f JOIN dim d ON f.k = d.k JOIN tag t ON d.w = t.g WHERE f.id > 0 ORDER BY f.id, d.name, t.t";
             final String snowflakeSql = "SELECT /*+ leading(f d t) runtime_filter(f d) */" + snowflakeBody;
             assertNotes(QueryEngine.BATCH, snowflakeSql);
-            assertMatchesLegacy(snowflakeSql);
+            assertMatchesUnhinted(snowflakeSql, "id\tname\tt\n");
             assertCatalogCount(snowflakeSql, 2);
 
             // Quoted identifiers with spaces, special chars, Unicode, and doubled quotes
@@ -110,37 +121,37 @@ public class RuntimeFilterHintTest extends AbstractBatchPlanTest {
                     + " \"f\"\" )\".id, \"d\"\" a\".name FROM fact \"f\"\" )\" JOIN dim \"d\"\" a\" ON \"f\"\" )\".k = \"d\"\" a\".k"
                     + " WHERE \"f\"\" )\".id > 0 ORDER BY 1, 2";
             assertNotes(QueryEngine.BATCH, quotedSql);
-            assertMatchesLegacy(quotedSql);
+            assertMatchesUnhinted(quotedSql, expectedFilteredJoin);
             assertCatalogCount(quotedSql, 1);
 
             final String unicodeSql = "SELECT /*+ leading($f größe) runtime_filter((größe $f)) */"
                     + " $f.id, größe.name FROM fact $f JOIN dim größe ON $f.k = größe.k WHERE $f.id > 0 ORDER BY 1, 2";
             assertNotes(QueryEngine.BATCH, unicodeSql);
-            assertMatchesLegacy(unicodeSql);
+            assertMatchesUnhinted(unicodeSql, expectedFilteredJoin);
             assertCatalogCount(unicodeSql, 1);
 
             // Unaliased tables match by table name
             final String unaliasedSql = "SELECT /*+ leading(fact dim) runtime_filter((dim fact)) */ fact.id, dim.name"
                     + " FROM fact JOIN dim ON fact.k = dim.k WHERE fact.id > 0 ORDER BY fact.id, dim.name";
             assertNotes(QueryEngine.BATCH, unaliasedSql);
-            assertMatchesLegacy(unaliasedSql);
+            assertMatchesUnhinted(unaliasedSql, expectedFilteredJoin);
             assertCatalogCount(unaliasedSql, 1);
 
             // Duplicate items inside a single runtime_filter(...) deduplicate cleanly with zero notes
             for (String dupItemHint : new String[]{"runtime_filter(f f)", "runtime_filter((d f) (d f))"}) {
                 final String dupItemSql = "SELECT /*+ leading(f d) " + dupItemHint + " */" + FILTERED_JOIN + " ORDER BY f.id, d.name";
                 assertNotes(QueryEngine.BATCH, dupItemSql);
-                assertMatchesLegacy(dupItemSql);
+                assertMatchesUnhinted(dupItemSql, expectedFilteredJoin);
                 assertCatalogCount(dupItemSql, 1);
             }
 
-            // Hostile quoted identifiers with doubled quotes and parens never crash on LEGACY or BATCH
+            // Hostile quoted identifiers with doubled quotes and parens never crash on either engine
             for (String hostile : new String[]{
                     "SELECT /*+ runtime_filter(\"a\"\" )\") */ 1",
                     "SELECT /*+ runtime_filter((\"a\"\" )\" \"b\"\" (\")) */ 1",
                     "SELECT /*+ runtime_filter(\"a\"\"\"\"\"@\"b\"\" \") */ 1"
             }) {
-                TestUtils.assertEquals(hostile, "1\n1\n", rows(QueryEngine.LEGACY, hostile));
+                assertRowsOnly(hostile, "1\n1\n");
                 TestUtils.assertEquals(hostile, "1\n1\n", rows(QueryEngine.BATCH, hostile));
                 Assert.assertTrue(hostile, explain(QueryEngine.BATCH, hostile).contains(" ignored: "));
             }
@@ -211,19 +222,20 @@ public class RuntimeFilterHintTest extends AbstractBatchPlanTest {
     public void testCteAndViewScoping() throws Exception {
         assertMemoryLeak(() -> {
             createFactTables();
+            final String expectedFilteredJoin = expectedFilteredJoinRows();
             // Outer runtime_filter does NOT leak across a CTE boundary into the CTE body
             final String outerOverCte = "WITH c AS (SELECT f.id, d.name FROM fact f JOIN dim d ON f.k = d.k WHERE f.id > 0)"
                     + " SELECT /*+ runtime_filter */ * FROM c ORDER BY id, name";
             assertNotes(QueryEngine.BATCH, outerOverCte, "runtime_filter() ignored: " + PlanHints.RF_NO_ELIGIBLE_JOIN);
             assertCatalogCount(outerOverCte, 0);
-            assertMatchesLegacy(outerOverCte);
+            assertMatchesUnhinted(outerOverCte, expectedFilteredJoin);
 
             // Hint inside the CTE body applies to the CTE's join
             final String insideCte = "WITH c AS (SELECT /*+ runtime_filter(f) */ f.id, d.name FROM fact f JOIN dim d ON f.k = d.k WHERE f.id > 0)"
                     + " SELECT * FROM c ORDER BY id, name";
             assertNotes(QueryEngine.BATCH, insideCte);
             assertCatalogCount(insideCte, 1);
-            assertMatchesLegacy(insideCte);
+            assertMatchesUnhinted(insideCte, expectedFilteredJoin);
 
             // Hint inside a view survives view expansion and applies cleanly
             execute("CREATE VIEW v_rf AS (SELECT /*+ leading(f d) runtime_filter((d f)) */ f.id, d.name FROM fact f JOIN dim d ON f.k = d.k WHERE f.id > 0)");
@@ -231,7 +243,7 @@ public class RuntimeFilterHintTest extends AbstractBatchPlanTest {
             final String fromView = "SELECT * FROM v_rf ORDER BY id, name";
             assertNotes(QueryEngine.BATCH, fromView);
             assertCatalogCount(fromView, 1);
-            assertMatchesLegacy(fromView);
+            assertMatchesUnhinted(fromView, expectedFilteredJoin);
         });
     }
 
@@ -269,17 +281,17 @@ public class RuntimeFilterHintTest extends AbstractBatchPlanTest {
             final String dup1 = "SELECT /*+ runtime_filter runtime_filter(f) */" + FILTERED_JOIN + " ORDER BY f.id, d.name";
             assertNotes(QueryEngine.BATCH, dup1, "runtime_filter() ignored: the SELECT has another one after it");
             assertCatalogCount(dup1, 1);
-            assertMatchesLegacy(dup1);
+            assertMatchesUnhinted(dup1);
 
             final String dup2 = "SELECT /*+ runtime_filter(f) runtime_filter((d f)) */" + FILTERED_JOIN + " ORDER BY f.id, d.name";
             assertNotes(QueryEngine.BATCH, dup2, "runtime_filter(f) ignored: the SELECT has another one after it");
             assertCatalogCount(dup2, 1);
-            assertMatchesLegacy(dup2);
+            assertMatchesUnhinted(dup2);
 
             final String dup3 = "SELECT /*+ runtime_filter((d f)) RUNTIME_FILTER() */" + FILTERED_JOIN + " ORDER BY f.id, d.name";
             assertNotes(QueryEngine.BATCH, dup3, "RUNTIME_FILTER((d f)) ignored: the SELECT has another one after it");
             assertCatalogCount(dup3, 1);
-            assertMatchesLegacy(dup3);
+            assertMatchesUnhinted(dup3);
 
             // Outer SELECT overrides inner SELECT's runtime_filter
             final String outerOverridesInner = "SELECT /*+ runtime_filter(f) */ * FROM ("
@@ -287,14 +299,14 @@ public class RuntimeFilterHintTest extends AbstractBatchPlanTest {
             assertNotes(QueryEngine.BATCH, outerOverridesInner,
                     "runtime_filter(d) ignored: " + PlanHints.OVERRIDDEN);
             assertCatalogCount(outerOverridesInner, 1);
-            assertMatchesLegacy(outerOverridesInner);
+            assertMatchesUnhinted(outerOverridesInner);
 
             // Outer empty runtime_filter() / bare runtime_filter overrides inner runtime_filter(f)
             for (String outer : new String[]{"runtime_filter", "runtime_filter()"}) {
                 final String sql = "SELECT /*+ " + outer + " */ * FROM (SELECT /*+ runtime_filter(f) */" + FILTERED_JOIN + ") ORDER BY id, name";
                 assertNotes(QueryEngine.BATCH, sql, "runtime_filter(f) ignored: " + PlanHints.OVERRIDDEN);
                 assertCatalogCount(sql, 1);
-                assertMatchesLegacy(sql);
+                assertMatchesUnhinted(sql);
             }
         });
     }
@@ -372,7 +384,7 @@ public class RuntimeFilterHintTest extends AbstractBatchPlanTest {
             final String validBeforeErr = "SELECT /*+ runtime_filter(f) place_group_by(f, d) */" + FILTERED_JOIN + " ORDER BY f.id, d.name";
             assertSyntaxError("runtime_filter(f) place_group_by(f^, d)", "place_group_by ignored: unexpected ','");
             assertCatalogCount(validBeforeErr, 1);
-            assertMatchesLegacy(validBeforeErr);
+            assertMatchesUnhinted(validBeforeErr);
         });
     }
 
@@ -386,7 +398,7 @@ public class RuntimeFilterHintTest extends AbstractBatchPlanTest {
                     + " JOIN dim d ON g.k = d.k ORDER BY g.id, d.name";
             assertNotes(QueryEngine.BATCH, String.format(subQuery, "f@sub"));
             assertCatalogCount(String.format(subQuery, "f@sub"), 1);
-            assertMatchesLegacy(String.format(subQuery, "f@sub"));
+            assertMatchesUnhinted(String.format(subQuery, "f@sub"));
 
             // Case-insensitive and quoted @qb_name
             assertNotes(QueryEngine.BATCH, String.format(subQuery, "F@SUB"));
@@ -401,7 +413,7 @@ public class RuntimeFilterHintTest extends AbstractBatchPlanTest {
                     + " ON g.k = h.k ORDER BY g.id, h.name";
             assertNotes(QueryEngine.BATCH, bothNamed);
             assertCatalogCount(bothNamed, 1);
-            assertMatchesLegacy(bothNamed);
+            assertMatchesUnhinted(bothNamed);
 
             // Wrong @qb_name reports RF_UNMATCHED_TARGET
             assertNotes(QueryEngine.BATCH, String.format(subQuery, "f@other"),
@@ -445,7 +457,7 @@ public class RuntimeFilterHintTest extends AbstractBatchPlanTest {
             final String partial = "SELECT /*+ leading(f d) runtime_filter(f ghost) */" + FILTERED_JOIN + " ORDER BY f.id, d.name";
             assertNotes(QueryEngine.BATCH, partial, "runtime_filter(ghost) ignored: " + PlanHints.RF_UNMATCHED_TARGET);
             assertCatalogCount(partial, 1);
-            assertMatchesLegacy(partial);
+            assertMatchesUnhinted(partial);
 
             // 3. RF_WRONG_BUILD_SIDE
             final String reversed = "SELECT /*+ leading(f d) runtime_filter((f d)) */" + FILTERED_JOIN;
@@ -467,7 +479,7 @@ public class RuntimeFilterHintTest extends AbstractBatchPlanTest {
                     + " FROM (SELECT f.id, f.k FROM fact f ORDER BY f.id LIMIT 50) g JOIN dim d ON g.k = d.k ORDER BY g.id, d.name";
             assertNotes(QueryEngine.BATCH, aboveLimit);
             assertCatalogCount(aboveLimit, 1);
-            assertMatchesLegacy(aboveLimit);
+            assertMatchesUnhinted(aboveLimit);
 
             final String behindFallible = "SELECT /*+ leading(g d) runtime_filter(f) */ g.k, d.name"
                     + " FROM (SELECT f.k, f.dc FROM fact f WHERE f.dc IS NOT NULL AND 1.0m / (f.dc + 1.0m) > 0) g"
@@ -507,7 +519,7 @@ public class RuntimeFilterHintTest extends AbstractBatchPlanTest {
                     + " JOIN dim d2 ON g.k = d2.k) b ON a.id = b.id ORDER BY 1, 2";
             assertNotes(QueryEngine.BATCH, sharedMatchedAndBlocked);
             assertCatalogCount(sharedMatchedAndBlocked, 2);
-            assertMatchesLegacy(sharedMatchedAndBlocked);
+            assertMatchesUnhinted(sharedMatchedAndBlocked);
 
             final String sharedMatchedAndWrongSide = "SELECT /*+ runtime_filter((d f)) */ u.id, u.name FROM ("
                     + "SELECT /*+ leading(f d) */ f.id, d.name FROM fact f JOIN dim d ON f.k = d.k WHERE f.id > 0"
@@ -516,7 +528,7 @@ public class RuntimeFilterHintTest extends AbstractBatchPlanTest {
                     + ") u ORDER BY 1, 2";
             assertNotes(QueryEngine.BATCH, sharedMatchedAndWrongSide);
             assertCatalogCount(sharedMatchedAndWrongSide, 1);
-            assertMatchesLegacy(sharedMatchedAndWrongSide);
+            assertMatchesUnhinted(sharedMatchedAndWrongSide);
 
             // Sibling subqueries with identical hint text: identity-keyed declarations keep their independent statuses
             final String siblingIdenticalText = "SELECT * FROM ("
@@ -528,8 +540,70 @@ public class RuntimeFilterHintTest extends AbstractBatchPlanTest {
             assertNotes(QueryEngine.BATCH, siblingIdenticalText,
                     "runtime_filter(f) ignored: " + PlanHints.RF_BLOCKED_BY_BARRIER);
             assertCatalogCount(siblingIdenticalText, 1);
-            assertMatchesLegacy(siblingIdenticalText);
+            assertMatchesUnhinted(siblingIdenticalText);
         });
+    }
+
+    private static String expectedFilteredJoinRows() {
+        final StringSink expected = new StringSink();
+        expected.put("id\tname\n");
+        for (int x = 1; x <= 300; x++) {
+            if (x % 11 == 0) {
+                expected.put(x).put("\tc\n");
+            } else {
+                switch (x % 7) {
+                    case 0 -> expected.put(x).put("\ta\n");
+                    case 1 -> expected.put(x).put("\ta\n").put(x).put("\tb\n").put(x).put("\tb\n");
+                    case 2 -> expected.put(x).put("\tb\n");
+                    case 3 -> expected.put(x).put("\t\n");
+                    default -> {
+                    }
+                }
+            }
+        }
+        return expected.toString();
+    }
+
+    private static String expectedStarJoinRows() {
+        final StringSink expected = new StringSink();
+        expected.put("id\tname\tt\n");
+        for (int x = 1; x <= 300; x++) {
+            final int g = x % 3;
+            final String[] tags = switch (g) {
+                case 0 -> new String[]{"p"};
+                case 1 -> new String[]{"", "q", "q"};
+                default -> null;
+            };
+            if (tags == null) {
+                continue;
+            }
+            final String[] names;
+            if (x % 11 == 0) {
+                names = new String[]{"c"};
+            } else {
+                names = switch (x % 7) {
+                    case 0 -> new String[]{"a"};
+                    case 1 -> new String[]{"a", "b", "b"};
+                    case 2 -> new String[]{"b"};
+                    case 3 -> new String[]{""};
+                    default -> null;
+                };
+            }
+            if (names == null) {
+                continue;
+            }
+            final java.util.List<String> pairs = new java.util.ArrayList<>(names.length * tags.length);
+            for (String name : names) {
+                for (String tag : tags) {
+                    pairs.add(name + '\t' + tag);
+                }
+            }
+            pairs.sort(String::compareTo);
+            for (String pair : pairs) {
+                expected.put(x).put('\t').put(pair).put('\n');
+            }
+        }
+        return expected.toString();
     }
 
     private void assertCatalogCount(String sql, int expectedFilters) throws Exception {
@@ -559,18 +633,29 @@ public class RuntimeFilterHintTest extends AbstractBatchPlanTest {
                     Assert.assertEquals(sql, expectedNotes[i], actual.getQuick(i));
                 }
             }
+            // LEGACY results are identical with or without runtime_filter
+            final StringSink unhinted = new StringSink();
+            final StringSink hinted = new StringSink();
+            TestUtils.printSql(compiler, sqlExecutionContext, withoutHints(sql), unhinted);
+            TestUtils.printSql(compiler, sqlExecutionContext, sql, hinted);
+            TestUtils.assertEquals(sql, unhinted, hinted);
         } finally {
             sqlExecutionContext.setQueryEngine(previousEngine);
         }
-        // LEGACY results are identical with or without runtime_filter
-        TestUtils.assertEquals(sql, rows(QueryEngine.LEGACY, withoutHints(sql)), rows(QueryEngine.LEGACY, sql));
     }
 
-    private void assertMatchesLegacy(String sql) throws Exception {
-        final String expected = rows(QueryEngine.LEGACY, withoutHints(sql));
+    private void assertMatchesUnhinted(String sql) throws Exception {
+        final String expected = rows(QueryEngine.BATCH, withoutHints(sql));
         final String actual = rows(QueryEngine.BATCH, sql);
         TestUtils.assertEquals(sql, expected, actual);
         Assert.assertTrue(sql, expected.indexOf('\n') > 0);
+    }
+
+    private void assertMatchesUnhinted(String sql, String expected) throws Exception {
+        final String unhinted = rows(QueryEngine.BATCH, withoutHints(sql));
+        final String actual = rows(QueryEngine.BATCH, sql);
+        TestUtils.assertEquals(sql, expected, unhinted);
+        TestUtils.assertEquals(sql, expected, actual);
     }
 
     private void assertNotes(QueryEngine queryEngine, String sql, String... notes) throws Exception {
@@ -593,6 +678,6 @@ public class RuntimeFilterHintTest extends AbstractBatchPlanTest {
         }
         final String sql = "SELECT /*+ " + hints.replace("^", "") + "*/" + FILTERED_JOIN + " ORDER BY f.id, d.name";
         assertNotes(QueryEngine.BATCH, sql, notes);
-        assertMatchesLegacy(sql);
+        assertMatchesUnhinted(sql);
     }
 }

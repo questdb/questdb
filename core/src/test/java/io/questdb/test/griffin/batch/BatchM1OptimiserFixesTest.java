@@ -107,7 +107,7 @@ public class BatchM1OptimiserFixesTest extends AbstractCairoTest {
                     JOIN (SELECT id, g, id + g AS tmp, tmp * 10 AS k FROM d) d ON f.did = d.k
                     GROUP BY d.g
                     ORDER BY d.g""";
-            assertBatchMatchesLegacy(aliasSql);
+            assertBatch(aliasSql, "g\ts\n1\t300\n");
             Assert.assertFalse(
                     "BuildRowNumbers must not group by build row for intra-projection alias join key",
                     explain(QueryEngine.BATCH, aliasSql).contains("groups: by build row")
@@ -120,7 +120,7 @@ public class BatchM1OptimiserFixesTest extends AbstractCairoTest {
                     JOIN (SELECT id, g, (g = (SELECT max(x) FROM s))::INT + 20 AS k FROM d) d ON f.did = d.k
                     GROUP BY d.g
                     ORDER BY d.g""";
-            assertBatchMatchesLegacy(subqueryCmpSql);
+            assertBatch(subqueryCmpSql, "g\ts\n1\t200\n2\t100\n");
             Assert.assertFalse(
                     "BuildRowNumbers must not group by build row for scalar subquery join key",
                     explain(QueryEngine.BATCH, subqueryCmpSql).contains("groups: by build row")
@@ -132,7 +132,7 @@ public class BatchM1OptimiserFixesTest extends AbstractCairoTest {
                     JOIN (SELECT id, g, ((SELECT max(x)::DECIMAL(10, 0) FROM s) + id::DECIMAL(10, 0))::INT AS k FROM d) d ON f.did = d.k
                     GROUP BY d.g
                     ORDER BY d.g""";
-            assertBatchMatchesLegacy(subqueryDecimalSql);
+            assertBatch(subqueryDecimalSql, "g\ts\n1\t120\n");
             Assert.assertFalse(
                     "BuildRowNumbers must not group by build row for decimal scalar subquery join key",
                     explain(QueryEngine.BATCH, subqueryDecimalSql).contains("groups: by build row")
@@ -257,7 +257,12 @@ public class BatchM1OptimiserFixesTest extends AbstractCairoTest {
                     sqlExecutionContext.setQueryEngine(prev);
                 }
             }
-            assertBatchMatchesLegacy("SELECT id, v FROM a ORDER BY id");
+            assertBatch("SELECT id, v FROM a ORDER BY id", """
+                    id\tv
+                    1\t12
+                    2\t-5
+                    3\t20
+                    """);
 
             // M1-L6: TimeOrder sorts both UNION ALL and UNION before SAMPLE BY (a row 1 was incremented twice: 10 -> 12).
             final String unionAllSampleBy = """
@@ -294,7 +299,11 @@ public class BatchM1OptimiserFixesTest extends AbstractCairoTest {
                     FROM a JOIN b ON a.k = b.k
                     GROUP BY a.k
                     ORDER BY a.k""";
-            final String expectedPartial = rows(QueryEngine.LEGACY, withoutHints(partialSql));
+            final String expectedPartial = """
+                    k\ts\tc
+                    1\t12\t1
+                    2\t20\t1
+                    """;
             sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
             try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
                 for (int i = 0; i < 3; i++) {
@@ -326,9 +335,8 @@ public class BatchM1OptimiserFixesTest extends AbstractCairoTest {
                 //    scalar subquery into both branches (s has 2 rows -> fn runs exactly 2 times, not 4).
                 final String unionSql = "SELECT id FROM (SELECT id FROM t1 UNION ALL SELECT id FROM t2) "
                         + "WHERE id > (SELECT max(" + fn + "(v)) FROM s) ORDER BY id";
-                final String expectedUnion = rows(QueryEngine.LEGACY, unionSql);
                 calls.set(0);
-                TestUtils.assertEquals(expectedUnion, rows(QueryEngine.BATCH, unionSql));
+                assertBatch(unionSql, "id\n3\n3\n4\n");
                 Assert.assertEquals("UNION ALL filter pushdown must not duplicate observed scalar subquery", 2, calls.get());
 
                 // 2. Project ConjunctSubstitution must NOT duplicate an observed uncorrelated scalar subquery
@@ -336,9 +344,8 @@ public class BatchM1OptimiserFixesTest extends AbstractCairoTest {
                 final String projectSql = "SELECT a, a + 1 AS b "
                         + "FROM (SELECT CASE WHEN id > (SELECT max(" + fn + "(v)) FROM s) THEN id ELSE 0 END AS a FROM t1) "
                         + "WHERE a > 0 ORDER BY a";
-                final String expectedProject = rows(QueryEngine.LEGACY, projectSql);
                 calls.set(0);
-                TestUtils.assertEquals(expectedProject, rows(QueryEngine.BATCH, projectSql));
+                assertBatch(projectSql, "a\tb\n3\t4\n");
                 Assert.assertEquals("ConjunctSubstitution must not duplicate observed scalar subquery", 2, calls.get());
             } finally {
                 unregisterFunc(fn);
@@ -449,26 +456,44 @@ public class BatchM1OptimiserFixesTest extends AbstractCairoTest {
                 execute("INSERT INTO secret VALUES (42)");
 
                 // M1-H1 (a): NULL constant in AND/OR short-circuit emits typed BOOLEAN (never ColumnType.NULL).
-                assertBatchMatchesLegacy("""
+                assertBatch("""
                         SELECT id, a
                         FROM (SELECT id, NULL a FROM t UNION ALL SELECT id, b a FROM t)
                         WHERE (a AND id > 0) OR id = 2
-                        ORDER BY id, a""");
-                assertBatchMatchesLegacy("""
+                        ORDER BY id, a""", """
+                        id\ta
+                        1\ttrue
+                        2\tfalse
+                        2\tfalse
+                        """);
+                assertBatch("""
                         SELECT id, a
                         FROM (SELECT id, NULL a FROM t UNION ALL SELECT id, b a FROM t)
                         WHERE NOT (a AND id = 1)
-                        ORDER BY id, a""");
-                assertBatchMatchesLegacy("""
+                        ORDER BY id, a""", """
+                        id\ta
+                        1\tfalse
+                        2\tfalse
+                        2\tfalse
+                        """);
+                assertBatch("""
                         SELECT id, a
                         FROM (SELECT id, NULL a FROM t UNION ALL SELECT id, b a FROM t)
                         WHERE (false OR a) OR id = 2
-                        ORDER BY id, a""");
-                assertBatchMatchesLegacy("""
+                        ORDER BY id, a""", """
+                        id\ta
+                        1\ttrue
+                        2\tfalse
+                        2\tfalse
+                        """);
+                assertBatch("""
                         SELECT t.id, r.b
                         FROM t LEFT JOIN t r ON t.id = r.id AND r.id = 99
                         WHERE (r.b AND true) OR (false OR NULL) OR t.id = 1
-                        ORDER BY t.id""");
+                        ORDER BY t.id""", """
+                        id\tb
+                        1\tfalse
+                        """);
 
                 // R2-H1: non-constant ColumnType.NULL expression/column in AND(TRUE, flag) / OR(FALSE, flag) must NOT
                 // be returned directly as a non-BOOLEAN predicate (which trips PlanVerifier.PREDICATE_TYPE under
@@ -476,31 +501,38 @@ public class BatchM1OptimiserFixesTest extends AbstractCairoTest {
                 // ColumnType.NULL argument into AND/OR.
                 // The inner LIMIT 10 keeps `flag` as a ColumnExpression(ColumnType.NULL) while the outer projection
                 // substitutes `a -> 1` into NullRowEvaluator.foldConstants().
-                assertBatchMatchesLegacy("""
+                assertBatch("""
                         SELECT id, flag
                         FROM (SELECT 1 a, flag, id FROM (SELECT NULL flag, id FROM t LIMIT 10))
                         WHERE a = 99 OR flag
-                        ORDER BY id""");
-                assertBatchMatchesLegacy("""
+                        ORDER BY id""", "id\tflag\n");
+                assertBatch("""
                         SELECT id, flag
                         FROM (SELECT 1 a, flag, id FROM (SELECT NULL flag, id FROM t LIMIT 10))
                         WHERE (a = 1 AND flag) OR false
-                        ORDER BY id""");
-                assertBatchMatchesLegacy("""
+                        ORDER BY id""", "id\tflag\n");
+                assertBatch("""
                         SELECT id, flag
                         FROM (SELECT 1 a, flag, id FROM (SELECT NULL flag, id FROM t LIMIT 10))
                         WHERE NOT (a = 1 AND flag)
-                        ORDER BY id""");
-                assertBatchMatchesLegacy("""
+                        ORDER BY id""", """
+                        id\tflag
+                        1\tnull
+                        2\tnull
+                        """);
+                assertBatch("""
                         SELECT id, flag
                         FROM (SELECT 1 a, flag, id FROM (SELECT NULL flag, id FROM t LIMIT 10))
                         WHERE (a = 1 AND flag) OR id = 2
-                        ORDER BY id""");
-                assertBatchMatchesLegacy("""
+                        ORDER BY id""", """
+                        id\tflag
+                        2\tnull
+                        """);
+                assertBatch("""
                         SELECT id, flag
                         FROM (SELECT 1 a, flag, id FROM (SELECT NULL flag, id FROM t LIMIT 10))
                         WHERE a = 1 AND (flag OR false)
-                        ORDER BY id""");
+                        ORDER BY id""", "id\tflag\n");
                 TestUtils.assertEquals("id\tflag\n", rows(QueryEngine.BATCH, """
                         SELECT id, flag
                         FROM (SELECT 1 a, CASE WHEN id > 0 THEN NULL ELSE NULL END flag, id FROM (SELECT id FROM t LIMIT 10))
@@ -577,15 +609,13 @@ public class BatchM1OptimiserFixesTest extends AbstractCairoTest {
                             WHERE m1_null_eval_obs(id) AND a = 1
                             ORDER BY id""";
                     obsCalls.set(0);
-                    final String batch = rows(QueryEngine.BATCH, obsSql);
-                    final int batchCalls = obsCalls.get();
-                    obsCalls.set(0);
-                    final String legacy = rows(QueryEngine.LEGACY, obsSql);
-                    final int legacyCalls = obsCalls.get();
-                    TestUtils.assertEquals(legacy, batch);
+                    assertBatch(obsSql, """
+                            id\ta
+                            1\t1
+                            2\t1
+                            """);
                     // Both branches must evaluate m1_null_eval_obs(id) before a = 1 (4 rows total, not 2).
-                    Assert.assertEquals(legacyCalls, batchCalls);
-                    Assert.assertEquals(4, batchCalls);
+                    Assert.assertEquals(4, obsCalls.get());
                 } finally {
                     unregisterFunc("m1_null_eval_obs");
                 }
@@ -643,7 +673,12 @@ public class BatchM1OptimiserFixesTest extends AbstractCairoTest {
                                sum(CASE WHEN false AND (x = (SELECT max(v) FROM secret)) THEN 0 ELSE x END)
                                    OVER (ORDER BY ts ROWS BETWEEN CURRENT ROW AND CURRENT ROW) s
                         FROM t""";
-                assertBatchMatchesLegacy(curWinSelect + " ORDER BY id");
+                assertBatch(curWinSelect + " ORDER BY id", """
+                        id\ts
+                        1\t10.0
+                        2\t20.0
+                        3\t30.0
+                        """);
 
                 final QueryEngine prev = sqlExecutionContext.getQueryEngine();
                 sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
@@ -689,14 +724,10 @@ public class BatchM1OptimiserFixesTest extends AbstractCairoTest {
                             WHERE (SELECT max(v) FROM d WHERE m1_r2_obs_bool(v)) > 0 AND a = 99
                             ORDER BY id""";
                     boolCalls.set(0);
-                    final String batchNullEval = rows(QueryEngine.BATCH, nullEvalSql);
-                    final int batchNullEvalCalls = boolCalls.get();
-                    boolCalls.set(0);
-                    final String legacyNullEval = rows(QueryEngine.LEGACY, nullEvalSql);
-                    TestUtils.assertEquals(legacyNullEval, batchNullEval);
+                    assertBatch(nullEvalSql, "id\ta\n");
                     Assert.assertTrue(
-                            "NullRowEvaluator must not drop observed host call inside nested subquery, calls=" + batchNullEvalCalls,
-                            batchNullEvalCalls > 0
+                            "NullRowEvaluator must not drop observed host call inside nested subquery, calls=" + boolCalls.get(),
+                            boolCalls.get() > 0
                     );
 
                     // R2-H2 (b): SubqueryMerge & PlanMatcher must NOT merge equal outer subqueries whose inner
@@ -706,13 +737,9 @@ public class BatchM1OptimiserFixesTest extends AbstractCairoTest {
                             WHERE v < (SELECT max(v) FROM d WHERE v > (SELECT min(w) FROM e WHERE m1_r2_obs_bool(w)))
                                OR v > (SELECT max(v) FROM d WHERE v > (SELECT min(w) FROM e WHERE m1_r2_obs_bool(w)))""";
                     boolCalls.set(0);
-                    final String batchMerge = rows(QueryEngine.BATCH, mergeSql);
-                    final int batchMergeCalls = boolCalls.get();
-                    boolCalls.set(0);
-                    final String legacyMerge = rows(QueryEngine.LEGACY, mergeSql);
-                    TestUtils.assertEquals(legacyMerge, batchMerge);
+                    assertBatch(mergeSql, "count\n4\n");
                     // Both unmerged outer subqueries scan e (2 rows each -> 4 calls total, not 2).
-                    Assert.assertEquals("nested observed host call must prevent SubqueryMerge", 4, batchMergeCalls);
+                    Assert.assertEquals("nested observed host call must prevent SubqueryMerge", 4, boolCalls.get());
 
                     // R2-H2 (c): SubplanSharing & PlanMatcher must NOT share CTE/subplan reads whose filter
                     // contains a nested subquery calling an observed host function.
@@ -729,29 +756,27 @@ public class BatchM1OptimiserFixesTest extends AbstractCairoTest {
                                 sharingPlan.contains("Shared Read")
                         );
                         boolCalls.set(0);
-                        final String batchSharing = rows(QueryEngine.BATCH, sharingSql);
-                        final int batchSharingCalls = boolCalls.get();
-                        boolCalls.set(0);
-                        final String legacySharing = rows(QueryEngine.LEGACY, sharingSql);
-                        TestUtils.assertEquals(legacySharing, batchSharing);
-                        Assert.assertEquals("unshared CTE reads must execute nested observed subquery twice", 4, batchSharingCalls);
+                        assertBatch(sharingSql, "count\n3\n");
+                        Assert.assertEquals("unshared CTE reads must execute nested observed subquery twice", 4, boolCalls.get());
                     } finally {
                         engine.getBatchTestHooks().setSmallDataShared(false);
                     }
 
                     // R2-H2 (d): WindowCallReduction must NOT fold beyond-frame nth_value when its argument
                     // contains a nested subquery calling an observed host function.
+                    final String expectedNth = """
+                            id\tnv
+                            1\tnull
+                            2\tnull
+                            3\tnull
+                            """;
                     final String nthNestedSql = """
                             SELECT id, nth_value((v = (SELECT max(m1_r2_obs_int(w)) FROM e))::INT, 5)
                                 OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) nv
                             FROM d ORDER BY id""";
                     intCalls.set(0);
-                    final String batchNth = rows(QueryEngine.BATCH, nthNestedSql);
-                    final int batchNthCalls = intCalls.get();
-                    intCalls.set(0);
-                    final String legacyNth = rows(QueryEngine.LEGACY, nthNestedSql);
-                    TestUtils.assertEquals(legacyNth, batchNth);
-                    Assert.assertTrue("beyond-frame nth_value must not drop nested observed subquery", batchNthCalls > 0);
+                    assertBatch(nthNestedSql, expectedNth);
+                    Assert.assertTrue("beyond-frame nth_value must not drop nested observed subquery", intCalls.get() > 0);
                     TestUtils.assertContains(explain(QueryEngine.BATCH, nthNestedSql), "Window");
 
                     // Also test doubly-nested subquery (subquery inside subquery inside beyond-frame nth_value)
@@ -761,12 +786,8 @@ public class BatchM1OptimiserFixesTest extends AbstractCairoTest {
                                 OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) nv
                             FROM d ORDER BY id""";
                     intCalls.set(0);
-                    final String batchDoublyNth = rows(QueryEngine.BATCH, doublyNestedNthSql);
-                    final int batchDoublyNthCalls = intCalls.get();
-                    intCalls.set(0);
-                    final String legacyDoublyNth = rows(QueryEngine.LEGACY, doublyNestedNthSql);
-                    TestUtils.assertEquals(legacyDoublyNth, batchDoublyNth);
-                    Assert.assertTrue("beyond-frame nth_value must not drop doubly-nested observed subquery", batchDoublyNthCalls > 0);
+                    assertBatch(doublyNestedNthSql, expectedNth);
+                    Assert.assertTrue("beyond-frame nth_value must not drop doubly-nested observed subquery", intCalls.get() > 0);
                     TestUtils.assertContains(explain(QueryEngine.BATCH, doublyNestedNthSql), "Window");
                 } finally {
                     unregisterFunc("m1_r2_obs_bool");
@@ -785,6 +806,14 @@ public class BatchM1OptimiserFixesTest extends AbstractCairoTest {
             execute("CREATE TABLE t (id INT, k INT, v LONG)");
             execute("INSERT INTO t SELECT x::INT, (x % 5)::INT, x * 10 FROM long_sequence(50)");
 
+            final String expectedGroupedSums = """
+                    k\tsa\tsb
+                    0\t2750\t2750
+                    1\t2350\t2350
+                    2\t2450\t2450
+                    3\t2550\t2550
+                    4\t2650\t2650
+                    """;
             // M1-H5 (a): SubplanSharing must not merge scans that match different read_mode rules.
             // EXPLAIN prints non-default read modes (read: io) and omits default mmap; two separate scans with one read: io proves no merge occurred.
             final String sharingSql = """
@@ -792,7 +821,7 @@ public class BatchM1OptimiserFixesTest extends AbstractCairoTest {
                     FROM (SELECT k, sum(v) s FROM t a GROUP BY k) a
                     JOIN (SELECT k, sum(v) s FROM t b GROUP BY k) b ON a.k = b.k
                     ORDER BY a.k""";
-            assertBatchMatchesLegacy(sharingSql);
+            assertBatch(sharingSql, expectedGroupedSums);
             final String sharingPlan = explain(QueryEngine.BATCH, sharingSql);
             Assert.assertFalse("read_mode hints must not be spuriously ignored\n" + sharingPlan, sharingPlan.contains(" ignored: "));
             Assert.assertFalse("scans with different read_mode rules must not share\n" + sharingPlan, sharingPlan.contains("Shared Read"));
@@ -805,7 +834,7 @@ public class BatchM1OptimiserFixesTest extends AbstractCairoTest {
                     FROM (SELECT k, sum(v) s FROM t a GROUP BY k) a
                     JOIN (SELECT k, sum(v) s FROM t b GROUP BY k) b ON a.k = b.k
                     ORDER BY a.k""";
-            assertBatchMatchesLegacy(sharedSameRuleSql);
+            assertBatch(sharedSameRuleSql, expectedGroupedSums);
             final String sharedSameRulePlan = explain(QueryEngine.BATCH, sharedSameRuleSql);
             Assert.assertFalse(sharedSameRulePlan, sharedSameRulePlan.contains(" ignored: "));
             TestUtils.assertContains(sharedSameRulePlan, "Shared Read");
@@ -816,7 +845,7 @@ public class BatchM1OptimiserFixesTest extends AbstractCairoTest {
                     SELECT /*+ read_mode((io a) (mmap b)) */ count()
                     FROM t c
                     WHERE v <= (SELECT sum(v) FROM t a) AND v >= (SELECT sum(v) FROM t b)""";
-            assertBatchMatchesLegacy(mergeSql);
+            assertBatch(mergeSql, "count\n0\n");
             final String mergePlan = explain(QueryEngine.BATCH, mergeSql);
             Assert.assertFalse("read_mode hints must not be spuriously ignored\n" + mergePlan, mergePlan.contains(" ignored: "));
             Assert.assertEquals("SubqueryMerge must keep both subquery scans separate when read_mode rules differ\n" + mergePlan,
@@ -825,12 +854,18 @@ public class BatchM1OptimiserFixesTest extends AbstractCairoTest {
                     1, countOccurrences(mergePlan, "read: io"));
 
             // WindowRewrite / WindowMatch must not merge scans with different read_mode rules.
+            final StringBuilder expectedWindow = new StringBuilder("id\tm\n");
+            for (int id = 1; id <= 50; id++) {
+                final int k = id % 5;
+                final long maxV = (k == 0 ? 50 : 45 + k) * 10L;
+                expectedWindow.append(id).append('\t').append(maxV).append('\n');
+            }
             final String windowSql = """
                     SELECT /*+ read_mode((io f) (mmap q_t)) use_window(@q) */ f.id, q.m
                     FROM t f
                     JOIN (SELECT /*+ qb_name(q) */ k, max(v) m FROM t q_t GROUP BY k) q ON q.k = f.k
                     ORDER BY f.id""";
-            assertBatchMatchesLegacy(windowSql);
+            assertBatch(windowSql, expectedWindow);
             final String windowPlan = explain(QueryEngine.BATCH, windowSql);
             Assert.assertFalse("read_mode rules must not be silently dropped\n" + windowPlan, windowPlan.contains("read_mode("));
             Assert.assertEquals("WindowMatch must keep two scans when read_mode rules differ\n" + windowPlan, 2, countOccurrences(windowPlan, "Table Scan"));
@@ -844,23 +879,22 @@ public class BatchM1OptimiserFixesTest extends AbstractCairoTest {
                         SELECT count() FROM t
                         WHERE v <= (SELECT sum(m1_pm_obs(id)) FROM t) AND v >= (SELECT sum(m1_pm_obs(id)) FROM t)""";
                 obsCalls.set(0);
-                final String batchMerge = rows(QueryEngine.BATCH, obsSubqueryMerge);
-                final int mergeCallCount = obsCalls.get();
-                obsCalls.set(0);
-                final String legacyMerge = rows(QueryEngine.LEGACY, obsSubqueryMerge);
-                TestUtils.assertEquals(legacyMerge, batchMerge);
-                Assert.assertEquals("SubqueryMerge must not merge observed subqueries", 100, mergeCallCount);
+                assertBatch(obsSubqueryMerge, "count\n0\n");
+                Assert.assertEquals("SubqueryMerge must not merge observed subqueries", 100, obsCalls.get());
 
                 final String obsSubplanSharing = """
                         WITH c AS (SELECT k, sum(m1_pm_obs(id)) s FROM t GROUP BY k)
                         SELECT a.k, a.s sa, b.s sb FROM c a JOIN c b ON a.k = b.k ORDER BY a.k""";
                 obsCalls.set(0);
-                final String batchShare = rows(QueryEngine.BATCH, obsSubplanSharing);
-                final int shareCallCount = obsCalls.get();
-                obsCalls.set(0);
-                final String legacyShare = rows(QueryEngine.LEGACY, obsSubplanSharing);
-                TestUtils.assertEquals(legacyShare, batchShare);
-                Assert.assertEquals("SubplanSharing must not merge observed CTE copies", 100, shareCallCount);
+                assertBatch(obsSubplanSharing, """
+                        k\tsa\tsb
+                        0\t275\t275
+                        1\t235\t235
+                        2\t245\t245
+                        3\t255\t255
+                        4\t265\t265
+                        """);
+                Assert.assertEquals("SubplanSharing must not merge observed CTE copies", 100, obsCalls.get());
             } finally {
                 unregisterFunc("m1_pm_obs");
             }
@@ -878,8 +912,23 @@ public class BatchM1OptimiserFixesTest extends AbstractCairoTest {
                 writeParquetTable("pq_small2", "SELECT (x % 7)::INT k, x v2 FROM long_sequence(20)", "m1_small2.parquet");
 
                 // Single-step BuildSide.SMALLER still plans both IF_SLAVE_BUILT and IF_MASTER_BUILT.
+                final StringBuilder expectedSingle = new StringBuilder("id\tv1\n");
+                final StringBuilder expectedMulti = new StringBuilder("id\tv1\tv2\n");
+                for (int id = 1; id <= 200; id++) {
+                    final int k = id % 7;
+                    for (int v1 = 1; v1 <= 40; v1++) {
+                        if (v1 % 7 == k) {
+                            expectedSingle.append(id).append('\t').append(v1).append('\n');
+                            for (int v2 = 1; v2 <= 20; v2++) {
+                                if (v2 % 7 == k) {
+                                    expectedMulti.append(id).append('\t').append(v1).append('\t').append(v2).append('\n');
+                                }
+                            }
+                        }
+                    }
+                }
                 final String singleSql = "SELECT /*+ runtime_filter */ f.id, p1.v1 FROM fact f JOIN read_parquet('m1_small1.parquet') p1 ON f.k = p1.k ORDER BY 1, 2";
-                assertBatchMatchesLegacy(singleSql);
+                assertBatch(singleSql, expectedSingle);
                 inspectRuntimeFilterCatalog(singleSql, catalog -> {
                     Assert.assertEquals(2, catalog.getFilterCount());
                     Assert.assertEquals(Condition.IF_SLAVE_BUILT, catalog.getFilter(0).getCondition());
@@ -894,9 +943,9 @@ public class BatchM1OptimiserFixesTest extends AbstractCairoTest {
                         JOIN read_parquet('m1_small1.parquet') p1 ON f.k = p1.k
                         JOIN read_parquet('m1_small2.parquet') p2 ON f.k = p2.k
                         ORDER BY 1, 2, 3""";
-                assertBatchMatchesLegacy(multiSql);
+                assertBatch(multiSql, expectedMulti);
                 // Also run under parallel(1) to verify serial execution completes cleanly with no deadlock.
-                assertBatchMatchesLegacy(multiSql.replace("runtime_filter", "parallel(1) runtime_filter"));
+                assertBatch(multiSql.replace("runtime_filter", "parallel(1) runtime_filter"), expectedMulti);
 
                 inspectRuntimeFilterCatalog(multiSql, catalog -> {
                     boolean hasStep2PushingIntoStep1Side = false;
@@ -996,13 +1045,19 @@ public class BatchM1OptimiserFixesTest extends AbstractCairoTest {
             execute("CREATE TABLE t2 (a INT, b LONG)");
             execute("INSERT INTO t2 VALUES (2, 20), (3, 30)");
 
-            final String[] setOps = {"UNION ALL", "UNION", "EXCEPT", "INTERSECT"};
+            final String[][] setOps = {
+                    {"UNION ALL", "a\n3\n3\n2\n1\n"},
+                    {"UNION", "a\n3\n2\n1\n"},
+                    {"EXCEPT", "a\n1\n"},
+                    {"INTERSECT", "a\n3\n"}
+            };
             final QueryEngine prev = sqlExecutionContext.getQueryEngine();
             try {
-                for (String op : setOps) {
+                for (String[] setOp : setOps) {
+                    final String op = setOp[0];
+                    final String expected = setOp[1];
                     final String sql = "SELECT /*+ query_engine(batch) read_mode(io) parallel(1) */ a FROM t1 "
                             + op + " SELECT a FROM t2 ORDER BY -row_number() OVER (ORDER BY a)";
-                    final String expected = rows(QueryEngine.LEGACY, withoutHints(sql));
 
                     // Compile under LEGACY default: outermost query_engine(batch), read_mode(io), parallel(1) must all take effect!
                     sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
@@ -1034,7 +1089,7 @@ public class BatchM1OptimiserFixesTest extends AbstractCairoTest {
                 Assert.assertTrue(parenPlan, parenPlan.contains("| Id |"));
                 Assert.assertTrue(parenPlan, parenPlan.contains("read: io"));
                 Assert.assertFalse(parenPlan, parenPlan.contains(" ignored: "));
-                TestUtils.assertEquals(rows(QueryEngine.LEGACY, withoutHints(parenSql)), rows(QueryEngine.LEGACY, parenSql));
+                TestUtils.assertEquals("a\n3\n3\n2\n1\n", rows(QueryEngine.LEGACY, parenSql));
 
                 // Inside a genuine subquery, those hints are NOT outermost and must still be reported as ignored.
                 final String nestedSql = "SELECT * FROM ("
@@ -1059,7 +1114,11 @@ public class BatchM1OptimiserFixesTest extends AbstractCairoTest {
             execute("INSERT INTO b VALUES (11, 10), (12, 20)");
 
             final String query = " a.id aid, b.id bid FROM a JOIN b ON a.k = b.k ORDER BY aid, bid";
-            final String expected = rows(QueryEngine.LEGACY, "SELECT" + query);
+            final String expected = """
+                    aid\tbid
+                    1\t11
+                    2\t12
+                    """;
 
             final String[][] cases = {
                     // Empty quoted identifier "" must be rejected by SqlHintParser.isName (not accepted as a valid name).
@@ -1104,12 +1163,8 @@ public class BatchM1OptimiserFixesTest extends AbstractCairoTest {
                         WHERE amount = (SELECT max(amount) FROM totals) AND m1_share_obs(shop) > 0
                         ORDER BY shop""";
                 obsCalls.set(0);
-                final String batchFilter = rows(QueryEngine.BATCH, filterSql);
-                final int filterBatchCalls = obsCalls.get();
-                obsCalls.set(0);
-                final String legacyFilter = rows(QueryEngine.LEGACY, filterSql);
-                TestUtils.assertEquals(legacyFilter, batchFilter);
-                Assert.assertEquals("observed remainder must not run before scalar comparison in FilterPlan", 1, filterBatchCalls);
+                assertBatch(filterSql, "shop\n2\n");
+                Assert.assertEquals("observed remainder must not run before scalar comparison in FilterPlan", 1, obsCalls.get());
 
                 // M1-M3 (JoinPlan post-join filter): same check on a join's post-join filter.
                 final String joinSql = """
@@ -1118,12 +1173,8 @@ public class BatchM1OptimiserFixesTest extends AbstractCairoTest {
                         WHERE t.amount = (SELECT max(amount) FROM totals) AND m1_share_obs(s.w) > 0
                         ORDER BY t.shop""";
                 obsCalls.set(0);
-                final String batchJoin = rows(QueryEngine.BATCH, joinSql);
-                final int joinBatchCalls = obsCalls.get();
-                obsCalls.set(0);
-                final String legacyJoin = rows(QueryEngine.LEGACY, joinSql);
-                TestUtils.assertEquals(legacyJoin, batchJoin);
-                Assert.assertEquals("observed remainder must not run before scalar comparison in JoinPlan", 1, joinBatchCalls);
+                assertBatch(joinSql, "shop\n2\n");
+                Assert.assertEquals("observed remainder must not run before scalar comparison in JoinPlan", 1, obsCalls.get());
             } finally {
                 unregisterFunc("m1_share_obs");
             }
@@ -1145,55 +1196,57 @@ public class BatchM1OptimiserFixesTest extends AbstractCairoTest {
                 final AtomicInteger obsCalls = new AtomicInteger();
                 registerObservedIntFunc("m1_win_obs", obsCalls);
                 try {
-                    // Inverted frame (hi < lo): both LEGACY (BaseNullFunction is ZERO_PASS) and BATCH fold to NULL
-                    // without passing an invalid hi < lo frame to the native window kernel.
+                    // Inverted frame (hi < lo): folds to NULL without passing an invalid hi < lo frame to the native window kernel.
                     final String emptyFrameSql = """
                             SELECT id, sum(m1_win_obs(x)) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 2 PRECEDING) s
                             FROM t ORDER BY id""";
                     obsCalls.set(0);
-                    final String batchEmpty = rows(QueryEngine.BATCH, emptyFrameSql);
-                    final int emptyCalls = obsCalls.get();
-                    obsCalls.set(0);
-                    final String legacyEmpty = rows(QueryEngine.LEGACY, emptyFrameSql);
-                    final int legacyEmptyCalls = obsCalls.get();
-                    TestUtils.assertEquals(legacyEmpty, batchEmpty);
-                    Assert.assertEquals("inverted-frame call count must match LEGACY", legacyEmptyCalls, emptyCalls);
+                    assertBatch(emptyFrameSql, """
+                            id\ts
+                            1\tnull
+                            2\tnull
+                            3\tnull
+                            """);
+                    Assert.assertEquals("inverted-frame must fold without invoking observed argument", 0, obsCalls.get());
 
                     // Non-inverted beyond-frame nth_value: WindowCallReduction must NOT drop observed calls.
                     final String nthBeyondFrameSql = """
                             SELECT id, nth_value(m1_win_obs(x), 5) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) nv
                             FROM t ORDER BY id""";
                     obsCalls.set(0);
-                    final String batchNth = rows(QueryEngine.BATCH, nthBeyondFrameSql);
-                    final int nthCalls = obsCalls.get();
-                    obsCalls.set(0);
-                    final String legacyNth = rows(QueryEngine.LEGACY, nthBeyondFrameSql);
-                    TestUtils.assertEquals(legacyNth, batchNth);
-                    Assert.assertEquals("beyond-frame nth_value reduction must not drop observed call", 3, nthCalls);
+                    assertBatch(nthBeyondFrameSql, """
+                            id\tnv
+                            1\tnull
+                            2\tnull
+                            3\tnull
+                            """);
+                    Assert.assertEquals("beyond-frame nth_value reduction must not drop observed call", 3, obsCalls.get());
 
                     // Unordered rank() with observed PARTITION BY: WindowCallReduction must NOT drop observed calls.
                     final String rankPartSql = """
                             SELECT id, rank() OVER (PARTITION BY m1_win_obs(x)) r
                             FROM t ORDER BY id""";
                     obsCalls.set(0);
-                    final String batchRank = rows(QueryEngine.BATCH, rankPartSql);
-                    final int rankCalls = obsCalls.get();
-                    obsCalls.set(0);
-                    final String legacyRank = rows(QueryEngine.LEGACY, rankPartSql);
-                    TestUtils.assertEquals(legacyRank, batchRank);
-                    Assert.assertEquals("rank() reduction must not drop observed PARTITION BY call", 3, rankCalls);
+                    assertBatch(rankPartSql, """
+                            id\tr
+                            1\t1
+                            2\t1
+                            3\t1
+                            """);
+                    Assert.assertEquals("rank() reduction must not drop observed PARTITION BY call", 3, obsCalls.get());
 
                     // Current-row frame with observed PARTITION BY: WindowCallReduction must NOT strip observed PARTITION BY.
                     final String currentRowPartSql = """
                             SELECT id, first_value(x) OVER (PARTITION BY m1_win_obs(x) ROWS BETWEEN CURRENT ROW AND CURRENT ROW) fv
                             FROM t ORDER BY id""";
                     obsCalls.set(0);
-                    final String batchCur = rows(QueryEngine.BATCH, currentRowPartSql);
-                    final int curCalls = obsCalls.get();
-                    obsCalls.set(0);
-                    final String legacyCur = rows(QueryEngine.LEGACY, currentRowPartSql);
-                    TestUtils.assertEquals(legacyCur, batchCur);
-                    Assert.assertEquals("current-row reduction must not drop observed PARTITION BY call", 3, curCalls);
+                    assertBatch(currentRowPartSql, """
+                            id\tfv
+                            1\t10
+                            2\t20
+                            3\t30
+                            """);
+                    Assert.assertEquals("current-row reduction must not drop observed PARTITION BY call", 3, obsCalls.get());
                 } finally {
                     unregisterFunc("m1_win_obs");
                 }
@@ -1271,7 +1324,14 @@ public class BatchM1OptimiserFixesTest extends AbstractCairoTest {
                             GROUP BY k
                         ) q ON p.k = q.k
                         ORDER BY p.id""";
-                assertBatchMatchesLegacy(sql);
+                assertBatch(sql, """
+                        id\tc\tsc
+                        1\t25\t70
+                        2\t45\t70
+                        3\t15\t50
+                        4\t35\t50
+                        5\t19\t19
+                        """);
                 final String plan = explain(QueryEngine.BATCH, sql);
                 Assert.assertFalse("use_window(@q) should rewrite chained intra-projection cleanly\n" + plan, plan.contains(" ignored: "));
                 TestUtils.assertContains(plan, "Window");
@@ -1288,7 +1348,13 @@ public class BatchM1OptimiserFixesTest extends AbstractCairoTest {
                         ) q ON p.k = q.k
                         WHERE p.c > 15
                         ORDER BY p.id""";
-                assertBatchMatchesLegacy(filteredSql);
+                assertBatch(filteredSql, """
+                        id\tc\tsc
+                        1\t25\t70
+                        2\t45\t70
+                        4\t35\t35
+                        5\t19\t19
+                        """);
                 final String filteredPlan = explain(QueryEngine.BATCH, filteredSql);
                 Assert.assertFalse("use_window(@q) with filtered chained alias must not fail\n" + filteredPlan, filteredPlan.contains(" ignored: "));
                 TestUtils.assertContains(filteredPlan, "Window");
@@ -1298,10 +1364,8 @@ public class BatchM1OptimiserFixesTest extends AbstractCairoTest {
         }
     }
 
-    private static void assertBatchMatchesLegacy(String sql) throws SqlException {
-        final String expected = rows(QueryEngine.LEGACY, withoutHints(sql));
-        final String actual = rows(QueryEngine.BATCH, sql);
-        TestUtils.assertEquals(sql, expected, actual);
+    private static void assertBatch(String sql, CharSequence expected) throws SqlException {
+        TestUtils.assertEquals(sql, expected, rows(QueryEngine.BATCH, sql));
     }
 
     private static String explain(QueryEngine engineMode, String sql) throws SqlException {
@@ -1336,10 +1400,6 @@ public class BatchM1OptimiserFixesTest extends AbstractCairoTest {
             from += needle.length();
         }
         return count;
-    }
-
-    private static String withoutHints(String sql) {
-        return sql.replaceAll("/\\*\\+[^*]*\\*/", "");
     }
 
     private void assertViewMetadataSubqueryRejected(String sql, String functionName) throws SqlException {

@@ -209,9 +209,17 @@ final class OrderPlanning implements OptimiserPass {
                 || sort.getColumnIds().getQuick(0) == timestampId && sort.getDirections().getQuick(0) == SortDirection.DESCENDING);
     }
 
+    static boolean isMarkoutHorizonSort(SortPlan sort) {
+        return matchMarkoutHorizon(sort, false);
+    }
+
     private static void markMarkoutHorizon(SortPlan sort) {
+        matchMarkoutHorizon(sort, true);
+    }
+
+    private static boolean matchMarkoutHorizon(SortPlan sort, boolean mark) {
         if (sort.getColumnIds().size() != 1 || sort.getDirections().getQuick(0) != SortDirection.ASCENDING || sort.hasNullPlacement()) {
-            return;
+            return false;
         }
         int columnId = sort.getColumnIds().getQuick(0);
         LogicalPlan plan = sort.getChild();
@@ -227,48 +235,56 @@ final class OrderPlanning implements OptimiserPass {
                     && ArithmeticFunctionFactory.operationOf(call) == ArithmeticFunctionFactory.Operation.ADD
                     && call.argumentAt(0) instanceof ColumnExpression left
                     && call.argumentAt(1) instanceof ColumnExpression right) {
-                markMarkoutHorizon(sort, plan, left.getColumnId(), right.getColumnId());
+                return matchMarkoutHorizon(sort, plan, left.getColumnId(), right.getColumnId(), mark);
             }
-            return;
+            return false;
         }
+        return false;
     }
 
-    private static void markMarkoutHorizon(SortPlan sort, LogicalPlan plan, int leftId, int rightId) {
+    private static boolean matchMarkoutHorizon(SortPlan sort, LogicalPlan plan, int leftId, int rightId, boolean mark) {
         while (plan instanceof ProjectPlan project) {
             final ColumnExpression left = LogicalPlans.passedColumn(project, leftId);
             final ColumnExpression right = LogicalPlans.passedColumn(project, rightId);
             if (left == null || right == null) {
-                return;
+                return false;
             }
             leftId = left.getColumnId();
             rightId = right.getColumnId();
             plan = project.getChild();
         }
         if (!(plan instanceof JoinPlan join)) {
-            return;
+            return false;
         }
         final ObjList<JoinInput> inputs = join.getOrderedInputs();
         if (inputs.size() != 2) {
-            return;
+            return false;
         }
         final JoinInput slave = inputs.getQuick(1);
         if (slave.getJoinType() != JoinKind.CROSS || (slave.getHints() & JoinInput.HINT_MARKOUT_HORIZON) == 0
                 || inputs.getQuick(0).getInput() == null || slave.getInput() == null) {
-            return;
+            return false;
         }
         final int timestampId = inputs.getQuick(0).getInput().getOutput().getTimestampColumnId();
         final OutputSchema slaveOutput = slave.getInput().getOutput();
         if (timestampId < 0) {
-            return;
+            return false;
         }
         if (leftId == timestampId && slaveOutput.getColumnIndexById(rightId) >= 0) {
-            slave.setMarkout(timestampId, rightId);
+            if (mark) {
+                slave.setMarkout(timestampId, rightId);
+            }
         } else if (rightId == timestampId && slaveOutput.getColumnIndexById(leftId) >= 0) {
-            slave.setMarkout(timestampId, leftId);
+            if (mark) {
+                slave.setMarkout(timestampId, leftId);
+            }
         } else {
-            return;
+            return false;
         }
-        sort.markMarkoutHorizon();
+        if (mark) {
+            sort.markMarkoutHorizon();
+        }
+        return true;
     }
 
     /**

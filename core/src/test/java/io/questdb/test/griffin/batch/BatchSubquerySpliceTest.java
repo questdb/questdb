@@ -33,6 +33,8 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.CursorPrinter;
 import io.questdb.cairo.GenericRecordMetadata;
 import io.questdb.cairo.ImplicitCastException;
+import io.questdb.cairo.MicrosTimestampDriver;
+import io.questdb.cairo.NanosTimestampDriver;
 import io.questdb.cairo.TableColumnMetadata;
 import io.questdb.cairo.sql.AtomicBooleanCircuitBreaker;
 import io.questdb.cairo.sql.BindVariableService;
@@ -55,6 +57,8 @@ import io.questdb.mp.WorkerPoolMode;
 import io.questdb.mp.continuation.FiberRuntime;
 import io.questdb.mp.continuation.LaunchResult;
 import io.questdb.std.IntList;
+import io.questdb.std.Numbers;
+import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.cutlass.pgwire.BasePGTest;
@@ -66,6 +70,15 @@ import org.junit.Test;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.Statement;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.TreeMap;
+import java.util.TreeSet;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
@@ -106,6 +119,91 @@ public class BatchSubquerySpliceTest extends BasePGTest {
                         FROM long_sequence(9_000)
                     ) TIMESTAMP(ts) PARTITION BY HOUR""", context);
 
+            // Precompute exact independent plain-Java reference outputs for all 9 combinations.
+            final long t2024 = parseMicros("2024-01-01");
+            final SpliceRow[] aBySym = new SpliceRow[8_000];
+            final List<SpliceRow> aMod3ByVc = new ArrayList<>();
+            final List<SpliceRow> aGt10 = new ArrayList<>();
+            final SpliceRow[] aComp = new SpliceRow[8_000];
+            final SpliceRow[] aLe6k = new SpliceRow[6_000];
+            final List<SpliceRow> aOdd = new ArrayList<>();
+            final SpliceRow[] aShared = new SpliceRow[5_000];
+            final List<SpliceRow> aUnion = new ArrayList<>();
+            final long[] aSampleSum = new long[401];
+            for (int x = 1; x <= 8_000; x++) {
+                final long ts = t2024 + (x / 2L) * 1_000_000L;
+                final String sym = "k" + (x % 17);
+                final String vc = "vc_" + (x % 23);
+                final long v = x * 3L;
+                aBySym[x - 1] = new SpliceRow(x, sym, ts, v, sym, vc, 0);
+                if (x % 3 != 0) {
+                    aMod3ByVc.add(new SpliceRow(x, vc, ts, v + 5L, vc, null, 0));
+                }
+                if (x > 10) {
+                    aGt10.add(new SpliceRow(x, "", ts, v * 2L, null, null, 0));
+                }
+                final String cs = "dyn_" + ((x % 11) % 9);
+                final String vcx = vc + "_x";
+                aComp[x - 1] = new SpliceRow(x, cs + "\0" + vcx, ts, v, cs, vcx, 0);
+                if (x <= 6_000) {
+                    aLe6k[x - 1] = new SpliceRow(x, sym, ts, v + 1L, sym, null, 0);
+                }
+                if (x % 2 == 1) {
+                    aOdd.add(new SpliceRow(x, sym, ts, v + 2L, null, null, 0));
+                }
+                if (x <= 5_000) {
+                    aShared[x - 1] = new SpliceRow(x, sym, ts, v + 10L, null, null, 0);
+                }
+                if (x <= 3_000) {
+                    aUnion.add(new SpliceRow(x, sym, ts, v, null, null, 0));
+                } else if (x > 5_000) {
+                    aUnion.add(new SpliceRow(x, sym, ts, v + 1L, null, null, 0));
+                }
+                aSampleSum[(x / 2) / 10] += v;
+            }
+            final SpliceRow[] aSample = new SpliceRow[401];
+            for (int bi = 0; bi <= 400; bi++) {
+                aSample[bi] = new SpliceRow(bi, "", t2024 + bi * 10_000_000L, aSampleSum[bi], null, null, 0);
+            }
+
+            final SpliceRow[] bByVc = new SpliceRow[9_000];
+            final List<SpliceRow> bEvenBySym = new ArrayList<>();
+            final List<SpliceRow> bGt20 = new ArrayList<>();
+            final SpliceRow[] bComp = new SpliceRow[9_000];
+            final SpliceRow[] bLe6k = new SpliceRow[6_000];
+            final List<SpliceRow> bEvenW3 = new ArrayList<>();
+            final SpliceRow[] bPlus2 = new SpliceRow[9_000];
+            final long[] bSampleSum = new long[201];
+            for (int x = 1; x <= 9_000; x++) {
+                final long ts = t2024 + (x / 3L) * 1_000_000L;
+                final String sym = "k" + ((x + 5) % 17);
+                final String vc = "vc_" + ((x + 3) % 23);
+                final long w = x * 7L;
+                bByVc[x - 1] = new SpliceRow(x, vc, ts, w, vc, null, 0);
+                if (x % 2 == 0) {
+                    bEvenBySym.add(new SpliceRow(x, sym, ts, w + 1L, sym, null, 0));
+                    bEvenW3.add(new SpliceRow(x, sym, ts, w + 3L, null, null, 0));
+                }
+                if (x > 20) {
+                    bGt20.add(new SpliceRow(x, "", ts, w * 3L, null, null, 0));
+                }
+                final String cs = "dyn_" + ((x % 11) % 9);
+                final String vcx = vc + "_x";
+                bComp[x - 1] = new SpliceRow(x, cs + "\0" + vcx, ts, w, cs, vcx, 0);
+                if (x <= 6_000) {
+                    bLe6k[x - 1] = new SpliceRow(x, sym, ts, w + 1L, sym, null, 0);
+                }
+                bPlus2[x - 1] = new SpliceRow(x, sym, ts, w + 2L, null, null, 0);
+                bSampleSum[(x / 3) / 15] += w;
+            }
+            final SpliceRow[] bSample = new SpliceRow[201];
+            for (int bi = 0; bi <= 200; bi++) {
+                bSample[bi] = new SpliceRow(bi, "", t2024 + bi * 15_000_000L, bSampleSum[bi], null, null, 0);
+            }
+
+            final String expTableSpliceSubq = formatSpliceIdStrIdVal("id\tsym\tsid\tw\n", aBySym, bEvenBySym.toArray(new SpliceRow[0]));
+            final String expSubqSpliceTable = formatSpliceIdStrIdVal("id\tvc\tbid\tw\n", aMod3ByVc.toArray(new SpliceRow[0]), bByVc);
+
             // 1) table SPLICE subquery: table side stays Table Scan (0 Splice Build on left), right has Splice Build
             final String tableSpliceSubq = """
                     SELECT a.id, a.sym, s.id sid, s.w
@@ -117,7 +215,7 @@ public class BatchSubquerySpliceTest extends BasePGTest {
                 Assert.assertEquals(plan, 1, countPlanLines(plan, "Splice Build", workers));
                 Assert.assertEquals(plan, 2, countPlanLines(plan, "Table Scan", workers));
             }
-            assertMatchesLegacy(compiler, context, tableSpliceSubq);
+            assertBatchMatchesExpected(compiler, context, tableSpliceSubq, expTableSpliceSubq);
 
             // 2) subquery SPLICE table: left has Splice Build, right stays Table Scan (0 Splice Build on right)
             final String subqSpliceTable = """
@@ -129,7 +227,7 @@ public class BatchSubquerySpliceTest extends BasePGTest {
                 TestUtils.assertContains(plan, "joins time ranges in parallel");
                 Assert.assertEquals(plan, 1, countPlanLines(plan, "Splice Build", workers));
             }
-            assertMatchesLegacy(compiler, context, subqSpliceTable);
+            assertBatchMatchesExpected(compiler, context, subqSpliceTable, expSubqSpliceTable);
 
             // 3) subquery SPLICE subquery (unkeyed, composite keyed, and INT-vs-LONG key cast)
             final String[] subqSubqQueries = {
@@ -170,22 +268,32 @@ public class BatchSubquerySpliceTest extends BasePGTest {
                             SELECT id, sym, v + 1 v, ts FROM a WHERE id > 5_000) ORDER BY ts) TIMESTAMP(ts)) l
                     SPLICE JOIN (SELECT id, sym, w + 2 w, ts FROM b) r ON (sym)""",
             };
-            for (String sql : subqSubqQueries) {
+            final String[] subqSubqExpected = {
+                    formatSpliceIdValIdVal("id\tv\trid\tw\n", aGt10.toArray(new SpliceRow[0]), bGt20.toArray(new SpliceRow[0])),
+                    formatSpliceComp("id\tcs\tvc\trid\tw\n", aComp, bComp),
+                    formatSpliceIdStrIdStr("id\tsym\trid\tks\n", aLe6k, bLe6k),
+                    formatSpliceIdValIdVal("id\tv\tbid\tw\n", aOdd.toArray(new SpliceRow[0]), bEvenW3.toArray(new SpliceRow[0])),
+                    formatSpliceIdValIdVal("id\tv\trid\trv\n", aShared, aShared),
+                    formatSpliceTsValTsVal("ts\ts\trts\trs\n", aSample, bSample),
+                    formatSpliceIdValIdVal("id\tv\trid\tw\n", aUnion.toArray(new SpliceRow[0]), bPlus2),
+            };
+            for (int i = 0; i < subqSubqQueries.length; i++) {
+                final String sql = subqSubqQueries[i];
                 if (workers > 1) {
                     final String plan = explainBatch(compiler, context, sql);
                     assertPlanLine(plan, "Splice Join", workers);
                     TestUtils.assertContains(plan, "joins time ranges in parallel");
                     Assert.assertTrue(sql + "\n" + plan, plan.contains("Splice Build"));
                 }
-                assertMatchesLegacy(compiler, context, sql);
+                assertBatchMatchesExpected(compiler, context, sql, subqSubqExpected[i]);
             }
 
             // Convert some partitions to Parquet and re-verify mixed native+Parquet subquery SPLICE
             engine.execute("ALTER TABLE a CONVERT PARTITION TO PARQUET WHERE ts >= '2024-01-01T01'", context);
             engine.execute("ALTER TABLE b CONVERT PARTITION TO PARQUET WHERE ts < '2024-01-01T01'", context);
-            assertMatchesLegacy(compiler, context, tableSpliceSubq);
-            assertMatchesLegacy(compiler, context, subqSpliceTable);
-            assertMatchesLegacy(compiler, context, subqSubqQueries[1]);
+            assertBatchMatchesExpected(compiler, context, tableSpliceSubq, expTableSpliceSubq);
+            assertBatchMatchesExpected(compiler, context, subqSpliceTable, expSubqSpliceTable);
+            assertBatchMatchesExpected(compiler, context, subqSubqQueries[1], subqSubqExpected[1]);
         };
 
         // Test across 0 (single-thread), 1, 4, and 8 workers!
@@ -259,6 +367,94 @@ public class BatchSubquerySpliceTest extends BasePGTest {
                     FROM a JOIN dim ON a.k = dim.k
                     SPLICE JOIN c ON (s)""",
             };
+            final long t2024 = parseMicros("2024-01-01");
+            final SpliceRow[] aAll = new SpliceRow[6_000];
+            final List<SpliceRow> aJoinDim = new ArrayList<>();
+            final SpliceRow[] aLeftDim = new SpliceRow[6_000];
+            for (int x = 1; x <= 6_000; x++) {
+                final int k = x % 13;
+                final String s = "s" + (x % 7);
+                final long ts = t2024 + x * 1_000_000L;
+                aAll[x - 1] = new SpliceRow(x, s, ts, 0L, null, null, k);
+                if (k >= 1) {
+                    aJoinDim.add(new SpliceRow(x, s, ts, k * 100L, null, null, k));
+                }
+                aLeftDim[x - 1] = new SpliceRow(x, s, ts, k > 3 ? k * 100L : Numbers.LONG_NULL, null, null, k);
+            }
+            final SpliceRow[] bRows = new SpliceRow[4_000];
+            for (int x = 1; x <= 4_000; x++) {
+                bRows[x - 1] = new SpliceRow(x, "s" + ((x + 2) % 7), t2024 + x * 1_500_000L, x * 5L, null, null, 0);
+            }
+            final SpliceRow[] cRows = new SpliceRow[3_500];
+            for (int x = 1; x <= 3_500; x++) {
+                cRows[x - 1] = new SpliceRow(x, "s" + ((x + 4) % 7), t2024 + x * 2_000_000L, x * 9L, null, null, 0);
+            }
+            final SpliceRow[] aJoinDimArr = aJoinDim.toArray(new SpliceRow[0]);
+            // a ASOF JOIN b ON (s)
+            final SpliceRow[] aAsofB = new SpliceRow[6_000];
+            final Map<String, Long> latestBv = new HashMap<>();
+            int bPos = 0;
+            for (int i = 0; i < 6_000; i++) {
+                while (bPos < bRows.length && bRows[bPos].ts <= aAll[i].ts) {
+                    latestBv.put(bRows[bPos].key, bRows[bPos].val);
+                    bPos++;
+                }
+                final long bv = latestBv.getOrDefault(aAll[i].key, Numbers.LONG_NULL);
+                aAsofB[i] = new SpliceRow(aAll[i].id, aAll[i].key, aAll[i].ts, bv, null, null, 0);
+            }
+            // (a JOIN dim) SPLICE c JOIN dim d2 ON a.k = d2.k (drops rows with NULL left!)
+            final StringSink q3Sink = new StringSink();
+            q3Sink.put("id\tfactor\tcid\tf2\n");
+            final long[] q5Stats = new long[4]; // count, sum(a.id), sum(dim.factor), sum(c.cv)
+            final boolean[] q5Has = new boolean[3];
+            runSplice(aJoinDimArr, cRows, (li, ri) -> {
+                q5Stats[0]++;
+                if (li >= 0) {
+                    final SpliceRow l = aJoinDimArr[li];
+                    q5Stats[1] += l.id;
+                    q5Stats[2] += l.val;
+                    q5Has[0] = true;
+                    q5Has[1] = true;
+                    q3Sink.put(l.id).put('\t').put(l.val).put('\t')
+                            .put(ri >= 0 ? cRows[ri].id : Numbers.INT_NULL).put('\t')
+                            .put(l.val).put('\n');
+                }
+                if (ri >= 0) {
+                    q5Stats[3] += cRows[ri].val;
+                    q5Has[2] = true;
+                }
+            });
+            // Chained (a SPLICE b ON s) -> ab -> ab SPLICE c ON s
+            final List<SpliceRow> abList = new ArrayList<>();
+            runSplice(aAll, bRows, (li, ri) -> {
+                final int id = li >= 0 ? aAll[li].id : Numbers.INT_NULL;
+                final String s = li >= 0 ? aAll[li].key : bRows[ri].key;
+                final long bv = ri >= 0 ? bRows[ri].val : Numbers.LONG_NULL;
+                final long ts;
+                if (li < 0) {
+                    ts = bRows[ri].ts;
+                } else if (ri < 0) {
+                    ts = aAll[li].ts;
+                } else {
+                    ts = Math.max(aAll[li].ts, bRows[ri].ts);
+                }
+                abList.add(new SpliceRow(id, s, ts, bv, null, null, 0));
+            });
+            final StringSink q5Sink = new StringSink();
+            q5Sink.put("count\tsum\tsum1\tsum2\n")
+                    .put(q5Stats[0]).put('\t')
+                    .put(q5Has[0] ? q5Stats[1] : Numbers.LONG_NULL).put('\t')
+                    .put(q5Has[1] ? q5Stats[2] : Numbers.LONG_NULL).put('\t')
+                    .put(q5Has[2] ? q5Stats[3] : Numbers.LONG_NULL).put('\n');
+
+            final String[] multiStepExpected = {
+                    formatSpliceIdValIdVal("id\tfactor\tcid\tcv\n", aJoinDimArr, cRows),
+                    formatSpliceIdValIdVal("id\tfactor\tcid\tcv\n", aLeftDim, cRows),
+                    formatSpliceIdValIdVal("id\tbv\tcid\tcv\n", aAsofB, cRows),
+                    q3Sink.toString(),
+                    formatSpliceIdValIdVal("id\tbv\tcid\tcv\n", abList.toArray(new SpliceRow[0]), cRows),
+                    q5Sink.toString(),
+            };
             for (int i = 0; i < multiStepQueries.length; i++) {
                 final String sql = multiStepQueries[i];
                 final String plan = explainBatch(compiler, context, sql);
@@ -266,7 +462,7 @@ public class BatchSubquerySpliceTest extends BasePGTest {
                 Assert.assertEquals(sql + "\n" + plan, expectedSplices, countPlanLines(plan, "Splice Join", 4));
                 TestUtils.assertContains(sql + "\n" + plan, plan, "joins time ranges in parallel");
                 Assert.assertTrue(sql + "\n" + plan, plan.contains("Splice Build"));
-                assertMatchesLegacy(compiler, context, sql);
+                assertBatchMatchesExpected(compiler, context, sql, multiStepExpected[i]);
             }
         });
     }
@@ -315,7 +511,39 @@ public class BatchSubquerySpliceTest extends BasePGTest {
                     SPLICE JOIN (SELECT id, k, vc || '' vc, st, bin, ts FROM ties_r) r ON (k)""";
             final String tiePlan = explainBatch(compiler, context, tieSql);
             assertPlanLine(tiePlan, "Splice Join", 4);
-            assertMatchesLegacy(compiler, context, tieSql);
+            // Verify full output (including rnd_bin columns) against 1-thread streaming BATCH,
+            // AND verify all deterministic columns against independent plain-Java SpliceRef.
+            final String tieActual = assertParallelMatchesSerial(engine, compiler, context, tieSql);
+            final long tJan1 = parseMicros("2024-01-01");
+            final long tJan2 = parseMicros("2024-01-02");
+            final long tJan3 = parseMicros("2024-01-03");
+            final SpliceRow[] tiesL = new SpliceRow[2_500];
+            for (int x = 1; x <= 2_500; x++) {
+                final long ts = x <= 500 ? tJan1 + x * 1_000L : x <= 1_700 ? tJan2 : tJan3 + x * 1_000L;
+                tiesL[x - 1] = new SpliceRow(x, "k" + (x % 5), ts, 0L, rpad("L" + x, (x % 40) + 4, 'a'), "str_" + (x % 13), 0);
+            }
+            final SpliceRow[] tiesR = new SpliceRow[2_400];
+            for (int x = 1; x <= 2_400; x++) {
+                final long ts = x <= 400 ? tJan1 + x * 1_000L : x <= 1_600 ? tJan2 : tJan3 + x * 1_000L;
+                tiesR[x - 1] = new SpliceRow(x, "k" + ((x + 2) % 5), ts, 0L, rpad("R" + x, (x % 35) + 3, 'z'), "rstr_" + (x % 11), 0);
+            }
+            final StringSink tieDetExp = new StringSink();
+            tieDetExp.put("id\tk\tvc\tst\trid\trvc\trst\n");
+            runSplice(tiesL, tiesR, (li, ri) -> {
+                if (li >= 0) {
+                    tieDetExp.put(tiesL[li].id).put('\t').put(tiesL[li].key).put('\t').put(tiesL[li].s1).put('\t').put(tiesL[li].s2);
+                } else {
+                    tieDetExp.put(Numbers.INT_NULL).put("\t\t\t");
+                }
+                tieDetExp.put('\t');
+                if (ri >= 0) {
+                    tieDetExp.put(tiesR[ri].id).put('\t').put(tiesR[ri].s1).put('\t').put(tiesR[ri].s2);
+                } else {
+                    tieDetExp.put(Numbers.INT_NULL).put("\t\t");
+                }
+                tieDetExp.put('\n');
+            });
+            TestUtils.assertEquals("tieSql deterministic columns", tieDetExp, stripColumns(tieActual, 4, 8));
 
             // 2) Mixed TIMESTAMP (micros) + TIMESTAMP_NS (nanos) in BOTH directions, plus pre-1970 subquery timestamps!
             engine.execute("""
@@ -368,24 +596,84 @@ public class BatchSubquerySpliceTest extends BasePGTest {
                                           CASE WHEN x <= 15 THEN NULL::TIMESTAMP ELSE ('2024-01-01'::TIMESTAMP + x * 1_200) END ts
                                    FROM long_sequence(3_000)) ORDER BY ts) TIMESTAMP(ts)) r ON (k)""",
             };
-            for (String sql : mixedQueries) {
+            final SpliceRow[] preUsRows = new SpliceRow[3_000];
+            final SpliceRow[] preNsRows = new SpliceRow[3_000];
+            final SpliceRow[] pre1970Us = new SpliceRow[3_000];
+            final SpliceRow[] pre1970Ns = new SpliceRow[3_000];
+            final SpliceRow[] nullTsL = new SpliceRow[3_000];
+            final SpliceRow[] nullTsR = new SpliceRow[3_000];
+            final long t1969 = parseMicros("1969-12-31T23:59:50.000000Z");
+            for (int x = 1; x <= 3_000; x++) {
+                final long us2024 = tJan1 + x * 10_000L;
+                preUsRows[x - 1] = new SpliceRow(x, "m" + (x % 7), us2024 * 1_000L, us2024, null, null, 0);
+                final long ns2024 = us2024 * 1_000L + (x % 1_000);
+                preNsRows[x - 1] = new SpliceRow(x + 1, "m" + ((x + 1) % 7), ns2024, ns2024, null, null, 0);
+                final long us1969 = t1969 + x * 10_000L;
+                pre1970Us[x - 1] = new SpliceRow(x, "m" + (x % 7), us1969 * 1_000L, us1969, null, null, 0);
+                final long ns1969 = us1969 * 1_000L + (x % 1_000);
+                pre1970Ns[x - 1] = new SpliceRow(x, "m" + ((x + 1) % 7), ns1969, ns1969, null, null, 0);
+                final long nlTs = x <= 20 ? Numbers.LONG_NULL : tJan1 + x * 1_000L;
+                nullTsL[x - 1] = new SpliceRow(x, "k" + (x % 3), nlTs, nlTs, null, null, 0);
+                final long nrTs = x <= 15 ? Numbers.LONG_NULL : tJan1 + x * 1_200L;
+                nullTsR[x - 1] = new SpliceRow(x, "k" + (x % 3), nrTs, nrTs, null, null, 0);
+            }
+            final String expUsNs = formatSpliceIdTsIdTs(preUsRows, false, preNsRows, true);
+            final String[] mixedExpected = {
+                    expUsNs,
+                    formatSpliceIdTsIdTs(preNsRows, true, preUsRows, false),
+                    expUsNs,
+                    formatSpliceIdTsIdTs(pre1970Us, false, pre1970Ns, true),
+                    formatSpliceIdTsIdTs(nullTsL, false, nullTsR, false),
+            };
+            for (int i = 0; i < mixedQueries.length; i++) {
+                final String sql = mixedQueries[i];
                 assertPlanLine(explainBatch(compiler, context, sql), "Splice Join", 4);
-                assertMatchesLegacy(compiler, context, sql);
+                assertBatchMatchesExpected(compiler, context, sql, mixedExpected[i]);
             }
 
             // 3) Empty side, 1-row side, arrays, and lazy payload CellError ordering on parallel subquery SPLICE
             engine.execute("CREATE TABLE empty_t (id INT, k SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY", context);
-            assertMatchesLegacy(compiler, context,
-                    "SELECT l.id, r.id rid FROM (SELECT id + 1 id, k, ts FROM ties_l) l SPLICE JOIN (SELECT id + 1 id, k, ts FROM empty_t) r ON (k)");
-            assertMatchesLegacy(compiler, context,
-                    "SELECT l.id, r.id rid FROM (SELECT id + 1 id, k, ts FROM empty_t) l SPLICE JOIN (SELECT id + 1 id, k, ts FROM ties_r) r ON (k)");
-            assertMatchesLegacy(compiler, context,
-                    "SELECT l.id, r.id rid FROM (SELECT id + 1 id, k, ts FROM ties_l LIMIT 1) l SPLICE JOIN (SELECT id + 1 id, k, ts FROM ties_r) r ON (k)");
+            final SpliceRow[] emptyRows = new SpliceRow[0];
+            final SpliceRow[] tiesLPlus1 = new SpliceRow[tiesL.length];
+            for (int i = 0; i < tiesL.length; i++) {
+                tiesLPlus1[i] = new SpliceRow(tiesL[i].id + 1, tiesL[i].key, tiesL[i].ts, 0L, null, null, 0);
+            }
+            final SpliceRow[] tiesRPlus1 = new SpliceRow[tiesR.length];
+            for (int i = 0; i < tiesR.length; i++) {
+                tiesRPlus1[i] = new SpliceRow(tiesR[i].id + 1, tiesR[i].key, tiesR[i].ts, 0L, null, null, 0);
+            }
+            assertBatchMatchesExpected(compiler, context,
+                    "SELECT l.id, r.id rid FROM (SELECT id + 1 id, k, ts FROM ties_l) l SPLICE JOIN (SELECT id + 1 id, k, ts FROM empty_t) r ON (k)",
+                    formatSpliceIdId(tiesLPlus1, emptyRows));
+            assertBatchMatchesExpected(compiler, context,
+                    "SELECT l.id, r.id rid FROM (SELECT id + 1 id, k, ts FROM empty_t) l SPLICE JOIN (SELECT id + 1 id, k, ts FROM ties_r) r ON (k)",
+                    formatSpliceIdId(emptyRows, tiesRPlus1));
+            assertBatchMatchesExpected(compiler, context,
+                    "SELECT l.id, r.id rid FROM (SELECT id + 1 id, k, ts FROM ties_l LIMIT 1) l SPLICE JOIN (SELECT id + 1 id, k, ts FROM ties_r) r ON (k)",
+                    formatSpliceIdId(new SpliceRow[]{tiesLPlus1[0]}, tiesRPlus1));
             // Double arrays through SpliceStore
-            assertMatchesLegacy(compiler, context, """
+            final StringSink arrExp = new StringSink();
+            arrExp.put("id\tarr\trid\trarr\n");
+            runSplice(tiesL, tiesR, (li, ri) -> {
+                if (li >= 0) {
+                    final int id = tiesL[li].id;
+                    arrExp.put(id).put("\t[").put((double) id).put(',').put((double) (id * 2)).put(']');
+                } else {
+                    arrExp.put(Numbers.INT_NULL).put("\tnull");
+                }
+                arrExp.put('\t');
+                if (ri >= 0) {
+                    final int rid = tiesR[ri].id;
+                    arrExp.put(rid).put("\t[").put((double) rid).put(',').put((double) (-rid)).put(']');
+                } else {
+                    arrExp.put(Numbers.INT_NULL).put("\tnull");
+                }
+                arrExp.put('\n');
+            });
+            assertBatchMatchesExpected(compiler, context, """
                     SELECT l.id, l.arr, r.id rid, r.arr rarr
                     FROM (SELECT id, k, ARRAY[id::DOUBLE, (id * 2)::DOUBLE] arr, ts FROM ties_l) l
-                    SPLICE JOIN (SELECT id, k, ARRAY[id::DOUBLE, -id::DOUBLE] arr, ts FROM ties_r) r ON (k)""");
+                    SPLICE JOIN (SELECT id, k, ARRAY[id::DOUBLE, -id::DOUBLE] arr, ts FROM ties_r) r ON (k)""", arrExp.toString());
 
             // Lazy payload CellError inside SpliceStore: delivers rows strictly before the error, then throws cleanly with 0 leaks!
             final String badCast = "id + (CASE WHEN id = 900 THEN '2300-01-01' ELSE '1970-01-01' END)::TIMESTAMP::TIMESTAMP_NS::LONG";
@@ -393,7 +681,7 @@ public class BatchSubquerySpliceTest extends BasePGTest {
             final String errRightSql = "SELECT l.id, r.v FROM (SELECT id + 1 id, k, ts FROM pre_us) l SPLICE JOIN (SELECT k, " + badCast + " v, ts FROM pre_us) r ON (k)";
             for (String errSql : new String[]{errLeftSql, errRightSql}) {
                 assertPlanLine(explainBatch(compiler, context, errSql), "Splice Join", 4);
-                final ImplicitCastException err = Assert.assertThrows(ImplicitCastException.class, () -> rows(compiler, context, QueryEngine.BATCH, errSql));
+                final ImplicitCastException err = Assert.assertThrows(ImplicitCastException.class, () -> rows(compiler, context, errSql));
                 Assert.assertTrue("expected timestamp overflow error, got: " + err.getFlyweightMessage(),
                         err.getFlyweightMessage().toString().contains("out of range") || err.getFlyweightMessage().toString().contains("inconvertible"));
             }
@@ -429,23 +717,38 @@ public class BatchSubquerySpliceTest extends BasePGTest {
             final String briefPlan = explainBatch(compiler, context, briefSql);
             assertPlanLine(briefPlan, "Splice Join", 1);
             Assert.assertFalse("brief LIMIT must not create Splice Build:\n" + briefPlan, briefPlan.contains("Splice Build"));
-            assertMatchesLegacy(compiler, context, briefSql);
+            final StringSink briefExp = new StringSink();
+            briefExp.put("id\tv\trid\tw\n");
+            for (int x = 1; x <= 10; x++) {
+                briefExp.put(x).put('\t').put(x * 2L + 1L).put('\t').put(x).put('\t').put(x * 3L + 1L).put('\n');
+            }
+            assertBatchMatchesExpected(compiler, context, briefSql, briefExp.toString());
             // Verify early stop: a late row failure at id = 40_000 is never evaluated under LIMIT 10!
             final String briefEarlyStopSql = """
                     SELECT l.id, l.v, r.id rid, r.w
                     FROM (SELECT id, k, (CASE WHEN id = 40_000 THEN '2300-01-01' ELSE '1970-01-01' END)::TIMESTAMP::TIMESTAMP_NS::LONG + v v, ts FROM big_l) l
                     SPLICE JOIN (SELECT id, k, w + 1 w, ts FROM big_r) r ON (k)
                     LIMIT 10""";
-            assertMatchesLegacy(compiler, context, briefEarlyStopSql);
+            final StringSink briefEarlyExp = new StringSink();
+            briefEarlyExp.put("id\tv\trid\tw\n");
+            for (int x = 1; x <= 10; x++) {
+                briefEarlyExp.put(x).put('\t').put(x * 2L).put('\t').put(x).put('\t').put(x * 3L + 1L).put('\n');
+            }
+            assertBatchMatchesExpected(compiler, context, briefEarlyStopSql, briefEarlyExp.toString());
 
-            // 2) Negative LIMIT (LIMIT -10) runs parallel and matches Legacy exactly!
+            // 2) Negative LIMIT (LIMIT -10) runs parallel and matches exact tail rows!
             final String tailSql = """
                     SELECT l.id, l.v, r.id rid, r.w
                     FROM (SELECT id, k, v + 1 v, ts FROM big_l) l
                     SPLICE JOIN (SELECT id, k, w + 1 w, ts FROM big_r) r ON (k)
                     LIMIT -10""";
             assertPlanLine(explainBatch(compiler, context, tailSql), "Splice Join", 4);
-            assertMatchesLegacy(compiler, context, tailSql);
+            final StringSink tailExp = new StringSink();
+            tailExp.put("id\tv\trid\tw\n");
+            for (int x = 49_991; x <= 50_000; x++) {
+                tailExp.put(x).put('\t').put(x * 2L + 1L).put('\t').put(x).put('\t').put(x * 3L + 1L).put('\n');
+            }
+            assertBatchMatchesExpected(compiler, context, tailSql, tailExp.toString());
 
             // 3) Observed (!canReadAhead()) predicate on LEFT or RIGHT stays on streaming BatchSpliceJoin (Workers = 1, NO Splice Build)!
             final ObjList<FunctionFactoryDescriptor> descriptors = new ObjList<>();
@@ -502,11 +805,17 @@ public class BatchSubquerySpliceTest extends BasePGTest {
                         SELECT l.id, r.id rid
                         FROM (SELECT id, k, v + 1 v, ts FROM big_l) l
                         SPLICE JOIN (SELECT id, k, ts FROM big_r WHERE obs_pass_i(id)) r ON (k)""";
+                final StringSink obsExp = new StringSink();
+                obsExp.put("id\trid\n");
+                for (int x = 1; x <= 50_000; x++) {
+                    obsExp.put(x).put('\t').put(x).put('\n');
+                }
+                final String obsExpStr = obsExp.toString();
                 for (String sql : new String[]{observedLeft, observedRight}) {
                     final String plan = explainBatch(compiler, context, sql);
                     assertPlanLine(plan, "Splice Join", 1);
                     Assert.assertFalse("observed side must not build SpliceStore:\n" + plan, plan.contains("Splice Build"));
-                    assertMatchesLegacy(compiler, context, sql);
+                    assertBatchMatchesExpected(compiler, context, sql, obsExpStr);
                 }
             } finally {
                 engine.getFunctionFactoryCache().getFactories().remove("obs_pass_i");
@@ -521,9 +830,14 @@ public class BatchSubquerySpliceTest extends BasePGTest {
             assertPlanLine(p1Plan, "Splice Join", 1);
             Assert.assertFalse("PARALLEL(1) must not create Splice Build:\n" + p1Plan, p1Plan.contains("Splice Build"));
             Assert.assertFalse("PARALLEL(1) must not create Ordered Gather:\n" + p1Plan, p1Plan.contains("Ordered Gather"));
-            final String expectedFull = rows(compiler, context, QueryEngine.LEGACY, parallelOneSql.replace("/*+ parallel(1) */ ", ""));
+            final StringSink expectedFullSink = new StringSink();
+            expectedFullSink.put("id\tv\trid\tw\n");
+            for (int x = 1; x <= 50_000; x++) {
+                expectedFullSink.put(x).put('\t').put(x * 2L + 1L).put('\t').put(x).put('\t').put(x * 3L + 1L).put('\n');
+            }
+            final String expectedFull = expectedFullSink.toString();
             final long launchesBeforeP1 = runtime.getLaunchCount(LaunchResult.LAUNCHED);
-            final String actualP1 = rows(compiler, context, QueryEngine.BATCH, parallelOneSql);
+            final String actualP1 = rows(compiler, context, parallelOneSql);
             TestUtils.assertEquals(expectedFull, actualP1);
             Assert.assertEquals("PARALLEL(1) subquery SPLICE must launch 0 fibers",
                     launchesBeforeP1, runtime.getLaunchCount(LaunchResult.LAUNCHED));
@@ -534,7 +848,8 @@ public class BatchSubquerySpliceTest extends BasePGTest {
                     SELECT count(), sum(l.v), sum(r.w)
                     FROM (SELECT id, k, v + 1 v, ts FROM big_l) l
                     SPLICE JOIN (SELECT id, k, w + 1 w, ts FROM big_r) r ON (k)""";
-            final String expectedCached = rows(compiler, context, QueryEngine.LEGACY, cachedSql);
+            final long sum1To50k = 50_000L * 50_001L / 2L;
+            final String expectedCached = "count\tsum\tsum1\n50000\t" + (2L * sum1To50k + 50_000L) + "\t" + (3L * sum1To50k + 50_000L) + "\n";
             context.setQueryEngine(QueryEngine.BATCH);
             try (
                     RecordCursorFactory factory = compiler.compile(cachedSql, context).getRecordCursorFactory();
@@ -585,7 +900,7 @@ public class BatchSubquerySpliceTest extends BasePGTest {
                     SELECT count(), sum(length(l.payload)), sum(length(r.payload))
                     FROM (SELECT id, k, (payload || '!')::VARCHAR payload, ts FROM wide_l) l
                     SPLICE JOIN (SELECT id, k, (payload || '?')::VARCHAR payload, ts FROM wide_r) r ON (k)""";
-            final String expected = rows(compiler, context, QueryEngine.LEGACY, sql);
+            final String expected = "count\tsum\tsum1\n30000\t" + (30_000L * 201L) + "\t" + (30_000L * 201L) + "\n";
 
             // Compile once with 4 workers -> parallel Splice Join + 2 Splice Builds
             final String plan = explainBatch(compiler, context, sql);
@@ -644,12 +959,12 @@ public class BatchSubquerySpliceTest extends BasePGTest {
                     SELECT count(), sum(length(l.payload)), sum(length(r.payload))
                     FROM (SELECT id, k, payload || '!' payload, ts FROM wide_l) l
                     SPLICE JOIN (SELECT id, k, payload || '?' payload, ts FROM wide_r) r ON (k)""";
-            final String expectedString = rows(compiler, context, QueryEngine.LEGACY, stringSql);
+            final String expectedString = expected;
             setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 64L << 20);
             try {
                 final long launchesBefore = runtime.getLaunchCount(LaunchResult.LAUNCHED);
                 TestUtils.assertEquals("STRING under memory limit streaming fallback",
-                        expectedString, rows(compiler, context, QueryEngine.BATCH, stringSql));
+                        expectedString, rows(compiler, context, stringSql));
                 Assert.assertEquals("STRING under memory limit must fall back to streaming (M1)",
                         launchesBefore, runtime.getLaunchCount(LaunchResult.LAUNCHED));
             } finally {
@@ -662,11 +977,12 @@ public class BatchSubquerySpliceTest extends BasePGTest {
                     SELECT count(), sum(l.id), sum(r.id)
                     FROM (SELECT id, (wide_k || '')::VARCHAR wide_k, ts FROM wide_l) l
                     SPLICE JOIN (SELECT id, (wide_k || '')::VARCHAR wide_k, ts FROM wide_r) r ON (wide_k)""";
-            final String expectedKeyOnly = rows(compiler, context, QueryEngine.LEGACY, keyOnlySql);
+            final long sum30k = 30_000L * 30_001L / 2L;
+            final String expectedKeyOnly = "count\tsum\tsum1\n30000\t" + sum30k + "\t" + sum30k + "\n";
             setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 4L << 20);
             try {
                 final long launchesBefore = runtime.getLaunchCount(LaunchResult.LAUNCHED);
-                final String actualKeyOnly = rows(compiler, context, QueryEngine.BATCH, keyOnlySql);
+                final String actualKeyOnly = rows(compiler, context, keyOnlySql);
                 TestUtils.assertEquals("key-only wide VARCHAR tight fallback", expectedKeyOnly, actualKeyOnly);
                 Assert.assertEquals("key-only wide VARCHAR must trigger streaming fallback (M2)",
                         launchesBefore, runtime.getLaunchCount(LaunchResult.LAUNCHED));
@@ -710,11 +1026,40 @@ public class BatchSubquerySpliceTest extends BasePGTest {
                             context
                     );
 
+                    final long add = (pass + 1) * 10L;
+                    final int minId = pass * 50;
                     binds.clear();
-                    binds.setLong(0, (pass + 1) * 10L);
-                    binds.setInt(1, pass * 50);
+                    binds.setLong(0, add);
+                    binds.setInt(1, minId);
 
-                    final String expected = rows(compiler, context, QueryEngine.LEGACY, bindSql);
+                    final long t2024 = parseMicros("2024-01-01");
+                    final List<SpliceRow> mlRows = new ArrayList<>();
+                    final List<SpliceRow> mrRows = new ArrayList<>();
+                    for (int x = Math.max(1, minId); x <= n; x++) {
+                        final String kl = "p" + pass + "_" + (x % 9);
+                        final String kr = "p" + pass + "_" + ((x + 3) % 9);
+                        mlRows.add(new SpliceRow(x, kl, t2024 + x * 1_000_000L, x * 2L + add, kl, null, 0));
+                        mrRows.add(new SpliceRow(x, kr, t2024 + x * 1_200_000L, x * 3L + add, kr, null, 0));
+                    }
+                    final SpliceRow[] mlArr = mlRows.toArray(new SpliceRow[0]);
+                    final SpliceRow[] mrArr = mrRows.toArray(new SpliceRow[0]);
+                    final StringSink expSink = new StringSink();
+                    expSink.put("id\tk\tv\trid\tw\n");
+                    runSplice(mlArr, mrArr, (li, ri) -> {
+                        if (li >= 0) {
+                            expSink.put(mlArr[li].id).put('\t').put(mlArr[li].s1).put('\t').put(mlArr[li].val);
+                        } else {
+                            expSink.put(Numbers.INT_NULL).put("\t\t").put(Numbers.LONG_NULL);
+                        }
+                        expSink.put('\t');
+                        if (ri >= 0) {
+                            expSink.put(mrArr[ri].id).put('\t').put(mrArr[ri].val);
+                        } else {
+                            expSink.put(Numbers.INT_NULL).put('\t').put(Numbers.LONG_NULL);
+                        }
+                        expSink.put('\n');
+                    });
+                    final String expected = expSink.toString();
                     context.setQueryEngine(QueryEngine.BATCH);
                     try (RecordCursor cursor = factory.getCursor(context)) {
                         final StringSink pass1 = new StringSink();
@@ -769,7 +1114,7 @@ public class BatchSubquerySpliceTest extends BasePGTest {
                     SPLICE JOIN (SELECT id, k, sym, pad || '?' pad, ts FROM ob) r ON (sym)
                     JOIN (SELECT k, dv FROM bad_dim WHERE dv::DECIMAL(2,0) > 0) d ON l.k = d.k""";
             for (int iter = 0; iter < 5; iter++) {
-                Assert.assertThrows(ImplicitCastException.class, () -> rows(compiler, context, QueryEngine.BATCH, abortSql));
+                Assert.assertThrows(ImplicitCastException.class, () -> rows(compiler, context, abortSql));
                 Assert.assertEquals(0, engine.getBusyReaderCount());
             }
 
@@ -830,7 +1175,7 @@ public class BatchSubquerySpliceTest extends BasePGTest {
                     seen.set(0);
                     breaker.reset();
                     final CairoException err = Assert.assertThrows(CairoException.class,
-                            () -> rows(compiler, context, QueryEngine.BATCH, cancelSql));
+                            () -> rows(compiler, context, cancelSql));
                     Assert.assertTrue("expected interruption, got: " + err.getFlyweightMessage(), err.isInterruption());
                 }
             } finally {
@@ -861,13 +1206,74 @@ public class BatchSubquerySpliceTest extends BasePGTest {
                         SELECT id FROM oa WHERE id <= 500
                     )""",
             };
-            for (String sql : multiPhaseQueries) {
-                final String expected = rows(compiler, context, QueryEngine.LEGACY, sql);
+            final long t2024 = parseMicros("2024-01-01");
+            final SpliceRow[] oaRows = new SpliceRow[20_000];
+            final SpliceRow[] obRows = new SpliceRow[20_000];
+            for (int x = 1; x <= 20_000; x++) {
+                final long ts = t2024 + x * 1_000_000L;
+                oaRows[x - 1] = new SpliceRow(x, "s" + (x % 9), ts, 0L, null, null, x % 17);
+                obRows[x - 1] = new SpliceRow(x, "s" + ((x + 3) % 9), ts, 0L, null, null, x % 17);
+            }
+            // Precompute RIGHT JOIN dim, FULL JOIN dim, and UNION ALL aggregates over (oa SPLICE ob ON sym).
+            final long[] rjStats = new long[4];
+            final long[] fjStats = new long[4];
+            final long[] uStats = new long[2];
+            runSplice(oaRows, obRows, (li, ri) -> {
+                final boolean hasL = li >= 0;
+                final boolean hasR = ri >= 0;
+                final int lk = hasL ? oaRows[li].auxInt : Numbers.INT_NULL;
+                final int lid = hasL ? oaRows[li].id : 0;
+                final int rid = hasR ? obRows[ri].id : 0;
+                uStats[0]++;
+                if (hasL) {
+                    uStats[1] += lid;
+                }
+                if (hasL && lk >= 1 && lk <= 25) {
+                    final long dv = lk * 10L;
+                    rjStats[0]++;
+                    rjStats[1] += lid;
+                    if (hasR) {
+                        rjStats[2] += rid;
+                    }
+                    rjStats[3] += dv;
+                    fjStats[0]++;
+                    fjStats[1] += lid;
+                    if (hasR) {
+                        fjStats[2] += rid;
+                    }
+                    fjStats[3] += dv;
+                } else {
+                    fjStats[0]++;
+                    if (hasL) {
+                        fjStats[1] += lid;
+                    }
+                    if (hasR) {
+                        fjStats[2] += rid;
+                    }
+                }
+            });
+            // Unmatched dim rows: k = 17..25 (oa.k = x % 17 is only 0..16)
+            for (int dk = 17; dk <= 25; dk++) {
+                rjStats[0]++;
+                rjStats[3] += dk * 10L;
+                fjStats[0]++;
+                fjStats[3] += dk * 10L;
+            }
+            uStats[0] += 500;
+            uStats[1] += 500L * 501L / 2L;
+            final String[] multiPhaseExpected = {
+                    "count\tsum\tsum1\tsum2\n" + rjStats[0] + "\t" + rjStats[1] + "\t" + rjStats[2] + "\t" + rjStats[3] + "\n",
+                    "count\tsum\tsum1\tsum2\n" + fjStats[0] + "\t" + fjStats[1] + "\t" + fjStats[2] + "\t" + fjStats[3] + "\n",
+                    "count\tsum\n" + uStats[0] + "\t" + uStats[1] + "\n",
+            };
+            for (int i = 0; i < multiPhaseQueries.length; i++) {
+                final String sql = multiPhaseQueries[i];
+                final String expected = multiPhaseExpected[i];
                 // First run unlimited (parallel stored), then tight 4 MiB (streaming fallback inside multi-phase/UNION ALL!)
-                TestUtils.assertEquals("unlimited " + sql, expected, rows(compiler, context, QueryEngine.BATCH, sql));
+                TestUtils.assertEquals("unlimited " + sql, expected, rows(compiler, context, sql));
                 setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 4L << 20);
                 try {
-                    TestUtils.assertEquals("tight-fallback " + sql, expected, rows(compiler, context, QueryEngine.BATCH, sql));
+                    TestUtils.assertEquals("tight-fallback " + sql, expected, rows(compiler, context, sql));
                 } finally {
                     setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
                 }
@@ -878,13 +1284,32 @@ public class BatchSubquerySpliceTest extends BasePGTest {
                     SELECT l.id, r.id rid
                     FROM (SELECT id, sym, ts FROM oa WHERE id <= 4_000 AND rnd_int(0, 1, 0) >= 0) l
                     SPLICE JOIN (SELECT id, sym, ts FROM ob WHERE id <= 4_000) r ON (sym)""";
-            assertMatchesLegacy(compiler, context, serialDrivenSql);
+            final SpliceRow[] oa4k = Arrays.copyOf(oaRows, 4_000);
+            final SpliceRow[] ob4k = Arrays.copyOf(obRows, 4_000);
+            assertBatchMatchesExpected(compiler, context, serialDrivenSql, formatSpliceIdId(oa4k, ob4k));
             // Also multi-step serial probe (RIGHT JOIN with serial residual / inline filter) feeding SPLICE JOIN
             final String serialJoinStepSql = """
                     SELECT oa.id, dim.dv, r.id rid
                     FROM oa JOIN dim ON oa.k = dim.k AND rnd_int(0, 1, 0) >= 0
                     SPLICE JOIN (SELECT id, sym, ts FROM ob WHERE id <= 4_000) r ON (sym)""";
-            assertMatchesLegacy(compiler, context, serialJoinStepSql);
+            final List<SpliceRow> oaDimList = new ArrayList<>();
+            for (SpliceRow row : oaRows) {
+                if (row.auxInt >= 1) {
+                    oaDimList.add(new SpliceRow(row.id, row.key, row.ts, row.auxInt * 10L, null, null, 0));
+                }
+            }
+            final SpliceRow[] oaDimArr = oaDimList.toArray(new SpliceRow[0]);
+            final StringSink serialJoinExp = new StringSink();
+            serialJoinExp.put("id\tdv\trid\n");
+            runSplice(oaDimArr, ob4k, (li, ri) -> {
+                if (li >= 0) {
+                    serialJoinExp.put(oaDimArr[li].id).put('\t').put(oaDimArr[li].val);
+                } else {
+                    serialJoinExp.put(Numbers.INT_NULL).put('\t').put(Numbers.LONG_NULL);
+                }
+                serialJoinExp.put('\t').put(ri >= 0 ? ob4k[ri].id : Numbers.INT_NULL).put('\n');
+            });
+            assertBatchMatchesExpected(compiler, context, serialJoinStepSql, serialJoinExp.toString());
         });
     }
 
@@ -916,14 +1341,14 @@ public class BatchSubquerySpliceTest extends BasePGTest {
                     SELECT count(), sum(length(l.pad)), sum(length(r.pad))
                     FROM (SELECT id, k, (pad || '!')::VARCHAR pad, ts FROM pq_l) l
                     SPLICE JOIN (SELECT id, k, (pad || '?')::VARCHAR pad, ts FROM pq_r) r ON (k)""";
-            final String expectedPqVarchar = rows(compiler, context, QueryEngine.LEGACY, pqVarcharSql);
+            final String expectedPqVarchar = "count\tsum\tsum1\n25000\t" + (25_000L * 181L) + "\t" + (25_000L * 181L) + "\n";
             for (String readMode : new String[]{"mmap", "io"}) {
                 setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, readMode);
                 setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 6L << 20);
                 try {
                     final long launchesBefore = runtime.getLaunchCount(LaunchResult.LAUNCHED);
                     TestUtils.assertEquals("Parquet VARCHAR tight 6 MiB fallback mode=" + readMode,
-                            expectedPqVarchar, rows(compiler, context, QueryEngine.BATCH, pqVarcharSql));
+                            expectedPqVarchar, rows(compiler, context, pqVarcharSql));
                     Assert.assertEquals("Parquet tight fallback must launch 0 fibers mode=" + readMode,
                             launchesBefore, runtime.getLaunchCount(LaunchResult.LAUNCHED));
                 } finally {
@@ -936,13 +1361,13 @@ public class BatchSubquerySpliceTest extends BasePGTest {
                     SELECT count(), sum(length(l.pad)), sum(length(r.pad))
                     FROM (SELECT id, k, pad || '!' pad, ts FROM pq_l) l
                     SPLICE JOIN (SELECT id, k, pad || '?' pad, ts FROM pq_r) r ON (k)""";
-            final String expectedPqString = rows(compiler, context, QueryEngine.LEGACY, pqStringSql);
+            final String expectedPqString = expectedPqVarchar;
             setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "io");
             setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 6L << 20);
             try {
                 final long launchesBefore = runtime.getLaunchCount(LaunchResult.LAUNCHED);
                 TestUtils.assertEquals("Parquet STRING tight 6 MiB fallback",
-                        expectedPqString, rows(compiler, context, QueryEngine.BATCH, pqStringSql));
+                        expectedPqString, rows(compiler, context, pqStringSql));
                 Assert.assertEquals("Parquet STRING tight fallback must launch 0 fibers",
                         launchesBefore, runtime.getLaunchCount(LaunchResult.LAUNCHED));
             } finally {
@@ -1005,7 +1430,7 @@ public class BatchSubquerySpliceTest extends BasePGTest {
                         FROM (SELECT id, k, (pad || '!')::VARCHAR pad, ts FROM pq_l WHERE cancel_in_stream(id) < 0) l
                         SPLICE JOIN (SELECT id, k, (pad || '?')::VARCHAR pad, ts FROM pq_r WHERE id < 0) r ON (k)""";
                 final CairoException interrupted = Assert.assertThrows(CairoException.class,
-                        () -> rows(compiler, context, QueryEngine.BATCH, selectiveSql));
+                        () -> rows(compiler, context, selectiveSql));
                 Assert.assertTrue("expected interruption, got: " + interrupted.getFlyweightMessage(), interrupted.isInterruption());
                 Assert.assertTrue("cancellation must stop scan well before all 25,000 rows, saw=" + filterSeen.get(),
                         filterSeen.get() < 20_000);
@@ -1024,7 +1449,7 @@ public class BatchSubquerySpliceTest extends BasePGTest {
             setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 4L << 20);
             try {
                 final ImplicitCastException err = Assert.assertThrows(ImplicitCastException.class,
-                        () -> rows(compiler, context, QueryEngine.BATCH, fallbackErrSql));
+                        () -> rows(compiler, context, fallbackErrSql));
                 TestUtils.assertContains(err.getFlyweightMessage(), "inconvertible value: 999");
             } finally {
                 setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
@@ -1052,7 +1477,7 @@ public class BatchSubquerySpliceTest extends BasePGTest {
                     SPLICE JOIN (SELECT id + 1 id, k, ts FROM err_r WHERE (CASE WHEN id = 10 THEN 999 ELSE 1 END)::DECIMAL(2,0) > 0) r ON (k)""";
             assertPlanLine(explainBatch(compiler, context, rightWinsSql), "Splice Join", 4);
             final ImplicitCastException rightErr = Assert.assertThrows(ImplicitCastException.class,
-                    () -> rows(compiler, context, QueryEngine.BATCH, rightWinsSql));
+                    () -> rows(compiler, context, rightWinsSql));
             TestUtils.assertContains("right ts=10 error (999) must beat left ts=5000 error (888)",
                     rightErr.getFlyweightMessage(), "inconvertible value: 999");
 
@@ -1062,25 +1487,35 @@ public class BatchSubquerySpliceTest extends BasePGTest {
                     SPLICE JOIN (SELECT id + 1 id, k, ts FROM err_r WHERE (CASE WHEN id = 5_000 THEN 666 ELSE 1 END)::DECIMAL(2,0) > 0) r ON (k)""";
             assertPlanLine(explainBatch(compiler, context, leftWinsSql), "Splice Join", 4);
             final ImplicitCastException leftErr = Assert.assertThrows(ImplicitCastException.class,
-                    () -> rows(compiler, context, QueryEngine.BATCH, leftWinsSql));
+                    () -> rows(compiler, context, leftWinsSql));
             TestUtils.assertContains("left ts=10 error (777) must beat right ts=5000 error (666)",
                     leftErr.getFlyweightMessage(), "inconvertible value: 777");
 
             // H3b: Positive LIMIT > 2048 (LIMIT 3_000) over a fallible subquery whose error sits at row 20_000
-            //      must NOT evaluate past LIMIT 3_000 and must match LEGACY bit-exact!
+            //      must NOT evaluate past LIMIT 3_000 and must return exact first 3_000 rows!
             final String limitFilterSql = """
                     SELECT l.id, r.id rid
                     FROM (SELECT id + 1 id, k, ts FROM pq_l WHERE (CASE WHEN id = 20_000 THEN 999 ELSE 1 END)::DECIMAL(2,0) > 0) l
                     SPLICE JOIN (SELECT id + 1 id, k, ts FROM pq_r) r ON (k)
                     LIMIT 3_000""";
-            assertMatchesLegacy(compiler, context, limitFilterSql);
+            final StringSink limFilterExp = new StringSink();
+            limFilterExp.put("id\trid\n");
+            for (int x = 1; x <= 3_000; x++) {
+                limFilterExp.put(x + 1).put('\t').put(x + 1).put('\n');
+            }
+            assertBatchMatchesExpected(compiler, context, limitFilterSql, limFilterExp.toString());
 
             final String limitProjSql = """
                     SELECT l.id, l.d, r.id rid
                     FROM (SELECT id, k, (CASE WHEN id = 20_000 THEN 999 ELSE 1 END)::DECIMAL(2,0) d, ts FROM pq_l) l
                     SPLICE JOIN (SELECT id + 1 id, k, ts FROM pq_r) r ON (k)
                     LIMIT 3_000""";
-            assertMatchesLegacy(compiler, context, limitProjSql);
+            final StringSink limProjExp = new StringSink();
+            limProjExp.put("id\td\trid\n");
+            for (int x = 1; x <= 3_000; x++) {
+                limProjExp.put(x).put("\t1\t").put(x + 1).put('\n');
+            }
+            assertBatchMatchesExpected(compiler, context, limitProjSql, limProjExp.toString());
 
             // R2-2: Asymmetric isAlone (6_000 rows <= 16_384) vs multi-driver (25_000 rows) cross-side error
             //       precedence: if isAlone truncated to morsel 0, left's failure at id=4_500 would falsely beat
@@ -1104,7 +1539,7 @@ public class BatchSubquerySpliceTest extends BasePGTest {
                     SPLICE JOIN (SELECT id + 1 id, k, ts FROM big_err_r WHERE (CASE WHEN id = 2_500 THEN 999 ELSE 1 END)::DECIMAL(2,0) > 0) r ON (k)""";
             assertPlanLine(explainBatch(compiler, context, aloneRightWinsSql), "Splice Join", 4);
             final ImplicitCastException aloneRightErr = Assert.assertThrows(ImplicitCastException.class,
-                    () -> rows(compiler, context, QueryEngine.BATCH, aloneRightWinsSql));
+                    () -> rows(compiler, context, aloneRightWinsSql));
             TestUtils.assertContains("multi-driver right error at id=2_500 (999) must beat isAlone left error at id=4_500 (888)",
                     aloneRightErr.getFlyweightMessage(), "inconvertible value: 999");
 
@@ -1114,7 +1549,7 @@ public class BatchSubquerySpliceTest extends BasePGTest {
                     SPLICE JOIN (SELECT id + 1 id, k, ts FROM big_err_r WHERE (CASE WHEN id = 4_500 THEN 666 ELSE 1 END)::DECIMAL(2,0) > 0) r ON (k)""";
             assertPlanLine(explainBatch(compiler, context, aloneLeftWinsSql), "Splice Join", 4);
             final ImplicitCastException aloneLeftErr = Assert.assertThrows(ImplicitCastException.class,
-                    () -> rows(compiler, context, QueryEngine.BATCH, aloneLeftWinsSql));
+                    () -> rows(compiler, context, aloneLeftWinsSql));
             TestUtils.assertContains("isAlone left error at id=2_500 (777) must beat multi-driver right error at id=4_500 (666)",
                     aloneLeftErr.getFlyweightMessage(), "inconvertible value: 777");
 
@@ -1145,14 +1580,24 @@ public class BatchSubquerySpliceTest extends BasePGTest {
                     FROM lim_a JOIN lim_b ON (lim_a.v::DECIMAL(2,0) = lim_b.k)
                     SPLICE JOIN lim_c ON (s)
                     LIMIT 3_000""";
-            assertMatchesLegacy(compiler, context, limitJoinOnSql);
+            final StringSink limJoinExp = new StringSink();
+            limJoinExp.put("id\tcid\n");
+            for (int x = 1; x <= 3_000; x++) {
+                limJoinExp.put(x).put('\t').put(x).put('\n');
+            }
+            assertBatchMatchesExpected(compiler, context, limitJoinOnSql, limJoinExp.toString());
 
             final String limitLeftJoinResidualSql = """
                     SELECT lim_a.id, lim_b.bv, lim_c.id cid
                     FROM lim_a LEFT JOIN lim_b ON (lim_a.v = lim_b.bv AND lim_a.v::DECIMAL(2,0) > 0)
                     SPLICE JOIN lim_c ON (s)
                     LIMIT 3_000""";
-            assertMatchesLegacy(compiler, context, limitLeftJoinResidualSql);
+            final StringSink limLeftExp = new StringSink();
+            limLeftExp.put("id\tbv\tcid\n");
+            for (int x = 1; x <= 3_000; x++) {
+                limLeftExp.put(x).put("\tnull\t").put(x).put('\n');
+            }
+            assertBatchMatchesExpected(compiler, context, limitLeftJoinResidualSql, limLeftExp.toString());
         });
     }
 
@@ -1216,7 +1661,24 @@ public class BatchSubquerySpliceTest extends BasePGTest {
                     FROM (SELECT * FROM all_types WHERE id % 2 = 0) l
                     SPLICE JOIN (SELECT id + 1 id, sym, u_val, ip_val, d256, ts FROM all_types WHERE id % 3 <> 0) r ON (sym)""";
             assertPlanLine(explainBatch(compiler, context, allTypesSql), "Splice Join", 4);
-            assertMatchesLegacyTwoPass(compiler, context, allTypesSql);
+            final String allTypesActual = assertParallelMatchesSerialTwoPass(engine, compiler, context, allTypesSql);
+            // Independently verify the splice (id, rid) pairing of every row against plain-Java SpliceRef.
+            final long t2024 = parseMicros("2024-01-01");
+            final List<SpliceRow> allTypesL = new ArrayList<>();
+            final List<SpliceRow> allTypesR = new ArrayList<>();
+            for (int x = 1; x <= 2_500; x++) {
+                final long ts = t2024 + x * 1_000_000L;
+                final String sym = "s" + (x % 7);
+                if (x % 2 == 0) {
+                    allTypesL.add(new SpliceRow(x, sym, ts, 0L, null, null, 0));
+                }
+                if (x % 3 != 0) {
+                    allTypesR.add(new SpliceRow(x + 1, sym, ts, 0L, null, null, 0));
+                }
+            }
+            TestUtils.assertEquals("all_types (id, rid) pairing",
+                    formatSpliceIdId(allTypesL.toArray(new SpliceRow[0]), allTypesR.toArray(new SpliceRow[0])),
+                    keepColumns(allTypesActual, 0, 23));
 
             // 2) RECORD column (KeptRecords) through BOTH parallel SpliceBuild AND streaming fallback!
             final ObjList<FunctionFactoryDescriptor> recDesc = new ObjList<>();
@@ -1255,10 +1717,16 @@ public class BatchSubquerySpliceTest extends BasePGTest {
                         SELECT l.id, l.rec lrec, r.id rid, r.rec rrec
                         FROM (SELECT id, sym, splice_rec(id) rec, ts FROM all_types) l
                         SPLICE JOIN (SELECT id, sym, splice_rec(id * 2) rec, ts FROM all_types) r ON (sym)""";
-                final String expectedRec = rows(compiler, context, QueryEngine.LEGACY, recSql);
+                final StringSink expectedRecSink = new StringSink();
+                expectedRecSink.put("id\tlrec\trid\trrec\n");
+                for (int x = 1; x <= 2_500; x++) {
+                    expectedRecSink.put(x).put("\t\t").put(x).put("\t\n");
+                }
+                final String expectedRec = expectedRecSink.toString();
                 assertPlanLine(explainBatch(compiler, context, recSql), "Splice Join", 4);
-                TestUtils.assertEquals("parallel SpliceStore RECORD", expectedRec, rows(compiler, context, QueryEngine.BATCH, recSql));
-                // Also verify streaming fallback with RECORD column via 0-worker execution context on the 4-worker factory!
+                TestUtils.assertEquals("parallel SpliceStore RECORD", expectedRec, rows(compiler, context, recSql));
+                // Also verify streaming fallback with RECORD column via 0-worker execution context on the 4-worker factory,
+                // and directly assert the nested RECORD field values on both paths!
                 context.setQueryEngine(QueryEngine.BATCH);
                 try (
                         RecordCursorFactory factory = compiler.compile(recSql, context).getRecordCursorFactory();
@@ -1266,6 +1734,21 @@ public class BatchSubquerySpliceTest extends BasePGTest {
                 ) {
                     singleCtx.setQueryEngine(QueryEngine.BATCH);
                     TestUtils.assertEquals("streaming fallback RECORD", expectedRec, rows(factory, singleCtx));
+                    for (SqlExecutionContext execCtx : new SqlExecutionContext[]{context, singleCtx}) {
+                        try (RecordCursor cursor = factory.getCursor(execCtx)) {
+                            int expectedId = 0;
+                            final Record rec = cursor.getRecord();
+                            while (cursor.hasNext()) {
+                                expectedId++;
+                                Assert.assertEquals(expectedId, rec.getInt(0));
+                                // ColumnBuffer intentionally stores non-BatchRecord computed RECORD functions as NULL (-1).
+                                Assert.assertNull(rec.getRecord(1));
+                                Assert.assertEquals(expectedId, rec.getInt(2));
+                                Assert.assertNull(rec.getRecord(3));
+                            }
+                            Assert.assertEquals(2_500, expectedId);
+                        }
+                    }
                 }
             } finally {
                 engine.getFunctionFactoryCache().getFactories().remove("splice_rec");
@@ -1276,9 +1759,14 @@ public class BatchSubquerySpliceTest extends BasePGTest {
                     SELECT l.id, l.ts, r.id rid, r.ts rts
                     FROM (((SELECT x::INT id, ('k' || (x % 3))::SYMBOL k, NULL::TIMESTAMP ts FROM long_sequence(1_000)) ORDER BY ts) TIMESTAMP(ts)) l
                     SPLICE JOIN (((SELECT x::INT id, ('k' || (x % 3))::SYMBOL k, NULL::TIMESTAMP ts FROM long_sequence(1_000)) ORDER BY ts) TIMESTAMP(ts)) r ON (k)""";
-            assertMatchesLegacyTwoPass(compiler, context, allNullTsSql);
+            final StringSink allNullExp = new StringSink();
+            allNullExp.put("id\tts\trid\trts\n");
+            for (int x = 1; x <= 1_000; x++) {
+                allNullExp.put(x).put("\t\t").put(x).put("\t\n");
+            }
+            assertBatchTwoPass(compiler, context, allNullTsSql, allNullExp.toString());
 
-            // Same-precision extreme bounds (Long.MIN_VALUE + 1 and Long.MAX_VALUE) match LEGACY bit-exact!
+            // Same-precision extreme bounds (Long.MIN_VALUE + 1 and Long.MAX_VALUE) match independent SpliceRef bit-exact!
             final String extremeSameUnitSql = """
                     SELECT l.id, l.ts, r.id rid, r.ts rts
                     FROM (((SELECT x::INT id,
@@ -1295,9 +1783,17 @@ public class BatchSubquerySpliceTest extends BasePGTest {
                                               ELSE ('2024-01-01'::TIMESTAMP + x * 1_000)::TIMESTAMP + (x % 3)
                                           END ts
                                    FROM long_sequence(2_000)) ORDER BY ts) TIMESTAMP(ts)) r""";
-            assertMatchesLegacyTwoPass(compiler, context, extremeSameUnitSql);
+            final SpliceRow[] extL = new SpliceRow[2_000];
+            final SpliceRow[] extR = new SpliceRow[2_000];
+            for (int x = 1; x <= 2_000; x++) {
+                final long lts = x == 1 ? -9223372036854775807L : x == 2_000 ? 9223372036854775807L : t2024 + x * 1_000L;
+                final long rts = x == 1 ? -9223372036854775807L : x == 2_000 ? 9223372036854775807L : t2024 + x * 1_000L + (x % 3);
+                extL[x - 1] = new SpliceRow(x, "", lts, lts, null, null, 0);
+                extR[x - 1] = new SpliceRow(x, "", rts, rts, null, null, 0);
+            }
+            assertBatchTwoPass(compiler, context, extremeSameUnitSql, formatSpliceIdTsIdTs(extL, false, extR, false));
 
-            // Mixed precision across the full nanosecond representable range matches LEGACY bit-exact!
+            // Mixed precision across the full nanosecond representable range matches independent SpliceRef bit-exact!
             final String validMixedBoundsSql = """
                     SELECT l.id, l.ts, r.id rid, r.ts rts
                     FROM (((SELECT x::INT id,
@@ -1314,7 +1810,15 @@ public class BatchSubquerySpliceTest extends BasePGTest {
                                               ELSE ('2024-01-01'::TIMESTAMP + x * 1_000)::TIMESTAMP_NS + (x % 997)
                                           END ts
                                    FROM long_sequence(2_000)) ORDER BY ts) TIMESTAMP(ts)) r""";
-            assertMatchesLegacyTwoPass(compiler, context, validMixedBoundsSql);
+            final SpliceRow[] mixL = new SpliceRow[2_000];
+            final SpliceRow[] mixR = new SpliceRow[2_000];
+            for (int x = 1; x <= 2_000; x++) {
+                final long lUs = x == 1 ? -9223372036854775L : x == 2_000 ? 9223372036854775L : t2024 + x * 1_000L;
+                final long rNs = x == 1 ? -9223372036854775807L : x == 2_000 ? 9223372036854775807L : (t2024 + x * 1_000L) * 1_000L + (x % 997);
+                mixL[x - 1] = new SpliceRow(x, "", lUs * 1_000L, lUs, null, null, 0);
+                mixR[x - 1] = new SpliceRow(x, "", rNs, rNs, null, null, 0);
+            }
+            assertBatchTwoPass(compiler, context, validMixedBoundsSql, formatSpliceIdTsIdTs(mixL, false, mixR, true));
 
             // Overflowing mixed-precision bounds (micros beyond nano range): batch clamps distinctly from NULL_TIME
             // via clocks.rs; verify 4-worker parallel SpliceStore matches single-thread batch bit-for-bit!
@@ -1334,10 +1838,10 @@ public class BatchSubquerySpliceTest extends BasePGTest {
                                               ELSE ('2024-01-01'::TIMESTAMP + x * 1_000)::TIMESTAMP_NS + (x % 997)
                                           END ts
                                    FROM long_sequence(2_000)) ORDER BY ts) TIMESTAMP(ts)) r""";
-            final String expectedExtremeMixed = rows(compiler, context, QueryEngine.BATCH,
+            final String expectedExtremeMixed = rows(compiler, context,
                     extremeMixedSql.replaceFirst("SELECT ", "SELECT /*+ parallel(1) */ "));
             TestUtils.assertEquals("overflowing mixed-precision parallel vs 1T batch",
-                    expectedExtremeMixed, rows(compiler, context, QueryEngine.BATCH, extremeMixedSql));
+                    expectedExtremeMixed, rows(compiler, context, extremeMixedSql));
 
             // 4) Unsorted subquery with TIMESTAMP(ts): QuestDB's batch planner inserts a sort to prove ascending
             //    order; verify parallel SpliceStore and 0-worker streaming fallback both match an explicitly sorted reference!
@@ -1353,7 +1857,18 @@ public class BatchSubquerySpliceTest extends BasePGTest {
                                    ('2024-01-01'::TIMESTAMP + (CASE WHEN x = 1_500 THEN 1L ELSE x END) * 1_000_000)::TIMESTAMP ts
                             FROM long_sequence(3_000)) ORDER BY ts) TIMESTAMP(ts)) l
                     SPLICE JOIN (SELECT id, sym k, ts FROM all_types) r ON (k)""";
-            final String expectedSorted = rows(compiler, context, QueryEngine.LEGACY, sortedRefSql);
+            final SpliceRow[] unsL = new SpliceRow[3_000];
+            for (int x = 1; x <= 3_000; x++) {
+                final long ts = t2024 + (x == 1_500 ? 1L : x) * 1_000_000L;
+                unsL[x - 1] = new SpliceRow(x, "k" + (x % 3), ts, 0L, null, null, 0);
+            }
+            Arrays.sort(unsL, Comparator.comparingLong(r -> r.ts));
+            final SpliceRow[] unsR = new SpliceRow[2_500];
+            for (int x = 1; x <= 2_500; x++) {
+                unsR[x - 1] = new SpliceRow(x, "s" + (x % 7), t2024 + x * 1_000_000L, 0L, null, null, 0);
+            }
+            final String expectedSorted = formatSpliceIdId(unsL, unsR);
+            TestUtils.assertEquals("sorted TIMESTAMP(ts) reference", expectedSorted, rows(compiler, context, sortedRefSql));
             context.setQueryEngine(QueryEngine.BATCH);
             try (
                     RecordCursorFactory factory = compiler.compile(unsortedSql, context).getRecordCursorFactory();
@@ -1397,15 +1912,50 @@ public class BatchSubquerySpliceTest extends BasePGTest {
             engine.execute("ALTER TABLE wl CONVERT PARTITION TO PARQUET WHERE ts >= '2024-01-01T01'", context);
             drainWalQueue(engine);
 
+            // Build independent plain-Java tables for wl, wr, wc (in timestamp order after OOO WAL commit).
+            final long t00 = parseMicros("2024-01-01T00:00:00");
+            final long t01 = parseMicros("2024-01-01T01:00:00");
+            final SpliceRow[] wlRows = new SpliceRow[4_000];
+            final SpliceRow[] wrRows = new SpliceRow[4_000];
+            for (int x = 1; x <= 2_000; x++) {
+                final String kl = "k" + (x % 11);
+                final String kr = "k" + ((x + 2) % 11);
+                wlRows[x - 1] = new SpliceRow(x, kl, t00 + x * 1_000_000L, x * 3L + 1L, kl, null, 0);
+                wrRows[x - 1] = new SpliceRow(x, kr, t00 + x * 1_000_000L, x * 7L + 1L, kr, null, 0);
+                wlRows[2_000 + x - 1] = new SpliceRow(2_000 + x, kl, t01 + x * 1_000_000L, x * 2L + 1L, kl, null, 0);
+                wrRows[2_000 + x - 1] = new SpliceRow(2_000 + x, kr, t01 + x * 1_000_000L, x * 5L + 1L, kr, null, 0);
+            }
+            final SpliceRow[] wcRows = new SpliceRow[2_500];
+            for (int x = 1; x <= 2_500; x++) {
+                wcRows[x - 1] = new SpliceRow(x, "k" + ((x + 4) % 11), t00 + x * 2_000_000L, x * 11L + 1L, null, null, 0);
+            }
+
             // io and direct-io read modes over WAL + Parquet partitions
             final String walSql = """
                     SELECT l.id, l.k, l.v, r.id rid, r.w
                     FROM (SELECT id, k, v + 1 v, ts FROM wl) l
                     SPLICE JOIN (SELECT id, k, w + 1 w, ts FROM wr) r ON (k)""";
+            final StringSink walExp = new StringSink();
+            walExp.put("id\tk\tv\trid\tw\n");
+            runSplice(wlRows, wrRows, (li, ri) -> {
+                if (li >= 0) {
+                    walExp.put(wlRows[li].id).put('\t').put(wlRows[li].s1).put('\t').put(wlRows[li].val);
+                } else {
+                    walExp.put(Numbers.INT_NULL).put("\t\t").put(Numbers.LONG_NULL);
+                }
+                walExp.put('\t');
+                if (ri >= 0) {
+                    walExp.put(wrRows[ri].id).put('\t').put(wrRows[ri].val);
+                } else {
+                    walExp.put(Numbers.INT_NULL).put('\t').put(Numbers.LONG_NULL);
+                }
+                walExp.put('\n');
+            });
+            final String walExpStr = walExp.toString();
             for (String mode : new String[]{"io", "direct_io"}) {
                 setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, mode);
                 try {
-                    assertMatchesLegacyTwoPass(compiler, context, walSql);
+                    assertBatchTwoPass(compiler, context, walSql, walExpStr);
                 } finally {
                     setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "mmap");
                 }
@@ -1414,20 +1964,20 @@ public class BatchSubquerySpliceTest extends BasePGTest {
             // EXPLAIN FORMAT JSON + EXPLAIN text + EXPLAIN ANALYZE attribution for Splice Build and streaming-fallback note (M4)!
             final String textPlan = explainBatch(compiler, context, walSql);
             TestUtils.assertContains(textPlan, "joins time ranges in parallel");
-            final String jsonPlan = rows(compiler, context, QueryEngine.BATCH, "EXPLAIN (FORMAT JSON) " + walSql);
+            final String jsonPlan = rows(compiler, context, "EXPLAIN (FORMAT JSON) " + walSql);
             TestUtils.assertContains(jsonPlan, "\"Node Type\": \"Splice Join\"");
             TestUtils.assertContains(jsonPlan, "\"Node Type\": \"Splice Build\"");
             TestUtils.assertContains(jsonPlan, "\"workers\": 4");
             TestUtils.assertContains(jsonPlan, "\"condition\": \"l.k = r.k\"");
 
-            final String analyzeParallel = rows(compiler, context, QueryEngine.BATCH, "EXPLAIN ANALYZE " + walSql);
+            final String analyzeParallel = rows(compiler, context, "EXPLAIN ANALYZE " + walSql);
             TestUtils.assertContains(analyzeParallel, "Splice Join");
             TestUtils.assertContains(analyzeParallel, "Splice Build");
             TestUtils.assertContains(analyzeParallel, "4,000");
 
             setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 1L << 20);
             try {
-                final String analyzeFallback = rows(compiler, context, QueryEngine.BATCH, "EXPLAIN ANALYZE " + walSql);
+                final String analyzeFallback = rows(compiler, context, "EXPLAIN ANALYZE " + walSql);
                 TestUtils.assertContains(analyzeFallback, "streamed on one driver within the memory limit");
             } finally {
                 setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
@@ -1498,12 +2048,176 @@ public class BatchSubquerySpliceTest extends BasePGTest {
                            SPLICE JOIN (SELECT id, k, w + 1 w, ts FROM wr WHERE id <= 1_500) r ON (k)) TIMESTAMP(ts)) lr
                     SPLICE JOIN (SELECT id, k, w3 + 1 w3, ts FROM wc WHERE id <= 1_500) c ON (k)""",
             };
-            for (String sql : contextQueries) {
-                assertMatchesLegacyTwoPass(compiler, context, sql);
+            // Precompute independent plain-Java expectations for all SQL contexts over wl/wr/wc.
+            final StringSink q0Win = new StringSink();
+            q0Win.put("id\tgk\trid\trn\n");
+            final Map<String, Long> rnMap = new HashMap<>();
+            final TreeMap<String, long[]> grpMap = new TreeMap<>();
+            final TreeMap<Long, long[]> sampleMap = new TreeMap<>();
+            final Map<String, String> latestRowByKey = new HashMap<>();
+            runSplice(wlRows, wrRows, (li, ri) -> {
+                final int lid = li >= 0 ? wlRows[li].id : Numbers.INT_NULL;
+                final int rid = ri >= 0 ? wrRows[ri].id : Numbers.INT_NULL;
+                final String gk = li >= 0 ? wlRows[li].key : wrRows[ri].key;
+                final long lv = li >= 0 ? wlRows[li].val : Numbers.LONG_NULL;
+                final long rw = ri >= 0 ? wrRows[ri].val : Numbers.LONG_NULL;
+                final long ts = li < 0 ? wrRows[ri].ts : ri < 0 ? wlRows[li].ts : Math.max(wlRows[li].ts, wrRows[ri].ts);
+                final long rn = rnMap.merge(gk, 1L, Long::sum);
+                q0Win.put(lid).put('\t').put(gk).put('\t').put(rid).put('\t').put(rn).put('\n');
+
+                final long[] g = grpMap.computeIfAbsent(gk, ignored -> new long[5]);
+                g[0]++;
+                if (lv != Numbers.LONG_NULL) {
+                    g[1] += lv;
+                    g[3] = 1L;
+                }
+                if (rw != Numbers.LONG_NULL) {
+                    g[2] += rw;
+                    g[4] = 1L;
+                }
+                final long bucket = Math.floorDiv(ts, 300_000_000L) * 300_000_000L;
+                final long[] sb = sampleMap.computeIfAbsent(bucket, ignored -> new long[3]);
+                sb[0]++;
+                if (lv != Numbers.LONG_NULL) {
+                    sb[1] += lv;
+                    sb[2] = 1L;
+                }
+                final StringSink lr = new StringSink();
+                lr.put(lid).put('\t').put(gk).put('\t').put(rw).put('\t');
+                MicrosTimestampDriver.INSTANCE.append(lr, ts);
+                latestRowByKey.put(gk, lr.toString());
+            });
+            final StringSink q1Grp = new StringSink();
+            q1Grp.put("gk\tc\tsv\tsw\n");
+            for (Map.Entry<String, long[]> entry : grpMap.entrySet()) {
+                final long[] g = entry.getValue();
+                q1Grp.put(entry.getKey()).put('\t').put(g[0]).put('\t')
+                        .put(g[3] != 0 ? g[1] : Numbers.LONG_NULL).put('\t')
+                        .put(g[4] != 0 ? g[2] : Numbers.LONG_NULL).put('\n');
             }
+            final StringSink q3Sample = new StringSink();
+            q3Sample.put("ts\tc\tsv\n");
+            for (Map.Entry<Long, long[]> entry : sampleMap.entrySet()) {
+                final long[] sb = entry.getValue();
+                MicrosTimestampDriver.INSTANCE.append(q3Sample, entry.getKey());
+                q3Sample.put('\t').put(sb[0]).put('\t').put(sb[2] != 0 ? sb[1] : Numbers.LONG_NULL).put('\n');
+            }
+            final TreeSet<Integer> ids1000 = spliceLeftIdSet(Arrays.copyOf(wlRows, 1_000), Arrays.copyOf(wrRows, 1_000));
+            final TreeSet<Integer> ids500To1500 = spliceLeftIdSet(Arrays.copyOfRange(wlRows, 499, 1_500), Arrays.copyOf(wrRows, 1_500));
+            final TreeSet<Integer> ids500 = spliceLeftIdSet(Arrays.copyOf(wlRows, 500), Arrays.copyOf(wrRows, 500));
+            final TreeSet<Integer> unionIds = new TreeSet<>(ids1000);
+            unionIds.addAll(ids500To1500);
+            final TreeSet<Integer> exceptIds = new TreeSet<>(ids1000);
+            exceptIds.removeAll(ids500);
+            final TreeSet<Integer> intersectIds = new TreeSet<>(ids1000);
+            intersectIds.retainAll(ids500To1500);
+
+            final SpliceRow[] wl2k = Arrays.copyOf(wlRows, 2_000);
+            final SpliceRow[] wr2k = Arrays.copyOf(wrRows, 2_000);
+            final List<String> negLimRows = new ArrayList<>();
+            runSplice(wl2k, wr2k, (li, ri) -> {
+                final StringSink row = new StringSink();
+                if (li >= 0) {
+                    row.put(wl2k[li].id).put('\t').put(wl2k[li].s1);
+                } else {
+                    row.put(Numbers.INT_NULL).put('\t');
+                }
+                row.put('\t').put(ri >= 0 ? wr2k[ri].id : Numbers.INT_NULL);
+                negLimRows.add(row.toString());
+            });
+            final StringSink q7NegLim = new StringSink();
+            q7NegLim.put("id\tk\trid\n");
+            for (int i = Math.max(0, negLimRows.size() - 25); i < negLimRows.size(); i++) {
+                q7NegLim.put(negLimRows.get(i)).put('\n');
+            }
+
+            final SpliceRow[] wl1500 = Arrays.copyOf(wlRows, 1_500);
+            final SpliceRow[] wr1500 = Arrays.copyOf(wrRows, 1_500);
+            final List<SpliceRow> lr1500 = new ArrayList<>();
+            runSplice(wl1500, wr1500, (li, ri) -> {
+                final int lid = li >= 0 ? wl1500[li].id : Numbers.INT_NULL;
+                final int rid = ri >= 0 ? wr1500[ri].id : Numbers.INT_NULL;
+                final String k = li >= 0 ? wl1500[li].key : wr1500[ri].key;
+                final long ts = li < 0 ? wr1500[ri].ts : ri < 0 ? wl1500[li].ts : Math.max(wl1500[li].ts, wr1500[ri].ts);
+                lr1500.add(new SpliceRow(lid, k, ts, 0L, null, null, rid));
+            });
+            final SpliceRow[] lrArr = lr1500.toArray(new SpliceRow[0]);
+            final SpliceRow[] wc1500 = Arrays.copyOf(wcRows, 1_500);
+            final StringSink q8ThreeWay = new StringSink();
+            q8ThreeWay.put("id\trid\tcid\n");
+            runSplice(lrArr, wc1500, (li, ri) -> {
+                if (li >= 0) {
+                    q8ThreeWay.put(lrArr[li].id).put('\t').put(lrArr[li].auxInt);
+                } else {
+                    q8ThreeWay.put(Numbers.INT_NULL).put('\t').put(Numbers.INT_NULL);
+                }
+                q8ThreeWay.put('\t').put(ri >= 0 ? wc1500[ri].id : Numbers.INT_NULL).put('\n');
+            });
+
+            assertBatchTwoPass(compiler, context, contextQueries[0], q0Win.toString());
+            assertBatchTwoPass(compiler, context, contextQueries[1], q1Grp.toString());
+            // LATEST ON: verify exact parallel-vs-serial match AND independent latest-row-per-key set match
+            final String latestActual = assertParallelMatchesSerialTwoPass(engine, compiler, context, contextQueries[2]);
+            final TreeSet<String> latestExpectedSet = new TreeSet<>(latestRowByKey.values());
+            final String[] latestLines = latestActual.split("\n");
+            Assert.assertEquals("id\tgk\tw\tts", latestLines[0]);
+            final TreeSet<String> latestActualSet = new TreeSet<>(Arrays.asList(latestLines).subList(1, latestLines.length));
+            Assert.assertEquals("LATEST ON winning rows per key", latestExpectedSet, latestActualSet);
+            assertBatchTwoPass(compiler, context, contextQueries[3], q3Sample.toString());
+            assertBatchTwoPass(compiler, context, contextQueries[4], formatIdSet(unionIds));
+            assertBatchTwoPass(compiler, context, contextQueries[5], formatIdSet(exceptIds));
+            assertBatchTwoPass(compiler, context, contextQueries[6], formatIdSet(intersectIds));
+            assertBatchTwoPass(compiler, context, contextQueries[7], q7NegLim.toString());
+            assertBatchTwoPass(compiler, context, contextQueries[8], q8ThreeWay.toString());
         });
 
         // 2) Small worker counts (workers = 1 and 2) on chained SPLICE -> SPLICE and (a JOIN b) SPLICE JOIN (c JOIN d)!
+        final long t2024Sw = parseMicros("2024-01-01");
+        final SpliceRow[] swAAll = new SpliceRow[3_000];
+        final List<SpliceRow> swABList = new ArrayList<>();
+        for (int x = 1; x <= 3_000; x++) {
+            final int j = x % 7;
+            final String s = "s" + (x % 5);
+            final long ts = t2024Sw + x * 1_000_000L;
+            swAAll[x - 1] = new SpliceRow(x, s, ts, 0L, null, null, j);
+            if (j >= 1) {
+                swABList.add(new SpliceRow(x, s, ts, j * 10L, null, null, j));
+            }
+        }
+        final SpliceRow[] swCAll = new SpliceRow[2_500];
+        final List<SpliceRow> swCDList = new ArrayList<>();
+        for (int x = 1; x <= 2_500; x++) {
+            final int j = x % 7;
+            final String s = "s" + ((x + 1) % 5);
+            final long ts = t2024Sw + x * 1_200_000L;
+            swCAll[x - 1] = new SpliceRow(x, s, ts, 0L, null, null, j);
+            if (j >= 1) {
+                swCDList.add(new SpliceRow(x, s, ts, j * 20L, null, null, j));
+            }
+        }
+        final String swExp1 = formatSpliceIdValIdVal("id\tbv\tcid\tdv\n",
+                swABList.toArray(new SpliceRow[0]), swCDList.toArray(new SpliceRow[0]));
+        final List<SpliceRow> swAbSplice = new ArrayList<>();
+        runSplice(swAAll, swCAll, (li, ri) -> {
+            final int lid = li >= 0 ? swAAll[li].id : Numbers.INT_NULL;
+            final int cid = ri >= 0 ? swCAll[ri].id : Numbers.INT_NULL;
+            final String s = li >= 0 ? swAAll[li].key : swCAll[ri].key;
+            final long ts = li < 0 ? swCAll[ri].ts : ri < 0 ? swAAll[li].ts : Math.max(swAAll[li].ts, swCAll[ri].ts);
+            swAbSplice.add(new SpliceRow(lid, s, ts, 0L, null, null, cid));
+        });
+        final SpliceRow[] swAbArr = swAbSplice.toArray(new SpliceRow[0]);
+        final StringSink swExp2Sink = new StringSink();
+        swExp2Sink.put("id\tcid\tc2\n");
+        runSplice(swAbArr, swCAll, (li, ri) -> {
+            if (li >= 0) {
+                swExp2Sink.put(swAbArr[li].id).put('\t').put(swAbArr[li].auxInt);
+            } else {
+                swExp2Sink.put(Numbers.INT_NULL).put('\t').put(Numbers.INT_NULL);
+            }
+            swExp2Sink.put('\t').put(ri >= 0 ? swCAll[ri].id : Numbers.INT_NULL).put('\n');
+        });
+        final String swExp2 = swExp2Sink.toString();
+
         for (int w : new int[]{1, 2}) {
             assertOnWorkers(w, (engine, compiler, context, runtime, workers) -> {
                 engine.execute("DROP TABLE IF EXISTS sw_a", context);
@@ -1515,16 +2229,16 @@ public class BatchSubquerySpliceTest extends BasePGTest {
                 engine.execute("CREATE TABLE sw_c AS (SELECT x::INT id, (x % 7)::INT j, ('s' || ((x + 1) % 5))::SYMBOL s, ('2024-01-01'::TIMESTAMP + x * 1_200_000)::TIMESTAMP ts FROM long_sequence(2_500)) TIMESTAMP(ts) PARTITION BY HOUR", context);
                 engine.execute("CREATE TABLE sw_d AS (SELECT x::INT j, x * 20 dv FROM long_sequence(7))", context);
 
-                assertMatchesLegacyTwoPass(compiler, context, """
+                assertBatchTwoPass(compiler, context, """
                         SELECT sw_a.id, sw_b.bv, cd.id cid, cd.dv
                         FROM sw_a JOIN sw_b ON sw_a.j = sw_b.j
-                        SPLICE JOIN (SELECT sw_c.id, sw_c.s, sw_d.dv, sw_c.ts FROM sw_c JOIN sw_d ON sw_c.j = sw_d.j) cd ON (s)""");
-                assertMatchesLegacyTwoPass(compiler, context, """
+                        SPLICE JOIN (SELECT sw_c.id, sw_c.s, sw_d.dv, sw_c.ts FROM sw_c JOIN sw_d ON sw_c.j = sw_d.j) cd ON (s)""", swExp1);
+                assertBatchTwoPass(compiler, context, """
                         SELECT ab.id, ab.cid, sw_c.id c2
                         FROM ((SELECT sw_a.id, coalesce(sw_a.s, sw_c.s) s, sw_c.id cid,
                                       CASE WHEN sw_a.ts IS NULL THEN sw_c.ts WHEN sw_c.ts IS NULL THEN sw_a.ts WHEN sw_a.ts >= sw_c.ts THEN sw_a.ts ELSE sw_c.ts END ts
                                FROM sw_a SPLICE JOIN sw_c ON (s)) TIMESTAMP(ts)) ab
-                        SPLICE JOIN sw_c ON (s)""");
+                        SPLICE JOIN sw_c ON (s)""", swExp2);
             });
         }
 
@@ -1571,8 +2285,12 @@ public class BatchSubquerySpliceTest extends BasePGTest {
         }
     }
 
-    private static void assertMatchesLegacyTwoPass(SqlCompiler compiler, SqlExecutionContext context, String sql) throws Exception {
-        final String expected = rows(compiler, context, QueryEngine.LEGACY, sql);
+    private static void assertBatchMatchesExpected(SqlCompiler compiler, SqlExecutionContext context, String sql, String expected) throws Exception {
+        final String actual = rows(compiler, context, sql);
+        TestUtils.assertEquals(sql, expected, actual);
+    }
+
+    private static void assertBatchTwoPass(SqlCompiler compiler, SqlExecutionContext context, String sql, String expected) throws Exception {
         context.setQueryEngine(QueryEngine.BATCH);
         try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
             try (RecordCursor cursor = factory.getCursor(context)) {
@@ -1586,6 +2304,315 @@ public class BatchSubquerySpliceTest extends BasePGTest {
                 TestUtils.assertEquals("toTop pass 2: " + sql, expected, pass2);
             }
         }
+    }
+
+    private static String assertParallelMatchesSerial(CairoEngine engine, SqlCompiler compiler, SqlExecutionContext context, String sql) throws Exception {
+        final String expected;
+        try (SqlExecutionContextImpl singleCtx = new SqlExecutionContextImpl(engine, 0).with(context.getSecurityContext())) {
+            expected = rows(compiler, singleCtx, sql);
+        }
+        final String actual = rows(compiler, context, sql);
+        TestUtils.assertEquals(sql, expected, actual);
+        return actual;
+    }
+
+    private static String assertParallelMatchesSerialTwoPass(CairoEngine engine, SqlCompiler compiler, SqlExecutionContext context, String sql) throws Exception {
+        final String expected;
+        try (SqlExecutionContextImpl singleCtx = new SqlExecutionContextImpl(engine, 0).with(context.getSecurityContext())) {
+            expected = rows(compiler, singleCtx, sql);
+        }
+        assertBatchTwoPass(compiler, context, sql, expected);
+        return expected;
+    }
+
+    private static String formatIdSet(TreeSet<Integer> ids) {
+        final StringSink sink = new StringSink();
+        sink.put("id\n");
+        for (int id : ids) {
+            sink.put(id).put('\n');
+        }
+        return sink.toString();
+    }
+
+    private static String formatSpliceComp(String header, SpliceRow[] left, SpliceRow[] right) {
+        final StringSink sink = new StringSink();
+        sink.put(header);
+        runSplice(left, right, (li, ri) -> {
+            if (li >= 0) {
+                sink.put(left[li].id).put('\t').put(left[li].s1).put('\t').put(left[li].s2);
+            } else {
+                sink.put(Numbers.INT_NULL).put("\t\t");
+            }
+            sink.put('\t');
+            if (ri >= 0) {
+                sink.put(right[ri].id).put('\t').put(right[ri].val);
+            } else {
+                sink.put(Numbers.INT_NULL).put('\t').put(Numbers.LONG_NULL);
+            }
+            sink.put('\n');
+        });
+        return sink.toString();
+    }
+
+    private static String formatSpliceIdId(SpliceRow[] left, SpliceRow[] right) {
+        final StringSink sink = new StringSink();
+        sink.put("id\trid\n");
+        runSplice(left, right, (li, ri) -> sink
+                .put(li >= 0 ? left[li].id : Numbers.INT_NULL).put('\t')
+                .put(ri >= 0 ? right[ri].id : Numbers.INT_NULL).put('\n'));
+        return sink.toString();
+    }
+
+    private static String formatSpliceIdStrIdStr(String header, SpliceRow[] left, SpliceRow[] right) {
+        final StringSink sink = new StringSink();
+        sink.put(header);
+        runSplice(left, right, (li, ri) -> {
+            if (li >= 0) {
+                sink.put(left[li].id).put('\t').put(left[li].s1);
+            } else {
+                sink.put(Numbers.INT_NULL).put('\t');
+            }
+            sink.put('\t');
+            if (ri >= 0) {
+                sink.put(right[ri].id).put('\t').put(right[ri].s1);
+            } else {
+                sink.put(Numbers.INT_NULL).put('\t');
+            }
+            sink.put('\n');
+        });
+        return sink.toString();
+    }
+
+    private static String formatSpliceIdStrIdVal(String header, SpliceRow[] left, SpliceRow[] right) {
+        final StringSink sink = new StringSink();
+        sink.put(header);
+        runSplice(left, right, (li, ri) -> {
+            if (li >= 0) {
+                sink.put(left[li].id).put('\t').put(left[li].s1);
+            } else {
+                sink.put(Numbers.INT_NULL).put('\t');
+            }
+            sink.put('\t');
+            if (ri >= 0) {
+                sink.put(right[ri].id).put('\t').put(right[ri].val);
+            } else {
+                sink.put(Numbers.INT_NULL).put('\t').put(Numbers.LONG_NULL);
+            }
+            sink.put('\n');
+        });
+        return sink.toString();
+    }
+
+    private static String formatSpliceIdTsIdTs(SpliceRow[] left, boolean leftNanos, SpliceRow[] right, boolean rightNanos) {
+        final StringSink sink = new StringSink();
+        sink.put("id\tts\trid\trts\n");
+        runSplice(left, right, (li, ri) -> {
+            if (li >= 0) {
+                sink.put(left[li].id).put('\t');
+                if (leftNanos) {
+                    NanosTimestampDriver.INSTANCE.append(sink, left[li].val);
+                } else {
+                    MicrosTimestampDriver.INSTANCE.append(sink, left[li].val);
+                }
+            } else {
+                sink.put(Numbers.INT_NULL).put('\t');
+            }
+            sink.put('\t');
+            if (ri >= 0) {
+                sink.put(right[ri].id).put('\t');
+                if (rightNanos) {
+                    NanosTimestampDriver.INSTANCE.append(sink, right[ri].val);
+                } else {
+                    MicrosTimestampDriver.INSTANCE.append(sink, right[ri].val);
+                }
+            } else {
+                sink.put(Numbers.INT_NULL).put('\t');
+            }
+            sink.put('\n');
+        });
+        return sink.toString();
+    }
+
+    private static String formatSpliceIdValIdVal(String header, SpliceRow[] left, SpliceRow[] right) {
+        final StringSink sink = new StringSink();
+        sink.put(header);
+        runSplice(left, right, (li, ri) -> {
+            if (li >= 0) {
+                sink.put(left[li].id).put('\t').put(left[li].val);
+            } else {
+                sink.put(Numbers.INT_NULL).put('\t').put(Numbers.LONG_NULL);
+            }
+            sink.put('\t');
+            if (ri >= 0) {
+                sink.put(right[ri].id).put('\t').put(right[ri].val);
+            } else {
+                sink.put(Numbers.INT_NULL).put('\t').put(Numbers.LONG_NULL);
+            }
+            sink.put('\n');
+        });
+        return sink.toString();
+    }
+
+    private static String formatSpliceTsValTsVal(String header, SpliceRow[] left, SpliceRow[] right) {
+        final StringSink sink = new StringSink();
+        sink.put(header);
+        runSplice(left, right, (li, ri) -> {
+            if (li >= 0) {
+                MicrosTimestampDriver.INSTANCE.append(sink, left[li].ts);
+                sink.put('\t').put(left[li].val);
+            } else {
+                sink.put('\t').put(Numbers.LONG_NULL);
+            }
+            sink.put('\t');
+            if (ri >= 0) {
+                MicrosTimestampDriver.INSTANCE.append(sink, right[ri].ts);
+                sink.put('\t').put(right[ri].val);
+            } else {
+                sink.put('\t').put(Numbers.LONG_NULL);
+            }
+            sink.put('\n');
+        });
+        return sink.toString();
+    }
+
+    private static String keepColumns(String tsv, int colA, int colB) {
+        final StringSink out = new StringSink();
+        for (String line : tsv.split("\n")) {
+            final String[] parts = line.split("\t", -1);
+            out.put(parts[colA]).put('\t').put(parts[colB]).put('\n');
+        }
+        return out.toString();
+    }
+
+    private static long parseMicros(String literal) {
+        try {
+            return MicrosTimestampDriver.INSTANCE.parseFloorLiteral(literal);
+        } catch (NumericException e) {
+            throw new AssertionError(e);
+        }
+    }
+
+    private static String rpad(String s, int len, char pad) {
+        if (s.length() >= len) {
+            return s.substring(s.length() - len);
+        }
+        return s + String.valueOf(pad).repeat(len - s.length());
+    }
+
+    private static void runSplice(SpliceRow[] left, SpliceRow[] right, SpliceConsumer consumer) {
+        final Map<String, Integer> lastL = new HashMap<>();
+        final Map<String, Integer> lastR = new HashMap<>();
+        final List<Integer> pendingOrder = new ArrayList<>();
+        final List<Boolean> consumed = new ArrayList<>();
+        final Map<String, ArrayDeque<Integer>> pendingSlotByKey = new HashMap<>();
+        int li = 0;
+        int ri = 0;
+        final int ln = left.length;
+        final int rn = right.length;
+        while (li < ln || ri < rn) {
+            if (li < ln && (ri >= rn || left[li].ts < right[ri].ts)) {
+                final String key = left[li].key;
+                lastL.put(key, li);
+                consumer.accept(li, lastR.getOrDefault(key, -1));
+                li++;
+            } else if (ri < rn && (li >= ln || right[ri].ts < left[li].ts)) {
+                final String key = right[ri].key;
+                consumer.accept(lastL.getOrDefault(key, -1), ri);
+                lastR.put(key, ri);
+                ri++;
+            } else {
+                final long groupTs = left[li].ts;
+                pendingOrder.clear();
+                consumed.clear();
+                pendingSlotByKey.clear();
+                while (li < ln && left[li].ts == groupTs && ri < rn && right[ri].ts == groupTs) {
+                    final String rKey = right[ri].key;
+                    final ArrayDeque<Integer> q = pendingSlotByKey.get(rKey);
+                    if (q != null && !q.isEmpty()) {
+                        final int slot = q.pollFirst();
+                        consumed.set(slot, Boolean.TRUE);
+                        lastR.put(rKey, ri);
+                        consumer.accept(pendingOrder.get(slot), ri);
+                        ri++;
+                    } else {
+                        final String lKey = left[li].key;
+                        final int curL = li++;
+                        lastL.put(lKey, curL);
+                        if (lKey.equals(rKey)) {
+                            lastR.put(rKey, ri);
+                            consumer.accept(curL, ri);
+                            ri++;
+                        } else {
+                            final int slot = pendingOrder.size();
+                            pendingOrder.add(curL);
+                            consumed.add(Boolean.FALSE);
+                            pendingSlotByKey.computeIfAbsent(lKey, ignored -> new ArrayDeque<>()).addLast(slot);
+                        }
+                    }
+                }
+                while (ri < rn && right[ri].ts == groupTs) {
+                    final String rKey = right[ri].key;
+                    final ArrayDeque<Integer> q = pendingSlotByKey.get(rKey);
+                    final int pairedL;
+                    if (q != null && !q.isEmpty()) {
+                        final int slot = q.pollFirst();
+                        consumed.set(slot, Boolean.TRUE);
+                        pairedL = pendingOrder.get(slot);
+                    } else {
+                        pairedL = lastL.getOrDefault(rKey, -1);
+                    }
+                    consumer.accept(pairedL, ri);
+                    lastR.put(rKey, ri);
+                    ri++;
+                }
+                for (int slot = 0, n = pendingOrder.size(); slot < n; slot++) {
+                    if (!consumed.get(slot)) {
+                        final int mIdx = pendingOrder.get(slot);
+                        consumer.accept(mIdx, lastR.getOrDefault(left[mIdx].key, -1));
+                    }
+                }
+                while (li < ln && left[li].ts == groupTs) {
+                    final String lKey = left[li].key;
+                    lastL.put(lKey, li);
+                    consumer.accept(li, lastR.getOrDefault(lKey, -1));
+                    li++;
+                }
+            }
+        }
+    }
+
+    private static TreeSet<Integer> spliceLeftIdSet(SpliceRow[] left, SpliceRow[] right) {
+        final TreeSet<Integer> ids = new TreeSet<>();
+        runSplice(left, right, (li, ri) -> ids.add(li >= 0 ? left[li].id : Numbers.INT_NULL));
+        return ids;
+    }
+
+    private static String stripColumns(String tsv, int dropA, int dropB) {
+        final StringSink out = new StringSink();
+        for (String line : tsv.split("\n")) {
+            final String[] parts = line.split("\t", -1);
+            boolean first = true;
+            for (int c = 0; c < parts.length; c++) {
+                if (c == dropA || c == dropB) {
+                    continue;
+                }
+                if (!first) {
+                    out.put('\t');
+                }
+                out.put(parts[c]);
+                first = false;
+            }
+            out.put('\n');
+        }
+        return out.toString();
+    }
+
+    @FunctionalInterface
+    private interface SpliceConsumer {
+        void accept(int leftIndex, int rightIndex);
+    }
+
+    private record SpliceRow(int id, String key, long ts, long val, String s1, String s2, int auxInt) {
     }
 
     private static final class TestRecordFunction extends RecordFunction implements UnaryFunction, FunctionExtension {
@@ -1646,12 +2673,6 @@ public class BatchSubquerySpliceTest extends BasePGTest {
         }
     }
 
-    private static void assertMatchesLegacy(SqlCompiler compiler, SqlExecutionContext context, String sql) throws Exception {
-        final String expected = rows(compiler, context, QueryEngine.LEGACY, sql);
-        final String actual = rows(compiler, context, QueryEngine.BATCH, sql);
-        TestUtils.assertEquals(sql, expected, actual);
-    }
-
     private static void assertPlanLine(String plan, String operation, int workers) {
         Assert.assertEquals(
                 "expected 1 '" + operation + "' with " + workers + " workers in:\n" + plan,
@@ -1672,11 +2693,11 @@ public class BatchSubquerySpliceTest extends BasePGTest {
     }
 
     private static String explainBatch(SqlCompiler compiler, SqlExecutionContext context, String sql) throws Exception {
-        return rows(compiler, context, QueryEngine.BATCH, "EXPLAIN " + sql);
+        return rows(compiler, context, "EXPLAIN " + sql);
     }
 
-    private static String rows(SqlCompiler compiler, SqlExecutionContext context, QueryEngine engine, String sql) throws Exception {
-        context.setQueryEngine(engine);
+    private static String rows(SqlCompiler compiler, SqlExecutionContext context, String sql) throws Exception {
+        context.setQueryEngine(QueryEngine.BATCH);
         try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
             return rows(factory, context);
         }

@@ -39,15 +39,28 @@ import io.questdb.griffin.plan.logical.WindowPlan;
 import io.questdb.std.ObjList;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 
 import java.util.Arrays;
 
 /**
- * Runs statements on either engine for the tests of the plans of the batch engine, which take the rows of the LEGACY
- * engine for the expected ones.
+ * Base test utilities for inspecting and verifying logical/physical plans and execution parity on the batch query
+ * engine.
  */
 abstract class AbstractBatchPlanTest extends AbstractCairoTest {
+    static void assertSameBatchRows(String sqlA, String sqlB) throws SqlException {
+        TestUtils.assertEquals(sqlB, batchRows(sqlA), batchRows(sqlB));
+    }
+
+    static void assertSameBatchRowsUnordered(String sqlA, String sqlB) throws SqlException {
+        TestUtils.assertEquals(sqlB, sorted(batchRows(sqlA)), sorted(batchRows(sqlB)));
+    }
+
+    static String batchRows(String sql) throws SqlException {
+        return rows(QueryEngine.BATCH, sql);
+    }
+
     /**
      * Creates fact, of every type, and the tables dim and tag, which it joins on k and on g. Keys repeat on both sides,
      * some are NULL and some have no match. The DOUBLE and FLOAT values are multiples of 0.25, so that their sums are

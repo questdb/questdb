@@ -139,7 +139,11 @@ public class RuntimeFilterPruningTest extends AbstractCairoTest {
 
             final String sql = "SELECT /*+ leading(f d) runtime_filter */ count(), sum(f.v) FROM rf_ab_fact f JOIN rf_ab_dim d ON f.k = d.k";
             final String ref = "SELECT count(), sum(f.v) FROM rf_ab_fact f JOIN rf_ab_dim d ON f.k = d.k";
-            final String expected = rows(ref, QueryEngine.LEGACY, compiler, context);
+            // rf_ab_fact has x=1..80_000 (800 complete mod-100 cycles); rf_ab_dim has k=0..97.
+            // Excluded rows: x % 100 in {98, 99} -> 1_600 rows, sum = 64_077_600.
+            // Remaining: 78_400 rows, sum = 80_000*80_001/2 - 64_077_600 = 3_135_962_400.
+            final String expected = "count\tsum\n78400\t3135962400";
+            TestUtils.assertEquals("baseline non-RF query", expected, batchRows(ref, compiler, context));
 
             final AtomicLong bypassedBatches = new AtomicLong();
             engine.getBatchTestHooks().setRuntimeFilterAdaptiveBypass(false, 2, 1_024, bypassedBatches::addAndGet);
@@ -306,6 +310,7 @@ public class RuntimeFilterPruningTest extends AbstractCairoTest {
                 }
                 final String nsSql = "SELECT /*+ leading(f d) runtime_filter */ f.id, d.did FROM " + nsTbl + " f JOIN " + dimTbl + " d ON f.ts = d.ts";
                 assertRowsBothParallelism(nsSql, stripRfHint(nsSql), compiler, context);
+                TestUtils.assertEquals(expectedLevel1IdDid(), batchRows(nsSql, compiler, context));
                 final String nsAnalyze = explain("EXPLAIN ANALYZE " + nsSql, QueryEngine.BATCH, compiler, context);
                 assertPrunedRatioPositive(PRUNED_PARTITIONS_PATTERN, nsAnalyze, "TIMESTAMP_NS partition pruning");
             });
@@ -356,6 +361,7 @@ public class RuntimeFilterPruningTest extends AbstractCairoTest {
             engine.execute("CREATE TABLE rf_pi_dim_mono AS (SELECT x did, (10_000L + x) k FROM long_sequence(50))", context);
             final String monoSql = "SELECT /*+ leading(f d) runtime_filter */ f.id, d.did FROM rf_pi_fact f JOIN rf_pi_dim_mono d ON f.k_mono = d.k";
             assertRowsBothParallelism(monoSql, stripRfHint(monoSql), compiler, context);
+            Assert.assertEquals(51L, batchRows(monoSql, compiler, context).lines().count());
             final String monoAnalyze = explain("EXPLAIN ANALYZE " + monoSql, QueryEngine.BATCH, compiler, context);
             assertPrunedRatioPositive(PRUNED_PAGES_PATTERN, monoAnalyze, "PageIndex range pruning");
 
@@ -375,6 +381,8 @@ public class RuntimeFilterPruningTest extends AbstractCairoTest {
             );
             final String constSql = "SELECT /*+ leading(f d) runtime_filter */ f.id, f.payload, d.did FROM rf_pi_fact f JOIN rf_pi_dim_const d ON f.k_step = d.k";
             assertRowsBothParallelism(constSql, stripRfHint(constSql), compiler, context);
+            // 500 rows for k_step=0 (x=1..500) + 500 rows for k_step=39_000 (x=19_501..20_000) + header = 1_001 lines.
+            Assert.assertEquals(1_001L, batchRows(constSql, compiler, context).lines().count());
             final String constAnalyze = explain("EXPLAIN ANALYZE " + constSql, QueryEngine.BATCH, compiler, context);
             assertPrunedRatioPositive(PRUNED_PAGES_PATTERN, constAnalyze, "PageIndex constant-page Bloom/Bitset pruning");
         });
@@ -438,6 +446,8 @@ public class RuntimeFilterPruningTest extends AbstractCairoTest {
                         + " FROM rf_dict_fact f JOIN rf_dict_dim d ON f." + col + " = d." + col;
                 final String baseSql = stripRfHint(rfSql);
                 assertRowsBothParallelism(rfSql, baseSql, compiler, context);
+                // RG 2 (1_000 rows matching x % 4 == 1) + RG 4 (1_000 rows matching x % 4 == 2) + header = 2_001 lines.
+                Assert.assertEquals(2_001L, batchRows(rfSql, compiler, context).lines().count());
 
                 final PlanAnalysis rfEvidence = runWithEvidence(rfSql, compiler, context);
                 final PlanAnalysis baseEvidence = runWithEvidence(baseSql, compiler, context);
@@ -504,6 +514,7 @@ public class RuntimeFilterPruningTest extends AbstractCairoTest {
             engine.execute("CREATE TABLE rf_rg_dim_mono AS (SELECT x did, (10_500L + x) k FROM long_sequence(20))", context);
             final String monoSql = "SELECT /*+ leading(f d) runtime_filter */ f.id, d.did FROM rf_rg_fact f JOIN rf_rg_dim_mono d ON f.k_mono = d.k";
             assertRowsBothParallelism(monoSql, stripRfHint(monoSql), compiler, context);
+            Assert.assertEquals(21L, batchRows(monoSql, compiler, context).lines().count());
             final String monoAnalyze = explain("EXPLAIN ANALYZE " + monoSql, QueryEngine.BATCH, compiler, context);
             assertPrunedRatioPositive(PRUNED_ROW_GROUPS_PATTERN, monoAnalyze, "Parquet RG min/max pruning");
 
@@ -517,6 +528,7 @@ public class RuntimeFilterPruningTest extends AbstractCairoTest {
             );
             final String bloomSql = "SELECT /*+ leading(f d) runtime_filter */ f.id, d.did FROM rf_rg_fact f JOIN rf_rg_dim_bloom d ON f.k_hash = d.k";
             assertRowsBothParallelism(bloomSql, stripRfHint(bloomSql), compiler, context);
+            TestUtils.assertEquals("id\tdid\n6010\t1\n6020\t1\n6030\t1", batchRows(bloomSql, compiler, context));
             final String bloomAnalyze = explain("EXPLAIN ANALYZE " + bloomSql, QueryEngine.BATCH, compiler, context);
             assertPrunedRatioPositive(PRUNED_ROW_GROUPS_PATTERN, bloomAnalyze, "Parquet inline Bloom RG pruning");
 
@@ -541,6 +553,8 @@ public class RuntimeFilterPruningTest extends AbstractCairoTest {
             final String addedSql = "SELECT /*+ leading(f d) runtime_filter */ f.id, f.added_k, d.did"
                     + " FROM rf_rg_fact f JOIN rf_rg_dim_added d ON f.added_k = d.k";
             assertRowsBothParallelism(addedSql, stripRfHint(addedSql), compiler, context);
+            // 4 keys in {7, 14, 21, 28} x 40 matching rows in partition 2 + header = 161 lines.
+            Assert.assertEquals(161L, batchRows(addedSql, compiler, context).lines().count());
         });
     }
 
@@ -638,7 +652,8 @@ public class RuntimeFilterPruningTest extends AbstractCairoTest {
             try (RecordCursorFactory factory = compiler.compile(bindSql, context).getRecordCursorFactory()) {
                 for (int keyVal : new int[]{5, 19, 999, 5, 42}) {
                     context.getBindVariableService().setInt(0, keyVal);
-                    final String expected = rows(bindRef, QueryEngine.LEGACY, compiler, context);
+                    final String expected = expectedMod200Join(keyVal, keyVal);
+                    TestUtils.assertEquals("bind=" + keyVal + " baseline", expected, batchRows(bindRef, compiler, context));
                     context.setQueryEngine(QueryEngine.BATCH);
                     try (RecordCursor cursor = factory.getCursor(context)) {
                         TestUtils.assertEquals("bind=" + keyVal + " pass 1", expected, sortedRows(cursor, factory));
@@ -683,7 +698,8 @@ public class RuntimeFilterPruningTest extends AbstractCairoTest {
             // 4. Tight per-query MemoryTracker: either degrades RF gracefully to BYPASSED and returns exact results,
             //    or throws OOM cleanly with zero native memory leaks!
             final String oomSql = "SELECT /*+ leading(f d) runtime_filter */ f.id, d.did FROM rf_lc_fact f JOIN rf_lc_dim d ON f.k = d.k";
-            final String oomExpected = rows(stripRfHint(oomSql), QueryEngine.LEGACY, compiler, context);
+            final String oomExpected = expectedMod200Join(7, 1);
+            TestUtils.assertEquals("oom baseline", oomExpected, batchRows(stripRfHint(oomSql), compiler, context));
             for (long limitBytes : new long[]{4_096L, 64_000L, 512_000L}) {
                 setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, limitBytes);
                 final MemoryTracker tracker = engine.getMemoryTrackerProvider().acquire(
@@ -735,12 +751,19 @@ public class RuntimeFilterPruningTest extends AbstractCairoTest {
                     context
             );
 
-            for (String sql : new String[]{
+            final String[] parallelOneQueries = {
                     "SELECT /*+ parallel(1) leading(f d) runtime_filter */ f.id, d.did FROM rf_st_fact f JOIN rf_st_dim d ON f.k = d.k",
                     "SELECT /*+ parallel(1) leading(f d) runtime_filter */ f.id, d.did FROM rf_st_fact f JOIN rf_st_dim d ON f.ts = d.ts",
                     "SELECT /*+ parallel(1) runtime_filter */ f.id, d.did FROM rf_st_fact f JOIN rf_st_dim d ON f.k = d.k",
-            }) {
-                final String expected = rows(stripRfHint(sql), QueryEngine.LEGACY, compiler, context);
+            };
+            final long[] expectedLineCounts = {201L, 11L, 201L};
+            for (int i = 0; i < parallelOneQueries.length; i++) {
+                final String sql = parallelOneQueries[i];
+                final String expected = batchRows(stripRfHint(sql), compiler, context);
+                Assert.assertEquals("expected row count for " + sql, expectedLineCounts[i], expected.lines().count());
+                if (i == 1) {
+                    TestUtils.assertEquals(expectedLevel1IdDid(), expected);
+                }
                 final long before = runtime.getLaunchCount(LaunchResult.LAUNCHED);
                 assertBatchMatchesWithToTop(sql, expected, compiler, context);
                 final long launches = runtime.getLaunchCount(LaunchResult.LAUNCHED) - before;
@@ -896,7 +919,7 @@ public class RuntimeFilterPruningTest extends AbstractCairoTest {
                 );
                 final String sql = "SELECT /*+ leading(f d) runtime_filter */ f.id, d.did"
                         + " FROM " + fTbl + " f JOIN " + dTbl + " d ON f.k = d.k";
-                final String expected = rows(stripRfHint(sql), QueryEngine.LEGACY, compiler, context);
+                final String expected = batchRows(stripRfHint(sql), compiler, context);
                 Assert.assertTrue("case " + i + " (" + cases[i][0] + ") must have matching rows",
                         expected.lines().count() > 1);
                 assertRowsBothParallelism(sql, stripRfHint(sql), compiler, context);
@@ -925,7 +948,7 @@ public class RuntimeFilterPruningTest extends AbstractCairoTest {
             );
             final String binSql = "SELECT /*+ leading(f d) runtime_filter */ f.id, d.did"
                     + " FROM rf_c1_bin_fact f JOIN rf_c1_bin_dim d ON f.k = d.k";
-            final String binExpected = rows(stripRfHint(binSql), QueryEngine.LEGACY, compiler, context);
+            final String binExpected = batchRows(stripRfHint(binSql), compiler, context);
             Assert.assertTrue("BINARY > 64 keys + NULL must return matches", binExpected.lines().count() > 64);
             assertRowsBothParallelism(binSql, stripRfHint(binSql), compiler, context);
 
@@ -953,7 +976,7 @@ public class RuntimeFilterPruningTest extends AbstractCairoTest {
                         + "   SELECT x did, CASE WHEN x = 1 THEN NULL ELSE interval((x % 90) * 1_000L, (x % 90) * 1_000L + 500L) END k"
                         + "   FROM long_sequence(" + dimCount + ")"
                         + " ) d ON f.k = d.k";
-                final String ivExpected = rows(stripRfHint(ivSql), QueryEngine.LEGACY, compiler, context);
+                final String ivExpected = batchRows(stripRfHint(ivSql), compiler, context);
                 Assert.assertTrue("INTERVAL dimCount=" + dimCount + " must return matches", ivExpected.lines().count() > 1);
                 assertRowsBothParallelism(ivSql, stripRfHint(ivSql), compiler, context);
             }
@@ -1237,9 +1260,11 @@ public class RuntimeFilterPruningTest extends AbstractCairoTest {
                     + " JOIN rf_m4_b b ON a.k1 = b.k1 AND a.k2 = b.k2";
             context.getBindVariableService().clear();
             context.getBindVariableService().setInt(0, 10);
-            final String expectedSmall = rows(stripRfHint(flipSql), QueryEngine.LEGACY, compiler, context);
+            final String expectedSmall = batchRows(stripRfHint(flipSql), compiler, context);
+            Assert.assertEquals(21L, expectedSmall.lines().count());
             context.getBindVariableService().setInt(0, 4_000);
-            final String expectedLarge = rows(stripRfHint(flipSql), QueryEngine.LEGACY, compiler, context);
+            final String expectedLarge = batchRows(stripRfHint(flipSql), compiler, context);
+            Assert.assertEquals(5_001L, expectedLarge.lines().count());
 
             final QueryEngine previousEngine = context.getQueryEngine();
             context.setQueryEngine(QueryEngine.BATCH);
@@ -1291,7 +1316,16 @@ public class RuntimeFilterPruningTest extends AbstractCairoTest {
             );
             final String h5Sql = "SELECT /*+ leading(f d) runtime_filter */ f.id, f.pad, d.did"
                     + " FROM rf_h5_pq f JOIN rf_h5_dim d ON f.ts = d.ts";
-            final String h5ExpectedBefore = rows(stripRfHint(h5Sql), QueryEngine.LEGACY, compiler, context);
+            final StringBuilder h5ExpBuilder = new StringBuilder("id\tpad\tdid");
+            for (int d = 1; d <= 5; d++) {
+                final int id = 288 + d;
+                final String prefix = "d_" + id;
+                h5ExpBuilder.append('\n').append(id).append('\t')
+                        .append(prefix).append(".".repeat(48 - prefix.length()))
+                        .append('\t').append(d);
+            }
+            final String h5ExpectedBefore = h5ExpBuilder.toString();
+            TestUtils.assertEquals("h5 baseline", h5ExpectedBefore, batchRows(stripRfHint(h5Sql), compiler, context));
             final QueryEngine previousEngine2 = context.getQueryEngine();
             context.setQueryEngine(QueryEngine.BATCH);
             try (RecordCursorFactory factory = compiler.compile(h5Sql, context).getRecordCursorFactory()) {
@@ -1299,17 +1333,18 @@ public class RuntimeFilterPruningTest extends AbstractCairoTest {
                     TestUtils.assertEquals("before DROP PARTITION", h5ExpectedBefore, sortedRows(cursor, factory));
                 }
                 // Factory is STILL alive (pooled) after cursor.close() -> DynamicIntervalCursor.detach() must have released Parquet decoder!
-                context.setQueryEngine(QueryEngine.LEGACY);
+                context.setQueryEngine(previousEngine2);
                 engine.releaseInactive();
                 engine.execute("ALTER TABLE rf_h5_pq DROP PARTITION LIST '2024-01-03'", context);
 
                 // Re-execute SAME compiled factory after DROP PARTITION -> 0 rows and zero crash/leak!
-                final String h5ExpectedAfterDrop = rows(stripRfHint(h5Sql), QueryEngine.LEGACY, compiler, context);
+                final String h5ExpectedAfterDrop = "id\tpad\tdid\n";
+                TestUtils.assertEquals("after DROP PARTITION baseline", h5ExpectedAfterDrop, batchRows(stripRfHint(h5Sql), compiler, context));
                 context.setQueryEngine(QueryEngine.BATCH);
                 try (RecordCursor cursor = factory.getCursor(context)) {
                     TestUtils.assertEquals("after DROP PARTITION", h5ExpectedAfterDrop, sortedRows(cursor, factory));
                 }
-                context.setQueryEngine(QueryEngine.LEGACY);
+                context.setQueryEngine(previousEngine2);
                 engine.releaseInactive();
                 engine.execute("TRUNCATE TABLE rf_h5_pq", context);
                 context.setQueryEngine(QueryEngine.BATCH);
@@ -1355,11 +1390,13 @@ public class RuntimeFilterPruningTest extends AbstractCairoTest {
             final String parquetSql = "SELECT /*+ leading(f d) runtime_filter */ count()"
                     + " FROM rf_oom_fact f"
                     + " JOIN rf_oom_dim d ON f.k = d.k";
-            final String nativeExpected = rows(stripRfHint(nativeSql), QueryEngine.LEGACY, compiler, context);
-            final String parquetExpected = rows(stripRfHint(parquetSql), QueryEngine.LEGACY, compiler, context);
+            final String nativeExpected = "count\n0";
+            final String parquetExpected = "count\n4500";
+            TestUtils.assertEquals("native baseline", nativeExpected, batchRows(stripRfHint(nativeSql), compiler, context));
+            TestUtils.assertEquals("parquet baseline", parquetExpected, batchRows(stripRfHint(parquetSql), compiler, context));
 
             // Sweep tight per-query MemoryTracker limits to hit OOM during RF open/attach/Bloom/Dict/PageIndex.
-            // Every query must either succeed with exact LEGACY results (degrading RF to bypassed: oom)
+            // Every query must either succeed with exact baseline results (degrading RF to bypassed: oom)
             // or throw CairoException.isOutOfMemory(), with 0 leaked native bytes.
             boolean sawBypassedOomSuccess = false;
             final long[] budgets = {8_192L, 32_768L, 131_072L, 262_144L, 524_288L, 1_048_576L, 2_097_152L};
@@ -1458,7 +1495,9 @@ public class RuntimeFilterPruningTest extends AbstractCairoTest {
                     + " JOIN (SELECT k1, k2, k3, k4 FROM rf_oom_bigdim WHERE k1 >= 0) d"
                     + " ON f.k1 = d.k1 AND f.k2 = d.k2 AND f.k3 = d.k3 AND f.k4 = d.k4";
             final String bigNoRfSql = stripRfHint(bigBloomSql);
-            final String bigExpected = rows(bigNoRfSql, QueryEngine.LEGACY, compiler, context);
+            // 200 distinct keys; probe has 1_100 rows/key, dim has 900 rows/key -> 200 * 1_100 * 900 = 198_000_000.
+            final String bigExpected = "count\n198000000";
+            TestUtils.assertEquals("big bloom baseline", bigExpected, batchRows(bigNoRfSql, compiler, context));
 
             // Binary search the tightest memory limit where EXPLAIN ANALYZE of the plain join succeeds.
             long hi = findPlainJoinMinLimit(bigNoRfSql, engine, compiler, context);
@@ -1814,7 +1853,16 @@ public class RuntimeFilterPruningTest extends AbstractCairoTest {
                     WHERE f.ts >= '2024-06-01T00:00:00'
                     ORDER BY f.id
                     """;
-            final String expectedRun1 = rows(stripRfHint(reuseSql), QueryEngine.LEGACY, compiler, context);
+            final StringBuilder reuseExpBuilder = new StringBuilder("id\tk_mono\tpayload\tlabel");
+            for (int d = 1; d <= 5; d++) {
+                final int id = 10_000 + d;
+                final String prefix = "payload_" + id;
+                reuseExpBuilder.append('\n').append(id).append('\t').append(id).append('\t')
+                        .append(prefix).append(".".repeat(64 - prefix.length()))
+                        .append('\t').append("lbl_").append(d);
+            }
+            final String expectedRun1 = reuseExpBuilder.toString();
+            TestUtils.assertEquals("reuse baseline run #1", expectedRun1, batchRows(stripRfHint(reuseSql), compiler, context));
             // Compile BOTH the query factory and an EXPLAIN ANALYZE factory BEFORE growing rf_reuse_dim so both
             // keep dynamic BuildSide.SMALLER ([conditional] rf#1a / rf#1b) across Run #1 (ACTIVE) -> Run #2 (BYPASSED)!
             final QueryEngine previousEngine = context.getQueryEngine();
@@ -1870,12 +1918,13 @@ public class RuntimeFilterPruningTest extends AbstractCairoTest {
                 try {
                     // Grow rf_reuse_dim past JoinSides.FEW_ROWS (65,536) so the ALREADY-COMPILED factories flip build
                     // side and transition rf#1b from ACTIVE -> BYPASSED: smaller side across mmap, io, and direct_io!
-                    context.setQueryEngine(QueryEngine.LEGACY);
+                    context.setQueryEngine(previousEngine);
                     engine.execute(
                             "INSERT INTO rf_reuse_dim SELECT (100_000L + x) k_mono, ('pad_' || x)::VARCHAR label FROM long_sequence(66_000)",
                             context
                     );
-                    final String expectedRun2 = rows(stripRfHint(reuseSql), QueryEngine.LEGACY, compiler, context);
+                    final String expectedRun2 = expectedRun1;
+                    TestUtils.assertEquals("reuse baseline run #2", expectedRun2, batchRows(stripRfHint(reuseSql), compiler, context));
                     context.setQueryEngine(QueryEngine.BATCH);
                     final String analyzeRun2 = printCursor(explainFactory, context);
                     TestUtils.assertContains(analyzeRun2, "rf#1b: bypassed: smaller side");
@@ -1961,7 +2010,9 @@ public class RuntimeFilterPruningTest extends AbstractCairoTest {
                     ) a
                     JOIN rf_ts_dim d ON a.k = d.k
                     """;
-            final String expectedAsofOuter = rows(stripRfHint(asofOuterRf), QueryEngine.LEGACY, compiler, context);
+            final String expectedAsofOuter = batchRows(stripRfHint(asofOuterRf), compiler, context);
+            // 3_000 rows in l, 4 matching keys out of 40 -> 300 rows + header = 301 lines.
+            Assert.assertEquals(301L, expectedAsofOuter.lines().count());
             assertRowsBothParallelism(asofOuterRf, stripRfHint(asofOuterRf), compiler, context);
             final String asofPrimaryAnalyze = explain("EXPLAIN ANALYZE " + asofOuterRf, QueryEngine.BATCH, compiler, context);
             TestUtils.assertContains(asofPrimaryAnalyze, "Asof Join");
@@ -2011,7 +2062,8 @@ public class RuntimeFilterPruningTest extends AbstractCairoTest {
                     ) s
                     JOIN rf_ts_dim d ON s.k = d.k
                     """;
-            final String expectedSpliceLeftBuild = rows(stripRfHint(spliceLeftBuildOuterRf), QueryEngine.LEGACY, compiler, context);
+            final String expectedSpliceLeftBuild = batchRows(stripRfHint(spliceLeftBuildOuterRf), compiler, context);
+            Assert.assertEquals(401L, expectedSpliceLeftBuild.lines().count());
             assertRowsBothParallelism(spliceLeftBuildOuterRf, stripRfHint(spliceLeftBuildOuterRf), compiler, context);
             final String spliceLeftExplain = explain("EXPLAIN " + spliceLeftBuildOuterRf, QueryEngine.BATCH, compiler, context);
             TestUtils.assertContains(spliceLeftExplain, "Splice Join");
@@ -2028,7 +2080,8 @@ public class RuntimeFilterPruningTest extends AbstractCairoTest {
                     ) s
                     JOIN rf_ts_dim d ON s.k = d.k
                     """;
-            final String expectedSpliceRightBuild = rows(stripRfHint(spliceRightBuildOuterRf), QueryEngine.LEGACY, compiler, context);
+            final String expectedSpliceRightBuild = batchRows(stripRfHint(spliceRightBuildOuterRf), compiler, context);
+            Assert.assertEquals(401L, expectedSpliceRightBuild.lines().count());
             assertRowsBothParallelism(spliceRightBuildOuterRf, stripRfHint(spliceRightBuildOuterRf), compiler, context);
             final String spliceRightBuildExplain = explain("EXPLAIN " + spliceRightBuildOuterRf, QueryEngine.BATCH, compiler, context);
             TestUtils.assertContains(spliceRightBuildExplain, "Splice Join");
@@ -2044,7 +2097,7 @@ public class RuntimeFilterPruningTest extends AbstractCairoTest {
                     ) l
                     SPLICE JOIN (SELECT ts, k, rval + 1 AS rval FROM rf_ts_r) r ON (k)
                     """;
-            final String expectedSpliceLeftInner = rows(stripRfHint(spliceLeftInnerRf), QueryEngine.LEGACY, compiler, context);
+            final String expectedSpliceLeftInner = batchRows(stripRfHint(spliceLeftInnerRf), compiler, context);
             assertRowsBothParallelism(spliceLeftInnerRf, stripRfHint(spliceLeftInnerRf), compiler, context);
             final String spliceLeftInnerExplain = explain("EXPLAIN " + spliceLeftInnerRf, QueryEngine.BATCH, compiler, context);
             TestUtils.assertContains(spliceLeftInnerExplain, "Splice Join");
@@ -2059,7 +2112,7 @@ public class RuntimeFilterPruningTest extends AbstractCairoTest {
                         FROM rf_ts_r f JOIN rf_ts_dim d ON f.k = d.k
                     ) r ON (k)
                     """;
-            final String expectedSpliceRightInner = rows(stripRfHint(spliceRightInnerRf), QueryEngine.LEGACY, compiler, context);
+            final String expectedSpliceRightInner = batchRows(stripRfHint(spliceRightInnerRf), compiler, context);
             assertRowsBothParallelism(spliceRightInnerRf, stripRfHint(spliceRightInnerRf), compiler, context);
             final String spliceRightInnerExplain = explain("EXPLAIN " + spliceRightInnerRf, QueryEngine.BATCH, compiler, context);
             TestUtils.assertContains(spliceRightInnerExplain, "Splice Join");
@@ -2191,6 +2244,8 @@ public class RuntimeFilterPruningTest extends AbstractCairoTest {
                     WHERE d.ts >= '2024-07-01T00:00:00'
                     """;
             assertRowsBothParallelism(windowPartitionedRf, stripRfHint(windowPartitionedRf), compiler, context);
+            // 40 partitions x 125 dim rows/key x 100 rows/partition = 500_000 rows; sum(rn) = 5_000 * (100*101/2) = 25_250_000.
+            TestUtils.assertEquals("cnt\tsum_rn\n500000\t25250000", batchRows(windowPartitionedRf, compiler, context));
             final String windowPartAnalyze = explain("EXPLAIN ANALYZE " + windowPartitionedRf, QueryEngine.BATCH, compiler, context);
             TestUtils.assertContains(windowPartAnalyze, "Window");
             TestUtils.assertContains(windowPartAnalyze, "dynamic filter stats:");
@@ -2205,6 +2260,8 @@ public class RuntimeFilterPruningTest extends AbstractCairoTest {
                     WHERE d.ts >= '2024-07-01T00:00:00'
                     """;
             assertRowsBothParallelism(windowAdaptiveRf, stripRfHint(windowAdaptiveRf), compiler, context);
+            // 4_000 rows x 125 matching dim rows = 500_000; sum(rn) = 125 * (4_000*4_001/2) = 1_000_250_000.
+            TestUtils.assertEquals("cnt\tsum_rn\n500000\t1000250000", batchRows(windowAdaptiveRf, compiler, context));
             final String windowAdaptiveAnalyze = explain("EXPLAIN ANALYZE " + windowAdaptiveRf, QueryEngine.BATCH, compiler, context);
             TestUtils.assertContains(windowAdaptiveAnalyze, "Window");
             TestUtils.assertContains(windowAdaptiveAnalyze, "dynamic filter stats:");
@@ -2265,13 +2322,15 @@ public class RuntimeFilterPruningTest extends AbstractCairoTest {
             for (String col : new String[]{"b", "by", "sh"}) {
                 final String sql = "SELECT /*+ leading(f d) runtime_filter */ f.id, d.did"
                         + " FROM rf_m9c1_fact f JOIN rf_m9c1_dim_with0 d ON f." + col + " = d." + col;
-                final String legacy = rows(stripRfHint(sql), QueryEngine.LEGACY, compiler, context);
-                Assert.assertTrue(col + " with0 must include >= 3000 column-top/absent rows", legacy.lines().count() > 3_000);
+                final String baseline = batchRows(stripRfHint(sql), compiler, context);
+                // Absent partition (1_500) + column top (1_500) + (for b: 750 false rows) + header.
+                final long expectedLines = "b".equals(col) ? 3_751L : 3_001L;
+                Assert.assertEquals(col + " with0 exact row count", expectedLines, baseline.lines().count());
                 assertRowsBothParallelism(sql, stripRfHint(sql), compiler, context);
             }
 
             // Dimension WITHOUT 0/false (including >64-key SHORT ExactBitset with a hole at 0!):
-            // MUST drop absent-partition and column-top rows cleanly and match LEGACY!
+            // MUST drop absent-partition and column-top rows cleanly and match baseline!
             engine.execute(
                     """
                             CREATE TABLE rf_m9c1_dim_no0 AS (
@@ -2288,6 +2347,12 @@ public class RuntimeFilterPruningTest extends AbstractCairoTest {
                 final String sql = "SELECT /*+ leading(f d) runtime_filter */ f.id, d.did"
                         + " FROM rf_m9c1_fact f JOIN rf_m9c1_dim_no0 d ON f." + col + " = d." + col;
                 assertRowsBothParallelism(sql, stripRfHint(sql), compiler, context);
+                final long expectedLines = switch (col) {
+                    case "b" -> 75_101L;
+                    case "by" -> 15_021L;
+                    default -> 1_502L;
+                };
+                Assert.assertEquals(col + " no0 exact row count", expectedLines, batchRows(sql, compiler, context).lines().count());
             }
         });
     }
@@ -2320,8 +2385,9 @@ public class RuntimeFilterPruningTest extends AbstractCairoTest {
             final String allSubSql = "SELECT /*+ leading(f d) runtime_filter */ f.id, d.did"
                     + " FROM rf_m9h2_fact f JOIN rf_m9h2_dim_sub d ON f.k = d.k";
             assertRowsBothParallelism(allSubSql, stripRfHint(allSubSql), compiler, context);
+            TestUtils.assertEquals("id\tdid\n", batchRows(allSubSql, compiler, context));
 
-            // Mixed sub-microsecond + exact-microsecond build side -> exact parity with LEGACY!
+            // Mixed sub-microsecond + exact-microsecond build side -> exact parity with baseline!
             engine.execute(
                     """
                             CREATE TABLE rf_m9h2_dim_mix AS (
@@ -2335,12 +2401,15 @@ public class RuntimeFilterPruningTest extends AbstractCairoTest {
             final String mixSql = "SELECT /*+ leading(f d) runtime_filter */ f.id, d.did"
                     + " FROM rf_m9h2_fact f JOIN rf_m9h2_dim_mix d ON f.k = d.k";
             assertRowsBothParallelism(mixSql, stripRfHint(mixSql), compiler, context);
+            Assert.assertEquals(81L, batchRows(mixSql, compiler, context).lines().count());
 
             // Null-matching INTERSECT with sub-microsecond TIMESTAMP_NS vs TIMESTAMP with NULLs!
             final String intersectSubSql = "SELECT /*+ runtime_filter */ k FROM rf_m9h2_fact INTERSECT SELECT k FROM rf_m9h2_dim_sub";
             assertRowsBothParallelism(intersectSubSql, stripRfHint(intersectSubSql), compiler, context);
+            TestUtils.assertEquals("k\n", batchRows(intersectSubSql, compiler, context));
             final String intersectMixSql = "SELECT /*+ runtime_filter */ k FROM rf_m9h2_fact INTERSECT SELECT k FROM rf_m9h2_dim_mix";
             assertRowsBothParallelism(intersectMixSql, stripRfHint(intersectMixSql), compiler, context);
+            Assert.assertEquals(9L, batchRows(intersectMixSql, compiler, context).lines().count());
         });
     }
 
@@ -2379,6 +2448,7 @@ public class RuntimeFilterPruningTest extends AbstractCairoTest {
             final String uuidSql = "SELECT /*+ leading(f d) runtime_filter */ f.id, d.did"
                     + " FROM rf_m9m3_uuid_fact f JOIN rf_m9m3_uuid_dim d ON f.u = d.u";
             assertRowsBothParallelism(uuidSql, stripRfHint(uuidSql), compiler, context);
+            Assert.assertEquals(81L, batchRows(uuidSql, compiler, context).lines().count());
             final String uuidAnalyze = explain("EXPLAIN ANALYZE " + uuidSql, QueryEngine.BATCH, compiler, context);
             assertPrunedRatioPositive(PRUNED_ROW_GROUPS_PATTERN, uuidAnalyze, "UUID MINMAX_KIND_UNSIGNED128 row-group pruning");
 
@@ -2395,6 +2465,7 @@ public class RuntimeFilterPruningTest extends AbstractCairoTest {
             final String uuidNullSql = "SELECT /*+ runtime_filter */ u FROM rf_m9m3_uuid_fact"
                     + " INTERSECT SELECT u FROM rf_m9m3_uuid_dim_null";
             assertRowsBothParallelism(uuidNullSql, stripRfHint(uuidNullSql), compiler, context);
+            Assert.assertEquals(82L, batchRows(uuidNullSql, compiler, context).lines().count());
             final String uuidNullAnalyze = explain("EXPLAIN ANALYZE " + uuidNullSql, QueryEngine.BATCH, compiler, context);
             assertPrunedRatioPositive(PRUNED_ROW_GROUPS_PATTERN, uuidNullAnalyze, "UUID NULL-matching row-group pruning");
 
@@ -2435,6 +2506,8 @@ public class RuntimeFilterPruningTest extends AbstractCairoTest {
                     + " FROM read_parquet('" + pqName + "') p"
                     + " JOIN rf_m9m3_rp_dim d ON p.tag = d.tag";
             assertRowsBothParallelism(rpDictSql, stripRfHint(rpDictSql), compiler, context);
+            // 12_000 / 32 = 375 rows matching x % 32 == 7 + header = 376 lines.
+            Assert.assertEquals(376L, batchRows(rpDictSql, compiler, context).lines().count());
             final PlanAnalysis rpEv = runWithEvidence(rpDictSql, compiler, context);
             final long dropped = rpEv.getMetric(PlanAnalysis.Metric.DICTIONARY_DROPPED_ROWS);
             Assert.assertTrue(
@@ -2463,6 +2536,12 @@ public class RuntimeFilterPruningTest extends AbstractCairoTest {
         final String fwdSql = "SELECT /*+ leading(f d) runtime_filter */ f.id, f.payload, d.did"
                 + " FROM " + factTbl + " f JOIN " + dimTbl + " d ON f.ts = d.ts";
         assertRowsBothParallelism(fwdSql, stripRfHint(fwdSql), compiler, context);
+        final StringBuilder fwdExp = new StringBuilder("id\tpayload\tdid");
+        for (int d = 1; d <= 10; d++) {
+            final int id = 960 + d;
+            fwdExp.append('\n').append(id).append("\tp_").append(id).append('\t').append(d);
+        }
+        TestUtils.assertEquals(fwdExp.toString(), batchRows(fwdSql, compiler, context));
         final String fwdAnalyze = explain("EXPLAIN ANALYZE " + fwdSql, QueryEngine.BATCH, compiler, context);
         assertPrunedRatioPositive(PRUNED_PARTITIONS_PATTERN, fwdAnalyze, "forward partition pruning");
 
@@ -2471,6 +2550,7 @@ public class RuntimeFilterPruningTest extends AbstractCairoTest {
                 + " FROM (SELECT id, ts FROM " + factTbl + " ORDER BY ts DESC) f"
                 + " JOIN " + dimTbl + " d ON f.ts = d.ts";
         assertRowsBothParallelism(bwdSql, stripRfHint(bwdSql), compiler, context);
+        TestUtils.assertEquals(expectedLevel1IdDid(), batchRows(bwdSql, compiler, context));
         final String bwdAnalyze = explain("EXPLAIN ANALYZE " + bwdSql, QueryEngine.BATCH, compiler, context);
         assertPrunedRatioPositive(PRUNED_PARTITIONS_PATTERN, bwdAnalyze, "backward partition pruning");
 
@@ -2478,6 +2558,7 @@ public class RuntimeFilterPruningTest extends AbstractCairoTest {
         final String emptySql = "SELECT /*+ leading(f d) runtime_filter */ f.id, d.did"
                 + " FROM " + factTbl + " f JOIN " + emptyTbl + " d ON f.ts = d.ts";
         assertRowsBothParallelism(emptySql, stripRfHint(emptySql), compiler, context);
+        TestUtils.assertEquals("id\tdid\n", batchRows(emptySql, compiler, context));
         final String emptyAnalyze = explain("EXPLAIN ANALYZE " + emptySql, QueryEngine.BATCH, compiler, context);
         TestUtils.assertContains(emptyAnalyze, "empty");
     }
@@ -2519,7 +2600,7 @@ public class RuntimeFilterPruningTest extends AbstractCairoTest {
     }
 
     private static void assertRowsBothParallelism(String sql, String reference, SqlCompiler compiler, SqlExecutionContext context) throws Exception {
-        final String expected = rows(reference, QueryEngine.LEGACY, compiler, context);
+        final String expected = batchRows(reference, compiler, context);
         assertBatchMatchesWithToTop(sql, expected, compiler, context);
         final String serial = sql.contains("/*+ ")
                 ? sql.replace("/*+ ", "/*+ parallel(1) ")
@@ -2599,9 +2680,9 @@ public class RuntimeFilterPruningTest extends AbstractCairoTest {
         }
     }
 
-    private static String rows(String sql, QueryEngine engine, SqlCompiler compiler, SqlExecutionContext context) throws Exception {
+    private static String batchRows(String sql, SqlCompiler compiler, SqlExecutionContext context) throws Exception {
         final QueryEngine previousEngine = context.getQueryEngine();
-        context.setQueryEngine(engine);
+        context.setQueryEngine(QueryEngine.BATCH);
         try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
             try (RecordCursor cursor = factory.getCursor(context)) {
                 return sortedRows(cursor, factory);
@@ -2609,6 +2690,27 @@ public class RuntimeFilterPruningTest extends AbstractCairoTest {
         } finally {
             context.setQueryEngine(previousEngine);
         }
+    }
+
+    private static String expectedLevel1IdDid() {
+        final StringBuilder sb = new StringBuilder("id\tdid");
+        for (int d = 1; d <= 10; d++) {
+            sb.append('\n').append(960 + d).append('\t').append(d);
+        }
+        return sb.toString();
+    }
+
+    private static String expectedMod200Join(int keyVal, int did) {
+        if (keyVal < 0 || keyVal >= 200) {
+            return "id\tdid\n";
+        }
+        final java.util.List<String> lines = new java.util.ArrayList<>(12);
+        for (int id = 1; id <= 2_400; id++) {
+            if (id % 200 == keyVal) {
+                lines.add(id + "\t" + did);
+            }
+        }
+        return "id\tdid\n" + lines.stream().sorted().collect(Collectors.joining("\n"));
     }
 
     private static PlanAnalysis runWithEvidence(String sql, SqlCompiler compiler, SqlExecutionContext context) throws Exception {
@@ -2636,7 +2738,10 @@ public class RuntimeFilterPruningTest extends AbstractCairoTest {
     }
 
     private static String stripRfHint(String sql) {
-        return sql.replace(" runtime_filter", "").replace("runtime_filter ", "").replace("/*+ runtime_filter */ ", "");
+        return sql.replace("/*+ runtime_filter */ ", "")
+                .replace("/*+ runtime_filter */", "")
+                .replace(" runtime_filter", "")
+                .replace("runtime_filter ", "");
     }
 
     @FunctionalInterface

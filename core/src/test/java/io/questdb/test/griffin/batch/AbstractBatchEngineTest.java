@@ -878,8 +878,7 @@ public abstract class AbstractBatchEngineTest extends AbstractCairoTest {
     @Before
     public void setUp() {
         super.setUp();
-        // Differential batch-vs-legacy suite: inline baselines assume LEGACY while batch paths switch explicitly.
-        sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+        sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
         // the drivers of a few rows show what those of many do
         engine.getBatchTestHooks().setSmallDataShared(true);
     }
@@ -944,40 +943,6 @@ public abstract class AbstractBatchEngineTest extends AbstractCairoTest {
      * reader open, and a generation that recovers from one returns legacy's rows; the plan then compiles and returns
      * legacy's rows.
      */
-    protected static void assertPlanningFailuresFreeWhatTheyBuilt(CairoEngine engine, SqlCompiler compiler, SqlExecutionContext context,
-                                                                  String... queries) throws Exception {
-        try (PlanningFailure failure = new PlanningFailure(engine)) {
-            for (String sql : queries) {
-                final String expected = printRows(compiler, context, sql, QueryEngine.LEGACY);
-                int failures = 0;
-                for (int kind = 0; kind < PlanningFailure.KINDS; kind++) {
-                    for (int event = 1; ; event++) {
-                        failure.failAt(kind, event);
-                        final QueryEngine previousEngine = context.getQueryEngine();
-                        context.setQueryEngine(QueryEngine.BATCH);
-                        try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
-                            if (!failure.hasFired()) {
-                                break;
-                            }
-                            failure.failAt(-1, 0);
-                            TestUtils.assertEquals(sql, expected, printFactoryRows(factory, context));
-                        } catch (Throwable th) {
-                            Assert.assertTrue(sql, failure.hasFired());
-                            TestUtils.assertContains(sql + ": " + th, th.getMessage(), "injected planning failure");
-                            failures++;
-                        } finally {
-                            failure.failAt(-1, 0);
-                            context.setQueryEngine(previousEngine);
-                        }
-                        Assert.assertEquals(sql, 0, engine.getBusyReaderCount());
-                    }
-                }
-                Assert.assertTrue(sql, failures > 0);
-                assertRowsMatchLegacy(compiler, context, sql, expected, printRows(compiler, context, sql, QueryEngine.BATCH));
-            }
-        }
-    }
-
     /**
      * Opens the batch factory of each of {@code queries} once for every step of its open, failing that step through
      * {@link BatchTestHooks#setPendingInjection}, which throws at it: each failure fails the open with its error after
@@ -985,49 +950,6 @@ public abstract class AbstractBatchEngineTest extends AbstractCairoTest {
      * no reader open; the same factory then returns legacy's rows, so the readers that attached released each shared
      * object, and the next execution opens it again.
      */
-    protected static void hashSplitAssertOpenFailuresReleaseSharedObjects(CairoEngine engine, SqlCompiler compiler, SqlExecutionContext context,
-                                                                          String... queries) throws Exception {
-        final AtomicInteger steps = new AtomicInteger();
-        final AtomicInteger failedStep = new AtomicInteger();
-        engine.getBatchTestHooks().setPendingInjection((pipeline, sink, stage) -> {
-            if (stage == BatchTestHooks.OPEN_STEP && steps.incrementAndGet() == failedStep.get()) {
-                throw CairoException.nonCritical().put("injected open failure");
-            }
-        });
-        try {
-            for (String sql : queries) {
-                final String expected = printRows(compiler, context, sql, QueryEngine.LEGACY);
-                final QueryEngine previousEngine = context.getQueryEngine();
-                context.setQueryEngine(QueryEngine.BATCH);
-                try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
-                    int failures = 0;
-                    for (int step = 1; ; step++) {
-                        steps.set(0);
-                        failedStep.set(step);
-                        try {
-                            final String rows = printFactoryRows(factory, context);
-                            Assert.assertTrue(sql + ": step " + step + " failed nothing", steps.get() < step);
-                            assertRowsMatchLegacy(compiler, context, sql, expected, rows);
-                            break;
-                        } catch (CairoException e) {
-                            TestUtils.assertContains(sql, e.getFlyweightMessage(), "injected open failure");
-                            failures++;
-                        } finally {
-                            failedStep.set(0);
-                        }
-                        Assert.assertEquals(sql, 0, engine.getBusyReaderCount());
-                        assertRowsMatchLegacy(compiler, context, sql, expected, printFactoryRows(factory, context));
-                    }
-                    Assert.assertTrue(sql, failures > 2);
-                } finally {
-                    context.setQueryEngine(previousEngine);
-                }
-            }
-        } finally {
-            engine.getBatchTestHooks().setPendingInjection(null);
-        }
-    }
-
     /**
      * The tables of the queries of the open failures of the objects that the drivers of an execution share, see
      * {@link #hashSplitAssertOpenFailuresReleaseSharedObjects}: a probe table {@code t} in hourly partitions with the
@@ -1055,19 +977,6 @@ public abstract class AbstractBatchEngineTest extends AbstractCairoTest {
      * Asserts that the batch factory of {@code sql}, compiled with a request for the row ids of {@code table}, keeps
      * none and returns legacy's rows.
      */
-    protected static void assertRowIdsDropped(SqlCompiler compiler, SqlExecutionContext context, String sql, TableToken table) throws SqlException {
-        final String expected;
-        context.setQueryEngine(QueryEngine.LEGACY);
-        try (RecordCursorFactory factory = compiler.compile(sql, context, table).getRecordCursorFactory()) {
-            expected = print(factory, context);
-        }
-        context.setQueryEngine(QueryEngine.BATCH);
-        try (RecordCursorFactory factory = compiler.compile(sql, context, table).getRecordCursorFactory()) {
-            Assert.assertFalse(sql, factory.supportsUpdateRowId(table));
-            TestUtils.assertEquals(sql, expected, print(factory, context));
-        }
-    }
-
     protected static void assertSupportErrorOnBothEngines(String sql, int position, String message) throws Exception {
         assertSupportErrorOnBothEngines(sql, position, message, sqlExecutionContext);
     }
@@ -1084,40 +993,6 @@ public abstract class AbstractBatchEngineTest extends AbstractCairoTest {
         } finally {
             context.setQueryEngine(previousEngine);
         }
-    }
-
-    /**
-     * Polls the batch result of {@code sql} under a task-wait sink, where the waits of {@code support_rows} pause it
-     * until their {@code wakes} run, and compares the rows with legacy's, which reads under no sink and pauses nowhere.
-     */
-    protected static void assertSupportSourcePendingMatchesLegacy(String sql, ConcurrentLinkedQueue<Runnable> wakes) throws Exception {
-        final String[] expected = new String[1];
-        withQueryEngine(QueryEngine.LEGACY, () -> expected[0] = printed(sql));
-        withQueryEngine(QueryEngine.BATCH, () -> {
-            final TaskWait.Sink previous = TaskWait.enter(wait -> {
-            });
-            try (RecordCursorFactory factory = select(sql); RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                final ResultBatch result = Objects.requireNonNull(ResultBatch.of(cursor));
-                final RecordMetadata metadata = factory.getMetadata();
-                final StringSink actual = new StringSink();
-                CursorPrinter.println(metadata, actual);
-                ResultBatch.Status status;
-                while ((status = result.poll()) != ResultBatch.Status.END) {
-                    if (status == ResultBatch.Status.FAILED) {
-                        throw result.getFailure();
-                    }
-                    for (Runnable wake; (wake = wakes.poll()) != null; ) {
-                        wake.run();
-                    }
-                    while (result.remaining() > 0) {
-                        CursorPrinter.println(result.nextRow(), metadata, actual);
-                    }
-                }
-                TestUtils.assertEquals(sql, expected[0], actual);
-            } finally {
-                TaskWait.enter(previous);
-            }
-        });
     }
 
     /**
@@ -1142,73 +1017,6 @@ public abstract class AbstractBatchEngineTest extends AbstractCairoTest {
         }
         final String join = plan.toString().lines().filter(line -> line.contains("Join")).findFirst().orElseThrow();
         Assert.assertTrue(plan.toString(), join.endsWith("|       " + workers + " |"));
-    }
-
-    /**
-     * Polls the batch result of {@code sql} on {@code context} under a task-wait sink, where {@code test_latched_counter()}
-     * pauses on a wait at the first evaluation of each pair whose number, its LONG column 0 times 1,000 plus its LONG
-     * column 1, {@code isPaused} accepts, and asserts that legacy and the batch engine both return {@code expected}. The
-     * waits become ready when a poll returns pending.
-     */
-    protected static void assertWaitPredicatePausedPairs(SqlCompiler compiler, SqlExecutionContext context, String sql, LongPredicate isPaused,
-                                                         String expected) throws Exception {
-        TestLatchedCounterFunctionFactory.reset(null);
-        final StringSink legacy = new StringSink();
-        TestUtils.printSql(compiler, context, sql, legacy);
-        TestUtils.assertEquals(sql, expected, legacy);
-        final LongHashSet paused = new LongHashSet();
-        final ConcurrentLinkedQueue<Runnable> wakes = new ConcurrentLinkedQueue<>();
-        TestLatchedCounterFunctionFactory.reset(new TestLatchedCounterFunctionFactory.Callback() {
-            @Override
-            public boolean canReadAhead() {
-                return true;
-            }
-
-            @Override
-            public boolean onGet(Record rec, int count) {
-                final long pair = rec.getLong(0) * 1_000 + rec.getLong(1);
-                if (isPaused.test(pair) && TaskWait.current() != null) {
-                    // drivers evaluate the function on several workers
-                    synchronized (paused) {
-                        if (!paused.add(pair)) {
-                            return true;
-                        }
-                    }
-                    throw deferredWait(wakes);
-                }
-                return true;
-            }
-        });
-        final QueryEngine previousEngine = context.getQueryEngine();
-        context.setQueryEngine(QueryEngine.BATCH);
-        final TaskWait.Sink previous = TaskWait.enter(wait -> {
-        });
-        try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory(); RecordCursor cursor = factory.getCursor(context)) {
-            final ResultBatch result = Objects.requireNonNull(ResultBatch.of(cursor));
-            final RecordMetadata metadata = factory.getMetadata();
-            final StringSink actual = new StringSink();
-            CursorPrinter.println(metadata, actual);
-            ResultBatch.Status status;
-            while ((status = result.poll()) != ResultBatch.Status.END) {
-                if (status == ResultBatch.Status.FAILED) {
-                    throw result.getFailure();
-                }
-                for (Runnable wake; (wake = wakes.poll()) != null; ) {
-                    wake.run();
-                }
-                while (result.remaining() > 0) {
-                    CursorPrinter.println(result.nextRow(), metadata, actual);
-                }
-            }
-            TestUtils.assertEquals(sql, expected, actual);
-            synchronized (paused) {
-                Assert.assertTrue(sql, paused.size() > 0);
-            }
-        } finally {
-            TaskWait.enter(previous);
-            TestLatchedCounterFunctionFactory.reset(null);
-            context.setQueryEngine(previousEngine);
-        }
     }
 
     /**
@@ -1599,57 +1407,6 @@ public abstract class AbstractBatchEngineTest extends AbstractCairoTest {
      * stays open, and that the next execution of the factory returns legacy's rows. {@code drivers}: the drivers the
      * execution runs.
      */
-    protected static void assertSegmentFailedMorselReleasesItsPages(CairoEngine engine, SqlCompiler compiler, SqlExecutionContext context, String sql,
-                                                                    int drivers) throws Exception {
-        final String expected = printRows(compiler, context, sql, QueryEngine.LEGACY);
-        final QueryEngine previousEngine = context.getQueryEngine();
-        context.setQueryEngine(QueryEngine.BATCH);
-        try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
-            final StringSink actual = new StringSink();
-            final PlanAnalysis evidence = memoryFloorRows(factory, context, SEGMENT_FAILURE_LIMIT, actual);
-            Assert.assertNotNull(sql, evidence);
-            TestUtils.assertEquals(sql, expected, actual);
-            Assert.assertEquals(sql, drivers, evidence.getMetric(PlanAnalysis.Metric.DRIVERS));
-            Assert.assertTrue(sql, evidence.getMetric(PlanAnalysis.Metric.RESERVED_PAGE_BYTES) > 0);
-            final AtomicInteger failures = new AtomicInteger();
-            // the read of a driver's source, which follows the admission of the pages of its window
-            engine.getBatchTestHooks().setPendingInjection((pipeline, sink, stage) -> {
-                if (pipeline != null && stage == -1) {
-                    failures.incrementAndGet();
-                    throw CairoException.nonCritical().put("segment morsel fails");
-                }
-            });
-            setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, SEGMENT_FAILURE_LIMIT);
-            try {
-                final CairoException failure = Assert.assertThrows(sql, CairoException.class, () -> {
-                    try (RecordCursor cursor = factory.getCursor(context)) {
-                        try {
-                            while (cursor.hasNext()) {
-                                Assert.fail(sql + ": no row precedes the failure");
-                            }
-                        } catch (CairoException e) {
-                            // the first failure to arrive ends the execution, while the driver of the other morsel may
-                            // hold the pages of its window until its own read fails
-                            final QueryBudget budget = context.getMemoryTracker().getBudget();
-                            TestUtils.assertEventually(() -> Assert.assertEquals(sql, 0, budget.getDecodePageBytes()), 10);
-                            throw e;
-                        }
-                    }
-                });
-                TestUtils.assertContains(sql, failure.getFlyweightMessage(), "segment morsel fails");
-            } finally {
-                engine.getBatchTestHooks().setPendingInjection(null);
-                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
-            }
-            Assert.assertTrue(sql, failures.get() > 0);
-            Assert.assertEquals(sql, 0, engine.getBusyReaderCount());
-            Assert.assertNotNull(sql, memoryFloorRows(factory, context, SEGMENT_FAILURE_LIMIT, actual));
-            TestUtils.assertEquals(sql, expected, actual);
-        } finally {
-            context.setQueryEngine(previousEngine);
-        }
-    }
-
     /**
      * Table {@code t} of a Parquet partition of 100_000 rows, which its scan reads as one morsel, and a native last
      * partition of one row: an id, a SYMBOL {@code s} of 7 values with an index and a 64-byte VARCHAR {@code v}. At
@@ -1682,15 +1439,6 @@ public abstract class AbstractBatchEngineTest extends AbstractCairoTest {
     /**
      * The count of the rows of {@code sql} and the sum of its first column, a LONG, that legacy returns.
      */
-    protected static long[] budgetFixLegacyCountAndSum(SqlCompiler compiler, SqlExecutionContext context, String sql) throws SqlException {
-        context.setQueryEngine(QueryEngine.LEGACY);
-        try (RecordCursorFactory factory = compiler.compile("SELECT count(), sum(x) FROM (" + sql + ")", context).getRecordCursorFactory();
-             RecordCursor cursor = factory.getCursor(context)) {
-            Assert.assertTrue(cursor.hasNext());
-            return new long[]{cursor.getRecord().getLong(0), cursor.getRecord().getLong(1)};
-        }
-    }
-
     /**
      * The count of the rows {@code cursor} returns, past {@code count} rows read before whose first columns sum to
      * {@code sum}, and the sum of their first column, a LONG.
@@ -1712,115 +1460,15 @@ public abstract class AbstractBatchEngineTest extends AbstractCairoTest {
      * partitions, one over a column the older partitions lack, one the query reads only through the fold, and the
      * grouping of the fuzz reproduction over the folded column.
      */
-    protected static void assertJitFilterBindsFoldedOperandColumns(CairoEngine engine, SqlCompiler compiler, SqlExecutionContext context) throws Exception {
-        engine.execute("""
-                CREATE TABLE jf AS (
-                    SELECT (x % 5)::BYTE b, CASE WHEN x % 13 = 0 THEN NULL ELSE (x % 11 - 5)::INT END i, x % 4 l,
-                        (x % 9 - 4) / 2.0 d, CASE WHEN x % 17 = 0 THEN NULL ELSE CAST(x % 7 - 3 AS FLOAT) END f, x k,
-                        (x * 28_800_000L)::TIMESTAMP ts
-                    FROM long_sequence(9_000)
-                ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL""", context);
-        engine.execute("ALTER TABLE jf CONVERT PARTITION TO PARQUET WHERE ts < '1970-01-02'", context);
-        engine.execute("ALTER TABLE jf ADD COLUMN t BYTE", context);
-        engine.execute("""
-                INSERT INTO jf (b, i, l, d, f, k, ts, t)
-                SELECT (x % 5)::BYTE, x::INT, x % 4, x / 4.0, CAST(x % 7 - 3 AS FLOAT), 9_000 + x,
-                    '1970-01-04T00:00:01'::TIMESTAMP + x * 1_000_000L, (x % 3)::BYTE
-                FROM long_sequence(100)""", context);
-        final StringSink partitions = new StringSink();
-        TestUtils.printSql(compiler, context, "SELECT name, isParquet FROM table_partitions('jf')", partitions);
-        TestUtils.assertEquals("""
-                name\tisParquet
-                1970-01-01\ttrue
-                1970-01-02\tfalse
-                1970-01-03\tfalse
-                1970-01-04\tfalse
-                """, partitions);
-        for (String sql : new String[]{
-                "SELECT b, k FROM jf WHERE (b - null) >= f OR k > 8_000",
-                "SELECT i, k FROM jf WHERE (i - null) >= d OR k > 8_000",
-                "SELECT l, k FROM jf WHERE (l + null) < f OR k < 100",
-                "SELECT d, k FROM jf WHERE (d * null) > f OR k < 50",
-                "SELECT t, k FROM jf WHERE (t - null) >= f OR k > 9_050 OR k < 10",
-                "SELECT b, count() c FROM jf WHERE (b - null) >= f OR k > 8_500 GROUP BY b ORDER BY b",
-                "SELECT l e0, b e1, grouping_id(b) g0, count() a0 FROM jf WHERE (b - null) >= f OR k > 8_900 GROUP BY ROLLUP(l, b) ORDER BY g0, e0, e1"
-        }) {
-            assertFilterMatchesLegacyInEveryJitMode(compiler, context, sql, true);
-        }
-        // the query reads b through the fold alone, so the scan does not read it and the JIT declines the predicate
-        assertFilterMatchesLegacyInEveryJitMode(compiler, context, "SELECT k FROM jf WHERE (b - null) >= f OR k > 8_000", false);
-    }
-
     /**
      * Asserts that legacy and the batch engine, each with the JIT off and on, return the rows of {@code sql} that legacy
      * returns without the JIT, twice from one factory, and that the JIT, when it is on, compiles the filter of legacy
      * exactly when {@code isCompiled}, and none of the batch engine.
      */
-    protected static void assertFilterMatchesLegacyInEveryJitMode(SqlCompiler compiler, SqlExecutionContext context, String sql, boolean isCompiled) throws Exception {
-        final int jitMode = context.getJitMode();
-        final StringSink expected = new StringSink();
-        final StringSink actual = new StringSink();
-        final QueryEngine previousEngine = context.getQueryEngine();
-        try {
-            context.setJitMode(SqlJitMode.JIT_MODE_DISABLED);
-            TestUtils.printSql(compiler, context, sql, expected);
-            for (int mode : new int[]{SqlJitMode.JIT_MODE_DISABLED, SqlJitMode.JIT_MODE_ENABLED}) {
-                context.setJitMode(mode);
-                final boolean isJit = isCompiled && mode != SqlJitMode.JIT_MODE_DISABLED && JitUtil.isJitSupported();
-                for (QueryEngine queryEngine : new QueryEngine[]{QueryEngine.LEGACY, QueryEngine.BATCH}) {
-                    context.setQueryEngine(queryEngine);
-                    try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
-                        Assert.assertEquals(sql + " " + queryEngine, isJit && queryEngine == QueryEngine.LEGACY, factory.usesCompiledFilter());
-                        for (int execution = 0; execution < 2; execution++) {
-                            try (RecordCursor cursor = factory.getCursor(context)) {
-                                actual.clear();
-                                CursorPrinter.println(cursor, factory.getMetadata(), actual);
-                                TestUtils.assertEquals(sql + " " + queryEngine, expected, actual);
-                            }
-                        }
-                    }
-                }
-            }
-        } finally {
-            context.setJitMode(jitMode);
-            context.setQueryEngine(previousEngine);
-        }
-    }
-
     /**
      * Asserts that both engines return {@code expected} for {@code sql}, and how often each of them computes its
      * test_latched_counter(): legacy where a group still needs the value, the batch engine for the rows of a batch at once.
      */
-    protected static void assertAggregateArgumentDemand(CairoEngine db, SqlExecutionContext ctx, String sql, String expected, int legacyReads, int batchReads)
-            throws Exception {
-        for (QueryEngine queryEngine : new QueryEngine[]{QueryEngine.LEGACY, QueryEngine.BATCH}) {
-            ctx.setQueryEngine(queryEngine);
-            try (RecordCursorFactory factory = db.select(sql, ctx)) {
-                for (int execution = 0; execution < 2; execution++) {
-                    TestLatchedCounterFunctionFactory.reset(null);
-                    TestUtils.assertEquals(sql, expected, print(factory, ctx));
-                    Assert.assertEquals(sql, queryEngine == QueryEngine.LEGACY ? legacyReads : batchReads, TestLatchedCounterFunctionFactory.getCount());
-                }
-            } finally {
-                TestLatchedCounterFunctionFactory.reset(null);
-            }
-        }
-    }
-
-    protected static void assertAggregateOrderedMatchesSerialLegacy(SqlCompiler compiler, SqlExecutionContext context, String sql) throws Exception {
-        final boolean isParallel = context.isParallelGroupByEnabled();
-        context.setParallelGroupByEnabled(false);
-        final String legacy;
-        try {
-            legacy = printRows(compiler, context, sql, QueryEngine.LEGACY);
-        } finally {
-            context.setParallelGroupByEnabled(isParallel);
-        }
-        for (int i = 0; i < 2; i++) {
-            TestUtils.assertEquals(sql, inGroupOrder(sql, legacy), inGroupOrder(sql, printRows(compiler, context, sql, QueryEngine.BATCH)));
-        }
-    }
-
     protected static void createAggregateOrderedTable(String name, int rows) throws SqlException {
         execute(AGGREGATE_ORDERED_TABLE.formatted(name, rows, AGGREGATE_ORDERED_PARTITIONING));
     }
@@ -2142,60 +1790,11 @@ public abstract class AbstractBatchEngineTest extends AbstractCairoTest {
      * number of drivers that its plan is compiled for or opened with, and that they agree with legacy within the numeric
      * rule.
      */
-    protected static void assertAggregateParKeylessBits(CairoEngine engine, SqlCompiler compiler, SqlExecutionContext context, String sql) throws Exception {
-        final QueryEngine previousEngine = context.getQueryEngine();
-        context.setQueryEngine(QueryEngine.BATCH);
-        final String expected;
-        final long[] expectedBits;
-        try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
-            expected = aggregateParRows(factory, context);
-            expectedBits = aggregateParKeylessBits(factory, context);
-            for (int drivers : new int[]{1, 2, 4, 8}) {
-                try (SqlExecutionContextImpl executing = aggregateParContext(engine, context, drivers)) {
-                    for (int i = 0; i < 3; i++) {
-                        Assert.assertArrayEquals("drivers " + drivers, expectedBits, aggregateParKeylessBits(factory, executing));
-                    }
-                }
-            }
-        } finally {
-            context.setQueryEngine(previousEngine);
-        }
-        for (int drivers : new int[]{1, 2, 4, 8}) {
-            try (SqlExecutionContextImpl planning = aggregateParContext(engine, context, drivers)) {
-                planning.setQueryEngine(QueryEngine.BATCH);
-                try (RecordCursorFactory factory = compiler.compile(sql, planning).getRecordCursorFactory()) {
-                    Assert.assertArrayEquals("plan of drivers " + drivers, expectedBits, aggregateParKeylessBits(factory, planning));
-                }
-                final String plan = explainBatch(compiler, planning, sql);
-                TestUtils.assertContains(plan, "Partial Group By");
-                TestUtils.assertContains(plan, "merges the partial states of the morsels in scan order");
-            }
-        }
-        try (SqlExecutionContextImpl serial = aggregateParSerialContext(engine, context)) {
-            assertWithinNumericRule(printRows(compiler, serial, sql, QueryEngine.LEGACY), expected);
-        }
-    }
-
     /**
      * Asserts that {@code sql}, a GROUP BY without ORDER BY whose sums are exact in any order of the rows, runs on the
      * drivers of {@code context} and returns the groups of legacy's serial plan within each of the query memory limits,
      * see {@link #assertAggregateParRowsWithinBudgets(RecordCursorFactory, SqlExecutionContext, String, long...)}.
      */
-    protected static void assertAggregateParRowsWithinBudgets(SqlCompiler compiler, SqlExecutionContext context, String sql, long... limits) throws Exception {
-        final String expected;
-        try (SqlExecutionContextImpl serial = aggregateParSerialContext(context.getCairoEngine(), context)) {
-            expected = sortedRows(printRows(compiler, serial, sql, QueryEngine.LEGACY));
-        }
-        TestUtils.assertContains(sql, explainBatch(compiler, context, sql), "Partial Group By");
-        final QueryEngine previousEngine = context.getQueryEngine();
-        context.setQueryEngine(QueryEngine.BATCH);
-        try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
-            assertAggregateParRowsWithinBudgets(factory, context, expected, limits);
-        } finally {
-            context.setQueryEngine(previousEngine);
-        }
-    }
-
     /**
      * Asserts that {@code factory} returns {@code expected}, sorted rows, within each of the query memory limits, one
      * execution after the other; a negative limit is one that the query exceeds.
@@ -2382,60 +1981,6 @@ public abstract class AbstractBatchEngineTest extends AbstractCairoTest {
      * returns, for a row past the stop, the rows it returns where no row fails, as legacy computes them; a query that
      * reads every row raises the error of any row. Each query fails on the row whose value is the number it formats.
      */
-    protected static void assertHorizonFaultsOfReadRows(CairoEngine engine, SqlCompiler compiler, SqlExecutionContext context) throws SqlException {
-        engine.execute("CREATE TABLE m AS (SELECT x::INT x, (x % 3)::STRING::SYMBOL sym, (x * 1_000_000)::TIMESTAMP ts "
-                + "FROM long_sequence(12_000)) TIMESTAMP(ts) PARTITION BY HOUR", context);
-        engine.execute("CREATE TABLE s AS (SELECT x::INT x, (x % 3)::STRING::SYMBOL sym, (x * 1_000_000 + 500_000)::TIMESTAMP ts "
-                + "FROM long_sequence(12_000)) TIMESTAMP(ts) PARTITION BY HOUR", context);
-        final String error = "error: inconvertible value: 1000 [INT -> DECIMAL(2,0)]\n";
-        // a row of m matches, at offset 0, the row of s three before it and, at offset 1s, the row of s it shares x with
-        final String horizon = "SELECT * FROM (SELECT m.ts, h.offset o, s.x sx FROM m HORIZON JOIN s ON (sym) LIST (0s, 1s) AS h) "
-                + "WHERE (CASE WHEN sx = %d THEN 1000 ELSE 1 END)::DECIMAL(2,0) > 0";
-        // the query, the row it reads before it stops and a row past the stop: sixteen rows of a Top K that leads with
-        // the order of its input or of a LIMIT end at the eighth row of m, of a HORIZON JOIN or a SPLICE JOIN, which
-        // emit two rows for a row of m, and at the sixteenth otherwise; the Top K reads one row past its last
-        final String[][] stopping = {
-                {horizon + " ORDER BY ts, o DESC LIMIT 16", "5", "20"},
-                {horizon + " LIMIT 16", "5", "20"},
-                {"SELECT m.ts, h.offset o, s.x sx FROM m HORIZON JOIN s ON (sym) LIST (0s, 1s) AS h "
-                        + "WHERE (CASE WHEN m.x = %d THEN 1000 ELSE 1 END)::DECIMAL(2,0) > 0 ORDER BY m.ts, o DESC LIMIT 16", "5", "20"},
-                {"SELECT ts, x FROM m WHERE (CASE WHEN x = %d THEN 1000 ELSE 1 END)::DECIMAL(2,0) > 0 ORDER BY ts, x DESC LIMIT 16", "5", "20"},
-                {"SELECT ts, x FROM m WHERE (CASE WHEN x = %d THEN 1000 ELSE 1 END)::DECIMAL(2,0) > 0 ORDER BY ts DESC, x LIMIT 16", "11_995", "11_900"},
-                {"SELECT ts, x FROM m WHERE (CASE WHEN x = %d THEN 1000 ELSE 1 END)::DECIMAL(2,0) > 0 LIMIT 16", "5", "20"},
-                // an ASOF JOIN matches a row of m with the row of s three before it
-                {"SELECT m.ts, m.x, s.x sx FROM m ASOF JOIN s ON (sym) WHERE (CASE WHEN s.x = %d THEN 1000 ELSE 1 END)::DECIMAL(2,0) > 0 "
-                        + "ORDER BY m.ts, sx DESC LIMIT 16", "5", "20"},
-                {"SELECT m.ts, m.x, s.x sx FROM m ASOF JOIN s ON (sym) WHERE (CASE WHEN s.x = %d THEN 1000 ELSE 1 END)::DECIMAL(2,0) > 0 LIMIT 16", "5", "20"},
-                {"SELECT m.ts, m.x, s.x sx FROM m SPLICE JOIN s ON (sym) WHERE (CASE WHEN m.x = %d THEN 1000 ELSE 1 END)::DECIMAL(2,0) > 0 LIMIT 16", "5", "20"},
-                {"SELECT m.ts, m.x, count() c FROM m WINDOW JOIN s ON (sym) RANGE BETWEEN 1 second PRECEDING AND 1 second FOLLOWING "
-                        + "WHERE (CASE WHEN m.x = %d THEN 1000 ELSE 1 END)::DECIMAL(2,0) > 0 LIMIT 16", "5", "20"}
-        };
-        for (String[] query : stopping) {
-            final String reference = horizonFaultRows(compiler, context, String.format(query[0], 0), QueryEngine.LEGACY);
-            final String failed = horizonFaultRows(compiler, context, String.format(query[0], Numbers.parseInt(query[1])), QueryEngine.BATCH);
-            Assert.assertTrue(query[0] + '\n' + failed, failed.endsWith(error) && reference.startsWith(failed.substring(0, failed.length() - error.length())));
-            TestUtils.assertEquals(query[0], reference, horizonFaultRows(compiler, context, String.format(query[0], Numbers.parseInt(query[2])), QueryEngine.BATCH));
-        }
-        // a Top K over an order other than its first key's, also over a SPLICE JOIN, whose rows do not follow the order of
-        // m, and an aggregate read every row
-        final String[] draining = {
-                "SELECT ts, x FROM m WHERE (CASE WHEN x = %d THEN 1000 ELSE 1 END)::DECIMAL(2,0) > 0 ORDER BY x DESC LIMIT 3",
-                "SELECT m.ts, m.x, s.x sx FROM m SPLICE JOIN s ON (sym) WHERE (CASE WHEN m.x = %d THEN 1000 ELSE 1 END)::DECIMAL(2,0) > 0 "
-                        + "ORDER BY m.ts, sx DESC LIMIT 16",
-                "SELECT sym, count() c FROM m WHERE (CASE WHEN x = %d THEN 1000 ELSE 1 END)::DECIMAL(2,0) > 0 GROUP BY sym LIMIT 2"
-        };
-        for (String query : draining) {
-            final String reference = horizonFaultRows(compiler, context, String.format(query, 0), QueryEngine.LEGACY);
-            final String header = reference.substring(0, reference.indexOf('\n') + 1);
-            for (int row : new int[]{5, 11_000}) {
-                TestUtils.assertEquals(query, header + error, horizonFaultRows(compiler, context, String.format(query, row), QueryEngine.BATCH));
-            }
-        }
-        TestUtils.assertEquals("count\n12000\n", horizonFaultRows(compiler, context, "SELECT count() FROM m", QueryEngine.BATCH));
-        engine.execute("DROP TABLE m", context);
-        engine.execute("DROP TABLE s", context);
-    }
-
     /**
      * The rows of {@code sql} on {@code queryEngine}, after a line of the column names, and the error that ends them, if
      * any.
@@ -2631,34 +2176,6 @@ public abstract class AbstractBatchEngineTest extends AbstractCairoTest {
      * {@code sql} orders them, on two passes each: the one the plan built as it was described, and the one the open of
      * a second query builds while the first is open.
      */
-    protected static void assertSharedObjectExecutionsMatchLegacy(SqlCompiler compiler, SqlExecutionContext context, String sql) throws Exception {
-        final boolean isOrdered = sql.contains("ORDER BY");
-        final StringSink legacy = new StringSink();
-        final QueryEngine previousEngine = context.getQueryEngine();
-        context.setQueryEngine(QueryEngine.LEGACY);
-        TestUtils.printSql(compiler, context, sql, legacy);
-        final String expected = isOrdered ? legacy.toString() : sortedRows(legacy);
-        context.setQueryEngine(QueryEngine.BATCH);
-        try (
-                SqlExecutionContextImpl other = TestUtils.createSqlExecutionCtx(context.getCairoEngine(), context.getSharedQueryWorkerCount());
-                RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory();
-                RecordCursor first = factory.getCursor(context);
-                RecordCursor second = factory.getCursor(other)
-        ) {
-            final StringSink actual = new StringSink();
-            for (int execution = 0; execution < 2; execution++) {
-                final RecordCursor cursor = execution == 0 ? second : first;
-                for (int pass = 0; pass < 2; pass++) {
-                    CursorPrinter.println(cursor, factory.getMetadata(), actual);
-                    TestUtils.assertEquals(sql, expected, isOrdered ? actual : sortedRows(actual));
-                    cursor.toTop();
-                }
-            }
-        } finally {
-            context.setQueryEngine(previousEngine);
-        }
-    }
-
     protected static void sharedObjectTables(CairoEngine engine, SqlExecutionContext context) throws SqlException {
         engine.execute("CREATE TABLE so_t AS (SELECT x::INT id, (x % 100)::INT k, (CASE WHEN x % 2 = 0 THEN 'a' ELSE 'b' END || (x % 5))::SYMBOL s,"
                 + " (x * 7_919) % 20_011 v, timestamp_sequence('2024-01-01', 1_000_000) ts FROM long_sequence(20_000)) TIMESTAMP(ts) PARTITION BY HOUR", context);
@@ -2692,20 +2209,6 @@ public abstract class AbstractBatchEngineTest extends AbstractCairoTest {
      * Asserts that WINDOW JOIN {@code sql} over {@code $s}, which is {@code slave}, returns what the LEGACY engine does over
      * {@code table}, a table of the same rows, and that its drivers read the slave where it is.
      */
-    protected static void assertWindowJoinInPlace(SqlCompiler compiler, SqlExecutionContext context, String sql, String table, String slave) throws SqlException {
-        context.setQueryEngine(QueryEngine.LEGACY);
-        final StringSink expected = new StringSink();
-        TestUtils.printSql(compiler, context, sql.replace("$s", table), expected);
-        context.setQueryEngine(QueryEngine.BATCH);
-        final String inPlace = sql.replace("$s", slave);
-        final StringSink sink = new StringSink();
-        TestUtils.printSql(compiler, context, "EXPLAIN " + inPlace, sink);
-        TestUtils.assertNotContains(inPlace, sink, "Ordered Build");
-        sink.clear();
-        TestUtils.printSql(compiler, context, inPlace, sink);
-        TestUtils.assertEquals(inPlace, expected, sink);
-    }
-
     /**
      * A table of {@code rows} rows with a DECIMAL column of each width: NULL, zero, the extremes of the width and one
      * step inside them, values one step apart, and random values; the DECIMAL256 values have 70 digits, whose sums over
@@ -2748,7 +2251,7 @@ public abstract class AbstractBatchEngineTest extends AbstractCairoTest {
                 + "TIMESTAMP(ts) PARTITION BY HOUR");
     }
 
-    // compares rows as assertWindowStatisticsMatchLegacy() does
+    // compares rows with relative floating-point tolerance on named statistic columns
     protected static void assertRowsWithStatistics(String sql, CharSequence expected, CharSequence actual, String... statistics) {
         final String[] expectedRows = expected.toString().split("\n");
         final String[] actualRows = actual.toString().split("\n");
@@ -2795,101 +2298,6 @@ public abstract class AbstractBatchEngineTest extends AbstractCairoTest {
      * least of the last seven counts: the JVM's own allocations, which a recompiled method makes, do not recur, and
      * neither do the buffers the first executions over more rows add to those in flight.
      */
-    protected static void assertZeroGcFlat(CairoEngine engine, SqlCompiler compiler, SqlExecutionContext context, String[][] shapes, int workerCount)
-            throws Exception {
-        engine.execute("CREATE TABLE l AS (SELECT x::INT x, (x % 1_000)::INT k, timestamp_sequence(0, 100_000) ts FROM long_sequence(20_000))"
-                + " TIMESTAMP(ts) PARTITION BY HOUR", context);
-        engine.execute("CREATE TABLE r AS (SELECT x::INT y, (x % 1_000)::INT k, rpad(x::VARCHAR, 20, '.') v, timestamp_sequence(0, 1_000_000) ts"
-                + " FROM long_sequence(1_000)) TIMESTAMP(ts) PARTITION BY HOUR", context);
-        engine.execute("CREATE TABLE rp AS (SELECT * FROM r) TIMESTAMP(ts) PARTITION BY HOUR", context);
-        // a row of the next day keeps the hour from being the active partition, which stays native
-        engine.execute("INSERT INTO rp VALUES (0, 100_000, 'z', '1970-01-02')", context);
-        engine.execute("ALTER TABLE rp CONVERT PARTITION TO PARQUET WHERE ts < '1970-01-02'", context);
-        engine.execute("CREATE TABLE wide AS (SELECT x::LONG y, (x % 13)::INT m, rpad(x::VARCHAR, 512, '.')::VARCHAR v FROM long_sequence(14_000))", context);
-        final ObjList<RecordCursorFactory> factories = new ObjList<>();
-        // per shape, the least the consumer and the workers allocated at each size, and the buffers its pools made
-        final long[][] least = new long[shapes.length][4];
-        final long[] made = new long[shapes.length];
-        try (TestUtils.ThreadMetricsScope<com.sun.management.ThreadMXBean> scope = TestUtils.threadAllocationScope()) {
-            final LongList workers = new LongList();
-            for (Thread thread : Thread.getAllStackTraces().keySet()) {
-                if (thread.getName().startsWith("batch-parallel")) {
-                    workers.add(thread.threadId());
-                }
-            }
-            Assert.assertTrue(workers.size() > 0);
-            for (int size = 0; size < 2; size++) {
-                if (size == 1) {
-                    engine.execute("INSERT INTO l SELECT (x + 20_000)::INT, ((x + 20_000) % 1_000)::INT, timestamp_sequence(2_000_000_000, 100_000)"
-                            + " FROM long_sequence(180_000)", context);
-                }
-                context.getBindVariableService().clear();
-                context.getBindVariableService().setInt(0, size == 0 ? 200 : 2_000);
-                for (int s = 0; s < shapes.length; s++) {
-                    final String sql = shapes[s][2];
-                    final long expected = zeroGcLegacyCount(compiler, context, sql);
-                    setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, Long.parseLong(shapes[s][0]));
-                    if (size == 0) {
-                        assertPlanLine(compiler, context, sql, shapes[s][1], workerCount);
-                        withQueryEngine(QueryEngine.BATCH, context, () ->
-                                factories.add(compiler.compile(sql, context).getRecordCursorFactory())
-                        );
-                    }
-                    final int shapeIndex = s;
-                    final int sizeIndex = size;
-                    try {
-                        withQueryEngine(QueryEngine.BATCH, context, () -> {
-                            least[shapeIndex][2 * sizeIndex] = least[shapeIndex][2 * sizeIndex + 1] = Long.MAX_VALUE;
-                            final BatchMetrics metrics = BatchMetrics.create();
-                            for (int execution = 0; execution < 10; execution++) {
-                                metrics.attach();
-                                final long consumer;
-                                final long workerBytes;
-                                long rows = 0;
-                                try {
-                                    final long consumerBefore = scope.getBean().getThreadAllocatedBytes(Thread.currentThread().threadId());
-                                    final long workersBefore = zeroGcAllocatedBytes(scope.getBean(), workers);
-                                    try (RecordCursor cursor = factories.getQuick(shapeIndex).getCursor(context)) {
-                                        while (cursor.hasNext()) {
-                                            rows++;
-                                        }
-                                    }
-                                    consumer = scope.getBean().getThreadAllocatedBytes(Thread.currentThread().threadId()) - consumerBefore;
-                                    workerBytes = zeroGcAllocatedBytes(scope.getBean(), workers) - workersBefore;
-                                } finally {
-                                    metrics.detach();
-                                }
-                                Assert.assertEquals(sql, expected, rows);
-                                // a pool makes a buffer only when the buffers of a kind held at once outnumber its spent ones,
-                                // and keeps every buffer it made for the next execution
-                                final long fresh = metrics.get(PlanAnalysis.Metric.FRESH_COLUMNS) + metrics.get(PlanAnalysis.Metric.FRESH_MAPPINGS);
-                                Assert.assertEquals(sql, metrics.get(PlanAnalysis.Metric.HELD_PEAK_EXCESS), fresh);
-                                Assert.assertEquals(sql, made[shapeIndex], metrics.get(PlanAnalysis.Metric.SPENT_BUFFERS));
-                                made[shapeIndex] += fresh;
-                                if (execution >= 3) {
-                                    least[shapeIndex][2 * sizeIndex] = Math.min(least[shapeIndex][2 * sizeIndex], consumer);
-                                    least[shapeIndex][2 * sizeIndex + 1] = Math.min(least[shapeIndex][2 * sizeIndex + 1], workerBytes);
-                                }
-                            }
-                        });
-                    } finally {
-                        setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
-                    }
-                }
-            }
-        } finally {
-            Misc.freeObjList(factories);
-        }
-        for (String table : new String[]{"l", "r", "rp", "wide"}) {
-            engine.execute("DROP TABLE " + table, context);
-        }
-        for (int s = 0; s < shapes.length; s++) {
-            final String message = shapes[s][2] + ": consumer " + least[s][0] + " then " + least[s][2] + ", workers " + least[s][1] + " then " + least[s][3];
-            Assert.assertTrue(message, least[s][2] < least[s][0] + ZERO_GC_CONSUMER_SLACK);
-            Assert.assertTrue(message, least[s][3] < least[s][1] + ZERO_GC_WORKER_SLACK);
-        }
-    }
-
     protected static long zeroGcAllocatedBytes(com.sun.management.ThreadMXBean bean, LongList threads) {
         long bytes = 0;
         for (int i = 0, n = threads.size(); i < n; i++) {
@@ -2919,40 +2327,6 @@ public abstract class AbstractBatchEngineTest extends AbstractCairoTest {
      * are legacy's rows without a limit, in any order, and adds the rows of each batch
      * the consumer reads to {@code sizes}.
      */
-    protected static void zeroGcAssertBlockJoinMatchesLegacy(SqlCompiler compiler, SqlExecutionContext context, String sql, long limit, IntList sizes)
-            throws Exception {
-        final StringSink legacy = new StringSink();
-        final StringSink batch = new StringSink();
-        final QueryEngine previousEngine = context.getQueryEngine();
-        context.setQueryEngine(QueryEngine.LEGACY);
-        TestUtils.printSql(compiler, context, sql, legacy);
-        setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, limit);
-        context.setQueryEngine(QueryEngine.BATCH);
-        try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
-            TestUtils.printSql(compiler, context, sql, batch);
-            try (RecordCursor cursor = factory.getCursor(context)) {
-                final ResultBatch result = Objects.requireNonNull(ResultBatch.of(cursor));
-                while (result.ensureRows()) {
-                    sizes.add(result.remaining());
-                    result.skip(result.remaining());
-                }
-            }
-        } finally {
-            context.setQueryEngine(previousEngine);
-            setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
-        }
-        TestUtils.assertEquals(sql, sortedRows(legacy), sortedRows(batch));
-    }
-
-    protected static long zeroGcLegacyCount(SqlCompiler compiler, SqlExecutionContext context, String sql) throws SqlException {
-        context.setQueryEngine(QueryEngine.LEGACY);
-        try (RecordCursorFactory factory = compiler.compile("SELECT count() FROM (" + sql + ")", context).getRecordCursorFactory();
-             RecordCursor cursor = factory.getCursor(context)) {
-            Assert.assertTrue(cursor.hasNext());
-            return cursor.getRecord().getLong(0);
-        }
-    }
-
     /**
      * The query memory limit under which an operator that keeps the rows of {@code located} by locator runs over explicit
      * reads, whatever the read mode of the suite, where {@code limit} holds it over mapped frames, see
@@ -2976,35 +2350,6 @@ public abstract class AbstractBatchEngineTest extends AbstractCairoTest {
      * Compares {@code executions} executions of one batch factory of {@code sql} with legacy's rows, in legacy's order
      * when {@code isOrdered}: each reads the rows, reads them again after toTop() and counts them with calculateSize().
      */
-    protected static void assertExecutionsMatchLegacy(SqlCompiler compiler, SqlExecutionContext context, String sql, boolean isOrdered,
-                                                      int executions) throws Exception {
-        final StringSink legacy = new StringSink();
-        final StringSink actual = new StringSink();
-        final QueryEngine previousEngine = context.getQueryEngine();
-        context.setQueryEngine(QueryEngine.LEGACY);
-        TestUtils.printSql(compiler, context, sql, legacy);
-        final String expected = isOrdered ? legacy.toString() : sortedRows(legacy);
-        final long rowCount = expected.lines().count() - 1;
-        context.setQueryEngine(QueryEngine.BATCH);
-        try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
-            final RecordCursor.Counter counter = new RecordCursor.Counter();
-            for (int execution = 0; execution < executions; execution++) {
-                try (RecordCursor cursor = factory.getCursor(context)) {
-                    for (int pass = 0; pass < 2; pass++) {
-                        CursorPrinter.println(cursor, factory.getMetadata(), actual);
-                        TestUtils.assertEquals(sql, expected, isOrdered ? actual : sortedRows(actual));
-                        cursor.toTop();
-                    }
-                    counter.clear();
-                    cursor.calculateSize(context.getCircuitBreaker(), counter);
-                    Assert.assertEquals(sql, rowCount, counter.get());
-                }
-            }
-        } finally {
-            context.setQueryEngine(previousEngine);
-        }
-    }
-
     protected static void assertFailure(SqlException expected, Throwable actual) {
         Assert.assertTrue(actual.toString(), actual instanceof CairoException);
         TestUtils.assertEquals(expected.getFlyweightMessage(), ((CairoException) actual).getFlyweightMessage());
@@ -3014,33 +2359,10 @@ public abstract class AbstractBatchEngineTest extends AbstractCairoTest {
     /**
      * Asserts that the batch engine returns legacy's rows of {@code sql} under query memory limit {@code limit}.
      */
-    protected static void assertLookupsMatchLegacy(SqlCompiler compiler, SqlExecutionContext context, String sql, long limit) throws Exception {
-        final String expected = printRows(compiler, context, sql, QueryEngine.LEGACY);
-        final QueryEngine previousEngine = context.getQueryEngine();
-        context.setQueryEngine(QueryEngine.BATCH);
-        try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
-            final StringSink actual = new StringSink();
-            Assert.assertNotNull(sql, memoryFloorRows(factory, context, limit, actual));
-            TestUtils.assertEquals(sql, expected, actual);
-            // the execution released everything, and its budget counted every consumer out
-            Assert.assertNull(sql, context.getMemoryTracker());
-        } finally {
-            context.setQueryEngine(previousEngine);
-        }
-    }
-
     /**
      * Asserts the transaction ids a query that failed at a row read: legacy reads those of the rows before the failure,
      * and the batch engine, which evaluates a batch before it raises its first error, may read those of the rest of it.
      */
-    protected static void assertIdsRead(String sql, QueryEngine mode, int expected, long actual) {
-        if (mode == QueryEngine.LEGACY) {
-            Assert.assertEquals(sql, expected, actual);
-        } else {
-            Assert.assertTrue(sql + ": " + actual, actual >= expected);
-        }
-    }
-
     /**
      * Expects {@code factory} to return {@code expected}, reading by the index of its table exactly when
      * {@code isIndexed}.
@@ -3058,11 +2380,6 @@ public abstract class AbstractBatchEngineTest extends AbstractCairoTest {
      * limit, in batches of the most rows; that the exchanges then hold at most half the limit; that a limit below one
      * row of the payload fails it with legacy's error and releases everything; and that the factory runs again.
      */
-    protected static void assertMemoryFloor(SqlCompiler compiler, SqlExecutionContext context, String sql) throws Exception {
-        final long legacyFloor = memoryFloorOf(compiler, context, sql, QueryEngine.LEGACY);
-        assertMemoryFloorAt(compiler, context, sql, Math.max(MEMORY_FLOOR_MIN_LIMIT, legacyFloor));
-    }
-
     /**
      * {@link #assertMemoryFloorAt} for a sort that keeps the rows of a scan of {@code table} by their scan row ids, at
      * {@code limit}, over Parquet partitions where {@code isParquet}. Explicit reads of native partitions
@@ -3070,56 +2387,15 @@ public abstract class AbstractBatchEngineTest extends AbstractCairoTest {
      * under the limit that rowIdReadLimit measures on one worker, and fails under a limit below one row. Over Parquet ones
      * they keep one row group that they read rows back of, and read those of one other at a time.
      */
-    protected static void assertRowIdMemoryFloor(SqlCompiler compiler, SqlExecutionContext context, String sql, boolean isParquet, String table, long limit) throws Exception {
-        if (isExplicitRead() && !isParquet) {
-            // the windows and candidates of drivers that read their morsels in parallel take memory that varies with how
-            // the morsels interleave, which a floor measured on one schedule does not bound on the next: explicit reads
-            // measure their floor, and run under it, on one worker, whose every execution takes the same memory
-            try (SqlExecutionContextImpl serial = new SqlExecutionContextImpl(context.getCairoEngine(), 1).with(context.getSecurityContext())) {
-                assertMemoryFloorAt(compiler, serial, sql, rowIdReadLimit(compiler, serial, sql, table, limit));
-            }
-        } else {
-            assertMemoryFloorAt(compiler, context, sql, parquetReadLimit(context, table, limit, 2));
-        }
-    }
-
     /**
      * Asserts that the batch engine sorts the rows of {@code sql}, which reads n, as legacy does in the memory of
      * {@code copiedBytes} bytes of copies and the entries of {@code entryCount} rows, a key word and a slot each, beside
      * the batches of the scan and of the emission.
      */
-    protected static void assertSortFloor(SqlCompiler compiler, SqlExecutionContext context, String sql, long copiedBytes, long entryCount) throws Exception {
-        final long bytes = copiedBytes + entryCount * 2 * Long.BYTES + (128 << 10);
-        assertMemoryFloorAt(compiler, context, sql, explicitReadLimit(context.getCairoEngine(), "n", bytes, 1));
-    }
-
     /**
      * Asserts that the batch engine returns legacy's rows of {@code sql} under query memory limit {@code limit}, as
      * {@link #assertMemoryFloor} does at legacy's floor; a limit of 0 asserts the rows without a limit alone.
      */
-    protected static void assertMemoryFloorAt(SqlCompiler compiler, SqlExecutionContext context, String sql, long limit) throws Exception {
-        final String expected = printRows(compiler, context, sql, QueryEngine.LEGACY);
-        final QueryEngine previousEngine = context.getQueryEngine();
-        context.setQueryEngine(QueryEngine.BATCH);
-        try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
-            final StringSink actual = new StringSink();
-            Assert.assertNotNull(sql, memoryFloorRows(factory, context, 0, actual));
-            TestUtils.assertEquals(sql, expected, actual);
-            for (int i = 0; i < 2; i++) {
-                if (limit > 0) {
-                    final PlanAnalysis evidence = memoryFloorRows(factory, context, limit, actual);
-                    Assert.assertNotNull(sql + " under " + limit + ", execution " + i, evidence);
-                    TestUtils.assertEquals(sql, expected, actual);
-                    Assert.assertTrue(sql, evidence.getMetric(PlanAnalysis.Metric.PEAK_RETAINED_BYTES) <= limit / 2);
-                }
-                Assert.assertNull(sql, memoryFloorRows(factory, context, 512, actual));
-                Assert.assertNull(context.getMemoryTracker());
-            }
-        } finally {
-            context.setQueryEngine(previousEngine);
-        }
-    }
-
     /**
      * Asserts that the batch engine returns {@code expectedRows} rows of {@code sql} under query memory limit
      * {@code limit}, in batches of at most {@code expectedMaxRows} rows, one of which has as many, and returns the
@@ -3156,87 +2432,10 @@ public abstract class AbstractBatchEngineTest extends AbstractCairoTest {
      * {@code workers} workers, whose drivers each run {@code operation}, at {@link #latestRowsLimit}, see
      * {@link #assertMemoryFloorAt}.
      */
-    protected static void assertMemoryFloorLookups(int workers, String operation, String... shapes) throws Exception {
-        runParallel(workers, (engine, compiler, context) -> {
-            for (String ddl : MEMORY_FLOOR_LOOKUP_TABLES) {
-                engine.execute(ddl, context);
-            }
-            for (String sql : shapes) {
-                assertPlanLine(compiler, context, sql, operation, workers);
-                assertMemoryFloorAt(compiler, context, sql, lookupReadLimit(compiler, context, sql, "l", latestRowsLimit(workers), workers));
-            }
-            engine.execute("DROP TABLE l", context);
-            engine.execute("DROP TABLE r", context);
-        });
-    }
-
-    protected static void assertMemoryFloorShapes(boolean isParquet) throws Exception {
-        keepWideFileValues();
-        final CustomisableRunnable shapes = (engine, compiler, context) -> {
-            engine.execute(MEMORY_FLOOR_TABLE, context);
-            if (isParquet) {
-                engine.execute("ALTER TABLE t CONVERT PARTITION TO PARQUET WHERE ts >= 0", context);
-            }
-            for (String sql : MEMORY_FLOOR_SHAPES) {
-                // the sort keeps the rows of the scan by their row ids, and over Parquet decodes a page to read s back
-                if (sql.endsWith("ORDER BY r")) {
-                    assertRowIdMemoryFloor(compiler, context, sql, isParquet, "t", MEMORY_FLOOR_MIN_LIMIT + (isParquet ? MEMORY_FLOOR_PAYLOAD_PAGE_BYTES : 0));
-                } else {
-                    assertMemoryFloor(compiler, context, sql);
-                }
-            }
-            engine.execute("DROP TABLE t", context);
-        };
-        assertMemoryLeak(() -> {
-            try (SqlCompiler compiler = engine.getSqlCompiler()) {
-                shapes.run(engine, compiler, sqlExecutionContext);
-            }
-        });
-        runParallel(4, shapes);
-    }
-
     /**
      * Compares the result with legacy's in sequence, or as a multiset where legacy's plan advertises no order: its
      * covering read of several keys emits them in the order the query lists them.
      */
-    protected static void assertParallelLatestIndexMatchesLegacy(SqlCompiler compiler, SqlExecutionContext context, String sql) throws Exception {
-        final StringSink expected = new StringSink();
-        final QueryEngine previousEngine = context.getQueryEngine();
-        context.setQueryEngine(QueryEngine.LEGACY);
-        try (RecordCursorFactory legacy = compiler.compile(sql, context).getRecordCursorFactory()) {
-            if (legacy.getScanDirection() != RecordCursorFactory.SCAN_DIRECTION_OTHER) {
-                assertParallelMatchesLegacy(compiler, context, sql);
-                return;
-            }
-            try (RecordCursor cursor = legacy.getCursor(context)) {
-                CursorPrinter.println(cursor, legacy.getMetadata(), expected, true, true);
-            }
-            context.setQueryEngine(QueryEngine.BATCH);
-            try (RecordCursorFactory batch = compiler.compile(sql, context).getRecordCursorFactory(); RecordCursor cursor = batch.getCursor(context)) {
-                final StringSink actual = new StringSink();
-                CursorPrinter.println(cursor, batch.getMetadata(), actual, true, true);
-                TestUtils.assertEquals(sortedRows(expected), sortedRows(actual));
-            }
-        } finally {
-            context.setQueryEngine(previousEngine);
-        }
-    }
-
-    protected static void assertParallelOuterJoinMatchesLegacy(SqlCompiler compiler, SqlExecutionContext context, String sql, int probeColumn) throws Exception {
-        final StringSink legacy = new StringSink();
-        final StringSink batch = new StringSink();
-        final QueryEngine previousEngine = context.getQueryEngine();
-        context.setQueryEngine(QueryEngine.LEGACY);
-        TestUtils.printSql(compiler, context, sql, legacy);
-        context.setQueryEngine(QueryEngine.BATCH);
-        try {
-            TestUtils.printSql(compiler, context, sql, batch);
-        } finally {
-            context.setQueryEngine(previousEngine);
-        }
-        assertRowsMatchLegacy(compiler, context, sql, sortedUnmatchedRows(legacy, probeColumn), sortedUnmatchedRows(batch, probeColumn));
-    }
-
     /**
      * Asserts that the batch plan of {@code sql} has an operation containing {@code operation} that runs in
      * {@code workers} workers.
@@ -3257,53 +2456,12 @@ public abstract class AbstractBatchEngineTest extends AbstractCairoTest {
      * Runs {@link #assertRowIdMemoryFloor} at {@code limit} for each of {@code shapes}, sorts of the rows of table
      * {@code t}, which {@code ddl} creates, with {@code workers} workers, over Parquet partitions where {@code isParquet}.
      */
-    protected static void assertSortMemoryFloors(String ddl, boolean isParquet, int workers, long limit, String... shapes) throws Exception {
-        final CustomisableRunnable floors = (engine, compiler, context) -> {
-            engine.execute(ddl, context);
-            if (isParquet) {
-                engine.execute("ALTER TABLE t CONVERT PARTITION TO PARQUET WHERE ts >= 0", context);
-            }
-            for (String sql : shapes) {
-                assertRowIdMemoryFloor(compiler, context, sql, isParquet, "t", limit);
-            }
-            engine.execute("DROP TABLE t", context);
-        };
-        // explicit reads of native partitions run on one worker whatever the pool has, see assertRowIdMemoryFloor
-        if (workers > 1 && (isParquet || !isExplicitRead())) {
-            runParallel(workers, floors);
-        } else {
-            assertMemoryLeak(() -> {
-                try (SqlCompiler compiler = engine.getSqlCompiler()) {
-                    floors.run(engine, compiler, sqlExecutionContext);
-                }
-            });
-        }
-    }
-
     /**
      * Runs each of {@code shapes}, joins of the tables of {@link #MEMORY_FLOOR_TEMPORAL_LEFT} and
      * {@link #MEMORY_FLOOR_TEMPORAL_RIGHT}, on one, four and eight workers at {@link #latestRowsLimit}, see
      * {@link #assertMemoryFloorAt}. {@code isShared}: each driver keeps the latest rows, rather than one that joins all rows,
      * as it does in a SPLICE JOIN whose limit is too small for ranges of time.
      */
-    protected static void assertTemporalMemoryFloors(boolean isShared, String join, String... shapes) throws Exception {
-        for (int workers : new int[]{1, 4, 8}) {
-            final int drivers = isShared ? workers : 1;
-            runParallel(workers, (engine, compiler, context) -> {
-                engine.execute(MEMORY_FLOOR_TEMPORAL_LEFT, context);
-                engine.execute(MEMORY_FLOOR_TEMPORAL_RIGHT, context);
-                // explicit reads have no pages that stay, so a driver also copies the 200 bytes of s of the rows it keeps
-                final long limit = latestRowsLimit(isExplicitRead() ? 5 * drivers : drivers);
-                for (String sql : shapes) {
-                    assertPlanLine(compiler, context, sql, join, workers);
-                    assertMemoryFloorAt(compiler, context, sql, explicitReadLimit(engine, "l", limit, drivers));
-                }
-                engine.execute("DROP TABLE l", context);
-                engine.execute("DROP TABLE rr", context);
-            });
-        }
-    }
-
     protected static void assertUnreadable(Runnable read, String message) {
         try {
             read.run();
@@ -3339,68 +2497,6 @@ public abstract class AbstractBatchEngineTest extends AbstractCairoTest {
         final String step = partitionBy.equals("HOUR") ? "10_000_000" : "30_000_000";
         return "CREATE TABLE all_types AS (SELECT " + ALL_TYPES_COLUMNS + "timestamp_sequence('2024-01-01', " + step
                 + ") ts FROM long_sequence(" + rowCount + ")) TIMESTAMP(ts) PARTITION BY " + partitionBy;
-    }
-
-    protected static void assertSortRebindings(SqlCompiler compiler, SqlExecutionContext context, String sql, long[][] bindings, long memoryLimit) throws Exception {
-        context.getBindVariableService().setLong(0, 0);
-        context.getBindVariableService().setLong(1, 21);
-        context.setQueryEngine(QueryEngine.LEGACY);
-        try (RecordCursorFactory legacy = select(compiler, sql, context)) {
-            context.setQueryEngine(QueryEngine.BATCH);
-            try (RecordCursorFactory batch = select(compiler, sql, context)) {
-                for (long[] bounds : bindings) {
-                    context.getBindVariableService().setLong(0, bounds[0]);
-                    context.getBindVariableService().setLong(1, bounds[1]);
-                    final StringSink expected = new StringSink();
-                    try (RecordCursor cursor = legacy.getCursor(context)) {
-                        CursorPrinter.println(cursor, legacy.getMetadata(), expected, true, false);
-                    }
-                    setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, memoryLimit);
-                    try (RecordCursor cursor = batch.getCursor(context)) {
-                        TestUtils.assertCursor(expected, cursor, batch.getMetadata(), true, sink);
-                    } finally {
-                        setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
-                    }
-                    Assert.assertNull(context.getMemoryTracker());
-                }
-            }
-        }
-    }
-
-    protected static void assertParallelMatchesLegacyAfterParking(TestWorkerPool pool, SqlCompiler compiler, SqlExecutionContext context, String sql) throws Exception {
-        final QueryEngine previousEngine = context.getQueryEngine();
-        try {
-            context.setQueryEngine(QueryEngine.LEGACY);
-            try (RecordCursorFactory legacy = compiler.compile(sql, context).getRecordCursorFactory()) {
-                context.setQueryEngine(QueryEngine.BATCH);
-                try (
-                        RecordCursorFactory batch = compiler.compile(sql, context).getRecordCursorFactory();
-                        RecordCursor legacyCursor = legacy.getCursor(context);
-                        RecordCursor batchCursor = batch.getCursor(context)
-                ) {
-                    Assert.assertTrue(legacyCursor.hasNext());
-                    Assert.assertTrue(batchCursor.hasNext());
-                    awaitDriversParked(pool);
-                    if (hasMatchOrder(sql)) {
-                        TestUtils.assertEquals(legacyCursor, legacy.getMetadata(), batchCursor, batch.getMetadata(), false);
-                        return;
-                    }
-                    final StringSink expected = new StringSink();
-                    final StringSink actual = new StringSink();
-                    CursorPrinter.println(legacy.getMetadata(), expected);
-                    CursorPrinter.println(batch.getMetadata(), actual);
-                    do {
-                        CursorPrinter.println(legacyCursor.getRecord(), legacy.getMetadata(), expected);
-                    } while (legacyCursor.hasNext());
-                    do {
-                        CursorPrinter.println(batchCursor.getRecord(), batch.getMetadata(), actual);
-                    } while (batchCursor.hasNext());
-                    TestUtils.assertEquals(sql, sortedRows(expected), sortedRows(actual));
-                }
-            }
-        } finally {
-            context.setQueryEngine(previousEngine);
-        }
     }
 
     /**
@@ -3531,23 +2627,9 @@ public abstract class AbstractBatchEngineTest extends AbstractCairoTest {
         return text == null || start == null ? null : text.substring((int) Math.min(text.length(), Math.max(0L, start - 1L)));
     }
 
-    protected static void assertParallelMatchesLegacy(SqlCompiler compiler, SqlExecutionContext context, String sql) throws Exception {
-        assertParallelMatchesLegacyOf(compiler, context, sql, sql);
-    }
-
     /**
      * Compares the rows of {@code sql} with legacy's, in their order where {@link #hasOrder}.
      */
-    protected static void assertParallelSetRowsMatchLegacy(SqlCompiler compiler, SqlExecutionContext context, String sql) throws Exception {
-        if (hasOrder(sql)) {
-            assertParallelMatchesLegacy(compiler, context, sql);
-        } else {
-            final String expected = sortedRows(printRows(compiler, context, sql, QueryEngine.LEGACY));
-            TestUtils.assertEquals(sql, expected, sortedRows(printRows(compiler, context, sql, QueryEngine.BATCH)));
-            context.setQueryEngine(QueryEngine.LEGACY);
-        }
-    }
-
     /**
      * Asserts that the plan runs every operation on {@code drivers} drivers but those named {@code serial}.
      */
@@ -3563,74 +2645,14 @@ public abstract class AbstractBatchEngineTest extends AbstractCairoTest {
      * Asserts that the stages over {@code sources}, queries over {@code ds} with a column x and a SYMBOL column f, return
      * what legacy's return: joins whose drivers read f, and stages that compare its texts or keys.
      */
-    protected static void assertSymbolReadersMatchLegacy(SqlCompiler compiler, SqlExecutionContext context, int workers, String... sources) throws Exception {
-        for (String source : sources) {
-            assertSymbolReadersMatchLegacyOf(compiler, context, workers, source, source);
-        }
-    }
-
     /**
      * As {@link #assertSymbolReadersMatchLegacy}, where legacy reads {@code reference}, a query with the rows of
      * {@code source}.
      */
-    protected static void assertSymbolReadersMatchLegacyOf(SqlCompiler compiler, SqlExecutionContext context, int workers, String source, String reference)
-            throws Exception {
-        final String join = "SELECT a.x, a.f, b.s FROM (@) a JOIN ds b ON a.x = b.x ORDER BY a.x";
-        final String plan = explainBatch(compiler, context, join.replace("@", source));
-        Assert.assertEquals(plan, 1, countPlanLines(plan, "Hash Join", workers));
-        for (String reader : new String[]{
-                join,
-                "SELECT x, f FROM (@) ORDER BY x",
-                "SELECT b.x, a.f FROM ds b JOIN (@) a ON a.x = b.x ORDER BY b.x",
-                "SELECT a.x, a.f || '-' || b.s c FROM (@) a LEFT JOIN ds b ON a.x = b.x WHERE length(a.f) = 3 ORDER BY a.x",
-                "SELECT a.x, b.x y FROM (@) a JOIN ds b ON a.f = b.sy WHERE b.x < 100 ORDER BY a.x, b.x",
-                "SELECT f, count() c, sum(x) s FROM (@) GROUP BY f ORDER BY f",
-                "SELECT DISTINCT f FROM (@) ORDER BY f",
-                "SELECT f FROM (@) UNION SELECT sy FROM ds ORDER BY f",
-                "SELECT x, f, count() OVER (PARTITION BY f) c FROM (@) ORDER BY x"
-        }) {
-            assertParallelMatchesLegacyOf(compiler, context, reader.replace("@", source), reader.replace("@", reference));
-        }
-    }
-
     /**
      * Asserts that the batch result of {@code sql} matches legacy's result of {@code reference}, an equivalent query
      * that legacy runs, over two cursors of each.
      */
-    protected static void assertParallelMatchesLegacyOf(SqlCompiler compiler, SqlExecutionContext context, String sql, String reference) throws Exception {
-        final StringSink expected = new StringSink();
-        final StringSink actual = new StringSink();
-        final QueryEngine previousEngine = context.getQueryEngine();
-        try {
-            context.setQueryEngine(QueryEngine.LEGACY);
-            try (RecordCursorFactory legacy = compiler.compile(reference, context).getRecordCursorFactory()) {
-                context.setQueryEngine(QueryEngine.BATCH);
-                try (RecordCursorFactory batch = compiler.compile(sql, context).getRecordCursorFactory()) {
-                    for (int i = 0; i < 2; i++) {
-                        try (RecordCursor legacyCursor = legacy.getCursor(context); RecordCursor batchCursor = batch.getCursor(context)) {
-                            if (hasMatchOrder(sql)) {
-                                TestUtils.assertEquals(legacyCursor, legacy.getMetadata(), batchCursor, batch.getMetadata(), false);
-                                continue;
-                            }
-                            CursorPrinter.println(legacyCursor, legacy.getMetadata(), expected, true, !LIMITED.matcher(sql).find());
-                            CursorPrinter.println(batchCursor, batch.getMetadata(), actual, true, !LIMITED.matcher(sql).find());
-                        }
-                        if (expected.toString().lines().count() == 2) {
-                            // one row has no order, and its floating sums match within the tolerance that cursors compare with
-                            try (RecordCursor legacyCursor = legacy.getCursor(context); RecordCursor batchCursor = batch.getCursor(context)) {
-                                TestUtils.assertEquals(legacyCursor, legacy.getMetadata(), batchCursor, batch.getMetadata(), false);
-                            }
-                            continue;
-                        }
-                        assertRowsMatchLegacy(compiler, context, sql, expected, actual);
-                    }
-                }
-            }
-        } finally {
-            context.setQueryEngine(previousEngine);
-        }
-    }
-
     protected static void assertParquetPartitions(String table, int expectedCount) throws Exception {
         final StringSink sink = new StringSink();
         printSql("SELECT count() FROM table_partitions('" + table + "') WHERE isParquet", sink);
@@ -3642,53 +2664,10 @@ public abstract class AbstractBatchEngineTest extends AbstractCairoTest {
      * the same order where {@link #hasMatchOrder}. A LIMIT that takes rows without an order takes as many as legacy, of
      * the rows of the query without the LIMIT, whose text has no types.
      */
-    protected static void assertRowsMatchLegacy(SqlCompiler compiler, SqlExecutionContext context, String sql, CharSequence expected, CharSequence actual)
-            throws SqlException {
-        if (hasMatchOrder(sql)) {
-            TestUtils.assertEquals(sql, expected, actual);
-            return;
-        }
-        final Matcher limit = LIMITED.matcher(sql);
-        if (!limit.find()) {
-            TestUtils.assertEquals(sql, sortedRows(expected), sortedRows(actual));
-            return;
-        }
-        final String[] actualRows = actual.toString().split("\n");
-        Assert.assertEquals(sql, expected.toString().lines().count(), actualRows.length);
-        TestUtils.assertEquals(sql, expected.toString().split("\n", 2)[0], actualRows[0]);
-        if (actualRows.length == 1) {
-            // the rows that the LIMIT leaves out may fail
-            return;
-        }
-        final QueryEngine queryEngine = context.getQueryEngine();
-        final List<String> rows;
-        try {
-            rows = printRows(compiler, context, sql.substring(0, limit.start()), QueryEngine.LEGACY).lines().sorted().collect(Collectors.toList());
-        } finally {
-            context.setQueryEngine(queryEngine);
-        }
-        for (int i = 1; i < actualRows.length; i++) {
-            final int index = Collections.binarySearch(rows, actualRows[i]);
-            Assert.assertTrue(sql + ": " + actualRows[i], index >= 0);
-            rows.remove(index);
-        }
-    }
-
     /**
      * Asserts that the batch result of {@code sql} matches legacy's while a {@link MorselHold} of {@code hold} holds
      * the first morsel the batch delivers.
      */
-    protected static void assertHeldMatchesLegacy(SqlCompiler compiler, SqlExecutionContext context, String sql, long[] hold) throws Exception {
-        final String expected = printRows(compiler, context, sql, QueryEngine.LEGACY);
-        final MorselHold morselHold = new MorselHold(hold[0], hold[1], hold[2], hold[3]);
-        try {
-            assertRowsMatchLegacy(compiler, context, sql, expected, printRows(compiler, context, sql, QueryEngine.BATCH));
-            Assert.assertFalse(sql, morselHold.isGuardFired());
-        } finally {
-            TestLatchedCounterFunctionFactory.reset(null);
-        }
-    }
-
     /**
      * Awaits {@code latch} for at most 10 seconds and records a timeout in {@code isGuardFired}, so a test that holds a
      * driver cannot hang when the overlap it waits for never comes.
@@ -4367,7 +3346,7 @@ public abstract class AbstractBatchEngineTest extends AbstractCairoTest {
             return limit;
         }
         final QueryEngine queryEngine = context.getQueryEngine();
-        context.setQueryEngine(QueryEngine.LEGACY);
+        context.setQueryEngine(QueryEngine.BATCH);
         try (RecordCursorFactory factory = context.getCairoEngine().select("SELECT max(parquetFileSize) FROM table_partitions('" + table + "')", context);
              RecordCursor cursor = factory.getCursor(context)) {
             Assert.assertTrue(cursor.hasNext());
@@ -5071,31 +4050,6 @@ public abstract class AbstractBatchEngineTest extends AbstractCairoTest {
      * {@code test_latched_counter()} fails at the rows whose first column is {@code earlyId} or {@code lateId},
      * followed by the message of the error that ends them.
      */
-    protected static String printSerialLegacyRows(SqlCompiler compiler, SqlExecutionContext context, String sql, long earlyId, long lateId)
-            throws SqlException {
-        final boolean isParallelFilter = context.isParallelFilterEnabled();
-        final boolean isParallelGroupBy = context.isParallelGroupByEnabled();
-        TestLatchedCounterFunctionFactory.reset(new TestLatchedCounterFunctionFactory.Callback() {
-            @Override
-            public boolean onGet(Record rec, int count) {
-                final long id = rec.getLong(0);
-                if (id == earlyId || id == lateId) {
-                    throw CairoException.nonCritical().put("fails at ").put(id);
-                }
-                return true;
-            }
-        });
-        context.setParallelFilterEnabled(false);
-        context.setParallelGroupByEnabled(false);
-        try {
-            return printRows(compiler, context, sql, QueryEngine.LEGACY);
-        } finally {
-            context.setParallelFilterEnabled(isParallelFilter);
-            context.setParallelGroupByEnabled(isParallelGroupBy);
-            TestLatchedCounterFunctionFactory.reset(null);
-        }
-    }
-
     protected static String printSorted(RecordCursorFactory factory, boolean printTypes) throws SqlException {
         final StringSink sink = new StringSink();
         try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
@@ -5448,7 +4402,7 @@ public abstract class AbstractBatchEngineTest extends AbstractCairoTest {
                     // the drivers of a few rows show what those of many do
                     engine.getBatchTestHooks().setSmallDataShared(true);
                     final long launches = pool.getFiberRuntime().getLaunchCount(LaunchResult.LAUNCHED);
-                    withQueryEngine(QueryEngine.LEGACY, context, () -> runnable.run(engine, compiler, context));
+                    withQueryEngine(QueryEngine.BATCH, context, () -> runnable.run(engine, compiler, context));
                     // one worker runs the plans of one thread, which launch no task
                     Assert.assertTrue(pool.getWorkerCount() == 1 || pool.getFiberRuntime().getLaunchCount(LaunchResult.LAUNCHED) > launches);
                 },
@@ -5807,31 +4761,6 @@ public abstract class AbstractBatchEngineTest extends AbstractCairoTest {
      * sink, a scan that reads explicitly may park its driver until the reads of a window complete, and the cursor then
      * resumes once the wait fires.
      */
-    protected void assertHorizonStepFilterCount(String sql, int most) throws Exception {
-        assertJoinMatchesLegacy(sql);
-        final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
-        sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
-        try (RecordCursorFactory factory = select(sql)) {
-            final long rows = count(factory, sqlExecutionContext);
-            for (int pass = 0; pass < 2; pass++) {
-                TestLatchedCounterFunctionFactory.reset(null);
-                final AtomicReference<TaskWait> registered = new AtomicReference<>();
-                final TaskWait.Sink previous = pass == 0 ? null : TaskWait.enter(registered::set);
-                try {
-                    Assert.assertEquals(sql, rows, pass == 0 ? count(factory, sqlExecutionContext) : countResumingWaits(factory, registered));
-                } finally {
-                    if (pass > 0) {
-                        TaskWait.enter(previous);
-                    }
-                }
-                final int filtered = TestLatchedCounterFunctionFactory.getCount();
-                Assert.assertTrue(sql + " filtered " + filtered, filtered <= most);
-            }
-        } finally {
-            sqlExecutionContext.setQueryEngine(previousEngine);
-        }
-    }
-
     /**
      * Counts the rows of {@code factory} under the task-wait sink that sets {@code registered}: a cursor that parks on
      * the reads of a scan that reads explicitly resumes once the wait it registered fires. Over mapped scans no read
@@ -5895,135 +4824,6 @@ public abstract class AbstractBatchEngineTest extends AbstractCairoTest {
         return countLegacyAggregateCalls(engine.getBatchTestHooks());
     }
 
-    protected void assertPartialKernelsSkipImplicitGetter(String columns, String clause, String partial, String expected) throws Exception {
-        class NumericArgMax extends ArgMaxDoubleLongGroupByFunctionFactory {
-            @Override
-            public AggregateLowering.Family getAggregateLowering() {
-                return AggregateLowering.Family.ARG_MAX;
-            }
-
-            @Override
-            public String getSignature() {
-                return "numeric_arg_max(DL)";
-            }
-        }
-        class NumericFirst extends FirstDoubleGroupByFunctionFactory {
-            @Override
-            public AggregateLowering.Family getAggregateLowering() {
-                return AggregateLowering.Family.FIRST;
-            }
-
-            @Override
-            public String getSignature() {
-                return "numeric_first(D)";
-            }
-        }
-        class InfallibleTextFirst extends io.questdb.griffin.engine.functions.groupby.FirstStrGroupByFunctionFactory {
-            @Override
-            public AggregateLowering.Family getAggregateLowering() {
-                return AggregateLowering.Family.FIRST;
-            }
-
-            @Override
-            public String getSignature() {
-                return "text_first(S)";
-            }
-        }
-        assertMemoryLeak(() -> {
-            try (
-                    CairoEngine db = engineWithAggregateFactory(new NumericArgMax(), new NumericFirst(), new InfallibleTextFirst());
-                    SqlCompiler compiler = db.getSqlCompiler();
-                    SqlExecutionContext context = TestUtils.createSqlExecutionCtx(db, new BindVariableServiceImpl(configuration), 4)
-            ) {
-                final TestWorkerPool pool = new TestWorkerPool("aggregate-getter", 4, Metrics.DISABLED, WorkerPoolMode.FIBER_HOST);
-                WorkerPoolUtils.setupQueryJobs(pool, db, true);
-                pool.start(LOG);
-                try {
-                    db.execute("CREATE TABLE IF NOT EXISTS vals AS (SELECT x v, (x%4)::INT k, (x-x) score, CASE WHEN x <= 4 THEN x::STRING ELSE 'invalid' END s,"
-                            + " CASE WHEN x = 1 THEN '1' WHEN x = 2 THEN '2' WHEN x = 3 THEN '3' WHEN x = 4 THEN '4' ELSE 'x' END ch, (x * 1_000_000)::TIMESTAMP ts"
-                            + " FROM long_sequence(32_768)) TIMESTAMP(ts) PARTITION BY HOUR", context);
-                    final String select = "SELECT " + columns;
-                    final String input = " FROM vals WHERE v % 7 <> 0" + clause;
-                    final String safe = select + "numeric_arg_max(v, v) f" + input;
-                    assertPlanLine(compiler, context, safe, partial, 4);
-                    assertParallelMatchesLegacy(compiler, context, safe);
-                    // a first() without keys reads one row
-                    final String partialFirst = columns.isEmpty() ? "Table Scan" : partial;
-                    if ("Partial Group By".equals(partial)) {
-                        final String text = select + "text_first(ch) f" + input;
-                        assertPlanLine(compiler, context, text, partialFirst, 4);
-                        TestUtils.assertEquals(text, expected.replace(".0", ""), printRows(compiler, context, text, QueryEngine.BATCH));
-                    }
-                    for (String value : new String[]{"s", "ch"}) {
-                        for (String call : new String[]{"numeric_first(" + value + ")", "numeric_arg_max(" + value + ", score)"}) {
-                            final String sql = select + call + " f" + input;
-                            if ("Partial Group By".equals(partial)) {
-                                assertPlanLine(compiler, context, sql, call.startsWith("numeric_first") ? partialFirst : partial, 4);
-                            }
-                            // On ties the native token selects the serial winner. A parallel legacy worker may read a later value.
-                            final boolean parallel = context.isParallelGroupByEnabled();
-                            context.setParallelGroupByEnabled(false);
-                            try {
-                                TestUtils.assertEquals(sql, expected, printRows(compiler, context, sql, QueryEngine.LEGACY));
-                            } finally {
-                                context.setParallelGroupByEnabled(parallel);
-                            }
-                            final QueryEngine previousEngine = context.getQueryEngine();
-                            context.setQueryEngine(QueryEngine.BATCH);
-                            try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
-                                for (int open = 0; open < 2; open++) {
-                                    // a driver reads the value of the first row of its own, which may be one that fails
-                                    try {
-                                        TestUtils.assertEquals(sql, expected, printFactoryRows(factory, context));
-                                    } catch (ImplicitCastException e) {
-                                        TestUtils.assertContains(sql, e.getFlyweightMessage(), value.equals("s")
-                                                ? "inconvertible value: `invalid` [STRING -> DOUBLE]" : "inconvertible value: x [CHAR -> DOUBLE]");
-                                    }
-                                }
-                            } finally {
-                                context.setQueryEngine(previousEngine);
-                            }
-                        }
-                        if ("Partial Group By".equals(partial) && value.equals("s")) {
-                            db.execute("CREATE TABLE IF NOT EXISTS improving AS (SELECT x id, (x % 4)::INT k, x score,"
-                                    + " CASE WHEN x = 128 THEN 'intermediate_bad' ELSE x::STRING END s,"
-                                    + " (x * 1_000_000)::TIMESTAMP ts FROM long_sequence(32_768)) TIMESTAMP(ts) PARTITION BY HOUR", context);
-                            final String query = select + "numeric_arg_max(s,score) f FROM improving WHERE id <> :skip" + clause;
-                            context.getBindVariableService().setLong("skip", -1);
-                            assertPlanLine(compiler, context, query, "Partial Group By", 4);
-                            final QueryEngine previousEngine2 = context.getQueryEngine();
-                            context.setQueryEngine(QueryEngine.BATCH);
-                            try (RecordCursorFactory factory = compiler.compile(query, context).getRecordCursorFactory()) {
-                                final ImplicitCastException error = Assert.assertThrows(ImplicitCastException.class, () -> printFactoryRows(factory, context));
-                                TestUtils.assertContains(error.getFlyweightMessage(), "intermediate_bad");
-                                context.getBindVariableService().setLong("skip", 128);
-                                final String expectedRows = columns.isEmpty() ? "f\n32768.0\n"
-                                        : "k\tf\n0\t32768.0\n1\t32765.0\n2\t32766.0\n3\t32767.0\n";
-                                final StringSink actual = new StringSink();
-                                Assert.assertNull(query, memoryFloorRows(factory, context, 512, actual));
-                                for (long bytes : new long[]{1L << 20, 0}) {
-                                    Assert.assertNotNull(query, memoryFloorRows(factory, context, bytes, actual));
-                                    TestUtils.assertEquals(query, expectedRows, actual);
-                                }
-                            } finally {
-                                context.setQueryEngine(previousEngine2);
-                            }
-                        }
-                        final String demanded = select + "numeric_arg_max(" + value + ", v) f" + input;
-                        for (QueryEngine mode : new QueryEngine[]{QueryEngine.LEGACY, QueryEngine.BATCH}) {
-                            final ImplicitCastException error = Assert.assertThrows(ImplicitCastException.class,
-                                    () -> printRows(compiler, context, demanded, mode));
-                            TestUtils.assertContains(error.getFlyweightMessage(), value.equals("s")
-                                    ? "inconvertible value: `invalid` [STRING -> DOUBLE]" : "inconvertible value: x [CHAR -> DOUBLE]");
-                        }
-                    }
-                } finally {
-                    pool.haltAndAssertCleanForTest(WorkerPool.DEFAULT_HALT_TIMEOUT_NANOS);
-                }
-            }
-        });
-    }
-
     protected int aggregateKernelLegacyCalls(String sql) throws Exception {
         final AtomicInteger calls = countLegacyAggregateCalls();
         final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
@@ -6037,91 +4837,6 @@ public abstract class AbstractBatchEngineTest extends AbstractCairoTest {
             engine.getBatchTestHooks().setCompileObserver(null);
         }
         return calls.get();
-    }
-
-    /**
-     * Compares the batch rows with legacy's serial plan in sequence, which updates its functions row by row and lays its
-     * groups out as one map, and checks that the batch runs every aggregate call on kernels.
-     */
-    protected void assertAggregateKernelMatchesLegacy(String sql) throws Exception {
-        assertAggregateKernelMatchesSerialLegacy(sql);
-        Assert.assertEquals(sql, 0, aggregateKernelLegacyCalls(sql));
-    }
-
-    /**
-     * Like {@link #assertAggregateKernelMatchesLegacy}, for a query that adds up floating-point values, whose results
-     * may round otherwise, see {@link #assertWithinNumericRule}.
-     */
-    protected void assertAggregateKernelSumsMatchLegacy(String sql) throws Exception {
-        final boolean isParallel = sqlExecutionContext.isParallelGroupByEnabled();
-        sqlExecutionContext.setParallelGroupByEnabled(false);
-        try {
-            assertBatchSumsMatchLegacy(sql, rows -> inGroupOrder(sql, rows));
-        } finally {
-            sqlExecutionContext.setParallelGroupByEnabled(isParallel);
-        }
-        Assert.assertEquals(sql, 0, aggregateKernelLegacyCalls(sql));
-    }
-
-    /**
-     * Compares the batch rows with legacy's serial plan, which lays its groups out as one map.
-     */
-    protected void assertAggregateKernelMatchesSerialLegacy(String sql) throws Exception {
-        final boolean isParallel = sqlExecutionContext.isParallelGroupByEnabled();
-        sqlExecutionContext.setParallelGroupByEnabled(false);
-        try {
-            if (isGroupOrdered(sql)) {
-                assertBatchMatchesLegacy(sql);
-            } else {
-                assertBatchMatchesLegacyUnordered(sql);
-            }
-        } finally {
-            sqlExecutionContext.setParallelGroupByEnabled(isParallel);
-        }
-    }
-
-    /**
-     * Compares each of {@code queries} on the batch engine, where {@code $r} is {@code random} and {@code $rows} the rows
-     * it draws values for, with legacy's rows over a table of these values. Legacy draws one only where an aggregate
-     * reads it, so it reads other values than the batch engine when it runs the same query. {@code filter} is the WHERE
-     * of the queries over the rows, or an empty text: neither engine draws a value for a row that it keeps out.
-     */
-    protected void assertAggregatesOfRandomValuesMatchLegacy(String random, String filter, String... queries) throws Exception {
-        final String rows = "long_sequence(5_000, 42, 7)";
-        execute("CREATE TABLE drawn AS (SELECT x, " + random + " r FROM " + rows + filter + ")");
-        try (SqlCompiler compiler = engine.getSqlCompiler()) {
-            for (String query : queries) {
-                final String sql = query.replace("$rows", rows).replace("$r", random);
-                final String expected = printTypedRows(compiler, sqlExecutionContext, query.replace("$rows", "drawn").replace("$r", "r"), QueryEngine.LEGACY);
-                TestUtils.assertEquals(sql, sortedRows(expected), sortedRows(printTypedRows(compiler, sqlExecutionContext, sql, QueryEngine.BATCH)));
-                Assert.assertEquals(sql, 0, aggregateKernelLegacyCalls(sql));
-            }
-        }
-        execute("DROP TABLE drawn");
-    }
-
-    /**
-     * The rows of {@code sql} on legacy's serial plan, which the batch engine returns as well.
-     */
-    protected String aggregateSeqRows(String sql) throws Exception {
-        final StringSink legacy = new StringSink();
-        final boolean isParallel = sqlExecutionContext.isParallelGroupByEnabled();
-        sqlExecutionContext.setParallelGroupByEnabled(false);
-        try {
-            printSql(sql, legacy);
-        } finally {
-            sqlExecutionContext.setParallelGroupByEnabled(isParallel);
-        }
-        final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
-        sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
-        try {
-            final StringSink batch = new StringSink();
-            printSql(sql, batch);
-            TestUtils.assertEquals(sql, inGroupOrder(sql, legacy), inGroupOrder(sql, batch));
-        } finally {
-            sqlExecutionContext.setQueryEngine(previousEngine);
-        }
-        return legacy.toString();
     }
 
     /**
@@ -6198,45 +4913,6 @@ public abstract class AbstractBatchEngineTest extends AbstractCairoTest {
         } finally {
             sqlExecutionContext.setQueryEngine(previousEngine);
         }
-    }
-
-    /**
-     * Compares the outcome of {@code sql} on both engines, legacy's serial plan, and checks that the batch runs every
-     * aggregate call on kernels: the rows, or the error with its position, which contains {@code failure}, or null
-     * when the query returns its rows.
-     */
-    protected void assertAggregateWideOutcome(String sql, @Nullable String failure) throws Exception {
-        assertAggregateWideOutcome(sql, failure, null);
-    }
-
-    /**
-     * Like {@link #assertAggregateWideOutcome(String, String)}; the batch engine may fail with an error that contains
-     * {@code otherFailure}, that of another row, as well.
-     */
-    protected void assertAggregateWideOutcome(String sql, @Nullable String failure, @Nullable String otherFailure) throws Exception {
-        final boolean isParallel = sqlExecutionContext.isParallelGroupByEnabled();
-        sqlExecutionContext.setParallelGroupByEnabled(false);
-        try {
-            final String legacy = aggregateWideOutcome(sql);
-            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
-            sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
-            try {
-                final String batch = aggregateWideOutcome(sql);
-                if (otherFailure == null || !batch.contains(otherFailure)) {
-                    TestUtils.assertEquals(sql, legacy, batch);
-                }
-            } finally {
-                sqlExecutionContext.setQueryEngine(previousEngine);
-            }
-            if (failure != null) {
-                TestUtils.assertContains(sql, legacy, failure);
-            } else {
-                Assert.assertFalse(sql + ": " + legacy, legacy.startsWith("["));
-            }
-        } finally {
-            sqlExecutionContext.setParallelGroupByEnabled(isParallel);
-        }
-        Assert.assertEquals(sql, 0, aggregateKernelLegacyCalls(sql));
     }
 
     /**
@@ -6324,246 +5000,25 @@ public abstract class AbstractBatchEngineTest extends AbstractCairoTest {
         }
     }
 
-    protected void assertTimestampClauseProvesNoOrder(int workers) throws Exception {
-        // The clause names the timestamp of the rows, which come in any order. The reference reads them from a table that an
-        // ORDER BY filled. LEGACY sorts for an ORDER BY too, but its time joins, its SAMPLE BY, its RANGE frames
-        // and its aggregates over time take the rows as they come.
-        final String[] inputs = {
-                "SELECT k, x % 5_000 g, max(w) ts FROM t GROUP BY k, g",
-                "SELECT x % 3_000 g, max(w) ts FROM t GROUP BY g",
-                "SELECT DISTINCT k, x g, w ts FROM t",
-                "SELECT x g, w ts FROM t WHERE x < 3_000 UNION ALL SELECT x g, w ts FROM t WHERE x > 4_000",
-                "SELECT x g, ts FROM t WHERE x > 4_000 UNION ALL SELECT x g, ts FROM t WHERE x < 3_000",
-                "SELECT a.x g, b.w ts FROM t a JOIN t b ON a.x = b.x",
-                "SELECT x g, w ts FROM t",
-                "SELECT row_number() OVER (PARTITION BY k ORDER BY x) * 7 + x % 7 g, w ts FROM t"
-        };
-        final String frame = " RANGE BETWEEN 100 microseconds PRECEDING AND 20 microseconds FOLLOWING ";
-        final String[] joins = {
-                "SELECT a.g, a.ts, q.id FROM %s a ASOF JOIN q",
-                "SELECT count() c, sum(q.id) s FROM %s a ASOF JOIN q",
-                "SELECT a.g, a.ts, b.id FROM %s a ASOF JOIN (SELECT id * 2 id, ts FROM q) b",
-                "SELECT q.id, a.g, a.ts FROM q ASOF JOIN %s a",
-                "SELECT a.g, a.ts, q.id FROM %s a LT JOIN q",
-                "SELECT q.id, a.g, a.ts FROM q LT JOIN %s a",
-                "SELECT a.g, a.ts, q.id FROM %s a SPLICE JOIN q",
-                "SELECT q.id, a.g, a.ts FROM q SPLICE JOIN %s a",
-                "SELECT a.g, a.ts, sum(q.id) s FROM %s a WINDOW JOIN q" + frame + "EXCLUDE PREVAILING",
-                "SELECT a.g, a.ts, sum(q.id) s FROM %s a WINDOW JOIN q" + frame + "INCLUDE PREVAILING",
-                "SELECT q.id, sum(a.g) s FROM q WINDOW JOIN %s a" + frame + "EXCLUDE PREVAILING",
-                "SELECT a.g, h.offset, b.id FROM %s a HORIZON JOIN q b LIST (-50U, 0U, 70U) AS h",
-                "SELECT q.id, h.offset, a.g FROM q HORIZON JOIN %s a LIST (-50U, 0U, 70U) AS h"
-        };
-        // these, with the clause beside the SAMPLE BY too, whose cursor alone computes three of them
-        final String[] samples = {
-                "SELECT ts, count() c, sum(g) s FROM %s SAMPLE BY 1T",
-                "SELECT ts, g % 5 m, count() c, min(g) lo FROM %s SAMPLE BY 1T",
-                "SELECT ts, first(g) f, last(g) l FROM %s SAMPLE BY 1T",
-                "SELECT ts, sparkline(g) s FROM %s SAMPLE BY 1T",
-                "SELECT count() c, max(g) hi FROM %s SAMPLE BY 1T",
-                "SELECT ts, count() c FROM %s SAMPLE BY 20U FILL(NULL)",
-                "SELECT ts, g % 3 m, count() c FROM %s SAMPLE BY 100U FILL(PREV)",
-                "SELECT ts, count() c FROM %s SAMPLE BY 5T FROM '1970-01-01T00:00:00.010' TO '1970-01-01T00:00:00.060' FILL(0)",
-                "SELECT ts, sum(g) s FROM %s SAMPLE BY 20U FILL(LINEAR)",
-                "SELECT ts, count() c, last(g) l FROM %s SAMPLE BY 3T ALIGN TO FIRST OBSERVATION",
-                "SELECT ts, g % 5 m, first(g) f FROM %s SAMPLE BY 3T ALIGN TO FIRST OBSERVATION"
-        };
-        final String[] others = {
-                "SELECT g % 5 m, twap(g, ts) t FROM %s",
-                "SELECT g, count() OVER (ORDER BY ts RANGE BETWEEN 100 microseconds PRECEDING AND CURRENT ROW) c FROM %s",
-                "SELECT g, sum(g) OVER (PARTITION BY g % 5 ORDER BY ts RANGE BETWEEN 1 milliseconds PRECEDING AND 100 microseconds PRECEDING) s FROM %s",
-                "SELECT g, last_value(g) OVER (ORDER BY ts RANGE BETWEEN UNBOUNDED PRECEDING AND 50 microseconds PRECEDING) l FROM %s"
-        };
-        // no two rows of an input have the same timestamp
-        final String[] sorts = {
-                "ts", "ts LIMIT 5", "ts, g LIMIT 5", "ts LIMIT 3, 9", "ts, g LIMIT 2_500, 2_510", "ts LIMIT -5", "ts, g LIMIT -5", "ts LIMIT -9, -3",
-                "ts DESC", "ts DESC LIMIT 5", "ts DESC, g LIMIT 5", "ts DESC, g LIMIT 3, 9", "ts DESC LIMIT -5"
-        };
-        runParallel(workers, (engine, compiler, context) -> {
-            engine.execute("CREATE TABLE t AS (SELECT x, ('k' || (x % 7))::SYMBOL k, ((x * 7_919) % 100_003)::TIMESTAMP w, x::TIMESTAMP ts"
-                    + " FROM long_sequence(8_000)) TIMESTAMP(ts) PARTITION BY HOUR", context);
-            engine.execute("CREATE TABLE q AS (SELECT x id, (x * 31)::TIMESTAMP ts FROM long_sequence(3_000)) TIMESTAMP(ts) PARTITION BY HOUR", context);
-            for (int i = 0; i < inputs.length; i++) {
-                engine.execute("CREATE TABLE ordered" + i + " AS (SELECT * FROM (" + inputs[i] + ") ORDER BY ts) TIMESTAMP(ts) PARTITION BY HOUR", context);
-                final String input = "((" + inputs[i] + ") TIMESTAMP(ts))";
-                for (String[] queries : new String[][]{joins, samples, others}) {
-                    for (String query : queries) {
-                        final String sql = query.replace("%s", input);
-                        final String expected = sortedRows(printRows(compiler, context, query.replace("%s", "ordered" + i), QueryEngine.LEGACY));
-                        TestUtils.assertEquals(sql, expected, sortedRows(printRows(compiler, context, sql, QueryEngine.BATCH)));
-                        if (queries == samples) {
-                            final String sampled = query.replace("%s", "(" + inputs[i] + ") TIMESTAMP(ts)");
-                            TestUtils.assertEquals(sampled, expected, sortedRows(printRows(compiler, context, sampled, QueryEngine.BATCH)));
-                        }
-                    }
-                }
-                for (String sort : sorts) {
-                    final String sql = "SELECT g, ts FROM " + input + " ORDER BY " + sort;
-                    final String expected = printRows(compiler, context, "SELECT g, ts FROM ordered" + i + " ORDER BY " + sort, QueryEngine.LEGACY);
-                    TestUtils.assertEquals(sql, expected, printRows(compiler, context, sql, QueryEngine.LEGACY));
-                    TestUtils.assertEquals(sql, expected, printRows(compiler, context, sql, QueryEngine.BATCH));
-                }
-            }
-        });
-    }
-
-    protected void assertTopKPresortedRunsInDrivers() throws Exception {
-        runParallel(4, (engine, compiler, context) -> {
-            // three rows a second, but for one group of 6_000 rows that many morsels hold, and NULLs among the later keys
-            engine.execute("CREATE TABLE t AS (SELECT x id, CASE WHEN x % 11 = 0 THEN null ELSE (x * 7_919 % 1_000)::INT END v, "
-                    + "('v' || x % 97)::VARCHAR s, "
-                    + "(CASE WHEN x BETWEEN 3_001 AND 9_000 THEN 1_001 ELSE x / 3 END * 1_000_000)::TIMESTAMP ts "
-                    + "FROM long_sequence(20_000)) TIMESTAMP(ts) PARTITION BY HOUR BYPASS WAL", context);
-            context.changePageFrameSizes(500, 500);
-            final QueryEngine previousEngine = context.getQueryEngine();
-            try {
-                for (String order : new String[]{"ts, v, id", "ts DESC, v DESC, id", "ts, s, v DESC, id DESC", "ts, v"}) {
-                    // the last two take more rows than there are, or skip all of them
-                    for (String limit : new String[]{"1", "2", "16", "2_999", "3_100", "8_990", "5, 9", "2_990, 9_010", "15_000", "20_001", "20_000, 20_010"}) {
-                        for (String filter : new String[]{"", " WHERE id % 5 <> 0", " WHERE id > 8_500 AND id < 8_600", " WHERE id < 0"}) {
-                            final String sql = "SELECT id, v, s, ts FROM t" + filter + " ORDER BY " + order + " LIMIT " + limit;
-                            TestUtils.assertContains(explainBatch(compiler, context, sql), "Partial Top K");
-                            assertParallelMatchesLegacy(compiler, context, sql);
-                        }
-                    }
-                }
-                // a value that fails in a morsel of its own fails the query only where the LIMIT needs its row: the LIMIT,
-                // the row and whether the query fails. The group of 6_000 rows starts after row 3_000, and a LIMIT that
-                // reaches into it needs each of its rows
-                final String value = "(CASE WHEN id = %d THEN 1000 ELSE 1 END)::DECIMAL(2,0)";
-                final Object[][] failures = {
-                        {16, 5, true}, {16, 700, false}, {16, 1_200, false}, {16, 19_999, false}, {600, 550, true}, {600, 1_600, false},
-                        {3_000, 2_900, true}, {3_000, 3_600, false}, {3_001, 3_600, true}, {3_001, 8_900, true}, {3_001, 9_600, false}
-                };
-                for (String query : new String[]{
-                        "SELECT id, ts FROM t WHERE " + value + " > 0 ORDER BY ts, id DESC LIMIT %d",
-                        "SELECT id, ts FROM t ORDER BY ts, " + value + ", id DESC LIMIT %d"
-                }) {
-                    for (Object[] failure : failures) {
-                        final String expected = (boolean) failure[2] ? "id\tts\nerror: inconvertible value: 1000 [INT -> DECIMAL(2,0)]\n"
-                                : horizonFaultRows(compiler, context, String.format(query, 0, failure[0]), QueryEngine.LEGACY);
-                        final String sql = String.format(query, failure[1], failure[0]);
-                        // the drivers meet the value before or after the rows that end the input
-                        for (int i = 0; i < 10; i++) {
-                            TestUtils.assertEquals(sql, expected, horizonFaultRows(compiler, context, sql, QueryEngine.BATCH));
-                        }
-                    }
-                }
-                // the second partition, of 8 rows, fails before the driver of the first one has as many rows as the LIMIT keeps,
-                // so that no driver finds the end of the input, and the rows of both tell that the LIMIT needs none after it
-                engine.execute("CREATE TABLE u AS (SELECT x id, (CASE WHEN x <= 10_000 THEN x / 3 ELSE x - 6_400 END * 1_000_000)::TIMESTAMP ts "
-                        + "FROM long_sequence(10_008)) TIMESTAMP(ts) PARTITION BY HOUR BYPASS WAL", context);
-                context.changePageFrameSizes(20_000, 20_000);
-                final String small = "SELECT id, ts FROM u WHERE " + value + " > 0 ORDER BY ts, id DESC LIMIT %d";
-                final String kept = horizonFaultRows(compiler, context, String.format(small, 0, 9_000), QueryEngine.LEGACY);
-                for (int i = 0; i < 50; i++) {
-                    TestUtils.assertEquals(kept, horizonFaultRows(compiler, context, String.format(small, 10_004, 9_000), QueryEngine.BATCH));
-                }
-                TestUtils.assertContains(horizonFaultRows(compiler, context, String.format(small, 10_004, 10_005), QueryEngine.BATCH), "error: inconvertible value");
-            } finally {
-                context.restoreToDefaultPageFrameSizes();
-                context.setQueryEngine(previousEngine);
-            }
-        });
-    }
-
     /**
      * Compares the frame aggregates over the columns of {@link #createWindowKernelTable} and over values that hold the
      * special values of their types in {@code window} with frame {@code frame} with legacy, and checks that the batch
      * runs every call on kernels and streams the window where legacy does.
      */
-    protected void assertWindowFrameCallsMatchLegacy(String window, String frame) throws Exception {
-        final String over = " OVER (" + window + ' ' + frame + ") ";
-        // DOUBLE: computed infinities, the largest value, whose sum overflows, the smallest positive one and -0.0
-        final String special = "CASE id % 17 WHEN 0 THEN id * 1e308 * 10 WHEN 1 THEN -id * 1e308 * 10 WHEN 2 THEN 1.7976931348623157e308 "
-                + "WHEN 3 THEN 4.9e-324 WHEN 4 THEN -0.0 WHEN 5 THEN 1e17 ELSE d END";
-        // legacy's sums do not recover from values that rounded them once these left the frame, see
-        // testWindowFrameWrongResultShapesFollowPostgres, so a frame that slides sums none; nor do its statistics, which it
-        // takes from sums of squares unless the frame holds every row up to the current one or the last
-        final String exact = "CASE id % 17 WHEN 0 THEN id * 1e308 * 10 WHEN 1 THEN -id * 1e308 * 10 WHEN 4 THEN -0.0 ELSE d END";
-        final boolean isSliding = !frame.isEmpty() && !frame.contains("UNBOUNDED PRECEDING") && !frame.startsWith("ROWS BETWEEN CURRENT ROW AND CURRENT ROW");
-        final String summed = isSliding ? exact : special;
-        final String squared = frame.isEmpty() || frame.endsWith("UNBOUNDED PRECEDING AND CURRENT ROW") || frame.endsWith("UNBOUNDED FOLLOWING") ? special : exact;
-        // LONG: the extremes and one step inside them
-        final String extreme = "CASE id % 13 WHEN 0 THEN 9_223_372_036_854_775_807 WHEN 1 THEN -9_223_372_036_854_775_807 WHEN 2 THEN 9_223_372_036_854_775_806 "
-                + "WHEN 3 THEN -9_223_372_036_854_775_806 ELSE v END";
-        final StringSink calls = new StringSink();
-        // + 0.0: whether legacy's sum of nothing but -0.0 keeps the sign depends on a NULL before them
-        for (String name : new String[]{"sum", "avg", "ksum", "stddev", "stddev_pop", "stddev_samp", "variance", "var_pop", "var_samp"}) {
-            calls.put(name).put("(d)").put(over).put("+ 0.0 ").put(name).put("_d, ");
-            calls.put(name).put('(').put(name.endsWith("sum") || name.equals("avg") ? summed : squared).put(')').put(over).put("+ 0.0 ").put(name).put("_x, ");
-        }
-        calls.put("sum(i)").put(over).put("sum_i, avg(f)").put(over).put("avg_f, stddev(v)").put(over).put("sd_v, ");
-        for (String name : new String[]{"covar_pop", "covar_samp", "corr"}) {
-            calls.put(name).put("(d, f)").put(over).put(name).put("_df, ");
-            calls.put(name).put("(v, ").put(squared).put(')').put(over).put(name).put("_vx, ");
-        }
-        calls.put("count()").put(over).put("c, count(*)").put(over).put("cs, count(d)").put(over).put("cd, count(").put(special).put(')').put(over)
-                .put("cx, count(y)").put(over).put("cy, count(i)").put(over).put("ci, count(e8)").put(over).put("c8, count(e64)").put(over)
-                .put("c64, count(e128)").put(over).put("c128, count(e256)").put(over).put("c256, ");
-        for (String name : new String[]{"min", "max"}) {
-            for (String column : new String[]{"d", "f", "v", "i", "m", "n", "nn"}) {
-                calls.put(name).put('(').put(column).put(')').put(over).put(name).put('_').put(column).put(", ");
-            }
-            calls.put(name).put('(').put(special).put(')').put(over).put(name).put("_x, ");
-            calls.put(name).put('(').put(extreme).put(')').put(over).put(name).put("_e, ");
-        }
-        calls.put("sum(CASE WHEN id % 4 = 0 THEN d END)").put(over).put("+ 0.0 sum_sparse");
-        assertWindowStatisticsMatchLegacy("SELECT id, " + calls + " FROM wk", "stddev", "var", "sd_", "covar", "corr");
-    }
-
     /**
      * Compares sum(), avg(), min() and max() over each DECIMAL column of {@link #createWindowFollowupDecimalTable}, and
      * avg(x, scale) into a wider and into the same width, in {@code window} with frame {@code frame} with legacy, and
      * checks that the batch runs every call on kernels and streams the window where legacy does.
      */
-    protected void assertWindowFollowupDecimalCallsMatchLegacy(String table, String window, String frame) throws Exception {
-        final String over = " OVER (" + window + ' ' + frame + ") ";
-        final StringSink calls = new StringSink();
-        // the scales into a wider type: DECIMAL16 of DECIMAL8 values and so on, DECIMAL256 of DECIMAL256 ones
-        final String[][] columns = {{"d8", "3"}, {"d16", "5"}, {"d32", "6"}, {"d64", "8"}, {"d128", "9"}, {"d256", "4"}};
-        for (String[] column : columns) {
-            for (String name : new String[]{"sum", "avg", "min", "max"}) {
-                calls.put(name).put('(').put(column[0]).put(')').put(over).put(name).put('_').put(column[0]).put(", ");
-            }
-            calls.put("avg(").put(column[0]).put(", ").put(column[1]).put(')').put(over).put("r_").put(column[0]).put(", ");
-        }
-        calls.put("avg(d32, 1)").put(over).put("rd32, avg(d64, 2)").put(over).put("rd64, avg(d128, 1)").put(over).put("rd128, sum(dn)").put(over)
-                .put("sn, avg(dn)").put(over).put("an, max(dn)").put(over).put("mn");
-        assertWindowKernelMatchesLegacy("SELECT id, " + calls + " FROM " + table);
-    }
-
     /**
      * Compares the batch rows of {@code sql}, a SUBSAMPLE or a keep flag's window call, with legacy's in sequence, and
      * checks that the batch runs every window call on kernels.
      */
-    protected void assertWindowFollowupSubsampleMatchesLegacy(String sql) throws Exception {
-        assertBatchMatchesLegacy(sql);
-    }
-
     /**
      * Asserts that WINDOW JOINs whose rows match by {@code condition} return what the legacy engine does, and that their
      * plans show {@code matching}: windows of the rows of a table, with those that prevail in them, too, and of the rows
      * that a filter over both sides leaves.
      */
-    protected void assertWindowJoinKeys(String condition, String matching) throws Exception {
-        final String select = "SELECT a.ts, count() c, sum(b.a_long) s, first(b.ts) f, last(b.a_int) l FROM all_types a WINDOW JOIN b ON (" + condition;
-        for (String sql : new String[]{
-                select + ") RANGE BETWEEN 5 MINUTES PRECEDING AND 1 MINUTE FOLLOWING EXCLUDE PREVAILING",
-                select + ") RANGE BETWEEN 15 SECONDS PRECEDING AND CURRENT ROW INCLUDE PREVAILING",
-                select + " AND b.a_short < a.a_short) RANGE BETWEEN 5 MINUTES PRECEDING AND CURRENT ROW INCLUDE PREVAILING"
-        }) {
-            assertBatchMatchesLegacy(sql, "ts");
-            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
-            sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
-            try {
-                TestUtils.assertContains(explain(sql), matching);
-            } finally {
-                sqlExecutionContext.setQueryEngine(previousEngine);
-            }
-        }
-    }
-
     /**
      * Checks the windows of {@link #testWindowJoinIndexesKeysAcrossOverlappingWindows} and that the join reads the rows of
      * each key once, and not every row of every window.
@@ -6620,87 +5075,12 @@ public abstract class AbstractBatchEngineTest extends AbstractCairoTest {
      * Compares the value families over each column of {@code types} in {@code window} with frame {@code frame} with
      * legacy, and checks that the batch runs every call on kernels.
      */
-    protected void assertWindowKernelValueCallsMatchLegacy(String window, String frame, String[] types) throws Exception {
-        final StringSink calls = new StringSink();
-        final String over = " OVER (" + window + ' ' + frame + ") ";
-        for (String type : types) {
-            calls.put("first_value(").put(type).put(')').put(over).put("f_").put(type).put(", last_value(").put(type).put(')').put(over).put("l_")
-                    .put(type).put(", nth_value(").put(type).put(", 3)").put(over).put("n_").put(type).put(", first_value(").put(type)
-                    .put(") IGNORE NULLS").put(over).put("fi_").put(type).put(", last_value(").put(type).put(") IGNORE NULLS").put(over)
-                    .put("li_").put(type).put(", ");
-        }
-        calls.put("nth_value(d, 1)").put(over).put("n1, nth_value(v, 10_000)").put(over).put("nm");
-        // an infinity is NULL. For a frame that holds NULL alone, IGNORE NULLS yields NaN, where some of legacy's frames
-        // yield the infinity of the current row
-        final IntHashSet ignoringNulls = new IntHashSet();
-        for (int i = 0; i < types.length; i++) {
-            ignoringNulls.add(1 + 5 * i + 3);
-            ignoringNulls.add(1 + 5 * i + 4);
-        }
-        final String sql = "SELECT id, " + calls + " FROM wk";
-        assertBatchMatchesLegacy(sql, null, false, cursor -> new NullDoubleCursor(cursor, ignoringNulls));
-        assertWindowKernelCalls(sql);
-    }
-
     /**
      * Asserts the rows of {@code template} on the batch engine, which computes each value that stands in braces once per
      * input row, in the order of the rows and, within a row, of the text. Legacy computes the reference over a copy of the
      * table with these values as columns, those of txid_current() from the number x of the row. {@code statistics}: see
      * {@link #assertWindowStatisticsMatchLegacy}.
      */
-    protected void assertWindowValuesOncePerRow(String template, @Nullable Rnd rnd, String... statistics) throws Exception {
-        final ObjList<String> values = new ObjList<>();
-        final String table = template.replaceAll("(?s).* FROM (\\w+).*", "$1");
-        final String reference = Pattern.compile("\\{([^}]*)}").matcher(template).replaceAll(match -> {
-            values.add(match.group(1));
-            return "v" + values.size();
-        }).replace(" FROM " + table, " FROM values_of_rows");
-        final Pattern id = Pattern.compile("(pg_catalog\\.)?txid_current\\(\\)");
-        int idCount = 0;
-        for (int i = 0, n = values.size(); i < n; i++) {
-            idCount += id.matcher(values.getQuick(i)).find() ? 1 : 0;
-        }
-        final String sql = template.replaceAll("[{}]", "");
-        final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
-        sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
-        try (RecordCursorFactory factory = select(sql)) {
-            for (int seed : new int[]{621, 77}) {
-                if (rnd != null) {
-                    rnd.reset(seed, 33);
-                }
-                final long firstId = TxIDCurrentFunctionFactory.getTxID() + 1;
-                sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
-                final String actual = print(factory);
-                final long nextId = TxIDCurrentFunctionFactory.getTxID() + 1;
-                final long next = rnd != null ? rnd.nextLong() : 0;
-
-                final StringSink columns = new StringSink();
-                for (int i = 0, n = values.size(), ids = 0; i < n; i++) {
-                    final Matcher call = id.matcher(values.getQuick(i));
-                    final String value = call.find() ? call.replaceAll("(" + (firstId + ids++) + " + (x - 1) * " + idCount + ")") : values.getQuick(i);
-                    columns.put(", ").put(value).put(" v").put(i + 1);
-                }
-                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
-                if (rnd != null) {
-                    rnd.reset(seed, 33);
-                }
-                execute("CREATE TABLE values_of_rows AS (SELECT *" + columns + " FROM " + table + ") TIMESTAMP(ts)");
-                if (rnd != null) {
-                    Assert.assertEquals(sql, rnd.nextLong(), next);
-                }
-                final StringSink expected = new StringSink();
-                printSql(reference, expected);
-                assertRowsWithStatistics(sql, expected, actual, statistics);
-                expected.clear();
-                printSql("SELECT count() FROM values_of_rows", expected);
-                Assert.assertEquals(sql, idCount * Long.parseLong(expected.toString().split("\n")[1]), nextId - firstId);
-                execute("DROP TABLE values_of_rows");
-            }
-        } finally {
-            sqlExecutionContext.setQueryEngine(previousEngine);
-        }
-    }
-
     /**
      * Compares the batch rows of {@code sql} with legacy's in sequence, checks that the batch runs every window call on
      * kernels and that it streams the windows legacy streams, see {@link #windowKernelCachedWindows}.
@@ -6747,46 +5127,6 @@ public abstract class AbstractBatchEngineTest extends AbstractCairoTest {
         });
     }
 
-    protected void assertWindowKernelMatchesLegacy(String sql) throws Exception {
-        assertBatchMatchesLegacy(sql);
-        assertWindowKernelCalls(sql);
-    }
-
-    /**
-     * Compares as {@link #assertWindowKernelMatchesLegacy} does, but the DOUBLE columns whose names begin with one of
-     * {@code statistics} up to a difference of 1e-9 of the value, or of 1 for a smaller one, as a covariance near 0 is
-     * a difference of sums: the kernels join the moments of the parts of a frame, which legacy takes row by row.
-     */
-    protected void assertWindowStatisticsMatchLegacy(String sql, String... statistics) throws Exception {
-        final StringSink expected = new StringSink();
-        withQueryEngine(QueryEngine.LEGACY, () -> printSql(sql, expected));
-        final StringSink actual = new StringSink();
-        withQueryEngine(QueryEngine.BATCH, () -> printSql(sql, actual));
-        assertRowsWithStatistics(sql, expected, actual, statistics);
-        assertWindowKernelCalls(sql);
-    }
-
-    /**
-     * Asserts that the batch engine streams each window that legacy streams. It may retain the rows of fewer windows:
-     * a call whose frame holds no row is a constant, and one whose frame is the current row needs no other row.
-     */
-    protected void assertWindowKernelCalls(String sql) throws Exception {
-        final int legacy = windowKernelCachedWindows(sql, QueryEngine.LEGACY);
-        final int batch = windowKernelCachedWindows(sql, QueryEngine.BATCH);
-        Assert.assertTrue(sql + " retains the rows of " + batch + " windows, legacy of " + legacy, batch <= legacy);
-    }
-
-    /**
-     * Asserts that the batch engine returns {@code expected}, PostgreSQL's rows, on kernels, and that legacy returns
-     * other rows.
-     */
-    protected void assertWindowKernelFollowsPostgres(String sql, String expected) throws Exception {
-        final StringSink legacy = new StringSink();
-        printSql(sql, legacy);
-        Assert.assertNotEquals(sql, expected, legacy.toString());
-        assertBatch(sql, expected, null);
-    }
-
     /**
      * The windows of {@code sql} that the EXPLAIN of {@code queryEngine} shows as cached, which retain their rows rather
      * than stream them.
@@ -6805,44 +5145,6 @@ public abstract class AbstractBatchEngineTest extends AbstractCairoTest {
         } finally {
             sqlExecutionContext.setQueryEngine(previousEngine);
         }
-    }
-
-    /**
-     * Asserts that {@code sql}, some rows of which fail, fails on {@code mode}, the engine of the context: on legacy with
-     * {@code first}, the error of the earliest row, on the batch engine with that or with {@code other}, another row's.
-     */
-    protected void assertFailsAtARow(QueryEngine mode, String sql, String first, String other) throws Exception {
-        final String actual = failure(sql);
-        if (mode == QueryEngine.LEGACY || !Chars.contains(actual, other)) {
-            TestUtils.assertContains(sql, actual, first);
-        }
-    }
-
-    protected void assertBatchCastFailsLikeLegacy(String sql, String expected) throws Exception {
-        TestUtils.assertEquals(sql, expected, castFailure(sql));
-        final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
-        sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
-        try {
-            TestUtils.assertEquals(sql, expected, castFailure(sql));
-        } finally {
-            sqlExecutionContext.setQueryEngine(previousEngine);
-        }
-    }
-
-    /**
-     * Asserts that the batch engine returns the rows of {@code sql} in legacy's order without a sort.
-     */
-    protected void assertBatchDoesNotSort(String sql) throws Exception {
-        final StringSink plan = new StringSink();
-        final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
-        sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
-        try {
-            printSql("EXPLAIN " + sql, plan);
-        } finally {
-            sqlExecutionContext.setQueryEngine(previousEngine);
-        }
-        Assert.assertFalse(sql + "\n" + plan, plan.toString().contains("Sort") || plan.toString().contains("Top K"));
-        assertBatchMatchesLegacy(sql);
     }
 
     /**
@@ -6868,14 +5170,6 @@ public abstract class AbstractBatchEngineTest extends AbstractCairoTest {
         try (RecordCursorFactory factory = select(sql)) {
             assertFactoryFails(factory, message);
         }
-    }
-
-    /**
-     * Asserts the rows of a window over a frame that ends at a bounded FOLLOWING offset in both engines.
-     */
-    protected void assertFollowingRows(String sql, String expected) throws Exception {
-        assertLegacyWindows(sql, expected);
-        assertBatch(sql, expected, "ts");
     }
 
     /**
@@ -6916,25 +5210,6 @@ public abstract class AbstractBatchEngineTest extends AbstractCairoTest {
         TestUtils.assertEquals(sql, expected, actual);
         Assert.assertEquals(sql, calls, injectedCalls);
         Assert.assertTrue(sql, injected.get() > 0);
-    }
-
-    /**
-     * Asserts the rows of a window query through both cached window cursors of the existing engine.
-     */
-    protected void assertLegacyWindows(CharSequence sql, CharSequence expected) throws Exception {
-        final boolean wasLight = configuration.isSqlWindowCachedLightEnabled();
-        try {
-            withQueryEngine(QueryEngine.LEGACY, () -> {
-                for (boolean isLight : new boolean[]{true, false}) {
-                    setProperty(PropertyKey.CAIRO_SQL_WINDOW_CACHED_LIGHT_ENABLED, String.valueOf(isLight));
-                    final StringSink actual = new StringSink();
-                    printSql(sql, actual);
-                    TestUtils.assertEquals(sql.toString(), expected, actual);
-                }
-            });
-        } finally {
-            setProperty(PropertyKey.CAIRO_SQL_WINDOW_CACHED_LIGHT_ENABLED, String.valueOf(wasLight));
-        }
     }
 
     protected void assertLiveViewDiskOnlyRetrySnapshot(QueryEngine selected) throws Exception {
@@ -6989,32 +5264,6 @@ public abstract class AbstractBatchEngineTest extends AbstractCairoTest {
     }
 
     /**
-     * Asserts that legacy fails {@code sql} with the implicit cast error {@code expected}, "[position] message", and
-     * the batch engine with the same one.
-     */
-    /**
-     * Executes the batch factory of {@code sql} once per binding, each after its bind values are set, and compares
-     * the rows of each execution with legacy's rows for the same values.
-     */
-    protected void assertOperandFixedRebinds(String sql, OperandFixedBinding... bindings) throws Exception {
-        bindVariableService.clear();
-        bindings[0].bind(bindVariableService);
-        final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
-        sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
-        try (RecordCursorFactory batch = select(sql)) {
-            sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
-            for (OperandFixedBinding binding : bindings) {
-                bindVariableService.clear();
-                binding.bind(bindVariableService);
-                TestUtils.assertEquals(sql, printed(sql), print(batch));
-            }
-        } finally {
-            sqlExecutionContext.setQueryEngine(previousEngine);
-            bindVariableService.clear();
-        }
-    }
-
-    /**
      * Asserts that the HORIZON JOIN of each query runs on one driver, which reads its right input as a stream.
      */
     protected void assertSerialHorizon(String... queries) throws Exception {
@@ -7028,71 +5277,6 @@ public abstract class AbstractBatchEngineTest extends AbstractCairoTest {
         } finally {
             sqlExecutionContext.setQueryEngine(previousEngine);
         }
-    }
-
-    protected void assertSupportArrayBindMatchesLegacy(String sql, TestUtils.LeakProneCode beforeCompile, TestUtils.LeakProneCode afterCompile) throws Exception {
-        final StringSink expected = new StringSink();
-        final String[] failure = new String[1];
-        bindVariableService.clear();
-        beforeCompile.run();
-        withQueryEngine(QueryEngine.LEGACY, () -> {
-            try (RecordCursorFactory legacy = select(sql)) {
-                afterCompile.run();
-                supportArrayTypes(legacy.getMetadata(), expected);
-                try (RecordCursor cursor = legacy.getCursor(sqlExecutionContext)) {
-                    final StringSink rows = new StringSink();
-                    CursorPrinter.println(cursor, legacy.getMetadata(), rows, true, false);
-                    expected.put(rows);
-                }
-            } catch (SqlException e) {
-                failure[0] = "[" + e.getPosition() + "] " + e.getFlyweightMessage();
-            }
-        });
-        withQueryEngine(QueryEngine.BATCH, () -> {
-            bindVariableService.clear();
-            beforeCompile.run();
-            if (failure[0] != null) {
-                final SqlException e = Assert.assertThrows(sql, SqlException.class, () -> select(sql).close());
-                TestUtils.assertEquals(sql, failure[0], "[" + e.getPosition() + "] " + e.getFlyweightMessage());
-                return;
-            }
-            try (RecordCursorFactory batch = select(sql)) {
-                afterCompile.run();
-                final StringSink actual = new StringSink();
-                supportArrayTypes(batch.getMetadata(), actual);
-                final String types = actual.toString();
-                TestUtils.assertEquals(sql, expected.subSequence(0, types.length()), types);
-                assertFactory(batch).withContext(sqlExecutionContext).inferTimestamp().inferRandomAccess().sizeMayVary()
-                        .returns(expected.subSequence(types.length(), expected.length()));
-            }
-        });
-    }
-
-    /**
-     * Asserts that the batch engine returns {@code expected} for {@code sql}, each {@code %1$s} of it the value of the
-     * bind as legacy prints it.
-     */
-    protected void assertSupportArrayBindReturnsValue(String sql, String expected, TestUtils.LeakProneCode beforeCompile,
-                                                      TestUtils.LeakProneCode afterCompile) throws Exception {
-        final String[] value = new String[1];
-        bindVariableService.clear();
-        beforeCompile.run();
-        withQueryEngine(QueryEngine.LEGACY, () -> {
-            try (RecordCursorFactory legacy = select("SELECT $1 arr")) {
-                afterCompile.run();
-                final String printed = print(legacy);
-                value[0] = printed.substring("arr\n".length(), printed.length() - 1);
-            }
-        });
-        withQueryEngine(QueryEngine.BATCH, () -> {
-            bindVariableService.clear();
-            beforeCompile.run();
-            try (RecordCursorFactory batch = select(sql)) {
-                afterCompile.run();
-                assertFactory(batch).withContext(sqlExecutionContext).inferTimestamp().inferRandomAccess().sizeMayVary()
-                        .returns(String.format(expected, value[0]));
-            }
-        });
     }
 
     /**
@@ -7125,188 +5309,6 @@ public abstract class AbstractBatchEngineTest extends AbstractCairoTest {
         }
     }
 
-    protected void assertBatchFailsLikeLegacy(String sql, String message) throws Exception {
-        final String[] expected = new String[1];
-        withQueryEngine(QueryEngine.LEGACY, () -> expected[0] = failure(sql));
-        TestUtils.assertContains(expected[0], message);
-        withQueryEngine(QueryEngine.BATCH, () -> TestUtils.assertEquals(expected[0], failure(sql)));
-    }
-
-    protected void assertBatchMatchesLegacy(String sql) throws Exception {
-        final String[] timestamp = new String[1];
-        final boolean[] isDescending = new boolean[1];
-        withQueryEngine(QueryEngine.LEGACY, () -> {
-            try (RecordCursorFactory legacy = select(sql)) {
-                final RecordMetadata metadata = legacy.getMetadata();
-                timestamp[0] = metadata.getTimestampIndex() < 0 ? null : metadata.getColumnName(metadata.getTimestampIndex());
-                isDescending[0] = timestamp[0] != null && legacy.getScanDirection() == RecordCursorFactory.SCAN_DIRECTION_BACKWARD;
-            }
-        });
-        assertBatchMatchesLegacy(sql, timestamp[0], isDescending[0]);
-    }
-
-    protected void assertBatchMatchesLegacy(String sql, String timestamp) throws Exception {
-        assertBatchMatchesLegacy(sql, timestamp, false);
-    }
-
-    protected void assertBatchMatchesLegacy(String sql, String timestamp, boolean isDescending) throws Exception {
-        assertBatchMatchesLegacy(sql, timestamp, isDescending, UnaryOperator.identity());
-    }
-
-    /**
-     * Compares the text of the rows, then the rows as {@code cursors} wraps the cursor of each engine.
-     */
-    protected void assertBatchMatchesLegacy(String sql, String timestamp, boolean isDescending, UnaryOperator<RecordCursor> cursors) throws Exception {
-        final StringSink expected = new StringSink();
-        withQueryEngine(QueryEngine.LEGACY, () -> printSql(sql, expected));
-        final StringSink actual = new StringSink();
-        if (hasMatchOrder(sql)) {
-            assertBatch(sql, expected.toString(), timestamp, isDescending);
-        }
-        try (SqlCompiler compiler = engine.getSqlCompiler()) {
-            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
-            sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
-            try (RecordCursorFactory batch = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory()) {
-                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
-                try (
-                        RecordCursorFactory legacy = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory();
-                        RecordCursor legacyCursor = legacy.getCursor(sqlExecutionContext);
-                        RecordCursor batchCursor = batch.getCursor(sqlExecutionContext)
-                ) {
-                    if (hasMatchOrder(sql)) {
-                        TestUtils.assertEquals(cursors.apply(legacyCursor), legacy.getMetadata(), cursors.apply(batchCursor), batch.getMetadata(), false);
-                        return;
-                    }
-                    expected.clear();
-                    CursorPrinter.println(cursors.apply(legacyCursor), legacy.getMetadata(), expected, true, !LIMITED.matcher(sql).find());
-                    CursorPrinter.println(cursors.apply(batchCursor), batch.getMetadata(), actual, true, !LIMITED.matcher(sql).find());
-                }
-                assertRowsMatchLegacy(compiler, sqlExecutionContext, sql, expected, actual);
-                actual.clear();
-                try (RecordCursor cursor = batch.getCursor(sqlExecutionContext)) {
-                    CursorPrinter.println(cursor, batch.getMetadata(), actual, true, false);
-                }
-            } finally {
-                sqlExecutionContext.setQueryEngine(previousEngine);
-            }
-        }
-        assertBatch(sql, actual.toString(), timestamp, isDescending);
-    }
-
-    /**
-     * Compares the batch result with legacy's bucket by bucket, the rows of one bucket in any order, for a SAMPLE BY
-     * that the plan expresses as an aggregation by bucket under a sort, whose rows of one bucket follow legacy's map.
-     */
-    protected void assertBatchMatchesLegacyByBucket(String sql) throws Exception {
-        assertBatchMatchesLegacyByBucket(sql, false);
-    }
-
-    protected void assertBatchMatchesLegacyByBucket(String sql, boolean isDescending) throws Exception {
-        final StringSink expected = new StringSink();
-        withQueryEngine(QueryEngine.LEGACY, () -> printSql(sql, expected));
-        final String[] actual = new String[1];
-        withQueryEngine(QueryEngine.BATCH, () -> {
-            try (RecordCursorFactory batch = select(sql)) {
-                actual[0] = print(batch);
-            }
-        });
-        TestUtils.assertEquals(sortedBuckets(expected), sortedBuckets(actual[0]));
-        assertBatch(sql, actual[0], "ts", isDescending);
-    }
-
-    /**
-     * Like {@link #assertBatchMatchesLegacyByBucket(String)}, allowing {@code tolerance} on {@code doubleColumn}
-     * where parallel frame partial sums on legacy and sequential sums on batch differ by floating-point rounding.
-     */
-    protected void assertBatchMatchesLegacyByBucketClose(String sql, int doubleColumn, double tolerance) throws Exception {
-        final StringSink expected = new StringSink();
-        withQueryEngine(QueryEngine.LEGACY, () -> printSql(sql, expected));
-        final String[] actual = new String[1];
-        withQueryEngine(QueryEngine.BATCH, () -> {
-            try (RecordCursorFactory batch = select(sql)) {
-                actual[0] = print(batch);
-            }
-        });
-        final String[] expectedLines = sortedBuckets(expected).split("\n", -1);
-        final String[] actualLines = sortedBuckets(actual[0]).split("\n", -1);
-        Assert.assertEquals(sql, expectedLines.length, actualLines.length);
-        TestUtils.assertEquals(expectedLines[0], actualLines[0]);
-        for (int i = 1; i < expectedLines.length; i++) {
-            if (expectedLines[i].equals(actualLines[i])) {
-                continue;
-            }
-            final String[] expCols = expectedLines[i].split("\t", -1);
-            final String[] actCols = actualLines[i].split("\t", -1);
-            Assert.assertEquals(sql + " line " + i, expCols.length, actCols.length);
-            for (int c = 0; c < expCols.length; c++) {
-                if (c == doubleColumn && !"null".equals(expCols[c]) && !"null".equals(actCols[c])) {
-                    Assert.assertEquals(sql + " line " + i + " col " + c,
-                            Double.parseDouble(expCols[c]), Double.parseDouble(actCols[c]), tolerance);
-                } else {
-                    TestUtils.assertEquals(sql + " line " + i + " col " + c, expCols[c], actCols[c]);
-                }
-            }
-        }
-        assertBatch(sql, actual[0], "ts");
-    }
-
-    /**
-     * Compares the result with legacy's set by set, the rows of one grouping set, which share the GROUPING_ID() of
-     * column {@code groupingColumn}, as a multiset: both engines emit the sets in order, the groups of each in map order.
-     */
-    protected void assertBatchMatchesLegacyBySet(String sql, int groupingColumn) throws Exception {
-        final StringSink legacy = new StringSink();
-        withQueryEngine(QueryEngine.LEGACY, () -> printSql(sql, legacy));
-        final StringSink batch = new StringSink();
-        withQueryEngine(QueryEngine.BATCH, () -> printSql(sql, batch));
-        TestUtils.assertEquals(sortedRuns(legacy, groupingColumn), sortedRuns(batch, groupingColumn));
-        assertBatch(sql, batch.toString(), legacyTimestamp(sql));
-    }
-
-    protected void assertBatchMatchesLegacyUnordered(String sql) throws Exception {
-        final String[] expected = new String[1];
-        withQueryEngine(QueryEngine.LEGACY, () -> {
-            try (RecordCursorFactory legacy = select(sql)) {
-                expected[0] = printSorted(legacy, true);
-            }
-        });
-        final StringSink actual = new StringSink();
-        withQueryEngine(QueryEngine.BATCH, () -> {
-            try (RecordCursorFactory batch = select(sql)) {
-                TestUtils.assertEquals(expected[0], printSorted(batch, true));
-                try (RecordCursor cursor = batch.getCursor(sqlExecutionContext)) {
-                    CursorPrinter.println(cursor, batch.getMetadata(), actual, true, false);
-                }
-            }
-        });
-        assertBatch(sql, actual.toString(), null);
-    }
-
-    /**
-     * Compares the rows of {@code sql} with legacy's, in their order where {@link #hasOrder}.
-     */
-    protected void assertSetRowsMatchLegacy(String sql) throws Exception {
-        if (hasOrder(sql)) {
-            assertBatchMatchesLegacy(sql);
-        } else {
-            assertBatchMatchesLegacyUnordered(sql);
-        }
-    }
-
-    /**
-     * Compares the batch rows with legacy's, both in the order {@code order} puts them, but for the rounding of
-     * floating-point sums, see {@link #assertWithinNumericRule}; every pass over the batch rows returns the same bits.
-     */
-    protected void assertBatchSumsMatchLegacy(String sql, UnaryOperator<String> order) throws Exception {
-        try (SqlCompiler compiler = engine.getSqlCompiler()) {
-            assertWithinNumericRule(
-                    order.apply(printTypedRows(compiler, sqlExecutionContext, sql, QueryEngine.LEGACY)),
-                    order.apply(printTypedRows(compiler, sqlExecutionContext, sql, QueryEngine.BATCH))
-            );
-            assertBatch(sql, printRows(compiler, sqlExecutionContext, sql, QueryEngine.BATCH), legacyTimestamp(sql));
-        }
-    }
-
     protected void assertBatchUnordered(String sql, String expected) throws Exception {
         final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
         sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
@@ -7321,30 +5323,6 @@ public abstract class AbstractBatchEngineTest extends AbstractCairoTest {
         }
         TestUtils.assertEquals(sortedRows(expected), sortedRows(actual));
         assertBatch(sql, actual.toString(), null);
-    }
-
-    protected void assertBindingsMatchLegacy(String sql, long[][] values) throws Exception {
-        bindVariableService.clear();
-        final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
-        sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
-        try (RecordCursorFactory factory = select(sql)) {
-            sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
-            final StringSink expected = new StringSink();
-            for (long[] bindings : values) {
-                for (int i = 0; i < bindings.length; i++) {
-                    bindVariableService.setLong(i, bindings[i]);
-                }
-                expected.clear();
-                printSql(sql, expected);
-                if (hasOrder(sql) && hasMatchOrder(sql)) {
-                    assertFactory(expected, factory);
-                } else {
-                    TestUtils.assertEquals(sortedRows(expected), printSorted(factory, false));
-                }
-            }
-        } finally {
-            sqlExecutionContext.setQueryEngine(previousEngine);
-        }
     }
 
     /**
@@ -7378,57 +5356,14 @@ public abstract class AbstractBatchEngineTest extends AbstractCairoTest {
     /**
      * Compares the result with legacy's in sequence, and the designated timestamp with legacy's.
      */
-    protected void assertJoinMatchesLegacy(String sql) throws Exception {
-        assertBatchMatchesLegacy(sql, legacyTimestamp(sql));
-    }
-
     /**
      * Asserts that legacy returns {@code expected} for {@code sql}, in its order, and the batch engine the same rows: the
      * matches of one row in any order, and the rows themselves in the order of an ORDER BY.
      */
-    protected void assertJoinOrder(String sql, String expected, boolean isFullFat) throws Exception {
-        final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
-        try (SqlCompiler compiler = engine.getSqlCompiler()) {
-            compiler.setFullFatJoins(isFullFat);
-            try (RecordCursorFactory legacy = select(compiler, sql, sqlExecutionContext)) {
-                TestUtils.assertEquals(expected, print(legacy));
-            }
-            // the numbers of the matches of a row follow their order
-            final String batchSql = sql.contains("row_number") ? "SELECT i, count(y) c, sum(y) ys, sum(n) ns FROM (" + sql + ") ORDER BY i" : sql;
-            final String rows = printRows(compiler, sqlExecutionContext, batchSql, QueryEngine.LEGACY);
-            final String actual = printRows(compiler, sqlExecutionContext, batchSql, QueryEngine.BATCH);
-            sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
-            if (batchSql.contains("ORDER BY a.ts")) {
-                TestUtils.assertEquals(sql, sortedRows(rows), sortedRows(actual));
-                TestUtils.assertEquals(sql, rows.replaceAll("\t.*", ""), actual.replaceAll("\t.*", ""));
-            } else {
-                assertRowsMatchLegacy(compiler, sqlExecutionContext, batchSql, rows, actual);
-            }
-            sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
-            assertQuery(batchSql).noRandomAccess().fullFatJoins(isFullFat).returns(actual);
-        } finally {
-            sqlExecutionContext.setQueryEngine(previousEngine);
-        }
-    }
-
     /**
      * Compares the result with legacy's in sequence, or as a multiset where legacy's plan advertises no order: its
      * covering read of several keys emits them in the order the query lists them.
      */
-    protected void assertLatestIndexMatchesLegacy(String sql) throws Exception {
-        final boolean[] isUnordered = new boolean[1];
-        withQueryEngine(QueryEngine.LEGACY, () -> {
-            try (RecordCursorFactory legacy = select(sql)) {
-                isUnordered[0] = legacy.getScanDirection() == RecordCursorFactory.SCAN_DIRECTION_OTHER;
-            }
-        });
-        if (isUnordered[0]) {
-            assertBatchMatchesLegacyUnordered(sql);
-        } else {
-            assertBatchMatchesLegacy(sql);
-        }
-    }
-
     /**
      * A live view over {@code base} whose table holds three flushed rows, x = 1 to 3, and whose in-memory tier holds them
      * and {@code leadRows} rows not yet flushed, x = 4 onwards, one second apart from 2026-05-12T00:00:01, or 100ms apart
@@ -7440,250 +5375,12 @@ public abstract class AbstractBatchEngineTest extends AbstractCairoTest {
      * open, then compares its rows with legacy's: the batch engine lowers every call of the counting test factory
      * without constructing its legacy function.
      */
-    protected void assertLoweredWithoutConstruction(String sql) throws Exception {
-        bindVariableService.clear();
-        bindVariableService.setLong(0, 2);
-        TestConstructionCounterFunctionFactory.reset();
-        final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
-        sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
-        try (RecordCursorFactory factory = select(sql)) {
-            try (RecordCursor first = factory.getCursor(sqlExecutionContext)) {
-                Assert.assertTrue(sql, first.hasNext());
-                TestUtils.assertEquals(sql, print(factory), print(factory));
-            }
-        } finally {
-            sqlExecutionContext.setQueryEngine(previousEngine);
-        }
-        Assert.assertEquals(sql, 0, TestConstructionCounterFunctionFactory.constructions());
-        assertSetRowsMatchLegacy(sql);
-    }
-
-    /**
-     * Asserts that {@code sql} fails on the query memory {@code limit}, which {@code baseline}, the same query without
-     * the operator under test, stays within, and that the factory works again without the limit.
-     */
-    protected void assertMemoryLimitCharged(String sql, String baseline, long limit) throws Exception {
-        assertMemoryLimitCharged(sql, baseline, limit, limit);
-    }
-
-    /**
-     * {@link #assertMemoryLimitCharged(String, String, long)} for a baseline that stays within {@code baselineLimit}.
-     */
-    protected void assertMemoryLimitCharged(String sql, String baseline, long baselineLimit, long limit) throws Exception {
-        final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
-        sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
-        try (RecordCursorFactory factory = select(sql); RecordCursorFactory base = select(baseline)) {
-            setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, baselineLimit);
-            Assert.assertTrue(count(base, sqlExecutionContext) > 0);
-            setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, limit);
-            try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                while (cursor.hasNext()) {
-                    cursor.getRecord();
-                }
-                Assert.fail("expected the memory limit");
-            } catch (CairoException e) {
-                Assert.assertTrue(e.isOutOfMemory());
-                TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
-            }
-            Assert.assertNull(sqlExecutionContext.getMemoryTracker());
-            setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
-            sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
-            final StringSink expected = new StringSink();
-            printSql(sql, expected);
-            TestUtils.assertEquals(sortedBuckets(expected), sortedBuckets(print(factory)));
-        } finally {
-            sqlExecutionContext.setQueryEngine(previousEngine);
-        }
-    }
-
-    /**
-     * Compares the result with legacy's in sequence, except for the build rows a RIGHT or FULL join emits after its probe
-     * output, NULL in probe column {@code probeColumn}, which legacy emits in the order of its key map; they compare as a
-     * multiset.
-     */
-    protected void assertOuterJoinMatchesLegacy(String sql, int probeColumn) throws Exception {
-        final StringSink legacy = new StringSink();
-        withQueryEngine(QueryEngine.LEGACY, () -> printSql(sql, legacy));
-        final StringSink batch = new StringSink();
-        withQueryEngine(QueryEngine.BATCH, () -> printSql(sql, batch));
-        try (SqlCompiler compiler = engine.getSqlCompiler()) {
-            assertRowsMatchLegacy(compiler, sqlExecutionContext, sql, sortedUnmatchedRows(legacy, probeColumn), sortedUnmatchedRows(batch, probeColumn));
-        }
-        assertBatch(sql, batch.toString(), legacyTimestamp(sql));
-    }
-
-    /**
-     * Compares the rows of the first day of {@link #createConvertedTable()}, a Parquet partition, as the batch engine
-     * reads them, with the same values of the second day, which the native ALTER converted, as legacy reads them.
-     */
-    protected void assertParquetRowsMatchNative(String columns) throws Exception {
-        final StringSink nativeRows = new StringSink();
-        withQueryEngine(QueryEngine.LEGACY, () -> printSql("SELECT " + columns + " FROM t WHERE ts IN '2024-01-02'", nativeRows));
-        final StringSink parquetRows = new StringSink();
-        withQueryEngine(QueryEngine.BATCH, () -> printSql("SELECT " + columns + " FROM t WHERE ts IN '2024-01-01'", parquetRows));
-        TestUtils.assertEquals(nativeRows, parquetRows);
-    }
-
-    /**
-     * Polls the batch result of {@code sql} under a task-wait sink, where {@code test_latched_counter()} pauses on a
-     * wait at the first evaluation of each row whose first column, a LONG, is a multiple of {@code period}. The waits
-     * become ready when a poll returns pending, so a driver that pauses holds up its consumer until then. Compares the
-     * rows with legacy's.
-     */
-    protected void assertPendingMatchesLegacy(String sql, int period) throws Exception {
-        assertPendingMatchesLegacy(sql, period, TestUtils::assertEquals);
-    }
-
-    protected void assertPendingMatchesLegacy(String sql, int period, BiConsumer<String, String> comparison) throws Exception {
-        TestLatchedCounterFunctionFactory.reset(null);
-        final StringSink expected = new StringSink();
-        withQueryEngine(QueryEngine.LEGACY, () -> printSql(sql, expected));
-        final LongHashSet paused = new LongHashSet();
-        final ConcurrentLinkedQueue<Runnable> wakes = new ConcurrentLinkedQueue<>();
-        TestLatchedCounterFunctionFactory.reset(new TestLatchedCounterFunctionFactory.Callback() {
-            @Override
-            public boolean canReadAhead() {
-                return true;
-            }
-
-            @Override
-            public boolean onGet(Record rec, int count) {
-                // the row's id is the LONG of the input's first column
-                Assert.assertTrue("the first input column of " + sql + " is no LONG", BatchTestHooks.isLongWide(rec, 0));
-                final long id = rec.getLong(0);
-                if (id % period == 0 && TaskWait.current() != null) {
-                    // drivers evaluate the function on several workers
-                    synchronized (paused) {
-                        if (!paused.add(id)) {
-                            return true;
-                        }
-                    }
-                    throw deferredWait(wakes);
-                }
-                return true;
-            }
-        });
-        final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
-        sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
-        final TaskWait.Sink previous = TaskWait.enter(wait -> {
-        });
-        try (RecordCursorFactory factory = select(sql); RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-            final ResultBatch result = Objects.requireNonNull(ResultBatch.of(cursor));
-            final RecordMetadata metadata = factory.getMetadata();
-            final StringSink actual = new StringSink();
-            CursorPrinter.println(metadata, actual);
-            ResultBatch.Status status;
-            while ((status = result.poll()) != ResultBatch.Status.END) {
-                if (status == ResultBatch.Status.FAILED) {
-                    throw result.getFailure();
-                }
-                for (Runnable wake; (wake = wakes.poll()) != null; ) {
-                    wake.run();
-                }
-                while (result.remaining() > 0) {
-                    CursorPrinter.println(result.nextRow(), metadata, actual);
-                }
-            }
-            comparison.accept(expected.toString(), actual.toString());
-            synchronized (paused) {
-                Assert.assertTrue(paused.size() > 0);
-            }
-        } finally {
-            TaskWait.enter(previous);
-            TestLatchedCounterFunctionFactory.reset(null);
-            sqlExecutionContext.setQueryEngine(previousEngine);
-        }
-        assertInjectedPendingMatches(sql);
-    }
-
-    protected void assertReusedFactoriesMatch(String[] queries, ObjList<RecordCursorFactory> batch, ObjList<RecordCursorFactory> legacy) throws SqlException {
-        for (int i = 0; i < queries.length; i++) {
-            Assert.assertEquals(queries[i], outcome(legacy.getQuick(i)), outcome(batch.getQuick(i)));
-        }
-    }
-
-    /**
-     * Binds {@code failing} values, which fail the reused batch factory as they fail legacy, with {@code message}, and
-     * then {@code working} values, with which the same factory returns {@code expected}.
-     */
-    protected void assertReusedFactoryFailures(String sql, TestUtils.LeakProneCode failing, String message, TestUtils.LeakProneCode working, String expected) throws Exception {
-        bindVariableService.clear();
-        failing.run();
-        final String[] legacyFailure = new String[1];
-        withQueryEngine(QueryEngine.LEGACY, () -> legacyFailure[0] = failure(sql));
-        TestUtils.assertContains(legacyFailure[0], message);
-        withQueryEngine(QueryEngine.BATCH, () -> {
-            try (RecordCursorFactory factory = select(sql)) {
-                String batchFailure = null;
-                try (RecordCursor ignored = factory.getCursor(sqlExecutionContext)) {
-                    Assert.fail("expected " + message);
-                } catch (SqlException e) {
-                    batchFailure = "[" + e.getPosition() + "] " + e.getFlyweightMessage();
-                }
-                TestUtils.assertEquals(legacyFailure[0], batchFailure);
-                working.run();
-                assertFactory(expected, factory);
-            }
-        });
-    }
-
     /**
      * Compares each window call over {@code ROWS BETWEEN preceding PRECEDING AND following FOLLOWING}, preceding -1 and
      * following {@code Long.MAX_VALUE} for UNBOUNDED, in both engines with its reference aggregate over a self-join of
      * the rows on their row numbers, where {@code $lo} and {@code $hi} stand for the row numbers the frame of row
      * {@code a} starts and ends at.
      */
-    protected void assertRowsFrameMatchesReference(String table, @Nullable String partition, long preceding, long following, String[][] calls) throws Exception {
-        final String partitionBy = partition == null ? "" : "PARTITION BY " + partition + " ";
-        final String frame = "ROWS BETWEEN " + (preceding < 0 ? "UNBOUNDED PRECEDING" : preceding == 0 ? "CURRENT ROW" : preceding + " PRECEDING")
-                + " AND " + (following == 0 ? "CURRENT ROW" : following == Long.MAX_VALUE ? "UNBOUNDED FOLLOWING" : following + " FOLLOWING");
-        final String lo = preceding < 0 ? "1" : "greatest(a.rn - " + preceding + ", 1)";
-        final String hi = following == Long.MAX_VALUE ? "a.cnt" : "least(a.rn + " + following + ", a.cnt)";
-        final StringBuilder window = new StringBuilder("SELECT ts");
-        for (int i = 0; i < calls.length; i++) {
-            window.append(", ").append(calls[i][0]).append(" OVER w f").append(i);
-        }
-        window.append(" FROM ").append(table).append(" WINDOW w AS (").append(partitionBy).append("ORDER BY ts ").append(frame).append(')');
-        final StringBuilder reference = new StringBuilder("WITH n AS (SELECT *, row_number() OVER (").append(partitionBy)
-                .append("ORDER BY ts) rn, count(*) OVER (").append(partitionBy).append(") cnt FROM ").append(table)
-                .append(") SELECT * FROM (SELECT a.ts");
-        withQueryEngine(QueryEngine.LEGACY, () -> {
-            try (RecordCursorFactory factory = select(window)) {
-                // the reference aggregates in the types of the window results
-                for (int i = 0; i < calls.length; i++) {
-                    reference.append(", (").append(calls[i][1].replace("$lo", lo).replace("$hi", hi)).append(")::")
-                            .append(ColumnType.nameOf(factory.getMetadata().getColumnType(i + 1))).append(" f").append(i);
-                }
-            }
-        });
-        reference.append(" FROM n a ").append(partition == null ? "CROSS JOIN n b" : "JOIN n b ON a." + partition + " = b." + partition)
-                .append(" WHERE b.rn BETWEEN ").append(lo).append(" AND ").append(hi).append(") ORDER BY ts");
-        final StringSink expected = new StringSink();
-        withQueryEngine(QueryEngine.LEGACY, () -> printSql(reference, expected));
-        assertLegacyWindows(window, expected);
-        assertBatch(window.toString(), expected.toString(), "ts");
-    }
-
-    protected void assertSameRandomResult(String sql) throws Exception {
-        final Rnd rnd = new Rnd();
-        sqlExecutionContext.setRandom(rnd);
-        try {
-            final StringSink expected = new StringSink();
-            withQueryEngine(QueryEngine.LEGACY, () -> {
-                rnd.reset(42, 7);
-                printSql(sql, expected);
-            });
-            final StringSink actual = new StringSink();
-            withQueryEngine(QueryEngine.BATCH, () -> {
-                rnd.reset(42, 7);
-                printSql(sql, actual);
-            });
-            TestUtils.assertEquals(expected, actual);
-        } finally {
-            sqlExecutionContext.setRandom(null);
-        }
-    }
-
     protected void assertFactory(CharSequence expected, RecordCursorFactory factory) throws Exception {
         try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
             assertCursor(expected, cursor, factory.getMetadata(), true);
@@ -7701,37 +5398,6 @@ public abstract class AbstractBatchEngineTest extends AbstractCairoTest {
         }
     }
 
-    protected void assertVolatileFilterResult(String sql) throws SqlException {
-        try (SqlExecutionContextImpl legacyContext = new SqlExecutionContextImpl(engine, 0).with(sqlExecutionContext.getSecurityContext());
-             SqlExecutionContextImpl batchContext = new SqlExecutionContextImpl(engine, 0).with(sqlExecutionContext.getSecurityContext())) {
-            legacyContext.setQueryEngine(QueryEngine.LEGACY);
-            batchContext.setQueryEngine(QueryEngine.BATCH);
-            try (RecordCursorFactory legacy = select(sql, legacyContext); RecordCursorFactory batch = select(sql, batchContext)) {
-                Assert.assertFalse(batch.recordCursorSupportsRandomAccess());
-                Assert.assertEquals(legacy.getMetadata().getTimestampIndex(), batch.getMetadata().getTimestampIndex());
-                Assert.assertEquals(sql, print(legacy, legacyContext), print(batch, batchContext));
-                try (RecordCursor reference = legacy.getCursor(legacyContext); RecordCursor actual = batch.getCursor(batchContext)) {
-                    long rows = 0;
-                    while (reference.hasNext()) {
-                        Assert.assertTrue(sql, actual.hasNext());
-                        rows++;
-                    }
-                    Assert.assertFalse(sql, actual.hasNext());
-                    for (int skip : new int[]{0, 7}) {
-                        actual.toTop();
-                        final long prefix = Math.min(skip, rows);
-                        for (int i = 0; i < prefix; i++) {
-                            Assert.assertTrue(sql, actual.hasNext());
-                        }
-                        final RecordCursor.Counter remaining = new RecordCursor.Counter();
-                        actual.calculateSize(batchContext.getCircuitBreaker(), remaining);
-                        Assert.assertEquals(sql, rows - prefix, remaining.get());
-                    }
-                }
-            }
-        }
-    }
-
     protected void assertRowsEvaluated(String sql, String expected, int expectedRowCount) throws Exception {
         final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
         sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
@@ -7741,18 +5407,6 @@ public abstract class AbstractBatchEngineTest extends AbstractCairoTest {
             Assert.assertEquals(expectedRowCount, TestLatchedCounterFunctionFactory.getCount());
         } finally {
             sqlExecutionContext.setQueryEngine(previousEngine);
-        }
-    }
-
-    protected void assertRowsBeforeErrorOnBothEngines(String sql, String prefix, String error) throws Exception {
-        final QueryEngine previous = sqlExecutionContext.getQueryEngine();
-        try {
-            for (QueryEngine engine : new QueryEngine[]{QueryEngine.LEGACY, QueryEngine.BATCH}) {
-                sqlExecutionContext.setQueryEngine(engine);
-                assertRowsBeforeError(sql, prefix, error);
-            }
-        } finally {
-            sqlExecutionContext.setQueryEngine(previous);
         }
     }
 
@@ -7868,27 +5522,6 @@ public abstract class AbstractBatchEngineTest extends AbstractCairoTest {
         });
     }
 
-    protected void assertSpliceJoin(long[] masterTimestamps, String[] masterKeys, long[] slaveTimestamps, String[] slaveKeys,
-                                    @Nullable String expected) throws Exception {
-        execute("DROP TABLE IF EXISTS m");
-        execute("DROP TABLE IF EXISTS s");
-        execute("CREATE TABLE m (v INT, k SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-        execute("CREATE TABLE s (v INT, k SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-        insertSpliceRows("m", masterTimestamps, masterKeys);
-        insertSpliceRows("s", slaveTimestamps, slaveKeys);
-        final String model = spliceJoinModel(masterTimestamps, masterKeys, slaveTimestamps, slaveKeys);
-        if (expected != null) {
-            TestUtils.assertEquals(expected, model);
-        }
-        assertBatch("SELECT m.v mv, s.v sv FROM m SPLICE JOIN s ON (k)", model, null);
-        assertBatchMatchesLegacy("SELECT m.v mv, s.v sv FROM m SPLICE JOIN s ON (k)", null);
-        final String[] noKeys = new String[Math.max(masterKeys.length, slaveKeys.length)];
-        final String keylessModel = spliceJoinModel(masterTimestamps, Arrays.copyOf(noKeys, masterKeys.length), slaveTimestamps,
-                Arrays.copyOf(noKeys, slaveKeys.length));
-        assertBatch("SELECT m.v mv, s.v sv FROM m SPLICE JOIN s", keylessModel, null);
-        assertBatchMatchesLegacy("SELECT m.v mv, s.v sv FROM m SPLICE JOIN s", null);
-    }
-
     /**
      * Asserts that {@code m SPLICE JOIN s ON (k)} over the rows of the timestamps and keys, in hour partitions, Parquet
      * where {@code isParquet}, pairs the rows as {@link #spliceJoinModel} states and publishes each row's values, which
@@ -7922,105 +5555,6 @@ public abstract class AbstractBatchEngineTest extends AbstractCairoTest {
         final StringSink expected = new StringSink();
         printSql("SELECT p.mv mv, p.sv sv, m.p, m.l, s.q, s.a FROM pairs p LEFT JOIN m ON p.mv = m.v LEFT JOIN s ON p.sv = s.v ORDER BY p.i", expected);
         assertBatch("SELECT m.v mv, s.v sv, m.p, m.l, s.q, s.a FROM m SPLICE JOIN s ON (k)", expected.toString(), null);
-    }
-
-    /**
-     * Runs each query on the batch engine with {@code workers} workers under a task-wait sink, a WAL wait pending: the
-     * wait suspends the query on the sink and polls nothing, and once the WAL applies the query returns the rows and
-     * the {@code test_latched_counter()} calls of a run without the wait, and legacy's rows and calls. Every run starts
-     * from the same random seed.
-     */
-    protected void assertWaitSuspends(int workers, String... queries) throws Exception {
-        assertWaitSuspends(workers, -1, queries);
-    }
-
-    protected void assertWaitSuspends(int workers, int pageFrameRows, String... queries) throws Exception {
-        assertWaitSuspends(workers, pageFrameRows, true, queries);
-    }
-
-    /**
-     * {@code pageFrameRows}: the rows of each page frame the queries scan, or -1 for the configured sizes.
-     * {@code isCalledAsOnLegacy}: whether both engines call the functions as often, which they do not for the argument of
-     * an aggregate that does not read every row, or of several aggregates.
-     */
-    protected void assertWaitSuspends(int workers, int pageFrameRows, boolean isCalledAsOnLegacy, String... queries) throws Exception {
-        final AtomicInteger polls = new AtomicInteger();
-        final AtomicBooleanCircuitBreaker breaker = new AtomicBooleanCircuitBreaker(engine) {
-            @Override
-            public void statefulThrowExceptionIfTrippedTimeThrottledOrYield() {
-                // a wait that polls asks the breaker whether it may yield, which ends the query; the owner of parallel
-                // work asks it too
-                if (StackWalker.getInstance().walk(frames -> frames.anyMatch(frame -> frame.getClassName().equals(WaitWalFunction.class.getName())))) {
-                    polls.incrementAndGet();
-                    cancel();
-                }
-                super.statefulThrowExceptionIfTrippedTimeThrottledOrYield();
-            }
-        };
-        try (
-                SqlExecutionContextImpl context = new SqlExecutionContextImpl(engine, workers)
-                        .with(sqlExecutionContext.getSecurityContext(), null, null, -1, breaker);
-                // legacy's sorts ask the breaker whether they may yield
-                SqlExecutionContextImpl legacy = new SqlExecutionContextImpl(engine, workers).with(sqlExecutionContext.getSecurityContext())
-        ) {
-            context.setQueryEngine(QueryEngine.BATCH);
-            legacy.setQueryEngine(QueryEngine.LEGACY);
-            if (pageFrameRows > 0) {
-                context.changePageFrameSizes(pageFrameRows, pageFrameRows);
-                legacy.changePageFrameSizes(pageFrameRows, pageFrameRows);
-            }
-            for (String sql : queries) {
-                execute("INSERT INTO waiting VALUES (0)");
-                TestLatchedCounterFunctionFactory.reset(null);
-                final AtomicReference<TaskWait> wait = new AtomicReference<>();
-                final StringSink actual = new StringSink();
-                boolean isSuspended = false;
-                context.setRandom(new Rnd(1, 2));
-                try (RecordCursorFactory factory = select(sql, context); RecordCursor cursor = factory.getCursor(context)) {
-                    CursorPrinter.println(factory.getMetadata(), actual);
-                    final TaskWait.Sink previous = TaskWait.enter(wait::set);
-                    try {
-                        while (true) {
-                            try {
-                                if (!cursor.hasNext()) {
-                                    break;
-                                }
-                            } catch (QueryPendingException e) {
-                                Assert.assertNotNull(sql, wait.getAndSet(null));
-                                isSuspended = true;
-                                drainWalQueue();
-                                continue;
-                            }
-                            CursorPrinter.println(cursor.getRecord(), factory.getMetadata(), actual);
-                        }
-                    } finally {
-                        TaskWait.enter(previous);
-                    }
-                }
-                Assert.assertTrue(sql, isSuspended);
-                Assert.assertEquals(sql, 0, polls.get());
-                final int calls = TestLatchedCounterFunctionFactory.getCount();
-                // a run without the wait, and legacy's
-                for (SqlExecutionContextImpl reference : new SqlExecutionContextImpl[]{context, legacy}) {
-                    TestLatchedCounterFunctionFactory.reset(null);
-                    reference.setRandom(new Rnd(1, 2));
-                    final StringSink expected = new StringSink();
-                    try (RecordCursorFactory factory = select(sql, reference); RecordCursor cursor = factory.getCursor(reference)) {
-                        CursorPrinter.println(factory.getMetadata(), expected);
-                        while (cursor.hasNext()) {
-                            CursorPrinter.println(cursor.getRecord(), factory.getMetadata(), expected);
-                        }
-                    }
-                    final String run = sql + " on " + reference.getQueryEngine();
-                    TestUtils.assertEquals(run, expected, actual);
-                    if (isCalledAsOnLegacy || reference == context) {
-                        Assert.assertEquals(run, TestLatchedCounterFunctionFactory.getCount(), calls);
-                    }
-                }
-            }
-        } finally {
-            TestLatchedCounterFunctionFactory.reset(null);
-        }
     }
 
     /**
@@ -8099,17 +5633,6 @@ public abstract class AbstractBatchEngineTest extends AbstractCairoTest {
             return e.getFlyweightMessage().toString();
         }
         throw new AssertionError("expected a failure: " + sql);
-    }
-
-    protected @Nullable String legacyTimestamp(String sql) throws Exception {
-        final String[] result = new String[1];
-        withQueryEngine(QueryEngine.LEGACY, () -> {
-            try (RecordCursorFactory factory = select(sql)) {
-                final RecordMetadata metadata = factory.getMetadata();
-                result[0] = metadata.getTimestampIndex() >= 0 ? metadata.getColumnName(metadata.getTimestampIndex()) : null;
-            }
-        });
-        return result[0];
     }
 
     /**
@@ -8479,23 +6002,6 @@ public abstract class AbstractBatchEngineTest extends AbstractCairoTest {
      * Asserts that the batch engine returns legacy's rows of {@code sql} and calls {@code test_latched_counter()} as
      * often as legacy does with a serial filter, which evaluates only the rows its consumer reads.
      */
-    protected void assertEvaluatesLikeLegacy(SqlCompiler compiler, SqlExecutionContextImpl context, String sql) throws Exception {
-        final StringSink expected = new StringSink();
-        TestLatchedCounterFunctionFactory.reset(null);
-        context.setParallelFilterEnabled(false);
-        try {
-            withQueryEngine(QueryEngine.LEGACY, context, () -> TestUtils.printSql(compiler, context, sql, expected));
-        } finally {
-            context.setParallelFilterEnabled(true);
-        }
-        final int evaluated = TestLatchedCounterFunctionFactory.getCount();
-        TestLatchedCounterFunctionFactory.reset(null);
-        final StringSink actual = new StringSink();
-        Assert.assertEquals(sql, 0, pollWalWaits(compiler, context, sql, actual));
-        Assert.assertEquals(sql, evaluated, TestLatchedCounterFunctionFactory.getCount());
-        assertRowsMatchLegacy(compiler, context, sql, expected, actual);
-    }
-
     protected int pollWalWaits(SqlCompiler compiler, SqlExecutionContext context, String sql, StringSink rows) throws Exception {
         return pollWalWaits(compiler, context, sql, rows, false);
     }

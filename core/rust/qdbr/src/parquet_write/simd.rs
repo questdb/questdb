@@ -4,7 +4,6 @@
 //! bitpacking, min/max statistics, and nullable PLAIN value compaction execute with full-width
 //! NEON, AVX2, and AVX-512 instructions instead of falling back to baseline SSE2 on x86-64.
 
-use std::collections::HashSet;
 use std::io::Write;
 use std::ptr;
 use std::simd::cmp::{SimdOrd, SimdPartialEq, SimdPartialOrd};
@@ -12,7 +11,7 @@ use std::simd::num::{SimdFloat, SimdInt, SimdUint};
 use std::simd::{Select, Simd};
 
 use crate::kernel::simd::{dispatch, Simd as Isa, SimdTask, Tier};
-use parquet2::bloom_filter::hash_native;
+use parquet2::bloom_filter::{hash_native, BloomFilterBuilder};
 
 /// Result of SIMD definition level encoding, containing both the encoded
 /// buffer and statistics computed during the encoding pass.
@@ -291,7 +290,7 @@ macro_rules! impl_def_levels_simd {
             slice: &[$ty],
             column_top: usize,
             compute_stats: bool,
-            bloom_hashes: Option<&mut HashSet<u64>>,
+            bloom_hashes: Option<&mut BloomFilterBuilder>,
         ) -> std::io::Result<DefLevelResult<$ty>> {
             $encode_tier_fn(
                 Tier::detect(),
@@ -309,7 +308,7 @@ macro_rules! impl_def_levels_simd {
             slice: &[$ty],
             column_top: usize,
             compute_stats: bool,
-            mut bloom_hashes: Option<&mut HashSet<u64>>,
+            mut bloom_hashes: Option<&mut BloomFilterBuilder>,
         ) -> std::io::Result<DefLevelResult<$ty>> {
             if column_top == 0 {
                 if slice.is_empty() {
@@ -321,6 +320,7 @@ macro_rules! impl_def_levels_simd {
                     RleKind::AllPresent => {
                         write_rle_all_ones(writer, slice.len())?;
                         if let Some(ref mut h) = bloom_hashes {
+                            h.reserve(slice.len());
                             for &val in slice {
                                 h.insert($bloom_hash(val));
                             }
@@ -502,7 +502,7 @@ macro_rules! impl_def_levels_simd {
             slice: &[$ty],
             column_top: usize,
             compute_stats: bool,
-            mut bloom_hashes: Option<&mut HashSet<u64>>,
+            mut bloom_hashes: Option<&mut BloomFilterBuilder>,
         ) -> std::io::Result<DefLevelResult<$ty>> {
             let mut data_null_count = 0usize;
             let mut min_val = $min_init;
@@ -529,7 +529,9 @@ macro_rules! impl_def_levels_simd {
                 }
                 bit_writer.write_bytes(out_slice.as_flattened())?;
                 if let Some(ref mut h) = bloom_hashes {
-                    if block_nulls < block.len() * $lanes {
+                    let block_present = block.len() * $lanes - block_nulls;
+                    if block_present > 0 {
+                        h.reserve(block_present);
                         for chunk in block {
                             for &$pv in chunk {
                                 if $is_present_scalar {
@@ -2373,7 +2375,7 @@ mod tests {
         // RLE fast path: all values present (no nulls)
         let data: Vec<i64> = (0..100).collect();
         let mut buffer = Vec::new();
-        let mut bloom_hashes = HashSet::new();
+        let mut bloom_hashes = BloomFilterBuilder::new();
 
         let result =
             encode_i64_def_levels(&mut buffer, &data, 0, true, Some(&mut bloom_hashes)).unwrap();
@@ -2401,7 +2403,7 @@ mod tests {
         data[50] = i64::MIN; // null
 
         let mut buffer = Vec::new();
-        let mut bloom_hashes = HashSet::new();
+        let mut bloom_hashes = BloomFilterBuilder::new();
 
         let result =
             encode_i64_def_levels(&mut buffer, &data, 0, true, Some(&mut bloom_hashes)).unwrap();
@@ -2434,7 +2436,7 @@ mod tests {
         // Column top nulls should not be included in bloom hashes
         let data: Vec<i64> = (0..50).collect();
         let mut buffer = Vec::new();
-        let mut bloom_hashes = HashSet::new();
+        let mut bloom_hashes = BloomFilterBuilder::new();
 
         let result =
             encode_i64_def_levels(&mut buffer, &data, 20, true, Some(&mut bloom_hashes)).unwrap();
@@ -2449,7 +2451,7 @@ mod tests {
         // Bloom filter collection without stats computation
         let data: Vec<i64> = (0..100).collect();
         let mut buffer = Vec::new();
-        let mut bloom_hashes = HashSet::new();
+        let mut bloom_hashes = BloomFilterBuilder::new();
 
         let result =
             encode_i64_def_levels(&mut buffer, &data, 0, false, Some(&mut bloom_hashes)).unwrap();
@@ -2467,7 +2469,7 @@ mod tests {
         // All null values - bloom filter should be empty
         let data: Vec<i64> = vec![i64::MIN; 100];
         let mut buffer = Vec::new();
-        let mut bloom_hashes = HashSet::new();
+        let mut bloom_hashes = BloomFilterBuilder::new();
 
         let result =
             encode_i64_def_levels(&mut buffer, &data, 0, true, Some(&mut bloom_hashes)).unwrap();
@@ -2483,7 +2485,7 @@ mod tests {
     fn test_i32_bloom_filter_rle_path() {
         let data: Vec<i32> = (0..100).collect();
         let mut buffer = Vec::new();
-        let mut bloom_hashes = HashSet::new();
+        let mut bloom_hashes = BloomFilterBuilder::new();
 
         let result =
             encode_i32_def_levels(&mut buffer, &data, 0, true, Some(&mut bloom_hashes)).unwrap();
@@ -2503,7 +2505,7 @@ mod tests {
         data[75] = i32::MIN;
 
         let mut buffer = Vec::new();
-        let mut bloom_hashes = HashSet::new();
+        let mut bloom_hashes = BloomFilterBuilder::new();
 
         let result =
             encode_i32_def_levels(&mut buffer, &data, 0, true, Some(&mut bloom_hashes)).unwrap();
@@ -2517,7 +2519,7 @@ mod tests {
     fn test_i32_bloom_filter_with_column_top() {
         let data: Vec<i32> = (0..50).collect();
         let mut buffer = Vec::new();
-        let mut bloom_hashes = HashSet::new();
+        let mut bloom_hashes = BloomFilterBuilder::new();
 
         let result =
             encode_i32_def_levels(&mut buffer, &data, 15, true, Some(&mut bloom_hashes)).unwrap();
@@ -2530,7 +2532,7 @@ mod tests {
     fn test_f64_bloom_filter_rle_path() {
         let data: Vec<f64> = (0..100).map(|x| x as f64).collect();
         let mut buffer = Vec::new();
-        let mut bloom_hashes = HashSet::new();
+        let mut bloom_hashes = BloomFilterBuilder::new();
 
         let result =
             encode_f64_def_levels(&mut buffer, &data, 0, true, Some(&mut bloom_hashes)).unwrap();
@@ -2550,7 +2552,7 @@ mod tests {
         data[60] = f64::NAN;
 
         let mut buffer = Vec::new();
-        let mut bloom_hashes = HashSet::new();
+        let mut bloom_hashes = BloomFilterBuilder::new();
 
         let result =
             encode_f64_def_levels(&mut buffer, &data, 0, true, Some(&mut bloom_hashes)).unwrap();
@@ -2563,7 +2565,7 @@ mod tests {
     fn test_f64_bloom_filter_all_nans() {
         let data: Vec<f64> = vec![f64::NAN; 100];
         let mut buffer = Vec::new();
-        let mut bloom_hashes = HashSet::new();
+        let mut bloom_hashes = BloomFilterBuilder::new();
 
         let result =
             encode_f64_def_levels(&mut buffer, &data, 0, true, Some(&mut bloom_hashes)).unwrap();
@@ -2576,7 +2578,7 @@ mod tests {
     fn test_f32_bloom_filter_rle_path() {
         let data: Vec<f32> = (0..100).map(|x| x as f32).collect();
         let mut buffer = Vec::new();
-        let mut bloom_hashes = HashSet::new();
+        let mut bloom_hashes = BloomFilterBuilder::new();
 
         let result =
             encode_f32_def_levels(&mut buffer, &data, 0, true, Some(&mut bloom_hashes)).unwrap();
@@ -2596,7 +2598,7 @@ mod tests {
         data[80] = f32::NAN;
 
         let mut buffer = Vec::new();
-        let mut bloom_hashes = HashSet::new();
+        let mut bloom_hashes = BloomFilterBuilder::new();
 
         let result =
             encode_f32_def_levels(&mut buffer, &data, 0, true, Some(&mut bloom_hashes)).unwrap();
@@ -2607,16 +2609,27 @@ mod tests {
 
     #[test]
     fn test_bloom_filter_large_data() {
-        // Test bloom filter with large dataset to verify SIMD paths
-        let data: Vec<i64> = (0..10000).collect();
+        // Test bloom filter with large dataset (> EXACT_DEDUP_THRESHOLD) to verify SIMD + HLL paths
+        let data: Vec<i64> = (0..10_000).collect();
         let mut buffer = Vec::new();
-        let mut bloom_hashes = HashSet::new();
+        let mut bloom_hashes = BloomFilterBuilder::new();
 
         let result =
             encode_i64_def_levels(&mut buffer, &data, 0, true, Some(&mut bloom_hashes)).unwrap();
 
         assert_eq!(result.null_count, 0);
-        assert_eq!(bloom_hashes.len(), 10000);
+        let est = bloom_hashes.len();
+        assert!(
+            (9_000..=11_000).contains(&est),
+            "HLL estimate for 10,000 distinct values should be close to 10,000, got {est}"
+        );
+        let bitset = bloom_hashes.finish(0.01).expect("non-empty bitset");
+        for &val in &data {
+            assert!(
+                parquet2::bloom_filter::is_in_set(&bitset, hash_native(val)),
+                "Bloom filter must have zero false negatives for value {val}"
+            );
+        }
     }
 
     #[test]
@@ -2625,7 +2638,7 @@ mod tests {
         // i64 uses 8-element chunks, so 67 elements = 8 chunks + 3 remainder
         let data: Vec<i64> = (0..67).collect();
         let mut buffer = Vec::new();
-        let mut bloom_hashes = HashSet::new();
+        let mut bloom_hashes = BloomFilterBuilder::new();
 
         let result =
             encode_i64_def_levels(&mut buffer, &data, 0, true, Some(&mut bloom_hashes)).unwrap();
@@ -2648,7 +2661,7 @@ mod tests {
         // Duplicate values should result in same hash
         let data: Vec<i64> = vec![1, 2, 3, 1, 2, 3, 1, 2, 3, 4];
         let mut buffer = Vec::new();
-        let mut bloom_hashes = HashSet::new();
+        let mut bloom_hashes = BloomFilterBuilder::new();
 
         let result =
             encode_i64_def_levels(&mut buffer, &data, 0, true, Some(&mut bloom_hashes)).unwrap();
@@ -2662,7 +2675,7 @@ mod tests {
     fn test_bloom_filter_negative_values() {
         let data: Vec<i64> = (-50..50).collect();
         let mut buffer = Vec::new();
-        let mut bloom_hashes = HashSet::new();
+        let mut bloom_hashes = BloomFilterBuilder::new();
 
         let result =
             encode_i64_def_levels(&mut buffer, &data, 0, true, Some(&mut bloom_hashes)).unwrap();
@@ -2682,7 +2695,7 @@ mod tests {
         // i32 uses 16-element chunks, so 35 elements = 2 chunks + 3 remainder
         let data: Vec<i32> = (0..35).collect();
         let mut buffer = Vec::new();
-        let mut bloom_hashes = HashSet::new();
+        let mut bloom_hashes = BloomFilterBuilder::new();
 
         let result =
             encode_i32_def_levels(&mut buffer, &data, 0, true, Some(&mut bloom_hashes)).unwrap();
@@ -2703,7 +2716,7 @@ mod tests {
             f64::NAN, // null
         ];
         let mut buffer = Vec::new();
-        let mut bloom_hashes = HashSet::new();
+        let mut bloom_hashes = BloomFilterBuilder::new();
 
         let result =
             encode_f64_def_levels(&mut buffer, &data, 0, true, Some(&mut bloom_hashes)).unwrap();
@@ -2729,7 +2742,7 @@ mod tests {
             f32::NAN,
         ];
         let mut buffer = Vec::new();
-        let mut bloom_hashes = HashSet::new();
+        let mut bloom_hashes = BloomFilterBuilder::new();
 
         let result =
             encode_f32_def_levels(&mut buffer, &data, 0, true, Some(&mut bloom_hashes)).unwrap();
@@ -2751,7 +2764,7 @@ mod tests {
 
         let data = vec![-1.0f64, neg_zero, 1.0f64];
         let mut buffer = Vec::new();
-        let mut bloom_hashes = HashSet::new();
+        let mut bloom_hashes = BloomFilterBuilder::new();
 
         let result =
             encode_f64_def_levels(&mut buffer, &data, 0, true, Some(&mut bloom_hashes)).unwrap();
@@ -2774,7 +2787,7 @@ mod tests {
 
         let data = vec![-1.0f32, neg_zero, 1.0f32];
         let mut buffer = Vec::new();
-        let mut bloom_hashes = HashSet::new();
+        let mut bloom_hashes = BloomFilterBuilder::new();
 
         let result =
             encode_f32_def_levels(&mut buffer, &data, 0, true, Some(&mut bloom_hashes)).unwrap();
@@ -2796,7 +2809,7 @@ mod tests {
         data.extend((101..150).map(|i| i as f64));
 
         let mut buffer = Vec::new();
-        let mut bloom_hashes = HashSet::new();
+        let mut bloom_hashes = BloomFilterBuilder::new();
 
         let result =
             encode_f64_def_levels(&mut buffer, &data, 0, true, Some(&mut bloom_hashes)).unwrap();
@@ -2827,7 +2840,7 @@ mod tests {
         data.extend((151..200).map(|i| i as f64));
 
         let mut buffer = Vec::new();
-        let mut bloom_hashes = HashSet::new();
+        let mut bloom_hashes = BloomFilterBuilder::new();
 
         let result =
             encode_f64_def_levels(&mut buffer, &data, 0, true, Some(&mut bloom_hashes)).unwrap();
@@ -2865,7 +2878,7 @@ mod tests {
         data.extend((101..150).map(|i| i as f32));
 
         let mut buffer = Vec::new();
-        let mut bloom_hashes = HashSet::new();
+        let mut bloom_hashes = BloomFilterBuilder::new();
 
         let result =
             encode_f32_def_levels(&mut buffer, &data, 0, true, Some(&mut bloom_hashes)).unwrap();
@@ -2896,7 +2909,7 @@ mod tests {
         data.extend((301..400).map(|i| i as f32));
 
         let mut buffer = Vec::new();
-        let mut bloom_hashes = HashSet::new();
+        let mut bloom_hashes = BloomFilterBuilder::new();
 
         let result =
             encode_f32_def_levels(&mut buffer, &data, 0, true, Some(&mut bloom_hashes)).unwrap();
@@ -2934,7 +2947,7 @@ mod tests {
         data.extend(101..150);
 
         let mut buffer = Vec::new();
-        let mut bloom_hashes = HashSet::new();
+        let mut bloom_hashes = BloomFilterBuilder::new();
 
         let result =
             encode_i64_def_levels(&mut buffer, &data, 0, true, Some(&mut bloom_hashes)).unwrap();
@@ -2965,7 +2978,7 @@ mod tests {
         data.extend(151..200);
 
         let mut buffer = Vec::new();
-        let mut bloom_hashes = HashSet::new();
+        let mut bloom_hashes = BloomFilterBuilder::new();
 
         let result =
             encode_i64_def_levels(&mut buffer, &data, 0, true, Some(&mut bloom_hashes)).unwrap();
@@ -3003,7 +3016,7 @@ mod tests {
         data.extend(101..150);
 
         let mut buffer = Vec::new();
-        let mut bloom_hashes = HashSet::new();
+        let mut bloom_hashes = BloomFilterBuilder::new();
 
         let result =
             encode_i32_def_levels(&mut buffer, &data, 0, true, Some(&mut bloom_hashes)).unwrap();
@@ -3034,7 +3047,7 @@ mod tests {
         data.extend(301..400);
 
         let mut buffer = Vec::new();
-        let mut bloom_hashes = HashSet::new();
+        let mut bloom_hashes = BloomFilterBuilder::new();
 
         let result =
             encode_i32_def_levels(&mut buffer, &data, 0, true, Some(&mut bloom_hashes)).unwrap();
@@ -3101,7 +3114,7 @@ mod tests {
     ) {
         let context = format!("{context}, stats {compute_stats}");
         let mut buffer = Vec::new();
-        let mut bloom = HashSet::new();
+        let mut bloom = BloomFilterBuilder::new();
         let result = encode_f64_def_levels(
             &mut buffer,
             values,
@@ -3128,12 +3141,15 @@ mod tests {
             "{context}: definition levels"
         );
         if with_bloom {
-            let expected: HashSet<u64> = values
+            let expected: std::collections::HashSet<u64> = values
                 .iter()
                 .filter(|v| !v.is_nan())
                 .map(|&v| hash_f64(v))
                 .collect();
-            assert_eq!(bloom, expected, "{context}: bloom hashes");
+            assert_eq!(bloom.len(), expected.len(), "{context}: bloom count");
+            for h in &expected {
+                assert!(bloom.contains(h), "{context}: missing bloom hash {h}");
+            }
         }
     }
 
@@ -3152,7 +3168,7 @@ mod tests {
     ) {
         let context = format!("{context}, stats {compute_stats}");
         let mut buffer = Vec::new();
-        let mut bloom = HashSet::new();
+        let mut bloom = BloomFilterBuilder::new();
         let result = encode_f32_def_levels(
             &mut buffer,
             values,
@@ -3179,12 +3195,15 @@ mod tests {
             "{context}: definition levels"
         );
         if with_bloom {
-            let expected: HashSet<u64> = values
+            let expected: std::collections::HashSet<u64> = values
                 .iter()
                 .filter(|v| !v.is_nan())
                 .map(|&v| hash_f32(v))
                 .collect();
-            assert_eq!(bloom, expected, "{context}: bloom hashes");
+            assert_eq!(bloom.len(), expected.len(), "{context}: bloom count");
+            for h in &expected {
+                assert!(bloom.contains(h), "{context}: missing bloom hash {h}");
+            }
         }
     }
 
@@ -3462,7 +3481,7 @@ mod tests {
                         }
                         let with_bloom = compute_stats && pi % 2 == 1;
                         let mut buf = Vec::new();
-                        let mut hashes = HashSet::new();
+                        let mut hashes = BloomFilterBuilder::new();
                         let res = encode_i64_def_levels_with_tier(
                             tier,
                             &mut buf,
@@ -3489,13 +3508,16 @@ mod tests {
                             assert_eq!(decoded[column_top + i], v != i64::MIN);
                         }
                         if with_bloom {
-                            let exp_hashes: HashSet<u64> = page
+                            let exp_hashes: std::collections::HashSet<u64> = page
                                 .iter()
                                 .copied()
                                 .filter(|&v| v != i64::MIN)
                                 .map(hash_native)
                                 .collect();
-                            assert_eq!(hashes, exp_hashes);
+                            assert_eq!(hashes.len(), exp_hashes.len());
+                            for h in &exp_hashes {
+                                assert!(hashes.contains(h));
+                            }
                         }
                     }
                     for (pi, page) in i32_pages.iter().enumerate() {
@@ -3504,7 +3526,7 @@ mod tests {
                         }
                         let with_bloom = compute_stats && pi % 2 == 1;
                         let mut buf = Vec::new();
-                        let mut hashes = HashSet::new();
+                        let mut hashes = BloomFilterBuilder::new();
                         let res = encode_i32_def_levels_with_tier(
                             tier,
                             &mut buf,
@@ -3531,13 +3553,16 @@ mod tests {
                             assert_eq!(decoded[column_top + i], v != i32::MIN);
                         }
                         if with_bloom {
-                            let exp_hashes: HashSet<u64> = page
+                            let exp_hashes: std::collections::HashSet<u64> = page
                                 .iter()
                                 .copied()
                                 .filter(|&v| v != i32::MIN)
                                 .map(hash_native)
                                 .collect();
-                            assert_eq!(hashes, exp_hashes);
+                            assert_eq!(hashes.len(), exp_hashes.len());
+                            for h in &exp_hashes {
+                                assert!(hashes.contains(h));
+                            }
                         }
                     }
                     for (pi, page) in f64_pages.iter().enumerate() {
@@ -3546,7 +3571,7 @@ mod tests {
                         }
                         let with_bloom = compute_stats && pi % 2 == 1;
                         let mut buf = Vec::new();
-                        let mut hashes = HashSet::new();
+                        let mut hashes = BloomFilterBuilder::new();
                         let res = encode_f64_def_levels_with_tier(
                             tier,
                             &mut buf,
@@ -3609,13 +3634,16 @@ mod tests {
                             assert_eq!(decoded[column_top + i], !v.is_nan());
                         }
                         if with_bloom {
-                            let exp_hashes: HashSet<u64> = page
+                            let exp_hashes: std::collections::HashSet<u64> = page
                                 .iter()
                                 .copied()
                                 .filter(|v| !v.is_nan())
                                 .map(hash_f64)
                                 .collect();
-                            assert_eq!(hashes, exp_hashes);
+                            assert_eq!(hashes.len(), exp_hashes.len());
+                            for h in &exp_hashes {
+                                assert!(hashes.contains(h));
+                            }
                         }
                     }
                     for (pi, page) in f32_pages.iter().enumerate() {
@@ -3624,7 +3652,7 @@ mod tests {
                         }
                         let with_bloom = compute_stats && pi % 2 == 1;
                         let mut buf = Vec::new();
-                        let mut hashes = HashSet::new();
+                        let mut hashes = BloomFilterBuilder::new();
                         let res = encode_f32_def_levels_with_tier(
                             tier,
                             &mut buf,
@@ -3687,13 +3715,16 @@ mod tests {
                             assert_eq!(decoded[column_top + i], !v.is_nan());
                         }
                         if with_bloom {
-                            let exp_hashes: HashSet<u64> = page
+                            let exp_hashes: std::collections::HashSet<u64> = page
                                 .iter()
                                 .copied()
                                 .filter(|v| !v.is_nan())
                                 .map(hash_f32)
                                 .collect();
-                            assert_eq!(hashes, exp_hashes);
+                            assert_eq!(hashes.len(), exp_hashes.len());
+                            for h in &exp_hashes {
+                                assert!(hashes.contains(h));
+                            }
                         }
                     }
                 }
