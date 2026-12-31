@@ -6754,10 +6754,10 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             if (eol == null || Chars.equals(eol, ';')) {
                 final TableToken tableToken = tableExistsOrFail(lexer.lastTokenPosition(), tableName, executionContext);
                 checkViewModification(tableToken);
+                executionContext.getSecurityContext().authorizeTableVacuum(tableToken);
                 try (TableReader rdr = executionContext.getReader(tableToken)) {
                     int partitionBy = rdr.getMetadata().getPartitionBy();
                     if (PartitionBy.isPartitioned(partitionBy)) {
-                        executionContext.getSecurityContext().authorizeTableVacuum(rdr.getTableToken());
                         // Validation parses, resolves the table and checks it is partitioned, but
                         // must not schedule any purge work.
                         if (!executionContext.isValidationOnly() && !TableUtils.schedulePurgeO3Partitions(

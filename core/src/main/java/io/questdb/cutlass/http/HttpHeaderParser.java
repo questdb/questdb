@@ -81,10 +81,17 @@ public class HttpHeaderParser implements Mutable, QuietCloseable, HttpRequestHea
     private long contentLength;
     private DirectUtf8String contentType;
     private boolean getRequest = false;
+    private boolean hasContentLength;
+    private boolean hasDuplicateContentLength;
+    private boolean hasDuplicateTransferEncoding;
+    private boolean hasMalformedHeader;
+    private boolean hasSeenCr;
     private DirectUtf8String headerName;
     private long headerPtr;
     private long hi;
     private int ignoredCookieCount;
+    private boolean isInvalidHeaderLine;
+    private boolean isMalformedContentLength;
     private boolean isMethod = true;
     private boolean isProtocol = true;
     private boolean isQueryParams = false;
@@ -103,6 +110,7 @@ public class HttpHeaderParser implements Mutable, QuietCloseable, HttpRequestHea
     private long statementTimeout = -1L;
     private DirectUtf8String statusCode;
     private DirectUtf8String statusText;
+    private int transferEncoding;
 
     public HttpHeaderParser(int bufferSize, ObjectPool<DirectUtf8String> csPool) {
         // Locals mirror the two final fields: the catch cannot read a blank final that the failing
@@ -178,6 +186,14 @@ public class HttpHeaderParser implements Mutable, QuietCloseable, HttpRequestHea
         this.isStatusText = true;
         this.needProtocol = true;
         this.contentLength = -1;
+        this.hasContentLength = false;
+        this.hasDuplicateContentLength = false;
+        this.hasDuplicateTransferEncoding = false;
+        this.hasMalformedHeader = false;
+        this.hasSeenCr = false;
+        this.isInvalidHeaderLine = false;
+        this.isMalformedContentLength = false;
+        this.transferEncoding = HttpKeywords.TRANSFER_ENCODING_NONE;
         this.cookieList.clear();
         this.cookiePool.clear();
         this.cookies.clear();
@@ -294,6 +310,11 @@ public class HttpHeaderParser implements Mutable, QuietCloseable, HttpRequestHea
     }
 
     @Override
+    public int getTransferEncoding() {
+        return transferEncoding;
+    }
+
+    @Override
     public DirectUtf8String getUrl() {
         return url;
     }
@@ -308,12 +329,37 @@ public class HttpHeaderParser implements Mutable, QuietCloseable, HttpRequestHea
     }
 
     @Override
+    public boolean hasContentLength() {
+        return hasContentLength;
+    }
+
+    @Override
+    public boolean hasDuplicateContentLength() {
+        return hasDuplicateContentLength;
+    }
+
+    @Override
+    public boolean hasDuplicateTransferEncoding() {
+        return hasDuplicateTransferEncoding;
+    }
+
+    @Override
+    public boolean hasMalformedHeader() {
+        return hasMalformedHeader;
+    }
+
+    @Override
     public boolean isGetRequest() {
         return getRequest;
     }
 
     public boolean isIncomplete() {
         return incomplete;
+    }
+
+    @Override
+    public boolean isMalformedContentLength() {
+        return isMalformedContentLength;
     }
 
     @Override
@@ -361,30 +407,75 @@ public class HttpHeaderParser implements Mutable, QuietCloseable, HttpRequestHea
             char b = (char) Unsafe.getByte(p++);
 
             if (b == '\r') {
+                if (hasSeenCr) {
+                    hasMalformedHeader = true;
+                } else {
+                    hasSeenCr = true;
+                }
                 continue;
+            }
+            if (hasSeenCr) {
+                hasSeenCr = false;
+                if (b != '\n') {
+                    hasMalformedHeader = true;
+                    isInvalidHeaderLine = true;
+                }
             }
 
             Unsafe.putByte(_wptr++, (byte) b);
 
             switch (b) {
                 case ':':
-                    if (headerName == null) {
-                        headerName = csPool.next().of(_lo, _wptr - 1);
-                        _lo = _wptr + 1;
+                    if (headerName == null && !isInvalidHeaderLine) {
+                        final long nameHi = _wptr - 1;
+                        if (isValidHeaderName(_lo, nameHi)) {
+                            headerName = csPool.next().of(_lo, nameHi);
+                            _lo = _wptr;
+                        } else {
+                            hasMalformedHeader = true;
+                            isInvalidHeaderLine = true;
+                        }
                     }
                     break;
                 case '\n':
+                    if (isInvalidHeaderLine) {
+                        isInvalidHeaderLine = false;
+                        headerName = null;
+                        _lo = _wptr;
+                        break;
+                    }
                     if (headerName == null) {
+                        if (_wptr - 1 > _lo) {
+                            // Non-empty header line without a colon (e.g., obs-fold or colonless line)
+                            hasMalformedHeader = true;
+                            _lo = _wptr;
+                            break;
+                        }
                         incomplete = false;
                         parseKnownHeaders();
                         return p;
                     }
+                    long valLo = _lo;
+                    long valHi = _wptr - 1;
+                    while (valLo < valHi && isOws(Unsafe.getByte(valLo))) {
+                        valLo++;
+                    }
+                    while (valHi > valLo && isOws(Unsafe.getByte(valHi - 1))) {
+                        valHi--;
+                    }
                     if (HttpKeywords.isHeaderSetCookie(headerName)) {
                         if (isCookieParsingEnabled) {
-                            cookieParse(_lo, _wptr - 1);
+                            cookieParse(valLo, valHi);
                         }
                     } else {
-                        headers.putImmutable(headerName, csPool.next().of(_lo, _wptr - 1));
+                        final boolean isNew = headers.putImmutable(headerName, csPool.next().of(valLo, valHi));
+                        if (!isNew) {
+                            if (HttpKeywords.isHeaderContentLength(headerName)) {
+                                hasDuplicateContentLength = true;
+                            } else if (HttpKeywords.isHeaderTransferEncoding(headerName)) {
+                                hasDuplicateTransferEncoding = true;
+                            }
+                        }
                     }
                     headerName = null;
                     _lo = _wptr;
@@ -429,6 +520,22 @@ public class HttpHeaderParser implements Mutable, QuietCloseable, HttpRequestHea
 
     private static boolean isEquals(long p) {
         return Unsafe.getByte(p) == '=';
+    }
+
+    private static boolean isOws(byte b) {
+        return b == ' ' || b == '\t';
+    }
+
+    private static boolean isValidHeaderName(long lo, long hi) {
+        if (lo >= hi) {
+            return false;
+        }
+        for (long p = lo; p < hi; p++) {
+            if (!HttpSemantics.isToken((char) Unsafe.getByte(p))) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private static int lowercaseByte(long p) {
@@ -692,14 +799,16 @@ public class HttpHeaderParser implements Mutable, QuietCloseable, HttpRequestHea
         DirectUtf8String name = null;
 
         while (p <= hi) {
-            char b = (char) Unsafe.getByte(p++);
+            final boolean isEnd = p == hi;
+            final char b = isEnd ? 0 : (char) Unsafe.getByte(p);
+            p++;
 
-            if (b == ' ' && swallowSpace) {
+            if (!isEnd && b == ' ' && swallowSpace) {
                 _lo = p;
                 continue;
             }
 
-            if (name != null && valueStart) {
+            if (!isEnd && name != null && valueStart) {
                 valueStart = false;
                 if (b == '"') {
                     valueQuoted = true;
@@ -708,7 +817,7 @@ public class HttpHeaderParser implements Mutable, QuietCloseable, HttpRequestHea
                 }
             }
 
-            if (valueQuoted) {
+            if (!isEnd && valueQuoted) {
                 if (valueEscaped) {
                     valueEscaped = false;
                     continue;
@@ -764,16 +873,36 @@ public class HttpHeaderParser implements Mutable, QuietCloseable, HttpRequestHea
 
     private void parseContentLength() {
         contentLength = -1;
+        hasContentLength = false;
+        isMalformedContentLength = false;
         DirectUtf8Sequence seq = getHeader(HEADER_CONTENT_LENGTH);
         if (seq == null) {
             return;
         }
-
-        try {
-            contentLength = Numbers.parseLong(seq);
-        } catch (NumericException ignore) {
-            throw HttpException.instance("Malformed ").put(HEADER_CONTENT_LENGTH).put(" header");
+        hasContentLength = true;
+        if (hasDuplicateContentLength) {
+            return;
         }
+        final int len = seq.size();
+        if (len == 0) {
+            isMalformedContentLength = true;
+            return;
+        }
+        long val = 0;
+        for (int i = 0; i < len; i++) {
+            final byte b = seq.byteAt(i);
+            if (b < '0' || b > '9') {
+                isMalformedContentLength = true;
+                return;
+            }
+            final int digit = b - '0';
+            if (val > (Long.MAX_VALUE - digit) / 10) {
+                isMalformedContentLength = true;
+                return;
+            }
+            val = val * 10 + digit;
+        }
+        contentLength = val;
     }
 
     private void parseContentType() {
@@ -802,6 +931,9 @@ public class HttpHeaderParser implements Mutable, QuietCloseable, HttpRequestHea
             }
 
             p = HttpSemantics.swallowOWS(nameHi, hi);
+            if (p >= hi) {
+                throw HttpException.instance("Malformed ").put(HEADER_CONTENT_TYPE).put(" header");
+            }
             if ((char) Unsafe.getByte(p) != '=') {
                 throw HttpException.instance("Malformed ")
                         .put(HEADER_CONTENT_TYPE)
@@ -827,6 +959,7 @@ public class HttpHeaderParser implements Mutable, QuietCloseable, HttpRequestHea
         parseContentDisposition();
         parseStatementTimeout();
         parseContentLength();
+        parseTransferEncoding();
         cookieSortAndMap();
     }
 
@@ -834,7 +967,7 @@ public class HttpHeaderParser implements Mutable, QuietCloseable, HttpRequestHea
         // media-type format is: type "/" subtype
         // type and subtype are tokens
         long p = HttpSemantics.swallowTokens(lo, hi);
-        if (p > hi || ((char) Unsafe.getByte(p) != '/')) {
+        if (p >= hi || ((char) Unsafe.getByte(p) != '/')) {
             return p;
         }
         return HttpSemantics.swallowTokens(p + 1, hi);
@@ -850,7 +983,18 @@ public class HttpHeaderParser implements Mutable, QuietCloseable, HttpRequestHea
             char b = (char) Unsafe.getByte(p++);
 
             if (b == '\r') {
+                if (hasSeenCr) {
+                    hasMalformedHeader = true;
+                } else {
+                    hasSeenCr = true;
+                }
                 continue;
+            }
+            if (hasSeenCr) {
+                hasSeenCr = false;
+                if (b != '\n') {
+                    hasMalformedHeader = true;
+                }
             }
 
             switch (b) {
@@ -910,7 +1054,8 @@ public class HttpHeaderParser implements Mutable, QuietCloseable, HttpRequestHea
     }
 
     private HttpHeaderParameterValue parseParameterValue(long lo, long hi) {
-        if (lo > hi) {
+        if (lo >= hi) {
+            parameterValue.of(lo, csPool.next().of(lo, lo));
             return parameterValue;
         }
 
@@ -928,7 +1073,7 @@ public class HttpHeaderParser implements Mutable, QuietCloseable, HttpRequestHea
 
         final long s_lo = sink.size();
         boolean escaped = false;
-        while (p <= hi) {
+        while (p < hi) {
             b = (char) Unsafe.getByte(p++);
 
             if (escaped || (b != '\\' && b != '"')) {
@@ -956,7 +1101,18 @@ public class HttpHeaderParser implements Mutable, QuietCloseable, HttpRequestHea
             char b = (char) Unsafe.getByte(p++);
 
             if (b == '\r') {
+                if (hasSeenCr) {
+                    hasMalformedHeader = true;
+                } else {
+                    hasSeenCr = true;
+                }
                 continue;
+            }
+            if (hasSeenCr) {
+                hasSeenCr = false;
+                if (b != '\n') {
+                    hasMalformedHeader = true;
+                }
             }
 
             switch (b) {
@@ -1003,6 +1159,19 @@ public class HttpHeaderParser implements Mutable, QuietCloseable, HttpRequestHea
         } catch (NumericException ex) {
             // keep -1L as default
         }
+    }
+
+    private void parseTransferEncoding() {
+        transferEncoding = HttpKeywords.TRANSFER_ENCODING_NONE;
+        DirectUtf8Sequence seq = getHeader(HEADER_TRANSFER_ENCODING);
+        if (seq == null) {
+            return;
+        }
+        if (hasDuplicateTransferEncoding) {
+            transferEncoding = HttpKeywords.TRANSFER_ENCODING_MALFORMED;
+            return;
+        }
+        transferEncoding = HttpKeywords.parseTransferEncoding(seq);
     }
 
     private int urlDecode(long lo, long hi, Utf8SequenceObjHashMap<DirectUtf8String> map) {

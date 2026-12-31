@@ -36,8 +36,10 @@ import io.questdb.std.Unsafe;
 /**
  * A view into a binary encoded array received from PGWire clients. The view is backed directly by the memory arena that
  * holds data received along with BIND messages.
+ * <p>
+ * Public for testing.
  */
-final class PGNonNullBinaryArrayView extends MutableArray implements FlatArrayView, Mutable {
+public final class PGNonNullBinaryArrayView extends MutableArray implements FlatArrayView, Mutable {
     private long hi;
     private long lo;
 
@@ -45,6 +47,14 @@ final class PGNonNullBinaryArrayView extends MutableArray implements FlatArrayVi
         this.isVanilla = false;
         this.flatViewLength = 1;
         this.flatView = this;
+    }
+
+    // public for testing
+    public void addDimLen(int dimLen) {
+        // compute the new length first; on overflow multiplyExact throws and shape stays consistent
+        int newLen = Math.multiplyExact(flatViewLength, dimLen);
+        shape.add(dimLen);
+        flatViewLength = newLen;
     }
 
     @Override
@@ -67,7 +77,7 @@ final class PGNonNullBinaryArrayView extends MutableArray implements FlatArrayVi
     @Override
     public double getDoubleAtAbsIndex(int flatIndex) {
         final long addr = lo + Integer.BYTES + ((long) flatIndex * (Double.BYTES + Integer.BYTES));
-        assert addr < hi;
+        assert addr + Double.BYTES <= hi;
         long networkOrderVal = Unsafe.getLong(addr);
         return Double.longBitsToDouble(Numbers.bswap(networkOrderVal));
     }
@@ -80,13 +90,6 @@ final class PGNonNullBinaryArrayView extends MutableArray implements FlatArrayVi
     @Override
     public int length() {
         return flatViewLength;
-    }
-
-    void addDimLen(int dimLen) {
-        // compute the new length first; on overflow multiplyExact throws and shape stays consistent
-        int newLen = Math.multiplyExact(flatViewLength, dimLen);
-        shape.add(dimLen);
-        flatViewLength = newLen;
     }
 
     /**
@@ -103,6 +106,7 @@ final class PGNonNullBinaryArrayView extends MutableArray implements FlatArrayVi
      * </ol>
      * <p>After this method is called, the view is ready to be used to access array elements.</p>
      * <strong>Important:</strong> This method may be called only after shape was set up by the caller via {@link #addDimLen(int)}.
+     * <p>Public for testing.</p>
      *
      * @param lo            Start address of the binary array data in memory
      * @param hi            End address of the binary array data in memory (exclusive)
@@ -111,49 +115,59 @@ final class PGNonNullBinaryArrayView extends MutableArray implements FlatArrayVi
      * @throws PGMessageProcessingException If array structure is invalid or contains unsupported elements
      * @throws CairoException               If array contains NULL elements or has unsupported element type
      */
-    void setPtrAndCalculateStrides(long lo, long hi, int pgOidType, PGPipelineEntry pipelineEntry) throws PGMessageProcessingException {
+    public void setPtrAndCalculateStrides(long lo, long hi, int pgOidType, PGPipelineEntry pipelineEntry) throws PGMessageProcessingException {
         assert shape.size() > 0;
 
-        final short componentNativeType = ColumnType.DOUBLE;
-        int expectedElementSize = switch (pgOidType) {
-            case PGOids.PG_FLOAT8 -> Double.BYTES;
-            default ->
-                    throw CairoException.nonCritical().put("unsupported array type, only arrays of float8 are supported [pgOid=").put(pgOidType).put(']');
-        };
+        try {
+            final short componentNativeType = ColumnType.DOUBLE;
+            int expectedElementSize = switch (pgOidType) {
+                case PGOids.PG_FLOAT8 -> Double.BYTES;
+                default ->
+                        throw CairoException.nonCritical().put("unsupported array type, only arrays of float8 are supported [pgOid=").put(pgOidType).put(']');
+            };
 
-        // validate that there are no nulls in the array since we don't support them
-        int increment = Integer.BYTES + expectedElementSize;
-        int expectedElementSizeBE = Numbers.bswap(expectedElementSize);
-        for (long p = lo; p < hi; p += increment) {
-
-            // element size as reported by the client
-            int actualElementSizeBE = Unsafe.getInt(p);
-
-            // -1 is a special value that indicates a NULL element
-            // no need to swap bytes since -1 is always -1, regardless of endianness, it's all 1s
-            if (actualElementSizeBE == -1) {
-                throw CairoException.nonCritical().put("null elements are not supported in arrays");
+            // validate that there are no nulls in the array since we don't support them
+            int increment = Integer.BYTES + expectedElementSize;
+            long totalExpectedSizeBytes = (long) increment * flatViewLength;
+            if (hi < lo) {
+                throw PGMessageProcessingException.instance(pipelineEntry)
+                        .put("unexpected array size [expected=").put(totalExpectedSizeBytes)
+                        .put(", actual=").put(hi - lo).put(']');
             }
 
-            if (actualElementSizeBE != expectedElementSizeBE) {
-                int actualElementSize = Numbers.bswap(actualElementSizeBE);
-                throw PGMessageProcessingException.instance(pipelineEntry).put("unexpected array element size [expected=").put(expectedElementSize).put(", actual=").put(actualElementSize).put(']');
+            int expectedElementSizeBE = Numbers.bswap(expectedElementSize);
+            for (long p = lo; hi - p >= Integer.BYTES; p += increment) {
+                // element size as reported by the client
+                int actualElementSizeBE = Unsafe.getInt(p);
+
+                // -1 is a special value that indicates a NULL element
+                // no need to swap bytes since -1 is always -1, regardless of endianness, it's all 1s
+                if (actualElementSizeBE == -1) {
+                    throw CairoException.nonCritical().put("null elements are not supported in arrays");
+                }
+
+                if (actualElementSizeBE != expectedElementSizeBE) {
+                    int actualElementSize = Numbers.bswap(actualElementSizeBE);
+                    throw PGMessageProcessingException.instance(pipelineEntry).put("unexpected array element size [expected=").put(expectedElementSize).put(", actual=").put(actualElementSize).put(']');
+                }
             }
-        }
 
-        // Check client is not misbehaving. Buggy clients can send arrays with wrong size. see: https://github.com/pgjdbc/pgjdbc/issues/3567
-        // Important: We have to validate that the array size is as expected only after we have checked for null elements.
-        // Since a presence of nulls also affects the size of the array, and we want to report null elements to user
-        // since that's more likely than a buggy client.
-        long totalExpectedSizeBytes = (long) (expectedElementSize + Integer.BYTES) * flatViewLength;
-        if (hi - lo != totalExpectedSizeBytes) {
-            throw PGMessageProcessingException.instance(pipelineEntry).put("unexpected array size [expected=").put(totalExpectedSizeBytes).put(", actual=").put(hi - lo).put(']');
-        }
+            // Check client is not misbehaving. Buggy clients can send arrays with wrong size. see: https://github.com/pgjdbc/pgjdbc/issues/3567
+            // Important: We have to validate that the array size is as expected only after we have checked for null elements.
+            // Since a presence of nulls also affects the size of the array, and we want to report null elements to user
+            // since that's more likely than a buggy client.
+            if (hi - lo != totalExpectedSizeBytes) {
+                throw PGMessageProcessingException.instance(pipelineEntry).put("unexpected array size [expected=").put(totalExpectedSizeBytes).put(", actual=").put(hi - lo).put(']');
+            }
 
-        // ok, all good, looks we were given a valid array
-        this.lo = lo;
-        this.hi = hi;
-        this.type = ColumnType.encodeArrayType(componentNativeType, shape.size());
-        resetToDefaultStrides();
+            // ok, all good, looks we were given a valid array
+            this.lo = lo;
+            this.hi = hi;
+            this.type = ColumnType.encodeArrayType(componentNativeType, shape.size());
+            resetToDefaultStrides();
+        } catch (PGMessageProcessingException | CairoException e) {
+            clear();
+            throw e;
+        }
     }
 }

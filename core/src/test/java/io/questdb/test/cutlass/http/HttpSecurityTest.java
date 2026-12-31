@@ -27,10 +27,14 @@ package io.questdb.test.cutlass.http;
 import io.questdb.DefaultFactoryProvider;
 import io.questdb.FactoryProvider;
 import io.questdb.cairo.SecurityContext;
+import io.questdb.cairo.TableReader;
+import io.questdb.cairo.TableToken;
+import io.questdb.cairo.security.SecurityContextFactory;
 import io.questdb.cutlass.http.HttpAuthenticator;
 import io.questdb.cutlass.http.HttpAuthenticatorFactory;
 import io.questdb.cutlass.http.HttpRequestHeader;
 import io.questdb.cutlass.http.StaticHttpAuthenticatorFactory;
+import io.questdb.cutlass.pgwire.ReadOnlyUsersAwareSecurityContextFactory;
 import io.questdb.network.NetworkFacadeImpl;
 import io.questdb.std.CharSequenceObjHashMap;
 import io.questdb.std.MemoryTag;
@@ -40,7 +44,10 @@ import io.questdb.std.str.Utf8s;
 import io.questdb.test.AbstractTest;
 import org.jetbrains.annotations.NotNull;
 import org.junit.AfterClass;
+import org.junit.Assert;
 import org.junit.Test;
+
+import java.io.File;
 
 public class HttpSecurityTest extends AbstractTest {
 
@@ -501,6 +508,65 @@ public class HttpSecurityTest extends AbstractTest {
                         "invalidToken-XubtaE"
                 )
         );
+    }
+
+    @Test
+    public void testReadOnlyHttpDisallowsVacuumNonPartitionedAndPartitioned() throws Exception {
+        final FactoryProvider readOnlyHttpFactoryProvider = new DefaultFactoryProvider() {
+            @Override
+            public @NotNull SecurityContextFactory getSecurityContextFactory() {
+                return new ReadOnlyUsersAwareSecurityContextFactory(false, null, true);
+            }
+        };
+        new HttpQueryTestBuilder()
+                .withWorkerCount(1)
+                .withTempFolder(root)
+                .withFactoryProvider(readOnlyHttpFactoryProvider)
+                .withHttpServerConfigBuilder(new HttpServerConfigurationBuilder())
+                .run((engine, sqlExecutionContext) -> {
+                    engine.execute("CREATE TABLE t_np (x LONG, s STRING)", sqlExecutionContext);
+                    engine.execute("INSERT INTO t_np VALUES (1, 'a'), (2, 'b')", sqlExecutionContext);
+                    engine.execute("CREATE TABLE t_part (ts TIMESTAMP, x LONG) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL", sqlExecutionContext);
+                    engine.execute("CREATE TABLE t_wal (ts TIMESTAMP, x LONG) TIMESTAMP(ts) PARTITION BY DAY WAL", sqlExecutionContext);
+
+                    // Hold a reader open across UPDATE so the pre-UPDATE x.d stays on disk.
+                    try (TableReader rdr = engine.getReader("t_np")) {
+                        engine.execute("UPDATE t_np SET x = 10", sqlExecutionContext);
+                        rdr.openPartition(0);
+                    }
+                    engine.releaseInactive();
+
+                    final TableToken token = engine.verifyTableName("t_np");
+                    final File staleFile = new File(new File(new File(root.toString(), token.getDirName()), "default"), "x.d");
+                    Assert.assertTrue("stale x.d must exist before VACUUM", staleFile.exists());
+
+                    testHttpClient.assertGet(
+                            "/exec",
+                            "{\"query\":\"SELECT * FROM t_np\",\"columns\":[{\"name\":\"x\",\"type\":\"LONG\"},{\"name\":\"s\",\"type\":\"STRING\"}],\"timestamp\":-1,\"dataset\":[[10,\"a\"],[10,\"b\"]],\"count\":2}",
+                            "SELECT * FROM t_np",
+                            null,
+                            null
+                    );
+
+                    for (String sql : new String[]{
+                            "VACUUM TABLE t_np",
+                            "VACUUM PARTITIONS t_np",
+                            "VACUUM TABLE t_part",
+                            "VACUUM TABLE t_wal",
+                    }) {
+                        testHttpClient.assertGet(
+                                "/exec",
+                                "{\"query\":\"" + sql + "\",\"error\":\"Write permission denied\",\"position\":0}",
+                                sql,
+                                null,
+                                null
+                        );
+                        Assert.assertTrue(sql + " must leave stale x.d untouched", staleFile.exists());
+                    }
+
+                    engine.execute("VACUUM TABLE t_np", sqlExecutionContext);
+                    Assert.assertFalse("authorized VACUUM TABLE must purge stale x.d", staleFile.exists());
+                });
     }
 
     @Test

@@ -95,4 +95,143 @@ public class HttpKeywordsTest {
         Assert.assertFalse(HttpKeywords.isDelivered(new Utf8String("deliver")));
         Assert.assertFalse(HttpKeywords.isDelivered(new Utf8String("deliverex")));
     }
+
+    @Test
+    public void testIsHeaderContentLength() {
+        for (String name : new String[]{
+                "Content-Length",
+                "content-length",
+                "CONTENT-LENGTH",
+                "CoNtEnT-LeNgTh"
+        }) {
+            Assert.assertTrue(name, HttpKeywords.isHeaderContentLength(new Utf8String(name)));
+        }
+        Assert.assertFalse(HttpKeywords.isHeaderContentLength(null));
+        for (String name : new String[]{
+                "",
+                "Content-Lengt",
+                "Content-Lengths",
+                "Content_Length",
+                "Xontent-Length",
+                "Content-Length ",
+                " Content-Length",
+                "Content-Lengt\u00e8"
+        }) {
+            Assert.assertFalse(name, HttpKeywords.isHeaderContentLength(new Utf8String(name)));
+        }
+    }
+
+    @Test
+    public void testIsHeaderTransferEncoding() {
+        for (String name : new String[]{
+                "Transfer-Encoding",
+                "transfer-encoding",
+                "TRANSFER-ENCODING",
+                "TrAnSfEr-EnCoDiNg"
+        }) {
+            Assert.assertTrue(name, HttpKeywords.isHeaderTransferEncoding(new Utf8String(name)));
+        }
+        Assert.assertFalse(HttpKeywords.isHeaderTransferEncoding(null));
+        for (String name : new String[]{
+                "",
+                "Transfer-Encodin",
+                "Transfer-Encodings",
+                "Transfer_Encoding",
+                "Xransfer-Encoding",
+                "Transfer-Encoding ",
+                " Transfer-Encoding",
+                "Transfer-Encodin\u00e7"
+        }) {
+            Assert.assertFalse(name, HttpKeywords.isHeaderTransferEncoding(new Utf8String(name)));
+        }
+    }
+
+    @Test
+    public void testParseTransferEncoding() {
+        Assert.assertEquals(HttpKeywords.TRANSFER_ENCODING_NONE, HttpKeywords.parseTransferEncoding(null));
+
+        for (String validChunked : new String[]{
+                "chunked",
+                "CHUNKED",
+                "ChUnKeD",
+                " chunked",
+                "chunked ",
+                "\tchunked\t",
+                "  \t CHUNKED \t  ",
+                ", chunked",
+                "chunked,",
+                ", ,\tchunked , ,"
+        }) {
+            Assert.assertEquals(
+                    validChunked,
+                    HttpKeywords.TRANSFER_ENCODING_CHUNKED,
+                    HttpKeywords.parseTransferEncoding(new Utf8String(validChunked))
+            );
+        }
+
+        for (String unsupported : new String[]{
+                "gzip",
+                "deflate",
+                "compress",
+                "identity",
+                "br",
+                "zstd",
+                "x-custom",
+                "gzip, chunked",
+                "GZIP , CHUNKED",
+                "br, chunked",
+                "gzip, deflate, chunked",
+                "gzip, deflate",
+                "xchunked",
+                "chunkedx",
+                "chunk",
+                "chunked-2",
+                "xhunked",
+                "cxunked",
+                "chxnked",
+                "chuxked",
+                "chunxed",
+                "chunkxd",
+                "chunkex"
+        }) {
+            Assert.assertEquals(
+                    unsupported,
+                    HttpKeywords.TRANSFER_ENCODING_UNSUPPORTED,
+                    HttpKeywords.parseTransferEncoding(new Utf8String(unsupported))
+            );
+        }
+
+        for (String malformed : new String[]{
+                "",
+                " ",
+                "\t",
+                "   \t  ",
+                ",",
+                ", ,",
+                " , \t , ",
+                "chunked, chunked",
+                "CHUNKED, chunked",
+                "chunked, gzip",
+                "gzip, chunked, deflate",
+                "gzip, chunked, chunked",
+                "chunked gzip",
+                "gzip, bad token",
+                "chunked;q=1",
+                "chunked;",
+                "gzip;level=1, chunked",
+                "chunked\u000b",
+                "chunked\u0000",
+                "chunked\u007f",
+                "\u000bchunked",
+                "chunked\u00e9",
+                "\u00e3hunked",
+                "gzip, \u0001"
+        }) {
+            Assert.assertEquals(
+                    malformed,
+                    HttpKeywords.TRANSFER_ENCODING_MALFORMED,
+                    HttpKeywords.parseTransferEncoding(new Utf8String(malformed))
+            );
+        }
+    }
 }

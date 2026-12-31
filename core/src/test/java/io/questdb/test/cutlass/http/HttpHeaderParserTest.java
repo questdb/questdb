@@ -28,6 +28,7 @@ import io.questdb.cairo.CairoException;
 import io.questdb.cutlass.http.HttpCookie;
 import io.questdb.cutlass.http.HttpException;
 import io.questdb.cutlass.http.HttpHeaderParser;
+import io.questdb.cutlass.http.HttpKeywords;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjectPool;
@@ -64,6 +65,62 @@ public class HttpHeaderParserTest {
             .withTimeout(10 * 60 * 1000, TimeUnit.MILLISECONDS)
             .withLookingForStuckThread(true)
             .build();
+
+    @Test
+    public void testBareCrRejectedFragmented() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            String[] badRequests = {
+                    "POST /write HTTP/1.1\r\nHost: localhost\r\nContent-\rLength: 5\r\n\r\n",
+                    "POST /write HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1\r0\r\n\r\n",
+                    "POST /write HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chu\rnked\r\n\r\n",
+                    "POST /write HTTP/1.1\r\nHost: localhost\r\n\r\r\n",
+                    "POST /write HTTP/1.1\r\nHost: localhost\r\r\n\r\n",
+                    "POST /write\r HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                    "POST /write HTTP/1.1\r\r\nHost: localhost\r\n\r\n"
+            };
+            try (HttpHeaderParser hp = new HttpHeaderParser(1024, pool)) {
+                for (String req : badRequests) {
+                    long p = TestUtils.toMemory(req);
+                    try {
+                        for (int split = 0; split <= req.length(); split++) {
+                            hp.clear();
+                            hp.parse(p, p + split, true, false);
+                            if (split < req.length()) {
+                                hp.parse(p + split, p + req.length(), true, false);
+                            }
+                            Assert.assertFalse("split=" + split + " req=" + req, hp.isIncomplete());
+                            Assert.assertTrue("split=" + split + " req=" + req, hp.hasMalformedHeader());
+                        }
+                    } finally {
+                        Unsafe.free(p, req.length(), MemoryTag.NATIVE_DEFAULT);
+                    }
+                }
+
+                String badResp = "HTTP/1.1 200\r OK\r\nContent-Length: 0\r\n\r\n";
+                long p = TestUtils.toMemory(badResp);
+                try {
+                    for (int split = 0; split <= badResp.length(); split++) {
+                        hp.clear();
+                        hp.parse(p, p + split, false, true);
+                        if (split < badResp.length()) {
+                            hp.parse(p + split, p + badResp.length(), false, true);
+                        }
+                        Assert.assertFalse(hp.isIncomplete());
+                        Assert.assertTrue("split=" + split, hp.hasMalformedHeader());
+                    }
+                } finally {
+                    Unsafe.free(p, badResp.length(), MemoryTag.NATIVE_DEFAULT);
+                }
+
+                // Bare CR inside Content-Length / Transfer-Encoding must not populate those headers.
+                hp.clear();
+                parse(hp, "POST /write HTTP/1.1\r\nContent-\rLength: 5\r\nTransfer-Encoding: chu\rnked\r\n\r\n", true, false);
+                Assert.assertTrue(hp.hasMalformedHeader());
+                Assert.assertFalse(hp.hasContentLength());
+                Assert.assertEquals(HttpKeywords.TRANSFER_ENCODING_NONE, hp.getTransferEncoding());
+            }
+        });
+    }
 
     @Test
     public void testBoundaryAugmenterCloseResetsLimit() throws Exception {
@@ -226,6 +283,49 @@ public class HttpHeaderParserTest {
                         usedBeforeOpen,
                         Unsafe.getMemUsedByTag(MemoryTag.NATIVE_HTTP_CONN)
                 );
+            }
+        });
+    }
+
+    @Test
+    public void testColonlessAndObsFoldLinesFragmented() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            String[] badLines = {
+                    " continuation\r\n",
+                    "\tcontinuation\r\n",
+                    " \r\n",
+                    "\t\r\n",
+                    "Transfer-Encoding chunked\r\n",
+                    "Content-Length 10\r\n"
+            };
+            try (HttpHeaderParser hp = new HttpHeaderParser(1024, pool)) {
+                for (String bad : badLines) {
+                    // Place Transfer-Encoding after the colonless line so parsing must consume the entire block.
+                    String req = "POST /write HTTP/1.1\r\n" +
+                            "Host: localhost\r\n" +
+                            bad +
+                            "Transfer-Encoding: chunked\r\n" +
+                            "X-After: ok\r\n" +
+                            "\r\n";
+                    long p = TestUtils.toMemory(req);
+                    try {
+                        for (int split = 0; split <= req.length(); split++) {
+                            hp.clear();
+                            long end = hp.parse(p, p + split, true, false);
+                            if (split < req.length()) {
+                                Assert.assertTrue("must not finish early at split=" + split + " for " + bad, hp.isIncomplete());
+                                end = hp.parse(p + split, p + req.length(), true, false);
+                            }
+                            Assert.assertFalse(bad, hp.isIncomplete());
+                            Assert.assertEquals("must consume entire header block for " + bad, p + req.length(), end);
+                            Assert.assertTrue(bad, hp.hasMalformedHeader());
+                            Assert.assertEquals(bad, HttpKeywords.TRANSFER_ENCODING_CHUNKED, hp.getTransferEncoding());
+                            TestUtils.assertEquals("ok", hp.getHeader(new Utf8String("X-After")));
+                        }
+                    } finally {
+                        Unsafe.free(p, req.length(), MemoryTag.NATIVE_DEFAULT);
+                    }
+                }
             }
         });
     }
@@ -542,9 +642,66 @@ public class HttpHeaderParserTest {
             long p = TestUtils.toMemory(v);
             try (HttpHeaderParser hp = new HttpHeaderParser(1024, pool)) {
                 hp.parse(p, p + v.length(), false, false);
+                Assert.assertTrue(hp.hasContentLength());
+                Assert.assertFalse(hp.isMalformedContentLength());
+                Assert.assertFalse(hp.hasDuplicateContentLength());
                 Assert.assertEquals(81136060058L, hp.getContentLength());
             } finally {
                 Unsafe.free(p, v.length(), MemoryTag.NATIVE_DEFAULT);
+            }
+        });
+    }
+
+    @Test
+    public void testContentLengthMalformedAndBoundaryValues() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            try (HttpHeaderParser hp = new HttpHeaderParser(1024, pool)) {
+                Object[][] validCases = {
+                        {"Content-Length:0\r\n\r\n", 0L},
+                        {"Content-Length: 0\r\n\r\n", 0L},
+                        {"Content-Length: 0000\r\n\r\n", 0L},
+                        {"Content-Length:10\r\n\r\n", 10L},
+                        {"Content-Length:\t  42 \t \r\n\r\n", 42L},
+                        {"Content-Length: 9223372036854775806\r\n\r\n", Long.MAX_VALUE - 1},
+                        {"Content-Length: 9223372036854775807\r\n\r\n", Long.MAX_VALUE}
+                };
+                for (Object[] c : validCases) {
+                    String hdr = (String) c[0];
+                    long expected = (Long) c[1];
+                    hp.clear();
+                    parse(hp, hdr, false, false);
+                    Assert.assertFalse(hdr, hp.isIncomplete());
+                    Assert.assertTrue(hdr, hp.hasContentLength());
+                    Assert.assertFalse(hdr, hp.isMalformedContentLength());
+                    Assert.assertFalse(hdr, hp.hasDuplicateContentLength());
+                    Assert.assertEquals(hdr, expected, hp.getContentLength());
+                }
+
+                String[] malformedCases = {
+                        "Content-Length:\r\n\r\n",
+                        "Content-Length:   \t \r\n\r\n",
+                        "Content-Length: -1\r\n\r\n",
+                        "Content-Length: -0\r\n\r\n",
+                        "Content-Length: +10\r\n\r\n",
+                        "Content-Length: 1_000\r\n\r\n",
+                        "Content-Length: 10, 10\r\n\r\n",
+                        "Content-Length: 10, 20\r\n\r\n",
+                        "Content-Length: 10 20\r\n\r\n",
+                        "Content-Length: 0x10\r\n\r\n",
+                        "Content-Length: 10a\r\n\r\n",
+                        "Content-Length: abc\r\n\r\n",
+                        "Content-Length: 9223372036854775808\r\n\r\n",
+                        "Content-Length: 99999999999999999999999\r\n\r\n",
+                        "Content-Length: \u0661\u0660\r\n\r\n"
+                };
+                for (String hdr : malformedCases) {
+                    hp.clear();
+                    parse(hp, hdr, false, false);
+                    Assert.assertFalse(hdr, hp.isIncomplete());
+                    Assert.assertTrue(hdr, hp.hasContentLength());
+                    Assert.assertTrue(hdr, hp.isMalformedContentLength());
+                    Assert.assertEquals(hdr, -1L, hp.getContentLength());
+                }
             }
         });
     }
@@ -1051,6 +1208,148 @@ public class HttpHeaderParserTest {
     }
 
     @Test
+    public void testDuplicateContentLengthAndTransferEncoding() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            try (HttpHeaderParser hp = new HttpHeaderParser(1024, pool)) {
+                parse(
+                        hp,
+                        "POST /write HTTP/1.1\r\n" +
+                                "Host: localhost\r\n" +
+                                "Content-Length: 10\r\n" +
+                                "Content-Length: 10\r\n" +
+                                "\r\n",
+                        true,
+                        false
+                );
+                Assert.assertTrue(hp.hasContentLength());
+                Assert.assertTrue(hp.hasDuplicateContentLength());
+                Assert.assertEquals(-1L, hp.getContentLength());
+
+                hp.clear();
+                parse(
+                        hp,
+                        "POST /write HTTP/1.1\r\n" +
+                                "Host: localhost\r\n" +
+                                "Content-Length: 5\r\n" +
+                                "content-length: 10\r\n" +
+                                "\r\n",
+                        true,
+                        false
+                );
+                Assert.assertTrue(hp.hasContentLength());
+                Assert.assertTrue(hp.hasDuplicateContentLength());
+                Assert.assertEquals(-1L, hp.getContentLength());
+
+                hp.clear();
+                parse(
+                        hp,
+                        "POST /write HTTP/1.1\r\n" +
+                                "Host: localhost\r\n" +
+                                "Transfer-Encoding: chunked\r\n" +
+                                "TRANSFER-ENCODING: chunked\r\n" +
+                                "\r\n",
+                        true,
+                        false
+                );
+                Assert.assertTrue(hp.hasDuplicateTransferEncoding());
+                Assert.assertEquals(HttpKeywords.TRANSFER_ENCODING_MALFORMED, hp.getTransferEncoding());
+
+                hp.clear();
+                parse(
+                        hp,
+                        "POST /write HTTP/1.1\r\n" +
+                                "Host: localhost\r\n" +
+                                "Transfer-Encoding: gzip\r\n" +
+                                "Transfer-Encoding: chunked\r\n" +
+                                "\r\n",
+                        true,
+                        false
+                );
+                Assert.assertTrue(hp.hasDuplicateTransferEncoding());
+                Assert.assertEquals(HttpKeywords.TRANSFER_ENCODING_MALFORMED, hp.getTransferEncoding());
+
+                hp.clear();
+                parse(hp, "GET /exec HTTP/1.1\r\nHost: localhost\r\n\r\n", true, false);
+                Assert.assertFalse(hp.hasContentLength());
+                Assert.assertFalse(hp.hasDuplicateContentLength());
+                Assert.assertFalse(hp.hasDuplicateTransferEncoding());
+                Assert.assertFalse(hp.hasMalformedHeader());
+                Assert.assertFalse(hp.isMalformedContentLength());
+                Assert.assertEquals(HttpKeywords.TRANSFER_ENCODING_NONE, hp.getTransferEncoding());
+                Assert.assertEquals(-1L, hp.getContentLength());
+            }
+        });
+    }
+
+    @Test
+    public void testEmptyContentTypeAndContentDisposition() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            try (HttpHeaderParser hp = new HttpHeaderParser(1024, pool)) {
+                parse(hp, "Content-Type:\r\nContent-Disposition:\r\n\r\n", false, false);
+                Assert.assertFalse(hp.isIncomplete());
+                Assert.assertEquals(0, hp.getContentType().size());
+                Assert.assertEquals(0, hp.getContentDisposition().size());
+
+                hp.clear();
+                parse(hp, "Content-Type: text/html; charset=\r\n\r\n", false, false);
+                Assert.assertFalse(hp.isIncomplete());
+                TestUtils.assertEquals("text/html", hp.getContentType());
+                Assert.assertEquals(0, hp.getCharset().size());
+
+                hp.clear();
+                try {
+                    parse(hp, "Content-Type: text/html; foo  \r\n\r\n", false, false);
+                    Assert.fail("expected HttpException");
+                } catch (HttpException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "Malformed Content-Type header");
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testHeaderOwsTrimmingAndEmptyValuesFragmented() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            String req = "POST /write HTTP/1.1\r\n" +
+                    "Host:localhost:9000\r\n" +
+                    "Content-Length:10\r\n" +
+                    "Transfer-Encoding:  \t CHUNKED \t \r\n" +
+                    "X-No-Space:value\r\n" +
+                    "X-Multi-Ows: \t  hello world  \t \r\n" +
+                    "X-Empty:\r\n" +
+                    "X-Only-Spaces:    \r\n" +
+                    "X-Only-Tabs:\t\t\r\n" +
+                    "X-Colon-In-Val:a:b:c\r\n" +
+                    "Content-Type:\ttext/html\t;\tcharset\t=\tutf-8\t\r\n" +
+                    "Content-Disposition: form-data \r\n" +
+                    "Set-Cookie:a=b; Path=/\r\n" +
+                    "Set-Cookie:\r\n" +
+                    "\r\n";
+            long p = TestUtils.toMemory(req);
+            try (HttpHeaderParser hp = new HttpHeaderParser(4 * 1024, pool)) {
+                for (int split = 0; split <= req.length(); split++) {
+                    hp.clear();
+                    hp.parse(p, p + split, true, false);
+                    if (split < req.length()) {
+                        Assert.assertTrue("split=" + split, hp.isIncomplete());
+                        hp.parse(p + split, p + req.length(), true, false);
+                    }
+                    assertOwsTrimmedHeaders(hp);
+                }
+
+                hp.clear();
+                for (int i = 0; i < req.length(); i++) {
+                    Assert.assertTrue("byte=" + i, hp.isIncomplete());
+                    hp.parse(p + i, p + i + 1, true, false);
+                }
+                assertOwsTrimmedHeaders(hp);
+            } finally {
+                Unsafe.free(p, req.length(), MemoryTag.NATIVE_DEFAULT);
+            }
+        });
+    }
+
+    @Test
     public void testHeaderTooLarge() {
         String v = "GET /ok?x=a&y=b+c&z=123 HTTP/1.1\r\n" +
                 "Content-Type: multipart/form-data; boundary=----WebKitFormBoundaryQ3pdBTBXxEFUWDML\r\n" +
@@ -1064,6 +1363,50 @@ public class HttpHeaderParserTest {
         } finally {
             Unsafe.free(p, v.length(), MemoryTag.NATIVE_DEFAULT);
         }
+    }
+
+    @Test
+    public void testInvalidHeaderNamesFragmented() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            String[] badHeaders = {
+                    "Content-Length : 10\r\n",
+                    "Content-Length\t: 10\r\n",
+                    " Content-Length: 10\r\n",
+                    "\tContent-Length: 10\r\n",
+                    "Transfer Encoding: chunked\r\n",
+                    ": empty-name\r\n",
+                    "Bad/Name: 1\r\n",
+                    "Bad\u0000Name: 1\r\n",
+                    "Bad\u00e9Name: 1\r\n"
+            };
+            try (HttpHeaderParser hp = new HttpHeaderParser(1024, pool)) {
+                for (String bad : badHeaders) {
+                    String req = "POST /write HTTP/1.1\r\n" +
+                            "Host: localhost\r\n" +
+                            bad +
+                            "X-After: ok\r\n" +
+                            "\r\n";
+                    long p = TestUtils.toMemory(req);
+                    try {
+                        for (int split = 0; split <= req.length(); split++) {
+                            hp.clear();
+                            hp.parse(p, p + split, true, false);
+                            if (split < req.length()) {
+                                hp.parse(p + split, p + req.length(), true, false);
+                            }
+                            Assert.assertFalse(bad, hp.isIncomplete());
+                            Assert.assertTrue(bad, hp.hasMalformedHeader());
+                            Assert.assertFalse(bad, hp.hasContentLength());
+                            Assert.assertEquals(bad, HttpKeywords.TRANSFER_ENCODING_NONE, hp.getTransferEncoding());
+                            TestUtils.assertEquals("localhost", hp.getHeader(new Utf8String("Host")));
+                            TestUtils.assertEquals("ok", hp.getHeader(new Utf8String("X-After")));
+                        }
+                    } finally {
+                        Unsafe.free(p, req.length(), MemoryTag.NATIVE_DEFAULT);
+                    }
+                }
+            }
+        });
     }
 
     @Test
@@ -1384,6 +1727,30 @@ public class HttpHeaderParserTest {
         } finally {
             Unsafe.free(p, v.length(), MemoryTag.NATIVE_DEFAULT);
         }
+    }
+
+    private static void assertOwsTrimmedHeaders(HttpHeaderParser hp) {
+        Assert.assertFalse(hp.isIncomplete());
+        Assert.assertFalse(hp.hasMalformedHeader());
+        TestUtils.assertEquals("localhost:9000", hp.getHeader(new Utf8String("Host")));
+        Assert.assertEquals(10L, hp.getContentLength());
+        Assert.assertEquals(HttpKeywords.TRANSFER_ENCODING_CHUNKED, hp.getTransferEncoding());
+        TestUtils.assertEquals("CHUNKED", hp.getHeader(new Utf8String("Transfer-Encoding")));
+        TestUtils.assertEquals("value", hp.getHeader(new Utf8String("X-No-Space")));
+        TestUtils.assertEquals("hello world", hp.getHeader(new Utf8String("X-Multi-Ows")));
+        Assert.assertEquals(0, hp.getHeader(new Utf8String("X-Empty")).size());
+        Assert.assertEquals(hp.getHeader(new Utf8String("X-Empty")).lo(), hp.getHeader(new Utf8String("X-Empty")).hi());
+        Assert.assertEquals(0, hp.getHeader(new Utf8String("X-Only-Spaces")).size());
+        Assert.assertEquals(0, hp.getHeader(new Utf8String("X-Only-Tabs")).size());
+        TestUtils.assertEquals("a:b:c", hp.getHeader(new Utf8String("X-Colon-In-Val")));
+        TestUtils.assertEquals("text/html", hp.getContentType());
+        TestUtils.assertEquals("utf-8", hp.getCharset());
+        TestUtils.assertEquals("form-data", hp.getContentDisposition());
+        HttpCookie cookie = hp.getCookie(new Utf8String("a"));
+        Assert.assertNotNull(cookie);
+        TestUtils.assertEquals("b", cookie.value);
+        TestUtils.assertEquals("/", cookie.path);
+        Assert.assertEquals(1, hp.getIgnoredCookieCount());
     }
 
     private static void assertPreferredCookie(String v, long expiresTimestamp) {

@@ -58,11 +58,35 @@ public interface HttpRequestHeader {
 
     long getStatementTimeout();
 
+    default int getTransferEncoding() {
+        return HttpKeywords.parseTransferEncoding(getHeader(HttpConstants.HEADER_TRANSFER_ENCODING));
+    }
+
     DirectUtf8String getUrl();
 
     DirectUtf8Sequence getUrlParam(Utf8Sequence name);
 
+    default boolean hasContentLength() {
+        return getHeader(HttpConstants.HEADER_CONTENT_LENGTH) != null;
+    }
+
+    default boolean hasDuplicateContentLength() {
+        return false;
+    }
+
+    default boolean hasDuplicateTransferEncoding() {
+        return false;
+    }
+
+    default boolean hasMalformedHeader() {
+        return false;
+    }
+
     boolean isGetRequest();
+
+    default boolean isMalformedContentLength() {
+        return false;
+    }
 
     boolean isPostRequest();
 

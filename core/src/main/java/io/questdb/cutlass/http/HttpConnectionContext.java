@@ -637,6 +637,7 @@ public class HttpConnectionContext extends IOContext<HttpConnectionContext> impl
         this.chunkedContentParser.clear();
         this.recvPos = recvBuffer;
         this.rejectProcessor.clear();
+        this.requestValidator.clear();
     }
 
     public void resumeResponseSend() throws PeerIsSlowToReadException, PeerDisconnectedException {
@@ -1397,6 +1398,29 @@ public class HttpConnectionContext extends IOContext<HttpConnectionContext> impl
             }
 
             requestValidator.validateRequestHeader(rejectProcessor);
+            if (requestValidator.isConnectionCloseRequired()) {
+                isConnectionCloseRequested = true;
+                responseSink.setConnectionCloseRequested(true);
+                if (!socket.supportsTls()) {
+                    // Drain bytes the client already sent, so the close after the 400/501 is less
+                    // likely to send a TCP RST; bytes this one read leaves unread can still cause one.
+                    socket.recv(recvBuffer, recvBufferSize);
+                }
+                try {
+                    rejectProcessor.onHeadersReady(this);
+                    rejectProcessor.onRequestComplete(this);
+                    resumeHandlerId = NO_RESUME_PROCESSOR;
+                    reset();
+                } catch (PeerDisconnectedException e) {
+                    return disconnectHttp(rejectProcessor, DISCONNECT_REASON_PEER_DISCONNECT_AT_RECV);
+                } catch (PeerIsSlowToReadException e) {
+                    LOG.debug().$("peer is slow reader [framing reject]").$();
+                    rejectProcessor.parkRequest(this, false);
+                    resumeHandlerId = HttpRequestProcessorSelector.REJECT_PROCESSOR_ID;
+                    throw registerDispatcherWrite();
+                }
+                return true;
+            }
             HttpRequestProcessor processor = rejectProcessor.isRequestBeingRejected() ? rejectProcessor : getHttpRequestProcessor(selector);
 
             DirectUtf8Sequence acceptEncoding = headerParser.getHeader(HEADER_CONTENT_ACCEPT_ENCODING);
@@ -1482,7 +1506,7 @@ public class HttpConnectionContext extends IOContext<HttpConnectionContext> impl
                 }
 
                 final long contentLength = headerParser.getContentLength();
-                final boolean chunked = HttpKeywords.isChunked(headerParser.getHeader(HEADER_TRANSFER_ENCODING));
+                final boolean chunked = requestValidator.isChunked();
                 final boolean multipartRequest = HttpKeywords.isContentTypeMultipartFormData(headerParser.getContentType())
                         || HttpKeywords.isContentTypeMultipartMixed(headerParser.getContentType());
 
