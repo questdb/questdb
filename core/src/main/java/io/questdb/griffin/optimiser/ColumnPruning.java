@@ -25,7 +25,6 @@
 package io.questdb.griffin.optimiser;
 
 import io.questdb.griffin.SqlException;
-import io.questdb.griffin.SqlExecutionRequirements;
 import io.questdb.griffin.plan.logical.AggregatePlan;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ColumnExpression;
@@ -79,7 +78,6 @@ import org.jetbrains.annotations.Nullable;
  * each sort and hash build leaves out the columns that only their input itself reads.
  */
 final class ColumnPruning implements OptimiserPass {
-    private static final PlanVisitor NO_SHARED_PRODUCER = plan -> plan.isSharedProducer() ? TreeWalk.STOP : TreeWalk.CONTINUE;
     private final AggregateInputOrder aggregateInputOrder;
     private final IntHashSet aggregateReadIds = new IntHashSet();
     private final ObjList<LogicalPlan> alignedPath;
@@ -108,6 +106,7 @@ final class ColumnPruning implements OptimiserPass {
     private LogicalPlan joinInputPlan;
     private LogicalPlan prunedRoot;
     private OutputSchema walkedOutput;
+    private final PlanVisitor safeLiftedScalar;
     private final PlanVisitor sharedReadSearch = plan -> {
         if (plan instanceof SharedReadPlan read) {
             sharedReads.add(read);
@@ -161,6 +160,7 @@ final class ColumnPruning implements OptimiserPass {
         this.pruneAncestors = pruneAncestors;
         this.alignedPath = alignedPath;
         this.tmpSchema = tmpSchema;
+        this.safeLiftedScalar = plan -> OptimiserPlanChecks.checkSafeLiftedScalarNode(plan, context.getFunctionSources());
     }
 
     /**
@@ -463,9 +463,7 @@ final class ColumnPruning implements OptimiserPass {
             return false;
         }
         if (isLiftedScalar) {
-            return !isStepReferencedBySourceRead(step)
-                    && step.getInput().walkTopDown(NO_SHARED_PRODUCER)
-                    && !SqlExecutionRequirements.isObservedIncludingSubqueries(step.getInput());
+            return !isStepReferencedBySourceRead(step) && step.getInput().walkTopDown(safeLiftedScalar);
         }
         return !isStepReferencedBySourceRead(step) && OptimiserPlanChecks.isSafeDroppableSubtree(step.getInput());
     }

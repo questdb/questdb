@@ -64,6 +64,7 @@ import io.questdb.griffin.plan.logical.ColumnExpression;
 import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.griffin.plan.logical.DistinctPlan;
 import io.questdb.griffin.plan.logical.FillPlan;
+import io.questdb.griffin.plan.logical.FilterPlan;
 import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.FunctionSourcePlan;
 import io.questdb.griffin.plan.logical.GroupingPlan;
@@ -1221,7 +1222,7 @@ public final class SqlBinder implements Mutable {
         }
         final boolean isSkipUncorrelatedLift = executionContext.isMatViewCompile()
                 || executionContext.isLiveViewCompile()
-                || (ctx.scope().hasOuterScopes() && isKeylessAggregate(input));
+                || (ctx.scope().hasEnclosingScopes() && isKeylessAggregate(input));
         final OutputSchema inputOutput = input.getOutput();
         final OutputSchema correlationScope = inputOutput.hasColumnQualifiers()
                 ? inputOutput
@@ -1364,7 +1365,7 @@ public final class SqlBinder implements Mutable {
         }
         final boolean isSkipUncorrelatedLift = executionContext.isMatViewCompile()
                 || executionContext.isLiveViewCompile()
-                || (ctx.scope().hasOuterScopes() && isKeylessAggregate(input));
+                || (ctx.scope().hasEnclosingScopes() && isKeylessAggregate(input));
         final int base = selectScalarNodes.size();
         try {
             if (selectExpressions != null) {
@@ -1455,11 +1456,11 @@ public final class SqlBinder implements Mutable {
 
     private static boolean isKeylessAggregate(LogicalPlan plan) {
         LogicalPlan cur = plan;
-        while (cur instanceof SortPlan || cur instanceof FillPlan) {
+        while (cur instanceof FilterPlan || cur instanceof ProjectPlan || cur instanceof SortPlan || cur instanceof FillPlan) {
             cur = cur.inputAt(0);
         }
         return cur instanceof AggregatePlan aggregate
-                && !aggregate.hasExplicitGrouping()
+                && aggregate.isSingleGroup()
                 && aggregate.getBucketKeyIndex() < 0;
     }
 

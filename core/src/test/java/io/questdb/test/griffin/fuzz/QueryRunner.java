@@ -1721,10 +1721,6 @@ public class QueryRunner {
      * table, which has no page frames; any other factory below the aggregate, such as a WINDOW JOIN
      * with rows of its own, fails the match.
      */
-    static int factoryAggregateRowsOverEmptyTable(RecordCursorFactory factory, CharSequence plan) {
-        return factoryAggregateRowsOverEmptyTable(factory);
-    }
-
     static int factoryAggregateRowsOverEmptyTable(RecordCursorFactory factory) {
         int aggregateRows = -1;
         boolean isEmptyInputRequired = false;
@@ -1757,7 +1753,7 @@ public class QueryRunner {
         ExplainNode node = root;
         while (node != null) {
             final String op = node.getOperation();
-            if ("Empty Scan".equals(op)) {
+            if ("Empty Scan".equals(op) || "Empty table".equals(op)) {
                 return aggregateRows;
             }
             if ("Group By".equals(op) || "Stream Group By".equals(op) || "Partial Group By".equals(op)) {
@@ -2999,7 +2995,7 @@ public class QueryRunner {
             final boolean hasEmptyTable = Chars.indexOf(plan, 0, plan.length(), "Empty table") >= 0
                     || Chars.indexOf(plan, 0, plan.length(), "Empty Scan") >= 0;
             return Outcome.ok(rowsRead, hasEmptyTable,
-                    factoryAggregateRowsOverEmptyTable(factory, plan), planUsesIndex(plan), usesParquet, isFusedHashJoinPlan(plan),
+                    factoryAggregateRowsOverEmptyTable(factory), planUsesIndex(plan), usesParquet, isFusedHashJoinPlan(plan),
                     hasFusedEmptyInnerBuild,
                     Chars.indexOf(plan, 0, plan.length(), "Stream Group By") >= 0,
                     Chars.indexOf(plan, 0, plan.length(), "Hash Full Outer Join") >= 0,

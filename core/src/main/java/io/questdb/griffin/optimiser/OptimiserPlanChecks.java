@@ -26,14 +26,18 @@ package io.questdb.griffin.optimiser;
 
 import io.questdb.cairo.ColumnType;
 import io.questdb.griffin.SqlExecutionRequirements;
+import io.questdb.griffin.TableFunctionSources;
 import io.questdb.griffin.batch.agg.BatchAggregateCompiler;
+import io.questdb.griffin.engine.functions.rnd.LongSequenceFunctionFactory;
 import io.questdb.griffin.plan.logical.AggregatePlan;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ColumnExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.griffin.plan.logical.DistinctPlan;
 import io.questdb.griffin.plan.logical.Fallibility;
 import io.questdb.griffin.plan.logical.FilterPlan;
 import io.questdb.griffin.plan.logical.FunctionExpression;
+import io.questdb.griffin.plan.logical.FunctionSourcePlan;
 import io.questdb.griffin.plan.logical.JoinInput;
 import io.questdb.griffin.plan.logical.JoinKey;
 import io.questdb.griffin.plan.logical.JoinPlan;
@@ -47,6 +51,7 @@ import io.questdb.griffin.plan.logical.ReadPlan;
 import io.questdb.griffin.plan.logical.ScanPlan;
 import io.questdb.griffin.plan.logical.SortPlan;
 import io.questdb.griffin.plan.logical.TreeWalk;
+import io.questdb.griffin.plan.logical.TypeExpression;
 import io.questdb.std.IntHashSet;
 import io.questdb.std.ObjList;
 import org.jetbrains.annotations.Nullable;
@@ -56,8 +61,8 @@ import org.jetbrains.annotations.Nullable;
  * {@link WidePayloadJoinDeferral}, and {@link AggregateInputOrder}.
  */
 final class OptimiserPlanChecks {
-    private static final PlanVisitor SAFE_COUNT_LIMIT_SUBTREE = plan -> checkSafeSubtreeNode(plan, true);
-    private static final PlanVisitor SAFE_DROPPABLE_SUBTREE = plan -> checkSafeSubtreeNode(plan, false);
+    private static final PlanVisitor SAFE_COUNT_LIMIT_SUBTREE = plan -> checkSafeSubtreeNode(plan, true, null);
+    private static final PlanVisitor SAFE_DROPPABLE_SUBTREE = plan -> checkSafeSubtreeNode(plan, false, null);
 
     private OptimiserPlanChecks() {
     }
@@ -182,7 +187,16 @@ final class OptimiserPlanChecks {
                 || LogicalPlans.hasSubquery(expr));
     }
 
-    private static TreeWalk checkSafeSubtreeNode(LogicalPlan node, boolean isCountLimitMode) {
+    /**
+     * Checks one node of an unread lifted uncorrelated scalar subquery subtree: enforces the full
+     * {@link #isSafeDroppableSubtree} checks and additionally permits deterministic, unobserved,
+     * infallible, constant-argument {@link FunctionSourcePlan} leaves.
+     */
+    static TreeWalk checkSafeLiftedScalarNode(LogicalPlan node, TableFunctionSources functionSources) {
+        return checkSafeSubtreeNode(node, false, functionSources);
+    }
+
+    private static TreeWalk checkSafeSubtreeNode(LogicalPlan node, boolean isCountLimitMode, @Nullable TableFunctionSources functionSources) {
         if (node.isMaterialized() || node.isSharedProducer() || node instanceof ReadPlan) {
             return TreeWalk.STOP;
         }
@@ -203,7 +217,8 @@ final class OptimiserPlanChecks {
                 }
                 yield TreeWalk.CONTINUE;
             }
-            case SortPlan sort -> (isCountLimitMode && (sort.hasNullPlacement() || sort.isMarkoutHorizon()))
+            case SortPlan sort -> (!sort.hasEncodableKeys()
+                    || isCountLimitMode && (sort.hasNullPlacement() || sort.isMarkoutHorizon()))
                     ? TreeWalk.STOP : TreeWalk.CONTINUE;
             case DistinctPlan _ -> TreeWalk.CONTINUE;
             case LimitPlan limit -> (isCountLimitMode
@@ -251,9 +266,35 @@ final class OptimiserPlanChecks {
                 }
                 yield TreeWalk.CONTINUE;
             }
-            // Conservatively reject FunctionSourcePlan, WindowPlan, SampleByPlan, FillPlan, LatestByPlan,
-            // HorizonJoinPlan, WindowJoinPlan, SetOperationPlan, GuardedReadPlan, and any future operator.
+            case FunctionSourcePlan source when functionSources != null ->
+                    isSafeDroppableFunctionSource(source, functionSources) ? TreeWalk.CONTINUE : TreeWalk.STOP;
+            // Conservatively reject FunctionSourcePlan (for non-lifted drops), WindowPlan, SampleByPlan, FillPlan,
+            // LatestByPlan, HorizonJoinPlan, WindowJoinPlan, SetOperationPlan, GuardedReadPlan, and any future operator.
             default -> TreeWalk.STOP;
         };
+    }
+
+    private static boolean isSafeDroppableFunctionSource(FunctionSourcePlan source, TableFunctionSources functionSources) {
+        if (source.getNonDeterministicFact() != null || source.getAdministrativeFact() != null) {
+            return false;
+        }
+        final FunctionExpression call = functionSources.getCall(source);
+        if (call == null
+                || call.isVolatile()
+                || call.getOverload().getFactory().isNonDeterministic()
+                || call.getOverload().getFactory().getExecutionRequirements() != SqlExecutionRequirements.NONE
+                || SqlExecutionRequirements.isObservedCall(call)
+                || call.getOverload().getFactory().isFallible(call.getArguments())
+                || !Fallibility.areArgumentsInfallible(call)
+                || (call.getOverload().getFactory() instanceof LongSequenceFunctionFactory && call.getArgumentCount() > 1)) {
+            return false;
+        }
+        for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
+            final BoundExpression arg = call.argumentAt(i);
+            if ((!(arg instanceof ConstantExpression) && !(arg instanceof TypeExpression)) || isUnsafeExpr(arg)) {
+                return false;
+            }
+        }
+        return true;
     }
 }

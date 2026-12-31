@@ -33622,6 +33622,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                 "missing expression",
                 modelOf("tab").col("a", ColumnType.INT)
         );
+        assertSyntaxError("WITH a AS /* comment */", 10, "'(' expected");
     }
 
     @Test

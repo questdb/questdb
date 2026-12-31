@@ -217,6 +217,13 @@ final class BindScope implements Mutable {
     }
 
     /**
+     * Whether the depth has any enclosing LATERAL or correlation scopes.
+     */
+    boolean hasEnclosingScopes() {
+        return outer != null && outer.scopes.size() > 0;
+    }
+
+    /**
      * Whether the depth binds a LATERAL body, whose names may read the columns of an enclosing scope. A scope that a
      * sub-query of WHERE may only correlate with does not count: it binds as a sub-query reading no outer column does
      * until a name reads one, see {@link OuterScope#correlationScopeCount}.

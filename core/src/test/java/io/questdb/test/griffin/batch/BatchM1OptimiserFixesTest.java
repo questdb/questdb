@@ -1298,6 +1298,129 @@ public class BatchM1OptimiserFixesTest extends AbstractCairoTest {
                 } finally {
                     unregisterFunc("m1_win_admin");
                 }
+
+                // M1-M4 (d): empty window frame with non-lifted scalar subquery must still execute the subquery.
+                execute("CREATE TABLE two_rows (v INT)");
+                execute("INSERT INTO two_rows VALUES (1), (2)");
+                final String multiRowEmptyFrame = """
+                        SELECT id, sum((x = (SELECT v FROM two_rows))::INT) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 2 PRECEDING) s
+                        FROM t ORDER BY id""";
+                for (QueryEngine qe : new QueryEngine[]{QueryEngine.BATCH, QueryEngine.LEGACY}) {
+                    assertQuery(multiRowEmptyFrame)
+                            .withQueryEngine(qe)
+                            .noLeakCheck()
+                            .failsWith("scalar sub-query returned more than one row");
+                }
+                final String oneRowEmptyFrame = """
+                        SELECT id, sum((x = (SELECT v FROM secret))::INT) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 2 PRECEDING) s
+                        FROM t ORDER BY id""";
+                final String expectedNulls = """
+                        id\ts
+                        1\tnull
+                        2\tnull
+                        3\tnull
+                        """;
+                assertBatch(oneRowEmptyFrame, expectedNulls);
+                assertQuery(oneRowEmptyFrame).withQueryEngine(QueryEngine.LEGACY).noLeakCheck().expectSize().returns(expectedNulls);
+            });
+        } finally {
+            ParanoiaState.PLAN_PARANOIA_MODE = prevParanoia;
+        }
+    }
+
+    @Test
+    public void testUnusedLiftedScalarSubquerySafetyChecks() throws Exception {
+        final boolean prevParanoia = ParanoiaState.PLAN_PARANOIA_MODE;
+        ParanoiaState.PLAN_PARANOIA_MODE = true;
+        try {
+            assertMemoryLeak(() -> {
+                execute("CREATE TABLE t (id INT)");
+                execute("INSERT INTO t VALUES (1), (2)");
+                execute("CREATE TABLE u (id INT, v INT)");
+                execute("INSERT INTO u VALUES (1, 10), (2, 20)");
+                execute("CREATE TABLE z (d DECIMAL(4, 2))");
+                execute("INSERT INTO z VALUES (0.00m)");
+
+                // 1. AS MATERIALIZED CTE inside an unread lifted scalar subquery must NOT be dropped.
+                final String materializedSql = """
+                        WITH m AS MATERIALIZED (SELECT count() c FROM u)
+                        SELECT a FROM (SELECT id a, id = (SELECT c FROM m) b FROM t) ORDER BY a""";
+                assertQuery(materializedSql)
+                        .withQueryEngine(QueryEngine.BATCH)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .withBatchPlanContaining("Cross Join", "Table Scan", " u ")
+                        .returns("a\n1\n2\n");
+                assertQuery(materializedSql)
+                        .withQueryEngine(QueryEngine.LEGACY)
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("a\n1\n2\n");
+
+                // 2. Shared CTE read inside an unread lifted scalar subquery must NOT corrupt or drop SharedReadPlan.
+                final String sharedSql = """
+                        WITH s AS (SELECT max(v) m FROM u)
+                        SELECT a, d FROM (SELECT id a, id = (SELECT m FROM s) b, id < (SELECT m FROM s) d FROM t) ORDER BY a""";
+                assertQuery(sharedSql)
+                        .withQueryEngine(QueryEngine.BATCH)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .returns("a\td\n1\ttrue\n2\ttrue\n");
+                assertQuery(sharedSql)
+                        .withQueryEngine(QueryEngine.LEGACY)
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("a\td\n1\ttrue\n2\ttrue\n");
+
+                // 3. Fallible expression (decimal division by zero) inside unread lifted scalar must NOT be dropped.
+                final String fallibleSql = "SELECT a FROM (SELECT id a, id = (SELECT count() FROM z WHERE 1m / d > 0m) b FROM t)";
+                assertQuery(fallibleSql)
+                        .withQueryEngine(QueryEngine.BATCH)
+                        .noLeakCheck()
+                        .failsWith("Division by zero");
+
+                // 3b. Seeded long_sequence (non-deterministic/re-seeding) inside unread lifted scalar must NOT be dropped,
+                // while plain 1-arg long_sequence(2) IS safely dropped.
+                final String seededSeqSql = "SELECT a FROM (SELECT id a, id = (SELECT count() FROM long_sequence(2, 1, 2)) b FROM t) ORDER BY a";
+                assertQuery(seededSeqSql)
+                        .withQueryEngine(QueryEngine.BATCH)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .withBatchPlanContaining("Cross Join", "long_sequence")
+                        .returns("a\n1\n2\n");
+                final String plainSeqSql = "SELECT a FROM (SELECT id a, id = (SELECT count() FROM long_sequence(2)) b FROM t) ORDER BY a";
+                assertQuery(plainSeqSql)
+                        .withQueryEngine(QueryEngine.BATCH)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .withBatchPlanNotContaining("Cross Join", "long_sequence")
+                        .returns("a\n1\n2\n");
+
+                // 4. Unencodable ORDER BY NULL inside unread lifted scalar must NOT be dropped.
+                final String orderByNullScalarSql = "SELECT a FROM (SELECT id a, (SELECT NULL n FROM u ORDER BY n LIMIT 1) IS NULL b FROM t)";
+                assertQuery(orderByNullScalarSql)
+                        .withQueryEngine(QueryEngine.BATCH)
+                        .noLeakCheck()
+                        .fails(0, "column type is not supported for order by: NULL");
+
+                // 5. Nested multi-row scalar subquery inside unread lifted scalar must NOT be dropped.
+                final String nestedMultiRowSql = "SELECT a FROM (SELECT id a, id = (SELECT count() FROM z WHERE 1 < (SELECT v FROM u)) b FROM t)";
+                assertQuery(nestedMultiRowSql)
+                        .withQueryEngine(QueryEngine.BATCH)
+                        .noLeakCheck()
+                        .failsWith("scalar sub-query returned more than one row");
+
+                // 6. Unused unique LEFT JOIN containing ORDER BY NULL must NOT be dropped.
+                final String unusedUniqueLeftJoinSql = "SELECT t.id FROM t LEFT JOIN (SELECT DISTINCT id, NULL n FROM u ORDER BY n) s ON t.id = s.id";
+                for (QueryEngine qe : new QueryEngine[]{QueryEngine.BATCH, QueryEngine.LEGACY}) {
+                    assertQuery(unusedUniqueLeftJoinSql)
+                            .withQueryEngine(qe)
+                            .noLeakCheck()
+                            .fails(0, "column type is not supported for order by: NULL");
+                }
             });
         } finally {
             ParanoiaState.PLAN_PARANOIA_MODE = prevParanoia;

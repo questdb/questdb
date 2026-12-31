@@ -116,9 +116,9 @@ public final class BatchWindowCompiler {
 
     /**
      * Returns the constant result of {@code call} when every row evaluates to the same value without reading any
-     * argument or partition rows (empty frames, {@code nth_value(x, n)} with constant {@code n} exceeding a bounded
-     * ROWS frame's capacity, and unordered ranking functions without observed side effects or subqueries), or
-     * {@code null} when a window kernel must execute.
+     * argument or partition rows: empty frames without subqueries, {@code nth_value(x, n)} with constant {@code n}
+     * exceeding a bounded ROWS frame's capacity, and unordered ranking functions without observed side effects or
+     * subqueries; or {@code null} when a window kernel must execute.
      */
     public static @Nullable ConstantExpression constantResult(FunctionExpression call, WindowSpec spec, int timestampType) {
         final int kind = constantKind(call, spec, timestampType);
@@ -149,14 +149,14 @@ public final class BatchWindowCompiler {
 
     private static int constantKind(FunctionExpression call, WindowSpec spec, int timestampType) {
         final WindowLowering.Family family = call.getOverload().getWindowLowering();
-        if (family == null) {
+        if (family == null || hasSubquery(call, spec)) {
             return CONST_NONE;
         }
         final WindowFrame frame = WindowFrame.of(call, spec, timestampType);
         if (frame.isEmpty()) {
             return family == WindowLowering.Family.COUNT ? CONST_LONG_0 : CONST_NULL;
         }
-        if (isObservedOrSubquery(call, spec)) {
+        if (isObserved(call, spec)) {
             return CONST_NONE;
         }
         return switch (family) {
@@ -176,22 +176,34 @@ public final class BatchWindowCompiler {
         };
     }
 
-    private static boolean hasObservedOrSubquery(BoundExpression expr) {
-        return SqlExecutionRequirements.isObservedIncludingSubqueries(expr)
-                || !expr.walk(HAS_CURSOR_EXPRESSION);
+    private static boolean hasSubquery(BoundExpression expr) {
+        return !expr.walk(HAS_CURSOR_EXPRESSION);
     }
 
-    private static boolean isObservedOrSubquery(FunctionExpression call, WindowSpec spec) {
-        if (hasObservedOrSubquery(call)) {
+    private static boolean hasSubquery(FunctionExpression call, WindowSpec spec) {
+        if (hasSubquery(call)) {
             return true;
         }
         final ObjList<BoundExpression> partitionBy = spec.getPartitionBy();
         for (int i = 0, n = partitionBy.size(); i < n; i++) {
-            if (hasObservedOrSubquery(partitionBy.getQuick(i))) {
+            if (hasSubquery(partitionBy.getQuick(i))) {
                 return true;
             }
         }
-        return spec.getAnchor() != null && hasObservedOrSubquery(spec.getAnchor());
+        return spec.getAnchor() != null && hasSubquery(spec.getAnchor());
+    }
+
+    private static boolean isObserved(FunctionExpression call, WindowSpec spec) {
+        if (SqlExecutionRequirements.isObservedIncludingSubqueries(call)) {
+            return true;
+        }
+        final ObjList<BoundExpression> partitionBy = spec.getPartitionBy();
+        for (int i = 0, n = partitionBy.size(); i < n; i++) {
+            if (SqlExecutionRequirements.isObservedIncludingSubqueries(partitionBy.getQuick(i))) {
+                return true;
+            }
+        }
+        return spec.getAnchor() != null && SqlExecutionRequirements.isObservedIncludingSubqueries(spec.getAnchor());
     }
 
     /**

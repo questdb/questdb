@@ -1395,6 +1395,60 @@ public class NestedScalarSubQueryParallelCompileTest extends AbstractCairoTest {
 
     // BATCH uses BatchExplain's tabular operator names (e.g. "Group By", "Index Scan", "Subquery #")
     // whereas LEGACY prints its own cursor-factory plan names (e.g. "Async Group By", "[state-shared]").
+    @Test
+    public void testCorrelatedScalarAggregateWithHavingAndImplicitGroupBy() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE o (id INT)");
+            execute("INSERT INTO o VALUES (1), (2), (3)");
+            execute("CREATE TABLE t (k INT, g INT)");
+            execute("INSERT INTO t VALUES (1, 10), (1, 10), (1, 20), (2, 10)");
+            execute("CREATE TABLE u (y INT)");
+            execute("INSERT INTO u VALUES (5), (100)");
+
+            final String havingKeepAll = """
+                    SELECT o.id, (SELECT CASE WHEN count() < (SELECT max(y) FROM u) THEN count() ELSE -1 END FROM t WHERE t.k = o.id HAVING count() >= 0) c
+                    FROM o ORDER BY o.id""";
+            final String havingFilterZero = """
+                    SELECT o.id, (SELECT CASE WHEN count() < (SELECT max(y) FROM u) THEN count() ELSE -1 END FROM t WHERE t.k = o.id HAVING count() > 0) c
+                    FROM o ORDER BY o.id""";
+            final String implicitGroupByWithLimit = """
+                    SELECT o.id, (SELECT CASE WHEN count() < (SELECT max(y) FROM u) THEN t.g + count() ELSE -1 END FROM t WHERE t.k = o.id ORDER BY t.g LIMIT 1) c
+                    FROM o ORDER BY o.id""";
+
+            // Correlated scalar subqueries in SELECT are supported on BATCH; verify HAVING + implicit GROUP BY.
+            final String[][] selectCases = {
+                    {havingKeepAll, "id\tc\n1\t3\n2\t1\n3\t0\n"},
+                    {havingFilterZero, "id\tc\n1\t3\n2\t1\n3\tnull\n"},
+                    {implicitGroupByWithLimit, "id\tc\n1\t12\n2\t11\n3\tnull\n"},
+            };
+            for (String[] c : selectCases) {
+                assertQuery(c[0]).withQueryEngine(QueryEngine.BATCH).noLeakCheck().noRandomAccess().returns(c[1]);
+            }
+
+            // Correlated scalar subqueries in WHERE run on BOTH BATCH and LEGACY.
+            final String whereHavingKeepAll = """
+                    SELECT o.id FROM o
+                    WHERE (SELECT CASE WHEN count() < (SELECT max(y) FROM u) THEN count() ELSE -1 END FROM t WHERE t.k = o.id HAVING count() >= 0) >= 0
+                    ORDER BY o.id""";
+            final String whereHavingFilterZero = """
+                    SELECT o.id FROM o
+                    WHERE (SELECT CASE WHEN count() < (SELECT max(y) FROM u) THEN count() ELSE -1 END FROM t WHERE t.k = o.id HAVING count() > 0) >= 0
+                    ORDER BY o.id""";
+            final String whereImplicitGroupByWithLimit = """
+                    SELECT o.id FROM o
+                    WHERE (SELECT CASE WHEN count() < (SELECT max(y) FROM u) THEN t.g + count() ELSE -1 END FROM t WHERE t.k = o.id ORDER BY t.g LIMIT 1) > 10
+                    ORDER BY o.id""";
+            assertQuery(whereHavingKeepAll).withQueryEngine(QueryEngine.BATCH).noLeakCheck().noRandomAccess().returns("id\n1\n2\n3\n");
+            assertQuery(whereHavingKeepAll).withQueryEngine(QueryEngine.LEGACY).noLeakCheck().expectSize().returns("id\n1\n2\n3\n");
+
+            assertQuery(whereHavingFilterZero).withQueryEngine(QueryEngine.BATCH).noLeakCheck().noRandomAccess().returns("id\n1\n2\n");
+            assertQuery(whereHavingFilterZero).withQueryEngine(QueryEngine.LEGACY).noLeakCheck().returns("id\n1\n2\n");
+
+            assertQuery(whereImplicitGroupByWithLimit).withQueryEngine(QueryEngine.BATCH).noLeakCheck().noRandomAccess().returns("id\n1\n2\n");
+            assertQuery(whereImplicitGroupByWithLimit).withQueryEngine(QueryEngine.LEGACY).noLeakCheck().returns("id\n1\n2\n");
+        });
+    }
+
     private static void assertPlanContains(
             RecordCursorFactory factory,
             SqlExecutionContext ctx,

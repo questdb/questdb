@@ -8666,15 +8666,19 @@ public class SqlParser {
                 lexer.unparseLast();
             }
             expectTok(lexer, "as");
+            final int afterAsPos = lexer.getPosition();
             final CharSequence afterAs = SqlUtil.fetchNext(lexer);
-            if (afterAs != null && Chars.equalsIgnoreCase(afterAs, "materialized")) {
+            if (afterAs == null) {
+                throw SqlException.$(afterAsPos, "'(' expected");
+            }
+            if (Chars.equalsIgnoreCase(afterAs, "materialized")) {
                 isMaterialized = true;
                 isNotMaterialized = false;
-            } else if (afterAs != null && Chars.equalsIgnoreCase(afterAs, "not")) {
+            } else if (Chars.equalsIgnoreCase(afterAs, "not")) {
                 expectTok(lexer, "materialized");
                 isNotMaterialized = true;
                 isMaterialized = false;
-            } else if (afterAs != null) {
+            } else {
                 lexer.unparseLast();
             }
             expectTok(lexer, '(');
