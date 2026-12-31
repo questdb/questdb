@@ -25,6 +25,7 @@
 package io.questdb.griffin.optimiser;
 
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.TimestampDriver;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.TemporalReading;
@@ -45,10 +46,13 @@ import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.ParquetPushdown;
 import io.questdb.griffin.plan.logical.PlanToFactoryRules;
 import io.questdb.griffin.plan.logical.ScanPlan;
+import io.questdb.std.FiberLocal;
 import io.questdb.std.IntList;
 import io.questdb.std.LongList;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
+import io.questdb.std.ObjList;
+import io.questdb.std.datetime.microtime.Micros;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8String;
@@ -62,6 +66,10 @@ import org.jetbrains.annotations.Nullable;
  * builds the conditions the pruner reads.
  */
 final class ParquetPushdownPlanning {
+    private static final long MAX_MICROS_DATE = Long.MAX_VALUE / Micros.MILLI_MICROS;
+    private static final long MIN_MICROS_DATE = (Long.MIN_VALUE + 1) / Micros.MILLI_MICROS;
+    private static final FiberLocal<ObjList<RangeHull>> TL_HULLS = new FiberLocal<>(ObjList::new);
+
     private ParquetPushdownPlanning() {
     }
 
@@ -313,8 +321,13 @@ final class ParquetPushdownPlanning {
                 if (!ColumnType.isTimestamp(elementType) && elementType != ColumnType.DATE) {
                     return;
                 }
-                lo = Math.min(lo, driver.floorFrom(element.getLongValue(), elementType));
-                hi = Math.max(hi, driver.ceilFrom(element.getLongValue(), elementType));
+                final long elemLo = checkedTemporalBound(driver, element.getLongValue(), elementType, false);
+                final long elemHi = checkedTemporalBound(driver, element.getLongValue(), elementType, true);
+                if (elemLo == Numbers.LONG_NULL || elemHi == Numbers.LONG_NULL) {
+                    return;
+                }
+                lo = Math.min(lo, elemLo);
+                hi = Math.max(hi, elemHi);
             }
         }
         if (isNullSearched) {
@@ -603,6 +616,37 @@ final class ParquetPushdownPlanning {
         };
     }
 
+    private static RangeHull acquireHull(ObjList<RangeHull> pool, int depth) {
+        if (depth < pool.size()) {
+            final RangeHull hull = pool.getQuick(depth);
+            hull.clear();
+            return hull;
+        }
+        final RangeHull hull = new RangeHull();
+        pool.add(hull);
+        return hull;
+    }
+
+    /**
+     * Converts a non-null temporal value of {@code valueType} to {@code driver}'s timestamp precision,
+     * returning {@link Numbers#LONG_NULL} when scaling would overflow or exceed the target precision.
+     */
+    private static long checkedTemporalBound(TimestampDriver driver, long val, int valueType, boolean isCeil) {
+        if (val == Numbers.LONG_NULL) {
+            return Numbers.LONG_NULL;
+        }
+        if (valueType == ColumnType.DATE
+                && driver.getTimestampType() == ColumnType.TIMESTAMP_MICRO
+                && (val > MAX_MICROS_DATE || val < MIN_MICROS_DATE)) {
+            return Numbers.LONG_NULL;
+        }
+        try {
+            return isCeil ? driver.ceilFrom(val, valueType) : driver.floorFrom(val, valueType);
+        } catch (ArithmeticException | ImplicitCastException e) {
+            return Numbers.LONG_NULL;
+        }
+    }
+
     private static boolean collectBranchIntoHull(
             BoundExpression expr,
             int columnId,
@@ -610,24 +654,26 @@ final class ParquetPushdownPlanning {
             boolean isTemporal,
             OutputSchema input,
             @Nullable IntList sourceIndexes,
-            RangeHull out
+            RangeHull out,
+            ObjList<RangeHull> pool,
+            int depth
     ) {
         if (!(expr instanceof FunctionExpression call)) {
             return false;
         }
         if (call.isOr() && call.getArgumentCount() == 2) {
-            return collectBranchIntoHull(call.argumentAt(0), columnId, columnType, isTemporal, input, sourceIndexes, out)
-                    && collectBranchIntoHull(call.argumentAt(1), columnId, columnType, isTemporal, input, sourceIndexes, out);
+            return collectBranchIntoHull(call.argumentAt(0), columnId, columnType, isTemporal, input, sourceIndexes, out, pool, depth)
+                    && collectBranchIntoHull(call.argumentAt(1), columnId, columnType, isTemporal, input, sourceIndexes, out, pool, depth);
         }
         if (call.isAnd()) {
-            final RangeHull branch = new RangeHull();
-            if (!intersectAndBranch(call, columnId, columnType, isTemporal, input, sourceIndexes, branch)) {
+            final RangeHull branch = acquireHull(pool, depth);
+            if (!intersectAndBranch(call, columnId, columnType, isTemporal, input, sourceIndexes, branch, pool, depth + 1)) {
                 return false;
             }
             out.unionWith(branch);
             return true;
         }
-        final RangeHull leaf = new RangeHull();
+        final RangeHull leaf = acquireHull(pool, depth);
         if (!extractLeafRange(call, columnId, columnType, isTemporal, input, sourceIndexes, leaf)) {
             return false;
         }
@@ -745,7 +791,11 @@ final class ParquetPushdownPlanning {
             return true;
         }
         if (constant.isNull()) {
-            if (effective == PushdownFilterCondition.OP_EQ && isNullOpPushable(columnType, PushdownFilterCondition.OP_IS_NULL)) {
+            // In QuestDB SQL, col = NULL, col >= NULL, and col <= NULL all evaluate to TRUE on NULL rows.
+            if ((effective == PushdownFilterCondition.OP_EQ
+                    || effective == PushdownFilterCondition.OP_GE
+                    || effective == PushdownFilterCondition.OP_LE)
+                    && isNullOpPushable(columnType, PushdownFilterCondition.OP_IS_NULL)) {
                 out.isNullSearched = true;
             }
             return true;
@@ -807,16 +857,15 @@ final class ParquetPushdownPlanning {
             return false;
         }
         final TimestampDriver driver = ColumnType.getTimestampDriver(ColumnType.getTimestampType(columnType));
-        try {
-            final long aLo = driver.floorFrom(a.getLongValue(), aType);
-            final long aHi = driver.ceilFrom(a.getLongValue(), aType);
-            final long bLo = driver.floorFrom(b.getLongValue(), bType);
-            final long bHi = driver.ceilFrom(b.getLongValue(), bType);
-            out.addTemporalBounded(Math.min(aLo, bLo), Math.max(aHi, bHi));
-            return true;
-        } catch (ArithmeticException e) {
+        final long aLo = checkedTemporalBound(driver, a.getLongValue(), aType, false);
+        final long aHi = checkedTemporalBound(driver, a.getLongValue(), aType, true);
+        final long bLo = checkedTemporalBound(driver, b.getLongValue(), bType, false);
+        final long bHi = checkedTemporalBound(driver, b.getLongValue(), bType, true);
+        if (aLo == Numbers.LONG_NULL || aHi == Numbers.LONG_NULL || bLo == Numbers.LONG_NULL || bHi == Numbers.LONG_NULL) {
             return false;
         }
+        out.addTemporalBounded(Math.min(aLo, bLo), Math.max(aHi, bHi));
+        return true;
     }
 
     private static boolean extractTemporalComparison(int op, ConstantExpression constant, int columnType, RangeHull out) {
@@ -825,36 +874,53 @@ final class ParquetPushdownPlanning {
             return false;
         }
         final TimestampDriver driver = ColumnType.getTimestampDriver(ColumnType.getTimestampType(columnType));
-        try {
-            final long val = constant.getLongValue();
-            switch (op) {
-                case PushdownFilterCondition.OP_EQ -> {
-                    final long lo = driver.floorFrom(val, valueType);
-                    final long hi = driver.ceilFrom(val, valueType);
-                    out.addTemporalBounded(lo, hi);
-                }
-                case PushdownFilterCondition.OP_GE -> out.addTemporalLower(driver.ceilFrom(val, valueType));
-                case PushdownFilterCondition.OP_GT -> {
-                    final long floor = driver.floorFrom(val, valueType);
-                    if (floor < Long.MAX_VALUE) {
-                        out.addTemporalLower(floor + 1);
-                    }
-                }
-                case PushdownFilterCondition.OP_LE -> out.addTemporalUpper(driver.floorFrom(val, valueType));
-                case PushdownFilterCondition.OP_LT -> {
-                    final long ceil = driver.ceilFrom(val, valueType);
-                    if (ceil > Long.MIN_VALUE + 1) {
-                        out.addTemporalUpper(ceil - 1);
-                    }
-                }
-                default -> {
+        final long val = constant.getLongValue();
+        switch (op) {
+            case PushdownFilterCondition.OP_EQ -> {
+                final long lo = checkedTemporalBound(driver, val, valueType, false);
+                final long hi = checkedTemporalBound(driver, val, valueType, true);
+                if (lo == Numbers.LONG_NULL || hi == Numbers.LONG_NULL) {
                     return false;
                 }
+                out.addTemporalBounded(lo, hi);
             }
-            return true;
-        } catch (ArithmeticException e) {
-            return false;
+            case PushdownFilterCondition.OP_GE -> {
+                final long ceil = checkedTemporalBound(driver, val, valueType, true);
+                if (ceil == Numbers.LONG_NULL) {
+                    return false;
+                }
+                out.addTemporalLower(ceil);
+            }
+            case PushdownFilterCondition.OP_GT -> {
+                final long floor = checkedTemporalBound(driver, val, valueType, false);
+                if (floor == Numbers.LONG_NULL) {
+                    return false;
+                }
+                if (floor < Long.MAX_VALUE) {
+                    out.addTemporalLower(floor + 1);
+                }
+            }
+            case PushdownFilterCondition.OP_LE -> {
+                final long floor = checkedTemporalBound(driver, val, valueType, false);
+                if (floor == Numbers.LONG_NULL) {
+                    return false;
+                }
+                out.addTemporalUpper(floor);
+            }
+            case PushdownFilterCondition.OP_LT -> {
+                final long ceil = checkedTemporalBound(driver, val, valueType, true);
+                if (ceil == Numbers.LONG_NULL) {
+                    return false;
+                }
+                if (ceil > Long.MIN_VALUE + 1) {
+                    out.addTemporalUpper(ceil - 1);
+                }
+            }
+            default -> {
+                return false;
+            }
         }
+        return true;
     }
 
     private static boolean extractTemporalIn(FunctionExpression call, int columnType, RangeHull out) {
@@ -886,14 +952,12 @@ final class ParquetPushdownPlanning {
                 if (!isTemporalType(elementType)) {
                     return false;
                 }
-                try {
-                    out.addTemporalBounded(
-                            driver.floorFrom(element.getLongValue(), elementType),
-                            driver.ceilFrom(element.getLongValue(), elementType)
-                    );
-                } catch (ArithmeticException e) {
+                final long elemLo = checkedTemporalBound(driver, element.getLongValue(), elementType, false);
+                final long elemHi = checkedTemporalBound(driver, element.getLongValue(), elementType, true);
+                if (elemLo == Numbers.LONG_NULL || elemHi == Numbers.LONG_NULL) {
                     return false;
                 }
+                out.addTemporalBounded(elemLo, elemHi);
             }
         }
         return true;
@@ -945,20 +1009,22 @@ final class ParquetPushdownPlanning {
             boolean isTemporal,
             OutputSchema input,
             @Nullable IntList sourceIndexes,
-            RangeHull out
+            RangeHull out,
+            ObjList<RangeHull> pool,
+            int depth
     ) {
         boolean hasConstraint = false;
-        final RangeHull part = new RangeHull();
+        final RangeHull part = acquireHull(pool, depth);
         for (int i = 0, n = andCall.getArgumentCount(); i < n; i++) {
             final BoundExpression arg = andCall.argumentAt(i);
             part.clear();
-            final boolean matched;
+            final boolean isMatched;
             if (arg instanceof FunctionExpression nested && nested.isAnd()) {
-                matched = intersectAndBranch(nested, columnId, columnType, isTemporal, input, sourceIndexes, part);
+                isMatched = intersectAndBranch(nested, columnId, columnType, isTemporal, input, sourceIndexes, part, pool, depth + 1);
             } else {
-                matched = collectBranchIntoHull(arg, columnId, columnType, isTemporal, input, sourceIndexes, part);
+                isMatched = collectBranchIntoHull(arg, columnId, columnType, isTemporal, input, sourceIndexes, part, pool, depth + 1);
             }
-            if (matched) {
+            if (isMatched) {
                 if (!hasConstraint) {
                     out.copyFrom(part);
                     hasConstraint = true;
@@ -1050,8 +1116,9 @@ final class ParquetPushdownPlanning {
         if (!isTemporal && !OptimiserPlanChecks.isExactIntegralType(columnType)) {
             return false;
         }
-        final RangeHull hull = new RangeHull();
-        if (!collectBranchIntoHull(call, columnId, columnType, isTemporal, input, sourceIndexes, hull)) {
+        final ObjList<RangeHull> pool = TL_HULLS.get();
+        final RangeHull hull = acquireHull(pool, 0);
+        if (!collectBranchIntoHull(call, columnId, columnType, isTemporal, input, sourceIndexes, hull, pool, 1)) {
             return false;
         }
         if (hull.isNullSearched) {
@@ -1120,11 +1187,11 @@ final class ParquetPushdownPlanning {
             if (intervalLo > colMax || intervalHi < colMin || intervalLo > intervalHi) {
                 return;
             }
-            final boolean unbLo = intervalLo <= colMin;
-            final boolean unbHi = intervalHi >= colMax;
-            final long clampedLo = unbLo ? colMin : intervalLo;
-            final long clampedHi = unbHi ? colMax : intervalHi;
-            unionInterval(clampedLo, clampedHi, unbLo, unbHi);
+            final boolean isIntervalUnboundedLo = intervalLo <= colMin;
+            final boolean isIntervalUnboundedHi = intervalHi >= colMax;
+            final long clampedLo = isIntervalUnboundedLo ? colMin : intervalLo;
+            final long clampedHi = isIntervalUnboundedHi ? colMax : intervalHi;
+            unionInterval(clampedLo, clampedHi, isIntervalUnboundedLo, isIntervalUnboundedHi);
         }
 
         void addTemporalBounded(long intervalLo, long intervalHi) {
@@ -1168,8 +1235,8 @@ final class ParquetPushdownPlanning {
                 isUnboundedHi = false;
                 return;
             }
-            final boolean newUnbLo = isUnboundedLo && other.isUnboundedLo;
-            final boolean newUnbHi = isUnboundedHi && other.isUnboundedHi;
+            final boolean isNewUnboundedLo = isUnboundedLo && other.isUnboundedLo;
+            final boolean isNewUnboundedHi = isUnboundedHi && other.isUnboundedHi;
             final long newLo;
             if (isUnboundedLo) {
                 newLo = other.lo;
@@ -1186,7 +1253,7 @@ final class ParquetPushdownPlanning {
             } else {
                 newHi = Math.min(hi, other.hi);
             }
-            if (!newUnbLo && !newUnbHi && newLo > newHi) {
+            if (!isNewUnboundedLo && !isNewUnboundedHi && newLo > newHi) {
                 hasRange = false;
                 isUnboundedLo = false;
                 isUnboundedHi = false;
@@ -1194,8 +1261,8 @@ final class ParquetPushdownPlanning {
             }
             lo = newLo;
             hi = newHi;
-            isUnboundedLo = newUnbLo;
-            isUnboundedHi = newUnbHi;
+            isUnboundedLo = isNewUnboundedLo;
+            isUnboundedHi = isNewUnboundedHi;
         }
 
         void setAllNonNull(int columnType, boolean isTemporal) {
@@ -1213,17 +1280,17 @@ final class ParquetPushdownPlanning {
             }
         }
 
-        private void unionInterval(long intervalLo, long intervalHi, boolean unbLo, boolean unbHi) {
+        private void unionInterval(long intervalLo, long intervalHi, boolean isIntervalUnboundedLo, boolean isIntervalUnboundedHi) {
             if (!hasRange) {
                 hasRange = true;
                 lo = intervalLo;
                 hi = intervalHi;
-                isUnboundedLo = unbLo;
-                isUnboundedHi = unbHi;
+                isUnboundedLo = isIntervalUnboundedLo;
+                isUnboundedHi = isIntervalUnboundedHi;
                 return;
             }
-            isUnboundedLo |= unbLo;
-            isUnboundedHi |= unbHi;
+            isUnboundedLo |= isIntervalUnboundedLo;
+            isUnboundedHi |= isIntervalUnboundedHi;
             if (!isUnboundedLo) {
                 lo = Math.min(lo, intervalLo);
             }
