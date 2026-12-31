@@ -1,6 +1,8 @@
 package io.questdb.griffin.engine.ops;
 
 import io.questdb.cairo.CairoEngine;
+import io.questdb.cairo.DdlListener;
+import io.questdb.cairo.DefaultDdlListener;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.sql.OperationFuture;
 import io.questdb.griffin.SqlCompiler;
@@ -41,19 +43,39 @@ public class GenericDropOperation implements Operation {
     @Override
     public OperationFuture execute(SqlExecutionContext sqlExecutionContext, @Nullable SCSequence eventSubSeq) throws SqlException {
         final CairoEngine engine = sqlExecutionContext.getCairoEngine();
-        final TableToken tableToken = engine.getTableTokenIfExists(entityName);
-        try (SqlCompiler compiler = engine.getSqlCompiler()) {
-            if (compiler.execute(this, sqlExecutionContext)) {
-                switch (operationCode) {
-                    case DROP_TABLE, DROP_MAT_VIEW, DROP_VIEW, DROP_LIVE_VIEW -> {
-                        if (tableToken != null) {
-                            engine.getDdlListener(entityName).onTableOrViewOrMatViewDropped(tableToken);
+        switch (operationCode) {
+            case DROP_TABLE, DROP_MAT_VIEW, DROP_VIEW -> {
+                final DdlListener startListener = engine.getDdlListener(entityName);
+                startListener.onTableOrViewOrMatViewDropStarted(entityName);
+                DdlListener secondListener = null;
+                try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                    // If the DROP started on the no-op DefaultDdlListener.INSTANCE (e.g. a REPLICA before
+                    // promotion) and a role switch installed a live listener before execution, fence the live
+                    // listener across both the drop and onTableOrViewOrMatViewDropped() so concurrent
+                    // operations stay ordered behind ACL removal.
+                    if (startListener == DefaultDdlListener.INSTANCE) {
+                        final DdlListener liveListener = engine.getDdlListener(entityName);
+                        if (liveListener != startListener) {
+                            liveListener.onTableOrViewOrMatViewDropStarted(entityName);
+                            secondListener = liveListener;
                         }
                     }
-                    default -> {
+                    final TableToken tableToken = engine.getTableTokenIfExists(entityName);
+                    if (compiler.execute(this, sqlExecutionContext) && tableToken != null) {
+                        // Re-fetch the live listener: a role switch can replace the engine's DdlListener
+                        // while an unfenced DROP is in flight between DropStarted and compiler.execute().
+                        engine.getDdlListener(entityName).onTableOrViewOrMatViewDropped(tableToken);
                     }
+                } finally {
+                    if (secondListener != null) {
+                        secondListener.onTableOrViewOrMatViewDropFinished(entityName);
+                    }
+                    startListener.onTableOrViewOrMatViewDropFinished(entityName);
                 }
             }
+            // CairoEngine.dropLiveView() tells the DDL listener of the drop of a live view itself, once it has fenced
+            // the refresh worker of the view, see DdlListener.onTableOrViewOrMatViewDropStarted()
+            default -> executeWithCompiler(engine, sqlExecutionContext);
         }
         return ImmutableDoneOperationFuture.INSTANCE;
     }
@@ -97,5 +119,11 @@ public class GenericDropOperation implements Operation {
         return operationCode == DROP_TABLE
                 && parquetExportTableNamePrefix != null
                 && Chars.startsWith(entityName, parquetExportTableNamePrefix);
+    }
+
+    private boolean executeWithCompiler(CairoEngine engine, SqlExecutionContext sqlExecutionContext) throws SqlException {
+        try (SqlCompiler compiler = engine.getSqlCompiler()) {
+            return compiler.execute(this, sqlExecutionContext);
+        }
     }
 }

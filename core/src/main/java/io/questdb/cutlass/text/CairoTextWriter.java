@@ -28,6 +28,7 @@ import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.DdlListener;
 import io.questdb.cairo.GenericRecordMetadata;
 import io.questdb.cairo.IndexType;
 import io.questdb.cairo.PartitionBy;
@@ -62,6 +63,7 @@ import io.questdb.std.str.DirectUtf8String;
 import io.questdb.std.str.Path;
 
 import java.io.Closeable;
+import java.util.concurrent.locks.Lock;
 
 public class CairoTextWriter implements Closeable, Mutable {
     public static final int NO_INDEX = -1;
@@ -484,7 +486,29 @@ public class CairoTextWriter implements Closeable, Mutable {
                     // Overwriting drops the table, so a table that cannot be dropped cannot be
                     // overwritten either, or this would be the route around the veto.
                     engine.checkTableDroppable(tableToken);
-                    engine.dropTableOrViewOrMatView(path, tableToken);
+                    final String existingTableName = tableToken.getTableName();
+                    // Hold the role-switch read lock across the read-only check and the drop/listener
+                    // callbacks so a role switch cannot replace the DDL listener or flip the node to
+                    // read-only between DropStarted and Dropped. Overwrite only accepts TABLE objects
+                    // (rejected above for views, mat views, and live views), so drop never fences a
+                    // live view refresh under this read lock.
+                    final Lock roleSwitchReadLock = engine.getRoleSwitchReadLock();
+                    roleSwitchReadLock.lock();
+                    try {
+                        if (engine.isReadOnlyMode()) {
+                            throw CairoException.readOnlyAccess();
+                        }
+                        final DdlListener startListener = engine.getDdlListener(existingTableName);
+                        startListener.onTableOrViewOrMatViewDropStarted(existingTableName);
+                        try {
+                            engine.dropTableOrViewOrMatView(path, tableToken);
+                            engine.getDdlListener(existingTableName).onTableOrViewOrMatViewDropped(tableToken);
+                        } finally {
+                            startListener.onTableOrViewOrMatViewDropFinished(existingTableName);
+                        }
+                    } finally {
+                        roleSwitchReadLock.unlock();
+                    }
                     tableToken = createTable(names, detectedTypes, securityContext, path);
                     tableReCreated = true;
                     writer = engine.getTableWriterAPI(tableToken, WRITER_LOCK_REASON);

@@ -26,6 +26,7 @@ package io.questdb.test.cutlass.qwp;
 
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoEngine;
+import io.questdb.cairo.DefaultDdlListener;
 import io.questdb.cairo.pool.PoolListener;
 import io.questdb.client.cutlass.qwp.client.QwpColumnBatch;
 import io.questdb.client.cutlass.qwp.client.QwpColumnBatchHandler;
@@ -186,6 +187,58 @@ public class QwpEgressDdlExecTest extends AbstractQwpBootstrapTest {
     }
 
     @Test
+    public void testDropLiveViewAndDropAll() throws Exception {
+        // DROP LIVE VIEW and DROP ALL over QWP egress execute via the live-view refresh fencing path
+        // without holding roleSwitchReadLock, and still report CompiledQuery.DROP and drop the objects.
+        TestUtils.assertMemoryLeak(() -> {
+            try (final TestServerMain serverMain = startFragmented()) {
+                final CairoEngine engine = serverMain.getEngine();
+                final AtomicInteger dropStartedCount = new AtomicInteger();
+                final AtomicInteger readLockCountDuringDrop = new AtomicInteger(-1);
+                engine.setDdlListener(new DefaultDdlListener() {
+                    @Override
+                    public void onTableOrViewOrMatViewDropStarted(CharSequence name) {
+                        dropStartedCount.incrementAndGet();
+                        readLockCountDuringDrop.set(engine.getRoleSwitchReadLockCount());
+                    }
+                });
+
+                serverMain.execute("CREATE TABLE lv_base (ts TIMESTAMP, x LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                serverMain.execute("""
+                        CREATE LIVE VIEW qwp_lv FLUSH EVERY 1s START FROM NOW AS (
+                            SELECT ts, x, count(*) OVER (PARTITION BY x ORDER BY ts ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS rn
+                            FROM lv_base
+                        )""");
+                serverMain.awaitTable("lv_base");
+
+                try (QwpQueryClient client = QwpQueryClient.fromConfig(
+                        "ws::addr=127.0.0.1:" + HTTP_PORT + ";")) {
+                    client.connect();
+
+                    Assert.assertEquals(CompiledQuery.DROP, executeDdl(client, "DROP LIVE VIEW qwp_lv"));
+                    Assert.assertNull(engine.getTableTokenIfExists("qwp_lv"));
+                    Assert.assertEquals(1, dropStartedCount.get());
+                    Assert.assertEquals(0, readLockCountDuringDrop.get());
+
+                    serverMain.execute("""
+                            CREATE LIVE VIEW qwp_lv2 FLUSH EVERY 1s START FROM NOW AS (
+                                SELECT ts, x, count(*) OVER (PARTITION BY x ORDER BY ts ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS rn
+                                FROM lv_base
+                            )""");
+                    dropStartedCount.set(0);
+                    readLockCountDuringDrop.set(-1);
+
+                    Assert.assertEquals(CompiledQuery.DROP, executeDdl(client, "DROP ALL"));
+                    Assert.assertNull(engine.getTableTokenIfExists("qwp_lv2"));
+                    Assert.assertNull(engine.getTableTokenIfExists("lv_base"));
+                    Assert.assertEquals(2, dropStartedCount.get());
+                    Assert.assertEquals(0, readLockCountDuringDrop.get());
+                }
+            }
+        });
+    }
+
+    @Test
     public void testInsertAsSelectRetriesAfterSchemaChange() throws Exception {
         assertInsertRetriesAfterSchemaChange(
                 "INSERT INTO retry_insert(x) SELECT x FROM long_sequence(3)",
@@ -328,6 +381,55 @@ public class QwpEgressDdlExecTest extends AbstractQwpBootstrapTest {
                         }
                     });
                     Assert.assertEquals(0, count[0]);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testReadOnlyServerRefusesCreateAndDrop() throws Exception {
+        // CREATE and DROP over QWP egress must be gated by ReadOnlyStatementGate on a read-only server,
+        // matching HTTP /exec and pg-wire.
+        TestUtils.assertMemoryLeak(() -> {
+            try (final TestServerMain serverMain = startFragmented()) {
+                serverMain.execute("CREATE TABLE ro_tab(x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                serverMain.awaitTable("ro_tab");
+            }
+            try (final TestServerMain ignored = startFragmented(
+                    PropertyKey.READ_ONLY_INSTANCE.getEnvVarName(), "true"
+            )) {
+                try (QwpQueryClient client = QwpQueryClient.fromConfig(
+                        "ws::addr=127.0.0.1:" + HTTP_PORT + ";")) {
+                    client.connect();
+                    for (String sql : new String[]{
+                            "DROP TABLE ro_tab",
+                            "CREATE TABLE ro_new(x LONG)"
+                    }) {
+                        final AtomicReference<String> errorMsg = new AtomicReference<>();
+                        client.execute(sql, new QwpColumnBatchHandler() {
+                            @Override
+                            public void onBatch(QwpColumnBatch batch) {
+                                Assert.fail("unexpected batch for " + sql);
+                            }
+
+                            @Override
+                            public void onEnd(long totalRows) {
+                                Assert.fail("unexpected end for " + sql);
+                            }
+
+                            @Override
+                            public void onError(byte status, String message) {
+                                errorMsg.set(message);
+                            }
+
+                            @Override
+                            public void onExecDone(short opType, long rowsAffected) {
+                                Assert.fail("read-only server must refuse: " + sql);
+                            }
+                        });
+                        Assert.assertNotNull("expected read-only error for " + sql, errorMsg.get());
+                        TestUtils.assertContains(errorMsg.get(), "read-only");
+                    }
                 }
             }
         });
