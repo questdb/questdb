@@ -57,9 +57,12 @@ import io.questdb.cutlass.qwp.server.egress.QwpEgressHttpProcessor;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
+import io.questdb.griffin.engine.table.AsyncLatestByRecordCursorFactory;
+import io.questdb.griffin.engine.table.LatestByAllFilteredRecordCursorFactory;
 import io.questdb.griffin.engine.window.WindowMapState;
 import io.questdb.griffin.engine.window.WindowRecordCursorFactory;
 import io.questdb.metrics.QueryTracingJob;
+import io.questdb.mp.Sequence;
 import io.questdb.mp.WorkerPool;
 import io.questdb.mp.WorkerPoolConfiguration;
 import io.questdb.mp.continuation.Fiber;
@@ -97,6 +100,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.nio.file.attribute.FileTime;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.PreparedStatement;
@@ -109,6 +113,7 @@ import java.util.Map;
 import java.util.Properties;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Function;
 
@@ -526,12 +531,12 @@ public class DynamicPropServerConfigurationTest extends AbstractTest {
                 Assert.assertTrue(serverMain.getEngine().getConfigReloader().reload());
                 Assert.assertEquals("HTTP/1.1 200 OK", execStatusLine(port, host));
 
-                // an invalid value keeps the previous list in force
+                // an invalid value is rejected and keeps the previous list in force
                 try (FileWriter w = new FileWriter(serverConf)) {
                     w.write(QWP_ORIGINS_TEST_BOOT_CONFIG);
                     w.write("http.allowed.hosts=questdb.example.com:" + port + "\n");
                 }
-                Assert.assertTrue(serverMain.getEngine().getConfigReloader().reload());
+                Assert.assertFalse(serverMain.getEngine().getConfigReloader().reload());
                 Assert.assertEquals("HTTP/1.1 200 OK", execStatusLine(port, host));
 
                 try (FileWriter w = new FileWriter(serverConf)) {
@@ -571,12 +576,12 @@ public class DynamicPropServerConfigurationTest extends AbstractTest {
                 Assert.assertTrue(serverMain.getEngine().getConfigReloader().reload());
                 Assert.assertEquals("HTTP/1.1 200 OK", execStatusLine(port, crossSite));
 
-                // an invalid value keeps the previous list in force
+                // an invalid value is rejected and keeps the previous list in force
                 try (FileWriter w = new FileWriter(serverConf)) {
                     w.write(QWP_ORIGINS_TEST_BOOT_CONFIG);
                     w.write("http.browser.allowed.origins=https://app.example.com/*\n");
                 }
-                Assert.assertTrue(serverMain.getEngine().getConfigReloader().reload());
+                Assert.assertFalse(serverMain.getEngine().getConfigReloader().reload());
                 Assert.assertEquals("HTTP/1.1 200 OK", execStatusLine(port, crossSite));
 
                 try (FileWriter w = new FileWriter(serverConf)) {
@@ -2339,6 +2344,352 @@ public class DynamicPropServerConfigurationTest extends AbstractTest {
                 }
                 assertReloadConfigEventually();
                 Assert.assertFalse(serverMain.getEngine().getConfiguration().isSqlLegacyPlannerEnabled());
+            }
+        });
+    }
+
+    @Test
+    public void testSqlParallelLatestByEnabledReload() throws Exception {
+        assertMemoryLeak(() -> {
+            try (ServerMain serverMain = new ServerMain(getBootstrap())) {
+                serverMain.start();
+
+                final CairoEngine engine = serverMain.getEngine();
+                // Default shared.query.worker.count=1 in getBootstrap() -> default false.
+                Assert.assertFalse(serverMain.getConfiguration().getCairoConfiguration().isSqlParallelLatestByEnabled());
+
+                try (SqlExecutionContextImpl executionContext = new SqlExecutionContextImpl(engine, 4)
+                        .with(AllowAllSecurityContext.INSTANCE)) {
+                    engine.execute(
+                            "CREATE TABLE t_lb (ts TIMESTAMP, k VARCHAR, v LONG) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL",
+                            executionContext
+                    );
+                    engine.execute(
+                            "INSERT INTO t_lb SELECT timestamp_sequence('2024-01-01', 60_000_000L), ('k' || (x % 50))::VARCHAR, x FROM long_sequence(2_000)",
+                            executionContext
+                    );
+                    final String sql = "SELECT * FROM t_lb LATEST ON ts PARTITION BY k";
+                    Assert.assertFalse(executionContext.isParallelLatestByEnabled());
+                    try (RecordCursorFactory factory = engine.select(sql, executionContext)) {
+                        TestUtils.assertFactoryInTree(factory, LatestByAllFilteredRecordCursorFactory.class, "expected serial factory before reload");
+                    }
+
+                    // Dynamically enable parallel LATEST ON without restarting.
+                    try (FileWriter w = new FileWriter(serverConf)) {
+                        w.write("cairo.sql.parallel.latest.by.enabled=true\n");
+                    }
+                    assertReloadConfigEventually();
+                    Assert.assertTrue(serverMain.getConfiguration().getCairoConfiguration().isSqlParallelLatestByEnabled());
+                    Assert.assertTrue(executionContext.isParallelLatestByEnabled());
+
+                    final Sequence reducePubSeq = engine.getMessageBus().getUnorderedPageFrameReducePubSeq();
+                    try (RecordCursorFactory cachedFactory = engine.select(sql, executionContext)) {
+                        TestUtils.assertFactoryInTree(cachedFactory, AsyncLatestByRecordCursorFactory.class, "expected parallel factory after reload=true");
+                        long reduceBefore = reducePubSeq.current();
+                        try (RecordCursor cursor = cachedFactory.getCursor(executionContext)) {
+                            long count = 0;
+                            while (cursor.hasNext()) {
+                                count++;
+                            }
+                            Assert.assertEquals(50, count);
+                        }
+                        Assert.assertTrue("parallel run should dispatch reduce tasks", reducePubSeq.current() > reduceBefore);
+
+                        // Dynamically disable parallel LATEST ON: both fresh compiles AND already-cached
+                        // AsyncLatestByRecordCursorFactory instances immediately stop dispatching reduce tasks.
+                        try (FileWriter w = new FileWriter(serverConf)) {
+                            w.write("cairo.sql.parallel.latest.by.enabled=false\n");
+                        }
+                        assertReloadConfigEventually();
+                        Assert.assertFalse(serverMain.getConfiguration().getCairoConfiguration().isSqlParallelLatestByEnabled());
+                        Assert.assertFalse(executionContext.isParallelLatestByEnabled());
+
+                        reduceBefore = reducePubSeq.current();
+                        try (RecordCursor cursor = cachedFactory.getCursor(executionContext)) {
+                            long count = 0;
+                            while (cursor.hasNext()) {
+                                count++;
+                            }
+                            Assert.assertEquals(50, count);
+                        }
+                        Assert.assertEquals(
+                                "cached factory must run locally once cairo.sql.parallel.latest.by.enabled is reloaded to false",
+                                reduceBefore,
+                                reducePubSeq.current()
+                        );
+                        try (RecordCursorFactory freshFactory = engine.select(sql, executionContext)) {
+                            TestUtils.assertFactoryInTree(freshFactory, LatestByAllFilteredRecordCursorFactory.class, "expected serial factory after reload=false");
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testSqlParallelLatestByReloadOnFiberHostWithOnlyTopKEnabled() throws Exception {
+        // D4 regression: booting on a FIBER_HOST query pool with filter=false, groupby=false,
+        // latest.by=false, and topk=true must still register reduce/merge jobs so dynamically
+        // enabling cairo.sql.parallel.latest.by.enabled=true executes sharded LATEST ON without hanging.
+        assertMemoryLeak(() -> {
+            final String baseConf = "shared.query.worker.count=2\n"
+                    + "shared.query.worker.fiber.enabled=true\n"
+                    + "cairo.sql.parallel.filter.enabled=false\n"
+                    + "cairo.sql.parallel.groupby.enabled=false\n"
+                    + "cairo.sql.parallel.topk.enabled=true\n"
+                    + "cairo.sql.parallel.groupby.sharding.threshold=100\n";
+            try (FileWriter w = new FileWriter(serverConf)) {
+                w.write(baseConf);
+                w.write("cairo.sql.parallel.latest.by.enabled=false\n");
+            }
+            try (ServerMain serverMain = new ServerMain(getBootstrap())) {
+                serverMain.start();
+
+                final CairoEngine engine = serverMain.getEngine();
+                Assert.assertFalse(serverMain.getConfiguration().getCairoConfiguration().isSqlParallelLatestByEnabled());
+
+                try (SqlExecutionContextImpl executionContext = new SqlExecutionContextImpl(engine, 2)
+                        .with(AllowAllSecurityContext.INSTANCE)) {
+                    engine.execute(
+                            "CREATE TABLE t_lb_d4 (ts TIMESTAMP, k VARCHAR, v LONG) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL",
+                            executionContext
+                    );
+                    for (int day = 1; day <= 4; day++) {
+                        engine.execute(
+                                "INSERT INTO t_lb_d4 SELECT timestamp_sequence('2024-01-0" + day + "', 1_000_000L),"
+                                        + " ('k' || (x % 300))::VARCHAR, x FROM long_sequence(500)",
+                                executionContext
+                        );
+                    }
+
+                    // Dynamically enable parallel LATEST ON without restarting.
+                    try (FileWriter w = new FileWriter(serverConf)) {
+                        w.write(baseConf);
+                        w.write("cairo.sql.parallel.latest.by.enabled=true\n");
+                    }
+                    assertReloadConfigEventually();
+                    Assert.assertTrue(serverMain.getConfiguration().getCairoConfiguration().isSqlParallelLatestByEnabled());
+                    Assert.assertTrue(executionContext.isParallelLatestByEnabled());
+
+                    final String sql = "SELECT * FROM t_lb_d4 LATEST ON ts PARTITION BY k";
+                    final Sequence reducePubSeq = engine.getMessageBus().getUnorderedPageFrameReducePubSeq();
+                    final Sequence mergePubSeq = engine.getMessageBus().getGroupByMergeShardPubSeq();
+                    final long reduceBefore = reducePubSeq.current();
+                    final long mergeBefore = mergePubSeq.current();
+                    try (
+                            RecordCursorFactory factory = engine.select(sql, executionContext);
+                            RecordCursor cursor = factory.getCursor(executionContext)
+                    ) {
+                        TestUtils.assertFactoryInTree(factory, AsyncLatestByRecordCursorFactory.class, "expected parallel factory after reload=true");
+                        long count = 0;
+                        while (cursor.hasNext()) {
+                            count++;
+                        }
+                        Assert.assertEquals(300L, count);
+                    }
+                    Assert.assertTrue("expected reduce tasks dispatched", reducePubSeq.current() > reduceBefore);
+                    Assert.assertTrue("expected shard merge tasks dispatched", mergePubSeq.current() > mergeBefore);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testSqlParallelLatestByReloadRejectedWithoutBootQueryPool() throws Exception {
+        // Booting without a shared query worker pool (either all 7 parallel SQL flags disabled
+        // or shared.query.worker.count=0) must reject dynamically enabling
+        // cairo.sql.parallel.latest.by.enabled=true cleanly without bumping version, mutating
+        // cached properties, or notifying watchers.
+        final String allParallelDisabled = "cairo.sql.parallel.filter.enabled=false\n"
+                + "cairo.sql.parallel.groupby.enabled=false\n"
+                + "cairo.sql.parallel.horizon.join.enabled=false\n"
+                + "cairo.sql.parallel.latest.by.enabled=false\n"
+                + "cairo.sql.parallel.read.parquet.enabled=false\n"
+                + "cairo.sql.parallel.topk.enabled=false\n"
+                + "cairo.sql.parallel.window.join.enabled=false\n";
+        final String zeroQueryWorkers = "shared.query.worker.count=0\n"
+                + "cairo.sql.parallel.latest.by.enabled=false\n";
+        for (String bootConf : new String[]{allParallelDisabled, zeroQueryWorkers}) {
+            assertMemoryLeak(() -> {
+                try (FileWriter w = new FileWriter(serverConf)) {
+                    w.write(bootConf);
+                }
+                try (ServerMain serverMain = new ServerMain(getBootstrap())) {
+                    serverMain.start();
+                    final DynamicPropServerConfiguration configuration =
+                            (DynamicPropServerConfiguration) serverMain.getConfiguration();
+                    final AtomicInteger latestByWatchHits = new AtomicInteger();
+                    final AtomicInteger pgLimitWatchHits = new AtomicInteger();
+                    final long latestByWatchId = configuration.watch(new ConfigReloader.Listener() {
+                        @Override
+                        public void configChanged() {
+                            latestByWatchHits.incrementAndGet();
+                        }
+
+                        @Override
+                        public ConfigPropertyKey[] getWatchedConfigKeys() {
+                            return new ConfigPropertyKey[]{PropertyKey.CAIRO_SQL_PARALLEL_LATEST_BY_ENABLED};
+                        }
+                    });
+                    final long pgLimitWatchId = configuration.watch(new ConfigReloader.Listener() {
+                        @Override
+                        public void configChanged() {
+                            pgLimitWatchHits.incrementAndGet();
+                        }
+
+                        @Override
+                        public ConfigPropertyKey[] getWatchedConfigKeys() {
+                            return new ConfigPropertyKey[]{PropertyKey.PG_NAMED_STATEMENT_LIMIT};
+                        }
+                    });
+                    try {
+                        Assert.assertEquals(0L, configuration.getVersion());
+                        Assert.assertEquals(0, configuration.getSharedWorkerPoolQueryConfiguration().getWorkerCount());
+                        Assert.assertFalse(configuration.getCairoConfiguration().isSqlParallelLatestByEnabled());
+
+                        // Step 1: Attempt to enable parallel LATEST ON without a running query pool -> rejected.
+                        long previousLastModified = serverConf.lastModified();
+                        try (FileWriter w = new FileWriter(serverConf)) {
+                            w.write(bootConf.replace(
+                                    "cairo.sql.parallel.latest.by.enabled=false",
+                                    "cairo.sql.parallel.latest.by.enabled=true"
+                            ));
+                        }
+                        Files.setLastModifiedTime(serverConf.toPath(), FileTime.fromMillis(previousLastModified + 1_000));
+                        Assert.assertFalse("enabling parallel LATEST ON without a boot query pool must fail", configuration.reload());
+                        Assert.assertEquals(0L, configuration.getVersion());
+                        Assert.assertEquals(0, latestByWatchHits.get());
+                        Assert.assertEquals(0, pgLimitWatchHits.get());
+                        Assert.assertEquals(0, configuration.getSharedWorkerPoolQueryConfiguration().getWorkerCount());
+                        Assert.assertFalse(configuration.getCairoConfiguration().isSqlParallelLatestByEnabled());
+
+                        // Step 2: Revert back to bootConf must be a no-op (properties were not poisoned).
+                        previousLastModified = serverConf.lastModified();
+                        try (FileWriter w = new FileWriter(serverConf)) {
+                            w.write(bootConf);
+                        }
+                        Files.setLastModifiedTime(serverConf.toPath(), FileTime.fromMillis(previousLastModified + 1_000));
+                        Assert.assertFalse("revert-only reload must be a no-op", configuration.reload());
+                        Assert.assertEquals(0L, configuration.getVersion());
+                        Assert.assertEquals(0, latestByWatchHits.get());
+                        Assert.assertEquals(0, pgLimitWatchHits.get());
+
+                        // Step 3: Subsequent unrelated reload succeeds and notifies only its watcher.
+                        previousLastModified = serverConf.lastModified();
+                        try (FileWriter w = new FileWriter(serverConf)) {
+                            w.write(bootConf);
+                            w.write("pg.named.statement.limit=10\n");
+                        }
+                        Files.setLastModifiedTime(serverConf.toPath(), FileTime.fromMillis(previousLastModified + 1_000));
+                        Assert.assertTrue("unrelated reload must succeed", configuration.reload());
+                        Assert.assertEquals(1L, configuration.getVersion());
+                        Assert.assertEquals(0, latestByWatchHits.get());
+                        Assert.assertEquals(1, pgLimitWatchHits.get());
+                        Assert.assertEquals(10, configuration.getPGWireConfiguration().getNamedStatementLimit());
+                    } finally {
+                        configuration.unwatch(pgLimitWatchId);
+                        configuration.unwatch(latestByWatchId);
+                    }
+                }
+            });
+        }
+    }
+
+    @Test
+    public void testSqlParallelLatestByReloadWithSelectCache() throws Exception {
+        // Verifies live PGWire SelectCache behavior documented in server.conf:
+        // - enabling takes effect on newly compiled plans or after flush_query_cache(),
+        // - disabling takes effect immediately on already-cached parallel plans without flushing.
+        assertMemoryLeak(() -> {
+            final String baseConf = "shared.query.worker.count=2\n";
+            try (FileWriter w = new FileWriter(serverConf)) {
+                w.write(baseConf);
+                w.write("cairo.sql.parallel.latest.by.enabled=false\n");
+            }
+            try (ServerMain serverMain = new ServerMain(getBootstrap())) {
+                serverMain.start();
+
+                final CairoEngine engine = serverMain.getEngine();
+                final Sequence reducePubSeq = engine.getMessageBus().getUnorderedPageFrameReducePubSeq();
+                final String sql = "SELECT * FROM t_lb_cache LATEST ON ts PARTITION BY k";
+                try (Connection conn = getConnection("admin", "quest")) {
+                    try (PreparedStatement s = conn.prepareStatement(
+                            "CREATE TABLE t_lb_cache (ts TIMESTAMP, k VARCHAR, v LONG) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL"
+                    )) {
+                        s.execute();
+                    }
+                    for (int day = 1; day <= 4; day++) {
+                        try (PreparedStatement s = conn.prepareStatement(
+                                "INSERT INTO t_lb_cache SELECT timestamp_sequence('2024-01-0" + day + "', 1_000_000L),"
+                                        + " ('k' || (x % 50))::VARCHAR, x FROM long_sequence(500)"
+                        )) {
+                            s.execute();
+                        }
+                    }
+
+                    // 1. Cold run with enabled=false populates SelectCache with the serial plan.
+                    long reduceBefore = reducePubSeq.current();
+                    try (PreparedStatement s = conn.prepareStatement(sql); ResultSet rs = s.executeQuery()) {
+                        int count = 0;
+                        while (rs.next()) {
+                            count++;
+                        }
+                        Assert.assertEquals(50, count);
+                    }
+                    Assert.assertEquals(reduceBefore, reducePubSeq.current());
+
+                    // 2. Reload enabled=true: cached serial plan stays serial until flush_query_cache().
+                    try (FileWriter w = new FileWriter(serverConf)) {
+                        w.write(baseConf);
+                        w.write("cairo.sql.parallel.latest.by.enabled=true\n");
+                    }
+                    assertReloadConfigEventually();
+
+                    reduceBefore = reducePubSeq.current();
+                    try (PreparedStatement s = conn.prepareStatement(sql); ResultSet rs = s.executeQuery()) {
+                        int count = 0;
+                        while (rs.next()) {
+                            count++;
+                        }
+                        Assert.assertEquals(50, count);
+                    }
+                    Assert.assertEquals("cached serial plan stays serial until flush_query_cache()", reduceBefore, reducePubSeq.current());
+
+                    // 3. After flush_query_cache(), recompilation picks AsyncLatestByRecordCursorFactory.
+                    try (PreparedStatement s = conn.prepareStatement("SELECT flush_query_cache()"); ResultSet rs = s.executeQuery()) {
+                        Assert.assertTrue(rs.next());
+                    }
+                    reduceBefore = reducePubSeq.current();
+                    try (PreparedStatement s = conn.prepareStatement(sql); ResultSet rs = s.executeQuery()) {
+                        int count = 0;
+                        while (rs.next()) {
+                            count++;
+                        }
+                        Assert.assertEquals(50, count);
+                    }
+                    Assert.assertTrue("expected parallel reduce after flush_query_cache()", reducePubSeq.current() > reduceBefore);
+
+                    // 4. Reload enabled=false WITHOUT flushing: cached parallel plan stops dispatching immediately.
+                    try (FileWriter w = new FileWriter(serverConf)) {
+                        w.write(baseConf);
+                        w.write("cairo.sql.parallel.latest.by.enabled=false\n");
+                    }
+                    assertReloadConfigEventually();
+
+                    reduceBefore = reducePubSeq.current();
+                    try (PreparedStatement s = conn.prepareStatement(sql); ResultSet rs = s.executeQuery()) {
+                        int count = 0;
+                        while (rs.next()) {
+                            count++;
+                        }
+                        Assert.assertEquals(50, count);
+                    }
+                    Assert.assertEquals(
+                            "cached parallel plan must stop dispatching immediately after reload=false without flushing",
+                            reduceBefore,
+                            reducePubSeq.current()
+                    );
+                }
             }
         });
     }

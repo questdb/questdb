@@ -452,7 +452,8 @@ final class ScanFactoryGenerator {
         try {
             Function filter = residual == null ? null
                     : frame.own(functionInstantiator.instantiate(residual, scan.getOutput(), metadata, executionContext));
-            if (filter != null && scan.getIndexRead() == ScanPlan.IndexRead.NONE) {
+            if (filter != null && scan.getIndexRead() == ScanPlan.IndexRead.NONE
+                    && scan.getAccessPath() != ScanPlan.AccessPath.LATEST_BY_ALL_PARALLEL) {
                 filter = frame.adopt(mark, filter, filterGenerator.compileLatestBy(frame, filter, residual, scan.getOutput(), metadata,
                         scan.isResidualJitEligible(), executionContext));
             }
@@ -561,9 +562,10 @@ final class ScanFactoryGenerator {
             case SYMBOL_PATTERN -> generateSymbolPatternIndex(frame, scan, executionContext, scanIntervals, metadata,
                     table, indexes, shifts, stolenFilter);
             case LATEST_BY_SUBQUERY, LATEST_BY_VALUE, LATEST_BY_VALUES, LATEST_BY_ALL_INDEXED, LATEST_BY_STATIC_SYMBOL,
-                 LATEST_BY_SYMBOLS,
-                 LATEST_BY_ALL -> generateLatestByScan(frame, scan, executionContext, scanIntervals, latest, metadata,
-                    table, indexes, shifts);
+                 LATEST_BY_SYMBOLS, LATEST_BY_ALL,
+                 LATEST_BY_ALL_PARALLEL ->
+                    generateLatestByScan(frame, scan, executionContext, scanIntervals, latest, metadata,
+                            table, indexes, shifts);
             case UPDATE_STUB, POSTING_DISTINCT ->
                     throw new IllegalStateException("access path does not read the table through a reader scan");
         };

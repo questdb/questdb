@@ -9674,11 +9674,12 @@ public class SqlParserTest extends AbstractSqlParserTest {
                                           condition: x4.x=t1.x
                                             Hash Join Light
                                               condition: xx2.x=t1.x
-                                                LatestByAllFiltered
-                                                  jit: true
-                                                    Row backward scan
-                                                      filter: 100<x
-                                                    Frame backward scan on: tab
+                                                Async JIT Latest By workers: 1
+                                                  keys: [x]
+                                                  filter: 100<x
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: tab
                                                 Hash
                                                     PageFrame
                                                         Row forward scan
@@ -9686,11 +9687,12 @@ public class SqlParserTest extends AbstractSqlParserTest {
                                             Hash
                                                 SelectedRecord
                                                     Filter filter: 0<y
-                                                        LatestByAllFiltered
-                                                          jit: true
-                                                            Row backward scan
-                                                              filter: b<a
-                                                            Frame backward scan on: tab4
+                                                        Async JIT Latest By workers: 1
+                                                          keys: [z]
+                                                          filter: b<a
+                                                            PageFrame
+                                                                Row forward scan
+                                                                Frame forward scan on: tab4
                                         PageFrame
                                             Row forward scan
                                             Frame forward scan on: tab3
@@ -11894,10 +11896,12 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery("select * from x latest by b where b = 'PEHN' and a < 22 and test_match()")
                     .noLeakCheck()
                     .withPlan("""
-                            LatestByAllFiltered
-                                Row backward scan
-                                  filter: (b='PEHN' and a<22 and test_match())
-                                Frame backward scan on: x
+                            Async Latest By workers: 1
+                              keys: [b]
+                              filter: (b='PEHN' and a<22 and test_match())
+                                PageFrame
+                                    Row forward scan
+                                    Frame forward scan on: x
                             """)
                     .returns("a\tb\n");
         });
@@ -11915,9 +11919,12 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             Sample By
                               keys: [ts,market_type]
                               values: [avg(bid_price)]
-                                LatestByAllFiltered
-                                    Row backward scan
-                                    Frame backward scan on: market_updates
+                                Async Latest By workers: 1
+                                  keys: [ts, market_type]
+                                  filter: null
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: market_updates
                             """)
                     .returns("ts\tmarket_type\tavg\n");
         });
@@ -11932,11 +11939,12 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     .withPlan("""
                             SelectedRecord
                                 Filter filter: 0<y
-                                    LatestByAllFiltered
-                                      jit: true
-                                        Row backward scan
-                                          filter: 100<x
-                                        Frame backward scan on: tab
+                                    Async JIT Latest By workers: 1
+                                      keys: [z]
+                                      filter: 100<x
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: tab
                             """)
                     .returns("x\ty\n");
         });
@@ -12016,9 +12024,12 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     .noLeakCheck()
                     .timestamp("ts")
                     .withPlan("""
-                            LatestByAllFiltered
-                                Row backward scan
-                                Frame backward scan on: x
+                            Async Latest By workers: 1
+                              keys: [a]
+                              filter: null
+                                PageFrame
+                                    Row forward scan
+                                    Frame forward scan on: x
                             """)
                     .returns("ts\ta\n");
         });
@@ -12033,11 +12044,12 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     .withPlan("""
                             SelectedRecord
                                 Filter filter: 0<y
-                                    LatestByAllFiltered
-                                      jit: true
-                                        Row backward scan
-                                          filter: 100<x
-                                        Frame backward scan on: tab
+                                    Async JIT Latest By workers: 1
+                                      keys: [z]
+                                      filter: 100<x
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: tab
                             """)
                     .returns("x\ty\n");
         });
@@ -12084,9 +12096,12 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery("(t1 latest by x)")
                     .noLeakCheck()
                     .withPlan("""
-                            LatestByAllFiltered
-                                Row backward scan
-                                Frame backward scan on: t1
+                            Async Latest By workers: 1
+                              keys: [x]
+                              filter: null
+                                PageFrame
+                                    Row forward scan
+                                    Frame forward scan on: t1
                             """)
                     .returns("ts\tx\n");
         });
@@ -12181,10 +12196,12 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     .noLeakCheck()
                     .timestamp("ts")
                     .withPlan("""
-                            LatestByAllFiltered
-                                Row backward scan
-                                  filter: (b='PEHN' and a<22 and test_match())
-                                Frame backward scan on: x
+                            Async Latest By workers: 1
+                              keys: [b]
+                              filter: (b='PEHN' and a<22 and test_match())
+                                PageFrame
+                                    Row forward scan
+                                    Frame forward scan on: x
                             """)
                     .returns("ts\ta\tb\n");
         });
@@ -12601,11 +12618,12 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             Filter filter: 0<y
                                 VirtualRecord
                                   functions: [x,z+x]
-                                    LatestByAllFiltered
-                                      jit: true
-                                        Row backward scan
-                                          filter: 100<x
-                                        Frame backward scan on: tab
+                                    Async JIT Latest By workers: 1
+                                      keys: [x]
+                                      filter: 100<x
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: tab
                             """)
                     .returns("x\ty\n");
         });
@@ -12623,11 +12641,12 @@ public class SqlParserTest extends AbstractSqlParserTest {
                                 GroupBy vectorized: false
                                   keys: [x]
                                   values: [sum(z)]
-                                    LatestByAllFiltered
-                                      jit: true
-                                        Row backward scan
-                                          filter: (a in [x,y] and b=10)
-                                        Frame backward scan on: zyzy
+                                    Async JIT Latest By workers: 1
+                                      keys: [x]
+                                      filter: (a in [x,y] and b=10)
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: zyzy
                             """)
                     .returns("x\tohoh\n");
         });
@@ -13406,11 +13425,12 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     .noLeakCheck()
                     .timestamp("ts")
                     .withPlan("""
-                            LatestByAllFiltered
-                              jit: true
-                                Row backward scan
-                                  filter: 100<x
-                                Frame backward scan on: tab
+                            Async JIT Latest By workers: 1
+                              keys: [x]
+                              filter: 100<x
+                                PageFrame
+                                    Row forward scan
+                                    Frame forward scan on: tab
                             """)
                     .returns("ts\tx\n");
         });
@@ -18743,13 +18763,19 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     .assertsPlan("""
                             Union All
                                 SelectedRecord
-                                    LatestByAllFiltered
-                                        Row backward scan
-                                        Frame backward scan on: trips
+                                    Async Latest By workers: 1
+                                      keys: [c]
+                                      filter: null
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: trips
                                 SelectedRecord
-                                    LatestByAllFiltered
-                                        Row backward scan
-                                        Frame backward scan on: trips
+                                    Async Latest By workers: 1
+                                      keys: [a]
+                                      filter: null
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: trips
                             """);
         });
     }
@@ -18763,13 +18789,19 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     .assertsPlan("""
                             Union All
                                 SelectedRecord
-                                    LatestByAllFiltered
-                                        Row backward scan
-                                        Frame backward scan on: trips
+                                    Async Latest By workers: 1
+                                      keys: [c]
+                                      filter: null
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: trips
                                 SelectedRecord
-                                    LatestByAllFiltered
-                                        Row backward scan
-                                        Frame backward scan on: trips
+                                    Async Latest By workers: 1
+                                      keys: [a]
+                                      filter: null
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: trips
                             """);
         });
     }
@@ -19518,11 +19550,12 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     .noLeakCheck()
                     .assertsPlan("""
                             Filter filter: 0<y
-                                LatestByAllFiltered
-                                  jit: true
-                                    Row backward scan
-                                      filter: 100<x
-                                    Frame backward scan on: tab
+                                Async JIT Latest By workers: 1
+                                  keys: [x]
+                                  filter: 100<x
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: tab
                             """);
         });
     }

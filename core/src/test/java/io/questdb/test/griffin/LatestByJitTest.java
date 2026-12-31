@@ -62,6 +62,9 @@ public class LatestByJitTest extends AbstractCairoTest {
         LatestByCompiledFilter.setBatchObserverForTesting(batchCounter);
         batchCounter.reset();
         super.setUp();
+        // These tests observe the batches of the serial scan's compiled filter; the parallel LATEST ON filters
+        // through the page frame reduce tasks instead.
+        sqlExecutionContext.setParallelLatestByEnabled(false);
     }
 
     @Override

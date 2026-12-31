@@ -104,34 +104,38 @@ public class WorkerPoolUtils {
 
         if (configuration.isSqlParallelGroupByEnabled()) {
             sharedPoolQuery.assign(new GroupByVectorAggregateJob(messageBus));
-            sharedPoolQuery.assign(new GroupByMergeShardJob(messageBus));
             sharedPoolQuery.assign(new GroupByLongTopKJob(messageBus));
         }
 
-        if (configuration.isSqlParallelFilterEnabled() || configuration.isSqlParallelGroupByEnabled()) {
-            if (isFiberDispatcherAllowed && sharedPoolQuery.isFiberHost()) {
-                final PageFrameReduceDispatcher dispatcher = new PageFrameReduceDispatcher(
-                        cairoEngine,
-                        messageBus,
-                        sharedPoolQuery.getFiberRuntime()
-                );
-                try {
-                    messageBus.setPageFrameReduceDispatcher(dispatcher);
-                    sharedPoolQuery.freeResourceOnExit(dispatcher);
-                } catch (Throwable th) {
-                    Misc.free(dispatcher, th);
-                    throw th;
-                }
-            }
-            final io.questdb.std.datetime.Clock microsecondClock = messageBus.getConfiguration().getMicrosecondClock();
-            final Clock nanosecondClock = messageBus.getConfiguration().getNanosecondClock();
-            sharedPoolQuery.assign(new PageFrameReduceJob(
+        // Always register shard merge and page-frame reduce jobs alongside
+        // QueryParallelFiberDispatcher so dynamically enabling
+        // cairo.sql.parallel.latest.by.enabled via config reload on a query pool started
+        // for other parallel operators (e.g. topk, horizon join, window join, read_parquet)
+        // never dispatches into a pool without reduce/merge workers.
+        sharedPoolQuery.assign(new GroupByMergeShardJob(messageBus));
+
+        if (isFiberDispatcherAllowed && sharedPoolQuery.isFiberHost()) {
+            final PageFrameReduceDispatcher dispatcher = new PageFrameReduceDispatcher(
                     cairoEngine,
                     messageBus,
-                    new Rnd(microsecondClock.getTicks(), nanosecondClock.getTicks())
-            ));
-            sharedPoolQuery.assign(new UnorderedPageFrameReduceJob(cairoEngine, messageBus));
+                    sharedPoolQuery.getFiberRuntime()
+            );
+            try {
+                messageBus.setPageFrameReduceDispatcher(dispatcher);
+                sharedPoolQuery.freeResourceOnExit(dispatcher);
+            } catch (Throwable th) {
+                Misc.free(dispatcher, th);
+                throw th;
+            }
         }
+        final io.questdb.std.datetime.Clock microsecondClock = messageBus.getConfiguration().getMicrosecondClock();
+        final Clock nanosecondClock = messageBus.getConfiguration().getNanosecondClock();
+        sharedPoolQuery.assign(new PageFrameReduceJob(
+                cairoEngine,
+                messageBus,
+                new Rnd(microsecondClock.getTicks(), nanosecondClock.getTicks())
+        ));
+        sharedPoolQuery.assign(new UnorderedPageFrameReduceJob(cairoEngine, messageBus));
     }
 
     public static void setupWriterJobs(WorkerPool sharedPoolWrite, CairoEngine cairoEngine) throws SqlException {

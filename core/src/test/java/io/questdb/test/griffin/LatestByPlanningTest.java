@@ -438,8 +438,8 @@ public class LatestByPlanningTest extends AbstractCairoTest {
             execute("INSERT INTO lp_latest VALUES(1,1,1),(2,2,2),(3,1,3)");
             assertLatest(
                     "SELECT id FROM lp_latest LATEST BY k",
-                    "LatestByAllFiltered",
-                    "SelectedRecord > LatestByAllFiltered > Row backward scan > Frame backward scan on: lp_latest",
+                    "Async Latest By",
+                    "SelectedRecord > Async Latest By workers: 1 > PageFrame > Row forward scan > Frame forward scan on: lp_latest",
                     """
                             id
                             2
@@ -448,8 +448,8 @@ public class LatestByPlanningTest extends AbstractCairoTest {
             );
             assertLatest(
                     "SELECT id FROM lp_latest LATEST BY k WHERE id<3",
-                    "LatestByAllFiltered",
-                    "SelectedRecord > LatestByAllFiltered > Row backward scan > Frame backward scan on: lp_latest",
+                    "Async JIT Latest By",
+                    "SelectedRecord > Async JIT Latest By workers: 1 > PageFrame > Row forward scan > Frame forward scan on: lp_latest",
                     """
                             id
                             1
@@ -499,8 +499,8 @@ public class LatestByPlanningTest extends AbstractCairoTest {
             );
             assertLatest(
                     "SELECT id,k,ts FROM lp_latest LATEST ON ts PARTITION BY k",
-                    "LatestByAllFiltered",
-                    "LatestByAllFiltered > Row backward scan > Frame backward scan on: lp_latest",
+                    "Async Latest By",
+                    "Async Latest By workers: 1 > PageFrame > Row forward scan > Frame forward scan on: lp_latest",
                     """
                             id	k	ts
                             3	null	2020-01-02T00:00:00.000000Z
@@ -510,8 +510,8 @@ public class LatestByPlanningTest extends AbstractCairoTest {
             );
             assertLatest(
                     "SELECT id,k,v,ts FROM lp_latest LATEST ON ts PARTITION BY k,v",
-                    "LatestByAllFiltered",
-                    "LatestByAllFiltered > Row backward scan > Frame backward scan on: lp_latest",
+                    "Async Latest By",
+                    "Async Latest By workers: 1 > PageFrame > Row forward scan > Frame forward scan on: lp_latest",
                     """
                             id	k	v	ts
                             3	null		2020-01-02T00:00:00.000000Z
@@ -544,11 +544,11 @@ public class LatestByPlanningTest extends AbstractCairoTest {
                 keys.add("u");
                 keys.add("s,u");
                 keys.add("k");
-                final String[] shapes = {"SelectedRecord > LatestByDeferredListValuesFiltered > Interval backward scan on: lp_latest", "SelectedRecord > LatestByDeferredListValuesFiltered > Interval backward scan on: lp_latest", "SelectedRecord > LatestByAllSymbolsFiltered > Row backward scan > Interval backward scan on: lp_latest", "SelectedRecord > LatestByAllFiltered > Row backward scan > Interval backward scan on: lp_latest"};
+                final String[] shapes = {"SelectedRecord > LatestByDeferredListValuesFiltered > Interval backward scan on: lp_latest", "SelectedRecord > LatestByDeferredListValuesFiltered > Interval backward scan on: lp_latest", "SelectedRecord > LatestByAllSymbolsFiltered > Row backward scan > Interval backward scan on: lp_latest", "SelectedRecord > Async Latest By workers: 1 > PageFrame > Row forward scan > Interval forward scan on: lp_latest"};
                 for (int i = 0, n = keys.size(); i < n; i++) {
                     assertLatest(
                             "SELECT id,ts FROM lp_latest WHERE ts<" + bound + " LATEST ON ts PARTITION BY " + keys.getQuick(i),
-                            "Interval backward scan",
+                            i == 3 ? "Interval forward scan" : "Interval backward scan",
                             shapes[i],
                             isNanos ? """
                                     id	ts
@@ -605,8 +605,8 @@ public class LatestByPlanningTest extends AbstractCairoTest {
             );
             assertLatest(
                     "SELECT id FROM lp_latest LATEST ON ts PARTITION BY k ORDER BY id DESC LIMIT 2",
-                    "LatestByAllFiltered",
-                    "Encode sort light lo: 2 > SelectedRecord > LatestByAllFiltered > Row backward scan > Frame backward scan on: lp_latest",
+                    "Async Latest By",
+                    "Encode sort light lo: 2 > SelectedRecord > Async Latest By workers: 1 > PageFrame > Row forward scan > Frame forward scan on: lp_latest",
                     """
                             id
                             6
@@ -635,8 +635,8 @@ public class LatestByPlanningTest extends AbstractCairoTest {
             );
             assertLatest(
                     "SELECT sum(id) FROM lp_latest LATEST ON ts PARTITION BY k",
-                    "LatestByAllFiltered",
-                    "GroupBy vectorized: false > LatestByAllFiltered > Row backward scan > Frame backward scan on: lp_latest",
+                    "Async Latest By",
+                    "GroupBy vectorized: false > Async Latest By workers: 1 > PageFrame > Row forward scan > Frame forward scan on: lp_latest",
                     """
                             sum
                             14
@@ -687,8 +687,8 @@ public class LatestByPlanningTest extends AbstractCairoTest {
             assertQuery("SELECT * FROM lp_latest LATEST ON ts PARTITION BY arr").noLeakCheck().fails(50, "arr (DOUBLE[]): invalid type, only [BOOLEAN, BYTE, SHORT, INT, LONG, DATE, TIMESTAMP, FLOAT, DOUBLE, LONG128, LONG256, CHAR, STRING, VARCHAR, SYMBOL, UUID, GEOHASH, IPv4] are supported in LATEST ON");
             assertLatest(
                     "SELECT id FROM lp_latest LATEST ON ts PARTITION BY k",
-                    "LatestByAllFiltered",
-                    "SelectedRecord > LatestByAllFiltered > Row backward scan > Frame backward scan on: lp_latest",
+                    "Async Latest By",
+                    "SelectedRecord > Async Latest By workers: 1 > PageFrame > Row forward scan > Frame forward scan on: lp_latest",
                     "id\n"
             );
         });
@@ -703,12 +703,12 @@ public class LatestByPlanningTest extends AbstractCairoTest {
             keys.add("u");
             keys.add("s,u");
             keys.add("k");
-            final String[] shapes3 = {"SelectedRecord > LatestByAllIndexed > Async index backward scan on: s workers: 1 > Frame backward scan on: lp_latest", "SelectedRecord > LatestByDeferredListValuesFiltered > Frame backward scan on: lp_latest", "SelectedRecord > LatestByAllSymbolsFiltered > Row backward scan > Frame backward scan on: lp_latest", "SelectedRecord > LatestByAllFiltered > Row backward scan > Frame backward scan on: lp_latest"};
-            final String[] shapes2 = {"SelectedRecord > LatestByDeferredListValuesFiltered > Frame backward scan on: lp_latest", "SelectedRecord > LatestByDeferredListValuesFiltered > Frame backward scan on: lp_latest", "SelectedRecord > LatestByAllSymbolsFiltered > Row backward scan > Frame backward scan on: lp_latest", "SelectedRecord > LatestByAllFiltered > Row backward scan > Frame backward scan on: lp_latest"};
+            final String[] shapes3 = {"SelectedRecord > LatestByAllIndexed > Async index backward scan on: s workers: 1 > Frame backward scan on: lp_latest", "SelectedRecord > LatestByDeferredListValuesFiltered > Frame backward scan on: lp_latest", "SelectedRecord > LatestByAllSymbolsFiltered > Row backward scan > Frame backward scan on: lp_latest", "SelectedRecord > Async Latest By workers: 1 > PageFrame > Row forward scan > Frame forward scan on: lp_latest"};
+            final String[] shapes2 = {"SelectedRecord > LatestByDeferredListValuesFiltered > Frame backward scan on: lp_latest", "SelectedRecord > LatestByDeferredListValuesFiltered > Frame backward scan on: lp_latest", "SelectedRecord > LatestByAllSymbolsFiltered > Row backward scan > Frame backward scan on: lp_latest", "SelectedRecord > Async JIT Latest By workers: 1 > PageFrame > Row forward scan > Frame forward scan on: lp_latest"};
             for (int i = 0, n = keys.size(); i < n; i++) {
                 final String key = keys.getQuick(i);
                 final String factory = i < 2 ? "LatestByDeferredListValuesFiltered"
-                        : i == 2 ? "LatestByAllSymbolsFiltered" : "LatestByAllFiltered";
+                        : i == 2 ? "LatestByAllSymbolsFiltered" : "Async JIT Latest By";
                 final String sql = "SELECT id FROM lp_latest WHERE id<5 LATEST ON ts PARTITION BY " + key;
                 assertLatest(
                         sql,
@@ -723,7 +723,7 @@ public class LatestByPlanningTest extends AbstractCairoTest {
                 );
                 assertLatest(
                         "SELECT id FROM lp_latest WHERE true LATEST ON ts PARTITION BY " + key,
-                        i == 0 ? "LatestByAllIndexed" : factory,
+                        i == 0 ? "LatestByAllIndexed" : i == 3 ? "Async Latest By" : factory,
                         shapes3[i],
                         """
                                 id
@@ -1116,8 +1116,8 @@ public class LatestByPlanningTest extends AbstractCairoTest {
                 sqlExecutionContext.setParquetRowGroupPruningEnabled(true);
                 assertLatest(
                         sql,
-                        "LatestByAllFiltered",
-                        "SelectedRecord > LatestByAllFiltered > Row backward scan > Frame backward scan on: lp_latest",
+                        "Async JIT Latest By",
+                        "SelectedRecord > Async JIT Latest By workers: 1 > PageFrame > Row forward scan > Frame forward scan on: lp_latest",
                         """
                                 id
                                 1
@@ -1133,8 +1133,8 @@ public class LatestByPlanningTest extends AbstractCairoTest {
                 sqlExecutionContext.setParquetRowGroupPruningEnabled(false);
                 assertLatest(
                         sql,
-                        "LatestByAllFiltered",
-                        "SelectedRecord > LatestByAllFiltered > Row backward scan > Frame backward scan on: lp_latest",
+                        "Async JIT Latest By",
+                        "SelectedRecord > Async JIT Latest By workers: 1 > PageFrame > Row forward scan > Frame forward scan on: lp_latest",
                         """
                                 id
                                 1

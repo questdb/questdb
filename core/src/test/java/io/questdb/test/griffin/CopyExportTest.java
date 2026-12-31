@@ -1869,6 +1869,29 @@ public class CopyExportTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCopyLatestByRunsSerially() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE lb_export (v VARCHAR, x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO lb_export SELECT ('k' || (x % 50))::VARCHAR, x,"
+                    + " timestamp_sequence('2024-01-01', 1_000_000L) FROM long_sequence(400)");
+            execute("INSERT INTO lb_export SELECT ('k' || (x % 50))::VARCHAR, x + 400,"
+                    + " timestamp_sequence('2024-01-02', 1_000_000L) FROM long_sequence(400)");
+
+            // Partitioned export compiles and runs the SELECT on SQLSerialParquetExporter's own
+            // 1-worker context (TEMP_TABLE mode), where parallel LATEST ON must stay disabled.
+            final String query = "SELECT * FROM lb_export LATEST ON ts PARTITION BY v";
+            final long reducePubBefore = engine.getMessageBus().getUnorderedPageFrameReducePubSeq().current();
+            copyToParquet("COPY (" + query + ") TO 'latest_by_serial' WITH FORMAT PARQUET PARTITION_BY DAY");
+            Assert.assertEquals(
+                    "SQLSerialParquetExporter must run LATEST ON serially without dispatching reduce tasks",
+                    reducePubBefore,
+                    engine.getMessageBus().getUnorderedPageFrameReducePubSeq().current()
+            );
+            assertParquetMatchesQuery(query, parquetPath("latest_by_serial"), "ts");
+        });
+    }
+
+    @Test
     public void testCopyLegacyPlannerProjectionExportsAsTheNewPlannerDoes() throws Exception {
         assertMemoryLeak(() -> {
             ParquetTestUtils.createTableWithParquetSettingPerType(engine, sqlExecutionContext, "ty");

@@ -108,6 +108,8 @@ public class SQLSerialParquetExporter extends BaseParquetExporter implements Clo
                 }
             }
         };
+        // Serial export allocates only 1 shared worker slot, where parallel LATEST ON is slower and uses more memory.
+        this.sqlExecutionContext.setParallelLatestByEnabled(false);
         this.configuration = engine.getConfiguration();
         this.ff = this.configuration.getFilesFacade();
         this.toParquet = new Path();

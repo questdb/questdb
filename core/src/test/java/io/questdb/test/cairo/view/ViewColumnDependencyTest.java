@@ -24,6 +24,7 @@
 
 package io.questdb.test.cairo.view;
 
+import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.TableReader;
@@ -1490,9 +1491,22 @@ public class ViewColumnDependencyTest extends AbstractViewTest {
                     "{zi=[v]}",
                     "DECLARE @c := w SELECT * FROM v",
                     "permission denied [table=zi, columns=w]",
+                    "Async Latest By",
+                    "Frame forward scan on: zi"
+            );
+            // ... the latter in the serial scan too, ...
+            setProperty(PropertyKey.CAIRO_SQL_PARALLEL_LATEST_BY_ENABLED, "false");
+            sqlExecutionContext.setParallelLatestByEnabled(false);
+            assertOverrideDeniedInScan(
+                    "DECLARE OVERRIDABLE @c := 0 SELECT v, @c AS o FROM (SELECT * FROM zi LATEST ON ts PARTITION BY v)",
+                    "{zi=[v]}",
+                    "DECLARE @c := w SELECT * FROM v",
+                    "permission denied [table=zi, columns=w]",
                     "LatestByAllFiltered",
                     "Frame backward scan on: zi"
             );
+            setProperty(PropertyKey.CAIRO_SQL_PARALLEL_LATEST_BY_ENABLED, "true");
+            sqlExecutionContext.setParallelLatestByEnabled(true);
             // ... and the distinct values of a column with a posting index, without and with a filter on the
             // designated timestamp, beside a sub-query that the read that names o alone keeps whole
             assertOverrideDeniedInScan(

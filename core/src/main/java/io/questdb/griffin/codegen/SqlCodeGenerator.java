@@ -167,7 +167,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                     functionInstantiator, asm, entityColumnFilter, reduceTaskFactory);
             this.joinGenerator = new JoinFactoryGenerator(configuration, this, filterGenerator, functionInstantiator, asm,
                     entityColumnFilter, reduceTaskFactory, temporaries.sink, temporaries.ids, temporaries.indexes);
-            this.latestByGenerator = new LatestByFactoryGenerator(configuration, this, asm, temporaries.longs);
+            this.latestByGenerator = new LatestByFactoryGenerator(configuration, this, filterGenerator, asm, temporaries.longs);
             this.projectionGenerator = new ProjectionFactoryGenerator(functionInstantiator, characterStore);
             this.scanGenerator = new ScanFactoryGenerator(configuration, filterGenerator, latestByGenerator, functionInstantiator,
                     expressionRewriter, functionSources, reduceTaskFactory, planTables);

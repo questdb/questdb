@@ -1125,6 +1125,10 @@ public final class ScanPlan extends LeafPlan {
          */
         LATEST_BY_ALL,
         /**
+         * The latest row of each combination of the key columns, reduced in parallel over forward page frames.
+         */
+        LATEST_BY_ALL_PARALLEL,
+        /**
          * The empty stub a client-side UPDATE of a WAL table reads.
          */
         UPDATE_STUB

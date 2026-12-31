@@ -2220,6 +2220,11 @@ public class CairoConfigurationWrapper implements CairoConfiguration {
     }
 
     @Override
+    public boolean isSqlParallelLatestByEnabled() {
+        return getDelegate().isSqlParallelLatestByEnabled();
+    }
+
+    @Override
     public boolean isSqlParallelReadParquetEnabled() {
         return getDelegate().isSqlParallelReadParquetEnabled();
     }
