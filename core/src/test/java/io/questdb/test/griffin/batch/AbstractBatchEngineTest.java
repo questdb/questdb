@@ -5507,14 +5507,19 @@ public abstract class AbstractBatchEngineTest extends AbstractCairoTest {
                         println(factory.getMetadata(), cursor, rows);
                         TestUtils.assertEquals(initial, rows);
                         Assert.assertFalse(commitAfterBorrow.get());
+                        // toTop() rewinds within the cursor's pinned transaction snapshot.
                         cursor.toTop();
                         rows.clear();
                         println(factory.getMetadata(), cursor, rows);
-                        TestUtils.assertEquals(afterCommit, rows);
+                        TestUtils.assertEquals(initial, rows);
                     }
                     Assert.assertEquals(0, engine.getBusyReaderCount());
-                    try (RecordCursor ignored = factory.getCursor(context)) {
+                    // A new cursor observes the commit that happened after the previous snapshot was pinned.
+                    try (RecordCursor cursor = factory.getCursor(context)) {
                         Assert.assertTrue(engine.getBusyReaderCount() > 0);
+                        final StringSink rows = new StringSink();
+                        println(factory.getMetadata(), cursor, rows);
+                        TestUtils.assertEquals(afterCommit, rows);
                     }
                     Assert.assertEquals(0, engine.getBusyReaderCount());
                 }
