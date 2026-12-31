@@ -111,7 +111,8 @@ public class CopyExportFactory extends AbstractRecordCursorFactory {
     @Override
     public RecordCursor getCursor(SqlExecutionContext executionContext) throws SqlException {
         CopyExportContext.ExportTaskEntry entry = copyContext.assignExportEntry(
-                securityContext,
+                // the connection may run as another service account by the time the export does
+                securityContext.asBackgroundContext(),
                 this.sourceTableName != null ? this.sourceTableName : this.explicitSelectText,
                 this.fileName,
                 null,

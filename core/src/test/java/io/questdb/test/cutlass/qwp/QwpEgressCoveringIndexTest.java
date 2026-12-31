@@ -1018,7 +1018,7 @@ public class QwpEgressCoveringIndexTest extends AbstractReusedServerQwpEgressTes
                 sb.append(d);
             }
             case QwpConstants.TYPE_SYMBOL -> sb.append(batch.getSymbol(col, row));
-            case QwpConstants.TYPE_VARCHAR -> sb.append(batch.getString(col, row));
+            case QwpConstants.TYPE_VARCHAR, QwpConstants.TYPE_STRING -> sb.append(batch.getString(col, row));
             case QwpConstants.TYPE_UUID -> sb.append("uuid(").append(Long.toHexString(batch.getUuidHi(col, row)))
                     .append(':').append(Long.toHexString(batch.getUuidLo(col, row))).append(')');
             case QwpConstants.TYPE_LONG256 -> {

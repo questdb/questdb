@@ -28,6 +28,7 @@ import io.questdb.MessageBus;
 import io.questdb.cairo.AbstractRecordCursorFactory;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.GenericRecordMetadata;
+import io.questdb.cairo.SecurityContext;
 import io.questdb.cairo.TableColumnMetadata;
 import io.questdb.cairo.sql.AtomicBooleanCircuitBreaker;
 import io.questdb.cairo.sql.Record;
@@ -92,7 +93,9 @@ public class CopyImportFactory extends AbstractRecordCursorFactory {
     @Override
     public RecordCursor getCursor(SqlExecutionContext executionContext) throws SqlException {
         final AtomicBooleanCircuitBreaker circuitBreaker = copyImportContext.getCircuitBreaker();
-        long copyID = copyImportContext.assignActiveImportId(executionContext.getSecurityContext());
+        // the connection may run as another service account by the time the import does
+        final SecurityContext securityContext = executionContext.getSecurityContext().asBackgroundContext();
+        long copyID = copyImportContext.assignActiveImportId(securityContext);
         if (copyID != CopyImportContext.INACTIVE_COPY_ID) {
             final RingQueue<CopyImportRequestTask> copyImportRequestQueue = messageBus.getCopyImportRequestQueue();
 
@@ -106,7 +109,7 @@ public class CopyImportFactory extends AbstractRecordCursorFactory {
                 assert processingCursor > -1;
                 final CopyImportRequestTask task = copyImportRequestQueue.get(processingCursor);
                 task.of(
-                        executionContext.getSecurityContext(),
+                        securityContext,
                         copyID,
                         tableName,
                         fileName,

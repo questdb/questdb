@@ -135,7 +135,7 @@ public class QwpResultBatchBufferBackwardTest {
                         QwpResultBatchBuffer buffer = new QwpResultBatchBuffer();
                         QwpEgressConnSymbolDict dict = new QwpEgressConnSymbolDict()
                 ) {
-                    buffer.beginBatch(defs, null, dict);
+                    buffer.beginBatch(defs, null, dict, false);
                     buffer.appendPageFrameBackward(frame, null, 2, 19);
                     Assert.assertEquals(17, buffer.getRowCount());
                     final byte[] wire = emit(buffer);
@@ -194,8 +194,8 @@ public class QwpResultBatchBufferBackwardTest {
                     QwpEgressConnSymbolDict backwardDict = new QwpEgressConnSymbolDict();
                     QwpEgressConnSymbolDict oracleDict = new QwpEgressConnSymbolDict()
             ) {
-                backward.beginBatch(defs, symbols, backwardDict);
-                oracle.beginBatch(defs, symbols, oracleDict);
+                backward.beginBatch(defs, symbols, backwardDict, false);
+                oracle.beginBatch(defs, symbols, oracleDict, false);
                 // The prefix shifts the backward slice off byte alignment in the null
                 // bitmaps and in the bit-packed BOOLEAN values.
                 backward.appendPageFrame(frame, null, 0, prefixLen);

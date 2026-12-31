@@ -39,6 +39,7 @@ import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.cutlass.qwp.codec.QwpEgressColumnDef;
 import io.questdb.cutlass.qwp.codec.QwpEgressConnSymbolDict;
 import io.questdb.cutlass.qwp.codec.QwpResultBatchBuffer;
+import io.questdb.cutlass.qwp.protocol.QwpConstants;
 import io.questdb.cutlass.qwp.server.egress.QwpBackwardReadAhead;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
@@ -155,10 +156,11 @@ public class QwpResultBatchBufferBackwardFramesTest extends AbstractCairoTest {
         ) {
             Assert.assertNotNull(sql, cursor);
             final RecordMetadata metadata = factory.getMetadata();
+            // the columns of a version 3 connection, which carries LONG128
             final ObjList<QwpEgressColumnDef> defs = new ObjList<>();
             for (int i = 0, n = metadata.getColumnCount(); i < n; i++) {
                 final QwpEgressColumnDef def = new QwpEgressColumnDef();
-                def.of(metadata.getColumnName(i), metadata.getColumnType(i));
+                def.of(metadata.getColumnName(i), metadata.getColumnType(i), QwpConstants.VERSION_3);
                 defs.add(def);
             }
             final QwpBackwardReadAheadTest.RecordingFacade read = new QwpBackwardReadAheadTest.RecordingFacade(false);
@@ -277,8 +279,8 @@ public class QwpResultBatchBufferBackwardFramesTest extends AbstractCairoTest {
             QwpResultBatchBuffer oracle,
             QwpEgressConnSymbolDict oracleDict
     ) {
-        backward.beginBatch(defs, symbolTables, backwardDict);
-        oracle.beginBatch(defs, symbolTables, oracleDict);
+        backward.beginBatch(defs, symbolTables, backwardDict, false);
+        oracle.beginBatch(defs, symbolTables, oracleDict, false);
         backward.appendPageFrameBackward(frame, record, 0, rows);
         for (long r = rows - 1; r >= 0; r--) {
             oracle.appendPageFrame(frame, record, r, r + 1);

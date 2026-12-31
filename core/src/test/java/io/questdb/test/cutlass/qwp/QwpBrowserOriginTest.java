@@ -213,6 +213,40 @@ public class QwpBrowserOriginTest {
     }
 
     @Test
+    public void testBrowserCredentialOrigins() {
+        final BrowserAllowedOrigins none = BrowserAllowedOrigins.EMPTY;
+        final BrowserAllowedOrigins listed = BrowserAllowedOrigins.parse("https://app.example.com");
+        final Utf8String host = new Utf8String("questdb.example.com:9000");
+
+        // The server's own origin, as a page it serves sends it: the web console.
+        Assert.assertTrue(QwpIngressHttpProcessor.isBrowserCredentialOrigin(
+                new Utf8String("http://questdb.example.com:9000"), host, false, none));
+        Assert.assertTrue(QwpIngressHttpProcessor.isBrowserCredentialOrigin(
+                new Utf8String("https://questdb.example.com:9000"), host, true, none));
+        // A listed origin, with or without the server's own.
+        Assert.assertTrue(QwpIngressHttpProcessor.isBrowserCredentialOrigin(
+                new Utf8String("https://app.example.com"), host, false, listed));
+        Assert.assertTrue(QwpIngressHttpProcessor.isBrowserCredentialOrigin(
+                new Utf8String("http://questdb.example.com:9000"), host, false, listed));
+
+        // Another origin that the list does not name.
+        Assert.assertFalse(QwpIngressHttpProcessor.isBrowserCredentialOrigin(
+                new Utf8String("https://app.example.com"), host, false, none));
+        Assert.assertFalse(QwpIngressHttpProcessor.isBrowserCredentialOrigin(
+                new Utf8String("https://evil.example.com"), host, false, listed));
+        // The server's own host under the other scheme is another origin.
+        Assert.assertFalse(QwpIngressHttpProcessor.isBrowserCredentialOrigin(
+                new Utf8String("https://questdb.example.com:9000"), host, false, none));
+        Assert.assertFalse(QwpIngressHttpProcessor.isBrowserCredentialOrigin(
+                new Utf8String("http://questdb.example.com:9000"), host, true, none));
+        // A client without Origin is no browser, and sends an Authorization header.
+        Assert.assertFalse(QwpIngressHttpProcessor.isBrowserCredentialOrigin(null, host, false, listed));
+        // Without a Host, no origin is the server's own.
+        Assert.assertFalse(QwpIngressHttpProcessor.isBrowserCredentialOrigin(
+                new Utf8String("http://questdb.example.com:9000"), null, false, none));
+    }
+
+    @Test
     public void testRejectsCrossOriginAndMalformedOrigins() {
         Assert.assertFalse(QwpIngressHttpProcessor.isSameOrigin(
                 new Utf8String("http://evil.example.com"),

@@ -154,7 +154,7 @@ public class QwpEgressConnSymbolDictTest {
             cols.add(def);
             try (QwpResultBatchBuffer batch = new QwpResultBatchBuffer();
                  QwpEgressConnSymbolDict dict = new QwpEgressConnSymbolDict()) {
-                batch.beginBatch(cols, null, dict);
+                batch.beginBatch(cols, null, dict, false);
                 dict.addEntry("foo");
                 dict.addEntry("bar");
                 // A frame ships both entries, so the delta start moves to 2.

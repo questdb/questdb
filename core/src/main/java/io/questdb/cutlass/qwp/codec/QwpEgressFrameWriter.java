@@ -27,6 +27,7 @@ package io.questdb.cutlass.qwp.codec;
 import io.questdb.cutlass.qwp.protocol.QwpConstants;
 import io.questdb.cutlass.qwp.protocol.QwpVarint;
 import io.questdb.std.Unsafe;
+import org.jetbrains.annotations.Nullable;
 
 /**
  * Static helpers for serialising outbound QWP egress frames directly into a
@@ -70,6 +71,15 @@ public final class QwpEgressFrameWriter {
     }
 
     /**
+     * Returns the number of bytes {@link #writeServiceAccount} writes for
+     * {@code serviceAccount}.
+     */
+    public static int serviceAccountSize(@Nullable CharSequence serviceAccount) {
+        final int len = utf8Length(serviceAccount);
+        return QwpVarint.encodedLength(len) + len;
+    }
+
+    /**
      * Writes the body of a {@code CACHE_RESET} frame: msg_kind + reset_mask.
      * {@code resetMask} currently carries only
      * {@link QwpEgressMsgKind#RESET_MASK_DICT}.
@@ -80,6 +90,19 @@ public final class QwpEgressFrameWriter {
         Unsafe.putByte(bufAddr, QwpEgressMsgKind.CACHE_RESET);
         Unsafe.putByte(bufAddr + 1, resetMask);
         return bufAddr + 2;
+    }
+
+    /**
+     * Writes the {@code error_source:u8} trailer of
+     * {@link QwpEgressMsgKind#QUERY_FLAG_VARIABLES} that ends a
+     * {@code QUERY_ERROR}: {@link QwpEgressMsgKind#ERROR_SOURCE_VARIABLES} or
+     * {@link QwpEgressMsgKind#ERROR_SOURCE_SQL}.
+     *
+     * @return address just past the trailer
+     */
+    public static long writeErrorSource(long bufAddr, byte errorSource) {
+        Unsafe.putByte(bufAddr, errorSource);
+        return bufAddr + 1;
     }
 
     /**
@@ -259,6 +282,46 @@ public final class QwpEgressFrameWriter {
             bodyEnd = zoneStart + zoneWritten;
         }
         return bodyEnd;
+    }
+
+    /**
+     * Writes the {@code service_account} trailer of
+     * {@link QwpEgressMsgKind#QUERY_FLAG_SERVICE_ACCOUNT}: the UTF-8 length of
+     * {@code serviceAccount} as a varint, then its UTF-8 bytes, whole. Null or
+     * empty, for a connection that runs as its principal, writes a zero length.
+     * Writes {@link #serviceAccountSize} bytes.
+     *
+     * @return address just past the trailer
+     */
+    public static long writeServiceAccount(long bufAddr, @Nullable CharSequence serviceAccount) {
+        final int len = utf8Length(serviceAccount);
+        final long p = QwpVarint.encode(bufAddr, len);
+        return p + writeUtf8Truncated(p, serviceAccount, len);
+    }
+
+    /**
+     * Returns the number of bytes {@link #writeUtf8Truncated} writes for
+     * {@code s} when nothing truncates it.
+     */
+    private static int utf8Length(@Nullable CharSequence s) {
+        if (s == null) {
+            return 0;
+        }
+        int len = 0;
+        for (int i = 0, n = s.length(); i < n; i++) {
+            final char c = s.charAt(i);
+            if (c < 0x80) {
+                len++;
+            } else if (c < 0x800) {
+                len += 2;
+            } else if (Character.isHighSurrogate(c) && i + 1 < n && Character.isLowSurrogate(s.charAt(i + 1))) {
+                i++;
+                len += 4;
+            } else {
+                len += 3;
+            }
+        }
+        return len;
     }
 
     /**

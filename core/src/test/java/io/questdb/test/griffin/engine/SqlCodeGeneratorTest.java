@@ -8914,6 +8914,32 @@ public class SqlCodeGeneratorTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testUnionCastTypeOfIntervals() throws Exception {
+        final int raw = ColumnType.INTERVAL_RAW;
+        final int micro = ColumnType.INTERVAL_TIMESTAMP_MICRO;
+        final int nano = ColumnType.INTERVAL_TIMESTAMP_NANO;
+        // {typeA, typeB, the union type}
+        final int[][] cases = {
+                {raw, raw, raw},
+                {micro, micro, micro},
+                {nano, nano, nano},
+                // timestamp intervals widen to nanoseconds, as TIMESTAMP does
+                {micro, nano, nano},
+                // a raw lo:hi range has no time unit: validateCast() rejects its cast to this type
+                {raw, micro, micro},
+                {raw, nano, nano},
+                {raw, ColumnType.NULL, raw},
+                {micro, ColumnType.NULL, micro},
+                {nano, ColumnType.NULL, nano},
+        };
+        for (int[] c : cases) {
+            final String message = ColumnType.nameOf(c[0]) + "(" + c[0] + ") and " + ColumnType.nameOf(c[1]) + "(" + c[1] + ')';
+            Assert.assertEquals(message, c[2], SetOperationCasts.getUnionCastType(c[0], c[1]));
+            Assert.assertEquals(message, c[2], SetOperationCasts.getUnionCastType(c[1], c[0]));
+        }
+    }
+
+    @Test
     public void testUnionCastTypeSymmetry() throws Exception {
         for (int typeA = 0; typeA <= ColumnType.INTERVAL; typeA++) {
             for (int typeB = 0; typeB <= typeA; typeB++) {
