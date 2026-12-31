@@ -53,7 +53,8 @@ public class NotFunctionFactory implements FunctionFactory {
             BindCallContext bindContext
     ) {
         if (args.getQuick(0) instanceof ConstantExpression arg) {
-            return bindContext.nextConstant().ofBoolean(!arg.getBooleanValue(), position);
+            final ConstantExpression result = bindContext.nextConstant().ofBoolean(!arg.getBooleanValue(), position);
+            return arg.isInAllFolded() ? result.markInAllFolded() : result;
         }
         return null;
     }
@@ -74,6 +75,11 @@ public class NotFunctionFactory implements FunctionFactory {
     @Override
     public String getSignature() {
         return "not(T)";
+    }
+
+    @Override
+    public boolean isInAllFoldedManaged() {
+        return true;
     }
 
     @Override

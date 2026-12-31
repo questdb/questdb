@@ -1136,6 +1136,11 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     }
 
     @TestOnly
+    public int getPlanConstantPoolCapacity() {
+        return planner.getPlanConstantPoolCapacity();
+    }
+
+    @TestOnly
     public int getPlanFunctionPoolCapacity() {
         return planner.getPlanFunctionPoolCapacity();
     }
@@ -1146,6 +1151,11 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     }
 
     @TestOnly
+    public int getMaxExpressionInAllFoldedColumnsCapacity() {
+        return planner.getMaxExpressionInAllFoldedColumnsCapacity();
+    }
+
+    @TestOnly
     public int getPlanTableColumnCapacity() {
         return planner.getPlanTableColumnCapacity();
     }
@@ -1153,6 +1163,31 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     @TestOnly
     public int getReferencedColumnsCapacity() {
         return planner.getReferencedColumnsCapacity();
+    }
+
+    @TestOnly
+    public int getRetainedInAllFoldedColumnSetCount() {
+        return planner.getRetainedInAllFoldedColumnSetCount();
+    }
+
+    @TestOnly
+    public int getRewriterInAllFoldedColumnIdsCapacity() {
+        return planner.getRewriterInAllFoldedColumnIdsCapacity();
+    }
+
+    @TestOnly
+    public int getTotalExpressionInAllFoldedColumnsCapacity() {
+        return planner.getTotalExpressionInAllFoldedColumnsCapacity();
+    }
+
+    @TestOnly
+    public int getViewDefinitionReadsAuthorizedColumnSetCapacity() {
+        return planner.getViewDefinitionReadsAuthorizedColumnSetCapacity();
+    }
+
+    @TestOnly
+    public int getViewDefinitionReadsAuthorizedColumnsCapacity() {
+        return planner.getViewDefinitionReadsAuthorizedColumnsCapacity();
     }
 
     /**

@@ -96,7 +96,10 @@ public class CoalesceFunctionFactory implements FunctionFactory {
         return switch (tagOf(returnType)) {
             case BOOLEAN, SHORT, BYTE, CHAR -> {
                 final BoundExpression first = args.getQuick(0);
-                yield isNull(first.getDataType()) ? bindContext.nullConstant(returnType, position) : first;
+                if (isNull(first.getDataType())) {
+                    yield bindContext.nullConstant(returnType, position);
+                }
+                yield first;
             }
             default -> null;
         };
@@ -132,6 +135,11 @@ public class CoalesceFunctionFactory implements FunctionFactory {
     @Override
     public String getSignature() {
         return "coalesce(V)";
+    }
+
+    @Override
+    public boolean isInAllFoldedManaged() {
+        return true;
     }
 
     @Override

@@ -1158,7 +1158,7 @@ final class ScalarCompensation implements Mutable {
         pendingConjuncts = null;
         for (int i = 1, n = join.getInputs().size(); i < n; i++) {
             final JoinInput input = join.getInputs().getQuick(i);
-            input.setPostJoinFilter(context.getRewriter().retainConjuncts(input.getPostJoinFilter(), uncompensatedConjuncts));
+            input.setPostJoinFilter(context.getRewriter().retainConjunctsPreservingInAll(input.getPostJoinFilter(), uncompensatedConjuncts));
         }
         final ObjList<BoundExpression> conjuncts = join.getFilterConjuncts();
         for (int i = conjuncts.size() - 1; i > -1; i--) {

@@ -416,7 +416,7 @@ final class CorrelationKeys implements Mutable {
     }
 
     BoundExpression dropEqualities(BoundExpression predicate) throws SqlException {
-        return context.getRewriter().retainConjuncts(predicate, undroppedConjuncts);
+        return context.getRewriter().retainConjunctsPreservingInAll(predicate, undroppedConjuncts);
     }
 
     /**
@@ -531,10 +531,10 @@ final class CorrelationKeys implements Mutable {
         try {
             final boolean isCross = input.getJoinType() == JoinKind.CROSS;
             if (!input.getJoinType().isBarrier()) {
-                input.setPostJoinFilter(context.getRewriter().retainConjuncts(input.getPostJoinFilter(), unkeyedConjuncts));
+                input.setPostJoinFilter(context.getRewriter().retainConjunctsPreservingInAll(input.getPostJoinFilter(), unkeyedConjuncts));
             }
             if (!isCross) {
-                input.setOnResidual(context.getRewriter().retainConjuncts(input.getOnResidual(), unkeyedConjuncts));
+                input.setOnResidual(context.getRewriter().retainConjunctsPreservingInAll(input.getOnResidual(), unkeyedConjuncts));
             }
         } finally {
             keyedJoin = null;

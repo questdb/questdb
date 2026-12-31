@@ -1036,6 +1036,275 @@ public class SqlCompilerRetentionTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testChainedComputedProjectionsInAllFoldedColumnsDoNotGrowExponentially() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE in_all_chain_t (a LONG, b LONG, k SYMBOL)");
+            // 12 chained computed projections, each referencing its inputs 4 times; without deduplication
+            // pushing the IN ALL-folded TRUE carrier down would expand inAllFoldedColumns to 4^12 entries.
+            String inner = "SELECT a, b, k FROM in_all_chain_t";
+            for (int i = 0; i < 12; i++) {
+                inner = "SELECT a + a + a + a AS a, b + b + b + b AS b, k FROM (" + inner + ")";
+            }
+            final String viewSql = "CREATE VIEW v_in_all_chain AS (DECLARE OVERRIDABLE @k := ALL SELECT a FROM ("
+                    + inner
+                    + ") WHERE (k IN @k OR b > 0) AND a > 0)";
+
+            try (
+                    SqlCompilerImpl compiler = new SqlCompilerImpl(engine);
+                    var op = compiler.compile(viewSql, sqlExecutionContext).getOperation()
+            ) {
+                compiler.execute(op, sqlExecutionContext);
+                compiler.clear();
+                final int exprCap = compiler.getMaxExpressionInAllFoldedColumnsCapacity();
+                final int rewriterCap = compiler.getRewriterInAllFoldedColumnIdsCapacity();
+                Assert.assertTrue(
+                        "deduplicated inAllFoldedColumns capacity must stay small, got " + exprCap,
+                        exprCap <= 32
+                );
+                Assert.assertTrue(
+                        "rewriter inAllFoldedColumnIds capacity must stay small, got " + rewriterCap,
+                        rewriterCap <= 64
+                );
+            }
+        });
+    }
+
+    @Test
+    public void testInAllFoldedColumnsCopyDoesNotPinOversizedCapacity() throws Exception {
+        assertMemoryLeak(() -> {
+            final int colCount = OutputSchema.MAX_RETAINED_CAPACITY + 100;
+            final StringSink create = new StringSink();
+            create.put("CREATE TABLE in_all_copy_t (a LONG, b LONG");
+            for (int i = 0; i < colCount; i++) {
+                create.put(", c").put(i).put(" LONG");
+            }
+            create.put(')');
+            execute(create);
+
+            final StringSink viewSql = new StringSink();
+            viewSql.put("CREATE VIEW v_in_all_copy AS (DECLARE OVERRIDABLE @x := ALL SELECT a FROM in_all_copy_t WHERE a > 0 AND (");
+            for (int i = 0; i < colCount; i++) {
+                if (i > 0) {
+                    viewSql.put(" + ");
+                }
+                viewSql.put('c').put(i);
+            }
+            viewSql.put(" > 0 OR b IN @x))");
+
+            try (
+                    SqlCompilerImpl compiler = new SqlCompilerImpl(engine);
+                    var op = compiler.compile(viewSql, sqlExecutionContext).getOperation()
+            ) {
+                compiler.execute(op, sqlExecutionContext);
+                Assert.assertTrue(
+                        "test must collect > MAX_RETAINED_CAPACITY distinct columns into inAllFoldedColumns",
+                        compiler.getRewriterInAllFoldedColumnIdsCapacity() > OutputSchema.MAX_RETAINED_CAPACITY
+                );
+                compiler.clear();
+                final int maxCapacity = compiler.getMaxExpressionInAllFoldedColumnsCapacity();
+                Assert.assertTrue(
+                        "pooled BoundExpression inAllFoldedColumns must trim to <= MAX_RETAINED_CAPACITY, got " + maxCapacity,
+                        maxCapacity <= OutputSchema.MAX_RETAINED_CAPACITY
+                );
+            }
+        });
+    }
+
+    @Test
+    public void testWideInAllConjunctionSharesFoldedColumnsWithoutCopying() throws Exception {
+        assertMemoryLeak(() -> {
+            final int foldedCols = OutputSchema.MAX_RETAINED_CAPACITY + 100;
+            final int conjunctCount = 200;
+            final StringSink create = new StringSink();
+            create.put("CREATE TABLE in_all_conj_t (k SYMBOL");
+            for (int i = 0; i < foldedCols; i++) {
+                create.put(", c").put(i).put(" LONG");
+            }
+            create.put(')');
+            execute(create);
+
+            final StringSink viewSql = new StringSink();
+            viewSql.put("CREATE VIEW v_in_all_conj AS (DECLARE OVERRIDABLE @x := ALL SELECT c0 FROM in_all_conj_t WHERE (");
+            for (int i = 0; i < foldedCols; i++) {
+                if (i > 0) {
+                    viewSql.put(" + ");
+                }
+                viewSql.put('c').put(i);
+            }
+            viewSql.put(" > 0 OR k IN @x)");
+            for (int i = 0; i < conjunctCount; i++) {
+                viewSql.put(" AND c").put(i).put(" > 0");
+            }
+            viewSql.put(')');
+
+            try (
+                    SqlCompilerImpl compiler = new SqlCompilerImpl(engine);
+                    var op = compiler.compile(viewSql, sqlExecutionContext).getOperation()
+            ) {
+                compiler.execute(op, sqlExecutionContext);
+                compiler.clear();
+                final int totalCapacity = compiler.getTotalExpressionInAllFoldedColumnsCapacity();
+                Assert.assertTrue(
+                        "AND chain extending a conjunction must share inAllFoldedColumns instead of copying per conjunct, got totalCapacity=" + totalCapacity,
+                        totalCapacity <= 4 * OutputSchema.MAX_RETAINED_CAPACITY
+                );
+                Assert.assertEquals(0, compiler.getRetainedInAllFoldedColumnSetCount());
+            }
+        });
+    }
+
+    @Test
+    public void testWideInAllFoldedRewriterReturnsRoom() throws Exception {
+        assertMemoryLeak(() -> {
+            final int colCount = OutputSchema.MAX_RETAINED_CAPACITY + 88;
+            final StringSink create = new StringSink();
+            create.put("CREATE TABLE in_all_wide (");
+            for (int i = 0; i < colCount; i++) {
+                if (i > 0) {
+                    create.put(", ");
+                }
+                create.put('c').put(i).put(" INT");
+            }
+            create.put(')');
+            execute(create);
+
+            final StringSink viewSql = new StringSink();
+            viewSql.put("CREATE VIEW v_in_all_wide AS (DECLARE OVERRIDABLE @a := ALL SELECT c0 FROM (SELECT * FROM in_all_wide WHERE ");
+            for (int i = 1; i < colCount; i++) {
+                if (i > 1) {
+                    viewSql.put(" + ");
+                }
+                viewSql.put('c').put(i);
+            }
+            viewSql.put(" > 0) WHERE c0 NOT IN @a)");
+
+            try (
+                    SqlCompilerImpl compiler = new SqlCompilerImpl(engine);
+                    var op = compiler.compile(viewSql, sqlExecutionContext).getOperation()
+            ) {
+                final int floor = compiler.getRewriterInAllFoldedColumnIdsCapacity();
+                final int authColsFloor = compiler.getViewDefinitionReadsAuthorizedColumnsCapacity();
+                final int authSetFloor = compiler.getViewDefinitionReadsAuthorizedColumnSetCapacity();
+                compiler.execute(op, sqlExecutionContext);
+                final int peak = compiler.getRewriterInAllFoldedColumnIdsCapacity();
+                final int authColsPeak = compiler.getViewDefinitionReadsAuthorizedColumnsCapacity();
+                final int authSetPeak = compiler.getViewDefinitionReadsAuthorizedColumnSetCapacity();
+                Assert.assertTrue("expected peak > MAX_RETAINED_CAPACITY, got " + peak, peak > OutputSchema.MAX_RETAINED_CAPACITY);
+                Assert.assertTrue("expected authColsPeak > MAX_RETAINED_CAPACITY, got " + authColsPeak, authColsPeak > OutputSchema.MAX_RETAINED_CAPACITY);
+                Assert.assertTrue("expected authSetPeak > MAX_RETAINED_CAPACITY, got " + authSetPeak, authSetPeak > OutputSchema.MAX_RETAINED_CAPACITY);
+                for (int i = 0; i < RetainedCapacity.WINDOW_USES - 1; i++) {
+                    compileAndClose(compiler, "SELECT 1");
+                }
+                Assert.assertEquals(peak, compiler.getRewriterInAllFoldedColumnIdsCapacity());
+                Assert.assertEquals(authColsPeak, compiler.getViewDefinitionReadsAuthorizedColumnsCapacity());
+                Assert.assertEquals(authSetPeak, compiler.getViewDefinitionReadsAuthorizedColumnSetCapacity());
+                for (int i = 0; i < RetainedCapacity.USES_TO_FLOOR; i++) {
+                    compileAndClose(compiler, "SELECT 1");
+                }
+                Assert.assertEquals(floor, compiler.getRewriterInAllFoldedColumnIdsCapacity());
+                Assert.assertEquals(authColsFloor, compiler.getViewDefinitionReadsAuthorizedColumnsCapacity());
+                Assert.assertEquals(authSetFloor, compiler.getViewDefinitionReadsAuthorizedColumnSetCapacity());
+            }
+        });
+    }
+
+    @Test
+    public void testWideInAllOrAndAndJoinChainsStayLinearAndReleaseColumnSets() throws Exception {
+        assertMemoryLeak(() -> {
+            final int maxCols = 160;
+            final StringSink create = new StringSink();
+            create.put("CREATE TABLE in_all_lin (k SYMBOL");
+            for (int i = 0; i < maxCols; i++) {
+                create.put(", c").put(i).put(" LONG");
+            }
+            create.put(')');
+            execute(create);
+            execute("CREATE TABLE in_all_lin_r (k SYMBOL, r0 LONG, r1 LONG)");
+
+            final int smallN = 80;
+            final int largeN = maxCols;
+            final int[] orSmall = compileWideInAllChainAndMeasure("v_or_small", smallN, true);
+            final int[] orLarge = compileWideInAllChainAndMeasure("v_or_large", largeN, true);
+            Assert.assertTrue(
+                    "OR chain constants must scale linearly: small=" + orSmall[0] + ", large=" + orLarge[0],
+                    orLarge[0] < 3 * orSmall[0]
+            );
+            Assert.assertTrue(
+                    "OR chain functions must scale linearly: small=" + orSmall[1] + ", large=" + orLarge[1],
+                    orLarge[1] < 3 * orSmall[1]
+            );
+            Assert.assertTrue(
+                    "OR chain total inAllFoldedColumns capacity must stay O(N), not O(N^2): small=" + orSmall[2] + ", large=" + orLarge[2],
+                    orLarge[2] < 3 * orSmall[2] && orLarge[2] <= 8 * largeN
+            );
+
+            final int[] andSmall = compileWideInAllChainAndMeasure("v_and_small", smallN, false);
+            final int[] andLarge = compileWideInAllChainAndMeasure("v_and_large", largeN, false);
+            Assert.assertTrue(
+                    "AND/NOT IN ALL chain constants must scale linearly: small=" + andSmall[0] + ", large=" + andLarge[0],
+                    andLarge[0] < 3 * andSmall[0]
+            );
+            Assert.assertTrue(
+                    "AND/NOT IN ALL chain functions must scale linearly: small=" + andSmall[1] + ", large=" + andLarge[1],
+                    andLarge[1] < 3 * andSmall[1]
+            );
+            Assert.assertTrue(
+                    "AND/NOT IN ALL chain total inAllFoldedColumns capacity must stay O(N), not O(N^2): small=" + andSmall[2] + ", large=" + andLarge[2],
+                    andLarge[2] < 3 * andSmall[2] && andLarge[2] <= 8 * largeN
+            );
+
+            // JoinOrdering.place with K pure IN ALL constant filters targeting the SAME join step as an M-term
+            // residual must scale linearly in both K and M (combining at most one carrier per join step instead of
+            // copying the M-term residual K times).
+            final int[] joinSmall = compileWideInAllJoinAndMeasure("v_join_small", 40, 40, false);
+            final int[] joinLarge = compileWideInAllJoinAndMeasure("v_join_large", 80, 80, false);
+            Assert.assertTrue(
+                    "JoinOrdering IN ALL placement functions must scale linearly: small=" + joinSmall[1] + ", large=" + joinLarge[1],
+                    joinLarge[1] < 3 * joinSmall[1]
+            );
+            Assert.assertTrue(
+                    "JoinOrdering IN ALL placement constants must scale linearly: small=" + joinSmall[0] + ", large=" + joinLarge[0],
+                    joinLarge[0] < 3 * joinSmall[0]
+            );
+
+            // JoinOrdering.place with K pure NOT IN ALL constant filters targeting the same join step must merge
+            // FALSE carriers in place in BoundExpressionRewriter.combineConstantFilter (O(K) instead of O(K^2)).
+            final int[] joinFalseSmall = compileWideInAllJoinAndMeasure("v_join_false_small", 40, 10, true);
+            final int[] joinFalseLarge = compileWideInAllJoinAndMeasure("v_join_false_large", 80, 10, true);
+            Assert.assertTrue(
+                    "JoinOrdering NOT IN ALL placement total inAllFoldedColumns capacity must stay O(K): small="
+                            + joinFalseSmall[2] + ", large=" + joinFalseLarge[2],
+                    joinFalseLarge[2] < 3 * joinFalseSmall[2] && joinFalseLarge[2] <= 16 * 80
+            );
+
+            // Right-associative OR and AND/NOT IN ALL chains where the right carrier holds >= 16 folded columns
+            // (past IN_ALL_SET_THRESHOLD so IntHashSet is allocated) reuse the larger carrier in place and release
+            // every IntHashSet on clear(). Nesting the third case under OR prevents SqlUtil.optimiseBooleanNot from
+            // applying De Morgan so AndFunctionFactory's in-place FALSE-carrier branch actually executes.
+            final StringSink rightOrTail = new StringSink();
+            final StringSink rightAndTail = new StringSink();
+            rightOrTail.put("(c1 IN @a)");
+            rightAndTail.put("(c1 NOT IN @a)");
+            for (int i = 2; i < 20; i++) {
+                rightOrTail.put(" OR c").put(i).put(" > 0");
+                rightAndTail.put(" AND c").put(i).put(" > 0");
+            }
+            final String rightOrView = "CREATE VIEW v_right_or AS (DECLARE OVERRIDABLE @a := ALL SELECT c0 FROM in_all_lin WHERE (c0 IN @a) OR (" + rightOrTail + "))";
+            final String rightAndView = "CREATE VIEW v_right_and AS (DECLARE OVERRIDABLE @a := ALL SELECT c0 FROM in_all_lin WHERE (c0 NOT IN @a) AND (" + rightAndTail + "))";
+            final String rightNotAndView = "CREATE VIEW v_right_not_and AS (DECLARE OVERRIDABLE @a := ALL SELECT c0 FROM in_all_lin WHERE ((c0 NOT IN @a) AND (" + rightAndTail + ")) OR c20 > 0)";
+            try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
+                for (String sql : new String[]{rightOrView, rightAndView, rightNotAndView}) {
+                    try (var op = compiler.compile(sql, sqlExecutionContext).getOperation()) {
+                        compiler.execute(op, sqlExecutionContext);
+                    }
+                    compiler.clear();
+                    Assert.assertEquals(0, compiler.getRetainedInAllFoldedColumnSetCount());
+                }
+            }
+        });
+    }
+
+    @Test
     public void testWideNullRejectingFilterReturnsRoom() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE nr_a (x LONG)");
@@ -1586,6 +1855,62 @@ public class SqlCompilerRetentionTest extends AbstractCairoTest {
             compileAndClose(compiler, "SELECT 1");
         }
         compiler.clear();
+    }
+
+    private static int[] compileWideInAllChainAndMeasure(String viewName, int terms, boolean isOr) throws SqlException {
+        final StringSink viewSql = new StringSink();
+        viewSql.put("CREATE VIEW ").put(viewName).put(" AS (DECLARE OVERRIDABLE @a := ALL SELECT c0 FROM in_all_lin WHERE ");
+        viewSql.put(isOr ? "c0 IN @a" : "c0 NOT IN @a");
+        for (int i = 1; i < terms; i++) {
+            viewSql.put(isOr ? " OR c" : " AND c").put(i).put(" > 0");
+        }
+        viewSql.put(')');
+        try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
+            try (var op = compiler.compile(viewSql, sqlExecutionContext).getOperation()) {
+                compiler.execute(op, sqlExecutionContext);
+            }
+            final int constCap = compiler.getPlanConstantPoolCapacity();
+            final int funcCap = compiler.getPlanFunctionPoolCapacity();
+            final int totalInAllCap = compiler.getTotalExpressionInAllFoldedColumnsCapacity();
+            compiler.clear();
+            Assert.assertEquals(
+                    "clear() must release all pooled BoundExpression.inAllFoldedColumnSet instances",
+                    0,
+                    compiler.getRetainedInAllFoldedColumnSetCount()
+            );
+            return new int[]{constCap, funcCap, totalInAllCap};
+        }
+    }
+
+    private static int[] compileWideInAllJoinAndMeasure(String viewName, int inAllFilterCount, int residualTermCount, boolean isNotIn) throws SqlException {
+        final StringSink viewSql = new StringSink();
+        viewSql.put("CREATE VIEW ").put(viewName).put(" AS (DECLARE OVERRIDABLE @a := ALL SELECT l.k FROM in_all_lin l JOIN in_all_lin_r r ON l.k = r.k WHERE (");
+        for (int i = 0; i < residualTermCount; i++) {
+            if (i > 0) {
+                viewSql.put(" + ");
+            }
+            viewSql.put("l.c").put(i);
+        }
+        viewSql.put(" > 0 OR r.r0 > 0)");
+        for (int i = 0; i < inAllFilterCount; i++) {
+            viewSql.put(" AND (l.c").put(i).put(" + r.r0)").put(isNotIn ? " NOT IN @a" : " IN @a");
+        }
+        viewSql.put(')');
+        try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
+            try (var op = compiler.compile(viewSql, sqlExecutionContext).getOperation()) {
+                compiler.execute(op, sqlExecutionContext);
+            }
+            final int constCap = compiler.getPlanConstantPoolCapacity();
+            final int funcCap = compiler.getPlanFunctionPoolCapacity();
+            final int totalInAllCap = compiler.getTotalExpressionInAllFoldedColumnsCapacity();
+            compiler.clear();
+            Assert.assertEquals(
+                    "clear() must release all pooled BoundExpression.inAllFoldedColumnSet instances",
+                    0,
+                    compiler.getRetainedInAllFoldedColumnSetCount()
+            );
+            return new int[]{constCap, funcCap, totalInAllCap};
+        }
     }
 
     private static StringSink cteChain(int levels) {

@@ -38,6 +38,37 @@ public class DateTruncFunctionFactoryTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testIdentityUnitOnNonTimestampColumns() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (sym SYMBOL, s STRING, vc VARCHAR, dt DATE, i INT, l LONG)");
+            execute("""
+                    INSERT INTO t VALUES
+                        (null, null, null, null, null, null),
+                        ('abc', 'abc', 'abc', '2020-01-01'::date, 7, 9L),
+                        ('xyz', 'xyz', 'xyz', '2021-01-01'::date, -1, 0L)
+                    """);
+            assertQuery("""
+                    SELECT
+                        DATE_TRUNC('nanosecond', sym) AS sym_t,
+                        DATE_TRUNC('nanosecond', s) AS s_t,
+                        DATE_TRUNC('nanosecond', vc) AS vc_t,
+                        DATE_TRUNC('microsecond', dt) AS dt_t,
+                        DATE_TRUNC('microsecond', i) AS i_t,
+                        DATE_TRUNC('microsecond', l) AS l_t
+                    FROM t
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            sym_t\ts_t\tvc_t\tdt_t\ti_t\tl_t
+                            \t\t\t\tnull\tnull
+                            abc\tabc\tabc\t2020-01-01T00:00:00.000Z\t7\t9
+                            xyz\txyz\txyz\t2021-01-01T00:00:00.000Z\t-1\t0
+                            """);
+        });
+    }
+
+    @Test
     public void testInvalidKind() throws Exception {
         assertQuery("select DATE_TRUNC('invalid', TIMESTAMP '2000-12-17T02:09:30.111111Z') as truncated")
                 .fails(18, "invalid unit 'invalid'");

@@ -60,6 +60,7 @@ public final class ConstantExpression extends BoundExpression {
     private long hh;
     private long hl;
     private IntervalSearch intervalSearch;
+    private boolean isInAllFolded;
     private boolean isLiteral;
     private long lh;
     private long longValue;
@@ -91,6 +92,7 @@ public final class ConstantExpression extends BoundExpression {
         hl = 0;
         lh = 0;
         intervalSearch = null;
+        isInAllFolded = false;
         isLiteral = false;
         long256.setAll(0, 0, 0, 0);
         source = null;
@@ -558,6 +560,13 @@ public final class ConstantExpression extends BoundExpression {
     }
 
     /**
+     * Whether this boolean constant came from folding {@code x IN ALL} (or a boolean connective decided by one).
+     */
+    public boolean isInAllFolded() {
+        return isInAllFolded;
+    }
+
+    /**
      * The value is spelled in SQL as a literal, optionally negated, rather than folded from an expression.
      */
     public boolean isLiteral() {
@@ -617,7 +626,8 @@ public final class ConstantExpression extends BoundExpression {
         return getDataType() == that.getDataType() && longValue == that.longValue && hh == that.hh && hl == that.hl && lh == that.lh
                 && (value == that.value
                 || value instanceof CharSequence text && that.value instanceof CharSequence other && Chars.equals(text, other)
-                || value instanceof Utf8Sequence text && that.value instanceof Utf8Sequence other && Utf8s.equals(text, other));
+                || value instanceof Utf8Sequence text && that.value instanceof Utf8Sequence other && Utf8s.equals(text, other)
+                || value instanceof Long256 a && that.value instanceof Long256 b && a.equals(b));
     }
 
     /**
@@ -650,6 +660,11 @@ public final class ConstantExpression extends BoundExpression {
         return hash;
     }
 
+    public ConstantExpression markInAllFolded() {
+        isInAllFolded = true;
+        return this;
+    }
+
     public ConstantExpression markLiteral() {
         isLiteral = true;
         return this;
@@ -671,6 +686,7 @@ public final class ConstantExpression extends BoundExpression {
         hl = that.hl;
         lh = that.lh;
         longValue = that.longValue;
+        isInAllFolded = that.isInAllFolded;
         isLiteral = that.isLiteral;
         intervalSearch = that.intervalSearch;
         administrativeFact = that.administrativeFact;
@@ -913,6 +929,7 @@ public final class ConstantExpression extends BoundExpression {
                 && hh == 0
                 && hl == 0
                 && intervalSearch == null
+                && !isInAllFolded
                 && !isLiteral
                 && lh == 0
                 && long256.equals(Long256Impl.ZERO_LONG256)

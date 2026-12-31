@@ -82,6 +82,7 @@ final class TemporalLiteralBinder implements Mutable {
     private final LongList memberIntervals;
     private final StringSink memberSink = new StringSink();
     private final FunctionResolver resolver;
+    private boolean isLastFoldInAll;
     private int peakInstants;
 
     TemporalLiteralBinder(
@@ -111,8 +112,13 @@ final class TemporalLiteralBinder implements Mutable {
 
     void reset() {
         droppedMembers.clear();
+        isLastFoldInAll = false;
         memberIntervals.clear();
         memberSink.clear();
+    }
+
+    boolean isLastFoldInAll() {
+        return isLastFoldInAll;
     }
 
     static boolean isCaseText(int type) {
@@ -416,10 +422,19 @@ final class TemporalLiteralBinder implements Mutable {
                 droppedMembers.add(i);
             }
         }
+        if (!isMatchable) {
+            for (int i = 1, n = arguments.size(); i < n; i++) {
+                if (arguments.getQuick(i) instanceof ConstantExpression c && c.isInAllFolded()) {
+                    isLastFoldInAll = true;
+                    break;
+                }
+            }
+            return FOLD_FALSE;
+        }
         if (droppedMembers.size() > 0) {
             dropMembers(positions);
         }
-        return isMatchable ? FOLD_NONE : FOLD_FALSE;
+        return FOLD_NONE;
     }
 
     /**
@@ -458,11 +473,15 @@ final class TemporalLiteralBinder implements Mutable {
                 retained = droppedMembers.getQuick(0);
             }
         }
+        final boolean isPreservingViewInAll = ctx.isViewDefinitionCompile && ctx.valueSubqueryDepth == 0;
         int kept = droppedMembers.getQuick(0);
         for (int i = kept, k = 0; i < count; i++) {
             if (k < droppedCount && droppedMembers.getQuick(k) == i) {
                 k++;
-                if (i != retained && RequirementFact.firstAdministrative(arguments.getQuick(i)) == null) {
+                final BoundExpression arg = arguments.getQuick(i);
+                if (i != retained
+                        && RequirementFact.firstAdministrative(arg) == null
+                        && !(isPreservingViewInAll && (arg.hasInAllFoldedColumns() || arg.hasFoldedSubqueries() || binder.hasInAllFolded(arg)))) {
                     continue;
                 }
                 final ComparedInstant instant = argumentInstants.getQuick(i);
@@ -539,6 +558,11 @@ final class TemporalLiteralBinder implements Mutable {
         final ConstantExpression replacement = type == ColumnType.DATE
                 ? ctx.planNodes.constants.next().ofDate(value, position)
                 : ctx.planNodes.constants.next().ofTimestamp(value, type, position);
+        if (ctx.isViewDefinitionCompile && ctx.valueSubqueryDepth == 0 && binder.hasInAllFolded(argument)) {
+            replacement.markInAllFolded();
+            binder.collectInAllFoldedColumns(replacement, argument);
+        }
+        replacement.copyFoldedSubqueriesFrom(argument);
         final CharSequence text = literalText(argument);
         if (text != null && argumentInstants.getQuick(index).isLiteralOf(value, type)) {
             FunctionBinder.markSource(replacement, argument);
@@ -594,6 +618,8 @@ final class TemporalLiteralBinder implements Mutable {
     void attachIntervalSearch(int index, IntervalSearch search) {
         final ConstantExpression bound = (ConstantExpression) arguments.getQuick(index);
         final ConstantExpression searched = ctx.planNodes.constants.next().of(bound, bound.getSource()).withIntervalSearch(search);
+        searched.copyFoldedSubqueriesFrom(bound);
+        searched.copyInAllFoldedColumnsFrom(bound);
         arguments.setQuick(index, searched);
     }
 
@@ -651,6 +677,7 @@ final class TemporalLiteralBinder implements Mutable {
             @Nullable IntList positions,
             SqlExecutionContext executionContext
     ) throws SqlException {
+        isLastFoldInAll = false;
         final int count = arguments.size();
         final FunctionFactory factory = overload.getFactory();
         if (factory.isMembershipTest()) {
@@ -667,14 +694,19 @@ final class TemporalLiteralBinder implements Mutable {
             final int folded;
             if (reading != TemporalReading.SYMMETRIC) {
                 folded = canonicalizeTemporalConstant(operator, operandIndex, i, reading);
+                if (folded != FOLD_NONE) {
+                    isLastFoldInAll = arguments.getQuick(i) instanceof ConstantExpression c && c.isInAllFolded();
+                    return folded;
+                }
             } else if (bound < 0) {
                 bound = i;
-                continue;
             } else {
                 folded = canonicalizeTemporalBounds(operator, operandIndex, bound, i);
-            }
-            if (folded != FOLD_NONE) {
-                return folded;
+                if (folded != FOLD_NONE) {
+                    isLastFoldInAll = arguments.getQuick(bound) instanceof ConstantExpression c && c.isInAllFolded()
+                            || arguments.getQuick(i) instanceof ConstantExpression c2 && c2.isInAllFolded();
+                    return folded;
+                }
             }
         }
         return FOLD_NONE;

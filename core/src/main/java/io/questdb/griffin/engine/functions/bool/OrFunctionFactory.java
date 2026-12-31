@@ -25,6 +25,7 @@
 package io.questdb.griffin.engine.functions.bool;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.griffin.BindCallContext;
@@ -57,10 +58,59 @@ public class OrFunctionFactory implements FunctionFactory {
         final BoundExpression left = args.getQuick(0);
         final BoundExpression right = args.getQuick(1);
         if (left instanceof ConstantExpression leftConst) {
-            return leftConst.getBooleanValue() ? bindContext.nextConstant().ofBoolean(true, position) : right;
+            if (leftConst.getBooleanValue()) {
+                if (right instanceof ConstantExpression rightConst && rightConst.getBooleanValue() && !rightConst.isInAllFolded()) {
+                    return bindContext.nextConstant().ofBoolean(true, position);
+                }
+                if (leftConst.isInAllFolded()) {
+                    bindContext.markInAllFoldedDecision();
+                    if (right instanceof ConstantExpression rightConst
+                            && rightConst.getBooleanValue()
+                            && rightConst.isInAllFolded()
+                            && rightConst.getInAllFoldedColumnCount() > leftConst.getInAllFoldedColumnCount()) {
+                        return right;
+                    }
+                    return left;
+                }
+                return bindContext.nextConstant().ofBoolean(true, position);
+            }
+            if (right instanceof ConstantExpression rightConst) {
+                if (leftConst.isInAllFolded() && !rightConst.isInAllFolded()) {
+                    if (rightConst.getBooleanValue()) {
+                        return right;
+                    }
+                    if (leftConst.getDataType() == ColumnType.BOOLEAN) {
+                        bindContext.markInAllFoldedDecision();
+                        return left;
+                    }
+                    return bindContext.nextConstant().ofBoolean(false, position).markInAllFolded();
+                }
+                if (!rightConst.getBooleanValue() && leftConst.isInAllFolded() && rightConst.isInAllFolded()
+                        && leftConst.getInAllFoldedColumnCount() >= rightConst.getInAllFoldedColumnCount()) {
+                    if (rightConst.hasInAllFoldedColumns()) {
+                        bindContext.markInAllFoldedDecision();
+                    }
+                    return left;
+                }
+            }
+            if (leftConst.hasInAllFoldedColumns()
+                    && !(right instanceof ConstantExpression rightConst && rightConst.getBooleanValue() && !rightConst.isInAllFolded())) {
+                bindContext.markInAllFoldedDecision();
+            }
+            return right;
         }
         if (right instanceof ConstantExpression rightConst) {
-            return rightConst.getBooleanValue() ? bindContext.nextConstant().ofBoolean(true, position) : left;
+            if (rightConst.getBooleanValue()) {
+                if (rightConst.isInAllFolded()) {
+                    bindContext.markInAllFoldedDecision();
+                    return right;
+                }
+                return bindContext.nextConstant().ofBoolean(true, position);
+            }
+            if (rightConst.hasInAllFoldedColumns()) {
+                bindContext.markInAllFoldedDecision();
+            }
+            return left;
         }
         return null;
     }
@@ -81,6 +131,11 @@ public class OrFunctionFactory implements FunctionFactory {
     @Override
     public String getSignature() {
         return "or(TT)";
+    }
+
+    @Override
+    public boolean isInAllFoldedManaged() {
+        return true;
     }
 
     @Override

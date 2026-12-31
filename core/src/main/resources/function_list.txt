@@ -583,6 +583,7 @@ io.questdb.griffin.engine.functions.bool.BetweenTimestampCursorHiFunctionFactory
 io.questdb.griffin.engine.functions.bool.InUuidFunctionFactory
 io.questdb.griffin.engine.functions.bool.InLong256FunctionFactory
 io.questdb.griffin.engine.functions.bool.InTimestampIntervalFunctionFactory
+io.questdb.griffin.engine.functions.bool.InAllFunctionFactory
 
 # 'all'
 io.questdb.griffin.engine.functions.bool.AllNotEqStrFunctionFactory

@@ -601,7 +601,17 @@ public final class LogicalPlans {
     }
 
     public static boolean isColumnProjection(ProjectPlan project) {
-        return !project.hasUpdateConversions() && isColumnReferenceProjection(project);
+        if (project.hasUpdateConversions()) {
+            return false;
+        }
+        for (int i = 0, n = project.getExpressions().size(); i < n; i++) {
+            if (!(project.getExpressions().getQuick(i) instanceof ColumnExpression column)
+                    || column.hasFoldedSubqueries()
+                    || column.hasInAllFoldedColumns()) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /**
@@ -609,7 +619,8 @@ public final class LogicalPlans {
      */
     public static boolean isColumnReferenceProjection(ProjectPlan project) {
         for (int i = 0, n = project.getExpressions().size(); i < n; i++) {
-            if (!(project.getExpressions().getQuick(i) instanceof ColumnExpression column) || column.hasFoldedSubqueries()) {
+            if (!(project.getExpressions().getQuick(i) instanceof ColumnExpression column)
+                    || column.hasFoldedSubqueries()) {
                 return false;
             }
         }

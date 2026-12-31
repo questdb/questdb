@@ -340,6 +340,10 @@ final class ColumnPruning implements OptimiserPass {
     }
 
     private LogicalPlan prune(LogicalPlan root) throws SqlException {
+        if (context.getRewriter().isPreservingViewSubqueries()) {
+            columnReads.ofPlan(root, requiredColumnIds);
+            context.getRewriter().harvestAndMarkInAllColumns(root, requiredColumnIds);
+        }
         pruneAncestors.clear();
         sortRequiredColumnIds.clear();
         prunedRoot = root;

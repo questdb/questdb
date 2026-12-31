@@ -481,7 +481,7 @@ public class FunctionBinderCallTest extends AbstractCairoTest {
             TestUtils.assertEquals("", failures);
             Assert.assertEquals("[cast(oV), current_setting(s), typeOf(V)]", reading.toString());
             Assert.assertEquals(
-                    "[VARCHAR(I), cast(Sq), current_schemas(T), format_type(II), pg_catalog.age(L), pg_catalog.current_schemas(T), "
+                    "[VARCHAR(I), cast(Sq), current_schemas(T), format_type(II), in:all(V), pg_catalog.age(L), pg_catalog.current_schemas(T), "
                             + "pg_catalog.pg_get_expr(SI), pg_catalog.pg_get_expr(SIT), pg_catalog.pg_get_partkeydef(I), "
                             + "pg_catalog.pg_get_userbyid(I), pg_catalog.pg_table_is_visible(I), pg_get_expr(SI), pg_get_expr(SIT), "
                             + "pg_get_partkeydef(I)]",

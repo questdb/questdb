@@ -27,6 +27,7 @@ package io.questdb.griffin.optimiser;
 import io.questdb.griffin.plan.logical.AggregatePlan;
 import io.questdb.griffin.plan.logical.BindVariableExpression;
 import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.BoundExpressionRewriter;
 import io.questdb.griffin.plan.logical.ColumnExpression;
 import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.griffin.plan.logical.ExpressionVisitor;
@@ -302,11 +303,14 @@ final class WindowCallMerge implements OptimiserPass, PlanExpressionVisitor, Exp
         lowerWindows.clear();
         lowerCallIndexes.clear();
         final LogicalPlan scope = window.getChild();
+        final boolean isPreservingView = context.getRewriter().isPreservingViewSubqueries();
         for (LogicalPlan plan = scope; plan instanceof ProjectPlan || plan instanceof WindowPlan; plan = plan.inputAt(0)) {
             if (plan instanceof WindowPlan lower) {
                 for (int i = 0, n = lower.getFunctions().size(); i < n; i++) {
+                    final FunctionExpression lowerCall = lower.getFunctions().getQuick(i);
                     if (scope.getOutput().getColumnIndexById(lower.getFunctionColumnIds().getQuick(i)) >= 0
-                            && !LogicalPlans.isVolatile(lower.getFunctions().getQuick(i))) {
+                            && !LogicalPlans.isVolatile(lowerCall)
+                            && (!isPreservingView || !hasInAllFoldedColumns(lowerCall, lower.getSpecs().getQuick(i)))) {
                         lowerWindows.add(lower);
                         lowerCallIndexes.add(i);
                     }
@@ -322,14 +326,32 @@ final class WindowCallMerge implements OptimiserPass, PlanExpressionVisitor, Exp
         }
     }
 
+    private boolean hasInAllFoldedColumns(FunctionExpression call, WindowSpec spec) {
+        final BoundExpressionRewriter rewriter = context.getRewriter();
+        if (rewriter.hasAnyInAllFoldedColumns(call)) {
+            return true;
+        }
+        if (spec.getAnchor() != null && rewriter.hasAnyInAllFoldedColumns(spec.getAnchor())) {
+            return true;
+        }
+        final ObjList<BoundExpression> partitionBy = spec.getPartitionBy();
+        for (int i = 0, n = partitionBy.size(); i < n; i++) {
+            if (rewriter.hasAnyInAllFoldedColumns(partitionBy.getQuick(i))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private void mergeEqualCalls(WindowPlan window) {
         if (tmpColumnMap.size() > 0) {
             tmpColumnMap.clear();
         }
         indexLowerCalls(window);
+        final boolean isPreservingView = context.getRewriter().isPreservingViewSubqueries();
         for (int i = 0, n = window.getFunctions().size(); i < n; i++) {
             final FunctionExpression call = window.getFunctions().getQuick(i);
-            if (!LogicalPlans.isVolatile(call)) {
+            if (!LogicalPlans.isVolatile(call) && (!isPreservingView || !hasInAllFoldedColumns(call, window.getSpecs().getQuick(i)))) {
                 callNext.setQuick(i, hashCall(call, window.getSpecs().getQuick(i), window.getChild()));
             }
         }
@@ -339,7 +361,7 @@ final class WindowCallMerge implements OptimiserPass, PlanExpressionVisitor, Exp
         int consumerCount = -1;
         for (int i = 0, n = window.getFunctions().size(); i < n; i++) {
             final FunctionExpression call = window.getFunctions().getQuick(i);
-            if (LogicalPlans.isVolatile(call)) {
+            if (LogicalPlans.isVolatile(call) || isPreservingView && hasInAllFoldedColumns(call, window.getSpecs().getQuick(i))) {
                 continue;
             }
             final int hash = callNext.getQuick(i);
