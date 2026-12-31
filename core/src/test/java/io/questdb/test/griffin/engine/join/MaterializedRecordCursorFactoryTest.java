@@ -79,7 +79,6 @@ import io.questdb.std.Unsafe;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.QueryAssertion;
-import io.questdb.test.cairo.Overrides;
 import io.questdb.test.griffin.CustomisableRunnable;
 import io.questdb.test.mp.TestWorkerPool;
 import io.questdb.test.tools.CountingSqlExecutionCircuitBreaker;
@@ -263,8 +262,9 @@ public class MaterializedRecordCursorFactoryTest extends AbstractCairoTest {
 
     @Test
     public void testCopiesInBatchesUntilMemoryLimit() throws Exception {
-        Overrides.assumeLegacyEngine("Tests legacy MaterializedRecordCursorFactory batch-copy memory accounting over a zero-overhead legacy base cursor");
+        // Tests legacy MaterializedRecordCursorFactory batch-copy memory accounting over a legacy base cursor.
         // The 24-byte rows reach the limit inside a batch rather than on a batch boundary.
+        setProperty(PropertyKey.CAIRO_SQL_QUERY_ENGINE, QueryEngine.LEGACY.getName());
         setProperty(PropertyKey.CAIRO_SQL_HASH_JOIN_LIGHT_VALUE_PAGE_SIZE, 256);
         setProperty(PropertyKey.CAIRO_MAT_VIEW_REFRESH_MEMORY_LIMIT_BYTES, 10_000);
         run((engine, compiler, context) -> {
@@ -389,9 +389,10 @@ public class MaterializedRecordCursorFactoryTest extends AbstractCairoTest {
 
     @Test
     public void testLaxCopyCountsRowsInEveryState() throws Exception {
-        Overrides.assumeLegacyEngine("Tests legacy MaterializedRecordCursorFactory lax-copy state accounting over a zero-overhead legacy base cursor");
+        // Tests legacy MaterializedRecordCursorFactory lax-copy state accounting over a legacy base cursor.
         // calculateSize() and skipRows() copy the base rows they pass, replay the copied ones, and stream once the copy
         // is gone.
+        setProperty(PropertyKey.CAIRO_SQL_QUERY_ENGINE, QueryEngine.LEGACY.getName());
         setProperty(PropertyKey.CAIRO_MAT_VIEW_REFRESH_MEMORY_LIMIT_BYTES, LAX_COPY_LIMIT);
         run((engine, compiler, context) -> withLaxCopy(engine, compiler, context, LAX_COPY_BASE, (tracker, cursor) -> {
             final RecordCursor.Counter counter = new RecordCursor.Counter();
@@ -462,22 +463,25 @@ public class MaterializedRecordCursorFactoryTest extends AbstractCairoTest {
 
     @Test
     public void testLaxCopyFreedByAllocationOnAnotherThread() throws Exception {
-        Overrides.assumeLegacyEngine("Tests legacy MaterializedRecordCursorFactory lax-copy reclamation over a zero-overhead legacy base cursor");
+        // Tests legacy MaterializedRecordCursorFactory lax-copy reclamation over a legacy base cursor.
+        setProperty(PropertyKey.CAIRO_SQL_QUERY_ENGINE, QueryEngine.LEGACY.getName());
         assertLaxCopyFreedByAllocation(true);
     }
 
     @Test
     public void testLaxCopyFreedByAllocationOnOwnerThread() throws Exception {
-        Overrides.assumeLegacyEngine("Tests legacy MaterializedRecordCursorFactory lax-copy reclamation over a zero-overhead legacy base cursor");
+        // Tests legacy MaterializedRecordCursorFactory lax-copy reclamation over a legacy base cursor.
+        setProperty(PropertyKey.CAIRO_SQL_QUERY_ENGINE, QueryEngine.LEGACY.getName());
         assertLaxCopyFreedByAllocation(false);
     }
 
     @Test
     public void testLaxCopyFreedByOwnAppendOnFiberMovingBetweenCarriers() throws Exception {
-        Overrides.assumeLegacyEngine("Tests legacy MaterializedRecordCursorFactory lax-copy fiber reclamation over a zero-overhead legacy base cursor");
+        // Tests legacy MaterializedRecordCursorFactory lax-copy fiber reclamation over a legacy base cursor.
         // The owner's fiber moves to the other carrier at every base row, and the copy's own append passes the limit.
         // Under C2 the owner then failed to see the copy's lock as its own, and spun forever.
         Assume.assumeTrue(workerCount == 0);
+        setProperty(PropertyKey.CAIRO_SQL_QUERY_ENGINE, QueryEngine.LEGACY.getName());
         final int rowCount = 20_000;
         final int roundCount = 20;
         setProperty(PropertyKey.CAIRO_MAT_VIEW_REFRESH_MEMORY_LIMIT_BYTES, 131_072);
@@ -531,9 +535,10 @@ public class MaterializedRecordCursorFactoryTest extends AbstractCairoTest {
 
     @Test
     public void testLaxCopyFreedOnceRowIsCopied() throws Exception {
-        Overrides.assumeLegacyEngine("Tests legacy MaterializedRecordCursorFactory lax-copy locking over a zero-overhead legacy base cursor");
+        // Tests legacy MaterializedRecordCursorFactory lax-copy locking over a legacy base cursor.
         // A thread that frees the copy while the owner copies a row waits for the row, then frees the copy. The probe
         // reclaimer, which the tracker asks before the copy, tells the owner that the thread is about to wait.
+        setProperty(PropertyKey.CAIRO_SQL_QUERY_ENGINE, QueryEngine.LEGACY.getName());
         setProperty(PropertyKey.CAIRO_MAT_VIEW_REFRESH_MEMORY_LIMIT_BYTES, LAX_COPY_LIMIT);
         run((engine, compiler, context) -> {
             final CountDownLatch isAsked = new CountDownLatch(1);
@@ -736,8 +741,9 @@ public class MaterializedRecordCursorFactoryTest extends AbstractCairoTest {
 
     @Test
     public void testLaxCopyRerunsRecomputingBase() throws Exception {
-        Overrides.assumeLegacyEngine("Tests legacy MaterializedRecordCursorFactory lax-copy rerun over a zero-overhead legacy base cursor");
+        // Tests legacy MaterializedRecordCursorFactory lax-copy rerun over a legacy base cursor.
         // A lax copy streams its base once it gives up, so a rewind reruns a stream GROUP BY under it, but not a table.
+        setProperty(PropertyKey.CAIRO_SQL_QUERY_ENGINE, QueryEngine.LEGACY.getName());
         run((engine, compiler, context) -> {
             createTables(engine, context);
             for (boolean isStrict : new boolean[]{true, false}) {
@@ -755,10 +761,11 @@ public class MaterializedRecordCursorFactoryTest extends AbstractCairoTest {
 
     @Test
     public void testLaxCopyRewoundMidwayReplaysThenCopiesOn() throws Exception {
-        Overrides.assumeLegacyEngine("Tests legacy MaterializedRecordCursorFactory lax-copy rewind accounting over a zero-overhead legacy base cursor");
+        // Tests legacy MaterializedRecordCursorFactory lax-copy rewind accounting over a legacy base cursor.
         // A rewind in the middle of the first pass replays the rows copied so far, which no allocation frees meanwhile,
         // and then copies the base from where it stopped. An allocation then frees the copy, and the next rewind runs
         // the base again.
+        setProperty(PropertyKey.CAIRO_SQL_QUERY_ENGINE, QueryEngine.LEGACY.getName());
         setProperty(PropertyKey.CAIRO_MAT_VIEW_REFRESH_MEMORY_LIMIT_BYTES, LAX_COPY_LIMIT);
         run((engine, compiler, context) -> withLaxCopy(engine, compiler, context, LAX_COPY_BASE, (tracker, cursor) -> {
             assertLaxRows(cursor, 100, 1);
@@ -1567,8 +1574,9 @@ public class MaterializedRecordCursorFactoryTest extends AbstractCairoTest {
 
     @Test
     public void testExactPageRetryRetainsCache() throws Exception {
-        Overrides.assumeLegacyEngine("Tests legacy MaterializedRecordCursorFactory exact page retry over a zero-overhead legacy base cursor");
-        assertMemoryLeak(() -> {
+        // Tests legacy MaterializedRecordCursorFactory exact page retry over a legacy base cursor.
+        setProperty(PropertyKey.CAIRO_SQL_QUERY_ENGINE, QueryEngine.LEGACY.getName());
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             for (int maxPages : new int[]{3, 8}) {
                 try (LimitedMemoryTracker tracker = new LimitedMemoryTracker(maxPages == 3 ? 128 : 48)) {
                     sqlExecutionContext.setMemoryTracker(tracker);
@@ -1589,13 +1597,14 @@ public class MaterializedRecordCursorFactoryTest extends AbstractCairoTest {
                     Assert.assertEquals(0, tracker.getUsed());
                 }
             }
-        });
+        }));
     }
 
     @Test
     public void testNoInitialHeadroomAndChangingLimit() throws Exception {
-        Overrides.assumeLegacyEngine("Tests legacy MaterializedRecordCursorFactory headroom accounting over a zero-overhead legacy base cursor");
-        assertMemoryLeak(() -> {
+        // Tests legacy MaterializedRecordCursorFactory headroom accounting over a legacy base cursor.
+        setProperty(PropertyKey.CAIRO_SQL_QUERY_ENGINE, QueryEngine.LEGACY.getName());
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             try (LimitedMemoryTracker tracker = new LimitedMemoryTracker(15)) {
                 sqlExecutionContext.setMemoryTracker(tracker);
                 final CountingFactory base = new CountingFactory(select("SELECT x FROM long_sequence(5)"));
@@ -1621,7 +1630,7 @@ public class MaterializedRecordCursorFactoryTest extends AbstractCairoTest {
                 }
                 Assert.assertEquals(0, tracker.getUsed());
             }
-        });
+        }));
     }
 
     @Test
@@ -1743,8 +1752,9 @@ public class MaterializedRecordCursorFactoryTest extends AbstractCairoTest {
 
     @Test
     public void testSharedCopyReportsSizeCheapAsPrimary() throws Exception {
-        Overrides.assumeLegacyEngine("Tests legacy MaterializedRecordCursorFactory shared-cursor isSizeCheap() over legacy HashJoinRecordCursorFactory");
-        assertMemoryLeak(() -> {
+        // Tests legacy MaterializedRecordCursorFactory shared-cursor isSizeCheap() over legacy HashJoinRecordCursorFactory.
+        setProperty(PropertyKey.CAIRO_SQL_QUERY_ENGINE, QueryEngine.LEGACY.getName());
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             execute("CREATE TABLE a AS (SELECT x::INT k FROM long_sequence(3))");
             execute("CREATE TABLE b AS (SELECT x::INT k FROM long_sequence(3))");
             try (SqlCompiler compiler = engine.getSqlCompiler()) {
@@ -1766,7 +1776,7 @@ public class MaterializedRecordCursorFactoryTest extends AbstractCairoTest {
                     }
                 }
             }
-        });
+        }));
     }
 
     @Test
@@ -1986,8 +1996,9 @@ public class MaterializedRecordCursorFactoryTest extends AbstractCairoTest {
 
     @Test
     public void testVariableWidthAuxiliaryHeadroom() throws Exception {
-        Overrides.assumeLegacyEngine("Tests legacy MaterializedRecordCursorFactory variable-width auxiliary headroom over a zero-overhead legacy base cursor");
-        assertMemoryLeak(() -> {
+        // Tests legacy MaterializedRecordCursorFactory variable-width auxiliary headroom over a legacy base cursor.
+        setProperty(PropertyKey.CAIRO_SQL_QUERY_ENGINE, QueryEngine.LEGACY.getName());
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             for (long limit : new long[]{131_072, 139_264, 270_336}) {
                 try (LimitedMemoryTracker tracker = new LimitedMemoryTracker(limit)) {
                     sqlExecutionContext.setMemoryTracker(tracker);
@@ -2007,7 +2018,7 @@ public class MaterializedRecordCursorFactoryTest extends AbstractCairoTest {
                     Assert.assertEquals(0, tracker.getUsed());
                 }
             }
-        });
+        }));
     }
 
     @Test

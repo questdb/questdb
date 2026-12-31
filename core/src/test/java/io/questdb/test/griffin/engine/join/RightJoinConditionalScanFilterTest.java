@@ -41,6 +41,7 @@ import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.functions.BooleanFunction;
@@ -62,7 +63,6 @@ import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
 import io.questdb.std.str.Path;
 import io.questdb.test.AbstractCairoTest;
-import io.questdb.test.cairo.Overrides;
 import io.questdb.test.tools.BindVarTuple;
 import io.questdb.test.tools.BindVariableTestSetter;
 import io.questdb.test.tools.CountingSqlExecutionCircuitBreaker;
@@ -1065,8 +1065,9 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
     // interval scan when the guard is false, the whole table when it is true or fails on a value.
     @Test
     public void testConditionalReadServesPageFramesOfThePickedRead() throws Exception {
-        Overrides.assumeLegacyEngine("Tests legacy ConditionalFilterRecordCursorFactory PageFrameCursor delegation");
-        assertMemoryLeak(() -> {
+        // Tests legacy ConditionalFilterRecordCursorFactory PageFrameCursor delegation.
+        setProperty(PropertyKey.CAIRO_SQL_QUERY_ENGINE, QueryEngine.LEGACY.getName());
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             execute("CREATE TABLE cr (k INT, s SYMBOL INDEX, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("""
                     INSERT INTO cr VALUES (2, 'a', '2024-01-05T01:00:00.000000Z'), (1, 'b', '2024-01-06T01:00:00.000000Z'),
@@ -1079,7 +1080,7 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             execute("INSERT INTO cv SELECT k, s, ts FROM cr");
             assertConditionalFrames("SELECT k, s FROM cv WHERE s = 'b'", "SELECT k, s FROM cv", true, false, 1, 3);
             assertConditionalFrames("SELECT k, s FROM cv", "SELECT k, s FROM cv WHERE s = 'b'", true, false, 3, 1);
-        });
+        }));
     }
 
     // Over the NULL row, x = 0 is false and so is the AND over it, which leaves the OR its other argument: the guard

@@ -189,7 +189,7 @@ final class CorrelationKeys implements Mutable {
      * expression of the body reads.
      */
     private boolean canCarryType(ColumnExpression column, OuterColumnExpression outer, boolean isDomainKey) {
-        if (LogicalPlans.isFloatingPoint(column.getDataType()) || LogicalPlans.isFloatingPoint(outer.getDataType())) {
+        if (context.isBatch() && (LogicalPlans.isFloatingPoint(column.getDataType()) || LogicalPlans.isFloatingPoint(outer.getDataType()))) {
             return column.getDataType() == outer.getDataType()
                     && context.isNormalizedFloatKey(column.getColumnId())
                     && context.isNormalizedFloatKey(outer.getColumnId());
@@ -218,7 +218,7 @@ final class CorrelationKeys implements Mutable {
         if (column == null || outer == null || column.getDataType() != outer.getDataType() || ctx.hasOuterAlias(outer.getColumnId())) {
             return;
         }
-        if (LogicalPlans.isFloatingPoint(column.getDataType())
+        if (context.isBatch() && LogicalPlans.isFloatingPoint(column.getDataType())
                 && (!context.isNormalizedFloatKey(column.getColumnId()) || !context.isNormalizedFloatKey(outer.getColumnId()))) {
             return;
         }
@@ -242,7 +242,8 @@ final class CorrelationKeys implements Mutable {
                 || left.isCast() || right.isCast() || !LogicalPlans.isJoinKeyTypeCompatible(left.getDataType(), right.getDataType())) {
             return false;
         }
-        if ((LogicalPlans.isFloatingPoint(left.getDataType()) || LogicalPlans.isFloatingPoint(right.getDataType()))
+        if (context.isBatch()
+                && (LogicalPlans.isFloatingPoint(left.getDataType()) || LogicalPlans.isFloatingPoint(right.getDataType()))
                 && (left.getDataType() != right.getDataType()
                 || !context.isNormalizedFloatKey(left.getColumnId())
                 || !context.isNormalizedFloatKey(right.getColumnId()))) {

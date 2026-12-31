@@ -50,6 +50,7 @@ import io.questdb.cairo.sql.async.WorkStealingStrategyFactory;
 import io.questdb.griffin.DefaultSqlExecutionCircuitBreakerConfiguration;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.Plannable;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.TextPlanSink;
@@ -67,7 +68,6 @@ import io.questdb.std.Numbers;
 import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
-import io.questdb.test.cairo.Overrides;
 import io.questdb.test.mp.TestWorkerPool;
 import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.NotNull;
@@ -154,8 +154,9 @@ public class RightFullJoinScanRampUpTest extends AbstractCairoTest {
                 };
             }
         };
+        // Tests legacy AsyncFilteredRecordCursorFactory local frame ramp-up via WorkStealingStrategy.
+        setProperty(PropertyKey.CAIRO_SQL_QUERY_ENGINE, QueryEngine.LEGACY.getName());
         super.setUp();
-        Overrides.assumeLegacyEngine("Tests legacy AsyncFilteredRecordCursorFactory local frame ramp-up via WorkStealingStrategy");
     }
 
     @Test

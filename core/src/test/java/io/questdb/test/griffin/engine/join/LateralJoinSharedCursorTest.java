@@ -48,6 +48,7 @@ import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.StaticSymbolTable;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.sql.SymbolTableSource;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
@@ -93,7 +94,6 @@ import io.questdb.std.ObjList;
 import io.questdb.std.Unsafe;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.QueryAssertion;
-import io.questdb.test.cairo.Overrides;
 import io.questdb.test.tools.MutationStep;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
@@ -3113,9 +3113,10 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
 
     @Test
     public void testSharedGroupByLifecycleAndFailureUnwinding() throws Exception {
-        Overrides.assumeLegacyEngine("Tests legacy GroupByUtils and GroupByRecordCursorFactory shared-cursor internals");
+        // Tests legacy GroupByUtils and GroupByRecordCursorFactory shared-cursor internals.
         Assume.assumeFalse(enableParallelGroupBy);
-        assertMemoryLeak(() -> {
+        setProperty(PropertyKey.CAIRO_SQL_QUERY_ENGINE, QueryEngine.LEGACY.getName());
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             // 1. GroupByUtils.initSharedFunctions rollback invokes cursorClosedShared() on
             // GroupByFunction entries and cursorClosed() on non-GroupByFunction entries up to
             // initializedCount (never touching unreached trailing entries), folding rollback
@@ -4160,7 +4161,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                 Assert.assertEquals(0, arrayAggArgClosed[0]);
                 Assert.assertEquals(99.0, aggShared.getArray(mapValue).getDouble(0), 0.0);
             }
-        });
+        }));
     }
 
     @Test
@@ -6818,39 +6819,32 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                             |*  2 |   └─Hash Left Join               |       |       1 |
                             |   3 |     ├─Shared Result #1           |       |       1 |
                             |   4 |     │ └─Group By                 |       |       1 |
-                            |*  5 |     │   └─Hash Left Join         |       |       1 |
-                            |   6 |     │     ├─Table Scan           | t     |       1 |
-                            |   7 |     │     └─Hash Build           |       |       1 |
-                            |   8 |     │       └─Group By           |       |       1 |
-                            |   9 |     │         └─Table Scan       | u     |       1 |
-                            |  10 |     └─Hash Build                 |       |       1 |
-                            |  11 |       └─Projection               |       |       1 |
-                            |  12 |         └─Group By               |       |       1 |
-                            |* 13 |           └─Filter               |       |       1 |
-                            |  14 |             └─Cross Join         |       |       1 |
-                            |  15 |               ├─Table Scan       | u     |       1 |
-                            |  16 |               └─Group By         |       |       1 |
-                            |  17 |                 └─Shared Read #1 |       |       1 |
+                            |   5 |     │   └─Table Scan             | t     |       1 |
+                            |   6 |     └─Hash Build                 |       |       1 |
+                            |   7 |       └─Projection               |       |       1 |
+                            |   8 |         └─Group By               |       |       1 |
+                            |*  9 |           └─Filter               |       |       1 |
+                            |  10 |             └─Cross Join         |       |       1 |
+                            |  11 |               ├─Table Scan       | u     |       1 |
+                            |  12 |               └─Group By         |       |       1 |
+                            |  13 |                 └─Shared Read #1 |       |       1 |
                             ------------------------------------------------------------
                             
                                0 - keys: [k]
                                1 - columns: [m.k, coalesce(l.c, 0) AS c]
                                2 - condition: m.n = l.__qdb_outer_ref__1_n
                                3 - rows: stored for 2 readers
-                               4 - keys: [t.k]
+                               4 - keys: [k]
                                    values: [count() AS n]
-                               5 - condition: t.k = l0.__qdb_outer_ref__0_k
-                               8 - keys: [k AS __qdb_outer_ref__0_k]
-                                   values: []
-                              11 - columns: [c, __qdb_outer_ref__1_n]
-                              12 - keys: [__qdb_outer_ref__1.__qdb_outer_ref__1_n]
+                               7 - columns: [c, __qdb_outer_ref__1_n]
+                               8 - keys: [__qdb_outer_ref__1.__qdb_outer_ref__1_n]
                                    values: [count() AS c]
-                              13 - filter: y > __qdb_outer_ref__1.__qdb_outer_ref__1_n
-                              16 - keys: [n AS __qdb_outer_ref__1_n]
+                               9 - filter: y > __qdb_outer_ref__1.__qdb_outer_ref__1_n
+                              12 - keys: [n AS __qdb_outer_ref__1_n]
                                    values: []
                             
                             Note
-                              - operation 14 builds the input that reports fewer rows when it executes and probes the other
+                              - operation 10 builds the input that reports fewer rows when it executes and probes the other
                             """)
                     .withPlan(enableParallelGroupBy ? """
                             Encode sort

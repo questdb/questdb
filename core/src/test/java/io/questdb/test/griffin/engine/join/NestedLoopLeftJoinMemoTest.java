@@ -29,6 +29,7 @@ import io.questdb.cairo.CursorPrinter;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.engine.functions.test.TestLatchedCounterFunctionFactory;
@@ -39,7 +40,6 @@ import io.questdb.std.Numbers;
 import io.questdb.std.Unsafe;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
-import io.questdb.test.cairo.Overrides;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
@@ -374,34 +374,39 @@ public class NestedLoopLeftJoinMemoTest extends AbstractCairoTest {
 
     @Test
     public void testMemoBudgetCapsMultiColumnKeyMap() throws Exception {
-        Overrides.assumeLegacyEngine("Tests legacy NestedLoopLeftJoin memo map cap over 1.5M keys");
-        // 1.5M keys of two columns over two master rows each match no row of s: their map stops growing within the
-        // budget, so the keys it stored scan s once and the rest scan it for both rows
-        assertMemoMapCapped(
-                "CREATE TABLE m AS (SELECT x, -x y FROM long_sequence(1_500_000))",
-                "m.x + m.y < s.v",
-                "[m.x, m.y]"
-        );
+        // Tests legacy NestedLoopLeftJoin memo map cap over 1.5M keys.
+        setProperty(PropertyKey.CAIRO_SQL_QUERY_ENGINE, QueryEngine.LEGACY.getName());
+        withQueryEngine(QueryEngine.LEGACY, () -> {
+            // 1.5M keys of two columns over two master rows each match no row of s: their map stops growing within the
+            // budget, so the keys it stored scan s once and the rest scan it for both rows
+            assertMemoMapCapped(
+                    "CREATE TABLE m AS (SELECT x, -x y FROM long_sequence(1_500_000))",
+                    "m.x + m.y < s.v",
+                    "[m.x, m.y]"
+            );
+        });
     }
 
     @Test
     public void testMemoBudgetCapsVarcharKeyMap() throws Exception {
-        Overrides.assumeLegacyEngine("Tests legacy NestedLoopLeftJoin memo map cap over 1.5M keys");
-        assertMemoMapCapped(
+        // Tests legacy NestedLoopLeftJoin memo map cap over 1.5M keys.
+        setProperty(PropertyKey.CAIRO_SQL_QUERY_ENGINE, QueryEngine.LEGACY.getName());
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoMapCapped(
                 "CREATE TABLE m AS (SELECT x, ('key_' || x)::VARCHAR y FROM long_sequence(1_500_000))",
                 "length(m.y) < s.v",
                 "[m.y]"
-        );
+        ));
     }
 
     @Test
     public void testMemoChainGrowthFailureStopsStoringRowIds() throws Exception {
-        Overrides.assumeLegacyEngine("Tests legacy NestedLoopLeftJoin memo OOM fallback under 0-byte RSS limit");
+        // Tests legacy NestedLoopLeftJoin memo OOM fallback under 0-byte RSS limit.
         // a chain page holds one row id, which key 2 takes; the chain fails to grow for key 3 under the native memory
         // limit, so the memo stores keys 1 and 2 and every later key scans c for each row of r
+        setProperty(PropertyKey.CAIRO_SQL_QUERY_ENGINE, QueryEngine.LEGACY.getName());
         setProperty(PropertyKey.CAIRO_SQL_HASH_JOIN_LIGHT_VALUE_PAGE_SIZE, 16);
         setProperty(PropertyKey.CAIRO_SQL_HASH_JOIN_LIGHT_VALUE_MAX_PAGES, 1_024);
-        assertMemoryLeak(() -> {
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             createProbeTables();
             assertMemoFailure(
                     "SELECT a.k, r.i, c.v FROM a CROSS JOIN UNNEST(ARRAY[1.0, 2.0, 3.0]) r(i) LEFT JOIN c ON test_latched_counter() AND a.x > c.v",
@@ -410,7 +415,7 @@ public class NestedLoopLeftJoinMemoTest extends AbstractCairoTest {
                     1,
                     (2 + 3 * (A_ROWS - 2)) * (long) C_ROWS
             );
-        });
+        }));
     }
 
     @Test
@@ -429,10 +434,11 @@ public class NestedLoopLeftJoinMemoTest extends AbstractCairoTest {
 
     @Test
     public void testMemoKeyFailureFreesMemo() throws Exception {
-        Overrides.assumeLegacyEngine("Tests legacy NestedLoopLeftJoin memo OOM fallback under 0-byte RSS limit");
+        // Tests legacy NestedLoopLeftJoin memo OOM fallback under 0-byte RSS limit.
         // the memo stores the short key of row 1; the map's heap fails to grow for the 300,000-byte key of row 2 under
         // the native memory limit, so the cursor frees the memo and scans c for each row of r from then on
-        assertMemoryLeak(() -> {
+        setProperty(PropertyKey.CAIRO_SQL_QUERY_ENGINE, QueryEngine.LEGACY.getName());
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             createProbeTables();
             execute("""
                     CREATE TABLE m AS (
@@ -446,7 +452,7 @@ public class NestedLoopLeftJoinMemoTest extends AbstractCairoTest {
                     1,
                     4L * C_ROWS
             );
-        });
+        }));
     }
 
     @Test
@@ -539,9 +545,10 @@ public class NestedLoopLeftJoinMemoTest extends AbstractCairoTest {
 
     @Test
     public void testMemoOpenFailureKeepsNoMemo() throws Exception {
-        Overrides.assumeLegacyEngine("Tests legacy NestedLoopLeftJoin memo OOM fallback under 0-byte RSS limit");
+        // Tests legacy NestedLoopLeftJoin memo OOM fallback under 0-byte RSS limit.
         // the memo fails to open under the native memory limit, so every row of r scans c
-        assertMemoryLeak(() -> {
+        setProperty(PropertyKey.CAIRO_SQL_QUERY_ENGINE, QueryEngine.LEGACY.getName());
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             createProbeTables();
             assertMemoFailure(
                     "SELECT a.k, r.i, c.v FROM a CROSS JOIN UNNEST(ARRAY[1.0, 2.0, 3.0]) r(i) LEFT JOIN c ON test_latched_counter() AND a.x > c.v",
@@ -550,7 +557,7 @@ public class NestedLoopLeftJoinMemoTest extends AbstractCairoTest {
                     0,
                     3L * A_ROWS * C_ROWS
             );
-        });
+        }));
     }
 
     @Test
@@ -597,13 +604,23 @@ public class NestedLoopLeftJoinMemoTest extends AbstractCairoTest {
             execute("CREATE TABLE bdup AS (SELECT (1 + (x - 1) % 1_000)::INT k FROM long_sequence(3_000))");
             execute("CREATE TABLE c AS (SELECT (-x)::INT v FROM long_sequence(2_000))");
             final String query = "SELECT a.x, c.v % 50 kk, count() cnt FROM a LEFT JOIN c ON a.x > c.v JOIN bdup b ON a.k = b.k GROUP BY a.x, c.v % 50";
-            assertPlanContains(query, "memoKeys: [a.x]");
             // every a.x matches the 2,000 rows of c, 40 of each remainder, through the 3 rows of bdup of its key
             final String summary = "SELECT count() groups, sum(cnt) cnt, min(cnt) lo, max(cnt) hi, sum(x) x, sum(kk) kk FROM (" + query + ")";
             final String expected = "groups\tcnt\tlo\thi\tx\tkk\n50000\t6000000\t120\t120\t25025000\t-1225000\n";
-            for (long limit : new long[]{3_067_904, 4_366_336, 6_217_728, 9_961_472, 17_952_768}) {
-                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, limit);
-                assertQuery(summary).noLeakCheck().noRandomAccess().expectSize().returns(expected);
+            // Tight 3_067_904-byte bound is calibrated to legacy's Java OrderedMap + memo drop;
+            // run the full tight sweep on LEGACY and verify Batch on limits that fit native HashGroups.
+            withQueryEngine(QueryEngine.LEGACY, () -> {
+                assertPlanContains(query, "memoKeys: [a.x]");
+                for (long limit : new long[]{3_067_904, 4_366_336, 6_217_728, 9_961_472, 17_952_768}) {
+                    setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, limit);
+                    assertQuery(summary).noLeakCheck().noRandomAccess().expectSize().returns(expected);
+                }
+            });
+            if (isBatchEngine()) {
+                for (long limit : new long[]{6_217_728, 9_961_472, 17_952_768}) {
+                    setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, limit);
+                    assertQuery(summary).noLeakCheck().noRandomAccess().expectSize().returns(expected);
+                }
             }
         });
     }

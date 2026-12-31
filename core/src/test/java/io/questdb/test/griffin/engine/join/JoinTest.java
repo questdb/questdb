@@ -65,7 +65,6 @@ import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8s;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.QueryAssertion;
-import io.questdb.test.cairo.Overrides;
 import io.questdb.test.std.TestFilesFacadeImpl;
 import io.questdb.test.tools.CountingSqlExecutionCircuitBreaker;
 import io.questdb.test.tools.TestUtils;
@@ -11281,27 +11280,29 @@ public class JoinTest extends AbstractCairoTest {
                     {"now() > '1960-01-01' AND :flag", "(1960-01-01T00:00:00.000000Z<now() and :flag::boolean)", "now() > '1960-01-01'::TIMESTAMP AND :flag"}
             };
             final String batchPlan = """
-                    -------------------------------------------------
-                    | Id | Operation              | Table | Workers |
-                    -------------------------------------------------
-                    |  0 | Sort                   |       |       1 |
-                    |  1 | └─Projection           |       |       1 |
-                    |* 2 |   └─Hash %s Join%s    |       |       1 |
-                    |* 3 |     ├─Filter           |       |       1 |
-                    |* 4 |     │ └─Hash Join      |       |       1 |
-                    |  5 |     │   ├─Table Scan   | a     |       1 |
-                    |  6 |     │   └─Hash Build   |       |       1 |
-                    |* 7 |     │     └─Table Scan | b     |       1 |
-                    |  8 |     └─Hash Build       |       |       1 |
-                    |  9 |       └─Table Scan     | c     |       1 |
-                    -------------------------------------------------
+                    -----------------------------------------------
+                    | Id | Operation            | Table | Workers |
+                    -----------------------------------------------
+                    |  0 | Sort                 |       |       1 |
+                    |  1 | └─Projection         |       |       1 |
+                    |* 2 |   └─Hash %s Join%s  |       |       1 |
+                    |* 3 |     ├─Filter         |       |       1 |
+                    |* 4 |     │ └─Hash Join    |       |       1 |
+                    |  5 |     │   ├─Table Scan | a     |       1 |
+                    |* 6 |     │   └─Table Scan | b     |       1 |
+                    |  7 |     └─Hash Build     |       |       1 |
+                    |  8 |       └─Table Scan   | c     |       1 |
+                    -----------------------------------------------
                     
                       0 - keys: [ck]
                       1 - columns: [a.k, b2.v AS bv2, c.k AS ck]
                       2 - condition: a.k = c.k
                       3 - filter: %s
                       4 - condition: a.v = b2.v
-                      7 - filter: b2.w > 0
+                      6 - filter: b2.w > 0
+                    
+                    Note
+                      - operation 4 builds the input that reports fewer rows when it executes and probes the other
                     """;
             for (String joinType : new String[]{"Right", "Full"}) {
                 final String pad = "Right".equals(joinType) ? "" : " ";
@@ -11339,25 +11340,27 @@ public class JoinTest extends AbstractCairoTest {
                     """)
                     .noLeakCheck()
                     .withBatchPlan("""
-                            -----------------------------------------------
-                            | Id | Operation            | Table | Workers |
-                            -----------------------------------------------
-                            |  0 | Sort                 |       |       1 |
-                            |  1 | └─Projection         |       |       1 |
-                            |* 2 |   └─Hash Right Join  |       |       1 |
-                            |* 3 |     ├─Hash Join      |       |       1 |
-                            |  4 |     │ ├─Table Scan   | a     |       1 |
-                            |  5 |     │ └─Hash Build   |       |       1 |
-                            |* 6 |     │   └─Table Scan | b     |       1 |
-                            |  7 |     └─Hash Build     |       |       1 |
-                            |  8 |       └─Table Scan   | c     |       1 |
-                            -----------------------------------------------
+                            ----------------------------------------------
+                            | Id | Operation           | Table | Workers |
+                            ----------------------------------------------
+                            |  0 | Sort                |       |       1 |
+                            |  1 | └─Projection        |       |       1 |
+                            |* 2 |   └─Hash Right Join |       |       1 |
+                            |* 3 |     ├─Hash Join     |       |       1 |
+                            |  4 |     │ ├─Table Scan  | a     |       1 |
+                            |* 5 |     │ └─Table Scan  | b     |       1 |
+                            |  6 |     └─Hash Build    |       |       1 |
+                            |  7 |       └─Table Scan  | c     |       1 |
+                            ----------------------------------------------
                             
                               0 - keys: [ck]
                               1 - columns: [a.k, b2.v AS bv2, c.k AS ck]
                               2 - condition: a.k = c.k
                               3 - condition: a.v = b2.v
-                              6 - filter: b2.w > 0
+                              5 - filter: b2.w > 0
+                            
+                            Note
+                              - operation 3 builds the input that reports fewer rows when it executes and probes the other
                             """)
                     .withPlan("""
                             Encode sort

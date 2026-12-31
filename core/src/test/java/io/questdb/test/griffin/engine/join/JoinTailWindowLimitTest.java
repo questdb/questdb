@@ -41,6 +41,7 @@ import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.cairo.sql.async.PageFrameSequence;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.Plannable;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
@@ -64,7 +65,6 @@ import io.questdb.std.Unsafe;
 import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
-import io.questdb.test.cairo.Overrides;
 import io.questdb.test.griffin.fuzz.FuzzConfig;
 import io.questdb.test.mp.TestWorkerPool;
 import io.questdb.test.tools.TestUtils;
@@ -256,11 +256,12 @@ public class JoinTailWindowLimitTest extends AbstractCairoTest {
 
     @Test
     public void testAsyncTailWindowPropagatesErrorsAndOutOfDateExceptions() throws Exception {
-        Overrides.assumeLegacyEngine("hooks legacy PageFrameSequence.setReducedCheckHookForTesting on AsyncFilteredRecordCursorFactory");
+        // Hooks legacy PageFrameSequence.setReducedCheckHookForTesting on AsyncFilteredRecordCursorFactory.
+        setProperty(PropertyKey.CAIRO_SQL_QUERY_ENGINE, QueryEngine.LEGACY.getName());
         setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MIN_ROWS, 5);
         setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 5);
         setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_RAMP_START_ROWS, 5);
-        assertMemoryLeak(() -> {
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             execute("CREATE TABLE t AS (SELECT x::INT id, (x % 5 + 1)::INT k, x::INT v,"
                     + " timestamp_sequence(0, 10_000_000_000L) ts FROM long_sequence(50)) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE w AS (SELECT x::INT k FROM long_sequence(5))");
@@ -366,7 +367,7 @@ public class JoinTailWindowLimitTest extends AbstractCairoTest {
             }
             sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_ENABLED);
 
-        });
+        }));
     }
 
     @Test
@@ -701,12 +702,13 @@ public class JoinTailWindowLimitTest extends AbstractCairoTest {
 
     @Test
     public void testEarlyStopFrameAndTaskCounts() throws Exception {
-        Overrides.assumeLegacyEngine("inspects legacy AsyncFilteredRecordCursorFactory and LastRowsRecordCursorFactory backward frame counts");
+        // Inspects legacy AsyncFilteredRecordCursorFactory and LastRowsRecordCursorFactory backward frame counts.
+        setProperty(PropertyKey.CAIRO_SQL_QUERY_ENGINE, QueryEngine.LEGACY.getName());
         setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MIN_ROWS, 500);
         setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 500);
         setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_RAMP_START_ROWS, 50);
         setProperty(PropertyKey.CAIRO_SQL_PARALLEL_FILTER_DISPATCH_LIMIT, 1);
-        assertMemoryLeak(() -> {
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             execute("CREATE TABLE big AS ("
                     + "SELECT x::INT id, (x % 10)::INT k, (x % 4)::INT g, timestamp_sequence(0, 1_000_000) ts "
                     + "FROM long_sequence(50_000)) TIMESTAMP(ts) PARTITION BY DAY");
@@ -808,7 +810,7 @@ public class JoinTailWindowLimitTest extends AbstractCairoTest {
                     }
                 }
             }
-        });
+        }));
     }
 
     @Test
@@ -1260,12 +1262,13 @@ public class JoinTailWindowLimitTest extends AbstractCairoTest {
 
     @Test
     public void testJoinMasterFiltersEachRowOnce() throws Exception {
-        Overrides.assumeLegacyEngine("inspects legacy AsyncFilteredRecordCursorFactory backward ramped-frame filter evaluation counts");
+        // Inspects legacy AsyncFilteredRecordCursorFactory backward ramped-frame filter evaluation counts.
+        setProperty(PropertyKey.CAIRO_SQL_QUERY_ENGINE, QueryEngine.LEGACY.getName());
         setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MIN_ROWS, 1_000);
         setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 1_000);
         setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_RAMP_START_ROWS, 100);
         setProperty(PropertyKey.CAIRO_SQL_PARALLEL_FILTER_DISPATCH_LIMIT, 1);
-        assertMemoryLeak(() -> {
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             execute("CREATE TABLE m AS ("
                     + "SELECT x::INT id, x::INT k, timestamp_sequence(0, 1_000_000) ts "
                     + "FROM long_sequence(10_000)) TIMESTAMP(ts) PARTITION BY DAY");
@@ -1314,7 +1317,7 @@ public class JoinTailWindowLimitTest extends AbstractCairoTest {
             } finally {
                 TestLatchedCounterFunctionFactory.reset(null);
             }
-        });
+        }));
     }
 
     @Test
@@ -1406,8 +1409,9 @@ public class JoinTailWindowLimitTest extends AbstractCairoTest {
 
     @Test
     public void testLastRowsReadNoFramePastTheOldestRowTheyNeed() throws Exception {
-        Overrides.assumeLegacyEngine("inspects legacy LastRowsRecordCursorFactory backward frame and row counts");
-        assertMemoryLeak(() -> {
+        // Inspects legacy LastRowsRecordCursorFactory backward frame and row counts.
+        setProperty(PropertyKey.CAIRO_SQL_QUERY_ENGINE, QueryEngine.LEGACY.getName());
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             // hourly partitions of 2_800, 3_600 and 3_600 rows from the end
             execute("CREATE TABLE m AS ("
                     + "SELECT x::INT id, x::INT k, timestamp_sequence(0, 1_000_000) ts "
@@ -1420,7 +1424,7 @@ public class JoinTailWindowLimitTest extends AbstractCairoTest {
             // without the ramp-up, a frame holds a partition, and the row 6_000 rows from the end lies in the second
             setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_RAMP_START_ROWS, 0);
             assertLastRowsRead("SELECT m.id, s.k FROM m JOIN s_mid s ON m.k = s.k LIMIT -1", "4001\t4001\n", 2, 6_400);
-        });
+        }));
     }
 
     @Test
@@ -1478,7 +1482,8 @@ public class JoinTailWindowLimitTest extends AbstractCairoTest {
 
     @Test
     public void testMidScanTailWindowDoesNotOverDispatchRampedFrames() throws Exception {
-        Overrides.assumeLegacyEngine("inspects legacy AsyncJitFilteredRecordCursorFactory ramped backward frame dispatch");
+        // Inspects legacy AsyncJitFilteredRecordCursorFactory ramped backward frame dispatch.
+        setProperty(PropertyKey.CAIRO_SQL_QUERY_ENGINE, QueryEngine.LEGACY.getName());
         // High worker count (W=32) with ramped frames on a mid-scan INNER JOIN ... LIMIT -5:
         // 1) MAX_RAMP_WORKER_DIVISOR (16) bounds total ramped frames instead of dividing by W=32.
         // 2) Row-weighted effectiveFrameCount prevents tiny trailing empty ramped frames from
@@ -1487,7 +1492,7 @@ public class JoinTailWindowLimitTest extends AbstractCairoTest {
         setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 10_000);
         setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_RAMP_START_ROWS, 100);
         setProperty(PropertyKey.CAIRO_SQL_PARALLEL_FILTER_DISPATCH_LIMIT, 16);
-        assertMemoryLeak(() -> {
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             execute("CREATE TABLE mid_t AS ("
                     + "SELECT x::INT id, (x % 5)::INT k, x::INT x, timestamp_sequence('2024-01-01'::TIMESTAMP, 100_000L) ts "
                     + "FROM long_sequence(600_000)) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
@@ -1537,7 +1542,7 @@ public class JoinTailWindowLimitTest extends AbstractCairoTest {
                     }
                 }
             }
-        });
+        }));
     }
 
     @Test
@@ -1777,12 +1782,13 @@ public class JoinTailWindowLimitTest extends AbstractCairoTest {
 
     @Test
     public void testStatefulFilterStartsAgainOnOlderFrames() throws Exception {
-        Overrides.assumeLegacyEngine("tests legacy backward frame reset order in AsyncFilteredRecordCursorFactory");
+        // Tests legacy backward frame reset order in AsyncFilteredRecordCursorFactory.
+        setProperty(PropertyKey.CAIRO_SQL_QUERY_ENGINE, QueryEngine.LEGACY.getName());
         setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MIN_ROWS, 1_000);
         setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 1_000);
         setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_RAMP_START_ROWS, 100);
         setProperty(PropertyKey.CAIRO_SQL_PARALLEL_FILTER_DISPATCH_LIMIT, 1);
-        assertMemoryLeak(() -> {
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             execute("CREATE TABLE m AS ("
                     + "SELECT x::INT id, x::INT k, timestamp_sequence(0, 1_000_000) ts "
                     + "FROM long_sequence(10_000)) TIMESTAMP(ts) PARTITION BY DAY");
@@ -1816,7 +1822,7 @@ public class JoinTailWindowLimitTest extends AbstractCairoTest {
                     }
                 }
             }
-        });
+        }));
     }
 
     @Test

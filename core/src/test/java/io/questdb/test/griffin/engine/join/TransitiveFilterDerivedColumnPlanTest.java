@@ -286,27 +286,29 @@ public class TransitiveFilterDerivedColumnPlanTest extends AbstractCairoTest {
             assertQuery(groupByMaxSql)
                     .noLeakCheck()
                     .withBatchPlan("""
-                            -----------------------------------------------
-                            | Id | Operation            | Table | Workers |
-                            -----------------------------------------------
-                            |  0 | Projection           |       |       1 |
-                            |* 1 | └─Hash Join          |       |       1 |
-                            |* 2 |   ├─Filter           |       |       1 |
-                            |  3 |   │ └─Group By       |       |       1 |
-                            |  4 |   │   └─Table Scan   | g1    |       1 |
-                            |  5 |   └─Hash Build       |       |       1 |
-                            |* 6 |     └─Filter         |       |       1 |
-                            |  7 |       └─Group By     |       |       1 |
-                            |  8 |         └─Table Scan | g2    |       1 |
-                            -----------------------------------------------
+                            -------------------------------------------------
+                            | Id | Operation              | Table | Workers |
+                            -------------------------------------------------
+                            |  0 | Projection             |       |       1 |
+                            |* 1 | └─Hash Join            |       |       1 |
+                            |* 2 |   ├─Filter             |       |       1 |
+                            |  3 |   │ └─Group By         |       |       1 |
+                            |  4 |   │   └─Table Scan     | g1    |       1 |
+                            |  5 |   └─Hash Build         |       |       1 |
+                            |  6 |     └─Projection       |       |       1 |
+                            |* 7 |       └─Filter         |       |       1 |
+                            |  8 |         └─Group By     |       |       1 |
+                            |  9 |           └─Table Scan | g2    |       1 |
+                            -------------------------------------------------
                             
                               0 - columns: [a.k, b.mv]
                               1 - condition: a.mv = b.mv
                               2 - filter: mv = 42
                               3 - keys: [k]
                                   values: [max(v) AS mv]
-                              6 - filter: mv = 42
-                              7 - keys: [k]
+                              6 - columns: [mv]
+                              7 - filter: mv = 42
+                              8 - keys: [k]
                                   values: [max(v) AS mv]
                             """)
                     .assertsPlan("""
@@ -343,27 +345,29 @@ public class TransitiveFilterDerivedColumnPlanTest extends AbstractCairoTest {
             assertQuery(groupByCountSql)
                     .noLeakCheck()
                     .withBatchPlan("""
-                            -----------------------------------------------
-                            | Id | Operation            | Table | Workers |
-                            -----------------------------------------------
-                            |  0 | Projection           |       |       1 |
-                            |* 1 | └─Hash Join          |       |       1 |
-                            |* 2 |   ├─Filter           |       |       1 |
-                            |  3 |   │ └─Group By       |       |       1 |
-                            |  4 |   │   └─Table Scan   | g1    |       1 |
-                            |  5 |   └─Hash Build       |       |       1 |
-                            |* 6 |     └─Filter         |       |       1 |
-                            |  7 |       └─Group By     |       |       1 |
-                            |  8 |         └─Table Scan | g2    |       1 |
-                            -----------------------------------------------
+                            -------------------------------------------------
+                            | Id | Operation              | Table | Workers |
+                            -------------------------------------------------
+                            |  0 | Projection             |       |       1 |
+                            |* 1 | └─Hash Join            |       |       1 |
+                            |* 2 |   ├─Filter             |       |       1 |
+                            |  3 |   │ └─Group By         |       |       1 |
+                            |  4 |   │   └─Table Scan     | g1    |       1 |
+                            |  5 |   └─Hash Build         |       |       1 |
+                            |  6 |     └─Projection       |       |       1 |
+                            |* 7 |       └─Filter         |       |       1 |
+                            |  8 |         └─Group By     |       |       1 |
+                            |  9 |           └─Table Scan | g2    |       1 |
+                            -------------------------------------------------
                             
                               0 - columns: [a.k, b.c]
                               1 - condition: a.c = b.c
                               2 - filter: c = 2
                               3 - keys: [k]
                                   values: [count() AS c]
-                              6 - filter: c = 2
-                              7 - keys: [k]
+                              6 - columns: [c]
+                              7 - filter: c = 2
+                              8 - keys: [k]
                                   values: [count() AS c]
                             """)
                     .assertsPlan("""
@@ -400,27 +404,29 @@ public class TransitiveFilterDerivedColumnPlanTest extends AbstractCairoTest {
             assertQuery(regexSql)
                     .noLeakCheck()
                     .withBatchPlan("""
-                            -----------------------------------------------
-                            | Id | Operation            | Table | Workers |
-                            -----------------------------------------------
-                            |  0 | Projection           |       |       1 |
-                            |* 1 | └─Hash Join          |       |       1 |
-                            |* 2 |   ├─Filter           |       |       1 |
-                            |  3 |   │ └─Group By       |       |       1 |
-                            |  4 |   │   └─Table Scan   | g1    |       1 |
-                            |  5 |   └─Hash Build       |       |       1 |
-                            |* 6 |     └─Filter         |       |       1 |
-                            |  7 |       └─Group By     |       |       1 |
-                            |  8 |         └─Table Scan | g2    |       1 |
-                            -----------------------------------------------
+                            -------------------------------------------------
+                            | Id | Operation              | Table | Workers |
+                            -------------------------------------------------
+                            |  0 | Projection             |       |       1 |
+                            |* 1 | └─Hash Join            |       |       1 |
+                            |* 2 |   ├─Filter             |       |       1 |
+                            |  3 |   │ └─Group By         |       |       1 |
+                            |  4 |   │   └─Table Scan     | g1    |       1 |
+                            |  5 |   └─Hash Build         |       |       1 |
+                            |  6 |     └─Projection       |       |       1 |
+                            |* 7 |       └─Filter         |       |       1 |
+                            |  8 |         └─Group By     |       |       1 |
+                            |  9 |           └─Table Scan | g2    |       1 |
+                            -------------------------------------------------
                             
                               0 - columns: [a.k, b.s]
                               1 - condition: a.s = b.s
                               2 - filter: s ~ '^S2$'
                               3 - keys: [k]
                                   values: [first(s) AS s]
-                              6 - filter: s ~ '^S2$'
-                              7 - keys: [k]
+                              6 - columns: [s]
+                              7 - filter: s ~ '^S2$'
+                              8 - keys: [k]
                                   values: [first(s) AS s]
                             """)
                     .assertsPlan("""
@@ -458,32 +464,38 @@ public class TransitiveFilterDerivedColumnPlanTest extends AbstractCairoTest {
             assertQuery(windowRnSql)
                     .noLeakCheck()
                     .withBatchPlan("""
-                            --------------------------------------------------
-                            | Id | Operation               | Table | Workers |
-                            --------------------------------------------------
-                            |  0 | Projection              |       |       1 |
-                            |* 1 | └─Hash Join             |       |       1 |
-                            |* 2 |   ├─Filter              |       |       1 |
-                            |  3 |   │ └─Cached Window     |       |       1 |
-                            |  4 |   │   └─Table Scan      | g1    |       1 |
-                            |  5 |   └─Hash Build          |       |       1 |
-                            |  6 |     └─Projection        |       |       1 |
-                            |* 7 |       └─Filter          |       |       1 |
-                            |  8 |         └─Cached Window |       |       1 |
-                            |  9 |           └─Table Scan  | g2    |       1 |
-                            --------------------------------------------------
+                            ----------------------------------------------------
+                            |  Id | Operation                | Table | Workers |
+                            ----------------------------------------------------
+                            |   0 | Projection               |       |       1 |
+                            |*  1 | └─Hash Join              |       |       1 |
+                            |*  2 |   ├─Filter               |       |       1 |
+                            |   3 |   │ └─Window             |       |       1 |
+                            |   4 |   │   └─Top K            |       |       1 |
+                            |   5 |   │     └─Table Scan     | g1    |       1 |
+                            |   6 |   └─Hash Build           |       |       1 |
+                            |   7 |     └─Projection         |       |       1 |
+                            |*  8 |       └─Filter           |       |       1 |
+                            |   9 |         └─Window         |       |       1 |
+                            |  10 |           └─Top K        |       |       1 |
+                            |  11 |             └─Table Scan | g2    |       1 |
+                            ----------------------------------------------------
                             
-                              0 - columns: [a.k, b.rn]
-                              1 - condition: a.rn = b.rn
-                              2 - filter: rn = 2
-                              3 - functions: [row_number() AS rn]
-                                  order by: [k]
-                                  frame: range between unbounded preceding and current row
-                              6 - columns: [rn]
-                              7 - filter: rn = 2
-                              8 - functions: [row_number() AS rn]
-                                  order by: [k]
-                                  frame: range between unbounded preceding and current row
+                               0 - columns: [a.k, b.rn]
+                               1 - condition: a.rn = b.rn
+                               2 - filter: rn = 2
+                               3 - functions: [row_number() AS rn]
+                                   order by: [k]
+                                   frame: range between unbounded preceding and current row
+                               4 - keys: [k]
+                                   limit: 2
+                               7 - columns: [rn]
+                               8 - filter: rn = 2
+                               9 - functions: [row_number() AS rn]
+                                   order by: [k]
+                                   frame: range between unbounded preceding and current row
+                              10 - keys: [k]
+                                   limit: 2
                             """)
                     .assertsPlan("""
                             SelectedRecord
@@ -828,9 +840,6 @@ public class TransitiveFilterDerivedColumnPlanTest extends AbstractCairoTest {
                                   values: [count() AS c]
                               3 - intervals: ts in [2024-02-20, 2024-02-21)
                               5 - intervals: ts in 2024-02-20T00:00:00Z
-                            
-                            Note
-                              - output ordered by ts
                             """)
                     .assertsPlan("""
                             SelectedRecord

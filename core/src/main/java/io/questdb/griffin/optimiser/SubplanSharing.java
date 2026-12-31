@@ -1062,7 +1062,8 @@ final class SubplanSharing implements OptimiserPass {
         }
         final int columnCount = plan.getOutput().getColumnCount();
         final boolean isInputSelected = switch (plan) {
-            case AggregatePlan _, JoinPlan _, ProjectPlan _ -> true;
+            case AggregatePlan _, ProjectPlan _ -> true;
+            case JoinPlan join -> !join.isNarrowed() && isExtensible(join);
             case FilterPlan _, LimitPlan _, SortPlan _ -> isSelected;
             default -> false;
         };

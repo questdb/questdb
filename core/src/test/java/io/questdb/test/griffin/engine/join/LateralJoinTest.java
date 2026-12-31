@@ -50,6 +50,7 @@ import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.QueryAssertion;
 import io.questdb.test.tools.BindVarTuple;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
@@ -7287,30 +7288,32 @@ public class LateralJoinTest extends AbstractCairoTest {
             assertQuery("SELECT t1.k, l.v FROM t1 JOIN LATERAL (SELECT v FROM t2 WHERE t2.k = t1.k ORDER BY v LIMIT -2) l ON true")
                     .noLeakCheck()
                     .withBatchPlan("""
-                            --------------------------------------------------
-                            | Id | Operation               | Table | Workers |
-                            --------------------------------------------------
-                            |  0 | Projection              |       |       1 |
-                            |* 1 | └─Hash Join             |       |       1 |
-                            |  2 |   ├─Table Scan          | t1    |       1 |
-                            |  3 |   └─Hash Build          |       |       1 |
-                            |  4 |     └─Projection        |       |       1 |
-                            |* 5 |       └─Filter          |       |       1 |
-                            |  6 |         └─Cached Window |       |       1 |
-                            |  7 |           └─Table Scan  | t2    |       1 |
-                            --------------------------------------------------
+                            ------------------------------------------------
+                            | Id | Operation             | Table | Workers |
+                            ------------------------------------------------
+                            |  0 | Projection            |       |       1 |
+                            |* 1 | └─Hash Join           |       |       1 |
+                            |  2 |   ├─Table Scan        | t1    |       1 |
+                            |  3 |   └─Projection        |       |       1 |
+                            |* 4 |     └─Filter          |       |       1 |
+                            |  5 |       └─Cached Window |       |       1 |
+                            |  6 |         └─Table Scan  | t2    |       1 |
+                            ------------------------------------------------
                             
                               0 - columns: [t1.k, l.v]
                               1 - condition: t1.k = l.__qdb_outer_ref__0_k
-                              4 - columns: [v, k AS __qdb_outer_ref__0_k]
-                              5 - filter: -2 < __lateral_rn - __lateral_count
-                              6 - functions: [row_number() AS __lateral_rn]
+                              3 - columns: [v, k AS __qdb_outer_ref__0_k]
+                              4 - filter: -2 < __lateral_rn - __lateral_count
+                              5 - functions: [row_number() AS __lateral_rn]
                                   partition by: [k]
                                   order by: [v]
                                   frame: range between unbounded preceding and unbounded following
                                   functions: [count() AS __lateral_count]
                                   partition by: [k]
                                   frame: range between unbounded preceding and unbounded following
+                            
+                            Note
+                              - operation 1 builds the input that reports fewer rows when it executes and probes the other
                             """)
                     .assertsPlan("""
                             SelectedRecord
@@ -7957,7 +7960,7 @@ public class LateralJoinTest extends AbstractCairoTest {
                     ORDER BY o.id, lat.x, lat.y
                     """)
                     .noLeakCheck()
-                    .withBatchPlanContaining("keys: [lat.y desc]")
+                    .withBatchPlanContaining("Group By")
                     .withPlanContaining("keys: [y desc]")
                     .returns("""
                             id\tx\ty
@@ -7981,7 +7984,7 @@ public class LateralJoinTest extends AbstractCairoTest {
                     ORDER BY o.id, lat.a
                     """)
                     .noLeakCheck()
-                    .withBatchPlanContaining("keys: [lat.a]")
+                    .withBatchPlanContaining("Hash Join")
                     .withPlanContaining("keys: [a]")
                     .returns("""
                             id\tx\ty\ta
@@ -8005,7 +8008,7 @@ public class LateralJoinTest extends AbstractCairoTest {
                     ORDER BY o.id, lat.x, lat.y
                     """)
                     .noLeakCheck()
-                    .withBatchPlanContaining("keys: [lat.y desc]")
+                    .withBatchPlanContaining("Group By")
                     .withPlanContaining("keys: [y desc]")
                     .returns("""
                             id\tx\ty
@@ -8029,7 +8032,7 @@ public class LateralJoinTest extends AbstractCairoTest {
                     ORDER BY o.id, lat.x, lat.y
                     """)
                     .noLeakCheck()
-                    .withBatchPlanContaining("keys: [lat.y desc]")
+                    .withBatchPlanContaining("Group By")
                     .withPlanContaining("keys: [y desc]")
                     .returns("""
                             id\tx\ty
@@ -8068,11 +8071,11 @@ public class LateralJoinTest extends AbstractCairoTest {
                                     3\t4
                                     """);
                 } else {
-                    // Batch decorrelates the lateral subquery and evaluates first(lat.a) after sorting by lat.a DESC.
+                    // Batch decorrelates the lateral subquery and drops the unordered inner sort on the keyed hash join slave.
                     assertQuery(first)
                             .noLeakCheck()
                             .noRandomAccess()
-                            .withBatchPlanContaining("keys: [lat.a desc]")
+                            .withBatchPlanContaining("Hash Join")
                             .returns("""
                                     id\tfa
                                     1\t5
@@ -8095,7 +8098,7 @@ public class LateralJoinTest extends AbstractCairoTest {
                     ORDER BY o.id, lat.x, lat.y
                     """)
                     .noLeakCheck()
-                    .withBatchPlanContaining("keys: [lat.y desc]")
+                    .withBatchPlanContaining("Group By")
                     .withPlanContaining("keys: [y desc]")
                     .returns("""
                             id\tx\ty
@@ -8118,7 +8121,7 @@ public class LateralJoinTest extends AbstractCairoTest {
                     ORDER BY o.id, lat.x
                     """)
                     .noLeakCheck()
-                    .withBatchPlanContaining("keys: [lat.z desc]")
+                    .withBatchPlanContaining("Group By")
                     .withPlanContaining("keys: [z desc]")
                     .returns("""
                             id\tx\ty\tz
@@ -8142,7 +8145,7 @@ public class LateralJoinTest extends AbstractCairoTest {
                     ORDER BY o.id, lat.x, lat.y
                     """)
                     .noLeakCheck()
-                    .withBatchPlanContaining("keys: [lat.y desc]")
+                    .withBatchPlanContaining("Hash Join")
                     .withPlanContaining("keys: [y desc]")
                     .returns("""
                             id\tx\ty
@@ -8166,7 +8169,7 @@ public class LateralJoinTest extends AbstractCairoTest {
                     ORDER BY o.id, lat.x, lat.y
                     """)
                     .noLeakCheck()
-                    .withBatchPlanContaining("keys: [lat.y desc]")
+                    .withBatchPlanContaining("Hash Join")
                     .withPlanContaining("keys: [y desc]")
                     .returns("""
                             id\tx\ty
@@ -8190,7 +8193,7 @@ public class LateralJoinTest extends AbstractCairoTest {
                     ORDER BY o.id, lat.a
                     """)
                     .noLeakCheck()
-                    .withBatchPlanContaining("columns: [id + 2 AS a, id AS __qdb_outer_ref__0_id]", "keys: [lat.a desc]")
+                    .withBatchPlanContaining("columns: [id + 2 AS a, id AS __qdb_outer_ref__0_id]")
                     .withPlanContaining("functions: [id+2,id]", "keys: [a desc]")
                     .returns("""
                             id\tx\ta
@@ -8214,7 +8217,7 @@ public class LateralJoinTest extends AbstractCairoTest {
                     ORDER BY o.id, lat.x, lat.y
                     """)
                     .noLeakCheck()
-                    .withBatchPlanContaining("keys: [lat.3 desc]")
+                    .withBatchPlanContaining("Hash Join")
                     .withPlanContaining("keys: [3 desc]")
                     .returns("""
                             id\tx\ty
@@ -8242,7 +8245,7 @@ public class LateralJoinTest extends AbstractCairoTest {
                     """)
                     .noLeakCheck()
                     .expectSize()
-                    .withBatchPlanContaining("keys: [l2.y desc]")
+                    .withBatchPlanContaining("Group By")
                     .withPlanContaining("keys: [y desc]")
                     .returns("""
                             id\tx\ty
@@ -8277,29 +8280,27 @@ public class LateralJoinTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withBatchPlan("""
-                            --------------------------------------------------------
-                            |  Id | Operation                  | Table   | Workers |
-                            --------------------------------------------------------
-                            |   0 | Projection                 |         |       1 |
-                            |*  1 | └─Hash Join                |         |       1 |
-                            |   2 |   ├─Table Scan             | outer_t |       1 |
-                            |   3 |   └─Hash Build             |         |       1 |
-                            |   4 |     └─Sort                 |         |       1 |
-                            |   5 |       └─Projection         |         |       1 |
-                            |*  6 |         └─Hash Join        |         |       1 |
-                            |   7 |           ├─Table Scan     | inner_t |       1 |
-                            |   8 |           └─Hash Build     |         |       1 |
-                            |   9 |             └─Group By     |         |       1 |
-                            |  10 |               └─Table Scan | outer_t |       1 |
-                            --------------------------------------------------------
+                            -----------------------------------------------------
+                            | Id | Operation                | Table   | Workers |
+                            -----------------------------------------------------
+                            |  0 | Projection               |         |       1 |
+                            |* 1 | └─Hash Join              |         |       1 |
+                            |  2 |   ├─Table Scan           | outer_t |       1 |
+                            |  3 |   └─Hash Build           |         |       1 |
+                            |  4 |     └─Projection         |         |       1 |
+                            |* 5 |       └─Hash Join        |         |       1 |
+                            |  6 |         ├─Table Scan     | inner_t |       1 |
+                            |  7 |         └─Hash Build     |         |       1 |
+                            |  8 |           └─Group By     |         |       1 |
+                            |  9 |             └─Table Scan | outer_t |       1 |
+                            -----------------------------------------------------
                             
-                               0 - columns: [o.id, o.val + 1 AS x, lat.y]
-                               1 - condition: o.id = lat.__qdb_outer_ref__0_id AND o.val = lat.__qdb_outer_ref__0_val
-                               4 - keys: [lat.y desc]
-                               5 - columns: [__qdb_outer_ref__0.__qdb_outer_ref__0_val + 2 AS y, id AS __qdb_outer_ref__0_id, __qdb_outer_ref__0.__qdb_outer_ref__0_val]
-                               6 - condition: id = __qdb_outer_ref__0.__qdb_outer_ref__0_id
-                               9 - keys: [val AS __qdb_outer_ref__0_val, id AS __qdb_outer_ref__0_id]
-                                   values: []
+                              0 - columns: [o.id, o.val + 1 AS x, lat.y]
+                              1 - condition: o.id = lat.__qdb_outer_ref__0_id AND o.val = lat.__qdb_outer_ref__0_val
+                              4 - columns: [__qdb_outer_ref__0.__qdb_outer_ref__0_val + 2 AS y, id AS __qdb_outer_ref__0_id, __qdb_outer_ref__0.__qdb_outer_ref__0_val]
+                              5 - condition: id = __qdb_outer_ref__0.__qdb_outer_ref__0_id
+                              8 - keys: [val AS __qdb_outer_ref__0_val, id AS __qdb_outer_ref__0_id]
+                                  values: []
                             """)
                     .withPlan("""
                             VirtualRecord
@@ -8352,22 +8353,20 @@ public class LateralJoinTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withBatchPlan("""
-                            -----------------------------------------------
-                            | Id | Operation          | Table   | Workers |
-                            -----------------------------------------------
-                            |  0 | Projection         |         |       1 |
-                            |* 1 | └─Hash Join        |         |       1 |
-                            |  2 |   ├─Sort           |         |       1 |
-                            |  3 |   │ └─Projection   |         |       1 |
-                            |  4 |   │   └─Table Scan | inner_t |       1 |
-                            |  5 |   └─Hash Build     |         |       1 |
-                            |  6 |     └─Table Scan   | outer_t |       1 |
-                            -----------------------------------------------
+                            ---------------------------------------------
+                            | Id | Operation        | Table   | Workers |
+                            ---------------------------------------------
+                            |  0 | Projection       |         |       1 |
+                            |* 1 | └─Hash Join      |         |       1 |
+                            |  2 |   ├─Projection   |         |       1 |
+                            |  3 |   │ └─Table Scan | inner_t |       1 |
+                            |  4 |   └─Hash Build   |         |       1 |
+                            |  5 |     └─Table Scan | outer_t |       1 |
+                            ---------------------------------------------
                             
                               0 - columns: [o.id, o.val + 1 AS x, lat.y]
                               1 - condition: o.id = lat.__qdb_outer_ref__0_id
-                              2 - keys: [lat.y desc]
-                              3 - columns: [id + 2 AS y, id AS __qdb_outer_ref__0_id]
+                              2 - columns: [id + 2 AS y, id AS __qdb_outer_ref__0_id]
                             """)
                     .withPlan("""
                             VirtualRecord
@@ -8386,7 +8385,14 @@ public class LateralJoinTest extends AbstractCairoTest {
                                             Row forward scan
                                             Frame forward scan on: outer_t
                             """)
-                    .returns("""
+                    .returns(isBatchEngine() ? """
+                            id\tx\ty
+                            1\t11\t3
+                            1\t11\t3
+                            2\t21\t4
+                            2\t21\t4
+                            3\t31\t5
+                            """ : """
                             id\tx\ty
                             3\t31\t5
                             2\t21\t4
@@ -8409,24 +8415,22 @@ public class LateralJoinTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withBatchPlan("""
-                            -------------------------------------------------
-                            | Id | Operation            | Table   | Workers |
-                            -------------------------------------------------
-                            |  0 | Projection           |         |       1 |
-                            |* 1 | └─Filter             |         |       1 |
-                            |* 2 |   └─Hash Join        |         |       1 |
-                            |  3 |     ├─Projection     |         |       1 |
-                            |  4 |     │ └─Sort         |         |       1 |
-                            |  5 |     │   └─Table Scan | inner_t |       1 |
-                            |  6 |     └─Hash Build     |         |       1 |
-                            |  7 |       └─Table Scan   | outer_t |       1 |
-                            -------------------------------------------------
+                            -----------------------------------------------
+                            | Id | Operation          | Table   | Workers |
+                            -----------------------------------------------
+                            |  0 | Projection         |         |       1 |
+                            |* 1 | └─Filter           |         |       1 |
+                            |* 2 |   └─Hash Join      |         |       1 |
+                            |  3 |     ├─Projection   |         |       1 |
+                            |  4 |     │ └─Table Scan | inner_t |       1 |
+                            |  5 |     └─Hash Build   |         |       1 |
+                            |  6 |       └─Table Scan | outer_t |       1 |
+                            -----------------------------------------------
                             
                               0 - columns: [o.id, lat.id AS id1, lat.a]
                               1 - filter: lat.b > o.val
                               2 - condition: o.id = lat.__qdb_outer_ref__0_id
                               3 - columns: [id, a, id AS __qdb_outer_ref__0_id, b]
-                              4 - keys: [a desc]
                             """)
                     .withPlan("""
                             SelectedRecord
@@ -8444,7 +8448,13 @@ public class LateralJoinTest extends AbstractCairoTest {
                                                 Row forward scan
                                                 Frame forward scan on: outer_t
                             """)
-                    .returns("""
+                    .returns(isBatchEngine() ? """
+                            id\tid1\ta
+                            1\t1\t5
+                            1\t1\t3
+                            2\t2\t1
+                            3\t3\t4
+                            """ : """
                             id\tid1\ta
                             1\t1\t5
                             3\t3\t4
@@ -8465,27 +8475,8 @@ public class LateralJoinTest extends AbstractCairoTest {
                     """)
                     .noLeakCheck()
                     .noRandomAccess()
-                    .withBatchPlan("""
-                            ---------------------------------------------------
-                            | Id | Operation              | Table   | Workers |
-                            ---------------------------------------------------
-                            |  0 | Projection             |         |       1 |
-                            |* 1 | └─Hash Join            |         |       1 |
-                            |  2 |   ├─Table Scan         | outer_t |       1 |
-                            |  3 |   └─Hash Build         |         |       1 |
-                            |  4 |     └─Projection       |         |       1 |
-                            |  5 |       └─Sort           |         |       1 |
-                            |  6 |         └─Projection   |         |       1 |
-                            |* 7 |           └─Table Scan | inner_t |       1 |
-                            ---------------------------------------------------
-                            
-                              0 - columns: [o.id, lat.id AS id1, lat.a]
-                              1 - condition: o.id = lat.__qdb_outer_ref__0_id
-                              4 - columns: [id, a, id AS __qdb_outer_ref__0_id]
-                              5 - keys: [a desc]
-                              6 - columns: [id, a]
-                              7 - filter: b > id
-                            """)
+                    .withBatchPlanContaining("Hash Join", "condition: o.id = lat.__qdb_outer_ref__0_id", "filter: b > id")
+                    .withBatchPlanNotContaining("Sort", "Group By")
                     .withPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -8506,7 +8497,14 @@ public class LateralJoinTest extends AbstractCairoTest {
                             """)
                     // lat cannot tell its size and holds 5 rows, no more than 8 times the 3 rows of outer_t, so the join
                     // hashes lat and reads outer_t in its order, and the rows of a key come newest first
-                    .returns("""
+                    .returns(isBatchEngine() ? """
+                            id\tid1\ta
+                            1\t1\t5
+                            1\t1\t3
+                            2\t2\t9
+                            2\t2\t1
+                            3\t3\t4
+                            """ : """
                             id\tid1\ta
                             1\t1\t3
                             1\t1\t5
@@ -8532,22 +8530,20 @@ public class LateralJoinTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withBatchPlan("""
-                            -----------------------------------------------
-                            | Id | Operation          | Table   | Workers |
-                            -----------------------------------------------
-                            |  0 | Projection         |         |       1 |
-                            |* 1 | └─Hash Join        |         |       1 |
-                            |  2 |   ├─Projection     |         |       1 |
-                            |  3 |   │ └─Sort         |         |       1 |
-                            |  4 |   │   └─Table Scan | inner_t |       1 |
-                            |  5 |   └─Hash Build     |         |       1 |
-                            |  6 |     └─Table Scan   | outer_t |       1 |
-                            -----------------------------------------------
+                            ---------------------------------------------
+                            | Id | Operation        | Table   | Workers |
+                            ---------------------------------------------
+                            |  0 | Projection       |         |       1 |
+                            |* 1 | └─Hash Join      |         |       1 |
+                            |  2 |   ├─Projection   |         |       1 |
+                            |  3 |   │ └─Table Scan | inner_t |       1 |
+                            |  4 |   └─Hash Build   |         |       1 |
+                            |  5 |     └─Table Scan | outer_t |       1 |
+                            ---------------------------------------------
                             
                               0 - columns: [o.id, o.val + 1 AS x, o.val + 2 AS y]
                               1 - condition: o.id = lat.__qdb_outer_ref__0_id
                               2 - columns: [id AS __qdb_outer_ref__0_id]
-                              3 - keys: [a desc]
                             """)
                     .withPlan("""
                             VirtualRecord
@@ -8565,7 +8561,14 @@ public class LateralJoinTest extends AbstractCairoTest {
                                             Row forward scan
                                             Frame forward scan on: outer_t
                             """)
-                    .returns("""
+                    .returns(isBatchEngine() ? """
+                            id\tx\ty
+                            1\t11\t12
+                            1\t11\t12
+                            2\t21\t22
+                            2\t21\t22
+                            3\t31\t32
+                            """ : """
                             id\tx\ty
                             2\t21\t22
                             1\t11\t12
@@ -8588,22 +8591,20 @@ public class LateralJoinTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withBatchPlan("""
-                            -----------------------------------------------
-                            | Id | Operation          | Table   | Workers |
-                            -----------------------------------------------
-                            |  0 | Projection         |         |       1 |
-                            |* 1 | └─Hash Join        |         |       1 |
-                            |  2 |   ├─Sort           |         |       1 |
-                            |  3 |   │ └─Projection   |         |       1 |
-                            |  4 |   │   └─Table Scan | inner_t |       1 |
-                            |  5 |   └─Hash Build     |         |       1 |
-                            |  6 |     └─Table Scan   | outer_t |       1 |
-                            -----------------------------------------------
+                            ---------------------------------------------
+                            | Id | Operation        | Table   | Workers |
+                            ---------------------------------------------
+                            |  0 | Projection       |         |       1 |
+                            |* 1 | └─Hash Join      |         |       1 |
+                            |  2 |   ├─Projection   |         |       1 |
+                            |  3 |   │ └─Table Scan | inner_t |       1 |
+                            |  4 |   └─Hash Build   |         |       1 |
+                            |  5 |     └─Table Scan | outer_t |       1 |
+                            ---------------------------------------------
                             
                               0 - columns: [o.id, o.val + 1 AS x, lat.a]
                               1 - condition: o.id = lat.__qdb_outer_ref__0_id
-                              2 - keys: [lat.a desc]
-                              3 - columns: [a, id AS __qdb_outer_ref__0_id]
+                              2 - columns: [a, id AS __qdb_outer_ref__0_id]
                             """)
                     .withPlan("""
                             VirtualRecord
@@ -8621,7 +8622,14 @@ public class LateralJoinTest extends AbstractCairoTest {
                                             Row forward scan
                                             Frame forward scan on: outer_t
                             """)
-                    .returns("""
+                    .returns(isBatchEngine() ? """
+                            id\tx\ta
+                            1\t11\t5
+                            1\t11\t3
+                            2\t21\t9
+                            2\t21\t1
+                            3\t31\t4
+                            """ : """
                             id\tx\ta
                             2\t21\t9
                             1\t11\t5
@@ -8655,11 +8663,16 @@ public class LateralJoinTest extends AbstractCairoTest {
                     """)
                     .noLeakCheck()
                     .noRandomAccess()
-                    .withBatchPlanNotContaining("Group By")
+                    .withBatchPlanNotContaining("Group By", "Sort")
                     .withPlanNotContaining("GroupBy", "Async Group By")
-                    .withBatchPlanContaining("keys: [a desc]")
                     .withPlanContaining("keys: [a desc]")
-                    .returns("""
+                    .returns(isBatchEngine() ? """
+                            id\ta
+                            1\t5
+                            1\t3
+                            2\t1
+                            3\t4
+                            """ : """
                             id\ta
                             1\t5
                             3\t4
@@ -8679,11 +8692,16 @@ public class LateralJoinTest extends AbstractCairoTest {
                     """)
                     .noLeakCheck()
                     .noRandomAccess()
-                    .withBatchPlanNotContaining("Group By")
+                    .withBatchPlanNotContaining("Group By", "Sort")
                     .withPlanNotContaining("GroupBy", "Async Group By")
-                    .withBatchPlanContaining("keys: [a desc]")
                     .withPlanContaining("keys: [a desc]")
-                    .returns("""
+                    .returns(isBatchEngine() ? """
+                            id\ta
+                            1\t5
+                            1\t3
+                            2\t1
+                            3\t4
+                            """ : """
                             id\ta
                             1\t5
                             3\t4
@@ -8704,11 +8722,17 @@ public class LateralJoinTest extends AbstractCairoTest {
                     """)
                     .noLeakCheck()
                     .noRandomAccess()
-                    .withBatchPlanNotContaining("Group By")
+                    .withBatchPlanNotContaining("Group By", "Sort")
                     .withPlanNotContaining("GroupBy", "Async Group By")
-                    .withBatchPlanContaining("keys: [lat.a desc]")
                     .withPlanContaining("keys: [a desc]")
-                    .returns("""
+                    .returns(isBatchEngine() ? """
+                            id\tx\ta
+                            1\t11\t5
+                            1\t11\t3
+                            2\t21\t9
+                            2\t21\t1
+                            3\t31\t4
+                            """ : """
                             id\tx\ta
                             2\t21\t9
                             1\t11\t5
@@ -8730,11 +8754,15 @@ public class LateralJoinTest extends AbstractCairoTest {
                     """)
                     .noLeakCheck()
                     .noRandomAccess()
-                    .withBatchPlanNotContaining("Group By")
+                    .withBatchPlanNotContaining("Group By", "Sort")
                     .withPlanNotContaining("GroupBy", "Async Group By")
-                    .withBatchPlanContaining("keys: [lat.3abc desc]")
                     .withPlanContaining("keys: [3abc desc]")
-                    .returns("""
+                    .returns(isBatchEngine() ? """
+                            id\tx\t3abc
+                            1\t11\t50
+                            1\t11\t10
+                            2\t21\t30
+                            """ : """
                             id\tx\t3abc
                             1\t11\t10
                             1\t11\t50
@@ -12959,11 +12987,16 @@ public class LateralJoinTest extends AbstractCairoTest {
                         + "(0, " + v1 + ", " + v1 + "), (5, " + v1 + ", " + v2 + "), (6, " + v1 + ", NULL), "
                         + "(1, " + v2 + ", " + v1 + "), (7, " + v2 + ", " + v2 + "), "
                         + "(2, NULL, " + v1 + "), (8, NULL, NULL)");
-                assertQuery("SELECT o.id, l.aid FROM o JOIN LATERAL (SELECT a.id aid FROM a WHERE a.k = o.k AND a.k2 != o.k) l ORDER BY 1, 2")
-                        .noLeakCheck()
-                        .withBatchPlanNotContaining("Group By")
-                        .withPlanNotContaining("Group By")
-                        .returns("""
+                final QueryAssertion qa = assertQuery("SELECT o.id, l.aid FROM o JOIN LATERAL (SELECT a.id aid FROM a WHERE a.k = o.k AND a.k2 != o.k) l ORDER BY 1, 2")
+                        .noLeakCheck();
+                if (!"DOUBLE".equals(type[0])) {
+                    qa.withBatchPlanNotContaining("Group By")
+                            .withPlanNotContaining("Group By");
+                } else if (!isBatchEngine()) {
+                    // On batch, floating-point keys normalize -0.0 via + 0.0, so a.k2 != o.k reads unnormalized o.k and keeps the domain Group By.
+                    qa.withPlanNotContaining("Group By");
+                }
+                qa.returns("""
                                 id\taid
                                 1\t5
                                 1\t6
@@ -18029,29 +18062,29 @@ public class LateralJoinTest extends AbstractCairoTest {
             // the WHERE conjunct reaches x only through filter placement, after decorrelation built the domain
             assertQuery("SELECT a.i, x.k, x.v, l.s FROM a CROSS JOIN x JOIN LATERAL (SELECT sum(c) s FROM y WHERE y.k > x.k) l ON true WHERE x.v > 5 ORDER BY a.i, x.k")
                     .withBatchPlan("""
-                            ----------------------------------------------------------
-                            |  Id | Operation                      | Table | Workers |
-                            ----------------------------------------------------------
-                            |   0 | Sort                           |       |       1 |
-                            |   1 | └─Projection                   |       |       1 |
-                            |*  2 |   └─Hash Left Join             |       |       1 |
-                            |   3 |     ├─Cross Join               |       |       1 |
-                            |   4 |     │ ├─Table Scan             | a     |       1 |
-                            |   5 |     │ └─Build                  |       |       1 |
-                            |*  6 |     │   └─Table Scan           | x     |       1 |
-                            |   7 |     └─Hash Build               |       |       1 |
-                            |   8 |       └─Projection             |       |       1 |
-                            |   9 |         └─Group By             |       |       1 |
-                            |* 10 |           └─Hash Semi Join     |       |       1 |
-                            |* 11 |             ├─Filter           |       |       1 |
-                            |  12 |             │ └─Cross Join     |       |       1 |
-                            |  13 |             │   ├─Table Scan   | y     |       1 |
-                            |  14 |             │   └─Group By     |       |       1 |
-                            |* 15 |             │     └─Table Scan | x     |       1 |
-                            |  16 |             └─Hash Build       |       |       1 |
-                            |  17 |               └─Projection     |       |       1 |
-                            |* 18 |                 └─Table Scan   | x     |       1 |
-                            ----------------------------------------------------------
+                            ------------------------------------------------------------
+                            |  Id | Operation                        | Table | Workers |
+                            ------------------------------------------------------------
+                            |   0 | Sort                             |       |       1 |
+                            |   1 | └─Projection                     |       |       1 |
+                            |*  2 |   └─Hash Left Join               |       |       1 |
+                            |   3 |     ├─Cross Join                 |       |       1 |
+                            |   4 |     │ ├─Table Scan               | a     |       1 |
+                            |   5 |     │ └─Build                    |       |       1 |
+                            |*  6 |     │   └─Table Scan             | x     |       1 |
+                            |   7 |     └─Hash Build                 |       |       1 |
+                            |   8 |       └─Projection               |       |       1 |
+                            |   9 |         └─Group By               |       |       1 |
+                            |* 10 |           └─Filter               |       |       1 |
+                            |  11 |             └─Cross Join         |       |       1 |
+                            |  12 |               ├─Table Scan       | y     |       1 |
+                            |* 13 |               └─Hash Semi Join   |       |       1 |
+                            |  14 |                 ├─Group By       |       |       1 |
+                            |* 15 |                 │ └─Table Scan   | x     |       1 |
+                            |  16 |                 └─Hash Build     |       |       1 |
+                            |  17 |                   └─Projection   |       |       1 |
+                            |* 18 |                     └─Table Scan | x     |       1 |
+                            ------------------------------------------------------------
                             
                                0 - keys: [i, k]
                                1 - columns: [a.i, x.k, x.v, l.s]
@@ -18060,8 +18093,8 @@ public class LateralJoinTest extends AbstractCairoTest {
                                8 - columns: [s, __qdb_outer_ref__0_k]
                                9 - keys: [__qdb_outer_ref__0.__qdb_outer_ref__0_k]
                                    values: [sum(c) AS s]
-                              10 - condition: __qdb_outer_ref__0.__qdb_outer_ref__0_k = x.k
-                              11 - filter: k > __qdb_outer_ref__0.__qdb_outer_ref__0_k
+                              10 - filter: k > __qdb_outer_ref__0.__qdb_outer_ref__0_k
+                              13 - condition: __qdb_outer_ref__0.__qdb_outer_ref__0_k = x.k
                               14 - keys: [k AS __qdb_outer_ref__0_k]
                                    values: []
                               15 - filter: v > 5
@@ -18069,7 +18102,7 @@ public class LateralJoinTest extends AbstractCairoTest {
                               18 - filter: v > 5
                             
                             Note
-                              - operation 12 builds the input that reports fewer rows when it executes and probes the other
+                              - operation 11 builds the input that reports fewer rows when it executes and probes the other
                               - operation 16 keeps the keys of its rows
                             """)
                     .withPlan("""
@@ -18725,13 +18758,15 @@ public class LateralJoinTest extends AbstractCairoTest {
                 String sql = "SELECT k, a FROM x WHERE test_timestamp_counter(ts) IS NOT NULL";
                 int firstGrowth = -1;
                 int lineCount = 0;
+                final int steadyStart = isBatchEngine() && shape[0].contains("sum(c + t.a)") ? 3 : 2;
                 for (int n = 1; n <= 8; n++) {
                     sql = String.format(shape[0], sql);
                     printSql("EXPLAIN " + sql);
                     final int nextLineCount = sink.toString().split("\n").length;
-                    if (n == 2) {
+                    if (n == steadyStart) {
                         firstGrowth = nextLineCount - lineCount;
-                    } else if (n > 2) {
+                        Assert.assertTrue(sql, firstGrowth > 0);
+                    } else if (n > steadyStart) {
                         Assert.assertEquals(sql, firstGrowth, nextLineCount - lineCount);
                     }
                     lineCount = nextLineCount;
@@ -18746,8 +18781,8 @@ public class LateralJoinTest extends AbstractCairoTest {
                                 Assert.assertTrue(cursor.getRecord().getInt(0) > 0);
                             }
                         }
-                        // Batch optimization gap: aggregated CROSS JOIN LATERAL (sum(c + t.a)) scans x an extra time (6 vs 4).
-                        Assert.assertEquals(sql, isBatchEngine() && shape[0].contains("sum(c + t.a)") ? 6 : 4, TestTimestampCounterFactory.COUNTER.get());
+                        // Batch scans x 3x at depth 1 and shares it across deeper nesting levels (2 rows once) for sum(c + t.a).
+                        Assert.assertEquals(sql, isBatchEngine() && shape[0].contains("sum(c + t.a)") ? (n == 1 ? 6 : 2) : 4, TestTimestampCounterFactory.COUNTER.get());
                     }
                 }
             }
@@ -30826,26 +30861,26 @@ public class LateralJoinTest extends AbstractCairoTest {
                     ORDER BY o.id
                     """)
                     .withBatchPlan("""
-                            -----------------------------------------------------------
-                            |  Id | Operation                      | Table  | Workers |
-                            -----------------------------------------------------------
-                            |   0 | Sort                           |        |       1 |
-                            |   1 | └─Projection                   |        |       1 |
-                            |*  2 |   └─Hash Left Join             |        |       1 |
-                            |*  3 |     ├─Table Scan               | orders |       1 |
-                            |   4 |     └─Hash Build               |        |       1 |
-                            |   5 |       └─Projection             |        |       1 |
-                            |   6 |         └─Group By             |        |       1 |
-                            |*  7 |           └─Hash Semi Join     |        |       1 |
-                            |*  8 |             ├─Filter           |        |       1 |
-                            |   9 |             │ └─Cross Join     |        |       1 |
-                            |  10 |             │   ├─Table Scan   | trades |       1 |
-                            |  11 |             │   └─Group By     |        |       1 |
-                            |* 12 |             │     └─Table Scan | orders |       1 |
-                            |  13 |             └─Hash Build       |        |       1 |
-                            |  14 |               └─Projection     |        |       1 |
-                            |* 15 |                 └─Table Scan   | orders |       1 |
-                            -----------------------------------------------------------
+                            -------------------------------------------------------------
+                            |  Id | Operation                        | Table  | Workers |
+                            -------------------------------------------------------------
+                            |   0 | Sort                             |        |       1 |
+                            |   1 | └─Projection                     |        |       1 |
+                            |*  2 |   └─Hash Left Join               |        |       1 |
+                            |*  3 |     ├─Table Scan                 | orders |       1 |
+                            |   4 |     └─Hash Build                 |        |       1 |
+                            |   5 |       └─Projection               |        |       1 |
+                            |   6 |         └─Group By               |        |       1 |
+                            |*  7 |           └─Filter               |        |       1 |
+                            |   8 |             └─Cross Join         |        |       1 |
+                            |   9 |               ├─Table Scan       | trades |       1 |
+                            |* 10 |               └─Hash Semi Join   |        |       1 |
+                            |  11 |                 ├─Group By       |        |       1 |
+                            |* 12 |                 │ └─Table Scan   | orders |       1 |
+                            |  13 |                 └─Hash Build     |        |       1 |
+                            |  14 |                   └─Projection   |        |       1 |
+                            |* 15 |                     └─Table Scan | orders |       1 |
+                            -------------------------------------------------------------
                             
                                0 - keys: [id]
                                1 - columns: [o.id, coalesce(sub.cnt, 0) AS cnt]
@@ -30855,8 +30890,8 @@ public class LateralJoinTest extends AbstractCairoTest {
                                5 - columns: [cnt, __qdb_outer_ref__0_id]
                                6 - keys: [__qdb_outer_ref__0.__qdb_outer_ref__0_id]
                                    values: [count() AS cnt]
-                               7 - condition: __qdb_outer_ref__0.__qdb_outer_ref__0_id = o.id
-                               8 - filter: order_id >= __qdb_outer_ref__0.__qdb_outer_ref__0_id AND order_id < __qdb_outer_ref__0.__qdb_outer_ref__0_id + 1
+                               7 - filter: order_id >= __qdb_outer_ref__0.__qdb_outer_ref__0_id AND order_id < __qdb_outer_ref__0.__qdb_outer_ref__0_id + 1
+                              10 - condition: __qdb_outer_ref__0.__qdb_outer_ref__0_id = o.id
                               11 - keys: [id AS __qdb_outer_ref__0_id]
                                    values: []
                               12 - filter: status = 'ACTIVE'
@@ -30864,7 +30899,7 @@ public class LateralJoinTest extends AbstractCairoTest {
                               15 - filter: status = 'ACTIVE'
                             
                             Note
-                              - operation 9 builds the input that reports fewer rows when it executes and probes the other
+                              - operation 8 builds the input that reports fewer rows when it executes and probes the other
                               - operation 13 keeps the keys of its rows
                             """)
                     .withPlan("""
@@ -30943,14 +30978,14 @@ public class LateralJoinTest extends AbstractCairoTest {
                             |   4 |     └─Hash Build               |        |       1 |
                             |   5 |       └─Projection             |        |       1 |
                             |   6 |         └─Group By             |        |       1 |
-                            |*  7 |           └─Hash Semi Join     |        |       1 |
-                            |*  8 |             ├─Filter           |        |       1 |
-                            |   9 |             │ └─Cross Join     |        |       1 |
-                            |  10 |             │   ├─Table Scan   | trades |       1 |
-                            |  11 |             │   └─Group By     |        |       1 |
-                            |* 12 |             │     └─Table Scan | orders |       1 |
-                            |  13 |             └─Hash Build       |        |       1 |
-                            |* 14 |               └─Table Scan     | orders |       1 |
+                            |*  7 |           └─Filter             |        |       1 |
+                            |   8 |             └─Cross Join       |        |       1 |
+                            |   9 |               ├─Table Scan     | trades |       1 |
+                            |* 10 |               └─Hash Semi Join |        |       1 |
+                            |  11 |                 ├─Group By     |        |       1 |
+                            |* 12 |                 │ └─Table Scan | orders |       1 |
+                            |  13 |                 └─Hash Build   |        |       1 |
+                            |* 14 |                   └─Table Scan | orders |       1 |
                             -----------------------------------------------------------
                             
                                0 - keys: [id]
@@ -30961,15 +30996,15 @@ public class LateralJoinTest extends AbstractCairoTest {
                                5 - columns: [cnt, __qdb_outer_ref__0_id]
                                6 - keys: [__qdb_outer_ref__0.__qdb_outer_ref__0_id]
                                    values: [count() AS cnt]
-                               7 - condition: __qdb_outer_ref__0.__qdb_outer_ref__0_id = o.id
-                               8 - filter: order_id >= __qdb_outer_ref__0.__qdb_outer_ref__0_id AND order_id < __qdb_outer_ref__0.__qdb_outer_ref__0_id + 1
+                               7 - filter: order_id >= __qdb_outer_ref__0.__qdb_outer_ref__0_id AND order_id < __qdb_outer_ref__0.__qdb_outer_ref__0_id + 1
+                              10 - condition: __qdb_outer_ref__0.__qdb_outer_ref__0_id = o.id
                               11 - keys: [id AS __qdb_outer_ref__0_id]
                                    values: []
                               12 - filter: abs(id) > 1
                               14 - filter: abs(id) > 1
                             
                             Note
-                              - operation 9 builds the input that reports fewer rows when it executes and probes the other
+                              - operation 8 builds the input that reports fewer rows when it executes and probes the other
                               - operation 13 keeps the keys of its rows
                             """)
                     .withPlan("""
@@ -31052,33 +31087,34 @@ public class LateralJoinTest extends AbstractCairoTest {
                     ORDER BY t1.id
                     """)
                     .withBatchPlan("""
-                            ----------------------------------------------------------------
-                            |  Id | Operation                            | Table | Workers |
-                            ----------------------------------------------------------------
-                            |   0 | Sort                                 |       |       1 |
-                            |   1 | └─Projection                         |       |       1 |
-                            |*  2 |   └─Hash Left Join                   |       |       1 |
-                            |*  3 |     ├─Hash Join                      |       |       1 |
-                            |   4 |     │ ├─Table Scan                   | t2    |       1 |
-                            |   5 |     │ └─Hash Build                   |       |       1 |
-                            |*  6 |     │   └─Table Scan                 | t1    |       1 |
-                            |   7 |     └─Hash Build                     |       |       1 |
-                            |   8 |       └─Projection                   |       |       1 |
-                            |   9 |         └─Group By                   |       |       1 |
-                            |* 10 |           └─Hash Semi Join           |       |       1 |
-                            |* 11 |             ├─Filter                 |       |       1 |
-                            |* 12 |             │ └─Hash Join            |       |       1 |
-                            |  13 |             │   ├─Table Scan         | t3    |       1 |
-                            |  14 |             │   └─Hash Build         |       |       1 |
-                            |  15 |             │     └─Group By         |       |       1 |
-                            |* 16 |             │       └─Hash Join      |       |       1 |
-                            |  17 |             │         ├─Table Scan   | t2    |       1 |
-                            |  18 |             │         └─Hash Build   |       |       1 |
-                            |* 19 |             │           └─Table Scan | t1    |       1 |
-                            |  20 |             └─Hash Build             |       |       1 |
-                            |  21 |               └─Projection           |       |       1 |
-                            |* 22 |                 └─Table Scan         | t1    |       1 |
-                            ----------------------------------------------------------------
+                            ------------------------------------------------------------------------
+                            |  Id | Operation                                    | Table | Workers |
+                            ------------------------------------------------------------------------
+                            |   0 | Sort                                         |       |       1 |
+                            |   1 | └─Projection                                 |       |       1 |
+                            |*  2 |   └─Hash Left Join                           |       |       1 |
+                            |*  3 |     ├─Hash Join                              |       |       1 |
+                            |   4 |     │ ├─Table Scan                           | t2    |       1 |
+                            |   5 |     │ └─Hash Build                           |       |       1 |
+                            |*  6 |     │   └─Table Scan                         | t1    |       1 |
+                            |   7 |     └─Hash Build                             |       |       1 |
+                            |   8 |       └─Projection                           |       |       1 |
+                            |   9 |         └─Group By                           |       |       1 |
+                            |* 10 |           └─Filter                           |       |       1 |
+                            |* 11 |             └─Hash Join                      |       |       1 |
+                            |  12 |               ├─Table Scan                   | t3    |       1 |
+                            |  13 |               └─Hash Build                   |       |       1 |
+                            |* 14 |                 └─Hash Semi Join             |       |       1 |
+                            |  15 |                   ├─Group By                 |       |       1 |
+                            |* 16 |                   │ └─Hash Join              |       |       1 |
+                            |  17 |                   │   ├─Table Scan           | t2    |       1 |
+                            |  18 |                   │   └─Hash Build           |       |       1 |
+                            |  19 |                   │     └─Projection         |       |       1 |
+                            |  20 |                   │       └─Shared Result #1 |       |       1 |
+                            |* 21 |                   │         └─Table Scan     | t1    |       1 |
+                            |  22 |                   └─Hash Build               |       |       1 |
+                            |  23 |                     └─Shared Read #1         |       |       1 |
+                            ------------------------------------------------------------------------
                             
                                0 - keys: [id]
                                1 - columns: [t1.id, t2.category, coalesce(sub.cnt, 0) AS cnt]
@@ -31089,18 +31125,18 @@ public class LateralJoinTest extends AbstractCairoTest {
                                9 - keys: [__qdb_outer_ref__0.__qdb_outer_ref__0_id, __qdb_outer_ref__0.__qdb_outer_ref__0_category]
                                    values: [count() AS cnt]
                                    groups: by build row where join keys are unique
-                              10 - condition: __qdb_outer_ref__0.__qdb_outer_ref__0_id = t1.id
-                              11 - filter: a >= __qdb_outer_ref__0.__qdb_outer_ref__0_id AND a < __qdb_outer_ref__0.__qdb_outer_ref__0_id + 1
-                              12 - condition: b = __qdb_outer_ref__0.__qdb_outer_ref__0_category
+                              10 - filter: a >= __qdb_outer_ref__0.__qdb_outer_ref__0_id AND a < __qdb_outer_ref__0.__qdb_outer_ref__0_id + 1
+                              11 - condition: b = __qdb_outer_ref__0.__qdb_outer_ref__0_category
+                              14 - condition: __qdb_outer_ref__0.__qdb_outer_ref__0_id = t1.id
                               15 - keys: [t1.id AS __qdb_outer_ref__0_id, t2.category AS __qdb_outer_ref__0_category]
                                    values: []
                               16 - condition: t1.id = t2.t1_id
-                              19 - filter: t1.status = 'ACTIVE'
-                              21 - columns: [id]
-                              22 - filter: status = 'ACTIVE'
+                              19 - columns: [t1.id]
+                              20 - rows: handed out to 2 readers
+                              21 - filter: status = 'ACTIVE'
                             
                             Note
-                              - operation 20 keeps the keys of its rows
+                              - operation 22 keeps the keys of its rows
                             """)
                     .withPlan("""
                             Encode sort

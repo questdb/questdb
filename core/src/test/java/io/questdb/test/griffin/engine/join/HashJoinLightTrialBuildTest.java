@@ -34,6 +34,7 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.FunctionFactoryDescriptor;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.IntFunction;
 import io.questdb.griffin.engine.functions.LongFunction;
@@ -42,7 +43,6 @@ import io.questdb.griffin.engine.join.HashJoinLightRecordCursorFactory;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
 import io.questdb.test.AbstractCairoTest;
-import io.questdb.test.cairo.Overrides;
 import io.questdb.test.tools.TableFunctionTestUtils;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
@@ -108,8 +108,9 @@ public class HashJoinLightTrialBuildTest extends AbstractCairoTest {
     @Override
     @Before
     public void setUp() {
+        // Tests legacy HashJoinLightRecordCursorFactory 8x trial-build switch using Java-only counted() UDF.
+        setProperty(PropertyKey.CAIRO_SQL_QUERY_ENGINE, QueryEngine.LEGACY.getName());
         super.setUp();
-        Overrides.assumeLegacyEngine("Tests legacy HashJoinLightRecordCursorFactory 8x trial-build switch using Java-only counted() UDF");
     }
 
     @Test

@@ -31,6 +31,7 @@ import io.questdb.cairo.TableReader;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.engine.table.ParquetRowGroupFilter;
@@ -47,7 +48,6 @@ import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.str.Path;
 import io.questdb.test.AbstractCairoTest;
-import io.questdb.test.cairo.Overrides;
 import io.questdb.test.tools.BindVarTuple;
 import io.questdb.test.tools.BindVariableTestSetter;
 import io.questdb.test.tools.TestUtils;
@@ -1277,7 +1277,13 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                 final String sql = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE " + where;
                 assertMatchesReference(sql, equiRightJoinRef(where, ""));
                 final String below = planFrom(sql, "Hash Join Light");
-                Assert.assertEquals(sql + '\n' + below, 1, countOccurrences(below, isBatchEngine() ? "filter:" : "Filter"));
+                if (isBatchEngine()) {
+                    // Batch also copies the cheap key bound a.id > 0 transitively onto b as b.k > 0.
+                    Assert.assertEquals(sql + '\n' + below, 2, countOccurrences(below, "filter:"));
+                    Assert.assertTrue(sql + '\n' + below, below.contains("filter: b.k > 0"));
+                } else {
+                    Assert.assertEquals(sql + '\n' + below, 1, countOccurrences(below, "Filter"));
+                }
                 final String expectedConjunct = isBatchEngine()
                         ? (where.endsWith("a.id > 0") ? " AND a.id > 0" : "filter: a.id > 0 AND ")
                         : (where.endsWith("a.id > 0") ? " and 0<id)" : "filter: (0<id and ");
@@ -1418,8 +1424,9 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
 
     @Test
     public void testFunctionComplexityOverrides() throws Exception {
-        Overrides.assumeLegacyEngine("Tests legacy VirtualRecordCursorFactory.getColumnComplexity() overrides");
-        assertMemoryLeak(() -> {
+        // Tests legacy VirtualRecordCursorFactory.getColumnComplexity() overrides.
+        setProperty(PropertyKey.CAIRO_SQL_QUERY_ENGINE, QueryEngine.LEGACY.getName());
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             createRichTables();
             Assert.assertTrue(exprComplexity("md5(s) IS NOT NULL") >= Function.COMPLEXITY_HASH);
             Assert.assertTrue(exprComplexity("md5(str) IS NOT NULL") >= Function.COMPLEXITY_HASH);
@@ -1532,7 +1539,7 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
             Assert.assertTrue(exprComplexity("nullif(s, 'z') = 'alpha1'") < Function.COMPLEXITY_STRING_OP);
             Assert.assertTrue(exprComplexity("CASE WHEN id > 0 THEN s ELSE 'z' END = 'alpha1'") < Function.COMPLEXITY_STRING_OP);
             Assert.assertTrue(exprComplexity("trim('  abc  ') = 'abc'") < Function.COMPLEXITY_STRING_OP);
-        });
+        }));
     }
 
     @Test
@@ -1785,14 +1792,14 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
             assertMatchesReference(equiMixed, equiRightJoinRef(equiMixedWhere, ""));
             final String equiMixedBelow = planFrom(equiMixed, "Hash Join Light");
             Assert.assertTrue(equiMixedBelow, equiMixedBelow.contains(isBatchEngine() ? "filter: a.id > 0 AND md5(a.s) IS NOT NULL" : "filter: (0<id and md5(s) is not null)"));
-            // Batch prints both filter and dictionary filter lines on parquet scans.
-            Assert.assertEquals(equiMixedBelow, isBatchEngine() ? 2 : 1, countOccurrences(equiMixedBelow, "md5("));
+            Assert.assertEquals(equiMixedBelow, 1, countOccurrences(equiMixedBelow, "md5("));
 
             final String nonEquiIntervalMd5Where = "a.ts IN '2024-01-05' AND md5(a.s) IS NOT NULL";
             final String nonEquiIntervalMd5 = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.v > b.v WHERE " + nonEquiIntervalMd5Where;
             assertMatchesReference(nonEquiIntervalMd5, nonEquiRightJoinRef(nonEquiIntervalMd5Where));
             final String nonEquiBelow = planFrom(nonEquiIntervalMd5, "Cross Join");
             Assert.assertTrue(nonEquiBelow, nonEquiBelow.contains(isBatchEngine() ? "Interval Scan table: a" : "Interval forward scan on: a"));
+            // Without a Stage-0 predicate, batch prints both filter and dictionary filter lines on parquet scans.
             Assert.assertEquals(nonEquiBelow, isBatchEngine() ? 2 : 1, countOccurrences(nonEquiBelow, "md5("));
         });
     }
@@ -2296,7 +2303,13 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                 assertMatchesReference(sql, refSql);
 
                 final String below = planFrom(sql, "Hash Join Light");
-                Assert.assertEquals(sql + '\n' + below, 1, countOccurrences(below, isBatchEngine() ? "filter:" : "Filter"));
+                if (isBatchEngine()) {
+                    // Batch also copies the cheap key bound a.id > 0 transitively onto b as b.k > 0.
+                    Assert.assertEquals(sql + '\n' + below, 2, countOccurrences(below, "filter:"));
+                    Assert.assertTrue(sql + '\n' + below, below.contains("filter: b.k > 0"));
+                } else {
+                    Assert.assertEquals(sql + '\n' + below, 1, countOccurrences(below, "Filter"));
+                }
                 Assert.assertTrue(sql + '\n' + below, below.contains(isBatchEngine() ? "filter: a.id > 0 AND " : "filter: (0<id and "));
             }
 
@@ -2702,7 +2715,7 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
             assertQuery(hjGbFusedRetry)
                     .noLeakCheck()
                     .expectSize()
-                    .withBatchPlanContaining("Group By", "Hash Join", "filter: a.idx_sym = 's1' AND a.v > 0 AND a.id != 99")
+                    .withBatchPlanContaining("Group By", "Hash Join", "key filter: idx_sym = 's1'", "filter: a.v > 0 AND a.id != 99")
                     .withPlanContaining("Async Hash Join Group By", "buildJitFilter: (idx_sym='s1' and 0<v and id!=99)")
                     .returns("""
                             k\tcnt
@@ -2717,7 +2730,7 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
             assertQuery(hjGbFusedMixed)
                     .noLeakCheck()
                     .expectSize()
-                    .withBatchPlanContaining("Group By", "Hash Join", "filter: id != 99 AND v > -10 AND idx_sym = 's1' AND v > 0")
+                    .withBatchPlanContaining("Group By", "Hash Join", "key filter: idx_sym = 's1'", "filter: id != 99 AND v > -10 AND v > 0")
                     .withPlanContaining("Async Hash Join Group By", "buildJitFilter: (id!=99 and -10<v and idx_sym='s1' and 0<v)")
                     .returns("""
                             k\tcnt
@@ -4581,14 +4594,14 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
             fillBinds[0].assignBindVariables(bindVariableService);
             final String fillPlan = explainPlan(fillSql);
             if (isBatchEngine()) {
+                // Batch does not push filters below an unbounded SAMPLE BY ... FILL(NULL) because
+                // dropping keys would shrink the data-derived fill span (questdb#8973).
                 final int rj = fillPlan.indexOf("Hash Right Join");
                 final int fillOp = fillPlan.indexOf("Fill", rj) >= 0 ? fillPlan.indexOf("Fill", rj) : fillPlan.indexOf("Sample By", rj);
                 Assert.assertTrue(fillPlan, fillOp > rj);
                 final String fillAbove = fillPlan.substring(rj, fillOp);
                 Assert.assertTrue(fillPlan, fillAbove.contains("s = $2") && fillAbove.contains("guarded_filter("));
-                Assert.assertFalse(fillPlan, fillAbove.contains("k = $1"));
-                Assert.assertTrue(fillPlan, fillPlan.substring(fillOp).contains("k = $1 AND k <> $3")
-                        || fillPlan.substring(fillOp).contains("k = $1 AND k != $3"));
+                Assert.assertTrue(fillPlan, fillAbove.contains("k = $1"));
             } else {
                 final String fillAbove = fillPlan.substring(fillPlan.indexOf("Hash Right Outer Join"), fillPlan.indexOf("Sample By Fill"));
                 Assert.assertTrue(fillPlan, fillAbove.contains("(s=$1::int unless "));
@@ -5372,7 +5385,7 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
         final int limitIdx = refPlan.indexOf(isBatchEngine() ? "limit: 1000000000" : "Limit value: 1000000000");
         Assert.assertTrue("Reference query must carry post-join LIMIT fence: " + refSql + '\n' + refPlan,
                 limitIdx >= 0);
-        final int joinIdx = refPlan.indexOf("Join");
+        final int joinIdx = refPlan.indexOf("Join", limitIdx);
         Assert.assertTrue("Reference query LIMIT must sit above the join: " + refSql + '\n' + refPlan,
                 joinIdx > limitIdx);
     }

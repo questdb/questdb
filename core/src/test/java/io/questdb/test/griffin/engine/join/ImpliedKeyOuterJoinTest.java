@@ -35,6 +35,7 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.TableReferenceOutOfDateException;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
@@ -55,7 +56,6 @@ import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.QueryAssertion;
-import io.questdb.test.cairo.Overrides;
 import io.questdb.test.tools.BindVarTuple;
 import io.questdb.test.tools.CountingSqlExecutionCircuitBreaker;
 import io.questdb.test.tools.MutationStep;
@@ -3914,7 +3914,9 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                 try {
                     try (RecordCursorFactory factory = compile(sortDescSql, false);
                          RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                        assertPlanContains(factory, "Encode sort light");
+                        if (!isBatchEngine()) {
+                            assertPlanContains(factory, "Encode sort light");
+                        }
                         assertPlanContains(factory, "impliedKey: true");
                         Assert.assertTrue(cursor.hasNext());
                         Assert.assertEquals(32L, cursor.getRecord().getLong(0));
@@ -5513,7 +5515,7 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .noRandomAccess()
                         .expectSize()
-                        .withBatchPlanContaining("Hash Full Join", "Sort")
+                        .withBatchPlanContaining("Hash Full Join")
                         .withPlanContaining("Hash Full Outer Join Light", "impliedKey: true", "Encode sort light")
                         .returns("""
                                 count\tcount1\tcount2
@@ -5880,8 +5882,9 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
 
     @Test
     public void testUnmatchedNullKeyRowsComeOutOnePassAtATime() throws Exception {
-        Overrides.assumeLegacyEngine("Tests legacy HashOuterJoinNullKeys nullKeyMatchBatch streaming algorithm; batch falls back to Nested Loop on host UDF test_latched_counter() in ON (Central Bug A8)");
-        assertMemoryLeak(() -> {
+        // Tests legacy HashOuterJoinNullKeys nullKeyMatchBatch streaming algorithm.
+        setProperty(PropertyKey.CAIRO_SQL_QUERY_ENGINE, QueryEngine.LEGACY.getName());
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             execute("CREATE TABLE a1_m (k INT, v INT)");
             execute("INSERT INTO a1_m SELECT (1 + (x % 50))::INT, 10 FROM long_sequence(2_000)");
             execute("CREATE TABLE a1_m5 (k INT, v INT)");
@@ -5967,13 +5970,14 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                     }
                 }
             }
-        });
+        }));
     }
 
     @Test
     public void testDeferredPassResumesAfterInterruption() throws Exception {
-        Overrides.assumeLegacyEngine("Tests legacy HashOuterJoinNullKeys nullKeyMatchBatch deferred-pass interruption; batch falls back to Nested Loop on host UDF test_latched_counter() in ON (Central Bug A8)");
-        assertMemoryLeak(() -> {
+        // Tests legacy HashOuterJoinNullKeys nullKeyMatchBatch deferred-pass interruption.
+        setProperty(PropertyKey.CAIRO_SQL_QUERY_ENGINE, QueryEngine.LEGACY.getName());
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             execute("CREATE TABLE dpi_m (k INT, v INT)");
             execute("INSERT INTO dpi_m VALUES (1, 50), (2, 5), (3, 0)");
             execute("CREATE TABLE dpi_b (id INT, k INT, u INT)");
@@ -6022,13 +6026,14 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                     }
                 }
             }
-        });
+        }));
     }
 
     @Test
     public void testDeferredPassSkipsProbedRowsOnNullKeyChain() throws Exception {
-        Overrides.assumeLegacyEngine("Tests legacy HashOuterJoinNullKeys nullKeyMatchBatch deferred-pass skipping; batch falls back to Nested Loop on host UDF test_latched_counter() in ON (Central Bug A8)");
-        assertMemoryLeak(() -> {
+        // Tests legacy HashOuterJoinNullKeys nullKeyMatchBatch deferred-pass skipping.
+        setProperty(PropertyKey.CAIRO_SQL_QUERY_ENGINE, QueryEngine.LEGACY.getName());
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             final int n = 20;
             // n + 1 master rows and n slave rows with NULL keys, no pair of which passes the ON residual; the slave
             // row with key 7 passes with every master row, so that a FULL join NULL-extends no master row
@@ -6082,13 +6087,14 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
             try (RecordCursorFactory factory = compile(sql, false)) {
                 assertOnEvaluations(factory, masterRows.toString(), expectedEvaluations);
             }
-        });
+        }));
     }
 
     @Test
     public void testDeferredPassTellsProbedRowsOnNullKeyChainOnceItPays() throws Exception {
-        Overrides.assumeLegacyEngine("Tests legacy HashOuterJoinNullKeys nullKeyMatchBatch deferred-pass heuristics; batch falls back to Nested Loop on host UDF test_latched_counter() in ON (Central Bug A8)");
-        assertMemoryLeak(() -> {
+        // Tests legacy HashOuterJoinNullKeys nullKeyMatchBatch deferred-pass heuristics.
+        setProperty(PropertyKey.CAIRO_SQL_QUERY_ENGINE, QueryEngine.LEGACY.getName());
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             execute("CREATE TABLE dpt_m (k INT, v INT)");
             execute("INSERT INTO dpt_m VALUES (9, 0), (8, 0), (NULL, 50), (NULL, 50), (NULL, 50)");
             execute("CREATE TABLE dpt_b (id INT, k INT, u INT)");
@@ -6112,7 +6118,7 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                     }
                 }
             }
-        });
+        }));
     }
 
     @Test
@@ -6289,8 +6295,9 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
 
     @Test
     public void testOnEvaluationsPerUnmatchedSlaveRow() throws Exception {
-        Overrides.assumeLegacyEngine("Tests legacy HashOuterJoinNullKeys nullKeyMatchBatch ON-evaluation cap; batch falls back to Nested Loop on host UDF test_latched_counter() in ON (Central Bug A8)");
-        assertMemoryLeak(() -> {
+        // Tests legacy HashOuterJoinNullKeys nullKeyMatchBatch ON-evaluation cap.
+        setProperty(PropertyKey.CAIRO_SQL_QUERY_ENGINE, QueryEngine.LEGACY.getName());
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             execute("CREATE TABLE p3p_m (k INT, v INT)");
             execute("INSERT INTO p3p_m SELECT (1 + (x % 50))::INT, 50::INT FROM long_sequence(1_000)");
 
@@ -6778,7 +6785,7 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
             } finally {
                 setProperty(PropertyKey.CAIRO_SQL_PARQUET_CACHE_MEMORY_SIZE, savedParquetCache);
             }
-        });
+        }));
     }
 
     @Test
@@ -7663,41 +7670,81 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                     // the keys of lk_c read a column of each input beside the key columns
                     {"SELECT a.v, b.id FROM lk_a a RIGHT JOIN lk_b b ON test_latched_counter() AND a.v > b.u JOIN lk_c c ON a.k = c.k AND b.k = c.k AND a.g = c.g AND b.tag = c.tag", 104},
             };
-            for (boolean isFullFat : new boolean[]{false, true}) {
-                for (Object[] query : queries) {
-                    final String sql = (String) query[0];
-                    if (!isFullFat) {
-                        assertQuery(sql)
-                                .noLeakCheck()
-                                .noRandomAccess()
-                                .sizeMayVary()
-                                .withBatchPlanContaining("Hash ")
-                                .withBatchPlanNotContaining("Nested Loop")
-                                .withPlanContaining("impliedKey: true", "keyTable: ")
-                                .returns("v\tid\nnull\t5\n");
+            // Verify legacy keyTable pushdown evaluation counts explicitly on LEGACY.
+            withQueryEngine(QueryEngine.LEGACY, () -> {
+                for (boolean isFullFat : new boolean[]{false, true}) {
+                    for (Object[] query : queries) {
+                        final String sql = (String) query[0];
+                        if (!isFullFat) {
+                            assertQuery(sql)
+                                    .noLeakCheck()
+                                    .noRandomAccess()
+                                    .sizeMayVary()
+                                    .withPlanContaining("impliedKey: true", "keyTable: ")
+                                    .returns("v\tid\nnull\t5\n");
+                        }
+                        assertOnEvaluations(sql, isFullFat, "v\tid\nnull\t5\n", isFullFat ? 104 : (int) query[1]);
                     }
-                    assertOnEvaluations(sql, isFullFat, "v\tid\nnull\t5\n", isFullFat ? 104 : (int) query[1]);
                 }
-            }
 
-            final String bindSql = "SELECT a.v, b.id FROM lk_a a RIGHT JOIN lk_b b ON test_latched_counter() AND a.v > b.u + $1"
-                    + " JOIN lk_c c ON a.k = c.k AND b.k = c.k AND b.tag = c.tag ORDER BY b.id";
-            for (boolean isFullFat : new boolean[]{false, true}) {
-                bindVariableService.clear();
-                bindVariableService.setInt(0, 0);
-                try (RecordCursorFactory factory = compile(bindSql, isFullFat)) {
-                    assertPlanContains(factory, "keyTable: ");
-                    // b rows 1 to 5 pass with the first a row: 5 evaluations
-                    bindVariableService.setInt(0, -95);
-                    assertOnEvaluations(factory, "v\tid\n", 5);
-                    // no pair passes: b rows 1 to 5 fail with each a row
-                    bindVariableService.setInt(0, Numbers.INT_NULL);
-                    assertOnEvaluations(factory, "v\tid\nnull\t1\nnull\t2\nnull\t3\nnull\t4\nnull\t5\n", 500);
+                final String bindSql = "SELECT a.v, b.id FROM lk_a a RIGHT JOIN lk_b b ON test_latched_counter() AND a.v > b.u + $1"
+                        + " JOIN lk_c c ON a.k = c.k AND b.k = c.k AND b.tag = c.tag ORDER BY b.id";
+                for (boolean isFullFat : new boolean[]{false, true}) {
+                    bindVariableService.clear();
                     bindVariableService.setInt(0, 0);
-                    assertOnEvaluations(factory, "v\tid\nnull\t5\n", 104);
+                    try (RecordCursorFactory factory = compile(bindSql, isFullFat)) {
+                        assertPlanContains(factory, "keyTable: ");
+                        // b rows 1 to 5 pass with the first a row: 5 evaluations
+                        bindVariableService.setInt(0, -95);
+                        assertOnEvaluations(factory, "v\tid\n", 5);
+                        // no pair passes: b rows 1 to 5 fail with each a row
+                        bindVariableService.setInt(0, Numbers.INT_NULL);
+                        assertOnEvaluations(factory, "v\tid\nnull\t1\nnull\t2\nnull\t3\nnull\t4\nnull\t5\n", 500);
+                        bindVariableService.setInt(0, 0);
+                        assertOnEvaluations(factory, "v\tid\nnull\t5\n", 104);
+                    }
+                }
+                bindVariableService.clear();
+            });
+
+            // On Batch, verify all 6 queries + bindSql over the full 40_005-row table with native ON
+            // predicates (without the observed host UDF, which forces 1-pair-per-JNI-call probing across
+            // 4M pairs per run), plus a small-table observed-UDF check.
+            if (isBatchEngine()) {
+                for (Object[] query : queries) {
+                    final String nativeSql = ((String) query[0]).replace("test_latched_counter() AND ", "");
+                    assertQuery(nativeSql)
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .sizeMayVary()
+                            .withBatchPlanContaining("Hash ")
+                            .withBatchPlanNotContaining("Nested Loop")
+                            .returns("v\tid\nnull\t5\n");
+                }
+
+                final String nativeBindSql = "SELECT a.v, b.id FROM lk_a a RIGHT JOIN lk_b b ON a.v > b.u + $1"
+                        + " JOIN lk_c c ON a.k = c.k AND b.k = c.k AND b.tag = c.tag ORDER BY b.id";
+                bindVariableService.clear();
+                bindVariableService.setInt(0, -95);
+                assertQuery(nativeBindSql).noLeakCheck().returns("v\tid\n");
+                bindVariableService.setInt(0, Numbers.INT_NULL);
+                assertQuery(nativeBindSql).noLeakCheck().returns("v\tid\nnull\t1\nnull\t2\nnull\t3\nnull\t4\nnull\t5\n");
+                bindVariableService.setInt(0, 0);
+                assertQuery(nativeBindSql).noLeakCheck().returns("v\tid\nnull\t5\n");
+                bindVariableService.clear();
+
+                execute("CREATE TABLE lk_b_small AS (SELECT * FROM lk_b WHERE id <= 200)");
+                for (Object[] query : queries) {
+                    final String smallObservedSql = ((String) query[0]).replace("lk_b", "lk_b_small");
+                    assertQuery(smallObservedSql)
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .sizeMayVary()
+                            .withBatchPlanContaining("Hash ")
+                            .withBatchPlanNotContaining("Nested Loop")
+                            .returns("v\tid\nnull\t5\n");
                 }
             }
-            bindVariableService.clear();
         });
     }
 

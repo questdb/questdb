@@ -1645,6 +1645,175 @@ public class LateralJoinNullRejectionTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testSubplanSharingUnderNonExtensibleJoin() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE orders (id INT, k INT)");
+            execute("INSERT INTO orders VALUES (1, 1), (2, 2), (3, 3)");
+            execute("CREATE TABLE trades (id INT, x INT, v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO trades VALUES
+                    (10, 1, 1, '2024-01-01T00:00:00.000000Z'),
+                    (11, 1, 5, '2024-01-01T01:00:00.000000Z'),
+                    (12, 2, 10, '2024-01-01T02:00:00.000000Z'),
+                    (13, 3, 20, '2024-01-01T03:00:00.000000Z')
+                    """);
+            execute("CREATE TABLE quotes (x INT, q INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO quotes VALUES
+                    (1, 100, '2024-01-01T00:00:00.000000Z'),
+                    (2, 200, '2024-01-01T01:30:00.000000Z'),
+                    (3, 300, '2024-01-01T02:30:00.000000Z')
+                    """);
+            execute("CREATE TABLE refunds (id INT, k INT)");
+            execute("INSERT INTO refunds VALUES (100, 1), (101, 2), (102, 4)");
+
+            // Non-extensible UNNEST join whose direct step 0 is a FilterPlan on a scan that absorbs
+            // a scalar subquery via shared scan filter factoring: SubplanSharing must strip the added
+            // scalar column before feeding the non-extensible JoinPlan.
+            assertQuery("""
+                    SELECT t.id, n.e
+                    FROM trades t
+                    CROSS JOIN UNNEST(ARRAY[1.0, 2.0]) n(e)
+                    WHERE t.x > 0 AND t.v > (SELECT count() FROM trades WHERE x > 0)
+                    ORDER BY t.id, n.e
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            id\te
+                            11\t1.0
+                            11\t2.0
+                            12\t1.0
+                            12\t2.0
+                            13\t1.0
+                            13\t2.0
+                            """);
+
+            // Non-extensible UNNEST join whose direct step 0 is a FilterPlan (pushed down over DISTINCT)
+            // that absorbs a scalar subquery sharing the same DISTINCT: SubplanSharing must strip the
+            // added scalar column before feeding the non-extensible JoinPlan.
+            assertQuery("""
+                    SELECT t.id, n.e
+                    FROM (SELECT DISTINCT id, x, v FROM trades) t
+                    CROSS JOIN UNNEST(ARRAY[1.0, 2.0]) n(e)
+                    WHERE t.v > (SELECT count() FROM (SELECT DISTINCT id, x, v FROM trades))
+                    ORDER BY t.id, n.e
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            id\te
+                            11\t1.0
+                            11\t2.0
+                            12\t1.0
+                            12\t2.0
+                            13\t1.0
+                            13\t2.0
+                            """);
+
+            // Non-extensible ASOF join (timestamped!) whose direct master FilterPlan absorbs a scalar
+            // subquery via shared scan filter factoring: both column count and designated timestamp
+            // must remain valid through SubplanSharing.
+            assertQuery("""
+                    SELECT t.id, q.q
+                    FROM trades t
+                    ASOF JOIN quotes q ON (x)
+                    WHERE t.x > 0 AND t.v > (SELECT count() FROM trades WHERE x > 0)
+                    ORDER BY t.id
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            id\tq
+                            11\t100
+                            12\t200
+                            13\t300
+                            """);
+
+            // Narrowed JoinPlan inside an already-optimised scalar subquery whose scan is shared
+            // with the outer query: SubplanSharing revisits the narrowed JoinPlan via scalarRow()
+            // and must not leave an extra column on its input.
+            assertQuery("""
+                    SELECT t.id
+                    FROM trades t
+                    WHERE t.x > 0 AND t.v > (
+                        SELECT count()
+                        FROM trades t2
+                        JOIN orders o2 ON t2.x = o2.k
+                        WHERE t2.x > 0
+                    )
+                    ORDER BY t.id
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            id
+                            11
+                            12
+                            13
+                            """);
+
+            // AggregatePlan directly over a shared scan absorbed with a scalar subquery.
+            assertQuery("""
+                    SELECT t.x, count() n
+                    FROM trades t
+                    WHERE t.x > 0 AND t.v > (SELECT count() FROM trades WHERE x > 0)
+                    GROUP BY t.x
+                    ORDER BY t.x
+                    """)
+                    .noLeakCheck()
+                    .sizeMayVary()
+                    .returns("""
+                            x\tn
+                            1\t1
+                            2\t1
+                            3\t1
+                            """);
+
+            // Narrowed JoinPlan inside an already-optimised nested scalar subquery absorbed into
+            // an outer FilterPlan.
+            assertQuery("""
+                    SELECT t.id
+                    FROM trades t
+                    WHERE t.x > 0 AND t.v > (
+                        SELECT count()
+                        FROM trades t2
+                        JOIN orders o2 ON t2.x = o2.k
+                        WHERE t2.x > 0 AND t2.v > (SELECT count() FROM trades WHERE x > 0)
+                    )
+                    ORDER BY t.id
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            id
+                            11
+                            12
+                            13
+                            """);
+
+            // Correlated LATERAL + UNNEST + RIGHT JOIN where a DISTINCT input is shared with a
+            // scalar subquery in the pushed-down filter (shape from LateralJoinNullRejectionFuzzTest).
+            assertQuery("""
+                    SELECT o.id, l.tid, l.rid
+                    FROM orders o
+                    JOIN LATERAL (
+                        SELECT t.id tid, r.id rid
+                        FROM (SELECT DISTINCT id, x, v FROM trades) t
+                        CROSS JOIN UNNEST(ARRAY[1.0, 2.0]) n(e)
+                        RIGHT JOIN refunds r ON t.x = r.k
+                        WHERE t.x = o.k AND t.v > (SELECT count() FROM (SELECT DISTINCT id, x, v FROM trades))
+                    ) l ON true
+                    ORDER BY o.id, l.tid, l.rid
+                    """)
+                    .noLeakCheck()
+                    .sizeMayVary()
+                    .returns("""
+                            id\ttid\trid
+                            1\t11\t100
+                            1\t11\t100
+                            2\t12\t101
+                            2\t12\t101
+                            """);
+        });
+    }
+
     private static void assertCheck(String sql, Outcome reference, Outcome actual, boolean isAccepted) {
         final List<String> failures = new ArrayList<>();
         checkCase("H", sql, reference, actual, failures);

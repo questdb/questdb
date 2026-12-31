@@ -180,7 +180,7 @@ public class ImpliedKeyOuterJoinLimitTest extends AbstractCairoTest {
                     .assertsPlanNotContaining("nullKeyMatchBatch");
             assertQuery(join("a_big", "FULL").replace("JOIN b ON", "JOIN (SELECT * FROM b WHERE id > 0) b ON") + " LIMIT 3")
                     .noLeakCheck()
-                    .withBatchPlanContaining("Hash Full Join", "Hash Build", "filter: id > 0")
+                    .withBatchPlanContaining("Hash Full Join", "filter: id > 0", "builds the input that reports fewer rows")
                     .assertsPlanNotContaining("nullKeyMatchBatch");
             final String randomInput = join("(SELECT id, k, v * rnd_int(1, 2, 0) v FROM a_big)", "FULL") + " LIMIT 3";
             assertQuery(randomInput).noLeakCheck()

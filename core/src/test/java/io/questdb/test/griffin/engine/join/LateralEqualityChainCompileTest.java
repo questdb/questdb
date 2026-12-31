@@ -149,6 +149,98 @@ public class LateralEqualityChainCompileTest extends AbstractCairoTest {
                             2\t11\t1
                             3\t12\t1
                             """);
+
+            // Mixed INT = DOUBLE outer equality, multi-table DOUBLE lateral join, and nested
+            // DOUBLE lateral alias: both legacy and batch must agree on rows and avoid extra outer scans.
+            assertQuery("""
+                    SELECT o.id, l.tid
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT t.id tid
+                        FROM t
+                        WHERE t.i1 = o.kd
+                    ) l
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .sizeMayVary()
+                    .returns("""
+                            id\ttid
+                            2\t11
+                            """);
+
+            final String multiTableDoubleSql = """
+                    SELECT o.id, l.id1, l.id2
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT t1.id id1, t2.id id2
+                        FROM t t1
+                        LEFT JOIN t t2 ON t2.d1 = o.kd
+                        WHERE t1.d1 = o.kd
+                    ) l
+                    ORDER BY 1, 2, 3
+                    """;
+            if (!isBatchEngine()) {
+                assertOuterTableScanCount(multiTableDoubleSql, "o", 1);
+            }
+            assertQuery(multiTableDoubleSql)
+                    .noLeakCheck()
+                    .sizeMayVary()
+                    .returns("""
+                            id\tid1\tid2
+                            1\t10\t10
+                            2\t11\t11
+                            3\t12\t12
+                            """);
+
+            final String multiTableInnerDoubleSql = """
+                    SELECT o.id, l.id1, l.id2
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT t1.id id1, t2.id id2
+                        FROM t t1
+                        CROSS JOIN t t2
+                        WHERE t1.d1 = o.kd AND t2.d1 = o.kd
+                    ) l
+                    ORDER BY 1, 2, 3
+                    """;
+            assertOuterTableScanCount(multiTableInnerDoubleSql, "o", 1);
+            assertQuery(multiTableInnerDoubleSql)
+                    .noLeakCheck()
+                    .sizeMayVary()
+                    .returns("""
+                            id\tid1\tid2
+                            1\t10\t10
+                            2\t11\t11
+                            3\t12\t12
+                            """);
+
+            final String nestedDoubleAliasSql = """
+                    SELECT o.id, l.id1, l.id2, l.id3
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT t1.id id1, t2.id id2, l2.id3
+                        FROM t t1
+                        JOIN t t2 ON t1.id = t2.id
+                        JOIN LATERAL (
+                            SELECT t3.id id3
+                            FROM t t3
+                            WHERE t3.d1 = o.kd
+                        ) l2
+                        WHERE t2.d1 = o.kd
+                    ) l
+                    ORDER BY 1, 2, 3, 4
+                    """;
+            assertOuterTableScanCount(nestedDoubleAliasSql, "o", 1);
+            assertQuery(nestedDoubleAliasSql)
+                    .noLeakCheck()
+                    .sizeMayVary()
+                    .returns("""
+                            id\tid1\tid2\tid3
+                            1\t10\t10\t10
+                            2\t11\t11\t11
+                            3\t12\t12\t12
+                            """);
         });
     }
 

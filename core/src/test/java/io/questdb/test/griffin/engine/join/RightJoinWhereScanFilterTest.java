@@ -1581,13 +1581,14 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                             |  4 |   │ └─Hash Build   |       |       1 |
                             |  5 |   │   └─Table Scan | t1    |       1 |
                             |  6 |   └─Hash Build     |       |       1 |
-                            |  7 |     └─Table Scan   | t3    |       1 |
+                            |* 7 |     └─Table Scan   | t3    |       1 |
                             ---------------------------------------------
                             
                               0 - values: [count()]
                               1 - condition: t0.c = t3.k
                               2 - condition: t0.k = t1.k
                               3 - filter: t0.c > 0
+                              7 - filter: t3.k > 0
                             
                             Note
                               - operation 6 counts matches per key
@@ -1669,7 +1670,7 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                             |   7 |   │ └─Hash Build     |       |       1 |
                             |   8 |   │   └─Table Scan   | t2    |       1 |
                             |   9 |   └─Hash Build       |       |       1 |
-                            |  10 |     └─Table Scan     | t3    |       1 |
+                            |* 10 |     └─Table Scan     | t3    |       1 |
                             ------------------------------------------------
                             
                                0 - values: [count()]
@@ -1677,6 +1678,7 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                                2 - condition: t1.k = t2.k
                                3 - condition: t0.k = t1.k
                                4 - filter: t0.c > 0
+                              10 - filter: t3.k > 0
                             
                             Note
                               - operation 9 counts matches per key

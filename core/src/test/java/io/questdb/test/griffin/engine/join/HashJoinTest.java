@@ -433,19 +433,21 @@ public class HashJoinTest extends AbstractCairoTest {
             assertQuery("SELECT o.id, a.id FROM o JOIN a ON a.x = o.x WHERE a.v != 7")
                     .noRandomAccess()
                     .withBatchPlan("""
-                            -------------------------------------------
-                            | Id | Operation        | Table | Workers |
-                            -------------------------------------------
-                            |  0 | Projection       |       |       1 |
-                            |* 1 | └─Hash Join      |       |       1 |
-                            |  2 |   ├─Table Scan   | o     |       1 |
-                            |  3 |   └─Hash Build   |       |       1 |
-                            |* 4 |     └─Table Scan | a     |       1 |
-                            -------------------------------------------
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |* 1 | └─Hash Join    |       |       1 |
+                            |  2 |   ├─Table Scan | o     |       1 |
+                            |* 3 |   └─Table Scan | a     |       1 |
+                            -----------------------------------------
                             
                               0 - columns: [o.id, a.id AS id1]
                               1 - condition: o.x = a.x
-                              4 - filter: a.v != 7
+                              3 - filter: a.v != 7
+                            
+                            Note
+                              - operation 1 builds the input that reports fewer rows when it executes and probes the other
                             """)
                     .withPlan("""
                             SelectedRecord
@@ -599,7 +601,7 @@ public class HashJoinTest extends AbstractCairoTest {
             // the filtered a holds fewer rows than o although its table holds more, and execution hashes it
             assertQuery("SELECT o.id, a.id FROM o JOIN a ON a.x = o.x WHERE a.v = 7")
                     .noRandomAccess()
-                    .withBatchPlanContaining("Hash Join", "Hash Build", "Table Scan | a", "filter: a.v = 7")
+                    .withBatchPlanContaining("Hash Join", "Table Scan | a", "filter: a.v = 7", "builds the input that reports fewer rows")
                     .withPlanContaining("""
                                     Hash
                                         Async JIT Filter workers: 1
@@ -1462,29 +1464,31 @@ public class HashJoinTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .withBatchPlan("""
-                            ------------------------------------------------------------
-                            |  Id | Operation                        | Table | Workers |
-                            ------------------------------------------------------------
-                            |   0 | Projection                       |       |       1 |
-                            |*  1 | └─Hash Join                      |       |       1 |
-                            |*  2 |   ├─Table Scan                   | lo    |       1 |
-                            |   3 |   └─Hash Build                   |       |       1 |
-                            |   4 |     └─Union All                  |       |       1 |
-                            |   5 |       ├─Projection               |       |       1 |
-                            |*  6 |       │ └─Filter                 |       |       1 |
-                            |*  7 |       │   └─Hash Join            |       |       1 |
-                            |   8 |       │     ├─Table Scan         | la    |       1 |
-                            |   9 |       │     └─Hash Build         |       |       1 |
-                            |  10 |       │       └─Shared Result #1 |       |       1 |
-                            |  11 |       │         └─Group By       |       |       1 |
-                            |* 12 |       │           └─Table Scan   | lo    |       1 |
-                            |  13 |       └─Projection               |       |       1 |
-                            |* 14 |         └─Filter                 |       |       1 |
-                            |* 15 |           └─Hash Join            |       |       1 |
-                            |  16 |             ├─Table Scan         | lb    |       1 |
-                            |  17 |             └─Hash Build         |       |       1 |
-                            |  18 |               └─Shared Read #1   |       |       1 |
-                            ------------------------------------------------------------
+                            --------------------------------------------------------------
+                            |  Id | Operation                          | Table | Workers |
+                            --------------------------------------------------------------
+                            |   0 | Projection                         |       |       1 |
+                            |*  1 | └─Hash Join                        |       |       1 |
+                            |*  2 |   ├─Table Scan                     | lo    |       1 |
+                            |   3 |   └─Hash Build                     |       |       1 |
+                            |   4 |     └─Union All                    |       |       1 |
+                            |   5 |       ├─Projection                 |       |       1 |
+                            |*  6 |       │ └─Filter                   |       |       1 |
+                            |*  7 |       │   └─Hash Join              |       |       1 |
+                            |*  8 |       │     ├─Table Scan           | la    |       1 |
+                            |   9 |       │     └─Hash Build           |       |       1 |
+                            |* 10 |       │       └─Filter             |       |       1 |
+                            |  11 |       │         └─Shared Result #1 |       |       1 |
+                            |  12 |       │           └─Group By       |       |       1 |
+                            |* 13 |       │             └─Table Scan   | lo    |       1 |
+                            |  14 |       └─Projection                 |       |       1 |
+                            |* 15 |         └─Filter                   |       |       1 |
+                            |* 16 |           └─Hash Join              |       |       1 |
+                            |* 17 |             ├─Table Scan           | lb    |       1 |
+                            |  18 |             └─Hash Build           |       |       1 |
+                            |* 19 |               └─Filter             |       |       1 |
+                            |  20 |                 └─Shared Read #1   |       |       1 |
+                            --------------------------------------------------------------
                             
                                0 - columns: [o.id, l.v]
                                1 - condition: o.x = l.__qdb_outer_ref__0_x AND o.id = l.__qdb_outer_ref__0_id
@@ -1492,13 +1496,17 @@ public class HashJoinTest extends AbstractCairoTest {
                                5 - columns: [id AS v, __qdb_outer_ref__0.__qdb_outer_ref__0_x, __qdb_outer_ref__0.__qdb_outer_ref__0_id]
                                6 - filter: id > __qdb_outer_ref__0.__qdb_outer_ref__0_id
                                7 - condition: x = __qdb_outer_ref__0.__qdb_outer_ref__0_x
-                              10 - rows: handed out to 2 readers
-                              11 - keys: [x AS __qdb_outer_ref__0_x, id AS __qdb_outer_ref__0_id]
+                               8 - filter: x <= 2
+                              10 - filter: __qdb_outer_ref__0.__qdb_outer_ref__0_x <= 2
+                              11 - rows: handed out to 2 readers
+                              12 - keys: [x AS __qdb_outer_ref__0_x, id AS __qdb_outer_ref__0_id]
                                    values: []
-                              12 - filter: x <= 2
-                              13 - columns: [id AS v, __qdb_outer_ref__0_1.__qdb_outer_ref__0_x, __qdb_outer_ref__0_1.__qdb_outer_ref__0_id]
-                              14 - filter: id > __qdb_outer_ref__0_1.__qdb_outer_ref__0_id
-                              15 - condition: x = __qdb_outer_ref__0_1.__qdb_outer_ref__0_x
+                              13 - filter: x <= 2
+                              14 - columns: [id AS v, __qdb_outer_ref__0_1.__qdb_outer_ref__0_x, __qdb_outer_ref__0_1.__qdb_outer_ref__0_id]
+                              15 - filter: id > __qdb_outer_ref__0_1.__qdb_outer_ref__0_id
+                              16 - condition: x = __qdb_outer_ref__0_1.__qdb_outer_ref__0_x
+                              17 - filter: x <= 2
+                              19 - filter: __qdb_outer_ref__0_1.__qdb_outer_ref__0_x <= 2
                             """)
                     .withPlan("""
                             SelectedRecord
@@ -1593,19 +1601,21 @@ public class HashJoinTest extends AbstractCairoTest {
             assertQuery("SELECT a.id, b.id FROM a JOIN b ON a.id = b.id WHERE b.v = 1")
                     .noRandomAccess()
                     .withBatchPlan("""
-                            -------------------------------------------
-                            | Id | Operation        | Table | Workers |
-                            -------------------------------------------
-                            |  0 | Projection       |       |       1 |
-                            |* 1 | └─Hash Join      |       |       1 |
-                            |  2 |   ├─Table Scan   | a     |       1 |
-                            |  3 |   └─Hash Build   |       |       1 |
-                            |* 4 |     └─Table Scan | b     |       1 |
-                            -------------------------------------------
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |* 1 | └─Hash Join    |       |       1 |
+                            |  2 |   ├─Table Scan | a     |       1 |
+                            |* 3 |   └─Table Scan | b     |       1 |
+                            -----------------------------------------
                             
                               0 - columns: [a.id, b.id AS id1]
                               1 - condition: a.id = b.id
-                              4 - filter: b.v = 1
+                              3 - filter: b.v = 1
+                            
+                            Note
+                              - operation 1 builds the input that reports fewer rows when it executes and probes the other
                             """)
                     .withPlan("""
                             SelectedRecord
@@ -1624,7 +1634,7 @@ public class HashJoinTest extends AbstractCairoTest {
                     .returns("id\tid1\n1\t1\n");
             assertQuery("SELECT a.id, b.id FROM a JOIN b ON a.id = b.id WHERE b.s = 'one'")
                     .noRandomAccess()
-                    .withBatchPlanContaining("Hash Join", "Hash Build", "Index Scan | b")
+                    .withBatchPlanContaining("Hash Join", "Index Scan | b", "builds the input that reports fewer rows")
                     .withPlanContaining("""
                                     Hash
                                         DeferredSingleSymbolFilterPageFrame
@@ -1635,7 +1645,7 @@ public class HashJoinTest extends AbstractCairoTest {
                     .returns("id\tid1\n1\t1\n");
             assertQuery("SELECT a.id, b.id FROM a JOIN b ON a.id = b.id WHERE b.u = 'one'")
                     .noRandomAccess()
-                    .withBatchPlanContaining("Hash Join", "Hash Build", "Table Scan | b", "filter: b.u = 'one'")
+                    .withBatchPlanContaining("Hash Join", "Table Scan | b", "filter: b.u = 'one'", "builds the input that reports fewer rows")
                     .withPlanContaining("""
                                     Hash
                                         Async JIT Filter workers: 1

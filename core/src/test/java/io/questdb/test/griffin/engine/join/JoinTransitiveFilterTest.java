@@ -1131,32 +1131,33 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                                                             Frame forward scan on: y
                             """)
                     .withBatchPlan("""
-                            --------------------------------------------------
-                            |  Id | Operation              | Table | Workers |
-                            --------------------------------------------------
-                            |   0 | Projection             |       |       1 |
-                            |*  1 | └─Hash Join            |       |       1 |
-                            |   2 |   ├─Projection         |       |       1 |
-                            |*  3 |   │ └─Hash Join        |       |       1 |
-                            |   4 |   │   ├─Table Scan     | x     |       1 |
-                            |   5 |   │   └─Hash Build     |       |       1 |
-                            |*  6 |   │     └─Table Scan   | y     |       1 |
-                            |   7 |   └─Hash Build         |       |       1 |
-                            |   8 |     └─Projection       |       |       1 |
-                            |*  9 |       └─Hash Join      |       |       1 |
-                            |  10 |         ├─Table Scan   | x     |       1 |
-                            |  11 |         └─Hash Build   |       |       1 |
-                            |* 12 |           └─Table Scan | y     |       1 |
-                            --------------------------------------------------
+                            ------------------------------------------------------
+                            |  Id | Operation                  | Table | Workers |
+                            ------------------------------------------------------
+                            |   0 | Projection                 |       |       1 |
+                            |*  1 | └─Hash Join                |       |       1 |
+                            |   2 |   ├─Projection             |       |       1 |
+                            |*  3 |   │ └─Hash Join            |       |       1 |
+                            |   4 |   │   ├─Table Scan         | x     |       1 |
+                            |   5 |   │   └─Hash Build         |       |       1 |
+                            |   6 |   │     └─Shared Result #1 |       |       1 |
+                            |*  7 |   │       └─Table Scan     | y     |       1 |
+                            |   8 |   └─Hash Build             |       |       1 |
+                            |   9 |     └─Projection           |       |       1 |
+                            |* 10 |       └─Hash Join          |       |       1 |
+                            |  11 |         ├─Table Scan       | x     |       1 |
+                            |  12 |         └─Hash Build       |       |       1 |
+                            |  13 |           └─Shared Read #1 |       |       1 |
+                            ------------------------------------------------------
                             
                                0 - columns: [a.k, b.k AS k1]
                                1 - condition: a.k = b.k
                                2 - columns: [y.k]
                                3 - condition: x.id = y.id
-                               6 - filter: y.k = 1
-                               8 - columns: [y.k]
-                               9 - condition: x.id = y.id
-                              12 - filter: y.k = 1
+                               6 - rows: handed out to 2 readers
+                               7 - filter: y.k = 1
+                               9 - columns: [y.k]
+                              10 - condition: x.id = y.id
                             """)
                     .returns("""
                             k\tk1
@@ -1525,9 +1526,10 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                     .returns("ak\tdk\n");
             final String whereScan = scanFilter(whereSql, "d");
             Assert.assertTrue(whereScan, whereScan.contains(expectedK1));
-            Assert.assertFalse(whereScan, whereScan.contains(forbiddenK2));
+            // Batch keeps all non-nulling equivalence-class facts (d.k = 1 AND d.k = 2); legacy keeps only the latest one.
+            Assert.assertEquals(whereScan, isBatchEngine(), whereScan.contains(forbiddenK2));
 
-            // of two ON facts on one column, the later one stands
+            // of two ON facts on one column, the later one stands (batch keeps both valid facts)
             final String onSql = "SELECT a.k ak, d.k dk FROM a LEFT JOIN b ON b.k = a.k"
                     + " JOIN c ON c.k = a.k AND a.k = 2 JOIN d ON d.k = a.k AND a.k = 1";
             assertQuery(onSql)
@@ -1536,7 +1538,7 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                     .returns("ak\tdk\n");
             final String onScan = scanFilter(onSql, "d");
             Assert.assertTrue(onScan, onScan.contains(expectedK1));
-            Assert.assertFalse(onScan, onScan.contains(forbiddenK2));
+            Assert.assertEquals(onScan, isBatchEngine(), onScan.contains(forbiddenK2));
 
             // the binder derives a.k = a.n from the ON keys after the WHERE conjuncts; with a NULL column it is no fact
             final String derivedSql = "SELECT a.k ak, d.k dk FROM (SELECT k, NULL n FROM a) a JOIN c ON c.k = a.k AND a.n = c.k"
@@ -1710,7 +1712,7 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .timestamp("ts")
                     .withPlanNotContaining("Interval forward scan on: r_ns")
-                    .withBatchPlanContaining("Table Scan    | r_ns")
+                    .withBatchPlanMatching("Table Scan\\s+\\|\\s+r_ns\\s+\\|")
                     .withBatchPlanNotContaining("Interval Scan | r_ns")
                     .returns("""
                             ts\tv\tval
