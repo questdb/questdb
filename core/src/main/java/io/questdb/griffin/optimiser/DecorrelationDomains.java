@@ -631,7 +631,7 @@ final class DecorrelationDomains implements Mutable {
             }
             isUnstable |= !LogicalPlans.hasStableConditions(input)
                     || hasTemporal && (i == 0 || input.getJoinType().isTemporal())
-                    && input.getInput() != null && !LogicalPlans.isRewindStable(input.getInput());
+                    && input.getInput() != null && !LogicalPlans.isPrefixCopyStable(input.getInput(), context.isParallelGroupByEnabled());
         }
         if (!isUnstable) {
             return index;

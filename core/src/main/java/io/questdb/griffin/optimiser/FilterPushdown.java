@@ -2934,8 +2934,9 @@ final class FilterPushdown implements OptimiserPass {
      * Pushes each conjunct of the predicate, which filters the rows of the step at ordered position {@code lastInput},
      * that reads one input of the join into that input when {@link #joinConjunctTarget} lets it, and returns the
      * conjuncts that stay. A conjunct that may fail on a column value stays when {@code isFallibleKept}, behind an
-     * unstable one that stays, as {@link #mergeInnerFilter} keeps it, and when it reads a side that a step a filter
-     * reduced NULL-extended as written, see {@link #reducedDropPosition}.
+     * unstable conjunct that stays or any kept conjunct when the join has a barrier or reduced outer step, behind a
+     * filtering (SEMI/ANTI) step, and when it reads a side that a step a filter reduced NULL-extended as written, see
+     * {@link #reducedDropPosition}.
      */
     private BoundExpression pushSingleSourceJoinFilter(JoinPlan join, BoundExpression predicate, int lastInput, boolean isFallibleKept, int minBarrier) throws SqlException {
         if (predicate == null) {
@@ -2996,6 +2997,7 @@ final class FilterPushdown implements OptimiserPass {
         final ObjList<JoinInput> ordered = join.getOrderedInputs();
         final boolean isBatchEngine = context.isBatch();
         int observedBarrier = -1;
+        boolean hasUnstableStep = false;
         for (int i = 0, n = ordered.size(); i < n; i++) {
             final JoinInput step = ordered.getQuick(i);
             final BoundExpression keyFilter = step.getKeyFilter();
@@ -3006,15 +3008,17 @@ final class FilterPushdown implements OptimiserPass {
                 }
             }
             final boolean hasObservedOn = step.getOnResidual() != null && isBatchObserved(step.getOnResidual());
+            final boolean isStepUnstable = hasUnstableStep || step.getOnResidual() != null && isUnstable(step.getOnResidual());
             if (!hasObservedOn) {
                 // WHERE conjuncts go to their sources before inner ON conjuncts.
-                step.setPostJoinFilter(pushSingleSourceJoinFilter(join, step.getPostJoinFilter(), i, false, observedBarrier));
+                step.setPostJoinFilter(pushSingleSourceJoinFilter(join, step.getPostJoinFilter(), i, isStepUnstable, observedBarrier));
             }
             if (!step.getJoinType().isBarrier()) {
                 final boolean isReduced = step.getReducedJoinType() != null;
-                step.setOnResidual(hoistEarlierJoinConjuncts(join, pushSingleSourceJoinFilter(join, step.getOnResidual(), i, isReduced, observedBarrier), i, isReduced, observedBarrier));
+                final boolean isOnFallibleKept = isReduced || hasUnstableStep;
+                step.setOnResidual(hoistEarlierJoinConjuncts(join, pushSingleSourceJoinFilter(join, step.getOnResidual(), i, isOnFallibleKept, observedBarrier), i, isOnFallibleKept, observedBarrier));
                 if (!hasObservedOn) {
-                    step.setPostJoinFilter(hoistEarlierJoinConjuncts(join, step.getPostJoinFilter(), i, false, observedBarrier));
+                    step.setPostJoinFilter(hoistEarlierJoinConjuncts(join, step.getPostJoinFilter(), i, isStepUnstable, observedBarrier));
                 }
             } else if (isBatchEngine && i > 0 && step.getOnResidual() != null) {
                 pushOuterStepFilter(join, step, i, observedBarrier);
@@ -3022,6 +3026,7 @@ final class FilterPushdown implements OptimiserPass {
             if (hasObservedOn || step.getPostJoinFilter() != null && isBatchObserved(step.getPostJoinFilter())) {
                 observedBarrier = i;
             }
+            hasUnstableStep = isStepUnstable || step.getPostJoinFilter() != null && isUnstable(step.getPostJoinFilter());
         }
         observedBarrier = -1;
         for (int i = 1, n = ordered.size(); i < n; i++) {

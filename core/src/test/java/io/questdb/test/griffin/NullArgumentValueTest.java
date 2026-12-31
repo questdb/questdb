@@ -322,16 +322,16 @@ public class NullArgumentValueTest extends AbstractCairoTest {
             // UUID list of constants alone, and json_extract() reads its target type from a constant that is not NULL;
             // the NULL-extended row audit builds glob() and in() over a NULL column, and
             // RightJoinWhereScanFilterTest#testSeveralColumns dateadd()
-            Assert.assertEquals("[base64(Ui)[1,1], dateadd(AIN)[0,1,1], dateadd(AIN)[0,1,2], dateadd(AIN)[0,2,1], dateadd(AIN)[2,1,1], "
-                            + "dateadd(AIN)[2,1,2], dateadd(AIN)[2,2,1], glob(Ss)[1,1], glob(Ss)[2,1], in(Zv)[1,1,1], in(Zv)[1,1,2], in(Zv)[1,1], in(Zv)[1,2,1], "
+            Assert.assertEquals("[base64(Ui)[1,1], dateadd(AIN)[2,1,1], dateadd(AIN)[2,1,2], dateadd(AIN)[2,2,1], dateadd(AIN)[6,1,1], "
+                            + "dateadd(AIN)[6,1,2], dateadd(AIN)[6,2,1], glob(Ss)[1,1], glob(Ss)[2,1], in(Zv)[1,1,1], in(Zv)[1,1,2], in(Zv)[1,1], in(Zv)[1,2,1], "
                             + "json_extract(ØØi)[1,1,1], json_extract(ØØi)[1,2,1], json_extract(ØØi)[2,1,1]]",
                     unbuilt(declaredSignatures, builtSignatures));
             Assert.assertTrue(booleanOverloads.size() > 200);
             Assert.assertTrue(String.valueOf(checked), checked > 300);
             Assert.assertEquals(
                     "[!=, !~, %, *, +, -, /, <, <<, <<=, <=, <>, =, >, >=, >>, >>=, __double_key_eq, __timestamp_key_eq, and, base64, between, cast, "
-                            + "dateadd, glob, hour, ilike, in, is_end_of_month, is_leap_year, json_extract, like, md5, not, or, "
-                            + "regexp_replace, sha1, sha256, starts_with, to_char, within, ~]",
+                            + "dateadd, glob, hour, ilike, in, is_end_of_month, is_leap_year, json_extract, "
+                            + "like, lpad, md5, not, or, regexp_replace, replace, rpad, sha1, sha256, starts_with, to_char, within, ~]",
                     declaring.toString()
             );
             // the overloads of the families that declare no value over NULL arguments:
@@ -618,14 +618,13 @@ public class NullArgumentValueTest extends AbstractCairoTest {
             // - text that is not NULL parses to the NULL of GEOHASH, LONG256 or UUID, such as the empty text and the
             //   text of the NULL LONG256, which NullValue reads as unknown: =(GS), =(HS), =(ZS), their swaps, and the
             //   negations of =(GS) and =(HS)
-            // - empty text read as a CHAR is the character zero, as which NullValue does not read it: !=(AA), <>(AA)
             // - text that does not parse as a number compares unequal to a NULL INT, while NullValue reads its value
             //   as unknown: =(Is), =(sI)
             // - or() over the NULL literal folds to the NULL constant, which reads as false only in a filter
             // - cancel_query() is administrative
             Assert.assertEquals(
-                    "[!=(AA), !=(AK), !=(AS), !=(BB), !=(EE), !=(GS), !=(HS), !=(KA), !=(SA), !=(SG), !=(SH), "
-                            + "<>(AA), <>(AK), <>(AS), <>(BB), <>(EE), <>(GS), <>(HS), <>(KA), <>(SA), <>(SG), "
+                    "[!=(AK), !=(AS), !=(BB), !=(EE), !=(GS), !=(HS), !=(KA), !=(SA), !=(SG), !=(SH), "
+                            + "<>(AK), <>(AS), <>(BB), <>(EE), <>(GS), <>(HS), <>(KA), <>(SA), <>(SG), "
                             + "<>(SH), =(AK), =(AL), =(AS), =(BB), =(EE), =(GS), =(HS), =(Is), =(KA), =(LA), "
                             + "=(SA), =(SG), =(SH), =(SZ), =(ZS), =(sI), cancel_query(L), cast(Bt), "
                             + "cast(Et), in(Av), or(TT)]",

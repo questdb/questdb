@@ -211,10 +211,14 @@ final class JoinRegrouping implements Mutable {
                     && (!readsGroupOnly(step.getOnResidual()) || runStart > 0 && !isMovableIntoRun(step.getOnResidual()))) {
                 return false;
             }
-            if (runStart > 0 && i < runEnd
-                    && (step.getPostJoinFilter() != null && isObservedOrUnstable(step.getPostJoinFilter())
-                    || !isBarrier && step.getOnResidual() != null && isObservedOrUnstable(step.getOnResidual()))) {
-                return false;
+            if (runStart > 0 && i < runEnd) {
+                final boolean hasLaterFiltering = hasLaterFilteringStep(i);
+                if (step.getPostJoinFilter() != null && (isObservedOrUnstable(step.getPostJoinFilter())
+                        || hasLaterFiltering && Fallibility.mayFailOnColumnValue(step.getPostJoinFilter()))
+                        || !isBarrier && step.getOnResidual() != null && (isObservedOrUnstable(step.getOnResidual())
+                        || hasLaterFiltering && Fallibility.mayFailOnColumnValue(step.getOnResidual()))) {
+                    return false;
+                }
             }
             for (int k = 0, n = step.getKeys().size(); k < n; k++) {
                 final JoinKey key = step.getKeys().getQuick(k);
@@ -292,6 +296,15 @@ final class JoinRegrouping implements Mutable {
             joined.setGroupByPlaced(true);
         }
         return joined;
+    }
+
+    private boolean hasLaterFilteringStep(int index) {
+        for (int j = index + 1; j <= runEnd; j++) {
+            if (ordered.getQuick(j).getJoinType().isFiltering()) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private boolean isGroupConjunct(BoundExpression conjunct) {

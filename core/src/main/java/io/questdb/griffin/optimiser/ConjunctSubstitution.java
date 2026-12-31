@@ -149,13 +149,18 @@ final class ConjunctSubstitution implements ConjunctTest {
     }
 
     /**
-     * Whether every argument of the call has a text, CHAR, or NULL type so unwrapping SYMBOL/STRING casts keeps the
-     * comparison's parsing and matching semantics intact.
+     * Whether every argument of the call has a text, non-zero CHAR, or NULL type so unwrapping SYMBOL/STRING casts
+     * keeps the comparison's parsing and matching semantics intact (a zero CHAR constant matches NULL in VARCHAR
+     * comparisons, whereas EqSymCharFunctionFactory's constant column check looks up '\0' in the symbol table).
      */
     private static boolean hasOnlyTextArguments(FunctionExpression call) {
         for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
-            final int type = call.argumentAt(i).getDataType();
+            final BoundExpression argument = call.argumentAt(i);
+            final int type = argument.getDataType();
             if (!ColumnType.isSymbolOrStringOrVarchar(type) && !ColumnType.isChar(type) && !ColumnType.isNull(type)) {
+                return false;
+            }
+            if (ColumnType.isChar(type) && argument instanceof ConstantExpression constant && constant.getCharValue() == 0) {
                 return false;
             }
         }

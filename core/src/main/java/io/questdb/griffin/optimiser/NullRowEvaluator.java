@@ -235,6 +235,9 @@ final class NullRowEvaluator implements Mutable {
             return NullValue.MAY_FAIL;
         }
         final int value = call.getOverload().getFactory().getNullArgumentValue(call.getArguments(), values);
+        if (value == NullValue.UNKNOWN && call.getOverload().getFactory().isFallible(call.getArguments())) {
+            return NullValue.MAY_FAIL;
+        }
         return call.isCast() ? NullValue.ofCast(value, values.getQuick(0), call.argumentAt(0).getDataType(), call.getDataType()) : value;
     }
 
