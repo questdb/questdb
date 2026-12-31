@@ -650,13 +650,20 @@ impl Renew for InPlaceScratch {
         self.recycle_arg_prefix.renew(excess);
         if let Some(dup_states) = &mut self.recycle_dup_states {
             dup_states.renew(excess);
-            if excess.takes(size_of::<RowArray>()) {
-                self.recycle_dup_states = None;
-            }
         }
         self.recycle_dup_arg_rows.renew(excess);
         self.recycle_dup_by_arg.renew(excess);
         self.last_ratio = None;
+    }
+}
+
+/// Clears `incoming` and stores it into `slot` only when it preserves or increases capacity,
+/// preventing empty-partition early returns from clobbering warm recycled scratch buffers.
+#[inline(always)]
+fn recycle_vec<T>(slot: &mut AcVec<T>, mut incoming: AcVec<T>) {
+    incoming.clear();
+    if incoming.capacity() > slot.capacity() {
+        *slot = incoming;
     }
 }
 
@@ -696,46 +703,34 @@ impl InPlaceScratch {
     }
 
     /// Reclaims reusable metadata vectors from a consumed streaming [`InPlaceStateGroups`],
-    /// immediately dropping its backing spilled `RowBuffer`s.
+    /// immediately dropping its backing spilled `RowBuffer`s while preserving cached capacities
+    /// across empty partitions.
     pub(super) fn recycle_state_groups(&mut self, mut groups: InPlaceStateGroups) {
         groups.live.buffers.clear();
-        groups.live.runs.clear();
-        groups.live.run_starts.clear();
-        groups.live.live_bits.clear();
-        groups.live.word_prefix.clear();
-        self.recycle_state_runs = groups.live.runs;
-        self.recycle_state_starts = groups.live.run_starts;
-        self.recycle_state_bits = groups.live.live_bits;
-        self.recycle_state_prefix = groups.live.word_prefix;
+        recycle_vec(&mut self.recycle_state_runs, groups.live.runs);
+        recycle_vec(&mut self.recycle_state_starts, groups.live.run_starts);
+        recycle_vec(&mut self.recycle_state_bits, groups.live.live_bits);
+        recycle_vec(&mut self.recycle_state_prefix, groups.live.word_prefix);
     }
 
     /// Reclaims reusable metadata vectors and `dup_states` storage from a consumed streaming
-    /// [`InPlaceArgGroups`], immediately dropping its backing spilled `RowBuffer`s.
+    /// [`InPlaceArgGroups`], immediately dropping its backing spilled `RowBuffer`s while
+    /// preserving cached capacities across empty partitions.
     pub(super) fn recycle_arg_groups(&mut self, mut groups: InPlaceArgGroups) {
         groups.state.buffers.clear();
         groups.arg.buffers.clear();
-        groups.state.runs.clear();
-        groups.state.run_starts.clear();
-        groups.state.live_bits.clear();
-        groups.state.word_prefix.clear();
-        groups.arg.runs.clear();
-        groups.arg.run_starts.clear();
-        groups.arg.live_bits.clear();
-        groups.arg.word_prefix.clear();
+        recycle_vec(&mut self.recycle_state_runs, groups.state.runs);
+        recycle_vec(&mut self.recycle_state_starts, groups.state.run_starts);
+        recycle_vec(&mut self.recycle_state_bits, groups.state.live_bits);
+        recycle_vec(&mut self.recycle_state_prefix, groups.state.word_prefix);
+        recycle_vec(&mut self.recycle_arg_runs, groups.arg.runs);
+        recycle_vec(&mut self.recycle_arg_starts, groups.arg.run_starts);
+        recycle_vec(&mut self.recycle_arg_bits, groups.arg.live_bits);
+        recycle_vec(&mut self.recycle_arg_prefix, groups.arg.word_prefix);
         groups.dup_states.clear();
-        groups.dup_arg_rows.clear();
-        groups.dup_by_arg.clear();
-        self.recycle_state_runs = groups.state.runs;
-        self.recycle_state_starts = groups.state.run_starts;
-        self.recycle_state_bits = groups.state.live_bits;
-        self.recycle_state_prefix = groups.state.word_prefix;
-        self.recycle_arg_runs = groups.arg.runs;
-        self.recycle_arg_starts = groups.arg.run_starts;
-        self.recycle_arg_bits = groups.arg.live_bits;
-        self.recycle_arg_prefix = groups.arg.word_prefix;
         self.recycle_dup_states = Some(groups.dup_states);
-        self.recycle_dup_arg_rows = groups.dup_arg_rows;
-        self.recycle_dup_by_arg = groups.dup_by_arg;
+        recycle_vec(&mut self.recycle_dup_arg_rows, groups.dup_arg_rows);
+        recycle_vec(&mut self.recycle_dup_by_arg, groups.dup_by_arg);
     }
 
     /// Estimates distinct groups in a partition of `total_rows` rows from `self.last_ratio`.

@@ -241,7 +241,10 @@ impl SwwcBuffer {
         if rows == 0 {
             return Ok(());
         }
-        if hashes.len() < rows || spread.part_count() < self.part_count {
+        if hashes.len() < rows
+            || partitioning.count() != self.part_count
+            || spread.part_count() < self.part_count
+        {
             return Err(KernelError::invalid("swwc scatter bounds mismatch"));
         }
         let hashes = &hashes[..rows];
@@ -625,10 +628,20 @@ impl SwwcBuffer {
         }
     }
 
-    /// Validates that `spread` has enough partitions and every row index in `rows` is `< limit`.
+    /// Validates stride, partition count, spread bounds, and that every row index in `rows` is `< limit`.
     #[inline(always)]
-    fn validate_indexed(&self, rows: &[u32], limit: usize, spread: &Spread) -> KernelResult<()> {
-        if spread.part_count() < self.part_count {
+    fn validate_indexed(
+        &self,
+        partitioning: Partitioning,
+        expected_stride: usize,
+        rows: &[u32],
+        limit: usize,
+        spread: &Spread,
+    ) -> KernelResult<()> {
+        if self.stride != expected_stride
+            || partitioning.count() != self.part_count
+            || spread.part_count() < self.part_count
+        {
             return Err(KernelError::invalid("swwc scatter bounds mismatch"));
         }
         let max_row = rows.iter().copied().max().unwrap_or(0) as usize;
@@ -650,12 +663,11 @@ impl SwwcBuffer {
         spread: &mut Spread,
         spilled_bytes: &mut usize,
     ) -> KernelResult<()> {
-        debug_assert_eq!(self.stride, 8);
         if rows.is_empty() {
             return Ok(());
         }
         let n = hashes.len().min(words.len());
-        self.validate_indexed(rows, n, spread)?;
+        self.validate_indexed(partitioning, 8, rows, n, spread)?;
         self.run_emitter_indexed(
             tier,
             partitioning,
@@ -679,12 +691,11 @@ impl SwwcBuffer {
         spread: &mut Spread,
         spilled_bytes: &mut usize,
     ) -> KernelResult<()> {
-        debug_assert_eq!(self.stride, 8);
         if rows.is_empty() {
             return Ok(());
         }
         let n = hashes.len().min(words.len());
-        self.validate_indexed(rows, n, spread)?;
+        self.validate_indexed(partitioning, 8, rows, n, spread)?;
         self.run_emitter_indexed(
             tier,
             partitioning,
@@ -713,12 +724,11 @@ impl SwwcBuffer {
         spread: &mut Spread,
         spilled_bytes: &mut usize,
     ) -> KernelResult<()> {
-        debug_assert_eq!(self.stride, 8);
         if rows.is_empty() {
             return Ok(());
         }
         let n = hashes.len().min(words.len());
-        self.validate_indexed(rows, n, spread)?;
+        self.validate_indexed(partitioning, 8, rows, n, spread)?;
         let hashes = &hashes[..n];
         let words = &words[..n];
         match args {
@@ -765,12 +775,11 @@ impl SwwcBuffer {
         spread: &mut Spread,
         spilled_bytes: &mut usize,
     ) -> KernelResult<()> {
-        debug_assert_eq!(self.stride, 16);
         if rows.is_empty() {
             return Ok(());
         }
         let n = hashes.len().min(words.len()).min(v0.len());
-        self.validate_indexed(rows, n, spread)?;
+        self.validate_indexed(partitioning, 16, rows, n, spread)?;
         self.run_emitter_indexed(
             tier,
             partitioning,
@@ -799,12 +808,11 @@ impl SwwcBuffer {
         spread: &mut Spread,
         spilled_bytes: &mut usize,
     ) -> KernelResult<()> {
-        debug_assert_eq!(self.stride, 16);
         if rows.is_empty() {
             return Ok(());
         }
         let n = hashes.len().min(words.len());
-        self.validate_indexed(rows, n, spread)?;
+        self.validate_indexed(partitioning, 16, rows, n, spread)?;
         let hashes = &hashes[..n];
         let words = &words[..n];
         match args {
@@ -855,12 +863,11 @@ impl SwwcBuffer {
         spread: &mut Spread,
         spilled_bytes: &mut usize,
     ) -> KernelResult<()> {
-        debug_assert_eq!(self.stride, 16);
         if rows.is_empty() {
             return Ok(());
         }
         let n = hashes.len().min(pairs.len());
-        self.validate_indexed(rows, n, spread)?;
+        self.validate_indexed(partitioning, 16, rows, n, spread)?;
         let hashes = &hashes[..n];
         let pairs = &pairs[..n];
         match args {
@@ -920,12 +927,11 @@ impl SwwcBuffer {
         spread: &mut Spread,
         spilled_bytes: &mut usize,
     ) -> KernelResult<()> {
-        debug_assert_eq!(self.stride, 32);
         if rows.is_empty() {
             return Ok(());
         }
         let n = hashes.len().min(pairs.len());
-        self.validate_indexed(rows, n, spread)?;
+        self.validate_indexed(partitioning, 32, rows, n, spread)?;
         let hashes = &hashes[..n];
         let pairs = &pairs[..n];
         match args {
@@ -1023,6 +1029,12 @@ impl SwwcBuffer {
         spread: &mut Spread,
         spilled_bytes: &mut usize,
     ) -> KernelResult<()> {
+        if self.stride != size_of::<E::Row>()
+            || partitioning.count() != self.part_count
+            || spread.part_count() < self.part_count
+        {
+            return Err(KernelError::invalid("swwc scatter bounds mismatch"));
+        }
         let is_above_threshold = *spilled_bytes >= NT_STORE_THRESHOLD_BYTES;
         let is_nt = HAS_FULL_LINE_64_NT && is_above_threshold;
         if is_nt {

@@ -101,7 +101,9 @@ const REWARM_ROWS: usize = 4_096;
 const EVAL_WINDOW_ROWS: usize = 16_384;
 /// Minimum productive Frozen windows before allowing the first drift re-seed.
 const FIRST_RESEED_MIN_WINDOWS: u32 = 2;
-/// Minimum productive Frozen windows between subsequent drift re-seeds (anti-thrash rate limit).
+/// Minimum productive Frozen windows between subsequent drift re-seeds.
+/// Rate-limiting (64K productive rows between subsequent re-seeds) lets long streaming
+/// time-series workloads adapt to recurring phase shifts without unbounded re-seed thrashing.
 const NEXT_RESEED_MIN_WINDOWS: u32 = 4;
 /// Maximum number of aggregates fused inline into [`HeavyHitterProbeTask`] Pass 2.
 const MAX_INLINE_AGGS: usize = 4;
@@ -115,6 +117,19 @@ const STRAGGLER_SLOTS: usize = 16;
 const SAMPLES_PER_CHUNK: usize = 4;
 /// Coprime stride for chunk sampling (coprime to 256 and small periodic moduli).
 const SAMPLE_STRIDE: usize = 61;
+/// Alternate prime stride used when `chunk_len` is a multiple of [`SAMPLE_STRIDE`].
+const SAMPLE_STRIDE_ALT: usize = 59;
+
+/// Returns a prime sampling stride coprime to `chunk_len` (`<= CHUNK = 256`) so straggler
+/// sampling never locksteps onto a single row when `chunk_len` is a multiple of `61`.
+#[inline(always)]
+fn chunk_sample_stride(chunk_len: usize) -> usize {
+    if chunk_len.is_multiple_of(SAMPLE_STRIDE) {
+        SAMPLE_STRIDE_ALT
+    } else {
+        SAMPLE_STRIDE
+    }
+}
 
 /// Returns whether `spec` is eligible for the L1d/L2 heavy-hitter filter.
 #[inline(always)]
@@ -1122,6 +1137,12 @@ impl HeavyHitterTable {
         self.reseed_count = 0;
         self.sample_cursor = 0;
         self.straggler.clear();
+        #[cfg(test)]
+        {
+            self.total_hits = 0;
+            self.total_misses = 0;
+            self.total_bypasses = 0;
+        }
     }
 
     /// Ensures the 16 KiB 2-hit Bloom doorkeeper is allocated and zeroed for warmup.
@@ -1257,7 +1278,7 @@ impl HeavyHitterTable {
                     debug_assert!(key_size >= 24);
                     (dst as *mut [u64; 3]).write_unaligned([hash, pair[0], pair[1]]);
                     // For state rows with 32B key padding, zero bytes 24..32; for hashed arg rows,
-                    // arg fields pack starting at offset 24 (zeroed first so padding stays clean).
+                    // bytes 24..32 hold packed arg fields written by `scatter_arg_fields_selected`.
                     if key_size >= 32 && !tier_is_arg_row {
                         ((dst + 24) as *mut u64).write_unaligned(0);
                     }
@@ -2040,8 +2061,13 @@ impl HeavyHitterTable {
             return Ok(EvictBatchOutcome { is_low_hit: false });
         }
         debug_assert!(keys.unequal().is_none());
+        let mut should_exit_early = false;
         if matches!(self.phase, TablePhase::Warmup { .. }) && !self.ensure_doorkeeper(allocator)? {
-            return Ok(EvictBatchOutcome { is_low_hit: true });
+            // Tight memory budget: cannot re-allocate the 16 KiB doorkeeper for warmup.
+            // Transition to `Frozen` so every row of this batch still executes through the
+            // zero-write bypass path (+ `add_selected_each`) before signalling `Pass::Skip`.
+            self.phase = TablePhase::Frozen;
+            should_exit_early = true;
         }
 
         let key_spec = spec.key()?;
@@ -2092,7 +2118,6 @@ impl HeavyHitterTable {
         let mut chunk_miss_rows = [0u32; CHUNK];
         let mut chunk_bypass_rows = [0u32; CHUNK];
         let mut chunk_state_addrs = [0u64; CHUNK];
-        let mut should_exit_early = false;
 
         for chunk_start in (0..rows).step_by(CHUNK) {
             let chunk_len = CHUNK.min(rows - chunk_start);
@@ -2105,7 +2130,7 @@ impl HeavyHitterTable {
             let tags_base = self.tags.ptr() as *const u16;
             let rows_base = self.rows.ptr();
             let sample_cursor = self.sample_cursor;
-            self.sample_cursor = sample_cursor.wrapping_add(SAMPLES_PER_CHUNK * SAMPLE_STRIDE);
+            self.sample_cursor = sample_cursor.wrapping_add(SAMPLES_PER_CHUNK * SAMPLE_STRIDE + 1);
 
             // Step 1: Pure SIMD read-only L1d tag probe + exact-slot prefetch over `chunk_start..`.
             let (n_hits, n_misses, samples, n_samples) = match (self.mode, fast_key, direct_cols) {
@@ -2309,9 +2334,10 @@ impl HeavyHitterTable {
                         }
                     }
                     let ns = SAMPLES_PER_CHUNK.min(chunk_len);
+                    let sample_stride = chunk_sample_stride(chunk_len);
                     let mut smp = [u32::MAX; SAMPLES_PER_CHUNK];
                     for (k, slot) in smp[..ns].iter_mut().enumerate() {
-                        let idx = sample_cursor.wrapping_add(k * SAMPLE_STRIDE) % chunk_len;
+                        let idx = sample_cursor.wrapping_add(k * sample_stride) % chunk_len;
                         *slot = matched_slots[idx];
                     }
                     (nh, nm, smp, ns)
@@ -3160,9 +3186,10 @@ impl<P: EvictKeyProbe, U: EvictStateUpdater> SimdTask for HeavyHitterProbeTask<'
 
         // Zero-inner-loop straggler sampling: inspect `<= 4` coprime positions outside Pass 2.
         let n_samples = SAMPLES_PER_CHUNK.min(chunk_len);
+        let sample_stride = chunk_sample_stride(chunk_len);
         let mut samples = [u32::MAX; SAMPLES_PER_CHUNK];
         for (k, out_slot) in samples[..n_samples].iter_mut().enumerate() {
-            let idx = sample_cursor.wrapping_add(k * SAMPLE_STRIDE) % chunk_len;
+            let idx = sample_cursor.wrapping_add(k * sample_stride) % chunk_len;
             // SAFETY: `idx < chunk_len <= CHUNK`.
             let cand = unsafe { *cand_slots.get_unchecked(idx) };
             if cand != CAND_MISS {

@@ -5059,9 +5059,27 @@ fn t3_chunk_sizing_and_merger_renew_streaming_recycle_no_leak() {
         compacted_rows: 1 << 20,
     };
     let mut d = GroupDriver::new(Arc::clone(&spec), &alloc).unwrap();
-    let ks: Vec<i64> = (0..4_000i64)
-        .map(|i| if i % 5 == 0 { i % 10 } else { 10_000 + i })
-        .collect();
+    let mut ks: Vec<i64> = Vec::with_capacity(5_000);
+    // Deterministic distinct top-5 hot keys: (0->400, 1->350, 2->300, 3->250, 4->200)
+    // interleaved with 3,500 unique cold keys so Top-5 ordering is 100% unique.
+    let mut rem = [400usize, 350, 300, 250, 200];
+    let mut cold = 10_000i64;
+    for step in 0..5_000usize {
+        let hot_k = step % 5;
+        if step % 3 == 0 && rem[hot_k] > 0 {
+            ks.push(hot_k as i64);
+            rem[hot_k] -= 1;
+        } else {
+            ks.push(cold);
+            cold += 1;
+        }
+    }
+    for (k, &left) in rem.iter().enumerate() {
+        for _ in 0..left {
+            ks.push(k as i64);
+        }
+    }
+    let expected_top5: [(i64, i64); 5] = [(0, 400), (1, 350), (2, 300), (3, 250), (4, 200)];
     let run_once = |g: &Grouping, d: &mut GroupDriver| {
         for off in (0..ks.len()).step_by(256) {
             let end = (off + 256).min(ks.len());
@@ -5085,6 +5103,19 @@ fn t3_chunk_sizing_and_merger_renew_streaming_recycle_no_leak() {
             }
         }
         assert_eq!(g.topn_rows().unwrap(), 5);
+        let mut ob = RowBatch::new(&alloc);
+        g.topn_read(0, 5, &mut ob).unwrap();
+        let top_rows = read(ob.columns(), ob.rows());
+        assert_eq!(top_rows.len(), 5);
+        for (rank, (&(exp_k, exp_c), r)) in expected_top5.iter().zip(top_rows.iter()).enumerate() {
+            let got_k = i64::from_le_bytes(r[0].as_ref().unwrap()[..].try_into().unwrap());
+            let got_c = i64::from_le_bytes(r[1].as_ref().unwrap()[..].try_into().unwrap());
+            assert_eq!(
+                (got_k, got_c),
+                (exp_k, exp_c),
+                "topn rank {rank} mismatch across Merger::renew"
+            );
+        }
     };
 
     run_once(&g, &mut d);
@@ -5119,5 +5150,1206 @@ fn t3_chunk_sizing_and_merger_renew_streaming_recycle_no_leak() {
     );
 
     drop((d, g, spec, alloc));
+    assert_eq!(tas.rss_mem_used(), 0);
+}
+
+#[test]
+fn t3_heavy_hitter_doorkeeper_oom_after_frozen_drops_zero_rows() {
+    // Regression test for BLOCKING #1: when `HeavyHitterTable` transitions `Frozen` (which frees
+    // the 16 KiB doorkeeper) -> `Warmup` via mid-execution compaction or hot `renew`, and the
+    // memory tracker leaves `< 20 KiB` headroom so `ensure_doorkeeper` returns `Ok(false)`,
+    // `push_batch` MUST still process every row of the batch through the Frozen bypass path
+    // before exiting to `Pass::Skip` — dropping ZERO rows on both `arg_row` and `StateDeferred`.
+    for &(label, is_state_deferred) in &[("arg_row", false), ("state_deferred", true)] {
+        // (a) `Frozen -> mid-execution compaction -> Warmup` under `< 20 KiB` headroom.
+        {
+            let tas = TestAllocatorState::new().with_memory_tracker();
+            tas.set_tracker_limit(32 << 20);
+            let alloc = tas.allocator();
+            let calls: Vec<_> = if is_state_deferred {
+                vec![
+                    agg(Function::CountStar, &[], SqlType::LONG, None),
+                    agg(Function::First, &[(1, SqlType::LONG)], SqlType::LONG, None),
+                    agg(Function::Last, &[(1, SqlType::LONG)], SqlType::LONG, None),
+                ]
+            } else {
+                vec![
+                    agg(Function::CountStar, &[], SqlType::LONG, None),
+                    agg(Function::Sum, &[(1, SqlType::LONG)], SqlType::LONG, None),
+                ]
+            };
+            let spec = shared_spec(
+                GroupSpec::new(&[(0, SqlType::LONG)], &calls, &alloc).unwrap(),
+                &alloc,
+            );
+            assert_eq!(spec.arg_row.is_none(), is_state_deferred);
+            let mut g = Grouping::new(Arc::clone(&spec), 4, 0, 0, &alloc).unwrap();
+            g.partitioning = Partitioning { prior_bits: 0, bits: 4 };
+            g.limits = Limits {
+                run_groups: 32,
+                watched_groups: 64,
+                max_groups: 64,
+                watched_rows: 128,
+                skipped_rows: 1 << 20,
+                compacted_rows: 1 << 20,
+            };
+            let mut d = GroupDriver::new(Arc::clone(&spec), &alloc).unwrap();
+            let mut oracle_cnt: HashMap<i64, i64> = HashMap::new();
+            let mut oracle_sum: HashMap<i64, i64> = HashMap::new();
+            let mut oracle_first: HashMap<i64, i64> = HashMap::new();
+            let mut oracle_last: HashMap<i64, i64> = HashMap::new();
+            let mut next_cold = 100_000i64;
+            let mut token = 0u64;
+
+            let push_batch = |g: &Grouping,
+                              d: &mut GroupDriver,
+                              ks: &[i64],
+                              vs: &[i64],
+                              tok: u64|
+             -> crate::kernel::error::KernelResult<()> {
+                let cols = [fixed_col(ks, SqlType::LONG), fixed_col(vs, SqlType::LONG)];
+                let input = GroupInput {
+                    columns: &cols,
+                    rows: ks.len(),
+                    tokens: Tokens::From(tok),
+                    lasting: &[],
+                };
+                unsafe { d.push(g, &input) }.map(|_| ())
+            };
+
+            // 1. Drive into `Pass::Evict` and `TablePhase::Frozen` (frees 16 KiB doorkeeper).
+            for b in 0..80 {
+                let mut ks = Vec::with_capacity(256);
+                let mut vs = Vec::with_capacity(256);
+                for j in 0..256usize {
+                    let k = if j % 5 != 0 {
+                        (j % 20) as i64
+                    } else {
+                        let c = next_cold;
+                        next_cold += 1;
+                        c
+                    };
+                    let v = (b * 1_000 + j) as i64;
+                    ks.push(k);
+                    vs.push(v);
+                }
+                push_batch(&g, &mut d, &ks, &vs, token).unwrap();
+                for (&k, &v) in ks.iter().zip(vs.iter()) {
+                    *oracle_cnt.entry(k).or_insert(0) += 1;
+                    *oracle_sum.entry(k).or_insert(0) += v;
+                    oracle_first.entry(k).or_insert(v);
+                    oracle_last.insert(k, v);
+                }
+                token += ks.len() as u64;
+                if d.is_evicting() && d.evicting_is_frozen() == Some(true) {
+                    break;
+                }
+            }
+            assert!(d.is_evicting(), "{label}: must enter Pass::Evict");
+            assert_eq!(
+                d.evicting_is_frozen(),
+                Some(true),
+                "{label}: must reach Frozen"
+            );
+
+            // 2. Lower `compacted_rows` and push cold misses until mid-execution compaction
+            //    flushes `HeavyHitterTable` and resets `phase` back to `Warmup` (while
+            //    `doorkeeper` remains freed!).
+            g.limits.compacted_rows = 1_500;
+            let mut saw_rewarm = false;
+            for b in 0..200 {
+                let mut ks = Vec::with_capacity(256);
+                let mut vs = Vec::with_capacity(256);
+                for j in 0..256usize {
+                    let k = if j % 5 < 3 {
+                        (j % 20) as i64
+                    } else {
+                        let c = next_cold;
+                        next_cold += 1;
+                        c
+                    };
+                    let v = (200_000 + b * 1_000 + j) as i64;
+                    ks.push(k);
+                    vs.push(v);
+                }
+                push_batch(&g, &mut d, &ks, &vs, token).unwrap();
+                for (&k, &v) in ks.iter().zip(vs.iter()) {
+                    *oracle_cnt.entry(k).or_insert(0) += 1;
+                    *oracle_sum.entry(k).or_insert(0) += v;
+                    oracle_first.entry(k).or_insert(v);
+                    oracle_last.insert(k, v);
+                }
+                token += ks.len() as u64;
+                if d.is_evicting() && d.evicting_is_frozen() == Some(false) {
+                    saw_rewarm = true;
+                    break;
+                }
+            }
+            assert!(
+                saw_rewarm,
+                "{label}: compaction must reset Frozen HeavyHitterTable back to Warmup"
+            );
+
+            // 3. Tighten tracker limit to `used + 12 KiB` (< 20 KiB doorkeeper headroom check!).
+            //    `ensure_doorkeeper` returns `Ok(false)` while `spilled` still has enough headroom
+            //    for a small sentinel batch; every single sentinel row MUST be preserved!
+            let used_now = tas.rss_mem_used();
+            tas.set_tracker_limit(used_now + (12 << 10));
+            let sent_ks: Vec<i64> = (0..32i64)
+                .map(|i| if i < 16 { i } else { 9_000_000 + i })
+                .collect();
+            let sent_vs: Vec<i64> = (0..32i64).map(|i| 777_000 + i).collect();
+            push_batch(&g, &mut d, &sent_ks, &sent_vs, token).unwrap();
+            for (&k, &v) in sent_ks.iter().zip(sent_vs.iter()) {
+                *oracle_cnt.entry(k).or_insert(0) += 1;
+                *oracle_sum.entry(k).or_insert(0) += v;
+                oracle_first.entry(k).or_insert(v);
+                oracle_last.insert(k, v);
+            }
+            assert!(
+                !d.is_evicting(),
+                "{label}: doorkeeper OOM must cleanly exit Pass::Evict after ingesting the batch"
+            );
+
+            // 4. Restore budget for Stage-2 merge and verify 100% exact row preservation.
+            tas.set_tracker_limit(32 << 20);
+            g.finish(&mut d).unwrap();
+            run_rounds(&g, &spec, &alloc, 4);
+            assert_eq!(
+                g.count().unwrap(),
+                oracle_cnt.len(),
+                "{label}: group count mismatch"
+            );
+            let got = read_all_rows(&g, &spec, &alloc);
+            assert_eq!(got.len(), oracle_cnt.len());
+            for row in &got {
+                let k = i64::from_le_bytes(row[0].as_ref().unwrap()[..].try_into().unwrap());
+                let c = i64::from_le_bytes(row[1].as_ref().unwrap()[..].try_into().unwrap());
+                assert_eq!(c, oracle_cnt[&k], "{label}: dropped rows for key {k}");
+                if is_state_deferred {
+                    let f = i64::from_le_bytes(row[2].as_ref().unwrap()[..].try_into().unwrap());
+                    let l = i64::from_le_bytes(row[3].as_ref().unwrap()[..].try_into().unwrap());
+                    assert_eq!(f, oracle_first[&k], "{label}: FIRST mismatch for key {k}");
+                    assert_eq!(l, oracle_last[&k], "{label}: LAST mismatch for key {k}");
+                } else {
+                    let s = i64::from_le_bytes(row[2].as_ref().unwrap()[..].try_into().unwrap());
+                    assert_eq!(s, oracle_sum[&k], "{label}: SUM mismatch for key {k}");
+                }
+            }
+            drop((d, g, spec, alloc));
+            assert_eq!(tas.rss_mem_used(), 0);
+        }
+
+        // (b) `Frozen -> hot renew (retaining HeavyHitterTable with doorkeeper freed) -> Warmup`
+        //     under `< 20 KiB` headroom.
+        {
+            let tas = TestAllocatorState::new().with_memory_tracker();
+            // Leave tracker unlimited during Run 1 + renew + re-entry so `finish` & `renew`
+            // retain `self.evicting` (`doorkeeper` freed upon Freeze, `phase` reset to `Warmup`).
+            tas.set_tracker_limit(0);
+            let alloc = tas.allocator();
+            let calls: Vec<_> = if is_state_deferred {
+                vec![
+                    agg(Function::CountStar, &[], SqlType::LONG, None),
+                    agg(Function::First, &[(1, SqlType::LONG)], SqlType::LONG, None),
+                    agg(Function::Last, &[(1, SqlType::LONG)], SqlType::LONG, None),
+                ]
+            } else {
+                vec![
+                    agg(Function::CountStar, &[], SqlType::LONG, None),
+                    agg(Function::Sum, &[(1, SqlType::LONG)], SqlType::LONG, None),
+                ]
+            };
+            let spec = shared_spec(
+                GroupSpec::new(&[(0, SqlType::LONG)], &calls, &alloc).unwrap(),
+                &alloc,
+            );
+            let mut g = Grouping::new(Arc::clone(&spec), 4, 0, 0, &alloc).unwrap();
+            let reset_limits = |g: &mut Grouping| {
+                g.partitioning = Partitioning { prior_bits: 0, bits: 3 };
+                g.limits = Limits {
+                    run_groups: 32,
+                    watched_groups: 64,
+                    max_groups: 64,
+                    watched_rows: 128,
+                    skipped_rows: 1 << 20,
+                    compacted_rows: 1 << 20,
+                };
+            };
+            reset_limits(&mut g);
+            let mut d = GroupDriver::new(Arc::clone(&spec), &alloc).unwrap();
+            let mut cold = 50_000i64;
+            for b in 0..80 {
+                let mut ks = Vec::with_capacity(256);
+                let mut vs = Vec::with_capacity(256);
+                for j in 0..256usize {
+                    let k = if j % 5 != 0 {
+                        (j % 20) as i64
+                    } else {
+                        let c = cold;
+                        cold += 1;
+                        c
+                    };
+                    ks.push(k);
+                    vs.push((b * 256 + j) as i64);
+                }
+                let cols = [fixed_col(&ks, SqlType::LONG), fixed_col(&vs, SqlType::LONG)];
+                let input = GroupInput {
+                    columns: &cols,
+                    rows: ks.len(),
+                    tokens: Tokens::From((b * 256) as u64),
+                    lasting: &[],
+                };
+                unsafe { d.push(&g, &input) }.unwrap();
+                if d.is_evicting() && d.evicting_is_frozen() == Some(true) {
+                    break;
+                }
+            }
+            assert!(d.is_evicting() && d.evicting_is_frozen() == Some(true));
+            g.finish(&mut d).unwrap();
+            run_rounds(&g, &spec, &alloc, 4);
+
+            // Hot renew keeps `HeavyHitterTable` (`doorkeeper` freed, `phase = Warmup`)!
+            let mut zero_excess = Excess::new(0);
+            g.renew(4, &mut zero_excess);
+            d.renew(&mut g, &mut zero_excess);
+            reset_limits(&mut g);
+
+            // Re-enter `Pass::Evict` cleanly on run 2.
+            let mut oracle_cnt: HashMap<i64, i64> = HashMap::new();
+            let mut oracle_sum: HashMap<i64, i64> = HashMap::new();
+            let mut oracle_first: HashMap<i64, i64> = HashMap::new();
+            let mut oracle_last: HashMap<i64, i64> = HashMap::new();
+            let mut token = 0u64;
+            for b in 0..40 {
+                let mut ks = Vec::with_capacity(128);
+                let mut vs = Vec::with_capacity(128);
+                for j in 0..128usize {
+                    let k = if j % 5 != 0 {
+                        (j % 20) as i64
+                    } else {
+                        let c = cold;
+                        cold += 1;
+                        c
+                    };
+                    let v = (500_000 + b * 128 + j) as i64;
+                    ks.push(k);
+                    vs.push(v);
+                }
+                let cols = [fixed_col(&ks, SqlType::LONG), fixed_col(&vs, SqlType::LONG)];
+                let input = GroupInput {
+                    columns: &cols,
+                    rows: ks.len(),
+                    tokens: Tokens::From(token),
+                    lasting: &[],
+                };
+                unsafe { d.push(&g, &input) }.unwrap();
+                for (&k, &v) in ks.iter().zip(vs.iter()) {
+                    *oracle_cnt.entry(k).or_insert(0) += 1;
+                    *oracle_sum.entry(k).or_insert(0) += v;
+                    oracle_first.entry(k).or_insert(v);
+                    oracle_last.insert(k, v);
+                }
+                token += ks.len() as u64;
+                if d.is_evicting() {
+                    break;
+                }
+            }
+            assert!(
+                d.is_evicting() && d.evicting_is_frozen() == Some(false),
+                "{label}/renew: must re-enter Pass::Evict in Warmup"
+            );
+
+            // Tighten tracker limit to `used + 16 KiB` (< 20 KiB doorkeeper headroom check!)
+            // before the first `Pass::Evict` push so `ensure_doorkeeper` returns `Ok(false)` while
+            // 8 partitions (`bits = 3`) fit their initial chunks and drop ZERO sentinel rows.
+            let used_now = tas.rss_mem_used();
+            tas.set_tracker_limit(used_now + (16 << 10));
+            let sent_ks: Vec<i64> = (0..32i64)
+                .map(|i| if i < 16 { i } else { 8_000_000 + i })
+                .collect();
+            let sent_vs: Vec<i64> = (0..32i64).map(|i| 888_000 + i).collect();
+            let cols = [
+                fixed_col(&sent_ks, SqlType::LONG),
+                fixed_col(&sent_vs, SqlType::LONG),
+            ];
+            let input = GroupInput {
+                columns: &cols,
+                rows: sent_ks.len(),
+                tokens: Tokens::From(token),
+                lasting: &[],
+            };
+            unsafe { d.push(&g, &input) }.unwrap();
+            for (&k, &v) in sent_ks.iter().zip(sent_vs.iter()) {
+                *oracle_cnt.entry(k).or_insert(0) += 1;
+                *oracle_sum.entry(k).or_insert(0) += v;
+                oracle_first.entry(k).or_insert(v);
+                oracle_last.insert(k, v);
+            }
+            assert!(
+                !d.is_evicting(),
+                "{label}/renew: must exit Pass::Evict cleanly"
+            );
+
+            tas.set_tracker_limit(32 << 20);
+            g.finish(&mut d).unwrap();
+            run_rounds(&g, &spec, &alloc, 4);
+            assert_eq!(g.count().unwrap(), oracle_cnt.len());
+            let got = read_all_rows(&g, &spec, &alloc);
+            for row in &got {
+                let k = i64::from_le_bytes(row[0].as_ref().unwrap()[..].try_into().unwrap());
+                let c = i64::from_le_bytes(row[1].as_ref().unwrap()[..].try_into().unwrap());
+                assert_eq!(c, oracle_cnt[&k], "{label}/renew: dropped rows for key {k}");
+                if is_state_deferred {
+                    let f = i64::from_le_bytes(row[2].as_ref().unwrap()[..].try_into().unwrap());
+                    let l = i64::from_le_bytes(row[3].as_ref().unwrap()[..].try_into().unwrap());
+                    assert_eq!(f, oracle_first[&k]);
+                    assert_eq!(l, oracle_last[&k]);
+                } else {
+                    let s = i64::from_le_bytes(row[2].as_ref().unwrap()[..].try_into().unwrap());
+                    assert_eq!(s, oracle_sum[&k]);
+                }
+            }
+            drop((d, g, spec, alloc));
+            assert_eq!(tas.rss_mem_used(), 0);
+        }
+    }
+}
+
+#[test]
+fn t3_heavy_hitter_token_ordered_aggs_state_deferred_flush_and_reseed() {
+    // Verifies all fixed-width token-ordered and key-ordered aggregates (`FIRST`, `LAST`,
+    // `FIRST_NOT_NULL`, `LAST_NOT_NULL`, `ARG_MAX`, `ARG_MIN`) through `HeavyHitterTable`
+    // (`BypassPlan::StateDeferred`, `flush_resident_rows` on drift re-seed, and `flush_all`),
+    // including NULL values and NULL ordering keys across Phase-1 -> Phase-2 distribution drift.
+    let tas = TestAllocatorState::new();
+    let alloc = tas.allocator();
+    let calls = [
+        agg(Function::First, &[(1, SqlType::LONG)], SqlType::LONG, None),
+        agg(Function::Last, &[(1, SqlType::LONG)], SqlType::LONG, None),
+        agg(
+            Function::FirstNotNull,
+            &[(1, SqlType::LONG)],
+            SqlType::LONG,
+            None,
+        ),
+        agg(
+            Function::LastNotNull,
+            &[(1, SqlType::LONG)],
+            SqlType::LONG,
+            None,
+        ),
+        agg(
+            Function::ArgMax,
+            &[(1, SqlType::LONG), (2, SqlType::LONG)],
+            SqlType::LONG,
+            None,
+        ),
+        agg(
+            Function::ArgMin,
+            &[(1, SqlType::LONG), (2, SqlType::LONG)],
+            SqlType::LONG,
+            None,
+        ),
+    ];
+    let spec = shared_spec(
+        GroupSpec::new(&[(0, SqlType::LONG)], &calls, &alloc).unwrap(),
+        &alloc,
+    );
+    assert!(super::super::evict::is_evicting_eligible(&spec));
+    assert!(spec.arg_row.is_none());
+
+    let mut g = Grouping::new(Arc::clone(&spec), 4, 0, 0, &alloc).unwrap();
+    g.partitioning = Partitioning { prior_bits: 0, bits: 6 };
+    g.limits = Limits {
+        run_groups: 32,
+        watched_groups: 64,
+        max_groups: 64,
+        watched_rows: 128,
+        skipped_rows: 1 << 20,
+        compacted_rows: 1 << 20,
+    };
+    let mut d = GroupDriver::new(Arc::clone(&spec), &alloc).unwrap();
+
+    #[derive(Default)]
+    struct Oracle {
+        first: Option<i64>,
+        last: i64,
+        first_nn: Option<i64>,
+        last_nn: Option<i64>,
+        arg_max: Option<(i64, i64)>, // (key, val)
+        arg_min: Option<(i64, i64)>, // (key, val)
+    }
+    let mut oracle: HashMap<i64, Oracle> = HashMap::new();
+    let mut update_oracle = |k: i64, v: i64, w: i64| {
+        let e = oracle.entry(k).or_insert_with(|| Oracle {
+            first: Some(v),
+            last: v,
+            first_nn: None,
+            last_nn: None,
+            arg_max: None,
+            arg_min: None,
+        });
+        e.last = v;
+        if v != i64::MIN {
+            if e.first_nn.is_none() {
+                e.first_nn = Some(v);
+            }
+            e.last_nn = Some(v);
+        }
+        if w != i64::MIN {
+            match e.arg_max {
+                None => e.arg_max = Some((w, v)),
+                Some((best_w, _)) if w > best_w => e.arg_max = Some((w, v)),
+                _ => {}
+            }
+            match e.arg_min {
+                None => e.arg_min = Some((w, v)),
+                Some((best_w, _)) if w < best_w => e.arg_min = Some((w, v)),
+                _ => {}
+            }
+        }
+    };
+
+    let mut ks_all = Vec::with_capacity(84_000);
+    let mut vs_all = Vec::with_capacity(84_000);
+    let mut ws_all = Vec::with_capacity(84_000);
+    // Phase 1 (42,000 rows): 75% hot on 0..40, 25% unique cold keys -> reaches Frozen + >= 2 windows.
+    for i in 0..42_000i64 {
+        let k = if i % 4 != 0 { i % 40 } else { 100_000 + i };
+        let v = if i % 7 == 0 {
+            i64::MIN
+        } else {
+            (i * 13) ^ 0x55AA
+        };
+        let w = if i % 11 == 0 {
+            i64::MIN
+        } else {
+            ((i.wrapping_mul(1_000_003)) % 99_991) - 50_000
+        };
+        ks_all.push(k);
+        vs_all.push(v);
+        ws_all.push(w);
+        update_oracle(k, v, w);
+    }
+    // Phase 2 (42,000 rows): 75% hot on brand-new keys 1_000_000..1_000_040 -> drift re-seed!
+    for i in 0..42_000i64 {
+        let k = if i % 4 != 0 {
+            1_000_000 + (i % 40)
+        } else {
+            2_000_000 + i
+        };
+        let v = if i % 5 == 0 {
+            i64::MIN
+        } else {
+            -((i * 17) + 9)
+        };
+        let w = if i % 9 == 0 {
+            i64::MIN
+        } else {
+            ((i.wrapping_mul(2_000_003)) % 120_007) - 60_000
+        };
+        ks_all.push(k);
+        vs_all.push(v);
+        ws_all.push(w);
+        update_oracle(k, v, w);
+    }
+
+    for off in (0..ks_all.len()).step_by(512) {
+        let end = (off + 512).min(ks_all.len());
+        let cols = [
+            fixed_col(&ks_all[off..end], SqlType::LONG),
+            fixed_col(&vs_all[off..end], SqlType::LONG),
+            fixed_col(&ws_all[off..end], SqlType::LONG),
+        ];
+        let input = GroupInput {
+            columns: &cols,
+            rows: end - off,
+            tokens: Tokens::From(off as u64),
+            lasting: &[],
+        };
+        unsafe { d.push(&g, &input) }.unwrap();
+    }
+    assert!(
+        d.is_evicting(),
+        "expected HeavyHitterTable active across Phase 1->2"
+    );
+    assert!(
+        d.evicting_reseed_count().unwrap_or(0) >= 1,
+        "expected drift re-seed on StateDeferred token-ordered aggs"
+    );
+
+    g.finish(&mut d).unwrap();
+    run_rounds(&g, &spec, &alloc, 4);
+    assert_eq!(g.count().unwrap(), oracle.len());
+    let got = read_all_rows(&g, &spec, &alloc);
+    assert_eq!(got.len(), oracle.len());
+    for row in &got {
+        let k = i64::from_le_bytes(row[0].as_ref().unwrap()[..].try_into().unwrap());
+        let f = i64::from_le_bytes(row[1].as_ref().unwrap()[..].try_into().unwrap());
+        let l = i64::from_le_bytes(row[2].as_ref().unwrap()[..].try_into().unwrap());
+        let fnn = i64::from_le_bytes(row[3].as_ref().unwrap()[..].try_into().unwrap());
+        let lnn = i64::from_le_bytes(row[4].as_ref().unwrap()[..].try_into().unwrap());
+        let amax = i64::from_le_bytes(row[5].as_ref().unwrap()[..].try_into().unwrap());
+        let amin = i64::from_le_bytes(row[6].as_ref().unwrap()[..].try_into().unwrap());
+        let exp = &oracle[&k];
+        assert_eq!(
+            f,
+            exp.first.unwrap_or(i64::MIN),
+            "FIRST mismatch for key {k}"
+        );
+        assert_eq!(l, exp.last, "LAST mismatch for key {k}");
+        assert_eq!(
+            fnn,
+            exp.first_nn.unwrap_or(i64::MIN),
+            "FIRST_NOT_NULL mismatch for key {k}"
+        );
+        assert_eq!(
+            lnn,
+            exp.last_nn.unwrap_or(i64::MIN),
+            "LAST_NOT_NULL mismatch for key {k}"
+        );
+        assert_eq!(
+            amax,
+            exp.arg_max.map_or(i64::MIN, |(_, v)| v),
+            "ARG_MAX mismatch for key {k}"
+        );
+        assert_eq!(
+            amin,
+            exp.arg_min.map_or(i64::MIN, |(_, v)| v),
+            "ARG_MIN mismatch for key {k}"
+        );
+    }
+
+    drop((d, g, spec, alloc));
+    assert_eq!(tas.rss_mem_used(), 0);
+}
+
+#[test]
+fn t3_heavy_hitter_bypass_plan_variants_and_u32_varchar_ipv4_symbol() {
+    let tas = TestAllocatorState::new();
+    let alloc = tas.allocator();
+    let total = 14_000usize;
+
+    // Part A: Exercise remaining `BypassPlan` variants through `Pass::Evict` -> `Frozen` with
+    // `bits = 10` SWWC active, verifying exact oracle parity on every group!
+    // 1. `BypassPlan::StateInline`: `Word64` key + sole `MIN(v_long)` (`arg_row` is `None`,
+    //    `inline_evict` is `Some`).
+    {
+        let calls = [agg(
+            Function::Min,
+            &[(1, SqlType::LONG)],
+            SqlType::LONG,
+            None,
+        )];
+        let spec = shared_spec(
+            GroupSpec::new(&[(0, SqlType::LONG)], &calls, &alloc).unwrap(),
+            &alloc,
+        );
+        assert!(spec.arg_row.is_none());
+        let mut g = Grouping::new(Arc::clone(&spec), 4, 0, 0, &alloc).unwrap();
+        g.partitioning = Partitioning { prior_bits: 0, bits: 10 };
+        g.limits = Limits {
+            run_groups: 32,
+            watched_groups: 64,
+            max_groups: 64,
+            watched_rows: 128,
+            skipped_rows: 1 << 20,
+            compacted_rows: 1 << 20,
+        };
+        let mut d = GroupDriver::new(Arc::clone(&spec), &alloc).unwrap();
+        let mut oracle: HashMap<i64, Option<i64>> = HashMap::new();
+        let mut ks = Vec::with_capacity(total);
+        let mut vs = Vec::with_capacity(total);
+        for i in 0..total as i64 {
+            let k = if i % 5 < 3 { i % 32 } else { 100_000 + i };
+            let v = if i % 13 == 0 {
+                i64::MIN
+            } else {
+                (i * 37) % 10_000 - 5_000
+            };
+            ks.push(k);
+            vs.push(v);
+            let e = oracle.entry(k).or_insert(None);
+            if v != i64::MIN {
+                *e = Some(e.map_or(v, |cur| cur.min(v)));
+            }
+        }
+        for off in (0..total).step_by(512) {
+            let end = (off + 512).min(total);
+            let cols = [
+                fixed_col(&ks[off..end], SqlType::LONG),
+                fixed_col(&vs[off..end], SqlType::LONG),
+            ];
+            let input = GroupInput {
+                columns: &cols,
+                rows: end - off,
+                tokens: Tokens::From(0),
+                lasting: &[],
+            };
+            unsafe { d.push(&g, &input) }.unwrap();
+        }
+        assert!(d.is_evicting() && d.evicting_is_frozen() == Some(true));
+        g.finish(&mut d).unwrap();
+        run_rounds(&g, &spec, &alloc, 4);
+        let got = read_all_rows(&g, &spec, &alloc);
+        assert_eq!(got.len(), oracle.len());
+        for row in &got {
+            let k = i64::from_le_bytes(row[0].as_ref().unwrap()[..].try_into().unwrap());
+            let mn = i64::from_le_bytes(row[1].as_ref().unwrap()[..].try_into().unwrap());
+            assert_eq!(mn, oracle[&k].unwrap_or(i64::MIN));
+        }
+    }
+
+    // 2. `BypassPlan::ArgWord32Packed4`: `Word32` (`INT`) + `COUNT(*)` + `SUM(v_i32)` (`arg_row = 8B`).
+    {
+        let calls = [
+            agg(Function::CountStar, &[], SqlType::LONG, None),
+            agg(Function::Sum, &[(1, SqlType::INT)], SqlType::LONG, None),
+        ];
+        let spec = shared_spec(
+            GroupSpec::new(&[(0, SqlType::INT)], &calls, &alloc).unwrap(),
+            &alloc,
+        );
+        assert_eq!(spec.arg_row.as_ref().map(|a| a.row_size), Some(8));
+        let mut g = Grouping::new(Arc::clone(&spec), 4, 0, 0, &alloc).unwrap();
+        g.partitioning = Partitioning { prior_bits: 0, bits: 10 };
+        g.limits = Limits {
+            run_groups: 32,
+            watched_groups: 64,
+            max_groups: 64,
+            watched_rows: 128,
+            skipped_rows: 1 << 20,
+            compacted_rows: 1 << 20,
+        };
+        let mut d = GroupDriver::new(Arc::clone(&spec), &alloc).unwrap();
+        let mut oracle: HashMap<i32, (i64, Option<i64>)> = HashMap::new();
+        let mut ks = Vec::with_capacity(total);
+        let mut vs = Vec::with_capacity(total);
+        for i in 0..total as i32 {
+            let k = if i % 5 < 3 { i % 32 } else { 100_000 + i };
+            let v = if i % 9 == 0 {
+                i32::MIN
+            } else {
+                (i % 500) - 250
+            };
+            ks.push(k);
+            vs.push(v);
+            let e = oracle.entry(k).or_insert((0, None));
+            e.0 += 1;
+            if v != i32::MIN {
+                e.1 = Some(e.1.unwrap_or(0) + i64::from(v));
+            }
+        }
+        for off in (0..total).step_by(512) {
+            let end = (off + 512).min(total);
+            let cols = [
+                fixed_col(&ks[off..end], SqlType::INT),
+                fixed_col(&vs[off..end], SqlType::INT),
+            ];
+            let input = GroupInput {
+                columns: &cols,
+                rows: end - off,
+                tokens: Tokens::From(0),
+                lasting: &[],
+            };
+            unsafe { d.push(&g, &input) }.unwrap();
+        }
+        assert!(d.is_evicting() && d.evicting_is_frozen() == Some(true));
+        assert!(d.spilled_arg_info().1, "ArgWord32Packed4 must use arg_swwc");
+        g.finish(&mut d).unwrap();
+        run_rounds(&g, &spec, &alloc, 4);
+        let got = read_all_rows(&g, &spec, &alloc);
+        assert_eq!(got.len(), oracle.len());
+        for row in &got {
+            let k = i32::from_le_bytes(row[0].as_ref().unwrap()[..].try_into().unwrap());
+            let c = i64::from_le_bytes(row[1].as_ref().unwrap()[..].try_into().unwrap());
+            let s = i64::from_le_bytes(row[2].as_ref().unwrap()[..].try_into().unwrap());
+            let &(ec, es) = &oracle[&k];
+            assert_eq!((c, s), (ec, es.unwrap_or(i64::MIN)));
+        }
+    }
+
+    // 3. `BypassPlan::ArgWord64One8` (`arg_row = 16B`), `ArgWord64Packed8` (`arg_row = 16B`),
+    //    `ArgWord64Two8` (`arg_row = 24B`), and `ArgHashedPair32` (`arg_row = 32B`).
+    {
+        // ArgWord64Packed8: `Word64` + `COUNT(*)` + `SUM(v_i32)` + `MIN(v_i16)` -> 16B SWWC.
+        let calls = [
+            agg(Function::CountStar, &[], SqlType::LONG, None),
+            agg(Function::Sum, &[(1, SqlType::INT)], SqlType::LONG, None),
+            agg(Function::Min, &[(2, SqlType::SHORT)], SqlType::INT, None),
+        ];
+        let spec = shared_spec(
+            GroupSpec::new(&[(0, SqlType::LONG)], &calls, &alloc).unwrap(),
+            &alloc,
+        );
+        assert_eq!(spec.arg_row.as_ref().map(|a| a.row_size), Some(16));
+        let mut g = Grouping::new(Arc::clone(&spec), 4, 0, 0, &alloc).unwrap();
+        g.partitioning = Partitioning { prior_bits: 0, bits: 10 };
+        g.limits = Limits {
+            run_groups: 32,
+            watched_groups: 64,
+            max_groups: 64,
+            watched_rows: 128,
+            skipped_rows: 1 << 20,
+            compacted_rows: 1 << 20,
+        };
+        let mut d = GroupDriver::new(Arc::clone(&spec), &alloc).unwrap();
+        let mut oracle: HashMap<i64, (i64, Option<i64>, i16)> = HashMap::new();
+        let mut ks = Vec::with_capacity(total);
+        let mut v1 = Vec::with_capacity(total);
+        let mut v2 = Vec::with_capacity(total);
+        for i in 0..total as i64 {
+            let k = if i % 5 < 3 { i % 32 } else { 100_000 + i };
+            let a = if i % 11 == 0 {
+                i32::MIN
+            } else {
+                (i % 700) as i32 - 350
+            };
+            let b = ((i % 400) - 200) as i16;
+            ks.push(k);
+            v1.push(a);
+            v2.push(b);
+            let e = oracle.entry(k).or_insert((0, None, i16::MAX));
+            e.0 += 1;
+            if a != i32::MIN {
+                e.1 = Some(e.1.unwrap_or(0) + i64::from(a));
+            }
+            e.2 = e.2.min(b);
+        }
+        for off in (0..total).step_by(512) {
+            let end = (off + 512).min(total);
+            let cols = [
+                fixed_col(&ks[off..end], SqlType::LONG),
+                fixed_col(&v1[off..end], SqlType::INT),
+                fixed_col(&v2[off..end], SqlType::SHORT),
+            ];
+            let input = GroupInput {
+                columns: &cols,
+                rows: end - off,
+                tokens: Tokens::From(0),
+                lasting: &[],
+            };
+            unsafe { d.push(&g, &input) }.unwrap();
+        }
+        assert!(d.is_evicting() && d.evicting_is_frozen() == Some(true));
+        assert!(d.spilled_arg_info().1, "ArgWord64Packed8 must use arg_swwc");
+        g.finish(&mut d).unwrap();
+        run_rounds(&g, &spec, &alloc, 4);
+        let got = read_all_rows(&g, &spec, &alloc);
+        assert_eq!(got.len(), oracle.len());
+        for row in &got {
+            let k = i64::from_le_bytes(row[0].as_ref().unwrap()[..].try_into().unwrap());
+            let c = i64::from_le_bytes(row[1].as_ref().unwrap()[..].try_into().unwrap());
+            let s = i64::from_le_bytes(row[2].as_ref().unwrap()[..].try_into().unwrap());
+            let m = i32::from_le_bytes(row[3].as_ref().unwrap()[..].try_into().unwrap());
+            let &(ec, es, em) = &oracle[&k];
+            assert_eq!((c, s, m), (ec, es.unwrap_or(i64::MIN), i32::from(em)));
+        }
+
+        // ArgWord64One8 (`arg_row = 16B`) & ArgWord64Two8 (`arg_row = 24B`).
+        for &two_vals in &[false, true] {
+            let calls: Vec<_> = if two_vals {
+                vec![
+                    agg(Function::CountStar, &[], SqlType::LONG, None),
+                    agg(Function::Sum, &[(1, SqlType::LONG)], SqlType::LONG, None),
+                    agg(Function::Sum, &[(2, SqlType::LONG)], SqlType::LONG, None),
+                ]
+            } else {
+                vec![
+                    agg(Function::CountStar, &[], SqlType::LONG, None),
+                    agg(Function::Sum, &[(1, SqlType::LONG)], SqlType::LONG, None),
+                ]
+            };
+            let spec = shared_spec(
+                GroupSpec::new(&[(0, SqlType::LONG)], &calls, &alloc).unwrap(),
+                &alloc,
+            );
+            assert_eq!(
+                spec.arg_row.as_ref().map(|a| a.row_size),
+                Some(if two_vals { 24 } else { 16 })
+            );
+            let mut g = Grouping::new(Arc::clone(&spec), 4, 0, 0, &alloc).unwrap();
+            g.partitioning = Partitioning { prior_bits: 0, bits: 10 };
+            g.limits = Limits {
+                run_groups: 32,
+                watched_groups: 64,
+                max_groups: 64,
+                watched_rows: 128,
+                skipped_rows: 1 << 20,
+                compacted_rows: 1 << 20,
+            };
+            let mut d = GroupDriver::new(Arc::clone(&spec), &alloc).unwrap();
+            let mut oracle: HashMap<i64, (i64, i64, i64)> = HashMap::new();
+            let mut w1 = Vec::with_capacity(total);
+            let mut w2 = Vec::with_capacity(total);
+            for i in 0..total as i64 {
+                let k = ks[i as usize];
+                let a = (i % 1_000) - 500;
+                let b = (i % 333) - 100;
+                w1.push(a);
+                w2.push(b);
+                let e = oracle.entry(k).or_insert((0, 0, 0));
+                e.0 += 1;
+                e.1 += a;
+                e.2 += b;
+            }
+            for off in (0..total).step_by(512) {
+                let end = (off + 512).min(total);
+                let cols_one = [
+                    fixed_col(&ks[off..end], SqlType::LONG),
+                    fixed_col(&w1[off..end], SqlType::LONG),
+                ];
+                let cols_two = [
+                    fixed_col(&ks[off..end], SqlType::LONG),
+                    fixed_col(&w1[off..end], SqlType::LONG),
+                    fixed_col(&w2[off..end], SqlType::LONG),
+                ];
+                let cols: &[ColumnDesc] = if two_vals { &cols_two } else { &cols_one };
+                let input = GroupInput {
+                    columns: cols,
+                    rows: end - off,
+                    tokens: Tokens::From(0),
+                    lasting: &[],
+                };
+                unsafe { d.push(&g, &input) }.unwrap();
+            }
+            assert!(d.is_evicting() && d.evicting_is_frozen() == Some(true));
+            assert_eq!(d.spilled_arg_info().1, !two_vals);
+            g.finish(&mut d).unwrap();
+            run_rounds(&g, &spec, &alloc, 4);
+            let got = read_all_rows(&g, &spec, &alloc);
+            assert_eq!(got.len(), oracle.len());
+            for row in &got {
+                let k = i64::from_le_bytes(row[0].as_ref().unwrap()[..].try_into().unwrap());
+                let c = i64::from_le_bytes(row[1].as_ref().unwrap()[..].try_into().unwrap());
+                let s1 = i64::from_le_bytes(row[2].as_ref().unwrap()[..].try_into().unwrap());
+                let &(ec, es1, es2) = &oracle[&k];
+                assert_eq!((c, s1), (ec, es1));
+                if two_vals {
+                    let s2 = i64::from_le_bytes(row[3].as_ref().unwrap()[..].try_into().unwrap());
+                    assert_eq!(s2, es2);
+                }
+            }
+        }
+
+        // ArgHashedPair32: `(LONG, LONG)` pair key + `COUNT(*)` + `SUM(v_long)` -> 32B SWWC.
+        let calls = [
+            agg(Function::CountStar, &[], SqlType::LONG, None),
+            agg(Function::Sum, &[(2, SqlType::LONG)], SqlType::LONG, None),
+        ];
+        let spec = shared_spec(
+            GroupSpec::new(&[(0, SqlType::LONG), (1, SqlType::LONG)], &calls, &alloc).unwrap(),
+            &alloc,
+        );
+        let ar = spec
+            .arg_row
+            .as_ref()
+            .expect("expected 32B hashed pair arg_row");
+        assert!(!ar.is_hashless_pair && ar.row_size == 32);
+        let mut g = Grouping::new(Arc::clone(&spec), 4, 0, 0, &alloc).unwrap();
+        g.partitioning = Partitioning { prior_bits: 0, bits: 10 };
+        g.limits = Limits {
+            run_groups: 32,
+            watched_groups: 64,
+            max_groups: 64,
+            watched_rows: 128,
+            skipped_rows: 1 << 20,
+            compacted_rows: 1 << 20,
+        };
+        let mut d = GroupDriver::new(Arc::clone(&spec), &alloc).unwrap();
+        let mut oracle: HashMap<(i64, i64), (i64, i64)> = HashMap::new();
+        let mut ka = Vec::with_capacity(total);
+        let mut kb = Vec::with_capacity(total);
+        let mut vv = Vec::with_capacity(total);
+        for i in 0..total as i64 {
+            let (a, b) = if i % 5 < 3 {
+                (i % 16, (i % 32) * 3)
+            } else {
+                (100_000 + i, 200_000 + i)
+            };
+            let v = (i % 500) - 200;
+            ka.push(a);
+            kb.push(b);
+            vv.push(v);
+            let e = oracle.entry((a, b)).or_insert((0, 0));
+            e.0 += 1;
+            e.1 += v;
+        }
+        for off in (0..total).step_by(512) {
+            let end = (off + 512).min(total);
+            let cols = [
+                fixed_col(&ka[off..end], SqlType::LONG),
+                fixed_col(&kb[off..end], SqlType::LONG),
+                fixed_col(&vv[off..end], SqlType::LONG),
+            ];
+            let input = GroupInput {
+                columns: &cols,
+                rows: end - off,
+                tokens: Tokens::From(0),
+                lasting: &[],
+            };
+            unsafe { d.push(&g, &input) }.unwrap();
+        }
+        assert!(d.is_evicting() && d.evicting_is_frozen() == Some(true));
+        assert!(
+            d.spilled_arg_info().1,
+            "ArgHashedPair32 must use 32B arg_swwc"
+        );
+        g.finish(&mut d).unwrap();
+        run_rounds(&g, &spec, &alloc, 4);
+        let got = read_all_rows(&g, &spec, &alloc);
+        assert_eq!(got.len(), oracle.len());
+        for row in &got {
+            let a = i64::from_le_bytes(row[0].as_ref().unwrap()[..].try_into().unwrap());
+            let b = i64::from_le_bytes(row[1].as_ref().unwrap()[..].try_into().unwrap());
+            let c = i64::from_le_bytes(row[2].as_ref().unwrap()[..].try_into().unwrap());
+            let s = i64::from_le_bytes(row[3].as_ref().unwrap()[..].try_into().unwrap());
+            assert_eq!((c, s), oracle[&(a, b)]);
+        }
+    }
+
+    // Part B: `KeyMode::HashedU32Varchar` with `(IPV4, VARCHAR)` and `(SYMBOL, VARCHAR)` keys
+    // across scalar and detected SIMD tiers (inline, >12B, >64B, NULL, empty, multi-byte UTF-8).
+    for &(label, u32_ty) in &[
+        ("ipv4_varchar", SqlType::IPV4),
+        ("symbol_varchar", SqlType::SYMBOL),
+    ] {
+        let mut rng = StdRng::seed_from_u64(0x73_000B);
+        let calls = [
+            agg(Function::CountStar, &[], SqlType::LONG, None),
+            agg(Function::Sum, &[(2, SqlType::LONG)], SqlType::LONG, None),
+        ];
+        let spec = shared_spec(
+            GroupSpec::new(&[(0, u32_ty), (1, SqlType::VARCHAR)], &calls, &alloc).unwrap(),
+            &alloc,
+        );
+        type PairBytesKey = (Option<Vec<u8>>, Option<Vec<u8>>);
+        let mut oracle: HashMap<PairBytesKey, (i64, i64)> = HashMap::new();
+        let mut rows_vec: Vec<Vec<Option<Vec<u8>>>> = Vec::with_capacity(4_000);
+        for i in 0..4_000i32 {
+            let g_idx = i % 320;
+            let k0: Option<Vec<u8>> = if u32_ty == SqlType::SYMBOL {
+                match g_idx % 8 {
+                    0 => None, // NULL SYMBOL (-1)
+                    _ => Some(
+                        format!("sym_{g_idx:04}")
+                            .encode_utf16()
+                            .flat_map(u16::to_le_bytes)
+                            .collect(),
+                    ),
+                }
+            } else {
+                match g_idx % 8 {
+                    0 => Some(0u32.to_le_bytes().to_vec()), // NULL IPV4 (0.0.0.0)
+                    1 => Some(1u32.to_le_bytes().to_vec()),
+                    2 => Some(u32::MAX.to_le_bytes().to_vec()),
+                    _ => Some(((g_idx as u32) * 7 + 11).to_le_bytes().to_vec()),
+                }
+            };
+            let k1: Option<Vec<u8>> = match g_idx % 6 {
+                0 => None,
+                1 => Some(Vec::new()),
+                2 => Some(format!("s{g_idx}").into_bytes()),
+                3 => Some(format!("mid_u32_varchar_{g_idx:04}").into_bytes()),
+                4 => Some(
+                    format!(
+                        "https://example.org/u32_varchar/long_path_crossing_64_bytes_cacheline/id={g_idx:05}/end"
+                    )
+                    .into_bytes(),
+                ),
+                _ => Some(format!("utf8_🚀_αβγ_{g_idx:04}_padded_for_simd_u8x32_check").into_bytes()),
+            };
+            let v = i64::from((i % 200) - 100);
+            let e = oracle.entry((k0.clone(), k1.clone())).or_insert((0, 0));
+            e.0 += 1;
+            e.1 += v;
+            rows_vec.push(vec![k0, k1, Some(v.to_le_bytes().to_vec())]);
+        }
+        let rel = Relation::new(
+            vec![u32_ty, SqlType::VARCHAR, SqlType::LONG],
+            rows_vec,
+            1,
+            &mut rng,
+        );
+        for &isa in Isa::ALL {
+            if !isa.is_supported() {
+                continue;
+            }
+            let tier = Tier::new(isa).unwrap();
+            let mut g = Grouping::new(Arc::clone(&spec), 4, 0, 0, &alloc).unwrap();
+            g.partitioning = Partitioning { prior_bits: 0, bits: 4 };
+            g.limits = Limits {
+                run_groups: 16,
+                watched_groups: 32,
+                max_groups: 32,
+                watched_rows: 64,
+                skipped_rows: 1 << 20,
+                compacted_rows: 1 << 20,
+            };
+            let mut d = GroupDriver::new_with_tier(Arc::clone(&spec), tier, &alloc).unwrap();
+            for chunk in rel.rows.chunks(256) {
+                let batch = rel.batch(chunk, &mut rng);
+                let input = GroupInput {
+                    columns: &batch.descs,
+                    rows: chunk.len(),
+                    tokens: Tokens::From(0),
+                    lasting: &[],
+                };
+                unsafe { d.push(&g, &input) }.unwrap();
+            }
+            g.finish(&mut d).unwrap();
+            run_rounds(&g, &spec, &alloc, 4);
+            assert_eq!(g.count().unwrap(), oracle.len(), "{label}/{tier:?}");
+            let mut sym_addrs = rel.symbols();
+            sym_addrs.truncate(2);
+            sym_addrs.extend([0, 0]);
+            let mut outputs = Outputs::with_symbols(sym_addrs, &alloc);
+            let mut rd = GroupReader::new(Arc::clone(&spec), None, &alloc).unwrap();
+            let mut got = Vec::new();
+            for p in 0..g.parts().unwrap() {
+                rd.begin(p);
+                loop {
+                    let prog = unsafe { rd.next(&g, outputs.batch()) }.unwrap();
+                    got.extend(outputs.take());
+                    if prog == Progress::NeedsInput {
+                        break;
+                    }
+                }
+            }
+            assert_eq!(got.len(), oracle.len(), "{label}/{tier:?}");
+            for row in &got {
+                let c = i64::from_le_bytes(row[2].as_ref().unwrap()[..].try_into().unwrap());
+                let s = i64::from_le_bytes(row[3].as_ref().unwrap()[..].try_into().unwrap());
+                assert_eq!(
+                    (c, s),
+                    oracle[&(row[0].clone(), row[1].clone())],
+                    "{label}/{tier:?} mismatch"
+                );
+            }
+        }
+    }
+
+    // Part C: Hardened `SwwcBuffer::scatter_*_indexed` rejects stride, partition-count, and
+    // row-index mismatches with `Err`, and `StragglerSampler` avoids lockstep on `chunk_len = 61`.
+    {
+        let p4 = Partitioning { prior_bits: 0, bits: 4 };
+        let p5 = Partitioning { prior_bits: 0, bits: 5 };
+        let mut swwc = SwwcBuffer::try_new(p4, 8, &alloc).unwrap().unwrap();
+        let mut spread = Spread::of_partitions(p4, &alloc).unwrap();
+        let mut spilled_bytes = 0usize;
+        let hashes = [1u64, 2, 3, 4];
+        let words = [10u64, 20, 30, 40];
+        let v0 = [100u64, 200, 300, 400];
+        // Mismatched stride (16B call on 8B SwwcBuffer) -> Err.
+        assert!(swwc
+            .scatter_word64_1x8_indexed(
+                Tier::detect(),
+                p4,
+                &hashes,
+                &words,
+                &v0,
+                &[0, 1],
+                &mut spread,
+                &mut spilled_bytes,
+            )
+            .is_err());
+        // Mismatched partitioning.count() (32 vs 16) -> Err.
+        assert!(swwc
+            .scatter_word64_0_indexed(
+                Tier::detect(),
+                p5,
+                &hashes,
+                &words,
+                &[0, 1],
+                &mut spread,
+                &mut spilled_bytes,
+            )
+            .is_err());
+        // Out-of-bounds row index -> Err.
+        assert!(swwc
+            .scatter_word64_0_indexed(
+                Tier::detect(),
+                p4,
+                &hashes,
+                &words,
+                &[0, 4],
+                &mut spread,
+                &mut spilled_bytes,
+            )
+            .is_err());
+        assert_eq!(spilled_bytes, 0);
+
+        // Straggler guard with `chunk_len = 61` (exact multiple of `SAMPLE_STRIDE = 61`)!
+        let calls = [agg(Function::CountStar, &[], SqlType::LONG, None)];
+        let spec = shared_spec(
+            GroupSpec::new(&[(0, SqlType::LONG)], &calls, &alloc).unwrap(),
+            &alloc,
+        );
+        let mut g = Grouping::new(Arc::clone(&spec), 4, 0, 0, &alloc).unwrap();
+        g.partitioning = Partitioning { prior_bits: 0, bits: 10 };
+        g.limits = Limits {
+            run_groups: 32,
+            watched_groups: 64,
+            max_groups: 64,
+            watched_rows: 128,
+            skipped_rows: 1 << 20,
+            compacted_rows: 1 << 20,
+        };
+        let mut d = GroupDriver::new(Arc::clone(&spec), &alloc).unwrap();
+        let mut cold = 500_000i64;
+        for _ in 0..40 {
+            let mut ks = Vec::with_capacity(61);
+            for j in 0..61usize {
+                if j % 2 == 0 {
+                    ks.push(42);
+                } else {
+                    ks.push(cold);
+                    cold += 1;
+                }
+            }
+            let cols = [fixed_col(&ks, SqlType::LONG)];
+            let input = GroupInput {
+                columns: &cols,
+                rows: ks.len(),
+                tokens: Tokens::From(0),
+                lasting: &[],
+            };
+            unsafe { d.push(&g, &input) }.unwrap();
+            if d.is_evicting() {
+                break;
+            }
+        }
+        assert!(d.is_evicting());
+        // Now push 61-row batches where key 42 sits at 15% (`9 / 61`) of positions, well below the
+        // 45% cost-model exit threshold -> straggler guard MUST keep `Pass::Evict` active!
+        for _ in 0..700 {
+            let mut ks = Vec::with_capacity(61);
+            for j in 0..61usize {
+                if j % 7 == 0 {
+                    ks.push(42);
+                } else {
+                    ks.push(cold);
+                    cold += 1;
+                }
+            }
+            let cols = [fixed_col(&ks, SqlType::LONG)];
+            let input = GroupInput {
+                columns: &cols,
+                rows: ks.len(),
+                tokens: Tokens::From(0),
+                lasting: &[],
+            };
+            unsafe { d.push(&g, &input) }.unwrap();
+        }
+        assert!(
+            d.is_evicting(),
+            "StragglerSampler must avoid lockstep on chunk_len=61 and keep Pass::Evict active"
+        );
+        g.finish(&mut d).unwrap();
+        run_rounds(&g, &spec, &alloc, 4);
+    }
+
+    drop(alloc);
     assert_eq!(tas.rss_mem_used(), 0);
 }

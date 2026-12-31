@@ -2470,8 +2470,9 @@ impl GroupDriver {
                         } else if *spill_count >= EVICT_MIN_SPILLS && is_evicting_eligible(spec) {
                             // G-2: sustained multi-spill skewed stream where hot keys keep hitting
                             // while cold keys exceed the local table cap: release the local table
-                            // and switch to a fixed-size 4-way evicting table with Second-Chance
-                            // CLOCK eviction instead of dumping and rebuilding repeatedly.
+                            // and switch to a cross-CPU L1d/L2 frozen HeavyHitterTable with 2-hit
+                            // doorkeeper warmup and zero-write cold-miss bypass instead of dumping
+                            // and rebuilding repeatedly.
                             groups.free_table();
                             let ready = match evicting.as_deref_mut() {
                                 Some(cache)
