@@ -106,7 +106,7 @@ final class TableWriterDeltaSupport {
         );
         deltaBaseSource.appendBasePath(metaPath);
         metaPath.concat(deltaBaseSource.getMetadataSlot() == 0 ? PARQUET_METADATA_FILE_NAME : PARQUET_METADATA_B_FILE_NAME);
-        final long fd = openRO(ff, metaPath.$(), LOG);
+        final long fd = openRONoCache(ff, metaPath.$(), LOG);
         final long addr;
         try {
             final long available = ff.length(fd);

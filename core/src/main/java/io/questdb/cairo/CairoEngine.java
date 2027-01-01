@@ -2786,23 +2786,23 @@ public class CairoEngine implements Closeable, WriterSource {
 
     public TableReader getReaderWithRepair(TableToken tableToken) {
         // todo: untested verification
-        verifyTableToken(tableToken);
+        final TableToken canonical = verifyTableToken(tableToken);
         try {
-            return getReader(tableToken);
+            return getReader(canonical);
         } catch (CairoException e) {
-            if (!isRepairable(e)) {
+            if ((canonical.isDelta() && !isDeltaTableSupported()) || !isRepairable(e)) {
                 throw e;
             }
             // Cannot open reader on existing table is pretty bad.
             // In some messed states, for example after _meta file swap failure Reader cannot be opened
             // but writer can be. Opening writer fixes the table mess.
-            tryRepairTable(tableToken, e);
+            tryRepairTable(canonical, e);
         }
         try {
-            return getReader(tableToken);
+            return getReader(canonical);
         } catch (CairoException e) {
             LOG.critical()
-                    .$("could not open reader [table=").$(tableToken)
+                    .$("could not open reader [table=").$(canonical)
                     .$(", msg=").$safe(e.getFlyweightMessage())
                     .$(", errno=").$(e.getErrno())
                     .I$();
@@ -3165,7 +3165,7 @@ public class CairoEngine implements Closeable, WriterSource {
 
     public TableWriter getWriter(TableToken tableToken, @NotNull String lockReason) {
         throwIfDurabilityFailed();
-        verifyTableToken(tableToken);
+        tableToken = verifyTableToken(tableToken);
         return writerPool.get(tableToken, lockReason);
     }
 
@@ -3384,7 +3384,7 @@ public class CairoEngine implements Closeable, WriterSource {
                                 walTimestamp,
                                 minTimestamp == Long.MAX_VALUE ? Numbers.LONG_NULL : minTimestamp,
                                 maxTimestamp,
-                                RecentWriteTracker.RowCountSource.of(txReader)
+                                RecentWriteTracker.RowCountSource.of(tableToken, txReader)
                         )) {
                             hydratedCount++;
                         }

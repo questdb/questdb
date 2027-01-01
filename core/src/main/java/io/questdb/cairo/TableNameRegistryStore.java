@@ -332,7 +332,10 @@ public class TableNameRegistryStore extends GrowOnlyTableNameRegistryStore {
     }
 
     private boolean isDroppedDeltaTable(Path path, int plimit, CharSequence dirName, FilesFacade ff) {
-        final long fd = ff.openRO(path.trimTo(plimit).concat(dirName).concat(SEQ_DIR).concat(TXNLOG_FILE_NAME).$());
+        final LPSZ txnLogPath = path.trimTo(plimit).concat(dirName).concat(SEQ_DIR).concat(TXNLOG_FILE_NAME).$();
+        final long fd = configuration.getBypassWalFdCache()
+                ? ff.openRONoCache(txnLogPath)
+                : ff.openRO(txnLogPath);
         if (fd < 0) {
             return false;
         }

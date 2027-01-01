@@ -40,8 +40,11 @@ import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.TableWriteMode;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.TableWriterAPI;
+import io.questdb.cairo.TxWriter;
 import io.questdb.cairo.mig.EngineMigration;
 import io.questdb.cairo.security.AllowAllSecurityContext;
+import io.questdb.cairo.sql.RecordCursor;
+import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.TableMetadata;
 import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.cairo.vm.Vm;
@@ -51,9 +54,11 @@ import io.questdb.cairo.wal.seq.TableSequencerAPI;
 import io.questdb.griffin.CompiledQuery;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.std.Chars;
 import io.questdb.std.LowerCaseCharSequenceIntHashMap;
 import io.questdb.std.MemoryTag;
+import io.questdb.std.datetime.microtime.MicrosFormatUtils;
 import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
@@ -736,6 +741,54 @@ public class DeltaTableModeTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testPopulatedDeltaRefusesReaderWithoutStateFactory() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE d (ts TIMESTAMP, v LONG, s SYMBOL INDEX) TIMESTAMP(ts) PARTITION BY DAY DELTA");
+            final TableToken token = engine.verifyTableName("d");
+            final long day1 = MicrosFormatUtils.parseTimestamp("2026-01-01T00:00:00.000000Z");
+            final long day2 = MicrosFormatUtils.parseTimestamp("2026-01-02T00:00:00.000000Z");
+
+            // A reader opened while the Delta table is empty must fail closed on reload once a partition arrives,
+            // including repeated reload attempts and pooled reader checkouts.
+            try (TableReader emptyReader = engine.getReader(token)) {
+                Assert.assertEquals(0, emptyReader.getPartitionCount());
+                attachDeltaPartition(token, day1, 1, true);
+                assertRefused(emptyReader::reload, "Delta table reader is not available");
+                Assert.assertFalse(emptyReader.isActive());
+                assertRefused(emptyReader::reload, "Delta table reader is not available");
+                Assert.assertFalse(emptyReader.isActive());
+            }
+
+            engine.releaseAllReaders();
+            engine.releaseAllWriters();
+            assertStockOssRefusesPopulatedDelta("d", token);
+
+            // A second partition keeps failing closed cleanly too.
+            attachDeltaPartition(token, day2, 2, true);
+            engine.releaseAllReaders();
+            engine.releaseAllWriters();
+            assertStockOssRefusesPopulatedDelta("d", token);
+
+            // A passive pooled reader checked out while empty must also fail closed when reused after population.
+            execute("CREATE TABLE d_pooled (ts TIMESTAMP, v LONG) TIMESTAMP(ts) PARTITION BY DAY DELTA");
+            final TableToken pooledToken = engine.verifyTableName("d_pooled");
+            try (TableReader pooled = engine.getReader(pooledToken)) {
+                Assert.assertEquals(0, pooled.getPartitionCount());
+            }
+            attachDeltaPartition(pooledToken, day1, 1, true);
+            assertRefused(() -> engine.getReader(pooledToken), "Delta table reader is not available");
+
+            // Even a Delta table partition without the hasDelta flag must refuse to open without a state factory.
+            execute("CREATE TABLE d_no_flag (ts TIMESTAMP, v LONG) TIMESTAMP(ts) PARTITION BY DAY DELTA");
+            final TableToken noFlagToken = engine.verifyTableName("d_no_flag");
+            attachDeltaPartition(noFlagToken, day1, 1, false);
+            engine.releaseAllReaders();
+            engine.releaseAllWriters();
+            assertStockOssRefusesPopulatedDelta("d_no_flag", noFlagToken);
+        });
+    }
+
+    @Test
     public void testWriterRoutingAndDirectWalConstructorRefuseWithoutPayload() throws Exception {
         assertMemoryLeak(() -> {
             TableToken token = createDelta();
@@ -860,6 +913,60 @@ public class DeltaTableModeTest extends AbstractCairoTest {
         }
     }
 
+    private static void assertStockOssRefusesPopulatedDelta(String tableName, TableToken token) throws Exception {
+        try (CairoEngine reopened = new CairoEngine(configuration);
+             SqlExecutionContextImpl context = new SqlExecutionContextImpl(reopened, 1).with(AllowAllSecurityContext.INSTANCE)) {
+            reopened.hydrateRecentWriteTracker();
+            final TableToken reopenedToken = reopened.verifyTableName(tableName);
+            Assert.assertTrue(reopened.isDeltaTable(reopenedToken));
+            Assert.assertEquals(token.getTableId(), reopenedToken.getTableId());
+            assertRefused(() -> reopened.getReader(reopenedToken), "Delta table reader is not available");
+            assertRefused(() -> reopened.getReaderWithRepair(reopenedToken), "Delta table reader is not available");
+            Assert.assertTrue(reopened.getWriterPoolEntries().isEmpty());
+
+            final CairoException reindexErr = Assert.assertThrows(CairoException.class,
+                    () -> reopened.execute("REINDEX TABLE " + tableName + " LOCK EXCLUSIVE", context));
+            TestUtils.assertContains(reindexErr.getFlyweightMessage(), "cannot reindex Delta table");
+
+            final CairoException forceDropErr = Assert.assertThrows(CairoException.class,
+                    () -> reopened.execute("ALTER TABLE " + tableName + " FORCE DROP PARTITION LIST '2026-01-01'", context));
+            TestUtils.assertContains(forceDropErr.getFlyweightMessage(), "force WAL bypass is not supported for Delta tables");
+            Assert.assertTrue(reopened.getWriterPoolEntries().isEmpty());
+
+            final String[] queries = {
+                    "SELECT * FROM " + tableName,
+                    "SELECT * FROM " + tableName + " ORDER BY ts DESC",
+                    "SELECT count(*) FROM " + tableName,
+                    "SELECT sum(v) FROM " + tableName,
+                    "SELECT min(ts), max(ts) FROM " + tableName,
+                    "SHOW PARTITIONS FROM " + tableName,
+                    "SELECT * FROM table_storage() WHERE tableName = '" + tableName + "'",
+                    "SELECT tableName, partitionCount, rowCount FROM table_storage() WHERE tableName = '" + tableName + "'",
+                    "SELECT table_name, table_row_count FROM tables() WHERE table_name = '" + tableName + "'"
+            };
+            final StringSink sink = new StringSink();
+            for (String sql : queries) {
+                try {
+                    reopened.print(sql, sink, context);
+                    Assert.fail("expected refusal for: " + sql + ", got:\n" + sink);
+                } catch (CairoException | SqlException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "Delta table reader is not available");
+                }
+            }
+
+            // Metadata-only queries that do not read row data still work.
+            try (RecordCursorFactory factory = reopened.select(
+                    "SELECT tableName, diskSize FROM table_storage() WHERE tableName = '" + tableName + "'",
+                    context
+            ); RecordCursor cursor = factory.getCursor(context)) {
+                Assert.assertTrue(cursor.hasNext());
+                Assert.assertEquals(tableName, cursor.getRecord().getStrA(0).toString());
+            }
+            reopened.print("SELECT table_name FROM tables() WHERE table_name = '" + tableName + "'", sink, context);
+            TestUtils.assertContains(sink, tableName);
+        }
+    }
+
     private static void assertTokenAndModeEquals(TableToken expected, TableToken actual) {
         Assert.assertEquals(expected, actual);
         Assert.assertEquals(expected.isDelta(), actual.isDelta());
@@ -871,6 +978,26 @@ public class DeltaTableModeTest extends AbstractCairoTest {
         Assert.assertThrows(TableReferenceOutOfDateException.class, () -> engine.getWalWriter(token));
         Assert.assertThrows(TableReferenceOutOfDateException.class, () -> engine.getWalWriterUnsafe(token));
         Assert.assertThrows(TableReferenceOutOfDateException.class, () -> new WalWriter(configuration, token, engine.getTableSequencerAPI(), engine.getDdlListener(token), engine.getWalDirectoryPolicy(), engine.getWalLocker(), engine.getRecentWriteTracker(), engine.getTelemetryWal()));
+    }
+
+    private static void attachDeltaPartition(TableToken token, long partitionTs, long seqTxn, boolean setHasDelta) {
+        try (TableWriter writer = engine.getWriter(token, "test attach delta partition");
+             Path path = new Path()) {
+            final TxWriter tx = writer.getTxWriter();
+            final int idx = tx.getPartitionCount();
+            final long nameTxn = writer.getTxn();
+            tx.updateLastPartitionSize();
+            tx.insertPartition(idx, partitionTs, 0, nameTxn);
+            tx.finishPartitionSizeUpdate();
+            if (setHasDelta) {
+                tx.setPartitionDeltaActiveByRawIndex(idx * TableUtils.LONGS_PER_TX_ATTACHED_PARTITION);
+                tx.setPartitionHasDelta(idx, true);
+            }
+            path.of(configuration.getDbRoot()).concat(token);
+            TableUtils.setPathForNativePartition(path, writer.getTimestampType(), writer.getPartitionBy(), partitionTs, nameTxn);
+            Assert.assertEquals(0, configuration.getFilesFacade().mkdir(path.$(), configuration.getMkDirMode()));
+            writer.commitDeltaTxn(seqTxn, partitionTs, partitionTs);
+        }
     }
 
     private static void createThroughEngine(TableModel model) {

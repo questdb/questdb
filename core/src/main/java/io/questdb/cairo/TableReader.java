@@ -1089,6 +1089,15 @@ public class TableReader implements Closeable, SymbolTableSource {
     public boolean reload() {
         final boolean wasActive = txnAcquired;
         if (acquireTxn()) {
+            try {
+                ensurePartitionFrameStateFactory();
+            } catch (Throwable e) {
+                if (wasActive && partitionOverwriteControl != null) {
+                    partitionOverwriteControl.releasePartitions(this);
+                }
+                releaseTxn();
+                throw e;
+            }
             return false;
         }
         if (wasActive && partitionOverwriteControl != null) {
@@ -1739,6 +1748,19 @@ public class TableReader implements Closeable, SymbolTableSource {
         partitionFrameStatesLo = Integer.MAX_VALUE;
     }
 
+    private void ensurePartitionFrameStateFactory() {
+        final boolean isDeltaTable = metadata.getWriteMode() == TableWriteMode.DELTA_RUNS;
+        if (hasAnyDelta() || (isDeltaTable && txFile.getPartitionCount() > 0)) {
+            if (partitionFrameStateFactory == null) {
+                partitionFrameStateFactory = configuration.newPartitionFrameStateFactory(tableToken);
+            }
+            if (partitionFrameStateFactory == null && isDeltaTable) {
+                throw CairoException.critical(0)
+                        .put("Delta table reader is not available [table=").put(tableToken).put(']');
+            }
+        }
+    }
+
     private void formatErrorPartitionDirName(int partitionIndex, Utf16Sink sink) {
         TableUtils.setSinkForNativePartition(
                 sink,
@@ -1835,6 +1857,11 @@ public class TableReader implements Closeable, SymbolTableSource {
         if (partitionFrameStateFactory == null) {
             partitionFrameStateFactory = configuration.newPartitionFrameStateFactory(tableToken);
             if (partitionFrameStateFactory == null) {
+                if (metadata.getWriteMode() == TableWriteMode.DELTA_RUNS) {
+                    throw CairoException.critical(0)
+                            .put("Delta table reader is not available [table=").put(tableToken)
+                            .put(", partitionIndex=").put(partitionIndex).put(']');
+                }
                 return 0;
             }
         }
@@ -1984,15 +2011,12 @@ public class TableReader implements Closeable, SymbolTableSource {
         indexes.setPos(capacity + 2);
 
         openPartitionInfo = initOpenPartitionInfo();
-        // Resolve the table-scoped partition registry once for a reader whose
-        // snapshot contains delta. This lets a pre-drop reader lazily open any
-        // of its partitions from the detached table state without another
-        // process-wide table lookup. Pure-base readers retain the zero-JNI path.
-        if (hasAnyDelta()) {
-            partitionFrameStateFactory = configuration.newPartitionFrameStateFactory(tableToken);
-        }
         columnTops = new LongList(capacity / 2);
         columnTops.setPos(capacity / 2);
+        // Resolve the table-scoped partition registry once for a reader whose
+        // snapshot contains delta, and refuse populated Delta-mode tables when
+        // no factory is installed. Pure-base readers retain the zero-JNI path.
+        ensurePartitionFrameStateFactory();
     }
 
     private @NotNull LongList initOpenPartitionInfo() {
@@ -2485,6 +2509,7 @@ public class TableReader implements Closeable, SymbolTableSource {
     private void reconcileOpenPartitions(long prevPartitionVersion, long prevColumnVersion, long prevTruncateVersion) {
         // Partition inserts and deletes shift indexes, so reload() and goPassive() destroy the states first.
         assert partitionFrameStatesLo == Integer.MAX_VALUE;
+        ensurePartitionFrameStateFactory();
         // Reconcile partition full or partial will only update row count of last partition and append new partitions
         boolean truncateHappened = txFile.getTruncateVersion() != prevTruncateVersion;
         // Every write that installs, changes or clears a partition's geometry ref goes through

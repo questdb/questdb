@@ -847,7 +847,7 @@ public class WriterPool extends AbstractPool {
                         e.lastReleaseTime,
                         e.writer.getRowCount(),
                         e.writer.getAppliedSeqTxn(),
-                        RecentWriteTracker.RowCountSource.of(e.writer.getTxWriter())
+                        RecentWriteTracker.RowCountSource.of(tableToken, e.writer.getTxWriter())
                 );
             } catch (Throwable th) {
                 LOG.error().$("failed to track write [table=").$(tableToken)
