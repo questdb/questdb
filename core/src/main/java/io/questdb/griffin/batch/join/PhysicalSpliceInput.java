@@ -257,7 +257,7 @@ public final class PhysicalSpliceInput extends PhysicalSegmentInput {
         /**
          * The rows for a driver of the execution of {@code scope}, which the caller owns.
          */
-        private TableRows newRows(ExecutionScope scope) throws SqlException {
+        TableRows newRows(ExecutionScope scope) throws SqlException {
             final ObjList<BatchOperator> operators = new ObjList<>(stages.size());
             try {
                 for (int i = 0, n = stages.size(); i < n; i++) {
@@ -292,7 +292,8 @@ public final class PhysicalSpliceInput extends PhysicalSegmentInput {
                 OutputSchema output,
                 SweepSide sweep,
                 IntList keyColumns,
-                int buildDrivers
+                int buildDrivers,
+                String label
         ) {
             this.configuration = configuration;
             this.upstream = upstream;
@@ -300,7 +301,7 @@ public final class PhysicalSpliceInput extends PhysicalSegmentInput {
             this.metadata = metadata;
             this.sweep = sweep;
             this.keyColumns = keyColumns;
-            show(new ExplainNode("Splice Build").workers(upstream != null ? buildDrivers : 1).output(output));
+            show(new ExplainNode(label).workers(upstream != null ? buildDrivers : 1).output(output));
         }
 
         public static BuildSide ofParallel(
@@ -312,7 +313,20 @@ public final class PhysicalSpliceInput extends PhysicalSegmentInput {
                 IntList keyColumns,
                 int buildDrivers
         ) {
-            return new BuildSide(configuration, upstream, null, metadata, output, sweep, keyColumns, buildDrivers);
+            return ofParallel(configuration, upstream, metadata, output, sweep, keyColumns, buildDrivers, "Splice Build");
+        }
+
+        public static BuildSide ofParallel(
+                CairoConfiguration configuration,
+                PhysicalSegmentRows upstream,
+                RecordMetadata metadata,
+                OutputSchema output,
+                SweepSide sweep,
+                IntList keyColumns,
+                int buildDrivers,
+                String label
+        ) {
+            return new BuildSide(configuration, upstream, null, metadata, output, sweep, keyColumns, buildDrivers, label);
         }
 
         public static BuildSide ofSerial(
@@ -323,7 +337,19 @@ public final class PhysicalSpliceInput extends PhysicalSegmentInput {
                 SweepSide sweep,
                 IntList keyColumns
         ) {
-            return new BuildSide(configuration, null, serialPipeline, metadata, output, sweep, keyColumns, 1);
+            return ofSerial(configuration, serialPipeline, metadata, output, sweep, keyColumns, "Splice Build");
+        }
+
+        public static BuildSide ofSerial(
+                CairoConfiguration configuration,
+                PhysicalPipeline serialPipeline,
+                RecordMetadata metadata,
+                OutputSchema output,
+                SweepSide sweep,
+                IntList keyColumns,
+                String label
+        ) {
+            return new BuildSide(configuration, null, serialPipeline, metadata, output, sweep, keyColumns, 1, label);
         }
 
         @Override

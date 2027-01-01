@@ -40,6 +40,7 @@ import io.questdb.griffin.batch.join.JoinScan;
 import io.questdb.griffin.batch.join.JoinStepRules;
 import io.questdb.griffin.batch.join.PairLayout;
 import io.questdb.griffin.batch.join.PhysicalAsofJoin;
+import io.questdb.griffin.batch.join.PhysicalAsofRangeInput;
 import io.questdb.griffin.batch.join.PhysicalAsofSweep;
 import io.questdb.griffin.batch.join.PhysicalHorizonJoin;
 import io.questdb.griffin.batch.join.PhysicalMarkoutJoin;
@@ -646,6 +647,9 @@ final class TimeStepPlanner {
         final ScanPlan directScan = searchedTable(step.getInput());
         final ProjectedTable projected = directScan == null ? projectedTable(step.getInput(), step.getKeys()) : null;
         final ScanPlan tableScan = directScan != null ? directScan : projected != null ? projected.scan() : null;
+        if (isAsofTimeRangesEligible(join, position, step, directScan, projected, isChainSerial, delivery)) {
+            return StepAlgorithm.TIME_RANGES;
+        }
         if (tableScan != null && (!isChainSerial || isAsofIndexEligible(join, position, step, tableScan, projected))) {
             return StepAlgorithm.FRAME_LOOKUP;
         }
@@ -671,6 +675,9 @@ final class TimeStepPlanner {
      */
     DriverRows splice(@Nullable PlanRows joined, JoinPlan join, int position, StageChoice stage) throws SqlException {
         final JoinInput step = join.getOrderedInputs().getQuick(position);
+        if (step.getJoinType() != JoinKind.SPLICE) {
+            return asofRanges(joined, join, position, stage);
+        }
         final LogicalPlan masterPlan = join.getOrderedInputs().getQuick(0).getInput();
         final LogicalPlan slavePlan = step.getInput();
         final OutputSchema masterOutput = join.getOrderedInputs().getQuick(position - 1).getOutput();
@@ -775,7 +782,171 @@ final class TimeStepPlanner {
         }
     }
 
+    private boolean isAsofTimeRangesEligible(
+            JoinPlan join,
+            int position,
+            JoinInput step,
+            @Nullable ScanPlan directScan,
+            @Nullable ProjectedTable projected,
+            boolean isChainSerial,
+            BatchDelivery delivery
+    ) {
+        if (position != 1
+                || isChainSerial
+                || !generator.state.parallelism().isParallel()
+                || delivery.isBrief()
+                || isBriefLeft(join, position)) {
+            return false;
+        }
+        if (JoinStepRules.hasObservedDrivingStep(join.getOrderedInputs(), position, generator.state.observedDrivingPlans)
+                || JoinStepRules.hasObservedDrivingPlan(step.getInput(), generator.state.observedDrivingPlans)) {
+            return false;
+        }
+        final LogicalPlan leftPlan = join.getOrderedInputs().getQuick(0).getInput();
+        final ScanPlan leftScan = searchedTable(leftPlan);
+        if (leftScan == null || leftScan.getResidual() != null) {
+            return false;
+        }
+        final OutputSchema leftOutput = join.getOrderedInputs().getQuick(0).getOutput();
+        final int leftTsIdx = PhysicalProperties.timestampIndex(leftPlan);
+        final int rightTsIdx = PhysicalProperties.timestampIndex(step.getInput());
+        if (leftTsIdx < 0 || rightTsIdx < 0 || !LogicalPlans.isKeyedTemporalJoin(step, leftOutput, leftTsIdx, rightTsIdx)) {
+            return false;
+        }
+        final ObjList<JoinKey> stepKeys = step.getKeys();
+        if (stepKeys.size() == 0) {
+            return false;
+        }
+        final OutputSchema rightOutput = step.getInput().getOutput();
+        for (int i = 0, n = stepKeys.size(); i < n; i++) {
+            final JoinKey key = stepKeys.getQuick(i);
+            final int mIdx = leftOutput.getColumnIndexById(key.getMasterColumnId());
+            final int sIdx = rightOutput.getColumnIndexById(key.getSlaveColumnId());
+            if ((mIdx >= 0 && ColumnType.isArray(leftOutput.getColumnType(mIdx)))
+                    || (sIdx >= 0 && ColumnType.isArray(rightOutput.getColumnType(sIdx)))) {
+                return false;
+            }
+        }
+        if (directScan != null) {
+            return directScan.getResidual() == null && !isAsofIndexEligible(join, position, step, directScan, null);
+        }
+        if (projected != null) {
+            return false;
+        }
+        return isSingleStreamOrderedRight(step.getInput())
+                && PhysicalProperties.isInTimeOrder(join, position)
+                && (!delivery.isLimited() || !canPlanFail(step.getInput()));
+    }
+
+    private DriverRows asofRanges(@Nullable PlanRows joined, JoinPlan join, int position, StageChoice stage) throws SqlException {
+        assert joined == null : "asofRanges only plans step 1";
+        final JoinInput step = join.getOrderedInputs().getQuick(position);
+        final LogicalPlan masterPlan = join.getOrderedInputs().getQuick(0).getInput();
+        final LogicalPlan slavePlan = step.getInput();
+        final OutputSchema masterOutput = join.getOrderedInputs().getQuick(position - 1).getOutput();
+        final OutputSchema slaveOutput = slavePlan.getOutput();
+        final IntList masterColumns = JoinStepLayout.outputColumns(masterOutput, step.getOutput());
+        final IntList slaveColumns = JoinStepLayout.outputColumns(slaveOutput, step.getOutput());
+        final boolean isOrdered = position + 1 < join.getOrderedInputs().size()
+                || generator.deliveries.of(join).mode() != BatchDelivery.Mode.UNORDERED;
+        final IntList noColumns = new IntList(0);
+        final ScanPlan masterScan = searchedTable(masterPlan);
+        final ScanPlan slaveScan = searchedTable(slavePlan);
+        assert masterScan != null;
+
+        ObjList<PhysicalOperator<?>> masterStages = new ObjList<>();
+        TimeSide.Table masterTable = null;
+        TimeSide.Table slaveTable = null;
+        PlanRows slaveRows = null;
+        PhysicalSpliceInput.TableSide leftSideDesc = null;
+        PhysicalSpliceInput.Side rightSideDesc = null;
+        PhysicalAsofRangeInput input = null;
+        try {
+            masterTable = table(masterScan, masterPlan, noColumns, true, (_, _) -> JoinKeyColumns.NONE);
+            final RecordMetadata masterMetadata = masterTable.getMetadata();
+            final InputProjection left = left(join, position, masterMetadata);
+            final ObjList<JoinKey> keys = keys(join, position, masterMetadata);
+
+            final RecordMetadata slaveMetadata;
+            final JoinKeyColumns timeKeys;
+            final TimeRight rightSpec;
+            final int checkCol;
+            if (slaveScan != null) {
+                slaveTable = table(
+                        slaveScan,
+                        slavePlan,
+                        slaveColumns,
+                        step.getKeyCheck(),
+                        left,
+                        (frames, places) -> JoinKeyColumns.ofTime(keys, masterOutput, left, slaveOutput, frames, places)
+                );
+                slaveMetadata = slaveTable.getMetadata();
+                rightSpec = slaveTable.getRight();
+                timeKeys = rightSpec.keys();
+                checkCol = rightSpec.checkColumn();
+            } else {
+                slaveRows = generator.rowsInDrivers(slavePlan);
+                slaveMetadata = slaveRows.metadata();
+                timeKeys = JoinKeyColumns.ofTime(keys, masterOutput, left, slaveOutput, slaveMetadata, null);
+                checkCol = checkColumn(step.getKeyCheck(), left);
+                rightSpec = TimeRight.of(slaveMetadata, timeKeys, checkCol, slaveColumns);
+            }
+
+            final SweepSide leftSweep = new SweepSide(left.getMetadata(), masterMetadata.getTimestampIndex(), masterColumns);
+            final SweepSide rightSweep = new SweepSide(slaveMetadata, slaveMetadata.getTimestampIndex(), slaveColumns);
+
+            addTableStages(masterPlan, masterTable, masterStages);
+            left.addTo(masterStages, generator.state.scope());
+            leftSideDesc = new PhysicalSpliceInput.TableSide(masterTable, masterStages, leftSweep);
+            masterTable = null;
+            masterStages = null;
+
+            if (slaveTable != null) {
+                rightSideDesc = new PhysicalSpliceInput.TableSide(slaveTable, new ObjList<>(0), rightSweep);
+                slaveTable = null;
+            } else {
+                final PlanRows slaveBuilt = slaveRows;
+                slaveRows = null;
+                rightSideDesc = toBuildSide(slaveBuilt, slaveOutput, rightSweep, keyColumns(timeKeys, true), "Ordered Build");
+            }
+
+            input = new PhysicalAsofRangeInput(
+                    leftSideDesc,
+                    rightSideDesc,
+                    timeKeys,
+                    asof(step, left, checkCol),
+                    masterColumns,
+                    rightSpec,
+                    isOrdered,
+                    stage.workers()
+            );
+            leftSideDesc = null;
+            rightSideDesc = null;
+            final GenericRecordMetadata metadata = JoinStepLayout.joined(join, position, masterMetadata, masterColumns, slaveMetadata, slaveColumns);
+            final String algorithm = slaveScan != null ? " Frame Lookup" : "";
+            final ExplainNode explain = explainStep(join, position, algorithm, masterMetadata, slaveMetadata).choice(stage);
+            input.show(explain);
+            final DriverRows rows = new DriverRows(generator, input, join, metadata, stage.workers(), "restores the order of time");
+            input = null;
+            rows.setRows(metadata, step.getOutput());
+            return rows;
+        } catch (Throwable th) {
+            Misc.free(input, th);
+            Misc.free(rightSideDesc, th);
+            Misc.free(leftSideDesc, th);
+            Misc.free(slaveRows, th);
+            Misc.freeObjList(masterStages, th);
+            Misc.free(slaveTable, th);
+            Misc.free(masterTable, th);
+            throw th;
+        }
+    }
+
     private PhysicalSpliceInput.BuildSide toBuildSide(PlanRows rows, OutputSchema output, SweepSide sweep, IntList keyColumns) {
+        return toBuildSide(rows, output, sweep, keyColumns, "Splice Build");
+    }
+
+    private PhysicalSpliceInput.BuildSide toBuildSide(PlanRows rows, OutputSchema output, SweepSide sweep, IntList keyColumns, String label) {
         if (rows instanceof DriverRows driven && !driven.isSerial()) {
             final RecordMetadata meta = driven.metadata();
             final int buildDrivers = driven.getDrivers();
@@ -794,7 +965,8 @@ final class TimeStepPlanner {
                         output,
                         sweep,
                         keyColumns,
-                        buildDrivers
+                        buildDrivers,
+                        label
                 );
             } catch (Throwable th) {
                 Misc.free(taken, th);
@@ -809,7 +981,8 @@ final class TimeStepPlanner {
                     serial.metadata(),
                     output,
                     sweep,
-                    keyColumns
+                    keyColumns,
+                    label
             );
         } catch (Throwable th) {
             Misc.free(serial, th);

@@ -28,19 +28,23 @@ use super::asof::{AsofCase, Size};
 use super::window::Pairing;
 use super::*;
 use crate::allocator::AcVec;
-use crate::kernel::error::KernelError;
 use crate::kernel::expr::input::ColumnDesc;
 use crate::kernel::expr::tests::layouts::utf16;
 use crate::kernel::key_columns::KeyPart;
 use crate::kernel::progress::Progress;
 use crate::kernel::row_store::RowBatch;
 use crate::kernel::time::asof::{AsofParts, Nearest};
+use crate::kernel::time::clocks::NULL_TIME;
 use crate::kernel::time::dense;
 use crate::kernel::time::reach::Reach;
+use crate::kernel::time::splice::store::{SpliceStore, SpliceStoreDriver};
 use crate::kernel::time::table::frames::{Frame, FrameDesc, FrameRows, Place, Table};
 use crate::kernel::time::table::keys::SearchKeys;
-use crate::kernel::time::table::morsel_slice::{MorselBatchAction, MorselBatchStep, MorselEndKind};
 use crate::kernel::time::table::pairs::PairColumns;
+use crate::kernel::time::table::ranges::{
+    right_bound_of, RangeDriver, RangeJoin, STEP_DONE, STEP_HAS_DIRECT_OUTPUT,
+    STEP_HAS_PACKED_OUTPUT, STEP_HAS_PARTIAL_OUTPUT, STEP_NEED_FRAME,
+};
 use crate::kernel::time::table::search::{TableParts, TableSearch, TableSpec};
 use crate::kernel::time::table::slices::Slices;
 use crate::kernel::time::table::TableAsofDriver;
@@ -505,285 +509,6 @@ impl Case {
             .iter_mut()
             .map(|(driver, _)| driver.search().rows_read());
         Ok((rows, is_failed, read.sum()))
-    }
-
-    /// Runs `morsels` (each morsel = list of left row ranges) concurrently across `thread_count`
-    /// real OS threads via the morsel-slice protocol, returning `(all_rows_in_order, total_rows_read)`.
-    fn run_morsels_concurrent(
-        &self,
-        morsels: &[Vec<Range<usize>>],
-        thread_count: usize,
-        tas: &TestAllocatorState,
-    ) -> KernelResult<(Vec<Row>, u64)> {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::sync::{Condvar, Mutex};
-
-        let allocator = tas.allocator();
-        let table = self.table.open(&self.asof.right, &allocator)?;
-        let master_cols: Vec<(u32, SqlType)> = self
-            .asof
-            .left
-            .types
-            .iter()
-            .enumerate()
-            .map(|(i, &ty)| (i as u32, ty))
-            .collect();
-        let next_morsel = AtomicUsize::new(0);
-        let waiter = (Mutex::new(0u64), Condvar::new());
-        let results: Mutex<Vec<Option<Vec<Row>>>> = Mutex::new(vec![None; morsels.len()]);
-        let total_read = AtomicUsize::new(0);
-        let first_err: Mutex<Option<KernelError>> = Mutex::new(None);
-
-        let notify_all = || {
-            let (lock, cv) = &waiter;
-            let mut gen = lock.lock().unwrap();
-            *gen += 1;
-            cv.notify_all();
-        };
-
-        std::thread::scope(|scope| {
-            for t in 0..thread_count {
-                let allocator = allocator.clone();
-                let table = &table;
-                let master_cols = &master_cols;
-                let next_morsel = &next_morsel;
-                let waiter = &waiter;
-                let results = &results;
-                let total_read = &total_read;
-                let first_err = &first_err;
-                scope.spawn(move || {
-                    let mut rng = StdRng::seed_from_u64(0x9001 + t as u64);
-                    let mut drivers = match self.drivers(1, &allocator) {
-                        Ok(d) => d,
-                        Err(e) => {
-                            *first_err.lock().unwrap() = Some(e);
-                            table.morsels().abort();
-                            notify_all();
-                            return;
-                        }
-                    };
-                    let (driver, memory) = &mut drivers[0];
-                    let mut outputs = Outputs::new(&allocator);
-
-                    loop {
-                        let ordinal = next_morsel.fetch_add(1, Ordering::Relaxed);
-                        if ordinal >= morsels.len() {
-                            break;
-                        }
-                        let mut morsel_rows: Vec<Row> = Vec::new();
-                        let mut run_one = || -> KernelResult<()> {
-                            let open = driver.open_morsel(table, ordinal, master_cols)?;
-                            if open.needs_wake {
-                                notify_all();
-                            }
-                            let mut active = open.is_active;
-                            for range in &morsels[ordinal] {
-                                let left_slice = &self.asof.left.rows[range.clone()];
-                                let batch = self.asof.left.batch(left_slice, &mut rng);
-                                if !active {
-                                    self.join(
-                                        driver,
-                                        table,
-                                        (&batch.descs, range.len()),
-                                        outputs.batch(),
-                                        memory,
-                                        &mut rng,
-                                    )?;
-                                    morsel_rows.extend(outputs.take());
-                                    outputs.end();
-                                    batch.end();
-                                    continue;
-                                }
-                                let action = unsafe {
-                                    driver.begin_morsel_batch(table, &batch.descs, range.len())
-                                }?;
-                                match action {
-                                    MorselBatchAction::Fallback => {
-                                        active = false;
-                                        notify_all();
-                                        self.join(
-                                            driver,
-                                            table,
-                                            (&batch.descs, range.len()),
-                                            outputs.batch(),
-                                            memory,
-                                            &mut rng,
-                                        )?;
-                                        morsel_rows.extend(outputs.take());
-                                    }
-                                    MorselBatchAction::FlushThenFallback => {
-                                        notify_all();
-                                        loop {
-                                            let step = unsafe {
-                                                driver.step_morsel_batch(table, outputs.batch())
-                                            }?;
-                                            match step {
-                                                MorselBatchStep::NeedFrame => {
-                                                    let search = driver.search();
-                                                    self.table.answer(
-                                                        &self.asof.right,
-                                                        Progress::NeedsInput,
-                                                        table,
-                                                        search,
-                                                        outputs.batch(),
-                                                        memory,
-                                                        &mut rng,
-                                                    )?;
-                                                }
-                                                MorselBatchStep::FlushOutputMore => {
-                                                    morsel_rows.extend(outputs.take());
-                                                }
-                                                MorselBatchStep::FlushOutputLast => {
-                                                    morsel_rows.extend(outputs.take());
-                                                    active = false;
-                                                    break;
-                                                }
-                                                _ => unreachable!(),
-                                            }
-                                        }
-                                        self.join(
-                                            driver,
-                                            table,
-                                            (&batch.descs, range.len()),
-                                            outputs.batch(),
-                                            memory,
-                                            &mut rng,
-                                        )?;
-                                        morsel_rows.extend(outputs.take());
-                                    }
-                                    MorselBatchAction::Step => loop {
-                                        let step = unsafe {
-                                            driver.step_morsel_batch(table, outputs.batch())
-                                        }?;
-                                        if driver.take_morsel_wake() {
-                                            notify_all();
-                                        }
-                                        match step {
-                                            MorselBatchStep::NeedFrame => {
-                                                let search = driver.search();
-                                                self.table.answer(
-                                                    &self.asof.right,
-                                                    Progress::NeedsInput,
-                                                    table,
-                                                    search,
-                                                    outputs.batch(),
-                                                    memory,
-                                                    &mut rng,
-                                                )?;
-                                            }
-                                            MorselBatchStep::DoneBuffered => break,
-                                            MorselBatchStep::DoneStreaming => {
-                                                let right_rows = outputs.take();
-                                                assert_eq!(right_rows.len(), left_slice.len());
-                                                for (l, r) in left_slice.iter().zip(right_rows) {
-                                                    let mut combined = l.clone();
-                                                    combined.extend(r);
-                                                    morsel_rows.push(combined);
-                                                }
-                                                break;
-                                            }
-                                            MorselBatchStep::Fallback => {
-                                                active = false;
-                                                notify_all();
-                                                self.join(
-                                                    driver,
-                                                    table,
-                                                    (&batch.descs, range.len()),
-                                                    outputs.batch(),
-                                                    memory,
-                                                    &mut rng,
-                                                )?;
-                                                morsel_rows.extend(outputs.take());
-                                                break;
-                                            }
-                                            MorselBatchStep::FlushOutputMore => {
-                                                morsel_rows.extend(outputs.take());
-                                            }
-                                            MorselBatchStep::FlushOutputLast => {
-                                                morsel_rows.extend(outputs.take());
-                                                active = false;
-                                                self.join(
-                                                    driver,
-                                                    table,
-                                                    (&batch.descs, range.len()),
-                                                    outputs.batch(),
-                                                    memory,
-                                                    &mut rng,
-                                                )?;
-                                                morsel_rows.extend(outputs.take());
-                                                break;
-                                            }
-                                        }
-                                    },
-                                }
-                            }
-                            if active {
-                                loop {
-                                    let step = unsafe {
-                                        driver.step_end_morsel(table, outputs.batch(), false)
-                                    }?;
-                                    if step.needs_wake {
-                                        notify_all();
-                                    }
-                                    match step.kind {
-                                        MorselEndKind::Continue => {}
-                                        MorselEndKind::NeedFrame => {
-                                            let search = driver.search();
-                                            self.table.answer(
-                                                &self.asof.right,
-                                                Progress::NeedsInput,
-                                                table,
-                                                search,
-                                                outputs.batch(),
-                                                memory,
-                                                &mut rng,
-                                            )?;
-                                        }
-                                        MorselEndKind::WaitPredecessor => {
-                                            let (lock, cv) = waiter;
-                                            let mut gen = lock.lock().unwrap();
-                                            while !table.morsels().is_ready_or_aborted(ordinal) {
-                                                gen = cv.wait(gen).unwrap();
-                                            }
-                                        }
-                                        MorselEndKind::OutputMore => {
-                                            morsel_rows.extend(outputs.take());
-                                        }
-                                        MorselEndKind::OutputLast => {
-                                            morsel_rows.extend(outputs.take());
-                                            break;
-                                        }
-                                        MorselEndKind::Done => break,
-                                    }
-                                }
-                            }
-                            if driver.leave_morsel(table) {
-                                notify_all();
-                            }
-                            Ok(())
-                        };
-                        if let Err(e) = run_one() {
-                            if driver.leave_morsel(table) {
-                                notify_all();
-                            }
-                            *first_err.lock().unwrap() = Some(e);
-                            return;
-                        }
-                        results.lock().unwrap()[ordinal] = Some(morsel_rows);
-                    }
-                    total_read.fetch_add(driver.search().rows_read() as usize, Ordering::Relaxed);
-                });
-            }
-        });
-
-        if let Some(e) = first_err.into_inner().unwrap() {
-            return Err(e);
-        }
-        let mut all = Vec::new();
-        for part in results.into_inner().unwrap() {
-            all.extend(part.unwrap());
-        }
-        Ok((all, total_read.load(Ordering::Relaxed) as u64))
     }
 
     fn check(&self, rng: &mut StdRng) {
@@ -5692,17 +5417,19 @@ fn round2_asof_direct_fixed_shared_segments_sparse_bitset_and_large_limit() {
         assert_eq!(rows1, expected);
         assert_eq!(tas1.rss_mem_used(), 0);
 
-        // Concurrent 4-thread morsel-slice execution over 8 morsels (500 rows each).
-        let morsels: Vec<Vec<Range<usize>>> = (0..8)
-            .map(|m| vec![m * 500..m * 500 + 250, m * 500 + 250..(m + 1) * 500])
+        // Concurrent 4-thread time-range execution over 4 contiguous ranges (1,000 rows each).
+        let ranges: Vec<Vec<Range<usize>>> = (0..4)
+            .map(|d| vec![d * 1_000..d * 1_000 + 500, d * 1_000 + 500..(d + 1) * 1_000])
             .collect();
         let tas4 = TestAllocatorState::new();
-        let (rows4, read4) = case.run_morsels_concurrent(&morsels, 4, &tas4).unwrap();
+        let (rows4, read4) = case
+            .run_ranges_concurrent(&ranges, true, false, 4, &tas4)
+            .unwrap();
         assert_eq!(rows4, expected);
-        // Contiguous morsel slicing sweeps each right row once across all 4 threads!
+        // Contiguous time-range partitioning sweeps each right row once across all 4 threads!
         assert!(
             read4 <= right as u64 + 64,
-            "P1-15: 4-thread morsel-slice rows_read={read4} exceeded 1.0x right_rows={right}"
+            "P1-15: 4-thread time-range rows_read={read4} exceeded 1.0x right_rows={right}"
         );
         assert_eq!(tas4.rss_mem_used(), 0);
 
@@ -5752,732 +5479,1434 @@ fn round2_asof_direct_fixed_shared_segments_sparse_bitset_and_large_limit() {
     }
 }
 
-/// Exhaustive multi-thread tests for P1-15 contiguous morsel-slice ASOF / LT JOIN:
-/// SYMBOL, INT, LONG keys; NULL keys (`is_null_equal` true/false); ties across morsel
-/// boundaries; LT; TOLERANCE; empty morsels; non-monotonic abort + backward fallback;
-/// and tight memory tracker limits.
-#[test]
-fn p1_15_concurrent_morsel_slice_asof_all_shapes_and_edge_cases() {
-    // 1. SYMBOL (6,000 symbols across 3 frames) + INT (NULLs, ties, LT, tolerance) on 4 threads.
-    for (seed, ty, nearest, tolerance, is_null_equal) in [
-        (
-            0x15_0001u64,
-            SqlType::SYMBOL,
-            Nearest::NotAfter,
-            None,
+impl Case {
+    /// Runs `RangeJoin` / `RangeDriver` over `Table` right across `ranges.len()` contiguous left
+    /// ranges, executing in rounds of `round_width` real concurrent OS threads (Phase 0 -> barrier
+    /// -> Phase 1 -> optional `advance_round`).
+    fn run_ranges_concurrent(
+        &self,
+        ranges: &[Vec<Range<usize>>],
+        is_ordered: bool,
+        has_prefix: bool,
+        round_width: usize,
+        tas: &TestAllocatorState,
+    ) -> KernelResult<(Vec<Row>, u64)> {
+        let allocator = &tas.allocator();
+        let (asof, right) = (&self.asof, &self.asof.right);
+        let time_col = asof.time();
+        let row_id_col = time_col as u32 + 2;
+        let check = asof.has_check.then_some(time_col as u32 + 1);
+        let parts = AsofParts {
+            nearest: asof.nearest,
+            time: (time_col as u32, asof.left.types[time_col]),
+            before: Reach::Constant(0),
+            tolerance: asof.tolerance,
+            check,
+        };
+        let spec = self.table.spec(right, check, allocator)?;
+        let table = self.table.open(right, allocator)?;
+        let master_cols: Vec<(u32, SqlType)> = asof
+            .left
+            .types
+            .iter()
+            .enumerate()
+            .map(|(i, &ty)| (i as u32, ty))
+            .collect();
+        let max_width = round_width.clamp(1, ranges.len().max(1));
+        let mut join = RangeJoin::new(
+            &spec,
+            parts,
+            &master_cols,
+            max_width,
+            is_ordered,
+            has_prefix,
             false,
-        ),
-        (
-            0x15_0002,
-            SqlType::SYMBOL,
-            Nearest::Before,
-            Some(5_000),
-            true,
-        ),
-        (0x15_0003, SqlType::INT, Nearest::NotAfter, None, true),
-        (0x15_0004, SqlType::INT, Nearest::Before, Some(2_500), false),
-        (
-            0x15_0005,
-            SqlType::LONG,
-            Nearest::NotAfter,
-            Some(10_000),
-            true,
-        ),
-    ] {
-        let mut rng = StdRng::seed_from_u64(seed);
-        let (left, right, keys) = (2_400usize, 24_000usize, 2_000usize);
-        let size = Size { left, right, keys: keys as u64 };
-        let mut case = Case::new(&[ty], SAME_UNIT, size, 8_192, false, &mut rng);
-        case.asof.nearest = nearest;
-        case.asof.tolerance = tolerance;
-        case.asof.has_check = false;
-        case.asof.right.keys[0].is_null_equal = is_null_equal;
-        // Inject ties, NULL keys, and NULL timestamps on both sides.
-        for (at, row) in case.asof.right.relation.rows.iter_mut().enumerate() {
-            row[0] = if at % 37 == 0 {
-                null_of(ty)
+            allocator,
+        )?;
+        let clocks = join.clocks();
+
+        // Compute exact right-unit time bounds `(right_from_excl, right_to_incl]` for each range.
+        let mut bounds: Vec<(i64, i64)> = Vec::with_capacity(ranges.len());
+        let mut prev_right_end = NULL_TIME;
+        for (idx, batches) in ranges.iter().enumerate() {
+            let first_non_null = batches
+                .iter()
+                .flat_map(|r| r.clone())
+                .filter_map(|row| as_long(&asof.left.rows[row][time_col]))
+                .next();
+            let last_non_null = batches
+                .iter()
+                .flat_map(|r| r.clone())
+                .filter_map(|row| as_long(&asof.left.rows[row][time_col]))
+                .next_back();
+            let from_excl = if idx == 0 {
+                if has_prefix {
+                    first_non_null
+                        .map(|t| right_bound_of(clocks, asof.nearest, t).saturating_sub(1))
+                        .unwrap_or(NULL_TIME)
+                } else {
+                    NULL_TIME
+                }
             } else {
-                value(ty, (1 + (at % keys)) as u64, false)
+                prev_right_end
             };
-            // Create repeated timestamps to test tie-breaking at morsel boundaries.
-            row[1] = long(((at / 3) * 10) as i64);
+            let to_incl = last_non_null
+                .map(|t| right_bound_of(clocks, asof.nearest, t).max(from_excl))
+                .unwrap_or(from_excl);
+            bounds.push((from_excl, to_incl));
+            prev_right_end = to_incl;
         }
-        for (at, row) in case.asof.left.rows.iter_mut().enumerate() {
-            row[0] = if at % 29 == 0 {
-                null_of(ty)
+
+        let total_ranges = ranges.len();
+        let total_left = asof.left.rows.len();
+        let mut ordered_out: Vec<Row> = Vec::with_capacity(total_left);
+        let mut unordered_out: Vec<Option<Row>> = vec![None; total_left];
+        let mut total_read = 0u64;
+
+        let prefix_end = if has_prefix { bounds[0].0 } else { NULL_TIME };
+        let mut base = 0usize;
+        while base < total_ranges {
+            let w = (total_ranges - base).min(max_width);
+            if base == 0 {
+                join.reset_table(&table, is_ordered, has_prefix, prefix_end, w)?;
             } else {
-                value(ty, (1 + ((at * 13) % keys)) as u64, false)
-            };
-            row[1] = if at % 97 == 0 {
-                long(i64::MIN)
-            } else {
-                long((((at * right / left) / 3) * 10) as i64)
-            };
+                join.advance_round(w)?;
+            }
+            let barrier = std::sync::Barrier::new(w);
+            let per_slot: Vec<(Vec<(usize, Row)>, u64)> = std::thread::scope(|s| {
+                let mut handles = Vec::with_capacity(w);
+                for slot_idx in 0..w {
+                    let range_idx = base + slot_idx;
+                    let (r_from, r_to) = bounds[range_idx];
+                    let is_first_no_prefix = range_idx == 0 && !has_prefix;
+                    let is_last_range = range_idx + 1 == total_ranges;
+                    let my_batches = &ranges[range_idx];
+                    let join_ref = &join;
+                    let table_ref = &table;
+                    let barrier_ref = &barrier;
+                    handles.push(s.spawn(move || -> KernelResult<(Vec<(usize, Row)>, u64)> {
+                        let mut rng = StdRng::seed_from_u64(0x9A6E_0001 ^ range_idx as u64);
+                        let mut driver = RangeDriver::new(join_ref, allocator)?;
+                        let mut out_batch = RowBatch::new(allocator);
+                        let mut frame_mem: Option<FrameMemory> = None;
+                        let mut rows_out: Vec<(usize, Row)> = Vec::new();
+                        let open_wanted = |driver: &mut RangeDriver,
+                                           frame_mem: &mut Option<FrameMemory>,
+                                           rng: &mut StdRng|
+                         -> KernelResult<()> {
+                            let num = driver.wanted_frame();
+                            let (columns, rows) = self.table.frame(right, num, frame_mem, rng);
+                            let fr = FrameRows {
+                                columns,
+                                rows,
+                                passing: None,
+                                is_decided: true,
+                                ..Default::default()
+                            };
+                            unsafe { driver.open_frame(join_ref, table_ref, fr) }
+                        };
+
+                        driver.begin_phase0(
+                            join_ref,
+                            Some(table_ref),
+                            None,
+                            slot_idx,
+                            r_from,
+                            r_to,
+                            is_first_no_prefix,
+                            is_last_range,
+                        )?;
+                        for b_range in my_batches {
+                            let left_batch =
+                                asof.left.batch(&asof.left.rows[b_range.clone()], &mut rng);
+                            unsafe {
+                                driver.begin_batch(
+                                    join_ref,
+                                    Some(table_ref),
+                                    &left_batch.descs,
+                                    b_range.len(),
+                                )?;
+                            }
+                            loop {
+                                let step = unsafe {
+                                    driver.step_batch(
+                                        join_ref,
+                                        Some(table_ref),
+                                        None,
+                                        &mut out_batch,
+                                    )?
+                                };
+                                match step {
+                                    STEP_NEED_FRAME => {
+                                        open_wanted(&mut driver, &mut frame_mem, &mut rng)?;
+                                    }
+                                    STEP_HAS_DIRECT_OUTPUT => {
+                                        let right_rows =
+                                            read(out_batch.columns(), out_batch.rows());
+                                        assert_eq!(right_rows.len(), b_range.len());
+                                        for (off, r) in right_rows.into_iter().enumerate() {
+                                            let lid = b_range.start + off;
+                                            let mut full = asof.left.rows[lid].clone();
+                                            full.extend(r);
+                                            rows_out.push((lid, full));
+                                        }
+                                        break;
+                                    }
+                                    STEP_HAS_PACKED_OUTPUT | STEP_HAS_PARTIAL_OUTPUT => {
+                                        let packed = read(out_batch.columns(), out_batch.rows());
+                                        for row in packed {
+                                            let lid = as_long(&row[row_id_col as usize]).unwrap()
+                                                as usize;
+                                            rows_out.push((lid, row));
+                                        }
+                                        break;
+                                    }
+                                    STEP_DONE => break,
+                                    other => panic!("unexpected phase 0 step code {other}"),
+                                }
+                            }
+                            left_batch.end();
+                        }
+                        loop {
+                            let step =
+                                unsafe { driver.finish_phase0(join_ref, Some(table_ref), None)? };
+                            match step {
+                                STEP_NEED_FRAME => {
+                                    open_wanted(&mut driver, &mut frame_mem, &mut rng)?;
+                                }
+                                STEP_DONE => break,
+                                other => panic!("unexpected finish_phase0 step code {other}"),
+                            }
+                        }
+                        frame_mem = None;
+
+                        // Phase barrier between Phase 0 and Phase 1!
+                        barrier_ref.wait();
+
+                        driver.begin_phase1(join_ref, slot_idx)?;
+                        loop {
+                            let step = unsafe {
+                                driver.step_phase1(
+                                    join_ref,
+                                    Some(table_ref),
+                                    None,
+                                    &mut out_batch,
+                                )?
+                            };
+                            match step {
+                                STEP_NEED_FRAME => {
+                                    open_wanted(&mut driver, &mut frame_mem, &mut rng)?;
+                                }
+                                STEP_HAS_PACKED_OUTPUT | STEP_HAS_PARTIAL_OUTPUT => {
+                                    let packed = read(out_batch.columns(), out_batch.rows());
+                                    for row in packed {
+                                        let lid =
+                                            as_long(&row[row_id_col as usize]).unwrap() as usize;
+                                        rows_out.push((lid, row));
+                                    }
+                                }
+                                STEP_DONE => break,
+                                other => panic!("unexpected phase 1 step code {other}"),
+                            }
+                        }
+                        driver.close_frame();
+                        drop(frame_mem);
+                        Ok((rows_out, driver.rows_read()))
+                    }));
+                }
+                handles
+                    .into_iter()
+                    .map(|h| h.join().unwrap().unwrap())
+                    .collect()
+            });
+            for (slot_rows, read_count) in per_slot {
+                total_read += read_count;
+                if is_ordered {
+                    for (_, r) in slot_rows {
+                        ordered_out.push(r);
+                    }
+                } else {
+                    for (lid, r) in slot_rows {
+                        assert!(unordered_out[lid].is_none(), "duplicate left row {lid}");
+                        unordered_out[lid] = Some(r);
+                    }
+                }
+            }
+            base += w;
         }
-        if ty == SqlType::SYMBOL {
-            let r_types = case.asof.right.relation.types.clone();
-            let r_rows = std::mem::take(&mut case.asof.right.relation.rows);
-            case.asof.right.relation = Relation::new(r_types, r_rows, 2, &mut rng);
-            let l_types = case.asof.left.types.clone();
-            let l_rows = std::mem::take(&mut case.asof.left.rows);
-            case.asof.left = Relation::new(l_types, l_rows, 1, &mut rng);
-        }
-        let expected = case.expected();
-        // Mix empty morsel, single-batch morsels, and multi-batch morsels.
-        let mut morsels: Vec<Vec<Range<usize>>> = vec![vec![]];
-        for m in 0..8 {
-            morsels.push(vec![m * 300..m * 300 + 150, m * 300 + 150..(m + 1) * 300]);
-        }
-        morsels.push(vec![]);
-        let tas = TestAllocatorState::new();
-        let (actual, read) = case.run_morsels_concurrent(&morsels, 4, &tas).unwrap();
-        assert_eq!(actual, expected, "seed={seed:#x} ty={ty:?}");
-        assert!(
-            read <= right as u64 + 64,
-            "seed={seed:#x} ty={ty:?}: read={read} exceeded 1.0x right={right}"
-        );
-        assert_eq!(tas.rss_mem_used(), 0, "seed={seed:#x} leaked memory");
+
+        let final_rows = if is_ordered {
+            ordered_out
+        } else {
+            unordered_out
+                .into_iter()
+                .map(|r| r.expect("missing left row in unordered output"))
+                .collect()
+        };
+        Ok((final_rows, total_read))
     }
 
-    // 2. Non-monotonic morsels trigger clean abort + backward fallback with 100% exact results.
-    {
-        let mut rng = StdRng::seed_from_u64(0x15_0099);
-        let (left, right, keys) = (1_600usize, 16_000usize, 500usize);
-        let size = Size { left, right, keys: keys as u64 };
-        let mut case = Case::new(&[SqlType::INT], SAME_UNIT, size, 5_000, false, &mut rng);
-        (case.asof.nearest, case.asof.has_check) = (Nearest::NotAfter, false);
-        for (at, row) in case.asof.right.relation.rows.iter_mut().enumerate() {
-            row[0] = value(SqlType::INT, (at % keys) as u64, false);
-            row[1] = long(at as i64 * 10);
-        }
-        for (at, row) in case.asof.left.rows.iter_mut().enumerate() {
-            row[0] = value(SqlType::INT, ((at * 7) % keys) as u64, false);
-            // Reverse block 2's timestamps behind block 1 to force cross-morsel abort.
-            let ts = if (800..1_200).contains(&at) {
-                (at - 600) as i64 * 100 + 5
-            } else {
-                at as i64 * 100 + 5
-            };
-            row[1] = long(ts);
-        }
-        let expected = case.expected();
-        let morsels: Vec<Vec<Range<usize>>> = (0..4)
-            .map(|m| vec![m * 400..m * 400 + 200, m * 400 + 200..(m + 1) * 400])
-            .collect();
-        let tas = TestAllocatorState::new();
-        let (actual, _) = case.run_morsels_concurrent(&morsels, 4, &tas).unwrap();
-        assert_eq!(actual, expected, "non-monotonic abort fallback mismatch");
-        assert_eq!(tas.rss_mem_used(), 0);
-    }
+    /// Runs `RangeJoin` / `RangeDriver` over a finalized `SpliceStore` right across `ranges.len()`
+    /// concurrent threads (tests `P1-31` / `M5`).
+    fn run_ranges_store_concurrent(
+        &self,
+        ranges: &[Vec<Range<usize>>],
+        is_ordered: bool,
+        has_prefix: bool,
+        round_width: usize,
+        tas: &TestAllocatorState,
+    ) -> KernelResult<(Vec<Row>, u64)> {
+        let allocator = &tas.allocator();
+        let (asof, right) = (&self.asof, &self.asof.right);
+        let time_col = asof.time();
+        let row_id_col = time_col as u32 + 2;
+        let check = asof.has_check.then_some(time_col as u32 + 1);
+        let parts = AsofParts {
+            nearest: asof.nearest,
+            time: (time_col as u32, asof.left.types[time_col]),
+            before: Reach::Constant(0),
+            tolerance: asof.tolerance,
+            check,
+        };
+        let spec = self.table.spec(right, check, allocator)?;
 
-    // 3. Tight memory limit triggers soft-cap flush-then-fallback cleanly with zero leaks.
-    {
-        let mut rng = StdRng::seed_from_u64(0x15_00AA);
-        let (left, right, keys) = (1_200usize, 12_000usize, 400usize);
-        let size = Size { left, right, keys: keys as u64 };
-        let mut case = Case::new(&[SqlType::LONG], SAME_UNIT, size, 4_000, false, &mut rng);
-        (case.asof.nearest, case.asof.has_check) = (Nearest::NotAfter, false);
-        for (at, row) in case.asof.right.relation.rows.iter_mut().enumerate() {
-            row[0] = long((at % keys) as i64);
-            row[1] = long(at as i64 * 10);
-        }
-        for (at, row) in case.asof.left.rows.iter_mut().enumerate() {
-            row[0] = long(((at * 11) % keys) as i64);
-            row[1] = long(at as i64 * 100 + 5);
-        }
-        let expected = case.expected();
-        let morsels: Vec<Vec<Range<usize>>> = (0..4)
-            .map(|m| vec![m * 300..m * 300 + 150, m * 300 + 150..(m + 1) * 300])
+        // Populate `SpliceStore` with all right columns (keys + output + time).
+        let r_rel = &right.relation;
+        let store_cols: Vec<(u32, SqlType)> = r_rel
+            .types
+            .iter()
+            .enumerate()
+            .map(|(i, &ty)| (i as u32, ty))
             .collect();
-        let tas = TestAllocatorState::new().with_memory_tracker();
-        tas.set_tracker_limit(1 << 20); // 1 MiB -> soft cap 128 KiB exercises flush-then-fallback
-        let (actual, _) = case.run_morsels_concurrent(&morsels, 4, &tas).unwrap();
-        assert_eq!(actual, expected, "tight-limit flush fallback mismatch");
-        assert_eq!(tas.rss_mem_used(), 0);
+        let mut store = SpliceStore::new(
+            &store_cols,
+            (right.time, r_rel.types[right.time as usize]),
+            r_rel.types.len(),
+            allocator,
+        )?;
+        let mut s_rng = StdRng::seed_from_u64(0x5702_E001);
+        let mut s_drv = SpliceStoreDriver::new(&store, allocator)?;
+        let mut r_batches = Vec::new();
+        let mut pos = 0usize;
+        let mut dicts: Vec<u64> = vec![0; r_rel.types.len()];
+        while pos < r_rel.rows.len() {
+            let end = (pos + 200).min(r_rel.rows.len());
+            let b = r_rel.batch(&r_rel.rows[pos..end], &mut s_rng);
+            for (c, d) in b.descs.iter().enumerate() {
+                if d.symbols != 0 {
+                    dicts[c] = d.symbols;
+                }
+            }
+            unsafe {
+                s_drv.push(&store, 0, &b.descs, end - pos)?;
+            }
+            r_batches.push(b);
+            pos = end;
+        }
+        store.finish(&mut s_drv)?;
+        store.finalize(&dicts)?;
+
+        let master_cols: Vec<(u32, SqlType)> = asof
+            .left
+            .types
+            .iter()
+            .enumerate()
+            .map(|(i, &ty)| (i as u32, ty))
+            .collect();
+        let max_width = round_width.clamp(1, ranges.len().max(1));
+        let mut join = RangeJoin::new(
+            &spec,
+            parts,
+            &master_cols,
+            max_width,
+            is_ordered,
+            has_prefix,
+            true,
+            allocator,
+        )?;
+        let clocks = join.clocks();
+
+        let mut bounds: Vec<(i64, i64)> = Vec::with_capacity(ranges.len());
+        let mut prev_right_end = NULL_TIME;
+        for (idx, batches) in ranges.iter().enumerate() {
+            let first_non_null = batches
+                .iter()
+                .flat_map(|r| r.clone())
+                .filter_map(|row| as_long(&asof.left.rows[row][time_col]))
+                .next();
+            let last_non_null = batches
+                .iter()
+                .flat_map(|r| r.clone())
+                .filter_map(|row| as_long(&asof.left.rows[row][time_col]))
+                .next_back();
+            let from_excl = if idx == 0 {
+                if has_prefix {
+                    first_non_null
+                        .map(|t| right_bound_of(clocks, asof.nearest, t).saturating_sub(1))
+                        .unwrap_or(NULL_TIME)
+                } else {
+                    NULL_TIME
+                }
+            } else {
+                prev_right_end
+            };
+            let to_incl = last_non_null
+                .map(|t| right_bound_of(clocks, asof.nearest, t).max(from_excl))
+                .unwrap_or(from_excl);
+            bounds.push((from_excl, to_incl));
+            prev_right_end = to_incl;
+        }
+
+        let total_ranges = ranges.len();
+        let total_left = asof.left.rows.len();
+        let mut ordered_out: Vec<Row> = Vec::with_capacity(total_left);
+        let mut unordered_out: Vec<Option<Row>> = vec![None; total_left];
+        let mut total_read = 0u64;
+
+        let prefix_end = if has_prefix { bounds[0].0 } else { NULL_TIME };
+        let mut base = 0usize;
+        while base < total_ranges {
+            let w = (total_ranges - base).min(max_width);
+            if base == 0 {
+                unsafe { join.reset_store(&store, is_ordered, has_prefix, prefix_end, w)? };
+            } else {
+                join.advance_round(w)?;
+            }
+            let barrier = std::sync::Barrier::new(w);
+            let per_slot: Vec<(Vec<(usize, Row)>, u64)> = std::thread::scope(|s| {
+                let mut handles = Vec::with_capacity(w);
+                for slot_idx in 0..w {
+                    let range_idx = base + slot_idx;
+                    let (r_from, r_to) = bounds[range_idx];
+                    let is_first_no_prefix = range_idx == 0 && !has_prefix;
+                    let is_last_range = range_idx + 1 == total_ranges;
+                    let my_batches = &ranges[range_idx];
+                    let join_ref = &join;
+                    let store_ref = &store;
+                    let barrier_ref = &barrier;
+                    handles.push(s.spawn(move || -> KernelResult<(Vec<(usize, Row)>, u64)> {
+                        let mut rng = StdRng::seed_from_u64(0x5702_1001 ^ range_idx as u64);
+                        let mut driver = RangeDriver::new(join_ref, allocator)?;
+                        let mut out_batch = RowBatch::new(allocator);
+                        let mut rows_out: Vec<(usize, Row)> = Vec::new();
+                        driver.begin_phase0(
+                            join_ref,
+                            None,
+                            Some(store_ref),
+                            slot_idx,
+                            r_from,
+                            r_to,
+                            is_first_no_prefix,
+                            is_last_range,
+                        )?;
+                        for b_range in my_batches {
+                            let left_batch =
+                                asof.left.batch(&asof.left.rows[b_range.clone()], &mut rng);
+                            unsafe {
+                                driver.begin_batch(
+                                    join_ref,
+                                    None,
+                                    &left_batch.descs,
+                                    b_range.len(),
+                                )?;
+                            }
+                            let step = unsafe {
+                                driver.step_batch(
+                                    join_ref,
+                                    None,
+                                    Some(store_ref),
+                                    &mut out_batch,
+                                )?
+                            };
+                            match step {
+                                STEP_HAS_DIRECT_OUTPUT => {
+                                    let right_rows = read(out_batch.columns(), out_batch.rows());
+                                    for (off, r) in right_rows.into_iter().enumerate() {
+                                        let lid = b_range.start + off;
+                                        let mut full = asof.left.rows[lid].clone();
+                                        full.extend(r);
+                                        rows_out.push((lid, full));
+                                    }
+                                }
+                                STEP_HAS_PACKED_OUTPUT | STEP_HAS_PARTIAL_OUTPUT => {
+                                    let packed = read(out_batch.columns(), out_batch.rows());
+                                    for row in packed {
+                                        let lid =
+                                            as_long(&row[row_id_col as usize]).unwrap() as usize;
+                                        rows_out.push((lid, row));
+                                    }
+                                }
+                                STEP_DONE => {}
+                                other => panic!("unexpected store phase 0 step code {other}"),
+                            }
+                            left_batch.end();
+                        }
+                        let fin = unsafe { driver.finish_phase0(join_ref, None, Some(store_ref))? };
+                        assert_eq!(fin, STEP_DONE);
+
+                        barrier_ref.wait();
+
+                        driver.begin_phase1(join_ref, slot_idx)?;
+                        loop {
+                            let step = unsafe {
+                                driver.step_phase1(
+                                    join_ref,
+                                    None,
+                                    Some(store_ref),
+                                    &mut out_batch,
+                                )?
+                            };
+                            match step {
+                                STEP_HAS_PACKED_OUTPUT | STEP_HAS_PARTIAL_OUTPUT => {
+                                    let packed = read(out_batch.columns(), out_batch.rows());
+                                    for row in packed {
+                                        let lid =
+                                            as_long(&row[row_id_col as usize]).unwrap() as usize;
+                                        rows_out.push((lid, row));
+                                    }
+                                }
+                                STEP_DONE => break,
+                                other => panic!("unexpected store phase 1 step code {other}"),
+                            }
+                        }
+                        Ok((rows_out, driver.rows_read()))
+                    }));
+                }
+                handles
+                    .into_iter()
+                    .map(|h| h.join().unwrap().unwrap())
+                    .collect()
+            });
+            for (slot_rows, read_count) in per_slot {
+                total_read += read_count;
+                if is_ordered {
+                    for (_, r) in slot_rows {
+                        ordered_out.push(r);
+                    }
+                } else {
+                    for (lid, r) in slot_rows {
+                        assert!(unordered_out[lid].is_none(), "duplicate left row {lid}");
+                        unordered_out[lid] = Some(r);
+                    }
+                }
+            }
+            base += w;
+        }
+
+        drop((join, s_drv, store));
+        for b in r_batches {
+            b.end();
+        }
+        let final_rows = if is_ordered {
+            ordered_out
+        } else {
+            unordered_out
+                .into_iter()
+                .map(|r| r.expect("missing left row in unordered store output"))
+                .collect()
+        };
+        Ok((final_rows, total_read))
     }
 }
 
-/// Targeted unit tests for L3 review fixes in `morsel_slice.rs`:
-/// - CRITICAL-1: `left_kept.clear()` OOM while output batch holds `Arc<Texts>` drops `left_kept`.
-/// - CRITICAL-2: `SliceTable` OOM leaves `null_loc` untorn; slice-cap/OOM falls back gracefully.
-/// - HIGH-1: mixed `TIMESTAMP_MICRO` / `TIMESTAMP_NANO` ASOF keys (exact + sub-micro + NULL).
-/// - HIGH-2: `publish_link` ordinal mismatch returns `AbortedNow` (`needs_wake == true`).
-/// - MEDIUM-1: empty right frames between morsels avoid spurious abort.
-/// - MEDIUM-2: right-row deduplication in `emit_chunk` on repeated VARCHAR matches.
 #[test]
-fn p1_15_adversarial_fixes_cap_oom_mixed_ts_empty_frames_and_dedup() {
-    use crate::kernel::time::table::morsel_slice::{
-        pack_pos, MorselCoordinator, PublishResult, RowLoc, SliceTable,
-    };
-
-    // 1. CRITICAL-2c: `try_merge_from` / `try_merge_if_absent` fail atomically before mutating `null_loc`.
-    {
-        let tas = TestAllocatorState::new().with_memory_tracker();
-        let alloc = tas.allocator();
-        let mut src = SliceTable::new(false, &alloc);
-        for k in 1u64..=100 {
-            assert!(src.try_put(k, pack_pos(0, k as usize), 0));
+fn time_range_asof_all_key_modes_ordered_unordered_prefix_and_store() {
+    let key_sets: &[&[SqlType]] = &[
+        &[SqlType::SYMBOL],
+        &[SqlType::INT],
+        &[SqlType::LONG],
+        &[SqlType::UUID],
+        &[SqlType::SYMBOL, SqlType::INT],
+        &[SqlType::INT, SqlType::LONG],
+        &[SqlType::VARCHAR],
+        &[SqlType::DOUBLE],
+        &[SqlType::SYMBOL, SqlType::VARCHAR, SqlType::INT],
+    ];
+    for (idx, &keys) in key_sets.iter().enumerate() {
+        let mut rng = StdRng::seed_from_u64(0x7100_0001 + idx as u64);
+        let size = Size { left: 1_200, right: 3_600, keys: 40 };
+        let mut case = Case::new(keys, SAME_UNIT, size, 700, false, &mut rng);
+        case.asof.has_check = idx % 2 == 1;
+        case.asof.nearest = if idx % 3 == 0 {
+            Nearest::Before
+        } else {
+            Nearest::NotAfter
+        };
+        if idx % 2 == 0 {
+            case.asof.tolerance = Some(250);
         }
-        assert!(src.try_put(i64::MIN as u64, pack_pos(0, 777), 0));
-
-        // Tight limit makes `dst` unable to grow for 100 keys: `null_loc` MUST remain untorn.
-        tas.set_tracker_limit(tas.rss_mem_used() + 64);
-        let mut dst = SliceTable::new(false, &alloc);
-        assert!(!dst.try_merge_from(&src));
-        assert_eq!(dst.get(i64::MIN as u64), RowLoc::NONE);
-        assert!(!dst.try_merge_if_absent(&src));
-        assert_eq!(dst.get(i64::MIN as u64), RowLoc::NONE);
-        tas.set_tracker_limit(usize::MAX);
-        drop((dst, src, alloc));
-        assert_eq!(tas.rss_mem_used(), 0);
-    }
-
-    // 2. HIGH-2: `publish_link` ordinal mismatch returns `AbortedNow` with `needs_wake() == true`.
-    {
-        let tas = TestAllocatorState::new();
-        let alloc = tas.allocator();
-        let coord = MorselCoordinator::new(&alloc);
-        assert_eq!(
-            coord.publish_link(0, None, pack_pos(0, 10), 100, true),
-            PublishResult::Linked
-        );
-        // Skipping ordinal 1 -> ordinal mismatch must return `AbortedNow` (`needs_wake == true`)
-        // and abort the coordinator; subsequent calls observe `AlreadyAborted`.
-        let mismatch = coord.publish_link(2, None, pack_pos(0, 20), 200, false);
-        assert_eq!(mismatch, PublishResult::AbortedNow);
-        assert!(mismatch.needs_wake());
-        assert!(coord.is_aborted());
-        assert_eq!(
-            coord.publish_link(1, None, pack_pos(0, 15), 150, true),
-            PublishResult::AlreadyAborted
-        );
-        drop((coord, alloc));
-        assert_eq!(tas.rss_mem_used(), 0);
-    }
-
-    // 3. MEDIUM-1: Empty right frames interspersed between populated frames must NOT abort slice mode.
-    {
-        let mut rng = StdRng::seed_from_u64(0x15_E001);
-        let (left, right, keys) = (1_600usize, 8_000usize, 400usize);
-        let size = Size { left, right, keys: keys as u64 };
-        let mut case = Case::new(&[SqlType::INT], SAME_UNIT, size, 2_000, false, &mut rng);
-        (case.asof.nearest, case.asof.has_check) = (Nearest::NotAfter, false);
-        for (at, row) in case.asof.right.relation.rows.iter_mut().enumerate() {
-            row[0] = value(SqlType::INT, (at % keys) as u64, false);
-            row[1] = long(at as i64 * 10);
-        }
+        // Sort left and right rows by timestamp (time-range partitioning operates on ascending
+        // designated-timestamp tables and ordered SpliceStores) and drop artificial cell errors.
+        let l_ts = case.asof.time();
+        let l_id = l_ts + 2;
+        let kept_left: Vec<Row> = case
+            .asof
+            .left
+            .rows
+            .iter()
+            .filter(|row| !case.asof.fails_at(row))
+            .cloned()
+            .collect();
+        case.asof.left.rows = kept_left;
+        case.asof
+            .left
+            .rows
+            .sort_by_key(|row| as_long(&row[l_ts]).unwrap_or(NULL_TIME));
         for (at, row) in case.asof.left.rows.iter_mut().enumerate() {
-            row[0] = value(SqlType::INT, ((at * 7) % keys) as u64, false);
-            row[1] = long((at * 5) as i64 * 10 + 5);
+            row[l_id] = long(at as i64);
         }
-        // Inject empty 0-row frames between every populated right frame.
-        let mut frames_with_empty = Vec::new();
-        for f in &case.table.frames {
-            frames_with_empty.push(f.start..f.start);
-            frames_with_empty.push(f.clone());
-            frames_with_empty.push(f.end..f.end);
-        }
-        case.table.frames = frames_with_empty;
+        let r_ts = case.asof.right.time as usize;
+        case.asof
+            .right
+            .relation
+            .rows
+            .sort_by_key(|row| as_long(&row[r_ts]).unwrap_or(NULL_TIME));
+        // Remove NULL timestamps from right when testing SpliceStore (SpliceStore rejects NULLs)
+        // except on one Table-only check below.
         let expected = case.expected();
-        let morsels: Vec<Vec<Range<usize>>> = (0..8)
-            .map(|m| vec![m * 200..m * 200 + 100, m * 200 + 100..(m + 1) * 200])
+        let left_len = expected.len();
+        case.asof.left.rows.truncate(left_len);
+        if left_len < 40 {
+            continue;
+        }
+        let step = left_len / 4;
+        let ranges: Vec<Vec<Range<usize>>> = (0..4)
+            .map(|d| {
+                let s = d * step;
+                let e = if d == 3 { left_len } else { (d + 1) * step };
+                let mid = s + (e - s) / 2;
+                vec![s..mid, mid..e]
+            })
             .collect();
-        let tas = TestAllocatorState::new();
-        let (actual, read) = case.run_morsels_concurrent(&morsels, 4, &tas).unwrap();
-        assert_eq!(actual, expected);
-        assert!(
-            read <= right as u64 + 64,
-            "empty right frames caused spurious abort: read={read} vs right={right}"
-        );
-        assert_eq!(tas.rss_mem_used(), 0);
-    }
 
-    // 4. HIGH-1: Mixed `TIMESTAMP_MICRO` / `TIMESTAMP_NANO` join keys (exact multiples,
-    //    sub-microsecond non-matches, negative pre-1970 timestamps, NULLs).
-    {
-        let mut rng = StdRng::seed_from_u64(0x15_7501);
-        let (left, right, keys) = (400usize, 1_200usize, 50usize);
-        let size = Size { left, right, keys: keys as u64 };
-        let mut case = Case::new(
-            &[SqlType::TIMESTAMP_MICRO],
-            SAME_UNIT,
-            size,
-            400,
-            false,
-            &mut rng,
-        );
-        (case.asof.nearest, case.asof.has_check) = (Nearest::NotAfter, false);
-        case.asof.right.keys[0].is_null_equal = true;
-        // Make left key column `TIMESTAMP_NANO` while join key type is `TIMESTAMP_MICRO`!
-        case.asof.left.types[0] = SqlType::TIMESTAMP_NANO;
-        for (at, row) in case.asof.right.relation.rows.iter_mut().enumerate() {
-            row[0] = if at % 31 == 0 {
-                null_of(SqlType::TIMESTAMP_MICRO)
-            } else {
-                long(((at % keys) as i64) - 25)
-            };
-            row[1] = long(at as i64 * 10);
-        }
-        for (at, row) in case.asof.left.rows.iter_mut().enumerate() {
-            row[0] = if at % 29 == 0 {
-                null_of(SqlType::TIMESTAMP_NANO)
-            } else if at % 5 == 0 {
-                // Sub-microsecond remainder (+123ns): MUST match nothing even with is_null_equal!
-                long((((at % keys) as i64) - 25) * 1_000 + 123)
-            } else {
-                long((((at % keys) as i64) - 25) * 1_000)
-            };
-            row[1] = long((at * 3) as i64 * 10 + 5);
-        }
-        let expected = case.expected();
-        let morsels: Vec<Vec<Range<usize>>> = (0..4)
-            .map(|m| vec![m * 100..m * 100 + 50, m * 100 + 50..(m + 1) * 100])
-            .collect();
-        let tas = TestAllocatorState::new();
-        let (actual, read) = case.run_morsels_concurrent(&morsels, 4, &tas).unwrap();
-        assert_eq!(
-            actual, expected,
-            "mixed TIMESTAMP_MICRO/TIMESTAMP_NANO mismatch"
-        );
-        assert!(read <= right as u64 + 64);
-        assert_eq!(tas.rss_mem_used(), 0);
-    }
-
-    // 5. CRITICAL-1 + CRITICAL-2b + MEDIUM-2: Wide VARCHAR left payload + single repeated wide
-    //    VARCHAR right row (dedup in `emit_chunk`) + OOM during `left_kept.clear()` while output
-    //    `RowBatch` still holds `Arc<Texts>`.
-    {
-        let mut rng = StdRng::seed_from_u64(0x15_C101);
-        let wide_l = Some(vec![b'L'; 2_048]);
-        let wide_r = Some(vec![b'R'; 2_048]);
-        let left_rows: Vec<Row> = (0..128)
-            .map(|i| vec![long(1), long(1_000 + i as i64), wide_l.clone()])
-            .collect();
-        let right_rows: Vec<Row> = vec![vec![long(1), long(500), long(0), wide_r]];
-        let left_rel = Relation::new(
-            vec![SqlType::LONG, MICRO, SqlType::VARCHAR],
-            left_rows,
-            1,
-            &mut rng,
-        );
-        let right_rel = Relation::new(
-            vec![SqlType::LONG, MICRO, SqlType::LONG, SqlType::VARCHAR],
-            right_rows,
-            2,
-            &mut rng,
-        );
-        let tas = TestAllocatorState::new().with_memory_tracker();
-        let alloc = tas.allocator();
-        let parts = TableParts {
-            output: &[(2, SqlType::LONG), (3, SqlType::VARCHAR)],
-            time: (1, MICRO),
-            keys: &[KeyPart { ty: SqlType::LONG, is_null_equal: true }],
-            left_keys: &[0],
-            right_keys: &[0],
-            check: None,
-            is_filtered: false,
-        };
-        let spec = Arc::try_new_in(TableSpec::new(parts, &alloc).unwrap(), alloc.clone()).unwrap();
-        let asof_parts = AsofParts {
-            nearest: Nearest::NotAfter,
-            time: (1, MICRO),
-            before: Reach::Constant(0),
-            tolerance: None,
-            check: None,
-        };
-        let frames = [FrameDesc {
-            first_time: 500,
-            last_time: 500,
-            rows: 1,
-            is_exact: 1,
-        }];
-        let table = unsafe { Table::new(&frames, &[Default::default()], &alloc) }.unwrap();
-        let mut driver = TableAsofDriver::new(&spec, &asof_parts, None, &alloc).unwrap();
-        let master_cols = [(0u32, SqlType::LONG), (1, MICRO), (2, SqlType::VARCHAR)];
-
-        // Run morsel 1 (Deferred because morsel 0 not linked yet) -> emit into `held_output` and
-        // KEEP `held_output` alive so it holds `Arc<Texts>` from `left_kept`!
-        let open = driver.open_morsel(&table, 1, &master_cols).unwrap();
-        assert!(open.is_active);
-        assert!(!open.needs_wake);
-        let l_batch = left_rel.batch(&left_rel.rows, &mut rng);
-        let act = unsafe { driver.begin_morsel_batch(&table, &l_batch.descs, 128) }.unwrap();
-        assert_eq!(act, MorselBatchAction::Step);
-        let r_batch = right_rel.batch(&right_rel.rows, &mut rng);
-        let mut held_output = Outputs::new(&alloc);
-        loop {
-            match unsafe { driver.step_morsel_batch(&table, held_output.batch()) }.unwrap() {
-                MorselBatchStep::NeedFrame => {
-                    unsafe {
-                        driver.search().open_frame(
-                            &table,
-                            FrameRows {
-                                columns: &r_batch.descs,
-                                rows: 1,
-                                lasting: &[0, 0, 0, 0],
-                                passing: None,
-                                is_decided: true,
-                            },
-                        )
-                    }
+        for is_ordered in [true, false] {
+            for has_prefix in [false, true] {
+                let tas = TestAllocatorState::new();
+                let (actual, read_cnt) = case
+                    .run_ranges_concurrent(&ranges, is_ordered, has_prefix, 4, &tas)
                     .unwrap();
+                assert_eq!(
+                    actual, expected,
+                    "Table range mismatch keys={keys:?} ordered={is_ordered} prefix={has_prefix}"
+                );
+                if !has_prefix {
+                    assert!(
+                        read_cnt <= case.asof.right.relation.rows.len() as u64 + 64,
+                        "Table range over-read: {read_cnt} > {}",
+                        case.asof.right.relation.rows.len()
+                    );
                 }
-                MorselBatchStep::DoneBuffered => break,
-                other => panic!("unexpected step {other:?}"),
+                assert_eq!(tas.rss_mem_used(), 0);
             }
         }
-        // Abort coordinator so morsel 1 finishes & emits into `held_output`.
-        table.morsels().abort();
-        loop {
-            let step =
-                unsafe { driver.step_end_morsel(&table, held_output.batch(), false) }.unwrap();
-            match step.kind {
-                MorselEndKind::NeedFrame => {
-                    unsafe {
-                        driver.search().open_frame(
-                            &table,
-                            FrameRows {
-                                columns: &r_batch.descs,
-                                rows: 1,
-                                lasting: &[0, 0, 0, 0],
-                                passing: None,
-                                is_decided: true,
-                            },
-                        )
-                    }
-                    .unwrap();
-                }
-                MorselEndKind::OutputLast => break,
-                MorselEndKind::Continue => {}
-                other => panic!("unexpected end {other:?}"),
-            }
-        }
-        // CRITICAL-1: While `held_output` STILL holds `Arc<Texts>`, tighten limit to 0 headroom
-        // and call `leave_morsel` / `open_morsel` so `left_kept.clear()` hits OOM -> MUST drop
-        // `left_kept` instead of mutating shared Arena, and MUST NOT corrupt `held_output`!
-        tas.set_tracker_limit(tas.rss_mem_used());
-        driver.leave_morsel(&table);
-        tas.set_tracker_limit(usize::MAX);
-        // Verify `held_output` is completely intact and every one of 128 rows got deduplicated right row.
-        let out_rows = held_output.take();
-        assert_eq!(out_rows.len(), 128);
-        assert_eq!(out_rows[0][2], wide_l);
-        assert_eq!(out_rows[127][4], Some(vec![b'R'; 2_048]));
-        // Also verify `HeldRows` deduplicated the 128 identical matches into 1 single copy (~2 KiB, not 256 KiB)!
-        assert!(
-            driver.search().kept().text_bytes() <= 4_096,
-            "MEDIUM-2 dedup failed: HeldRows copied {} text bytes for 1 distinct right row",
-            driver.search().kept().text_bytes()
-        );
-        held_output.end();
-        l_batch.end();
-        r_batch.end();
-        driver.search().close_frame();
-        drop((driver, held_output, table, spec, alloc));
-        assert_eq!(tas.rss_mem_used(), 0);
-    }
 
-    // 6. MEDIUM-2: Incompatible right key column type in `scan_frame_backward` MUST return
-    //    `Err` rather than silently stopping early with NULLs.
-    {
-        let tas = TestAllocatorState::new();
-        let alloc = tas.allocator();
-        let parts = TableParts {
-            output: &[(2, SqlType::LONG)],
-            time: (1, MICRO),
-            keys: &[KeyPart { ty: SqlType::LONG, is_null_equal: true }],
-            left_keys: &[0],
-            right_keys: &[0],
-            check: None,
-            is_filtered: false,
-        };
-        let spec = Arc::try_new_in(TableSpec::new(parts, &alloc).unwrap(), alloc.clone()).unwrap();
-        let asof_parts = AsofParts {
-            nearest: Nearest::NotAfter,
-            time: (1, MICRO),
-            before: Reach::Constant(0),
-            tolerance: None,
-            check: None,
-        };
-        let frames = [FrameDesc {
-            first_time: 100,
-            last_time: 500,
-            rows: 4,
-            is_exact: 1,
-        }];
-        let table = unsafe { Table::new(&frames, &[], &alloc) }.unwrap();
-        let mut driver = TableAsofDriver::new(&spec, &asof_parts, None, &alloc).unwrap();
-        let master_cols = [(0u32, SqlType::LONG), (1, MICRO)];
-
-        // Open morsel 1 (Deferred) so it buffers a left row whose key (99) is unresolved.
-        assert!(
-            driver
-                .open_morsel(&table, 1, &master_cols)
-                .unwrap()
-                .is_active
-        );
-        let l_keys = [99i64];
-        let l_times = [250i64];
-        let l_descs = [dense(SqlType::LONG, &l_keys), dense(MICRO, &l_times)];
-        assert_eq!(
-            unsafe { driver.begin_morsel_batch(&table, &l_descs, 1) }.unwrap(),
-            MorselBatchAction::Step
-        );
-        // Right frame has matching timestamps [100, 200, 300, 400] and INT (wrong!) key column.
-        let r_bad_keys = [99i32, 1, 2, 3];
-        let r_times = [100i64, 200, 300, 400];
-        let r_out = [10i64, 20, 30, 40];
-        let r_descs = [
-            dense(SqlType::INT, &r_bad_keys),
-            dense(MICRO, &r_times),
-            dense(SqlType::LONG, &r_out),
-        ];
-        let mut out = Outputs::new(&alloc);
-        loop {
-            match unsafe { driver.step_morsel_batch(&table, out.batch()) }.unwrap() {
-                MorselBatchStep::NeedFrame => {
-                    unsafe {
-                        driver.search().open_frame(
-                            &table,
-                            FrameRows {
-                                columns: &r_descs,
-                                rows: 4,
-                                lasting: &[0, 0, 0],
-                                passing: None,
-                                is_decided: true,
-                            },
-                        )
-                    }
-                    .unwrap();
-                }
-                MorselBatchStep::DoneBuffered => break,
-                other => panic!("unexpected step {other:?}"),
-            }
+        // Test multi-round (2 rounds of 2 slots each) over Table right.
+        {
+            let tas = TestAllocatorState::new();
+            let (actual, _) = case
+                .run_ranges_concurrent(&ranges, true, false, 2, &tas)
+                .unwrap();
+            assert_eq!(actual, expected, "Multi-round mismatch keys={keys:?}");
+            assert_eq!(tas.rss_mem_used(), 0);
         }
-        // MEDIUM-1 + MEDIUM-2: Calling `step_end_morsel(..., is_drain = true)` aborts the
-        // coordinator while `buffered_rows > 0`; it MUST return `Continue` with `needs_wake = true`
-        // BEFORE calling fallible `step_flush_or_emit` / `scan_frame_backward`, so the wakeup is
-        // never lost when `scan_frame_backward` subsequently errors on the incompatible INT key!
-        let wake_step = unsafe { driver.step_end_morsel(&table, out.batch(), true) }.unwrap();
-        assert_eq!(wake_step.kind, MorselEndKind::Continue);
-        assert!(
-            wake_step.needs_wake,
-            "MEDIUM-1: is_drain must yield needs_wake before fallible emit/backward scan"
-        );
-        let err = loop {
-            match unsafe { driver.step_end_morsel(&table, out.batch(), true) } {
-                Ok(step) if step.kind == MorselEndKind::NeedFrame => {
-                    unsafe {
-                        driver.search().open_frame(
-                            &table,
-                            FrameRows {
-                                columns: &r_descs,
-                                rows: 4,
-                                lasting: &[0, 0, 0],
-                                passing: None,
-                                is_decided: true,
-                            },
-                        )
-                    }
-                    .unwrap();
-                }
-                Err(e) => break e,
-                Ok(other) => panic!("expected incompatible key error, got {other:?}"),
+
+        // Test SpliceStore right (P1-31 / M5) in both ordered & unordered modes + prefix.
+        for is_ordered in [true, false] {
+            let tas = TestAllocatorState::new();
+            let (actual, read_cnt) = case
+                .run_ranges_store_concurrent(&ranges, is_ordered, idx % 2 == 1, 4, &tas)
+                .unwrap();
+            assert_eq!(
+                actual, expected,
+                "SpliceStore range mismatch keys={keys:?} ordered={is_ordered}"
+            );
+            if idx % 2 == 0 {
+                assert!(
+                    read_cnt <= case.asof.right.relation.rows.len() as u64 + 64,
+                    "SpliceStore range over-read: {read_cnt}"
+                );
             }
-        };
-        assert!(
-            format!("{err}").contains("incompatible right key column type"),
-            "unexpected error: {err}"
-        );
-        driver.leave_morsel(&table);
-        driver.search().close_frame();
-        drop((driver, out, table, spec, alloc));
-        assert_eq!(tas.rss_mem_used(), 0);
+            assert_eq!(tas.rss_mem_used(), 0);
+        }
     }
 }
 
-/// CRITICAL-1 + MEDIUM-1 regression test:
-/// When Driver 1 parks in `MorselEndKind::WaitPredecessor` on ordinal 1 and Driver 0 hits OOM
-/// inside `TableAsofDriver::open_morsel` on ordinal 0, `open_morsel(0)` MUST abort the
-/// coordinator, return `needs_wake = true`, wake Driver 1 immediately (no deadlock), produce
-/// exact results across both drivers, and leak zero bytes.
 #[test]
-fn p1_15_open_morsel_oom_wakes_waiting_sibling_and_produces_exact_results() {
-    use std::sync::{Condvar, Mutex};
-
-    let mut rng = StdRng::seed_from_u64(0x15_C001);
-    let (left, right, keys) = (400usize, 2_000usize, 80usize);
+fn time_range_asof_high_cardinality_symbol_u64_mode_and_prefix_skip() {
+    let mut rng = StdRng::seed_from_u64(0x7100_9999);
+    // 1. Dense tail-concentrated query: 80_000 right rows, 4_000 left rows all in the last 10%.
+    //    With `has_prefix = true`, Range 0 starts directly at `left_min_ts` so only the tail +
+    //    rare missing-key backward scan is read!
+    let (left, right, keys) = (4_000usize, 80_000usize, 100usize);
     let size = Size { left, right, keys: keys as u64 };
-    let mut case = Case::new(&[SqlType::LONG], SAME_UNIT, size, 500, false, &mut rng);
+    let mut case = Case::new(&[SqlType::SYMBOL], SAME_UNIT, size, 8_000, false, &mut rng);
     (case.asof.nearest, case.asof.has_check) = (Nearest::NotAfter, false);
     for (at, row) in case.asof.right.relation.rows.iter_mut().enumerate() {
-        row[0] = long((at % keys) as i64);
+        row[0] = value(SqlType::SYMBOL, (at % keys) as u64, false);
         row[1] = long(at as i64 * 10);
     }
     for (at, row) in case.asof.left.rows.iter_mut().enumerate() {
-        row[0] = long(((at * 13) % keys) as i64);
-        row[1] = long((at * 5) as i64 * 10 + 5);
+        row[0] = value(SqlType::SYMBOL, ((at * 7) % keys) as u64, false);
+        row[1] = long((72_000 + at * 2) as i64 * 10 + 5);
+    }
+    let r_types = case.asof.right.relation.types.clone();
+    let r_rows = std::mem::take(&mut case.asof.right.relation.rows);
+    case.asof.right.relation = Relation::new(r_types, r_rows, 2, &mut rng);
+    let l_types = case.asof.left.types.clone();
+    let l_rows = std::mem::take(&mut case.asof.left.rows);
+    case.asof.left = Relation::new(l_types, l_rows, 1, &mut rng);
+    let expected = case.expected();
+
+    let ranges: Vec<Vec<Range<usize>>> = (0..4)
+        .map(|d| vec![d * 1_000..d * 1_000 + 500, d * 1_000 + 500..(d + 1) * 1_000])
+        .collect();
+    let tas = TestAllocatorState::new();
+    let (actual, read_cnt) = case
+        .run_ranges_concurrent(&ranges, true, true, 4, &tas)
+        .unwrap();
+    assert_eq!(actual, expected);
+    // Prefix skip avoids sweeping the first 72_000 right rows!
+    assert!(
+        read_cnt < 12_000,
+        "prefix-skip should read only tail (~8k) + small backward scan, got {read_cnt}"
+    );
+    assert_eq!(tas.rss_mem_used(), 0);
+}
+
+/// Regression test for CRITICAL #3: multi-round execution (`round_width = 2`, 4 ranges) with
+/// `has_prefix = true` must preserve `prefix_end` across `advance_round` so Round 1+ keys whose
+/// only match lies in the skipped prefix still resolve from the prefix on both `Table` and
+/// `SpliceStore`.
+#[test]
+fn time_range_asof_multi_round_with_prefix_resolves_round1_from_prefix() {
+    let mut rng = StdRng::seed_from_u64(0x7100_3333);
+    let size = Size { left: 400, right: 2_000, keys: 32 };
+    let mut case = Case::new(&[SqlType::INT], SAME_UNIT, size, 300, false, &mut rng);
+    (case.asof.nearest, case.asof.has_check, case.asof.tolerance) =
+        (Nearest::NotAfter, false, None);
+    // Keys 900..904 appear ONLY in the early prefix (rows 0..100, ts < 1_000).
+    // Keys 0..20 appear throughout the tail (rows 100..2_000, ts = 10_000..29_000).
+    for (at, row) in case.asof.right.relation.rows.iter_mut().enumerate() {
+        if at < 100 {
+            row[0] = value(SqlType::INT, (900 + (at % 5)) as u64, false);
+            row[1] = long(at as i64 * 10);
+        } else {
+            row[0] = value(SqlType::INT, (at % 20) as u64, false);
+            row[1] = long(10_000 + (at - 100) as i64 * 10);
+        }
+    }
+    // Left rows all sit in the tail (ts >= 12_000). Ranges 2 & 3 (Round 1!) query prefix-only
+    // keys 900..904 that NEVER appear in Round 0 or Round 1 right ranges!
+    for (at, row) in case.asof.left.rows.iter_mut().enumerate() {
+        let key = if at >= 200 && at % 4 == 0 {
+            900 + ((at / 4) % 5)
+        } else {
+            at % 20
+        };
+        row[0] = value(SqlType::INT, key as u64, false);
+        row[1] = long(12_000 + at as i64 * 40);
+        row[3] = long(at as i64);
     }
     let expected = case.expected();
-    let morsels = [vec![0..100, 100..200], vec![200..300, 300..400]];
+    let ranges: Vec<Vec<Range<usize>>> = (0..4)
+        .map(|d| vec![d * 100..d * 100 + 50, d * 100 + 50..(d + 1) * 100])
+        .collect();
 
-    let tas = TestAllocatorState::new().with_memory_tracker();
-    let allocator = tas.allocator();
-    let table = case.table.open(&case.asof.right, &allocator).unwrap();
-    let master_cols: Vec<(u32, SqlType)> = case
+    for is_ordered in [true, false] {
+        let tas = TestAllocatorState::new();
+        let (actual, _) = case
+            .run_ranges_concurrent(&ranges, is_ordered, true, 2, &tas)
+            .unwrap();
+        assert_eq!(
+            actual, expected,
+            "Table multi-round prefix mismatch ordered={is_ordered}"
+        );
+        assert_eq!(tas.rss_mem_used(), 0);
+
+        let tas_store = TestAllocatorState::new();
+        let (actual_store, _) = case
+            .run_ranges_store_concurrent(&ranges, is_ordered, true, 2, &tas_store)
+            .unwrap();
+        assert_eq!(
+            actual_store, expected,
+            "SpliceStore multi-round prefix mismatch ordered={is_ordered}"
+        );
+        assert_eq!(tas_store.rss_mem_used(), 0);
+    }
+}
+
+/// Regression test for CRITICAL #1: calling `flush_open_frame` and freeing the open frame's
+/// memory after EVERY Phase 0 left batch (simulating Parquet frame eviction under a tight
+/// `MemoryTracker`) must never corrupt or drop live `slot.tab` / `slot.buf_right` entries.
+#[test]
+fn time_range_asof_mid_phase0_frame_eviction_flush_open_frame() {
+    let mut rng = StdRng::seed_from_u64(0x7100_1111);
+    let size = Size { left: 800, right: 2_400, keys: 32 };
+    let mut case = Case::new(&[SqlType::INT], SAME_UNIT, size, 250, false, &mut rng);
+    (case.asof.nearest, case.asof.has_check, case.asof.tolerance) =
+        (Nearest::NotAfter, false, None);
+    let l_ts = case.asof.time();
+    let l_id = l_ts + 2;
+    let kept_left: Vec<Row> = case
         .asof
+        .left
+        .rows
+        .iter()
+        .filter(|r| !case.asof.fails_at(r))
+        .cloned()
+        .collect();
+    case.asof.left.rows = kept_left;
+    case.asof
+        .left
+        .rows
+        .sort_by_key(|r| as_long(&r[l_ts]).unwrap_or(NULL_TIME));
+    for (at, row) in case.asof.left.rows.iter_mut().enumerate() {
+        row[l_id] = long(at as i64);
+    }
+    let r_ts = case.asof.right.time as usize;
+    case.asof
+        .right
+        .relation
+        .rows
+        .sort_by_key(|r| as_long(&r[r_ts]).unwrap_or(NULL_TIME));
+    let expected = case.expected();
+    let left_len = expected.len();
+    case.asof.left.rows.truncate(left_len);
+
+    // Split into 2 ranges, many tiny left batches so multiple batches land inside the same right frame.
+    let mid = left_len / 2;
+    let make_batches = |start: usize, end: usize| -> Vec<Range<usize>> {
+        let mut out = Vec::new();
+        let mut p = start;
+        while p < end {
+            let e = (p + 25).min(end);
+            out.push(p..e);
+            p = e;
+        }
+        out
+    };
+    let ranges = [make_batches(0, mid), make_batches(mid, left_len)];
+
+    for is_ordered in [true, false] {
+        let tas = TestAllocatorState::new();
+        let allocator = &tas.allocator();
+        let (asof, right) = (&case.asof, &case.asof.right);
+        let parts = AsofParts {
+            nearest: asof.nearest,
+            time: (l_ts as u32, asof.left.types[l_ts]),
+            before: Reach::Constant(0),
+            tolerance: None,
+            check: None,
+        };
+        let spec = case.table.spec(right, None, allocator).unwrap();
+        let table = case.table.open(right, allocator).unwrap();
+        let master_cols: Vec<(u32, SqlType)> = asof
+            .left
+            .types
+            .iter()
+            .enumerate()
+            .map(|(i, &ty)| (i as u32, ty))
+            .collect();
+        let mut join = RangeJoin::new(
+            &spec,
+            parts,
+            &master_cols,
+            2,
+            is_ordered,
+            false,
+            false,
+            allocator,
+        )
+        .unwrap();
+        let clocks = join.clocks();
+        let r0_to = as_long(&asof.left.rows[mid - 1][l_ts])
+            .map(|t| right_bound_of(clocks, asof.nearest, t))
+            .unwrap_or(NULL_TIME);
+        let r1_to = as_long(&asof.left.rows[left_len - 1][l_ts])
+            .map(|t| right_bound_of(clocks, asof.nearest, t))
+            .unwrap_or(r0_to);
+        let bounds = [(NULL_TIME, r0_to), (r0_to, r1_to)];
+        join.reset_table(&table, is_ordered, false, NULL_TIME, 2)
+            .unwrap();
+
+        let mut drivers = vec![
+            RangeDriver::new(&join, allocator).unwrap(),
+            RangeDriver::new(&join, allocator).unwrap(),
+        ];
+        let mut out_batch = RowBatch::new(allocator);
+        let mut ordered_out: Vec<Row> = Vec::new();
+        let mut unordered_out: Vec<Option<Row>> = vec![None; left_len];
+        let mut frame_rng = StdRng::seed_from_u64(0xE01C_7001);
+
+        // Phase 0: evict open frame after EVERY batch!
+        for slot_idx in 0..2 {
+            let (r_from, r_to) = bounds[slot_idx];
+            drivers[slot_idx]
+                .begin_phase0(
+                    &join,
+                    Some(&table),
+                    None,
+                    slot_idx,
+                    r_from,
+                    r_to,
+                    slot_idx == 0,
+                    slot_idx == 1,
+                )
+                .unwrap();
+            let mut frame_mem: Option<FrameMemory> = None;
+            for b_range in &ranges[slot_idx] {
+                let left_batch = asof
+                    .left
+                    .batch(&asof.left.rows[b_range.clone()], &mut frame_rng);
+                unsafe {
+                    drivers[slot_idx]
+                        .begin_batch(&join, Some(&table), &left_batch.descs, b_range.len())
+                        .unwrap();
+                }
+                loop {
+                    let step = unsafe {
+                        drivers[slot_idx]
+                            .step_batch(&join, Some(&table), None, &mut out_batch)
+                            .unwrap()
+                    };
+                    match step {
+                        STEP_NEED_FRAME => {
+                            let num = drivers[slot_idx].wanted_frame();
+                            let (columns, rows) =
+                                case.table.frame(right, num, &mut frame_mem, &mut frame_rng);
+                            let fr = FrameRows {
+                                columns,
+                                rows,
+                                passing: None,
+                                is_decided: true,
+                                ..Default::default()
+                            };
+                            unsafe {
+                                drivers[slot_idx].open_frame(&join, &table, fr).unwrap();
+                            }
+                        }
+                        STEP_HAS_DIRECT_OUTPUT => {
+                            let right_rows = read(out_batch.columns(), out_batch.rows());
+                            for (off, r) in right_rows.into_iter().enumerate() {
+                                let lid = b_range.start + off;
+                                let mut full = asof.left.rows[lid].clone();
+                                full.extend(r);
+                                if is_ordered {
+                                    ordered_out.push(full);
+                                } else {
+                                    unordered_out[lid] = Some(full);
+                                }
+                            }
+                            break;
+                        }
+                        STEP_HAS_PACKED_OUTPUT | STEP_HAS_PARTIAL_OUTPUT => {
+                            let packed = read(out_batch.columns(), out_batch.rows());
+                            for row in packed {
+                                let lid = as_long(&row[l_id]).unwrap() as usize;
+                                if is_ordered {
+                                    ordered_out.push(row);
+                                } else {
+                                    unordered_out[lid] = Some(row);
+                                }
+                            }
+                            break;
+                        }
+                        STEP_DONE => break,
+                        other => panic!("unexpected step {other}"),
+                    }
+                }
+                // Evict the open right frame right after the batch (simulating MemoryTracker!).
+                unsafe {
+                    drivers[slot_idx].flush_open_frame(&join).unwrap();
+                }
+                frame_mem = None;
+                left_batch.end();
+            }
+            loop {
+                let step = unsafe {
+                    drivers[slot_idx]
+                        .finish_phase0(&join, Some(&table), None)
+                        .unwrap()
+                };
+                match step {
+                    STEP_NEED_FRAME => {
+                        let num = drivers[slot_idx].wanted_frame();
+                        let (columns, rows) =
+                            case.table.frame(right, num, &mut frame_mem, &mut frame_rng);
+                        let fr = FrameRows {
+                            columns,
+                            rows,
+                            passing: None,
+                            is_decided: true,
+                            ..Default::default()
+                        };
+                        unsafe {
+                            drivers[slot_idx].open_frame(&join, &table, fr).unwrap();
+                        }
+                    }
+                    STEP_DONE => break,
+                    other => panic!("unexpected finish {other}"),
+                }
+            }
+            drop(frame_mem);
+        }
+        // Phase 1
+        for (slot_idx, driver) in drivers.iter_mut().enumerate() {
+            driver.begin_phase1(&join, slot_idx).unwrap();
+            loop {
+                let step = unsafe {
+                    driver
+                        .step_phase1(&join, Some(&table), None, &mut out_batch)
+                        .unwrap()
+                };
+                match step {
+                    STEP_HAS_PACKED_OUTPUT => {
+                        let packed = read(out_batch.columns(), out_batch.rows());
+                        for row in packed {
+                            let lid = as_long(&row[l_id]).unwrap() as usize;
+                            if is_ordered {
+                                ordered_out.push(row);
+                            } else {
+                                unordered_out[lid] = Some(row);
+                            }
+                        }
+                    }
+                    STEP_DONE => break,
+                    other => panic!("unexpected p1 step {other}"),
+                }
+            }
+        }
+        drop((drivers, out_batch, join, table, spec));
+        let actual: Vec<Row> = if is_ordered {
+            ordered_out
+        } else {
+            unordered_out.into_iter().map(|r| r.unwrap()).collect()
+        };
+        assert_eq!(
+            actual, expected,
+            "frame eviction mismatch ordered={is_ordered}"
+        );
+        assert_eq!(tas.rss_mem_used(), 0);
+    }
+}
+
+/// Regression test for HIGH #7: in ordered buffered Phase 0 (slot 1), once a batch records a
+/// row-level cell error, subsequent batches must NOT append rows to `slot.open_left` and must
+/// NOT overwrite `slot.left_failure`.
+#[test]
+fn time_range_asof_ordered_buffered_row_error_preserves_first_failure() {
+    let mut rng = StdRng::seed_from_u64(0x7100_7777);
+    let size = Size { left: 30, right: 60, keys: 4 };
+    let mut case = Case::new(&[SqlType::INT], SAME_UNIT, size, 100, false, &mut rng);
+    (case.asof.nearest, case.asof.has_check, case.asof.tolerance) =
+        (Nearest::NotAfter, false, None);
+    for (at, row) in case.asof.right.relation.rows.iter_mut().enumerate() {
+        row[0] = value(SqlType::INT, (at % 4) as u64, false);
+        row[1] = long(at as i64 * 10);
+    }
+    for (at, row) in case.asof.left.rows.iter_mut().enumerate() {
+        row[0] = value(SqlType::INT, (at % 4) as u64, false);
+        row[1] = long(at as i64 * 20 + 5);
+        row[3] = long(at as i64);
+    }
+    // Slot 0 owns rows 0..10 (clean). Slot 1 (ordered buffered!) receives 3 batches:
+    //   batch 0: rows 10..15 (clean, 5 rows)
+    //   batch 1: rows 15..20 (row 17 = local row 2 fails on key column!)
+    //   batch 2: rows 20..25 (row 21 = local row 1 fails with a different error; MUST be ignored!)
+    case.asof.left.rows[17][0] = failed(42);
+    case.asof.left.rows[21][0] = failed(99);
+
+    let tas = TestAllocatorState::new();
+    let allocator = &tas.allocator();
+    let (asof, right) = (&case.asof, &case.asof.right);
+    let l_ts = asof.time();
+    let parts = AsofParts {
+        nearest: asof.nearest,
+        time: (l_ts as u32, asof.left.types[l_ts]),
+        before: Reach::Constant(0),
+        tolerance: None,
+        check: None,
+    };
+    let spec = case.table.spec(right, None, allocator).unwrap();
+    let table = case.table.open(right, allocator).unwrap();
+    let master_cols: Vec<(u32, SqlType)> = asof
         .left
         .types
         .iter()
         .enumerate()
         .map(|(i, &ty)| (i as u32, ty))
         .collect();
+    let mut join =
+        RangeJoin::new(&spec, parts, &master_cols, 2, true, false, false, allocator).unwrap();
+    join.reset_table(&table, true, false, NULL_TIME, 2).unwrap();
 
-    // Create Driver 0 on this thread; Driver 1 is created on its own scoped thread (`!Send`).
-    let mut drivers0 = case.drivers(1, &allocator).unwrap();
-    let (mut d0, mut mem0) = drivers0.pop().unwrap();
+    let mut d0 = RangeDriver::new(&join, allocator).unwrap();
+    let mut d1 = RangeDriver::new(&join, allocator).unwrap();
+    let mut out_batch = RowBatch::new(allocator);
+    let mut frame_mem: Option<FrameMemory> = None;
 
-    // (driver1_parked, wake_generation)
-    let sync = (Mutex::new((false, 0u64)), Condvar::new());
-    let mut res0: Vec<Row> = Vec::new();
-    let mut res1: Vec<Row> = Vec::new();
-
-    std::thread::scope(|scope| {
-        let h1 = scope.spawn(|| {
-            let mut rng1 = StdRng::seed_from_u64(0x15_C111);
-            let mut drivers1 = case.drivers(1, &allocator).unwrap();
-            let (mut d1, mut mem1) = drivers1.pop().unwrap();
-            let mut outputs = Outputs::new(&allocator);
-            let open1 = d1.open_morsel(&table, 1, &master_cols).unwrap();
-            assert!(open1.is_active);
-            for range in &morsels[1] {
-                let left_slice = &case.asof.left.rows[range.clone()];
-                let batch = case.asof.left.batch(left_slice, &mut rng1);
-                let act =
-                    unsafe { d1.begin_morsel_batch(&table, &batch.descs, range.len()) }.unwrap();
-                assert_eq!(act, MorselBatchAction::Step);
-                loop {
-                    match unsafe { d1.step_morsel_batch(&table, outputs.batch()) }.unwrap() {
-                        MorselBatchStep::NeedFrame => {
-                            case.table
-                                .answer(
-                                    &case.asof.right,
-                                    Progress::NeedsInput,
-                                    &table,
-                                    d1.search(),
-                                    outputs.batch(),
-                                    &mut mem1,
-                                    &mut rng1,
-                                )
-                                .unwrap();
-                        }
-                        MorselBatchStep::DoneBuffered => break,
-                        other => panic!("unexpected step for morsel 1: {other:?}"),
-                    }
-                }
-            }
-            // Drive `step_end_morsel` until Driver 1 parks on `WaitPredecessor`.
-            let mut rows1 = Vec::new();
-            let mut saw_wait = false;
-            loop {
-                let step = unsafe { d1.step_end_morsel(&table, outputs.batch(), false) }.unwrap();
-                if step.needs_wake {
-                    let (lock, cv) = &sync;
-                    let mut st = lock.lock().unwrap();
-                    st.1 += 1;
-                    cv.notify_all();
-                }
-                match step.kind {
-                    MorselEndKind::Continue => {}
-                    MorselEndKind::WaitPredecessor => {
-                        saw_wait = true;
-                        let (lock, cv) = &sync;
-                        let mut st = lock.lock().unwrap();
-                        st.0 = true;
-                        cv.notify_all();
-                        while !table.morsels().is_ready_or_aborted(1) {
-                            let g = st.1;
-                            st = cv.wait_while(st, |s| s.1 == g).unwrap();
-                        }
-                    }
-                    MorselEndKind::NeedFrame => {
-                        case.table
-                            .answer(
-                                &case.asof.right,
-                                Progress::NeedsInput,
-                                &table,
-                                d1.search(),
-                                outputs.batch(),
-                                &mut mem1,
-                                &mut rng1,
-                            )
-                            .unwrap();
-                    }
-                    MorselEndKind::OutputMore => rows1.extend(outputs.take()),
-                    MorselEndKind::OutputLast => {
-                        rows1.extend(outputs.take());
-                        break;
-                    }
-                    MorselEndKind::Done => break,
-                }
-            }
-            assert!(saw_wait, "driver 1 must have parked in WaitPredecessor");
-            outputs.end();
-            d1.leave_morsel(&table);
-            d1.search().close_frame();
-            rows1
-        });
-
-        // Driver 0 waits until Driver 1 is parked in `WaitPredecessor`, then triggers OOM on
-        // `open_morsel(0)` with 0 headroom.
-        {
-            let (lock, cv) = &sync;
-            let _guard = cv.wait_while(lock.lock().unwrap(), |s| !s.0).unwrap();
+    // Publish slot 0 cleanly.
+    d0.begin_phase0(&join, Some(&table), None, 0, NULL_TIME, 200, true, false)
+        .unwrap();
+    loop {
+        let s = unsafe { d0.finish_phase0(&join, Some(&table), None).unwrap() };
+        if s == STEP_NEED_FRAME {
+            let num = d0.wanted_frame();
+            let (columns, rows) = case.table.frame(right, num, &mut frame_mem, &mut rng);
+            let fr = FrameRows {
+                columns,
+                rows,
+                passing: None,
+                is_decided: true,
+                ..Default::default()
+            };
+            unsafe { d0.open_frame(&join, &table, fr).unwrap() };
+        } else {
+            break;
         }
-        tas.set_tracker_limit(tas.rss_mem_used());
-        let open0 = d0.open_morsel(&table, 0, &master_cols).unwrap();
-        assert!(!open0.is_active, "open_morsel(0) must fall back on OOM");
-        assert!(
-            open0.needs_wake,
-            "CRITICAL-1: open_morsel(0) OOM must report needs_wake = true"
-        );
-        assert!(
-            table.morsels().is_aborted(),
-            "CRITICAL-1: open_morsel(0) OOM must abort coordinator"
-        );
-        // Restore tracker limit so both Driver 0 (`TableSearch`) and Driver 1 (`BackwardResolve`)
-        // can complete, and wake Driver 1!
-        tas.set_tracker_limit(usize::MAX);
-        {
-            let (lock, cv) = &sync;
-            let mut st = lock.lock().unwrap();
-            st.1 += 1;
-            cv.notify_all();
+    }
+    frame_mem = None;
+
+    // Slot 1: feed all 3 batches (batch 1 fails at local row 2 with error 42; batch 2 fails with 99).
+    d1.begin_phase0(&join, Some(&table), None, 1, 200, 1_000, false, true)
+        .unwrap();
+    for b_range in [10..15, 15..20, 20..25] {
+        let lb = asof.left.batch(&asof.left.rows[b_range.clone()], &mut rng);
+        unsafe {
+            d1.begin_batch(&join, Some(&table), &lb.descs, b_range.len())
+                .unwrap()
+        };
+        loop {
+            let s = unsafe {
+                d1.step_batch(&join, Some(&table), None, &mut out_batch)
+                    .unwrap()
+            };
+            if s == STEP_NEED_FRAME {
+                let num = d1.wanted_frame();
+                let (columns, rows) = case.table.frame(right, num, &mut frame_mem, &mut rng);
+                let fr = FrameRows {
+                    columns,
+                    rows,
+                    passing: None,
+                    is_decided: true,
+                    ..Default::default()
+                };
+                unsafe { d1.open_frame(&join, &table, fr).unwrap() };
+            } else {
+                assert_eq!(s, STEP_DONE);
+                break;
+            }
         }
-        let mut rng0 = StdRng::seed_from_u64(0x15_C000);
-        let mut outputs0 = Outputs::new(&allocator);
-        for range in &morsels[0] {
-            let left_slice = &case.asof.left.rows[range.clone()];
-            let batch = case.asof.left.batch(left_slice, &mut rng0);
-            case.join(
-                &mut d0,
-                &table,
-                (&batch.descs, range.len()),
-                outputs0.batch(),
-                &mut mem0,
-                &mut rng0,
-            )
+        lb.end();
+    }
+    loop {
+        let s = unsafe { d1.finish_phase0(&join, Some(&table), None).unwrap() };
+        if s == STEP_NEED_FRAME {
+            let num = d1.wanted_frame();
+            let (columns, rows) = case.table.frame(right, num, &mut frame_mem, &mut rng);
+            let fr = FrameRows {
+                columns,
+                rows,
+                passing: None,
+                is_decided: true,
+                ..Default::default()
+            };
+            unsafe { d1.open_frame(&join, &table, fr).unwrap() };
+        } else {
+            break;
+        }
+    }
+    drop(frame_mem);
+
+    // Phase 1 on slot 1: must emit EXACTLY 7 rows (10..15 + 15..17) and error at pos 42 (NOT 99!).
+    d1.begin_phase1(&join, 1).unwrap();
+    let mut emitted_rows = 0usize;
+    let mut observed_err: Option<i32> = None;
+    loop {
+        let s = unsafe {
+            d1.step_phase1(&join, Some(&table), None, &mut out_batch)
+                .unwrap()
+        };
+        if s == STEP_HAS_PACKED_OUTPUT {
+            emitted_rows += out_batch.rows();
+            if let Some(err) = out_batch.failure() {
+                assert!(observed_err.is_none(), "error emitted twice");
+                observed_err = Some(err.position);
+            }
+        } else {
+            assert_eq!(s, STEP_DONE);
+            break;
+        }
+    }
+    assert_eq!(
+        emitted_rows, 7,
+        "post-error batch 2 rows must not be emitted"
+    );
+    assert_eq!(
+        observed_err,
+        Some(42),
+        "first error (42) must not be overwritten by batch 2 (99)"
+    );
+    drop((d0, d1, out_batch, join, table, spec));
+    assert_eq!(tas.rss_mem_used(), 0);
+}
+
+/// Regression test for CRITICAL #5: `SpliceStore` right side with mixed `TIMESTAMP` /
+/// `TIMESTAMP_NS` join keys in `KeyMode::U64` (1-col) and `KeyMode::U128` (2-col), including
+/// sub-microsecond nanosecond keys that must NOT match microseconds.
+#[test]
+fn time_range_asof_splice_store_mixed_timestamp_keys() {
+    for &is_pair in &[false, true] {
+        let mut rng = StdRng::seed_from_u64(if is_pair { 0x7100_5502 } else { 0x7100_5501 });
+        let size = Size { left: 200, right: 600, keys: 16 };
+        let key_types: &[SqlType] = if is_pair {
+            &[SqlType::INT, SqlType::TIMESTAMP_MICRO]
+        } else {
+            &[SqlType::TIMESTAMP_MICRO]
+        };
+        let mut case = Case::new(key_types, SAME_UNIT, size, 200, false, &mut rng);
+        (case.asof.nearest, case.asof.has_check, case.asof.tolerance) =
+            (Nearest::NotAfter, false, None);
+        // Change the right table's timestamp key column to TIMESTAMP_NANO so left=MICRO, right=NANO!
+        let ts_key_col = if is_pair { 1 } else { 0 };
+        case.asof.right.relation.types[ts_key_col] = SqlType::TIMESTAMP_NANO;
+        for (at, row) in case.asof.right.relation.rows.iter_mut().enumerate() {
+            if is_pair {
+                // `value(SqlType::INT, 0, false)` generates `INT_NULL`; use `1..=4` for non-NULL keys.
+                row[0] = value(SqlType::INT, (1 + (at % 4)) as u64, false);
+            }
+            // Half the right keys have exact microsecond multiples; half have +500ns sub-micro remainder!
+            let base_us = 1_000_000i64 + (at % 8) as i64 * 10;
+            let ns = base_us * 1_000 + if at % 2 == 0 { 0 } else { 500 };
+            row[ts_key_col] = long(ns);
+            row[case.asof.right.time as usize] = long(at as i64 * 100);
+        }
+        let l_ts = case.asof.time();
+        let l_id = l_ts + 2;
+        for (at, row) in case.asof.left.rows.iter_mut().enumerate() {
+            if is_pair {
+                row[0] = value(SqlType::INT, (1 + (at % 4)) as u64, false);
+            }
+            row[ts_key_col] = long(1_000_000i64 + (at % 8) as i64 * 10);
+            row[l_ts] = long(at as i64 * 250 + 150);
+            row[l_id] = long(at as i64);
+        }
+        // Independent oracle: right rows with `at % 2 == 0` have exact microsecond timestamps (and
+        // even `at % 8`), while `at % 2 == 1` have `+500ns` sub-microsecond remainder (odd `at % 8`)
+        // which MUST NEVER match microsecond keys!
+        let r_ts_col = case.asof.right.time as usize;
+        let l_cols = case.asof.left.types.len();
+        let expected_oracle: Vec<Row> = case
+            .asof
+            .left
+            .rows
+            .iter()
+            .enumerate()
+            .map(|(lid, l_row)| {
+                let l_time = lid as i64 * 250 + 150;
+                let l_key_us = 1_000_000i64 + (lid % 8) as i64 * 10;
+                let l_int = (lid % 4) as i32;
+                let matched_right = case
+                    .asof
+                    .right
+                    .relation
+                    .rows
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .find(|&(rid, _)| {
+                        let r_time = rid as i64 * 100;
+                        let r_base_us = 1_000_000i64 + (rid % 8) as i64 * 10;
+                        let r_exact_us = rid % 2 == 0;
+                        r_time <= l_time
+                            && r_exact_us
+                            && r_base_us == l_key_us
+                            && (!is_pair || (rid % 4) as i32 == l_int)
+                    })
+                    .map(|(_, r)| r);
+                let mut full = l_row.clone();
+                if let Some(r_row) = matched_right {
+                    for &out_col in &case.asof.right.output {
+                        full.push(r_row[out_col as usize].clone());
+                    }
+                } else {
+                    for &out_col in &case.asof.right.output {
+                        full.push(null_of(case.asof.right.relation.types[out_col as usize]));
+                    }
+                }
+                full
+            })
+            .collect();
+        // Independently verify the test data actually exercises BOTH non-null matches (even keys)
+        // AND sub-microsecond rejections (all odd keys must have NULL right output).
+        let out_ts_pos = case
+            .asof
+            .right
+            .output
+            .iter()
+            .position(|&c| c as usize == r_ts_col);
+        let mut matched_even = 0usize;
+        let mut null_odd = 0usize;
+        for (lid, row) in expected_oracle.iter().enumerate() {
+            let right_is_null = row[l_cols..]
+                .iter()
+                .zip(case.asof.right.output.iter())
+                .all(|(cell, &c)| is_null(case.asof.right.relation.types[c as usize], cell));
+            if lid % 2 == 1 {
+                assert!(
+                    right_is_null,
+                    "sub-microsecond +500ns key at lid={lid} must NOT match"
+                );
+                null_odd += 1;
+            } else if !right_is_null {
+                if let Some(pos) = out_ts_pos {
+                    let matched_ts = as_long(&row[l_cols + pos]).unwrap();
+                    assert!(matched_ts <= lid as i64 * 250 + 150);
+                }
+                matched_even += 1;
+            }
+        }
+        assert!(matched_even > 90 && null_odd == 100);
+
+        let ranges = vec![vec![0..50, 50..100], vec![100..150, 150..200]];
+        let tas_table = TestAllocatorState::new();
+        let (actual_table, _) = case
+            .run_ranges_concurrent(&ranges, true, false, 2, &tas_table)
             .unwrap();
-            res0.extend(outputs0.take());
-            outputs0.end();
-            batch.end();
-        }
-        d0.search().close_frame();
-        res1 = h1.join().unwrap();
-    });
+        assert_eq!(actual_table, expected_oracle);
+        assert_eq!(tas_table.rss_mem_used(), 0);
 
-    res0.extend(res1);
-    assert_eq!(res0, expected);
-    drop((d0, mem0, table, allocator));
+        for (is_ordered, has_prefix) in [(true, false), (false, false), (true, true)] {
+            let tas = TestAllocatorState::new();
+            let (actual, _) = case
+                .run_ranges_store_concurrent(&ranges, is_ordered, has_prefix, 2, &tas)
+                .unwrap();
+            assert_eq!(
+                actual, expected_oracle,
+                "SpliceStore mixed TIMESTAMP/TIMESTAMP_NS mismatch is_pair={is_pair} ordered={is_ordered} prefix={has_prefix}"
+            );
+            assert_eq!(tas.rss_mem_used(), 0);
+        }
+    }
+}
+
+/// Regression test for MEDIUM #12: reusing a `RangeJoin` with a smaller `round_width` (4 -> 2)
+/// resets ALL slots (`0..slots.len()`), retaining zero stale allocations or state.
+#[test]
+fn time_range_asof_reuse_shrinking_round_width_zero_leak() {
+    let mut rng = StdRng::seed_from_u64(0x7100_1212);
+    let size = Size { left: 200, right: 600, keys: 16 };
+    let mut case = Case::new(&[SqlType::INT], SAME_UNIT, size, 200, false, &mut rng);
+    (case.asof.nearest, case.asof.has_check, case.asof.tolerance) =
+        (Nearest::NotAfter, false, None);
+    let l_ts = case.asof.time();
+    let l_id = l_ts + 2;
+    for (at, row) in case.asof.right.relation.rows.iter_mut().enumerate() {
+        row[0] = value(SqlType::INT, (at % 16) as u64, false);
+        row[1] = long(at as i64 * 10);
+    }
+    for (at, row) in case.asof.left.rows.iter_mut().enumerate() {
+        row[0] = value(SqlType::INT, (at % 16) as u64, false);
+        row[1] = long(at as i64 * 25 + 5);
+        row[l_id] = long(at as i64);
+    }
+    let tas = TestAllocatorState::new();
+    let allocator = &tas.allocator();
+    let (asof, right) = (&case.asof, &case.asof.right);
+    let parts = AsofParts {
+        nearest: asof.nearest,
+        time: (l_ts as u32, asof.left.types[l_ts]),
+        before: Reach::Constant(0),
+        tolerance: None,
+        check: None,
+    };
+    let spec = case.table.spec(right, None, allocator).unwrap();
+    let table = case.table.open(right, allocator).unwrap();
+    let master_cols: Vec<(u32, SqlType)> = asof
+        .left
+        .types
+        .iter()
+        .enumerate()
+        .map(|(i, &ty)| (i as u32, ty))
+        .collect();
+    let mut join =
+        RangeJoin::new(&spec, parts, &master_cols, 4, true, false, false, allocator).unwrap();
+    // Run 1: populate all 4 slots (width = 4).
+    join.reset_table(&table, true, false, NULL_TIME, 4).unwrap();
+    let mut drv = RangeDriver::new(&join, allocator).unwrap();
+    let mut out_batch = RowBatch::new(allocator);
+    let mut frame_mem: Option<FrameMemory> = None;
+    for slot_idx in 0..4 {
+        let r_from = if slot_idx == 0 {
+            NULL_TIME
+        } else {
+            slot_idx as i64 * 1_200
+        };
+        let r_to = (slot_idx as i64 + 1) * 1_200;
+        drv.begin_phase0(
+            &join,
+            Some(&table),
+            None,
+            slot_idx,
+            r_from,
+            r_to,
+            slot_idx == 0,
+            slot_idx == 3,
+        )
+        .unwrap();
+        let lb = asof.left.batch(
+            &asof.left.rows[slot_idx * 50..(slot_idx + 1) * 50],
+            &mut rng,
+        );
+        unsafe { drv.begin_batch(&join, Some(&table), &lb.descs, 50).unwrap() };
+        loop {
+            let s = unsafe {
+                drv.step_batch(&join, Some(&table), None, &mut out_batch)
+                    .unwrap()
+            };
+            if s == STEP_NEED_FRAME {
+                let num = drv.wanted_frame();
+                let (columns, rows) = case.table.frame(right, num, &mut frame_mem, &mut rng);
+                let fr = FrameRows {
+                    columns,
+                    rows,
+                    passing: None,
+                    is_decided: true,
+                    ..Default::default()
+                };
+                unsafe { drv.open_frame(&join, &table, fr).unwrap() };
+            } else {
+                break;
+            }
+        }
+        lb.end();
+        loop {
+            let s = unsafe { drv.finish_phase0(&join, Some(&table), None).unwrap() };
+            if s == STEP_NEED_FRAME {
+                let num = drv.wanted_frame();
+                let (columns, rows) = case.table.frame(right, num, &mut frame_mem, &mut rng);
+                let fr = FrameRows {
+                    columns,
+                    rows,
+                    passing: None,
+                    is_decided: true,
+                    ..Default::default()
+                };
+                unsafe { drv.open_frame(&join, &table, fr).unwrap() };
+            } else {
+                break;
+            }
+        }
+        frame_mem = None;
+    }
+    let used_after_4 = tas.rss_mem_used();
+    // Run 2: reuse with smaller width = 2 -> slots 2 & 3 MUST be reset and drop their buffers!
+    join.reset_table(&table, true, false, NULL_TIME, 2).unwrap();
+    let used_after_shrink = tas.rss_mem_used();
+    assert!(
+        used_after_shrink < used_after_4,
+        "shrinking round_width 4->2 must release memory from unused slots ({used_after_shrink} vs {used_after_4})"
+    );
+    drop((drv, out_batch, join, table, spec));
     assert_eq!(tas.rss_mem_used(), 0);
 }

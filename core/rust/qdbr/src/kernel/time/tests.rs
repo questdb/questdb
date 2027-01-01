@@ -330,7 +330,19 @@ fn time_of(cell: &Cell) -> i64 {
 /// Whether a key column of the types of two sides has the same value in a row of each.
 fn is_same_value(types: (SqlType, SqlType), left: &Cell, right: &Cell) -> bool {
     if types.0 == types.1 {
-        left == right
+        match (types.0, left, right) {
+            (SqlType::FLOAT, Some(l), Some(r)) => {
+                let lf = f32::from_le_bytes(l[..].try_into().unwrap());
+                let rf = f32::from_le_bytes(r[..].try_into().unwrap());
+                (lf.is_nan() && rf.is_nan()) || lf == rf
+            }
+            (SqlType::DOUBLE, Some(l), Some(r)) => {
+                let lf = f64::from_le_bytes(l[..].try_into().unwrap());
+                let rf = f64::from_le_bytes(r[..].try_into().unwrap());
+                (lf.is_nan() && rf.is_nan()) || lf == rf
+            }
+            _ => left == right,
+        }
     } else {
         fine_exact(types.0, types.1, time_of(left)) == fine_exact(types.1, types.0, time_of(right))
     }

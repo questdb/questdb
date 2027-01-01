@@ -76,6 +76,24 @@ impl Unit {
     }
 }
 
+/// Concrete per-row reach source without closures, suitable for passing into `SimdTask`.
+#[derive(Copy, Clone)]
+pub enum ReachValues<'a> {
+    Constant(i64),
+    Column { unit: Unit, counts: &'a [i64] },
+}
+
+impl ReachValues<'_> {
+    /// The reach of `row`, [`NULL_TIME`] for NULL.
+    #[inline(always)]
+    pub fn get(self, row: usize) -> i64 {
+        match self {
+            Self::Constant(length) => length,
+            Self::Column { unit, counts } => counts.get(row).map_or(NULL_TIME, |&c| unit.times(c)),
+        }
+    }
+}
+
 /// The reach of each row of a left batch.
 pub struct RowReach {
     reach: Reach,
@@ -134,17 +152,16 @@ impl RowReach {
         }
     }
 
-    /// The reach by row, [`NULL_TIME`] for NULL.
+    /// Concrete per-row reach values, [`NULL_TIME`] for NULL.
     #[inline(always)]
-    pub fn lengths(&self) -> KernelResult<impl Fn(usize) -> i64 + '_> {
-        let (length, unit, counts) = match (self.reach, &self.counts) {
-            (Reach::Column(_, unit), Some(counts)) => (NULL_TIME, unit, counts.vector().values()?),
-            (Reach::Column(..), None) => {
-                return Err(KernelError::invalid("a reach without counts"))
+    pub fn values(&self) -> KernelResult<ReachValues<'_>> {
+        match (self.reach, &self.counts) {
+            (Reach::Column(_, unit), Some(counts)) => {
+                Ok(ReachValues::Column { unit, counts: counts.vector().values()? })
             }
-            (Reach::Constant(length), _) => (length, Unit { length, per: 1 }, &[][..]),
-        };
-        Ok(move |row| counts.get(row).map_or(length, |&count| unit.times(count)))
+            (Reach::Column(..), None) => Err(KernelError::invalid("a reach without counts")),
+            (Reach::Constant(length), _) => Ok(ReachValues::Constant(length)),
+        }
     }
 }
 

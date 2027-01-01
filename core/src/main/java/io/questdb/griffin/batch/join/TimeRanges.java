@@ -600,7 +600,7 @@ final class TimeRanges implements QuietCloseable {
             this.rowCount = 0;
         }
 
-        private long timeAtRow(long row) {
+        long timeAtRow(long row) {
             if (scratchTime == 0) {
                 scratchTime = Unsafe.malloc(Long.BYTES, MemoryTag.NATIVE_DEFAULT);
             }

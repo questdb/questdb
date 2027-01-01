@@ -61,6 +61,7 @@ final class NegativeLimitReversal implements OptimiserPass {
     private final ObjectPool<ConstantExpression> constants;
     private final OptimiserContext context;
     private final IntList limitKeyIds;
+    private final LimitPushdown limitPushdown;
     private final ObjectPool<LimitPlan> limits;
     private final ObjList<LogicalPlan> restoredSorts;
     private final ObjectPool<SortPlan> sorts;
@@ -74,12 +75,13 @@ final class NegativeLimitReversal implements OptimiserPass {
         this.limits = limits;
         this.sorts = sorts;
         this.limitKeyIds = limitKeyIds;
+        this.limitPushdown = new LimitPushdown(context);
         this.restoredSorts = restoredSorts;
     }
 
     @Override
     public LogicalPlan apply(LogicalPlan plan) throws SqlException {
-        return reverseNegativeLimits(plan);
+        return reverseNegativeLimits(limitPushdown.apply(plan));
     }
 
     @Override

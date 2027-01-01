@@ -79,24 +79,6 @@ public final class NativeTimeJoins {
     public static final int ASOF_SIZE = 72;
     public static final int ASOF_TIME_OFFSET = 0;
     public static final int ASOF_TOLERANCE_OFFSET = 16;
-    // morsel-slice ASOF batch actions, batch step statuses, and end-morsel statuses
-    public static final int MORSEL_ACTION_STEP = 0;
-    public static final int MORSEL_ACTION_FALLBACK = 1;
-    public static final int MORSEL_ACTION_FLUSH_THEN_FALLBACK = 2;
-    public static final int MORSEL_STEP_DONE_BUFFERED = 0;
-    public static final int MORSEL_STEP_DONE_STREAMING = 1;
-    public static final int MORSEL_STEP_NEED_FRAME = 2;
-    public static final int MORSEL_STEP_FLUSH_MORE = 3;
-    public static final int MORSEL_STEP_FLUSH_LAST = 4;
-    public static final int MORSEL_STEP_FALLBACK = 5;
-    public static final int MORSEL_END_DONE = 0;
-    public static final int MORSEL_END_WAIT = 1;
-    public static final int MORSEL_END_NEED_FRAME = 2;
-    public static final int MORSEL_END_OUTPUT_MORE = 3;
-    public static final int MORSEL_END_OUTPUT_LAST = 4;
-    public static final int MORSEL_END_CONTINUE = 5;
-    public static final int MORSEL_OPEN_ACTIVE = 1;
-    public static final int MORSEL_WAKE_FLAG = 0x100;
     // the descriptions, for sizeOf
     public static final int DESC_ASOF = 1;
     public static final int DESC_FRAME = 8;
@@ -156,6 +138,11 @@ public final class NativeTimeJoins {
     public static final int OPEN_FRAME_PASSING_OFFSET = 16;
     public static final int OPEN_FRAME_ROWS_OFFSET = 24;
     public static final int OPEN_FRAME_SIZE = 40;
+    public static final int RANGE_STEP_DONE = 0;
+    public static final int RANGE_STEP_HAS_DIRECT_OUTPUT = 2;
+    public static final int RANGE_STEP_HAS_PACKED_OUTPUT = 3;
+    public static final int RANGE_STEP_HAS_PARTIAL_OUTPUT = 4;
+    public static final int RANGE_STEP_NEED_FRAME = 1;
     // a collected side: its keys, the columns the join returns, those a WINDOW join reads, its times, and the
     // number of columns of a batch
     public static final int RIGHT_COLUMN_COUNT_OFFSET = 56;
@@ -195,16 +182,10 @@ public final class NativeTimeJoins {
     public static final int TABLE_OUTPUT_OFFSET = 16;
     public static final int TABLE_SIZE = 48;
     public static final int TABLE_TIME_OFFSET = 32;
-    private static final MethodHandle ASOF_ABORT_MORSELS = NativeCalls.bind("qdb_time_asof_abort_morsels", JAVA_LONG, JAVA_LONG);
-    private static final MethodHandle ASOF_BEGIN_MORSEL_BATCH = NativeCalls.bind("qdb_time_asof_begin_morsel_batch", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_INT);
+    private static final MethodHandle ADVANCE_RANGE_ROUND = NativeCalls.bind("qdb_time_advance_range_round", JAVA_LONG, JAVA_LONG, JAVA_INT);
     private static final MethodHandle ASOF_FRAME = NativeCalls.bind("qdb_time_asof_frame", JAVA_LONG, JAVA_LONG);
     private static final MethodHandle ASOF_HAS_PAIRS = NativeCalls.bindGetter("qdb_time_asof_has_pairs", JAVA_LONG);
-    private static final MethodHandle ASOF_IS_MORSEL_READY = NativeCalls.bind("qdb_time_asof_is_morsel_ready", JAVA_LONG, JAVA_LONG, JAVA_INT);
-    private static final MethodHandle ASOF_LEAVE_MORSEL = NativeCalls.bind("qdb_time_asof_leave_morsel", JAVA_LONG, JAVA_LONG, JAVA_LONG);
-    private static final MethodHandle ASOF_OPEN_MORSEL = NativeCalls.bind("qdb_time_asof_open_morsel", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_LONG, JAVA_INT);
     private static final MethodHandle ASOF_ROWS_READ = NativeCalls.bindGetter("qdb_time_asof_rows_read", JAVA_LONG);
-    private static final MethodHandle ASOF_STEP_END_MORSEL = NativeCalls.bind("qdb_time_asof_step_end_morsel", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT);
-    private static final MethodHandle ASOF_STEP_MORSEL_BATCH = NativeCalls.bind("qdb_time_asof_step_morsel_batch", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG);
     private static final MethodHandle BEGIN_HORIZON = NativeCalls.bind("qdb_time_begin_horizon", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_LONG, JAVA_INT, JAVA_INT);
     private static final MethodHandle BEGIN_HORIZON_AGG = NativeCalls.bind("qdb_time_begin_horizon_agg", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_LONG, JAVA_INT, JAVA_INT);
     private static final MethodHandle BEGIN_HORIZON_AGG_MORSEL = NativeCalls.bind("qdb_time_begin_horizon_agg_morsel", JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_LONG, JAVA_INT, JAVA_INT);
@@ -218,6 +199,8 @@ public final class NativeTimeJoins {
     private static final MethodHandle CREATE_HORIZON_AGG_DRIVER = NativeCalls.bind("qdb_time_create_horizon_agg_driver", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_INT, JAVA_LONG, JAVA_INT, JAVA_LONG);
     private static final MethodHandle CREATE_HORIZON_AGG_GROUPING = NativeCalls.bind("qdb_time_create_horizon_agg_grouping", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_INT, JAVA_LONG);
     private static final MethodHandle CREATE_HORIZON_SPEC = NativeCalls.bind("qdb_time_create_horizon_spec", JAVA_LONG, JAVA_LONG, JAVA_LONG);
+    private static final MethodHandle CREATE_RANGE_DRIVER = NativeCalls.bind("qdb_time_create_range_driver", JAVA_LONG, JAVA_LONG, JAVA_LONG);
+    private static final MethodHandle CREATE_RANGE_JOIN = NativeCalls.bind("qdb_time_create_range_join", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_LONG);
     private static final MethodHandle CREATE_RIGHT = NativeCalls.bind("qdb_time_create_right", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT);
     private static final MethodHandle CREATE_RIGHT_DRIVER = NativeCalls.bind("qdb_time_create_right_driver", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT);
     private static final MethodHandle CREATE_RIGHT_SPEC = NativeCalls.bind("qdb_time_create_right_spec", JAVA_LONG, JAVA_LONG, JAVA_LONG);
@@ -229,6 +212,8 @@ public final class NativeTimeJoins {
     private static final MethodHandle DESTROY_HORIZON_AGG_DRIVER = NativeCalls.bind("qdb_time_destroy_horizon_agg_driver", null, JAVA_LONG);
     private static final MethodHandle DESTROY_HORIZON_AGG_GROUPING = NativeCalls.bind("qdb_time_destroy_horizon_agg_grouping", null, JAVA_LONG);
     private static final MethodHandle DESTROY_HORIZON_SPEC = NativeCalls.bind("qdb_time_destroy_horizon_spec", null, JAVA_LONG);
+    private static final MethodHandle DESTROY_RANGE_DRIVER = NativeCalls.bind("qdb_time_destroy_range_driver", null, JAVA_LONG);
+    private static final MethodHandle DESTROY_RANGE_JOIN = NativeCalls.bind("qdb_time_destroy_range_join", null, JAVA_LONG);
     private static final MethodHandle DESTROY_RIGHT = NativeCalls.bind("qdb_time_destroy_right", null, JAVA_LONG);
     private static final MethodHandle DESTROY_RIGHT_DRIVER = NativeCalls.bind("qdb_time_destroy_right_driver", null, JAVA_LONG);
     private static final MethodHandle DESTROY_RIGHT_SPEC = NativeCalls.bind("qdb_time_destroy_right_spec", null, JAVA_LONG);
@@ -260,14 +245,29 @@ public final class NativeTimeJoins {
     private static final MethodHandle OPEN_HORIZON_AGG_FRAME = NativeCalls.bind("qdb_time_open_horizon_agg_frame", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG);
     private static final MethodHandle OPEN_HORIZON_FRAME = NativeCalls.bind("qdb_time_open_horizon_frame", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG);
     private static final MethodHandle PUSH_RIGHT = NativeCalls.bind("qdb_time_push_right", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_LONG, JAVA_INT, JAVA_LONG, JAVA_LONG);
+    private static final MethodHandle RANGE_BEGIN_BATCH = NativeCalls.bind("qdb_time_range_begin_batch", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_INT);
+    private static final MethodHandle RANGE_BEGIN_PHASE0 = NativeCalls.bind("qdb_time_range_begin_phase0", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_INT);
+    private static final MethodHandle RANGE_BEGIN_PHASE1 = NativeCalls.bind("qdb_time_range_begin_phase1", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT);
+    private static final MethodHandle RANGE_CLOSE_FRAME = NativeCalls.bind("qdb_time_range_close_frame", JAVA_LONG, JAVA_LONG);
+    private static final MethodHandle RANGE_FINISH_PHASE0 = NativeCalls.bind("qdb_time_range_finish_phase0", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG);
+    private static final MethodHandle RANGE_FLUSH_OPEN_FRAME = NativeCalls.bind("qdb_time_range_flush_open_frame", JAVA_LONG, JAVA_LONG, JAVA_LONG);
+    private static final MethodHandle RANGE_OPEN_FRAME = NativeCalls.bind("qdb_time_range_open_frame", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG);
+    private static final MethodHandle RANGE_ROWS_READ = NativeCalls.bindGetter("qdb_time_range_rows_read", JAVA_LONG);
+    private static final MethodHandle RANGE_STEP_BATCH = NativeCalls.bind("qdb_time_range_step_batch", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG);
+    private static final MethodHandle RANGE_STEP_PHASE1 = NativeCalls.bind("qdb_time_range_step_phase1", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG);
+    private static final MethodHandle RANGE_WANTED_FRAME = NativeCalls.bind("qdb_time_range_wanted_frame", JAVA_LONG, JAVA_LONG);
     private static final MethodHandle RENEW_ASOF = NativeCalls.bind("qdb_time_renew_asof", JAVA_LONG, JAVA_LONG, JAVA_LONG);
     private static final MethodHandle RENEW_HORIZON = NativeCalls.bind("qdb_time_renew_horizon", JAVA_LONG, JAVA_LONG, JAVA_LONG);
     private static final MethodHandle RENEW_HORIZON_AGG_DRIVER = NativeCalls.bind("qdb_time_renew_horizon_agg_driver", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG);
     private static final MethodHandle RENEW_HORIZON_AGG_GROUPING = NativeCalls.bind("qdb_time_renew_horizon_agg_grouping", JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_LONG);
+    private static final MethodHandle RENEW_RANGE_DRIVER = NativeCalls.bind("qdb_time_renew_range_driver", JAVA_LONG, JAVA_LONG, JAVA_LONG);
+    private static final MethodHandle RENEW_RANGE_JOIN = NativeCalls.bind("qdb_time_renew_range_join", JAVA_LONG, JAVA_LONG, JAVA_LONG);
     private static final MethodHandle RENEW_RIGHT = NativeCalls.bind("qdb_time_renew_right", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_LONG);
     private static final MethodHandle RENEW_RIGHT_DRIVER = NativeCalls.bind("qdb_time_renew_right_driver", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG);
     private static final MethodHandle RENEW_TABLE = NativeCalls.bind("qdb_time_renew_table", JAVA_LONG, JAVA_LONG, JAVA_LONG);
     private static final MethodHandle RENEW_TABLE_ASOF = NativeCalls.bind("qdb_time_renew_table_asof", JAVA_LONG, JAVA_LONG, JAVA_LONG);
+    private static final MethodHandle RESET_RANGE_JOIN_STORE = NativeCalls.bind("qdb_time_reset_range_join_store", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_INT, JAVA_LONG, JAVA_INT);
+    private static final MethodHandle RESET_RANGE_JOIN_TABLE = NativeCalls.bind("qdb_time_reset_range_join_table", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_INT, JAVA_LONG, JAVA_INT);
     private static final MethodHandle RESET_TABLE = NativeCalls.bind("qdb_time_reset_table", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_LONG, JAVA_INT);
     private static final MethodHandle RESOLVE_ASOF = NativeCalls.bind("qdb_time_resolve_asof", JAVA_LONG, JAVA_LONG, JAVA_LONG);
     private static final MethodHandle RESOLVE_HORIZON = NativeCalls.bind("qdb_time_resolve_horizon", JAVA_LONG, JAVA_LONG, JAVA_LONG);
@@ -313,60 +313,11 @@ public final class NativeTimeJoins {
         }
     }
 
-    public static int openAsofMorsel(long driver, long table, int ordinal, long masterCols, int masterColCount) {
-        try {
-            return (int) NativeCalls.check((long) ASOF_OPEN_MORSEL.invokeExact(driver, table, ordinal, masterCols, masterColCount));
-        } catch (Throwable th) {
-            throw NativeCalls.rethrow(th);
-        }
-    }
-
-    public static int beginAsofMorselBatch(long driver, long table, long columns, int columnCount, int rows) {
-        try {
-            return (int) NativeCalls.check((long) ASOF_BEGIN_MORSEL_BATCH.invokeExact(driver, table, columns, columnCount, rows));
-        } catch (Throwable th) {
-            throw NativeCalls.rethrow(th);
-        }
-    }
-
-    public static int stepAsofMorselBatch(long driver, long table, long batch) {
-        try {
-            return (int) NativeCalls.check((long) ASOF_STEP_MORSEL_BATCH.invokeExact(driver, table, batch));
-        } catch (Throwable th) {
-            throw NativeCalls.rethrow(th);
-        }
-    }
-
-    public static int stepEndAsofMorsel(long driver, long table, long batch, boolean isDrain) {
-        try {
-            return (int) NativeCalls.check((long) ASOF_STEP_END_MORSEL.invokeExact(driver, table, batch, isDrain ? 1 : 0));
-        } catch (Throwable th) {
-            throw NativeCalls.rethrow(th);
-        }
-    }
-
-    public static boolean leaveAsofMorsel(long driver, long table) {
-        try {
-            return NativeCalls.check((long) ASOF_LEAVE_MORSEL.invokeExact(driver, table)) != 0;
-        } catch (Throwable th) {
-            throw NativeCalls.rethrow(th);
-        }
-    }
-
-    public static boolean abortAsofMorsels(long table) {
-        try {
-            return NativeCalls.check((long) ASOF_ABORT_MORSELS.invokeExact(table)) != 0;
-        } catch (Throwable th) {
-            throw NativeCalls.rethrow(th);
-        }
-    }
-
+    /**
+     * Kept for {@code FrameTable} compatibility now that morsel-slice mode is replaced by time-range partitioning.
+     */
     public static boolean isAsofMorselReady(long table, int ordinal) {
-        try {
-            return NativeCalls.check((long) ASOF_IS_MORSEL_READY.invokeExact(table, ordinal)) != 0;
-        } catch (Throwable th) {
-            throw NativeCalls.rethrow(th);
-        }
+        return true;
     }
 
     /**
@@ -1054,6 +1005,210 @@ public final class NativeTimeJoins {
     public static int horizonAggReaderNext(long reader, long grouping, long batch) {
         try {
             return (int) NativeCalls.check((long) HORIZON_AGG_READER_NEXT.invokeExact(reader, grouping, batch));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
+
+    public static long createRangeJoin(
+            long spec,
+            long desc,
+            long masterCols,
+            int masterCount,
+            int maxWidth,
+            boolean isOrdered,
+            boolean hasPrefix,
+            boolean isStoreRight,
+            long allocator
+    ) {
+        try {
+            return NativeCalls.check((long) CREATE_RANGE_JOIN.invokeExact(
+                    spec,
+                    desc,
+                    masterCols,
+                    masterCount,
+                    maxWidth,
+                    isOrdered ? 1 : 0,
+                    hasPrefix ? 1 : 0,
+                    isStoreRight ? 1 : 0,
+                    allocator
+            ));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
+
+    public static void destroyRangeJoin(long join) {
+        try {
+            DESTROY_RANGE_JOIN.invokeExact(join);
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
+
+    public static void renewRangeJoin(long join, long excess) {
+        try {
+            NativeCalls.check((long) RENEW_RANGE_JOIN.invokeExact(join, excess));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
+
+    public static void resetRangeJoinTable(long join, long table, boolean isOrdered, boolean hasPrefix, long prefixEnd, int roundWidth) {
+        try {
+            NativeCalls.check((long) RESET_RANGE_JOIN_TABLE.invokeExact(
+                    join, table, isOrdered ? 1 : 0, hasPrefix ? 1 : 0, prefixEnd, roundWidth
+            ));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
+
+    public static void resetRangeJoinStore(long join, long store, boolean isOrdered, boolean hasPrefix, long prefixEnd, int roundWidth) {
+        try {
+            NativeCalls.check((long) RESET_RANGE_JOIN_STORE.invokeExact(
+                    join, store, isOrdered ? 1 : 0, hasPrefix ? 1 : 0, prefixEnd, roundWidth
+            ));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
+
+    public static void advanceRangeRound(long join, int nextRoundWidth) {
+        try {
+            NativeCalls.check((long) ADVANCE_RANGE_ROUND.invokeExact(join, nextRoundWidth));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
+
+    public static long createRangeDriver(long join, long allocator) {
+        try {
+            return NativeCalls.check((long) CREATE_RANGE_DRIVER.invokeExact(join, allocator));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
+
+    public static void destroyRangeDriver(long driver) {
+        try {
+            DESTROY_RANGE_DRIVER.invokeExact(driver);
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
+
+    public static void renewRangeDriver(long driver, long excess) {
+        try {
+            NativeCalls.check((long) RENEW_RANGE_DRIVER.invokeExact(driver, excess));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
+
+    public static void rangeBeginPhase0(
+            long driver,
+            long join,
+            long table,
+            long store,
+            int slotIdx,
+            long rightFromExcl,
+            long rightToIncl,
+            boolean isFirstNoPrefix,
+            boolean isLastRange
+    ) {
+        try {
+            NativeCalls.check((long) RANGE_BEGIN_PHASE0.invokeExact(
+                    driver,
+                    join,
+                    table,
+                    store,
+                    slotIdx,
+                    rightFromExcl,
+                    rightToIncl,
+                    isFirstNoPrefix ? 1 : 0,
+                    isLastRange ? 1 : 0
+            ));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
+
+    public static void rangeBeginBatch(long driver, long join, long table, long columns, int columnCount, int rows) {
+        try {
+            NativeCalls.check((long) RANGE_BEGIN_BATCH.invokeExact(driver, join, table, columns, columnCount, rows));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
+
+    public static int rangeStepBatch(long driver, long join, long table, long store, long batch) {
+        try {
+            return (int) NativeCalls.check((long) RANGE_STEP_BATCH.invokeExact(driver, join, table, store, batch));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
+
+    public static int rangeFinishPhase0(long driver, long join, long table, long store) {
+        try {
+            return (int) NativeCalls.check((long) RANGE_FINISH_PHASE0.invokeExact(driver, join, table, store));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
+
+    public static void rangeBeginPhase1(long driver, long join, int slotIdx) {
+        try {
+            NativeCalls.check((long) RANGE_BEGIN_PHASE1.invokeExact(driver, join, slotIdx));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
+
+    public static int rangeStepPhase1(long driver, long join, long table, long store, long batch) {
+        try {
+            return (int) NativeCalls.check((long) RANGE_STEP_PHASE1.invokeExact(driver, join, table, store, batch));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
+
+    public static int rangeWantedFrame(long driver) {
+        try {
+            return (int) NativeCalls.check((long) RANGE_WANTED_FRAME.invokeExact(driver));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
+
+    public static void rangeOpenFrame(long driver, long join, long table, long frame) {
+        try {
+            NativeCalls.check((long) RANGE_OPEN_FRAME.invokeExact(driver, join, table, frame));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
+
+    public static void rangeCloseFrame(long driver) {
+        try {
+            NativeCalls.check((long) RANGE_CLOSE_FRAME.invokeExact(driver));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
+
+    public static void rangeFlushOpenFrame(long driver, long join) {
+        try {
+            NativeCalls.check((long) RANGE_FLUSH_OPEN_FRAME.invokeExact(driver, join));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
+
+    public static long rangeRowsRead(long driver) {
+        try {
+            return NativeCalls.check((long) RANGE_ROWS_READ.invokeExact(driver));
         } catch (Throwable th) {
             throw NativeCalls.rethrow(th);
         }

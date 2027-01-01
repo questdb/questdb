@@ -43,7 +43,9 @@ use crate::kernel::lists::copied;
 use crate::kernel::progress::Progress;
 use crate::kernel::row_store::RowBatch;
 use crate::kernel::simd::Tier;
-use crate::kernel::time::asof::{compute_each, fill_same_clock_bounds, AsofParts, Nearest};
+use crate::kernel::time::asof::{
+    fill_same_clock_bounds, fill_scaled_const_bounds, AsofParts, Nearest,
+};
 use crate::kernel::time::clocks::{Clocks, NULL_TIME};
 use crate::kernel::time::kept::NO_ROW;
 use crate::kernel::time::lookup::{first_error, RowCheck, RowTimes};
@@ -215,14 +217,15 @@ impl StreamedAsof {
             let delta = i128::from(self.parts.nearest == Nearest::Before);
             fill_same_clock_bounds(self.tier, times, &mut self.through, delta)
         } else {
-            match self.parts.nearest {
-                Nearest::NotAfter => compute_each(self.tier, times, &mut self.through, |time| {
-                    clocks.through(clocks.fine(time))
-                }),
-                Nearest::Before => compute_each(self.tier, times, &mut self.through, |time| {
-                    clocks.before(clocks.fine(time))
-                }),
-            }
+            fill_scaled_const_bounds(
+                self.tier,
+                clocks,
+                self.parts.nearest,
+                0,
+                None,
+                times,
+                &mut self.through,
+            )
         }
     }
 

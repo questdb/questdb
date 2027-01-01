@@ -163,20 +163,28 @@ impl TableSpec {
         &self.keys
     }
 
+    pub(super) fn output(&self) -> &[(u32, SqlType)] {
+        &self.output
+    }
+
+    pub(super) fn time(&self) -> (u32, SqlType) {
+        self.time
+    }
+
+    pub(super) fn check(&self) -> Option<u32> {
+        self.check
+    }
+
     pub(super) fn is_keyed(&self) -> bool {
         !self.keys.parts().is_empty()
     }
 
-    pub(super) fn has_variable_output(&self) -> bool {
-        self.output.iter().any(|(_, ty)| ty.is_variable())
-    }
-
-    pub(super) fn is_filtered(&self) -> bool {
-        self.is_filtered
-    }
-
     pub(super) fn right_keys(&self) -> &[u32] {
         &self.right_keys
+    }
+
+    pub(super) fn has_variable_output(&self) -> bool {
+        self.output.iter().any(|&(_, ty)| ty.is_variable())
     }
 }
 
@@ -1973,22 +1981,6 @@ impl TableSearch {
 
     pub(super) fn is_keyed(&self) -> bool {
         self.spec.is_keyed()
-    }
-
-    pub(super) fn spec(&self) -> &TableSpec {
-        &self.spec
-    }
-
-    pub(super) fn tier(&self) -> Tier {
-        self.tier
-    }
-
-    pub(super) fn set_wanted(&mut self, frame: usize) {
-        self.wanted = frame;
-    }
-
-    pub(super) fn check_values(&self) -> KernelResult<Option<&[u8]>> {
-        self.check.as_deref().map(RowCheck::values).transpose()
     }
 
     /// The lists for the bounds of the next search, see [`TableSearch::begin`]: the last time of
@@ -4728,48 +4720,6 @@ impl TableSearch {
             self.sweep.clear();
         }
         result
-    }
-
-    /// Gathers fixed-width output columns directly from the open frame for arbitrary frame row
-    /// indices `frame_rows` (`NO_ROW` produces SQL NULL).
-    ///
-    /// # Safety
-    /// The open frame is readable and [`TableSearch::frame_can_gather_direct`] is true.
-    pub(super) unsafe fn share_direct_rows(
-        &self,
-        frame_rows: &[u32],
-        batch: &mut RowBatch,
-    ) -> KernelResult<()> {
-        let open_rows = self.frame.row_count();
-        let max_row = open_rows.saturating_sub(1);
-        let cols = self.frame.columns();
-        let layout = self.held.rows().layout();
-        let null_row = self.held.rows().null_row();
-        for (at, &(col, ty)) in self.spec.output.iter().enumerate() {
-            let desc = &cols[col as usize];
-            let field = layout.field(at)?;
-            let width = field.width;
-            let symbols = if ty == SqlType::SYMBOL {
-                desc.symbols
-            } else {
-                0
-            };
-            let (src, step_bytes) = dense_fixed_src(desc, ty, width, max_row)
-                .ok_or_else(|| KernelError::invalid("frame column is not dense fixed-width"))?;
-            // SAFETY: `null_row` has `layout.stride()` initialized bytes covering `field`.
-            let null_ptr = unsafe { null_row.add(field.offset) };
-            batch.compute(ty, symbols, |values, _| {
-                // SAFETY: `dense_fixed_src` validated bounds and alignment for all frame rows
-                // `0..open_rows`, and every non-`NO_ROW` entry in `frame_rows` is `< open_rows`.
-                unsafe {
-                    gather_fixed_from_frame(
-                        self.tier, src, step_bytes, open_rows, width, null_ptr, frame_rows, true,
-                        &self.held, values,
-                    )
-                }
-            })?;
-        }
-        Ok(())
     }
 
     /// Notes the rows that the search learned, from the cursor on, if it does learn.

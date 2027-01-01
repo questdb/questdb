@@ -49,8 +49,10 @@ use crate::kernel::time::horizon::{HorizonDriver, HorizonRight, HorizonSide, Hor
 use crate::kernel::time::horizon_agg::{HorizonAggDriver, HorizonGrouping, SinkMode, StageSpec};
 use crate::kernel::time::right::RightSpec;
 use crate::kernel::time::side::{Side, SideDriver};
+use crate::kernel::time::splice::store::SpliceStore;
 use crate::kernel::time::table::frames::{FrameDesc, Table};
 use crate::kernel::time::table::pairs::PairColumns;
+use crate::kernel::time::table::ranges::{RangeDriver, RangeJoin};
 use crate::kernel::time::table::search::{TableParts, TableSearch, TableSpec};
 use crate::kernel::time::table::TableAsofDriver;
 use crate::kernel::time::window::WindowSpec;
@@ -182,6 +184,8 @@ destroys! {
     qdb_time_destroy_table: Held<Table>,
     qdb_time_destroy_asof: Held<AsofDriver>,
     qdb_time_destroy_table_asof: Held<TableAsofDriver>,
+    qdb_time_destroy_range_join: Held<RangeJoin>,
+    qdb_time_destroy_range_driver: Held<RangeDriver>,
     qdb_time_destroy_horizon_spec: Shared<HorizonSpec>,
     qdb_time_destroy_horizon: Held<HorizonHandle>,
     qdb_time_destroy_horizon_agg_grouping: Held<HorizonGrouping>,
@@ -192,6 +196,8 @@ renews! {
     qdb_time_renew_table: Table,
     qdb_time_renew_asof: AsofDriver,
     qdb_time_renew_table_asof: TableAsofDriver,
+    qdb_time_renew_range_join: RangeJoin,
+    qdb_time_renew_range_driver: RangeDriver,
     qdb_time_renew_horizon: HorizonHandle,
 }
 
@@ -668,135 +674,341 @@ pub extern "C" fn qdb_time_asof_rows_read(driver: *const Held<TableAsofDriver>) 
     })
 }
 
-/// Opens morsel `ordinal` in contiguous morsel-slice mode. Returns bitmask: bit `1` when active,
-/// [`MORSEL_WAKE_FLAG`] when slice mode transitioned to aborted and waiters must wake.
+// ---- Time-Range Partitioned Keyed ASOF and LT JOIN ----
+
+/// Creates a shared time-range-partitioned keyed ASOF/LT join coordinator.
 #[no_mangle]
-pub extern "C" fn qdb_time_asof_open_morsel(
-    driver: *mut Held<TableAsofDriver>,
-    table: *const Held<Table>,
-    ordinal: i32,
+pub extern "C" fn qdb_time_create_range_join(
+    spec: *const Shared<TableSpec>,
+    desc: *const AsofDesc,
     master_cols: *const TypedColumn,
-    master_col_count: i32,
+    master_count: i32,
+    max_width: i32,
+    is_ordered: i32,
+    has_prefix: i32,
+    is_store_right: i32,
+    allocator: *const QdbAllocator,
 ) -> i64 {
-    // SAFETY: the thread owns `driver`, `table` is live, and `master_cols` has `master_col_count` entries.
+    // SAFETY: Java passes live spec, desc, master columns, and allocator.
     let run = || unsafe {
-        let ordinal = size(ordinal as i64, "morsel ordinal")?;
-        let driver = &mut live_mut(driver, "driver")?.value;
-        let table = &live(table, "table")?.value;
-        let raw_cols = values_at(master_cols, master_col_count as i64, "master column")?;
-        let cols = match typed(raw_cols, table.allocator()) {
-            Ok(c) => c,
-            Err(err) if err.is_out_of_memory() => {
-                let _ = crate::allocator::take_last_alloc_error();
-                let needs_wake = driver.abort_open_morsel(table);
-                return Ok(
-                    crate::kernel::time::table::morsel_slice::MorselOpenStep::new(
-                        false, needs_wake,
-                    )
-                    .code(),
-                );
-            }
-            Err(err) => return Err(err),
-        };
-        Ok(driver.open_morsel(table, ordinal, &cols)?.code())
+        make(spec, allocator, |spec, allocator| {
+            let asof = live(desc, "description")?.parts()?;
+            let master_raw = values_at(master_cols, master_count as i64, "master column")?;
+            let master = typed(master_raw, allocator)?;
+            let max_width = size(max_width as i64, "max width")?;
+            RangeJoin::new(
+                &spec.value,
+                asof,
+                &master,
+                max_width,
+                is_ordered != 0,
+                has_prefix != 0,
+                is_store_right != 0,
+                allocator,
+            )
+        })
     };
     call(CONTEXT, run)
 }
 
-/// Begins a left batch in morsel-slice mode, returning a [`MorselBatchAction`] code.
+/// Configures `join` for a new execution over a right [`Table`].
 #[no_mangle]
-pub extern "C" fn qdb_time_asof_begin_morsel_batch(
-    driver: *mut Held<TableAsofDriver>,
+pub extern "C" fn qdb_time_reset_range_join_table(
+    join: *mut Held<RangeJoin>,
+    table: *const Held<Table>,
+    is_ordered: i32,
+    has_prefix: i32,
+    prefix_end: i64,
+    round_width: i32,
+) -> i64 {
+    // SAFETY: called single-threaded before Phase 0; `table` outlives this execution.
+    let run = || unsafe {
+        let join = &mut live_mut(join, "range join")?.value;
+        let table = &live(table, "table")?.value;
+        let width = size(round_width as i64, "round width")?;
+        join.reset_table(table, is_ordered != 0, has_prefix != 0, prefix_end, width)
+    };
+    call(CONTEXT, run)
+}
+
+/// Configures `join` for a new execution over a finalized right [`SpliceStore`].
+#[no_mangle]
+pub extern "C" fn qdb_time_reset_range_join_store(
+    join: *mut Held<RangeJoin>,
+    store: *const Held<SpliceStore>,
+    is_ordered: i32,
+    has_prefix: i32,
+    prefix_end: i64,
+    round_width: i32,
+) -> i64 {
+    // SAFETY: called single-threaded before Phase 0; `store` and its dictionaries outlive execution.
+    let run = || unsafe {
+        let join = &mut live_mut(join, "range join")?.value;
+        let store = &live(store, "splice store")?.value;
+        let width = size(round_width as i64, "round width")?;
+        join.reset_store(store, is_ordered != 0, has_prefix != 0, prefix_end, width)
+    };
+    call(CONTEXT, run)
+}
+
+/// Folds finished slots into multi-round carry state and prepares the next round.
+#[no_mangle]
+pub extern "C" fn qdb_time_advance_range_round(
+    join: *mut Held<RangeJoin>,
+    next_round_width: i32,
+) -> i64 {
+    // SAFETY: called single-threaded between rounds.
+    let run = || unsafe {
+        let join = &mut live_mut(join, "range join")?.value;
+        let width = size(next_round_width as i64, "next round width")?;
+        join.advance_round(width)
+    };
+    call(CONTEXT, run)
+}
+
+/// Creates a per-driver state for a time-range ASOF/LT join.
+#[no_mangle]
+pub extern "C" fn qdb_time_create_range_driver(
+    join: *const Held<RangeJoin>,
+    allocator: *const QdbAllocator,
+) -> i64 {
+    // SAFETY: `join` and `allocator` are live.
+    let run = || unsafe {
+        make(join, allocator, |join, allocator| {
+            RangeDriver::new(&join.value, allocator)
+        })
+    };
+    call(CONTEXT, run)
+}
+
+/// Begins Phase 0 for one time-range slot.
+#[no_mangle]
+pub extern "C" fn qdb_time_range_begin_phase0(
+    driver: *mut Held<RangeDriver>,
+    join: *const Held<RangeJoin>,
+    table: *const Held<Table>,
+    store: *const Held<SpliceStore>,
+    slot_idx: i32,
+    right_from_excl: i64,
+    right_to_incl: i64,
+    is_first_no_prefix: i32,
+    is_last_range: i32,
+) -> i64 {
+    // SAFETY: thread owns `driver`; `join`, `table`/`store` stay live.
+    let run = || unsafe {
+        let driver = &mut live_mut(driver, "range driver")?.value;
+        let join = &live(join, "range join")?.value;
+        let table = if table.is_null() {
+            None
+        } else {
+            Some(&live(table, "table")?.value)
+        };
+        let store = if store.is_null() {
+            None
+        } else {
+            Some(&live(store, "splice store")?.value)
+        };
+        let slot = size(slot_idx as i64, "slot")?;
+        driver.begin_phase0(
+            join,
+            table,
+            store,
+            slot,
+            right_from_excl,
+            right_to_incl,
+            is_first_no_prefix != 0,
+            is_last_range != 0,
+        )
+    };
+    call(CONTEXT, run)
+}
+
+/// Begins a left batch inside Phase 0.
+#[no_mangle]
+pub extern "C" fn qdb_time_range_begin_batch(
+    driver: *mut Held<RangeDriver>,
+    join: *const Held<RangeJoin>,
     table: *const Held<Table>,
     columns: *const ColumnDesc,
     column_count: i32,
     rows: i32,
 ) -> i64 {
-    // SAFETY: see `qdb_time_begin_table_asof`.
+    // SAFETY: `columns` stays readable until `qdb_time_range_step_batch` finishes this batch.
     let run = || unsafe {
-        let columns = values_at(columns, column_count as i64, "column")?;
-        let driver = &mut live_mut(driver, "driver")?.value;
-        let action =
-            driver.begin_morsel_batch(&live(table, "table")?.value, columns, batch_rows(rows)?)?;
-        Ok(action as i64)
-    };
-    call(CONTEXT, run)
-}
-
-/// Steps the current batch or flush in morsel-slice mode, returning a [`MorselBatchStep`] code.
-#[no_mangle]
-pub extern "C" fn qdb_time_asof_step_morsel_batch(
-    driver: *mut Held<TableAsofDriver>,
-    table: *const Held<Table>,
-    batch: *mut Held<RowBatch>,
-) -> i64 {
-    // SAFETY: see `qdb_time_next_table_asof`.
-    let run = || unsafe {
-        let driver = &mut live_mut(driver, "driver")?.value;
-        let step = driver.step_morsel_batch(&live(table, "table")?.value, output_at(batch)?)?;
-        let wake = if driver.take_morsel_wake() {
-            crate::kernel::time::table::morsel_slice::MORSEL_WAKE_FLAG
+        let driver = &mut live_mut(driver, "range driver")?.value;
+        let join = &live(join, "range join")?.value;
+        let table = if table.is_null() {
+            None
         } else {
-            0
+            Some(&live(table, "table")?.value)
         };
-        Ok((step as i64) | wake)
+        let columns = values_at(columns, column_count as i64, "column")?;
+        driver.begin_batch(join, table, columns, batch_rows(rows)?)
     };
     call(CONTEXT, run)
 }
 
-/// Drives `endMorsel` (or `drainBeforeError` when `is_drain != 0`) in morsel-slice mode.
+/// Steps the current Phase 0 left batch.
 #[no_mangle]
-pub extern "C" fn qdb_time_asof_step_end_morsel(
-    driver: *mut Held<TableAsofDriver>,
+pub extern "C" fn qdb_time_range_step_batch(
+    driver: *mut Held<RangeDriver>,
+    join: *const Held<RangeJoin>,
     table: *const Held<Table>,
+    store: *const Held<SpliceStore>,
     batch: *mut Held<RowBatch>,
-    is_drain: i32,
 ) -> i64 {
-    // SAFETY: see `qdb_time_next_table_asof`.
+    // SAFETY: open frame (if any), `columns`, `table`/`store`, and `batch` are live.
     let run = || unsafe {
-        let driver = &mut live_mut(driver, "driver")?.value;
-        let step = driver.step_end_morsel(
-            &live(table, "table")?.value,
-            output_at(batch)?,
-            is_drain != 0,
-        )?;
-        Ok(step.code())
+        let driver = &mut live_mut(driver, "range driver")?.value;
+        let join = &live(join, "range join")?.value;
+        let table = if table.is_null() {
+            None
+        } else {
+            Some(&live(table, "table")?.value)
+        };
+        let store = if store.is_null() {
+            None
+        } else {
+            Some(&live(store, "splice store")?.value)
+        };
+        driver.step_batch(join, table, store, output_at(batch)?)
     };
     call(CONTEXT, run)
 }
 
-/// Leaves the active morsel, returning `1` if the coordinator was aborted and waiters must wake.
+/// Finishes Phase 0 for the driver's slot and publishes it with `Release` ordering.
 #[no_mangle]
-pub extern "C" fn qdb_time_asof_leave_morsel(
-    driver: *mut Held<TableAsofDriver>,
+pub extern "C" fn qdb_time_range_finish_phase0(
+    driver: *mut Held<RangeDriver>,
+    join: *const Held<RangeJoin>,
     table: *const Held<Table>,
+    store: *const Held<SpliceStore>,
 ) -> i64 {
+    // SAFETY: open frame (if any) and `table`/`store` are live.
+    let run = || unsafe {
+        let driver = &mut live_mut(driver, "range driver")?.value;
+        let join = &live(join, "range join")?.value;
+        let table = if table.is_null() {
+            None
+        } else {
+            Some(&live(table, "table")?.value)
+        };
+        let store = if store.is_null() {
+            None
+        } else {
+            Some(&live(store, "splice store")?.value)
+        };
+        driver.finish_phase0(join, table, store)
+    };
+    call(CONTEXT, run)
+}
+
+/// Begins Phase 1 lock-free resolution and emission for `slot_idx`.
+#[no_mangle]
+pub extern "C" fn qdb_time_range_begin_phase1(
+    driver: *mut Held<RangeDriver>,
+    join: *const Held<RangeJoin>,
+    slot_idx: i32,
+) -> i64 {
+    // SAFETY: called after Phase 0 barrier; all slots are published.
+    let run = || unsafe {
+        let driver = &mut live_mut(driver, "range driver")?.value;
+        let join = &live(join, "range join")?.value;
+        let slot = size(slot_idx as i64, "slot")?;
+        driver.begin_phase1(join, slot)
+    };
+    call(CONTEXT, run)
+}
+
+/// Steps Phase 1 resolution, optional prefix scan, and output batch emission.
+#[no_mangle]
+pub extern "C" fn qdb_time_range_step_phase1(
+    driver: *mut Held<RangeDriver>,
+    join: *const Held<RangeJoin>,
+    table: *const Held<Table>,
+    store: *const Held<SpliceStore>,
+    batch: *mut Held<RowBatch>,
+) -> i64 {
+    // SAFETY: all slots are immutable during Phase 1; `table`/`store` and `batch` are live.
+    let run = || unsafe {
+        let driver = &mut live_mut(driver, "range driver")?.value;
+        let join = &live(join, "range join")?.value;
+        let table = if table.is_null() {
+            None
+        } else {
+            Some(&live(table, "table")?.value)
+        };
+        let store = if store.is_null() {
+            None
+        } else {
+            Some(&live(store, "splice store")?.value)
+        };
+        driver.step_phase1(join, table, store, output_at(batch)?)
+    };
+    call(CONTEXT, run)
+}
+
+/// The number of the right frame that the range driver asks to open.
+#[no_mangle]
+pub extern "C" fn qdb_time_range_wanted_frame(driver: *const Held<RangeDriver>) -> i64 {
     read(CONTEXT, || {
-        // SAFETY: the thread owns `driver` and `table` is live.
-        let driver = unsafe { live_mut(driver, "driver") }?;
-        let table = unsafe { live(table, "table") }?;
-        Ok(driver.value.leave_morsel(&table.value))
+        // SAFETY: the thread owns `driver`.
+        let driver = unsafe { live(driver, "range driver") };
+        driver.map(|d| d.value.wanted_frame() as i64)
     })
 }
 
-/// Aborts morsel-slice mode on `table`, returning `1` if transitioned to aborted.
+/// Opens the right frame requested by `STEP_NEED_FRAME`.
 #[no_mangle]
-pub extern "C" fn qdb_time_asof_abort_morsels(table: *const Held<Table>) -> i64 {
+pub extern "C" fn qdb_time_range_open_frame(
+    driver: *mut Held<RangeDriver>,
+    join: *const Held<RangeJoin>,
+    table: *const Held<Table>,
+    frame: *const OpenFrameDesc,
+) -> i64 {
+    // SAFETY: the thread owns `driver`, and the frame stays live while open.
+    let run = || unsafe {
+        let driver = &mut live_mut(driver, "range driver")?.value;
+        let join = &live(join, "range join")?.value;
+        let table = &live(table, "table")?.value;
+        let frame = live(frame, "frame")?.rows()?;
+        driver.open_frame(join, table, frame)
+    };
+    call(CONTEXT, run)
+}
+
+/// Closes any open right frame on `driver`.
+#[no_mangle]
+pub extern "C" fn qdb_time_range_close_frame(driver: *mut Held<RangeDriver>) -> i64 {
     read(CONTEXT, || {
-        // SAFETY: `table` is live.
-        let table = unsafe { live(table, "table") }?;
-        Ok(table.value.morsels().abort())
+        // SAFETY: the thread owns `driver`.
+        let driver = unsafe { live_mut(driver, "range driver") };
+        driver.map(|d| d.value.close_frame())
     })
 }
 
-/// Returns `1` if morsel `ordinal` may proceed (predecessor linked or aborted), else `0`.
+/// Snapshots any live raw frame indices from the open frame into `slot.kept` and closes the frame.
 #[no_mangle]
-pub extern "C" fn qdb_time_asof_is_morsel_ready(table: *const Held<Table>, ordinal: i32) -> i64 {
+pub extern "C" fn qdb_time_range_flush_open_frame(
+    driver: *mut Held<RangeDriver>,
+    join: *const Held<RangeJoin>,
+) -> i64 {
+    // SAFETY: the thread owns `driver` and its Phase 0 slot, and the open frame is readable.
+    let run = || unsafe {
+        let driver = &mut live_mut(driver, "range driver")?.value;
+        let join = &live(join, "range join")?.value;
+        driver.flush_open_frame(join)
+    };
+    call(CONTEXT, run)
+}
+
+/// Total right rows read by `driver` (for `PlanAnalysis.Metric.SEARCHED_ROWS`).
+#[no_mangle]
+pub extern "C" fn qdb_time_range_rows_read(driver: *const Held<RangeDriver>) -> i64 {
     read(CONTEXT, || {
-        let ordinal = size(ordinal as i64, "morsel ordinal")?;
-        // SAFETY: `table` is live.
-        let table = unsafe { live(table, "table") }?;
-        Ok(table.value.morsels().is_ready_or_aborted(ordinal))
+        // SAFETY: the thread owns `driver`.
+        let driver = unsafe { live(driver, "range driver") };
+        driver.map(|d| d.value.rows_read() as i64)
     })
 }
 

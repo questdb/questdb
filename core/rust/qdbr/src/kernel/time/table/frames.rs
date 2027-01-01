@@ -39,7 +39,6 @@ use crate::kernel::expr::types::SqlType;
 use crate::kernel::key_columns::Translator;
 use crate::kernel::lists::{renew_all, Excess, Renew};
 use crate::kernel::symbol_map::{SymbolMap, SymbolMapDesc};
-use crate::kernel::time::table::morsel_slice::MorselCoordinator;
 use std::mem::{align_of, size_of};
 use std::ops::Range;
 use std::slice;
@@ -100,22 +99,12 @@ pub struct Table {
     starts: AcVec<u64>,
     /// The symbol map of each key column, `None` for one that is no SYMBOL.
     symbols: AcVec<Option<Translator<SymbolMap>>>,
-    /// Multi-driver contiguous morsel-slice coordinator for ASOF / LT joins.
-    morsels: MorselCoordinator,
 }
 
 impl Renew for Table {
     fn renew(&mut self, excess: &mut Excess) {
         self.clear();
-        let Self {
-            first_times,
-            last_times,
-            states,
-            starts,
-            symbols,
-            morsels,
-        } = self;
-        morsels.renew(excess);
+        let Self { first_times, last_times, states, starts, symbols } = self;
         renew_all(
             &mut [first_times, last_times, states, starts, symbols],
             excess,
@@ -139,7 +128,6 @@ impl Table {
             states: AcVec::with_capacity_in(frames.len(), allocator.clone())?,
             starts: AcVec::with_capacity_in(frames.len() + 1, allocator.clone())?,
             symbols: AcVec::with_capacity_in(symbols.len(), allocator.clone())?,
-            morsels: MorselCoordinator::new(allocator),
         };
         // SAFETY: forwarded to the caller.
         unsafe { table.reset(frames, symbols) }?;
@@ -153,7 +141,6 @@ impl Table {
         self.states.clear();
         self.starts.clear();
         self.symbols.clear();
-        self.morsels.reset();
     }
 
     /// Repopulates `self` for a new execution's `frames` and `symbols`, reusing vector capacities.
@@ -263,16 +250,6 @@ impl Table {
             }
         }
         Place::Nowhere
-    }
-
-    #[inline(always)]
-    pub(crate) fn allocator(&self) -> &QdbAllocator {
-        self.starts.allocator()
-    }
-
-    #[inline(always)]
-    pub(crate) fn morsels(&self) -> &MorselCoordinator {
-        &self.morsels
     }
 
     /// Tells all drivers that the first and last rows of a frame have times `first` and `last`,

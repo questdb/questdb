@@ -35,11 +35,11 @@ use crate::kernel::row_store::RowBatch;
 use crate::kernel::simd::{dispatch, Simd, SimdTask, Tier};
 use crate::kernel::time::clocks::{Clocks, NULL_TIME};
 use crate::kernel::time::lookup::{first_error, Latest, Lookup, RowTimes};
-use crate::kernel::time::reach::{Reach, RowReach};
+use crate::kernel::time::reach::{Reach, ReachValues, RowReach};
 use crate::kernel::time::right::{Right, RightSpec};
-use std::simd::cmp::SimdPartialEq;
+use std::simd::cmp::{SimdPartialEq, SimdPartialOrd};
 use std::simd::num::SimdInt;
-use std::simd::{i64x8, Select};
+use std::simd::{i64x8, mask64x8, Select};
 
 /// Which right row a left row takes.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -114,11 +114,6 @@ impl Bounds {
         let failure = first_error(failure, failed.as_slice());
         let Self { nearest, before, tolerance, clocks, times, tier } = self;
         let times = times.values()?;
-        let bound_of = #[inline(always)]
-        |fine: Option<i128>| match nearest {
-            Nearest::NotAfter => clocks.through(fine),
-            Nearest::Before => clocks.before(fine),
-        };
         if let Some(length) = before.constant() {
             if length == NULL_TIME {
                 through.clear();
@@ -138,44 +133,32 @@ impl Bounds {
                     fill_same_clock_bounds(*tier, times, after, after_delta)?;
                 }
             } else {
-                let effective = #[inline(always)]
-                |time: i64| {
-                    (time != NULL_TIME).then(|| clocks.scale_left(time as i128 - length as i128))
-                };
-                compute_each(
-                    *tier,
-                    times,
-                    through,
-                    #[inline(always)]
-                    |time| bound_of(effective(time)),
-                )?;
+                fill_scaled_const_bounds(*tier, *clocks, *nearest, length, None, times, through)?;
                 after.clear();
                 if let Some(tolerance) = *tolerance {
-                    compute_each(
+                    fill_scaled_const_bounds(
                         *tier,
+                        *clocks,
+                        Nearest::Before,
+                        length,
+                        Some(tolerance),
                         times,
                         after,
-                        #[inline(always)]
-                        |time| clocks.before(effective(time).map(|fine| fine - tolerance as i128)),
                     )?;
                 }
             }
         } else {
-            let length_of = before.lengths()?;
-            let effective = #[inline(always)]
-            |row: usize, time: i64| {
-                let length = length_of(row);
-                (time != NULL_TIME && length != NULL_TIME)
-                    .then(|| clocks.scale_left(time as i128 - length as i128))
-            };
+            let reach = before.values()?;
             through.resize(times.len(), 0)?;
             dispatch(
                 *tier,
-                ComputeIndexed {
+                DynamicReachBounds {
+                    clocks: *clocks,
+                    nearest: *nearest,
+                    reach,
+                    tolerance: None,
                     times,
                     dst: through,
-                    bound_of: #[inline(always)]
-                    |row, time| bound_of(effective(row, time)),
                 },
             );
             after.clear();
@@ -183,13 +166,13 @@ impl Bounds {
                 after.resize(times.len(), 0)?;
                 dispatch(
                     *tier,
-                    ComputeIndexed {
+                    DynamicReachBounds {
+                        clocks: *clocks,
+                        nearest: Nearest::Before,
+                        reach,
+                        tolerance: Some(tolerance),
                         times,
                         dst: after,
-                        bound_of: #[inline(always)]
-                        |row, time| {
-                            clocks.before(effective(row, time).map(|fine| fine - tolerance as i128))
-                        },
                     },
                 );
             }
@@ -198,38 +181,35 @@ impl Bounds {
     }
 }
 
-struct ComputeEach<'a, F> {
-    times: &'a [i64],
-    dst: &'a mut [i64],
-    bound_of: F,
-}
-
-impl<F: Fn(i64) -> i64> SimdTask for ComputeEach<'_, F> {
-    type Output = ();
-
-    #[inline(always)]
-    fn run<S: Simd>(self, _simd: S) {
-        for (dst, &time) in self.dst.iter_mut().zip(self.times) {
-            *dst = (self.bound_of)(time);
-        }
-    }
-}
-
-/// Writes `bound_of` each of `times` to `bounds`.
-pub(super) fn compute_each(
+/// Computes `bounds` when left and right have different timestamp precisions and constant reach.
+pub(super) fn fill_scaled_const_bounds(
     tier: Tier,
+    clocks: Clocks,
+    nearest: Nearest,
+    length: i64,
+    tolerance: Option<i64>,
     times: &[i64],
     bounds: &mut AcVec<i64>,
-    bound_of: impl Fn(i64) -> i64,
 ) -> KernelResult<()> {
     bounds.resize(times.len(), 0)?;
-    dispatch(tier, ComputeEach { times, dst: bounds, bound_of });
+    dispatch(
+        tier,
+        ScaledConstBounds {
+            clocks,
+            nearest,
+            length,
+            tolerance,
+            times,
+            dst: bounds,
+        },
+    );
     Ok(())
 }
 
 /// Computes `if t == NULL_TIME { NULL_TIME } else { clamp(t - delta, i64::MIN, i64::MAX) }`
-/// when both sides share the same time unit, using memcpy when `delta == 0` and SIMD `i64x8`
-/// saturating arithmetic whenever `delta` fits in `[-i64::MAX, i64::MAX]`.
+/// when both sides share the same time unit: memcpy when `delta == 0`, straight-line wrapping
+/// `i64x8` arithmetic when every element in the batch is proven non-NULL and non-overflowing,
+/// and exact `i64x8` saturating (or `i128` for extreme deltas) fallback otherwise.
 pub(super) fn fill_same_clock_bounds(
     tier: Tier,
     times: &[i64],
@@ -248,22 +228,49 @@ pub(super) fn fill_same_clock_bounds(
     } else if delta < 0 && delta >= -(i64::MAX as i128) {
         dispatch(tier, AddSatBounds { times, add: (-delta) as i64, dst });
     } else {
-        dispatch(
-            tier,
-            ComputeEach {
-                times,
-                dst,
-                bound_of: |time| {
-                    if time == NULL_TIME {
-                        NULL_TIME
-                    } else {
-                        (time as i128 - delta).clamp(NULL_TIME as i128, i64::MAX as i128) as i64
-                    }
-                },
-            },
-        );
+        dispatch(tier, ClampDeltaI128Bounds { times, delta, dst });
     }
     Ok(())
+}
+
+#[inline(always)]
+fn all_ge_i64(times: &[i64], lo: i64) -> bool {
+    let lo_v = i64x8::splat(lo);
+    let mut bad = mask64x8::splat(false);
+    let (chunks, tail) = times.as_chunks::<8>();
+    for c in chunks {
+        bad |= i64x8::from_array(*c).simd_lt(lo_v);
+    }
+    if bad.any() {
+        return false;
+    }
+    for &t in tail {
+        if t < lo {
+            return false;
+        }
+    }
+    true
+}
+
+#[inline(always)]
+fn all_in_range_i64(times: &[i64], lo: i64, hi: i64) -> bool {
+    let lo_v = i64x8::splat(lo);
+    let hi_v = i64x8::splat(hi);
+    let mut bad = mask64x8::splat(false);
+    let (chunks, tail) = times.as_chunks::<8>();
+    for c in chunks {
+        let v = i64x8::from_array(*c);
+        bad |= v.simd_lt(lo_v) | v.simd_gt(hi_v);
+    }
+    if bad.any() {
+        return false;
+    }
+    for &t in tail {
+        if t < lo || t > hi {
+            return false;
+        }
+    }
+    true
 }
 
 struct SubSatBounds<'a> {
@@ -281,6 +288,18 @@ impl SimdTask for SubSatBounds<'_> {
         let delta_v = i64x8::splat(delta);
         let (t_chunks, t_tail) = times.as_chunks::<8>();
         let (d_chunks, d_tail) = dst.as_chunks_mut::<8>();
+        // When every t >= i64::MIN + delta (which also excludes NULL_TIME == i64::MIN),
+        // wrapping subtraction equals exact clamped subtraction without saturating emulation.
+        let safe_lo = NULL_TIME.wrapping_add(delta);
+        if all_ge_i64(times, safe_lo) {
+            for (src, out) in t_chunks.iter().zip(d_chunks) {
+                *out = (i64x8::from_array(*src) - delta_v).to_array();
+            }
+            for (&t, out) in t_tail.iter().zip(d_tail) {
+                *out = t.wrapping_sub(delta);
+            }
+            return;
+        }
         for (src, out) in t_chunks.iter().zip(d_chunks) {
             *out = i64x8::from_array(*src).saturating_sub(delta_v).to_array();
         }
@@ -303,9 +322,20 @@ impl SimdTask for AddSatBounds<'_> {
     fn run<S: Simd>(self, _simd: S) {
         let Self { times, add, dst } = self;
         let add_v = i64x8::splat(add);
-        let null_v = i64x8::splat(NULL_TIME);
         let (t_chunks, t_tail) = times.as_chunks::<8>();
         let (d_chunks, d_tail) = dst.as_chunks_mut::<8>();
+        let safe_lo = NULL_TIME + 1;
+        let safe_hi = i64::MAX - add;
+        if safe_lo <= safe_hi && all_in_range_i64(times, safe_lo, safe_hi) {
+            for (src, out) in t_chunks.iter().zip(d_chunks) {
+                *out = (i64x8::from_array(*src) + add_v).to_array();
+            }
+            for (&t, out) in t_tail.iter().zip(d_tail) {
+                *out = t.wrapping_add(add);
+            }
+            return;
+        }
+        let null_v = i64x8::splat(NULL_TIME);
         for (src, out) in t_chunks.iter().zip(d_chunks) {
             let v = i64x8::from_array(*src);
             let res = v.simd_eq(null_v).select(null_v, v.saturating_add(add_v));
@@ -321,20 +351,93 @@ impl SimdTask for AddSatBounds<'_> {
     }
 }
 
-struct ComputeIndexed<'a, F> {
+struct ClampDeltaI128Bounds<'a> {
     times: &'a [i64],
+    delta: i128,
     dst: &'a mut [i64],
-    bound_of: F,
 }
 
-impl<F: Fn(usize, i64) -> i64> SimdTask for ComputeIndexed<'_, F> {
+impl SimdTask for ClampDeltaI128Bounds<'_> {
     type Output = ();
 
     #[inline(always)]
     fn run<S: Simd>(self, _simd: S) {
-        let Self { times, dst, bound_of } = self;
-        for ((row, &t), out) in times.iter().enumerate().zip(dst) {
-            *out = bound_of(row, t);
+        let Self { times, delta, dst } = self;
+        for (&time, out) in times.iter().zip(dst) {
+            *out = if time == NULL_TIME {
+                NULL_TIME
+            } else {
+                (time as i128 - delta).clamp(NULL_TIME as i128, i64::MAX as i128) as i64
+            };
+        }
+    }
+}
+
+struct ScaledConstBounds<'a> {
+    clocks: Clocks,
+    nearest: Nearest,
+    length: i64,
+    tolerance: Option<i64>,
+    times: &'a [i64],
+    dst: &'a mut [i64],
+}
+
+impl SimdTask for ScaledConstBounds<'_> {
+    type Output = ();
+
+    #[inline(always)]
+    fn run<S: Simd>(self, _simd: S) {
+        let Self { clocks, nearest, length, tolerance, times, dst } = self;
+        let tol = tolerance.map(|t| t as i128);
+        for (&time, out) in times.iter().zip(dst) {
+            let fine = if time == NULL_TIME {
+                None
+            } else {
+                let scaled = clocks.scale_left(time as i128 - length as i128);
+                Some(match tol {
+                    Some(t) => scaled - t,
+                    None => scaled,
+                })
+            };
+            *out = match nearest {
+                Nearest::NotAfter => clocks.through(fine),
+                Nearest::Before => clocks.before(fine),
+            };
+        }
+    }
+}
+
+struct DynamicReachBounds<'a> {
+    clocks: Clocks,
+    nearest: Nearest,
+    reach: ReachValues<'a>,
+    tolerance: Option<i64>,
+    times: &'a [i64],
+    dst: &'a mut [i64],
+}
+
+impl SimdTask for DynamicReachBounds<'_> {
+    type Output = ();
+
+    #[inline(always)]
+    fn run<S: Simd>(self, _simd: S) {
+        let Self { clocks, nearest, reach, tolerance, times, dst } = self;
+        let tol = tolerance.map(|t| t as i128);
+        for ((row, &time), out) in times.iter().enumerate().zip(dst) {
+            let length = reach.get(row);
+            let fine = if time == NULL_TIME || length == NULL_TIME {
+                None
+            } else {
+                let scaled = clocks.scale_left(time as i128 - length as i128);
+                Some(match tol {
+                    Some(t) => scaled - t,
+                    None => scaled,
+                })
+            };
+            *out = match nearest {
+                Nearest::NotAfter => clocks.through(fine),
+                Nearest::Before => clocks.before(fine),
+            };
         }
     }
 }
@@ -469,6 +572,80 @@ mod tests {
                         "tier={} len={len} delta={delta}",
                         tier.isa().name()
                     );
+                }
+            }
+        }
+        drop(bounds);
+        assert_eq!(tas.rss_mem_used(), 0);
+    }
+
+    #[test]
+    fn fill_same_clock_bounds_wrapping_fast_path_and_boundaries() {
+        let tas = TestAllocatorState::new();
+        let alloc = tas.allocator();
+        let oracle = |t: i64, delta: i128| -> i64 {
+            if t == NULL_TIME {
+                NULL_TIME
+            } else {
+                (t as i128 - delta).clamp(NULL_TIME as i128, i64::MAX as i128) as i64
+            }
+        };
+        let deltas: [i128; 8] = [
+            0,
+            1,
+            -1,
+            1_000,
+            -1_000,
+            1_000_000_000,
+            -1_000_000_000,
+            i64::MAX as i128,
+        ];
+        let mut bounds = AcVec::new_in(alloc);
+        for tier in Isa::ALL.iter().filter_map(|&isa| Tier::new(isa).ok()) {
+            // 1. Pure in-range non-NULL batches hitting the wrapping i64x8 fast path.
+            for len in [0usize, 1, 7, 8, 9, 15, 16, 17, 65] {
+                for base in [-5_000_000_000i64, 0, 1_700_000_000_000_000] {
+                    let times: Vec<i64> = (0..len).map(|i| base + i as i64 * 17).collect();
+                    for delta in deltas {
+                        if delta == i64::MAX as i128 && base < 0 {
+                            continue;
+                        }
+                        fill_same_clock_bounds(tier, &times, &mut bounds, delta).unwrap();
+                        let expected: Vec<i64> = times.iter().map(|&t| oracle(t, delta)).collect();
+                        assert_eq!(
+                            &bounds[..],
+                            &expected[..],
+                            "fast path mismatch tier={} base={base} len={len} delta={delta}",
+                            tier.isa().name()
+                        );
+                    }
+                }
+            }
+            // 2. Single boundary / out-of-range element placed in SIMD chunk 0, chunk 1, or scalar tail.
+            for &delta in &[1_000i128, -1_000i128] {
+                let len = 19usize;
+                let base_times: Vec<i64> = (0..len).map(|i| 10_000 + i as i64).collect();
+                let probes = if delta > 0 {
+                    let safe_lo = NULL_TIME.wrapping_add(delta as i64);
+                    vec![safe_lo, safe_lo - 1, NULL_TIME, i64::MAX]
+                } else {
+                    let add = (-delta) as i64;
+                    let safe_hi = i64::MAX - add;
+                    vec![NULL_TIME + 1, NULL_TIME, safe_hi, safe_hi + 1, i64::MAX]
+                };
+                for &pos in &[0usize, 7, 8, 15, 16, 18] {
+                    for &probe in &probes {
+                        let mut times = base_times.clone();
+                        times[pos] = probe;
+                        fill_same_clock_bounds(tier, &times, &mut bounds, delta).unwrap();
+                        let expected: Vec<i64> = times.iter().map(|&t| oracle(t, delta)).collect();
+                        assert_eq!(
+                            &bounds[..],
+                            &expected[..],
+                            "boundary mismatch tier={} delta={delta} pos={pos} probe={probe}",
+                            tier.isa().name()
+                        );
+                    }
                 }
             }
         }

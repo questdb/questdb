@@ -48,7 +48,7 @@ use std::simd::{u32x16, Select};
 use std::slice;
 
 /// Maximum symbol dictionary size eligible for the direct symbol-code fast path.
-const MAX_DIRECT_SYMBOLS: usize = if cfg!(test) { 1 << 10 } else { 1 << 18 };
+pub(super) const MAX_DIRECT_SYMBOLS: usize = if cfg!(test) { 1 << 10 } else { 1 << 18 };
 
 /// Raw `u32` bit pattern of a SQL NULL `SYMBOL` code (`i32::MIN as u32`).
 pub(crate) const NULL_SYMBOL_CODE: u32 = i32::MIN as u32;

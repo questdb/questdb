@@ -786,7 +786,7 @@ final class SpliceInput implements ExecutionMemory.Kept, SegmentInput {
         private final int descSize;
         private final boolean hasCopiedTexts;
         private final RecordMetadata metadata;
-        private final TimeRanges.StoreSide rangeSide;
+        final TimeRanges.StoreSide rangeSide;
         private final @Nullable KeptRecords records;
         private final AsyncQueryErrorState rowFailure = new AsyncQueryErrorState();
         private final @Nullable DriverSegment segment;

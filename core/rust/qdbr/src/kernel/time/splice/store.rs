@@ -209,9 +209,26 @@ impl SpliceStore {
         self.total_rows == 0
     }
 
-    #[cfg(test)]
     pub(crate) fn chunk_count(&self) -> usize {
         self.chunks.len()
+    }
+
+    pub(crate) fn chunk_rows(&self, idx: usize) -> &KeptRows {
+        &self.chunks[idx].rows
+    }
+
+    pub(crate) fn dictionaries(&self) -> &[u64] {
+        &self.dictionaries
+    }
+
+    pub(crate) fn field_of(&self, orig_col: u32) -> Option<usize> {
+        self.stored_columns
+            .iter()
+            .position(|&(col, _)| col == orig_col)
+    }
+
+    pub(crate) fn upper_bound_pub(&self, target: i64) -> (usize, usize) {
+        self.upper_bound(target)
     }
 
     /// Moves a build driver's locally accumulated chunks into the store under a brief lock.

@@ -287,7 +287,56 @@ impl AsofCase {
         }
         let must_fail = self.left.rows.iter().any(|left| self.fails_at(left));
         assert_eq!(returned.is_failed, must_fail, "{what}: failure");
+        let left_cols = self.left.types.len();
+        let canonical_key_outs: Vec<(usize, SqlType)> = self
+            .right
+            .output
+            .iter()
+            .enumerate()
+            .filter_map(|(at, &col)| {
+                let ty = self.right.relation.types[col as usize];
+                let is_key = self.right.keys.iter().any(|k| k.build == col);
+                (is_key && matches!(ty, SqlType::FLOAT | SqlType::DOUBLE))
+                    .then_some((left_cols + at, ty))
+            })
+            .collect();
+        let canonicalize = |rows: &mut [Row]| {
+            for row in rows {
+                for &(at, ty) in &canonical_key_outs {
+                    if let Some(bytes) = &mut row[at] {
+                        match ty {
+                            SqlType::FLOAT => {
+                                let v = f32::from_le_bytes(bytes[..].try_into().unwrap());
+                                let canon = if v.is_nan() {
+                                    f32::NAN
+                                } else if v == 0.0 {
+                                    0.0
+                                } else {
+                                    v
+                                };
+                                *bytes = canon.to_le_bytes().to_vec();
+                            }
+                            SqlType::DOUBLE => {
+                                let v = f64::from_le_bytes(bytes[..].try_into().unwrap());
+                                let canon = if v.is_nan() {
+                                    f64::NAN
+                                } else if v == 0.0 {
+                                    0.0
+                                } else {
+                                    v
+                                };
+                                *bytes = canon.to_le_bytes().to_vec();
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        };
         let (mut actual, mut expected) = (returned.rows, self.expected());
+        if !canonical_key_outs.is_empty() {
+            canonicalize(&mut expected);
+        }
         actual.sort();
         expected.sort();
         if returned.is_failed {

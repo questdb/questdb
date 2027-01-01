@@ -38,12 +38,12 @@ use crate::kernel::lists::{renew_all, room_for, Excess, Renew};
 use crate::kernel::simd::{dispatch, Simd, SimdTask, Tier};
 use crate::kernel::time::clocks::{Clocks, NULL_TIME};
 use crate::kernel::time::lookup::{first_error, RowTimes};
-use crate::kernel::time::reach::{Reach, RowReach};
+use crate::kernel::time::reach::{Reach, ReachValues, RowReach};
 use crate::kernel::time::search::{count_all, count_through, is_ascending};
 use std::ops::Range;
-use std::simd::cmp::SimdPartialEq;
+use std::simd::cmp::{SimdPartialEq, SimdPartialOrd};
 use std::simd::num::SimdInt;
-use std::simd::{i64x8, Select};
+use std::simd::{i64x8, mask64x8, Select};
 
 /// The keys whose last windows a driver remembers, a power of two.
 const PLACES: usize = 1 << 10;
@@ -263,26 +263,20 @@ impl Frames {
             } else {
                 dispatch(
                     self.tier,
-                    BoundFrames {
+                    BoundFramesDynamic {
                         clocks: spec.clocks,
                         times,
-                        lengths: #[inline(always)]
-                        |_| (before, after),
+                        before: ReachValues::Constant(before),
+                        after: ReachValues::Constant(after),
                         bounds,
                     },
                 );
             }
         } else {
-            let (before, after) = (self.before.lengths()?, self.after.lengths()?);
+            let (before, after) = (self.before.values()?, self.after.values()?);
             dispatch(
                 self.tier,
-                BoundFrames {
-                    clocks: spec.clocks,
-                    times,
-                    lengths: #[inline(always)]
-                    |row| (before(row), after(row)),
-                    bounds,
-                },
+                BoundFramesDynamic { clocks: spec.clocks, times, before, after, bounds },
             );
         }
         Ok(())
@@ -426,20 +420,48 @@ impl Frames {
     }
 }
 
-struct BoundFrames<'a, F> {
+struct BoundFramesDynamic<'a> {
     clocks: Clocks,
     times: &'a [i64],
-    lengths: F,
+    before: ReachValues<'a>,
+    after: ReachValues<'a>,
     bounds: (&'a mut [i64], &'a mut [i64], &'a mut [i64]),
 }
 
-impl<F: Fn(usize) -> (i64, i64)> SimdTask for BoundFrames<'_, F> {
+impl SimdTask for BoundFramesDynamic<'_> {
     type Output = ();
 
     #[inline(always)]
     fn run<S: Simd>(self, _simd: S) {
-        bound_each(self.clocks, self.times, self.lengths, self.bounds);
+        bound_each(
+            self.clocks,
+            self.times,
+            self.before,
+            self.after,
+            self.bounds,
+        );
     }
+}
+
+#[inline(always)]
+fn all_in_range_i64(times: &[i64], lo: i64, hi: i64) -> bool {
+    let lo_v = i64x8::splat(lo);
+    let hi_v = i64x8::splat(hi);
+    let mut bad = mask64x8::splat(false);
+    let (chunks, tail) = times.as_chunks::<8>();
+    for c in chunks {
+        let v = i64x8::from_array(*c);
+        bad |= v.simd_lt(lo_v) | v.simd_gt(hi_v);
+    }
+    if bad.any() {
+        return false;
+    }
+    for &t in tail {
+        if t < lo || t > hi {
+            return false;
+        }
+    }
+    true
 }
 
 /// Computes `clamp(t - delta, i64::MIN, i64::MAX)` in `i64x8` for `delta in [-i64::MAX..=i64::MAX + 1]`.
@@ -512,6 +534,46 @@ impl SimdTask for BoundFramesSameClock<'_> {
         let (f_chunks, f_tail) = from[..len].as_chunks_mut::<8>();
         let (to_chunks, to_tail) = to[..len].as_chunks_mut::<8>();
         let (s_chunks, s_tail) = starts[..len].as_chunks_mut::<8>();
+
+        // Straight-line wrapping i64x8 fast path when every timestamp in the batch is non-NULL
+        // and t - (before + 1), t - before, and t + after (keeping t + after > NULL_TIME) cannot
+        // overflow or underflow i64. Covers positive, zero, and negative offsets with 3 ops / 8 rows.
+        if before < i64::MAX {
+            let b128 = before as i128;
+            let a128 = after as i128;
+            let lo128 = (NULL_TIME as i128 + 1)
+                .max(i64::MIN as i128 + b128 + 1)
+                .max(i64::MIN as i128 + b128)
+                .max(NULL_TIME as i128 + 1 - a128);
+            let hi128 = (i64::MAX as i128)
+                .min(i64::MAX as i128 + b128 + 1)
+                .min(i64::MAX as i128 + b128)
+                .min(i64::MAX as i128 - a128);
+            if lo128 <= hi128
+                && lo128 >= i64::MIN as i128
+                && hi128 <= i64::MAX as i128
+                && all_in_range_i64(&times[..len], lo128 as i64, hi128 as i64)
+            {
+                let before_v = i64x8::splat(before);
+                let before_plus_1_v = i64x8::splat(before + 1);
+                let after_v = i64x8::splat(after);
+                for (((tc, fc), toc), sc) in
+                    t_chunks.iter().zip(f_chunks).zip(to_chunks).zip(s_chunks)
+                {
+                    let t = i64x8::from_array(*tc);
+                    *fc = (t - before_plus_1_v).to_array();
+                    *toc = (t + after_v).to_array();
+                    *sc = (t - before_v).to_array();
+                }
+                for (((&t, f), to_slot), s) in t_tail.iter().zip(f_tail).zip(to_tail).zip(s_tail) {
+                    *f = t.wrapping_sub(before + 1);
+                    *to_slot = t.wrapping_add(after);
+                    *s = t.wrapping_sub(before);
+                }
+                return;
+            }
+        }
+
         let null_v = i64x8::splat(NULL_TIME);
 
         if (0..i64::MAX).contains(&before) && after >= 0 {
@@ -627,12 +689,6 @@ impl<K: Iterator<Item = Range<usize>>> SimdTask for PlaceFrames<'_, K> {
             candidates,
             opens,
         } = self;
-        // whether no row of the window has its first time
-        let is_open = #[inline(always)]
-        |key: &Range<usize>, from: usize, start: i64| {
-            let first = key.start + from;
-            first == key.end || times.get(first).is_some_and(|&time| time > start)
-        };
         match prevailing {
             Prevailing::Nowhere => {
                 for (at, key) in keys.take(windows.len()).enumerate() {
@@ -650,7 +706,7 @@ impl<K: Iterator<Item = Range<usize>>> SimdTask for PlaceFrames<'_, K> {
                     let has_first = before != NULL_TIME
                         && from > 0
                         && times.get(key.start + from - 1) != Some(&NULL_TIME)
-                        && is_open(&key, from, start);
+                        && is_window_open(times, &key, from, start);
                     windows[at] = key.start + from - has_first as usize..key.start + to;
                 }
             }
@@ -677,7 +733,7 @@ impl<K: Iterator<Item = Range<usize>>> SimdTask for PlaceFrames<'_, K> {
                         candidates[at] = Candidates { first: cand_first, ties_end: first + ties };
                         true
                     } else {
-                        is_open(&key, from, start)
+                        is_window_open(times, &key, from, start)
                     };
                     if prevailing == Prevailing::InLeft {
                         opens[at] = opens_it && before != NULL_TIME;
@@ -686,6 +742,13 @@ impl<K: Iterator<Item = Range<usize>>> SimdTask for PlaceFrames<'_, K> {
             }
         }
     }
+}
+
+/// Whether no row of the window has its first time.
+#[inline(always)]
+fn is_window_open(times: &[i64], key: &Range<usize>, from: usize, start: i64) -> bool {
+    let first = key.start + from;
+    first == key.end || times.get(first).is_some_and(|&time| time > start)
 }
 
 /// The place that the last searches in the key whose rows begin at the position `first` ended at,
@@ -707,13 +770,15 @@ fn place_of(places: &mut [Place], first: usize) -> &mut Place {
 fn bound_each(
     clocks: Clocks,
     times: &[i64],
-    lengths: impl Fn(usize) -> (i64, i64),
+    before_reach: ReachValues<'_>,
+    after_reach: ReachValues<'_>,
     (from, to, starts): (&mut [i64], &mut [i64], &mut [i64]),
 ) {
     let min_right = clocks.right_min_fine();
     let bounds = from.iter_mut().zip(to).zip(starts);
     for ((row, &time), ((from, to), start)) in times.iter().enumerate().zip(bounds) {
-        let (before, after) = lengths(row);
+        let before = before_reach.get(row);
+        let after = after_reach.get(row);
         if time == NULL_TIME || before == NULL_TIME || after == NULL_TIME {
             // no row is before NULL, so such a window is empty and nothing prevails
             (*from, *to, *start) = (NULL_TIME, NULL_TIME, NULL_TIME);
@@ -794,7 +859,8 @@ mod tests {
                     bound_each(
                         clocks,
                         times,
-                        |_| (before, after),
+                        ReachValues::Constant(before),
+                        ReachValues::Constant(after),
                         (&mut exp_from, &mut exp_to, &mut exp_start),
                     );
 
@@ -840,6 +906,131 @@ mod tests {
                 assert_eq!(&f[3..], &[77; 3]);
                 assert_eq!(&t[3..], &[88; 3]);
                 assert_eq!(&s[3..], &[99; 3]);
+            }
+        }
+    }
+
+    #[test]
+    fn bound_same_clock_const_wrapping_fast_path_and_boundaries() {
+        let clocks = Clocks::new(SqlType::TIMESTAMP_MICRO, SqlType::TIMESTAMP_MICRO).unwrap();
+        let pairs = [
+            (0i64, 0i64),
+            (100, 200),
+            (-50, 200),
+            (200, -50),
+            (-50, 50),
+            (50, -50),
+        ];
+        for &isa in Isa::ALL {
+            let Ok(tier) = Tier::new(isa) else { continue };
+            // 1. Strictly in-range non-NULL batches exercising the wrapping i64x8 fast path.
+            for &(before, after) in &pairs {
+                for len in [0usize, 1, 7, 8, 9, 15, 16, 17, 65] {
+                    for base in [-5_000_000_000i64, 0, 1_700_000_000_000_000] {
+                        let times: Vec<i64> = (0..len).map(|i| base + i as i64 * 13).collect();
+                        let (mut exp_f, mut exp_t, mut exp_s) =
+                            (vec![0; len], vec![0; len], vec![0; len]);
+                        bound_each(
+                            clocks,
+                            &times,
+                            ReachValues::Constant(before),
+                            ReachValues::Constant(after),
+                            (&mut exp_f, &mut exp_t, &mut exp_s),
+                        );
+                        let (mut got_f, mut got_t, mut got_s) =
+                            (vec![0; len], vec![0; len], vec![0; len]);
+                        bound_same_clock_const(
+                            tier,
+                            &times,
+                            before,
+                            after,
+                            (&mut got_f, &mut got_t, &mut got_s),
+                        );
+                        assert_eq!(
+                            got_f,
+                            exp_f,
+                            "fast from isa={} before={before} after={after}",
+                            isa.name()
+                        );
+                        assert_eq!(
+                            got_t,
+                            exp_t,
+                            "fast to isa={} before={before} after={after}",
+                            isa.name()
+                        );
+                        assert_eq!(
+                            got_s,
+                            exp_s,
+                            "fast starts isa={} before={before} after={after}",
+                            isa.name()
+                        );
+                    }
+                }
+            }
+            // 2. Single boundary element in SIMD chunk 0, chunk 1, or scalar tail (including
+            //    negative `after` clamping `to` to `NULL_TIME` -> entire window becomes NULL).
+            let len = 19usize;
+            let base_times: Vec<i64> = (0..len).map(|i| 10_000 + i as i64).collect();
+            for &(before, after) in &[(100i64, 200i64), (200i64, -50i64), (-50i64, 200i64)] {
+                let b128 = before as i128;
+                let a128 = after as i128;
+                let lo = ((NULL_TIME as i128 + 1)
+                    .max(i64::MIN as i128 + b128 + 1)
+                    .max(i64::MIN as i128 + b128)
+                    .max(NULL_TIME as i128 + 1 - a128)) as i64;
+                let hi = ((i64::MAX as i128)
+                    .min(i64::MAX as i128 + b128 + 1)
+                    .min(i64::MAX as i128 + b128)
+                    .min(i64::MAX as i128 - a128)) as i64;
+                let mut probes = vec![NULL_TIME, lo, hi];
+                if lo > NULL_TIME {
+                    probes.push(lo - 1);
+                }
+                if hi < i64::MAX {
+                    probes.push(hi + 1);
+                }
+                for &pos in &[0usize, 7, 8, 15, 16, 18] {
+                    for &probe in &probes {
+                        let mut times = base_times.clone();
+                        times[pos] = probe;
+                        let (mut exp_f, mut exp_t, mut exp_s) =
+                            (vec![0; len], vec![0; len], vec![0; len]);
+                        bound_each(
+                            clocks,
+                            &times,
+                            ReachValues::Constant(before),
+                            ReachValues::Constant(after),
+                            (&mut exp_f, &mut exp_t, &mut exp_s),
+                        );
+                        let (mut got_f, mut got_t, mut got_s) =
+                            (vec![0; len], vec![0; len], vec![0; len]);
+                        bound_same_clock_const(
+                            tier,
+                            &times,
+                            before,
+                            after,
+                            (&mut got_f, &mut got_t, &mut got_s),
+                        );
+                        assert_eq!(
+                            got_f,
+                            exp_f,
+                            "boundary from isa={} pos={pos} probe={probe}",
+                            isa.name()
+                        );
+                        assert_eq!(
+                            got_t,
+                            exp_t,
+                            "boundary to isa={} pos={pos} probe={probe}",
+                            isa.name()
+                        );
+                        assert_eq!(
+                            got_s,
+                            exp_s,
+                            "boundary starts isa={} pos={pos} probe={probe}",
+                            isa.name()
+                        );
+                    }
+                }
             }
         }
     }

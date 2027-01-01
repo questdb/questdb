@@ -37,8 +37,8 @@
 pub mod frames;
 mod held;
 pub(crate) mod keys;
-pub(crate) mod morsel_slice;
 pub(crate) mod pairs;
+pub mod ranges;
 pub mod search;
 pub(crate) mod slices;
 mod track;
@@ -49,7 +49,6 @@ use crate::kernel::error::{KernelError, KernelResult};
 use crate::kernel::expr::errors::CellError;
 use crate::kernel::expr::input::ColumnDesc;
 use crate::kernel::expr::pieces::columns_from;
-use crate::kernel::expr::types::SqlType;
 use crate::kernel::lists::{renew_all, Excess, Renew};
 use crate::kernel::progress::Progress;
 use crate::kernel::row_store::RowBatch;
@@ -57,10 +56,6 @@ use crate::kernel::time::asof::{AsofParts, Bounds};
 use crate::kernel::time::lookup::first_error;
 use crate::kernel::time::table::frames::Table;
 use crate::kernel::time::table::keys::{SearchKeys, READ_ROWS};
-use crate::kernel::time::table::morsel_slice::{
-    MorselBatchAction, MorselBatchStep, MorselDriver, MorselEndKind, MorselEndStep, MorselOpenStep,
-    SliceKeyKind,
-};
 use crate::kernel::time::table::pairs::{PairColumns, PairFilter};
 use crate::kernel::time::table::search::{TableSearch, TableSpec};
 use std::sync::Arc;
@@ -82,9 +77,6 @@ pub struct TableAsofDriver {
     part: usize,
     part_columns: AcVec<ColumnDesc>,
     addresses: AcVec<u64>,
-    has_tolerance: bool,
-    /// Optional contiguous morsel-slice driver for multi-driver keyed ASOF / LT joins.
-    morsel: Option<Box<MorselDriver, QdbAllocator>>,
 }
 
 /// [`TableAsofDriver::begin`] forgets the rest.
@@ -98,7 +90,6 @@ impl Renew for TableAsofDriver {
             columns,
             part_columns,
             addresses,
-            morsel,
             ..
         } = self;
         renew_all(
@@ -110,7 +101,6 @@ impl Renew for TableAsofDriver {
                 columns,
                 part_columns,
                 addresses,
-                morsel,
             ],
             excess,
         );
@@ -151,155 +141,7 @@ impl TableAsofDriver {
             part: 0,
             part_columns: AcVec::new_in(allocator.clone()),
             addresses: AcVec::new_in(allocator.clone()),
-            has_tolerance: parts.tolerance.is_some(),
-            morsel: None,
         })
-    }
-
-    /// Aborts morsel-slice mode on `table` after an open-time OOM, releasing any local morsel
-    /// driver state and returning `true` if sibling waiters must wake.
-    pub fn abort_open_morsel(&mut self, table: &Table) -> bool {
-        let mut needs_wake = self
-            .morsel
-            .as_deref_mut()
-            .is_some_and(|m| m.leave_morsel(table));
-        needs_wake |= table.morsels().abort();
-        self.morsel = None;
-        needs_wake
-    }
-
-    /// Opens morsel `ordinal` in contiguous morsel-slice mode when the join shape qualifies and
-    /// slice mode has not been aborted.
-    pub fn open_morsel(
-        &mut self,
-        table: &Table,
-        ordinal: usize,
-        master_cols: &[(u32, SqlType)],
-    ) -> KernelResult<MorselOpenStep> {
-        if self.pairs.is_some() || table.morsels().is_aborted() {
-            let needs_wake = self
-                .morsel
-                .as_deref_mut()
-                .is_some_and(|m| m.leave_morsel(table));
-            if table.morsels().is_aborted() {
-                self.morsel = None;
-            }
-            return Ok(MorselOpenStep::new(false, needs_wake));
-        }
-        let allocator = self.columns.allocator();
-        if self.spec.has_variable_output()
-            && allocator.query_limit().is_some()
-            && !allocator.has_room(16 << 20)
-        {
-            let needs_wake = self.abort_open_morsel(table);
-            return Ok(MorselOpenStep::new(false, needs_wake));
-        }
-        let Some(kind) = SliceKeyKind::from_spec(&self.spec, table) else {
-            return Ok(MorselOpenStep::new(false, false));
-        };
-        let has_times = self.has_tolerance;
-        let needs_new = self
-            .morsel
-            .as_deref()
-            .is_none_or(|m| !m.matches_config(kind, has_times, master_cols));
-        if needs_new {
-            let alloc = self.columns.allocator().clone();
-            let driver = match MorselDriver::new(kind, has_times, master_cols, &alloc) {
-                Ok(d) => d,
-                Err(err) if err.is_out_of_memory() => {
-                    let _ = crate::allocator::take_last_alloc_error();
-                    let needs_wake = self.abort_open_morsel(table);
-                    return Ok(MorselOpenStep::new(false, needs_wake));
-                }
-                Err(err) => return Err(err),
-            };
-            match Box::try_new_in(driver, alloc) {
-                Ok(boxed) => self.morsel = Some(boxed),
-                Err(_) => {
-                    let _ = crate::allocator::take_last_alloc_error();
-                    let needs_wake = self.abort_open_morsel(table);
-                    return Ok(MorselOpenStep::new(false, needs_wake));
-                }
-            }
-        } else if let Some(m) = self.morsel.as_deref_mut() {
-            m.set_kind(kind);
-        }
-        let Some(m) = self.morsel.as_deref_mut() else {
-            return Ok(MorselOpenStep::new(false, false));
-        };
-        let prior_wake = m.take_pending_wake();
-        let is_active = m.open_morsel(table, ordinal);
-        if !is_active {
-            self.morsel = None;
-        }
-        Ok(MorselOpenStep::new(is_active, prior_wake))
-    }
-
-    /// Begins a left batch in morsel-slice mode.
-    ///
-    /// # Safety
-    /// As for [`TableAsofDriver::begin`].
-    pub unsafe fn begin_morsel_batch(
-        &mut self,
-        table: &Table,
-        columns: &[ColumnDesc],
-        rows: usize,
-    ) -> KernelResult<MorselBatchAction> {
-        let Some(m) = self.morsel.as_deref_mut().filter(|m| m.is_active()) else {
-            return Ok(MorselBatchAction::Fallback);
-        };
-        // SAFETY: forwarded to the caller.
-        unsafe { m.begin_batch(table, &mut self.bounds, &mut self.search, columns, rows) }
-    }
-
-    /// Steps the current batch (or flush-before-fallback) in morsel-slice mode.
-    ///
-    /// # Safety
-    /// As for [`TableAsofDriver::next`].
-    pub unsafe fn step_morsel_batch(
-        &mut self,
-        table: &Table,
-        batch: &mut RowBatch,
-    ) -> KernelResult<MorselBatchStep> {
-        let Some(m) = self.morsel.as_deref_mut().filter(|m| m.is_active()) else {
-            return Err(KernelError::invalid(
-                "step_morsel_batch without active morsel",
-            ));
-        };
-        // SAFETY: forwarded to the caller.
-        unsafe { m.step_batch(table, &mut self.search, batch) }
-    }
-
-    /// Drives `endMorsel` (or `drainBeforeError` when `is_drain` is true) in morsel-slice mode.
-    ///
-    /// # Safety
-    /// As for [`TableAsofDriver::next`].
-    pub unsafe fn step_end_morsel(
-        &mut self,
-        table: &Table,
-        batch: &mut RowBatch,
-        is_drain: bool,
-    ) -> KernelResult<MorselEndStep> {
-        let Some(m) = self.morsel.as_deref_mut().filter(|m| m.is_active()) else {
-            return Ok(MorselEndStep { kind: MorselEndKind::Done, needs_wake: false });
-        };
-        // SAFETY: forwarded to the caller.
-        unsafe { m.step_end_morsel(table, &mut self.search, batch, is_drain) }
-    }
-
-    /// Consumes any pending wake signal recorded during `step_morsel_batch`.
-    pub fn take_morsel_wake(&mut self) -> bool {
-        self.morsel
-            .as_deref_mut()
-            .is_some_and(MorselDriver::take_pending_wake)
-    }
-
-    /// Leaves the active morsel, aborting the table's coordinator if it had not yet linked.
-    /// Returns `true` if waiters must be woken.
-    pub fn leave_morsel(&mut self, table: &Table) -> bool {
-        self.morsel
-            .as_deref_mut()
-            .is_some_and(|m| m.leave_morsel(table))
     }
 
     /// The search, for its frames and its filter.
@@ -325,9 +167,6 @@ impl TableAsofDriver {
         columns: &[ColumnDesc],
         rows: usize,
     ) -> KernelResult<()> {
-        if table.morsels().is_aborted() && self.morsel.as_deref().is_some_and(|m| !m.is_active()) {
-            self.morsel = None;
-        }
         self.columns.clear();
         self.columns.extend_from_slice(columns)?;
         (self.rows, self.failure) = (rows, None);
