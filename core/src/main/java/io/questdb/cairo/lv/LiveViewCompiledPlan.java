@@ -221,6 +221,13 @@ public final class LiveViewCompiledPlan {
             throw SqlException.$(position, "live view select must be a simple scan of a single WAL base table; " +
                     "joins, subqueries, GROUP BY, ORDER BY and LIMIT are not supported yet");
         }
+        if (pageFrameFactory.isIntervalScan()) {
+            // An interval scan holds a designated-timestamp predicate inside its partition
+            // frame cursor rather than in a residual filter Function that incremental refresh
+            // applies to WAL rows, and its cursor factory cannot open bounded timestamp-range
+            // scans for seed, O3 replay, or recovery.
+            throw SqlException.$(position, "live view select cannot filter on the designated timestamp yet");
+        }
         return new LiveViewCompiledPlan(
                 root,
                 outputProjection,

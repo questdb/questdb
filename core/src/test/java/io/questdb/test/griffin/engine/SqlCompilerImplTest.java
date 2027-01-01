@@ -82,6 +82,7 @@ import io.questdb.std.ObjectPool;
 import io.questdb.std.Os;
 import io.questdb.std.Rnd;
 import io.questdb.std.Unsafe;
+import io.questdb.std.datetime.microtime.Micros;
 import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
@@ -5410,50 +5411,54 @@ public class SqlCompilerImplTest extends AbstractCairoTest {
     @Test
     public void testFullJoinPostMetadata() throws Exception {
         assertMemoryLeak(() -> {
-            execute("create table tab ( created timestamp, value long ) timestamp(created) ");
-            execute("insert into tab values (0, 0), (1, 1)");
+            setCurrentMicros(Micros.toMicros(2024, 1, 1, 0, 0));
+            try {
+                execute("create table tab ( created timestamp, value long ) timestamp(created) ");
+                execute("insert into tab values (0, 0), (1, 1)");
 
-            String query = "SELECT count(1) FROM " +
-                    "( SELECT * " +
-                    "  FROM tab " +
-                    "  LIMIT 0) as T1 " +
-                    "FULL OUTER JOIN tab as T2 ON T1.created<T2.created " +
-                    "FULL OUTER JOIN tab as T3 ON T2.created=T3.created " +
-                    "WHERE T2.created IN (NOW(),NOW()) ";
+                String query = "SELECT count(1) FROM " +
+                        "( SELECT * " +
+                        "  FROM tab " +
+                        "  LIMIT 0) as T1 " +
+                        "FULL OUTER JOIN tab as T2 ON T1.created<T2.created " +
+                        "FULL OUTER JOIN tab as T3 ON T2.created=T3.created " +
+                        "WHERE T2.created IN (NOW(),NOW()) ";
 
-            // T2 is NULL-extended by the T2-T3 FULL OUTER JOIN, so the WHERE on T2.created must stay
-            // post-join (pushing it below leaks NULL-T2 rows); no 1970 ts equals now(), so count 0.
-            assertQuery(query)
-                    .noLeakCheck()
-                    .assertsPlan("""
-                            Count
-                                Hash Left Outer Join Light
-                                  condition: T3.created=T2.created
-                                    Nested Loop Right Join
-                                      filter: T1.created<T2.created
-                                        Limit value: 0 skip-rows-max: 0 take-rows-max: 0
+                // T2.created IN (NOW(), NOW()) rejects NULL T2 rows, so the optimiser simplifies the
+                // outer joins and extracts a runtime interval scan on T2; no 1970 ts equals now(), so count 0.
+                assertQuery(query)
+                        .noLeakCheck()
+                        .assertsPlan("""
+                                Count
+                                    Hash Left Outer Join Light
+                                      condition: T3.created=T2.created
+                                        Nested Loop Right Join
+                                          filter: T1.created<T2.created
+                                            Limit value: 0 skip-rows-max: 0 take-rows-max: 0
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: tab
+                                            PageFrame
+                                                Row forward scan
+                                                Interval forward scan on: tab
+                                                  intervals: [("2024-01-01T00:00:00.000000Z","2024-01-01T00:00:00.000000Z")]
+                                        Hash
                                             PageFrame
                                                 Row forward scan
                                                 Frame forward scan on: tab
-                                        Async Filter workers: 1
-                                          filter: created in [now(),now()]
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: tab
-                                    Hash
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: tab
-                            """);
+                                """);
 
-            assertQuery(query)
-                    .noRandomAccess()
-                    .expectSize()
-                    .noLeakCheck()
-                    .returns("""
-                            count
-                            0
-                            """);
+                assertQuery(query)
+                        .noRandomAccess()
+                        .expectSize()
+                        .noLeakCheck()
+                        .returns("""
+                                count
+                                0
+                                """);
+            } finally {
+                setCurrentMicros(-1);
+            }
         });
     }
 
@@ -7393,48 +7398,52 @@ public class SqlCompilerImplTest extends AbstractCairoTest {
     @Test
     public void testLeftJoinPostMetadata() throws Exception {
         assertMemoryLeak(() -> {
-            execute("create table tab ( created timestamp, value long ) timestamp(created) ");
-            execute("insert into tab values (0, 0), (1, 1)");
+            setCurrentMicros(Micros.toMicros(2024, 1, 1, 0, 0));
+            try {
+                execute("create table tab ( created timestamp, value long ) timestamp(created) ");
+                execute("insert into tab values (0, 0), (1, 1)");
 
-            String query = "SELECT count(1) FROM " +
-                    "( SELECT * " +
-                    "  FROM tab " +
-                    "  LIMIT 0) as T1 " +
-                    "LEFT OUTER JOIN tab as T2 ON T1.created<T2.created " +
-                    "LEFT OUTER JOIN tab as T3 ON T2.created=T3.created " +
-                    "WHERE T2.created IN (NOW(),NOW()) ";
+                String query = "SELECT count(1) FROM " +
+                        "( SELECT * " +
+                        "  FROM tab " +
+                        "  LIMIT 0) as T1 " +
+                        "LEFT OUTER JOIN tab as T2 ON T1.created<T2.created " +
+                        "LEFT OUTER JOIN tab as T3 ON T2.created=T3.created " +
+                        "WHERE T2.created IN (NOW(),NOW()) ";
 
-            assertQuery(query)
-                    .noLeakCheck()
-                    .assertsPlan("""
-                            Count
-                                Filter filter: T1.created<T2.created
-                                    Cross Join
-                                        Hash Left Outer Join Light
-                                          condition: T3.created=T2.created
-                                            Async Filter workers: 1
-                                              filter: created in [now(),now()]
+                assertQuery(query)
+                        .noLeakCheck()
+                        .assertsPlan("""
+                                Count
+                                    Filter filter: T1.created<T2.created
+                                        Cross Join
+                                            Hash Left Outer Join Light
+                                              condition: T3.created=T2.created
+                                                PageFrame
+                                                    Row forward scan
+                                                    Interval forward scan on: tab
+                                                      intervals: [("2024-01-01T00:00:00.000000Z","2024-01-01T00:00:00.000000Z")]
+                                                Hash
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: tab
+                                            Limit value: 0 skip-rows-max: 0 take-rows-max: 0
                                                 PageFrame
                                                     Row forward scan
                                                     Frame forward scan on: tab
-                                            Hash
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: tab
-                                        Limit value: 0 skip-rows-max: 0 take-rows-max: 0
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: tab
-                            """);
+                                """);
 
-            assertQuery(query)
-                    .noRandomAccess()
-                    .expectSize()
-                    .noLeakCheck()
-                    .returns("""
-                            count
-                            0
-                            """);
+                assertQuery(query)
+                        .noRandomAccess()
+                        .expectSize()
+                        .noLeakCheck()
+                        .returns("""
+                                count
+                                0
+                                """);
+            } finally {
+                setCurrentMicros(-1);
+            }
         });
     }
 
@@ -8088,50 +8097,55 @@ public class SqlCompilerImplTest extends AbstractCairoTest {
     @Test
     public void testRightJoinPostMetadata() throws Exception {
         assertMemoryLeak(() -> {
-            execute("create table tab ( created timestamp, value long ) timestamp(created) ");
-            execute("insert into tab values (0, 0), (1, 1)");
+            setCurrentMicros(Micros.toMicros(2024, 1, 1, 0, 0));
+            try {
+                execute("create table tab ( created timestamp, value long ) timestamp(created) ");
+                execute("insert into tab values (0, 0), (1, 1)");
 
-            String query = "SELECT count(1) FROM " +
-                    "( SELECT * " +
-                    "  FROM tab " +
-                    "  LIMIT 0) as T1 " +
-                    "RIGHT OUTER JOIN tab as T2 ON T1.created<T2.created " +
-                    "RIGHT OUTER JOIN tab as T3 ON T2.created=T3.created " +
-                    "WHERE T2.created IN (NOW(),NOW()) ";
+                String query = "SELECT count(1) FROM " +
+                        "( SELECT * " +
+                        "  FROM tab " +
+                        "  LIMIT 0) as T1 " +
+                        "RIGHT OUTER JOIN tab as T2 ON T1.created<T2.created " +
+                        "RIGHT OUTER JOIN tab as T3 ON T2.created=T3.created " +
+                        "WHERE T2.created IN (NOW(),NOW()) ";
 
-            // T2 is NULL-extended by the T2-T3 RIGHT OUTER JOIN, so the WHERE on T2.created must stay
-            // post-join (pushing it below leaks NULL-T2 rows); no 1970 ts equals now(), so count 0.
-            assertQuery(query)
-                    .noLeakCheck()
-                    .assertsPlan("""
-                            Count
-                                Hash Join Light
-                                  condition: T3.created=T2.created
-                                    Nested Loop Right Join
-                                      filter: T1.created<T2.created
-                                        Limit value: 0 skip-rows-max: 0 take-rows-max: 0
+                // T2.created IN (NOW(), NOW()) rejects NULL T2 rows, so the optimiser simplifies the
+                // T2-T3 RIGHT OUTER JOIN to an inner join and extracts a runtime interval scan on T2;
+                // no 1970 ts equals now(), so count 0.
+                assertQuery(query)
+                        .noLeakCheck()
+                        .assertsPlan("""
+                                Count
+                                    Hash Join Light
+                                      condition: T3.created=T2.created
+                                        Nested Loop Right Join
+                                          filter: T1.created<T2.created
+                                            Limit value: 0 skip-rows-max: 0 take-rows-max: 0
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: tab
+                                            PageFrame
+                                                Row forward scan
+                                                Interval forward scan on: tab
+                                                  intervals: [("2024-01-01T00:00:00.000000Z","2024-01-01T00:00:00.000000Z")]
+                                        Hash
                                             PageFrame
                                                 Row forward scan
                                                 Frame forward scan on: tab
-                                        Async Filter workers: 1
-                                          filter: created in [now(),now()]
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: tab
-                                    Hash
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: tab
-                            """);
+                                """);
 
-            assertQuery(query)
-                    .noRandomAccess()
-                    .expectSize()
-                    .noLeakCheck()
-                    .returns("""
-                            count
-                            0
-                            """);
+                assertQuery(query)
+                        .noRandomAccess()
+                        .expectSize()
+                        .noLeakCheck()
+                        .returns("""
+                                count
+                                0
+                                """);
+            } finally {
+                setCurrentMicros(-1);
+            }
         });
     }
 
@@ -8158,11 +8172,10 @@ public class SqlCompilerImplTest extends AbstractCairoTest {
                                         PageFrame
                                             Row forward scan
                                             Frame forward scan on: tab
-                                    Async Filter workers: 1
-                                      filter: (null=created or 0<created::long)
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: tab
+                                    PageFrame
+                                        Row forward scan
+                                        Interval forward scan on: tab
+                                          intervals: [("1970-01-01T00:00:00.000001Z","MAX")]
                             """);
 
             assertQuery(query1)

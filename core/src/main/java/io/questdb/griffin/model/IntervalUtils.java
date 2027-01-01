@@ -529,12 +529,29 @@ public final class IntervalUtils {
      * @param concatenatedIntervals 2 lists of intervals concatenated in 1
      */
     public static void intersectInPlace(LongList concatenatedIntervals, int dividerIndex) {
+        intersectInPlace(concatenatedIntervals, 0, dividerIndex);
+    }
+
+    /**
+     * Intersects two sorted, non-overlapping interval lists packed consecutively in
+     * {@code concatenatedIntervals}: list A at {@code [startIndex, dividerIndex)} and
+     * list B at {@code [dividerIndex, size)}. Leaves {@code [0, startIndex)} untouched
+     * and writes the sorted, non-overlapping intersection starting at {@code startIndex}.
+     */
+    public static void intersectInPlace(LongList concatenatedIntervals, int startIndex, int dividerIndex) {
+        assert (startIndex & 1) == 0 && (dividerIndex & 1) == 0;
+        assert startIndex >= 0 && startIndex <= dividerIndex && dividerIndex <= concatenatedIntervals.size();
+        if (dividerIndex == startIndex || dividerIndex == concatenatedIntervals.size()) {
+            concatenatedIntervals.setPos(startIndex);
+            return;
+        }
+        final int startInterval = startIndex / 2;
         final int sizeA = dividerIndex / 2;
         final int sizeB = sizeA + (concatenatedIntervals.size() - dividerIndex) / 2;
-        int aLower = 0;
+        int aLower = startInterval;
 
         int intervalB = sizeA;
-        int writePoint = 0;
+        int writePoint = startInterval;
 
         int aUpperSize = sizeB;
         int aUpper = sizeB;
@@ -570,7 +587,7 @@ public final class IntervalUtils {
                     }
                 } else {
                     // otherwise a lower than b
-                    // a loses
+                    // b loses
                     intervalB++;
                 }
 
@@ -586,7 +603,7 @@ public final class IntervalUtils {
                     aLower++;
                 }
 
-                writePoint = append(concatenatedIntervals, writePoint, Math.max(aLo, bLo), Math.min(aHi, bHi));
+                writePoint = append(concatenatedIntervals, startInterval, writePoint, Math.max(aLo, bLo), Math.min(aHi, bHi));
             }
         }
 
@@ -660,6 +677,31 @@ public final class IntervalUtils {
         }
 
         intervals.setPos(writeIndex);
+    }
+
+    /**
+     * Returns {@code true} iff the sorted, non-overlapping intervals in {@code [startIndex, size)}
+     * cover the entire {@code [Long.MIN_VALUE, Long.MAX_VALUE]} domain without any gaps, including
+     * contiguous adjacent ranges such as {@code [Long.MIN_VALUE, t - 1], [t, Long.MAX_VALUE]}.
+     */
+    public static boolean isFullDomain(LongList intervals, int startIndex) {
+        final int size = intervals.size();
+        if (size - startIndex < 2) {
+            return false;
+        }
+        if (intervals.getQuick(startIndex) != Long.MIN_VALUE || intervals.getQuick(size - 1) != Long.MAX_VALUE) {
+            return false;
+        }
+        for (int i = startIndex + 2; i < size; i += 2) {
+            final long prevHi = intervals.getQuick(i - 1);
+            if (prevHi == Long.MAX_VALUE) {
+                return true;
+            }
+            if (intervals.getQuick(i) > prevHi + 1) {
+                return false;
+            }
+        }
+        return true;
     }
 
     // Checks if the timestamp is in the intervals, both sides inclusive.
@@ -1316,8 +1358,12 @@ public final class IntervalUtils {
     }
 
     public static void subtract(LongList intervals, int divider) {
+        subtract(intervals, 0, divider);
+    }
+
+    public static void subtract(LongList intervals, int startIndex, int divider) {
         IntervalUtils.invert(intervals, divider);
-        IntervalUtils.intersectInPlace(intervals, divider);
+        IntervalUtils.intersectInPlace(intervals, startIndex, divider);
     }
 
 
@@ -1349,19 +1395,31 @@ public final class IntervalUtils {
      * @param intervals 2 lists of intervals concatenated in 1
      */
     public static void unionInPlace(LongList intervals, int dividerIndex) {
+        unionInPlace(intervals, 0, dividerIndex);
+    }
+
+    /**
+     * Unions two sorted, non-overlapping interval lists packed consecutively in {@code intervals}:
+     * list A at {@code [startIndex, dividerIndex)} and list B at {@code [dividerIndex, size)}.
+     * Leaves {@code [0, startIndex)} untouched and writes the merged union starting at
+     * {@code startIndex}.
+     */
+    public static void unionInPlace(LongList intervals, int startIndex, int dividerIndex) {
+        assert (startIndex & 1) == 0 && (dividerIndex & 1) == 0;
+        assert startIndex >= 0 && startIndex <= dividerIndex && dividerIndex <= intervals.size();
         final int sizeB = intervals.size();
         // Fast paths. An empty region leaves the other region as the result verbatim. A B region
         // that begins strictly after A ends cannot coalesce with anything (each region is already
         // sorted and merged internally), so the concatenation is the final result as-is. Both
         // cases return byte-identical output to the merge loop below.
-        if (dividerIndex == 0 || sizeB == dividerIndex
+        if (dividerIndex == startIndex || sizeB == dividerIndex
                 || intervals.getQuick(dividerIndex) > intervals.getQuick(dividerIndex - 1)) {
             return;
         }
-        int aLower = 0;
+        int aLower = startIndex;
 
         int intervalB = dividerIndex;
-        int writePoint = 0;
+        int writePoint = startIndex;
 
         int aUpperSize = sizeB;
         int aUpper = sizeB;
@@ -1406,7 +1464,7 @@ public final class IntervalUtils {
                 intervalB += 2;
             }
 
-            if (writePoint > 0) {
+            if (writePoint > startIndex) {
                 long prevHi = intervals.getQuick(writePoint - 1);
                 if (nextLo <= prevHi) {
                     // Intersection with a previously saved interval
@@ -4862,10 +4920,16 @@ public final class IntervalUtils {
     }
 
     static int append(LongList list, int writePoint, long lo, long hi) {
-        if (writePoint > 0) {
-            long prevHi = list.getQuick(2 * writePoint - 1) + 1;
-            if (prevHi >= lo) {
-                list.setQuick(2 * writePoint - 1, hi);
+        return append(list, 0, writePoint, lo, hi);
+    }
+
+    static int append(LongList list, int startInterval, int writePoint, long lo, long hi) {
+        if (writePoint > startInterval) {
+            long prevHi = list.getQuick(2 * writePoint - 1);
+            if (prevHi == Long.MAX_VALUE || prevHi + 1 >= lo) {
+                if (hi > prevHi) {
+                    list.setQuick(2 * writePoint - 1, hi);
+                }
                 return writePoint;
             }
         }

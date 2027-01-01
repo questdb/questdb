@@ -49,6 +49,7 @@ public final class ScanPlan extends LeafPlan {
     public static final int HINT_FORCE_USE_COVERING = 4;
     public static final int HINT_NO_COVERING = 2;
     public static final int HINT_NO_INDEX = 1;
+    public static final int HINT_NO_INTERVAL_SCAN = 32;
     public static final int HINT_NO_SYMBOL_PATTERN_INDEX = 8;
     public static final int HINT_PRE_TOUCH = 16;
     private static final int NO_ORIGIN = Integer.MIN_VALUE;

@@ -41,16 +41,43 @@ import io.questdb.griffin.plan.logical.LogicalPlans;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.std.Interval;
 import io.questdb.std.Misc;
+import io.questdb.std.ObjList;
 
 /**
  * Builds the runtime bounds of interval extraction with a {@link FunctionInstantiator} and inverts monotonic
  * operands through the functions it builds.
  */
 public final class InstantiatedIntervalBounds implements IntervalBoundSource {
+    private static final int MAX_RETAINED_TRACKED = 64;
     private final FunctionInstantiator instantiator;
+    private final ObjList<CursorExpression> sharedCursors = new ObjList<>();
+    private final ObjList<ScalarTimestampBoundHolder> sharedHolders = new ObjList<>();
+    private final ObjList<ScalarSubQueryTimestampFunction> sharedOwners = new ObjList<>();
+    private final ObjList<ScalarTimestampBoundHolder> sharedPreviousHolders = new ObjList<>();
+    private final ObjList<OutputSchema> sharedScopes = new ObjList<>();
 
     public InstantiatedIntervalBounds(FunctionInstantiator instantiator) {
         this.instantiator = instantiator;
+    }
+
+    @Override
+    public void clearSharedBounds(int mark) {
+        for (int i = sharedOwners.size() - 1; i >= mark; i--) {
+            final ScalarSubQueryTimestampFunction owner = sharedOwners.getQuick(i);
+            owner.setPublishHolder(null);
+            instantiator.unshareScalarBound(
+                    sharedCursors.getQuick(i),
+                    sharedScopes.getQuick(i),
+                    sharedHolders.getQuick(i),
+                    sharedPreviousHolders.getQuick(i)
+            );
+        }
+        truncateShared(mark);
+    }
+
+    @Override
+    public int getSharedBoundMark() {
+        return sharedOwners.size();
     }
 
     @Override
@@ -128,7 +155,75 @@ public final class InstantiatedIntervalBounds implements IntervalBoundSource {
         if (bound instanceof CursorExpression cursor && function instanceof ScalarSubQueryTimestampFunction owner) {
             final ScalarTimestampBoundHolder holder = new ScalarTimestampBoundHolder(owner.getType());
             owner.setPublishHolder(holder);
-            instantiator.shareScalarBound(cursor, input, holder);
+            final ScalarTimestampBoundHolder previous = instantiator.shareScalarBound(cursor, input, holder);
+            sharedCursors.add(cursor);
+            sharedScopes.add(input);
+            sharedOwners.add(owner);
+            sharedHolders.add(holder);
+            sharedPreviousHolders.add(previous);
+        }
+    }
+
+    @Override
+    public void reconcileSharedBounds(int mark, boolean isLiveModel) {
+        for (int i = sharedOwners.size() - 1; i >= mark; i--) {
+            final ScalarSubQueryTimestampFunction owner = sharedOwners.getQuick(i);
+            if (!isLiveModel || !owner.hasCursorFunction()) {
+                owner.setPublishHolder(null);
+                instantiator.unshareScalarBound(
+                        sharedCursors.getQuick(i),
+                        sharedScopes.getQuick(i),
+                        sharedHolders.getQuick(i),
+                        sharedPreviousHolders.getQuick(i)
+                );
+            }
+        }
+        truncateShared(mark);
+    }
+
+    @Override
+    public void rollbackSharedBounds(int mark, boolean isParking) {
+        for (int i = sharedOwners.size() - 1; i >= mark; i--) {
+            final ScalarSubQueryTimestampFunction owner = sharedOwners.getQuick(i);
+            final CursorExpression cursor = sharedCursors.getQuick(i);
+            final OutputSchema scope = sharedScopes.getQuick(i);
+            owner.setPublishHolder(null);
+            instantiator.unshareScalarBound(
+                    cursor,
+                    scope,
+                    sharedHolders.getQuick(i),
+                    sharedPreviousHolders.getQuick(i)
+            );
+            if (isParking && owner.hasCursorFunction()) {
+                final Function compiled = owner.releaseCursorFunction();
+                if (compiled != null) {
+                    instantiator.parkSubquery(cursor, scope, compiled);
+                }
+            }
+        }
+        truncateShared(mark);
+    }
+
+    private void truncateShared(int mark) {
+        final int size = sharedOwners.size();
+        if (mark < size) {
+            sharedCursors.set(mark, size, null);
+            sharedCursors.setPos(mark);
+            sharedScopes.set(mark, size, null);
+            sharedScopes.setPos(mark);
+            sharedOwners.set(mark, size, null);
+            sharedOwners.setPos(mark);
+            sharedHolders.set(mark, size, null);
+            sharedHolders.setPos(mark);
+            sharedPreviousHolders.set(mark, size, null);
+            sharedPreviousHolders.setPos(mark);
+        }
+        if (mark == 0 && sharedOwners.capacity() > MAX_RETAINED_TRACKED) {
+            sharedCursors.restoreInitialCapacity();
+            sharedScopes.restoreInitialCapacity();
+            sharedOwners.restoreInitialCapacity();
+            sharedHolders.restoreInitialCapacity();
+            sharedPreviousHolders.restoreInitialCapacity();
         }
     }
 }

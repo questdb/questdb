@@ -40,6 +40,7 @@ import io.questdb.griffin.ExpiryPolicyParser;
 import io.questdb.griffin.ExpressionParser;
 import io.questdb.griffin.FunctionInstantiator;
 import io.questdb.griffin.FunctionParser;
+import io.questdb.griffin.LiveViewCompileMode;
 import io.questdb.griffin.PostOrderTreeTraversalAlgo;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
@@ -1356,8 +1357,14 @@ public final class SqlBinder implements Mutable {
 
     private int scanHints(QueryModel source, SqlExecutionContext executionContext) {
         // A live view's refresh filters the rows each commit adds as it reads them off page frames, which no index
-        // read yields.
+        // read yields. Suppressing interval extraction on the statement's own refresh scan keeps persisted views whose
+        // WHERE clause an upgraded IntervalExtractor now extracts on a full page-frame scan with a complete residual
+        // filter instead of dropping the filter or failing bounded timestamp-range scans; expression sub-queries run
+        // whole as standalone queries when the refresh evaluates their expressions, so they keep interval extraction.
         int hints = executionContext.isLiveViewCompile() ? ScanPlan.HINT_NO_INDEX : 0;
+        if (executionContext.getLiveViewCompileMode() == LiveViewCompileMode.REFRESH && ctx.isStatementQuery()) {
+            hints |= ScanPlan.HINT_NO_INTERVAL_SCAN;
+        }
         final BindScope scope = ctx.scope();
         if (scope.currentHints == null) {
             return hints;

@@ -38,6 +38,21 @@ import io.questdb.std.Interval;
  */
 public interface IntervalBoundSource {
 
+    /**
+     * Clears shared scalar-bound publications recorded since {@code mark} without detaching their
+     * owning pruning functions, when the enclosing predicate is dropped with no residual reader.
+     */
+    default void clearSharedBounds(int mark) {
+    }
+
+    /**
+     * Returns a mark of the shared scalar bounds published so far, for {@link #clearSharedBounds},
+     * {@link #rollbackSharedBounds}, or {@link #reconcileSharedBounds}.
+     */
+    default int getSharedBoundMark() {
+        return 0;
+    }
+
     Function instantiate(BoundExpression expression, OutputSchema input, SqlExecutionContext executionContext) throws SqlException;
 
     /**
@@ -72,4 +87,18 @@ public interface IntervalBoundSource {
      * Lets later consumers of a sub-query bound over {@code input} read the value its pruning bound publishes.
      */
     void publishScalarBound(BoundExpression bound, OutputSchema input, Function function);
+
+    /**
+     * Reconciles shared scalar bounds published since {@code mark} against the final extraction state,
+     * unpublishing any holder whose owner was discarded or when {@code isLiveModel} is false.
+     */
+    default void reconcileSharedBounds(int mark, boolean isLiveModel) {
+    }
+
+    /**
+     * Rolls back shared scalar bounds published since {@code mark}, unpublishing their holders and,
+     * when {@code isParking} is true, parking any still-live compiled sub-query for the retained residual.
+     */
+    default void rollbackSharedBounds(int mark, boolean isParking) {
+    }
 }

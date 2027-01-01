@@ -38,6 +38,7 @@ import io.questdb.griffin.engine.functions.TemporalTextFunctionFactory;
 import io.questdb.griffin.engine.functions.TimestampOffsetFunctionFactory;
 import io.questdb.griffin.model.CompiledTickExpression;
 import io.questdb.griffin.model.IntervalSearch;
+import io.questdb.griffin.model.IntervalUtils;
 import io.questdb.griffin.model.RuntimeIntervalModelBuilder;
 import io.questdb.griffin.model.RuntimeIntrinsicIntervalModel;
 import io.questdb.griffin.plan.logical.BoundExpression;
@@ -49,6 +50,7 @@ import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.LogicalPlans;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.ScanPlan;
+import io.questdb.std.IntList;
 import io.questdb.std.Interval;
 import io.questdb.std.LongList;
 import io.questdb.std.Misc;
@@ -63,22 +65,38 @@ import org.jetbrains.annotations.Nullable;
 /**
  * Timestamp bounds for a single generated scan occurrence.
  */
-public final class IntervalExtractor implements Mutable {
+public class IntervalExtractor implements Mutable {
+    private static final int BRANCH_EMPTY_EXACT = 1;
+    private static final int BRANCH_EMPTY_INEXACT = 2;
+    private static final int BRANCH_EXACT = 3;
+    private static final int BRANCH_SUPERSET = 4;
+    private static final int BRANCH_TAUTOLOGY_EXACT = 5;
+    private static final int BRANCH_UNCONSTRAINED = 0;
+    private static final int MAX_OR_TREE_DEPTH = 64;
     // Each timestamp of a union decodes a page of every column of a Parquet partition, however many of them share the
     // page, so a longer union costs more than a filter over the rows the other conjuncts leave.
     private static final int MAX_PARQUET_UNION_SIZE = 50;
+    private static final int MAX_RETAINED_BUILDERS = 64;
+    private static final int MAX_RETAINED_SCRATCH_CAPACITY = 1024;
     private static final int MAX_SPECULATIVE_SCALAR_BOUND_DEPTH = 4;
+    private final ObjList<RuntimeIntervalModelBuilder> builderPool = new ObjList<>();
     private final CairoConfiguration configuration;
     private final ObjList<BoundExpression> conjuncts = new ObjList<>();
+    private final ObjList<BoundExpression> flattenStack = new ObjList<>();
     private final ColumnExpression identityColumn = new ColumnExpression();
+    private final LongList inIntervals = new LongList();
     private final Interval interval;
-    private final RuntimeIntervalModelBuilder intervals = new RuntimeIntervalModelBuilder();
     private final boolean isNestedOffset;
-    private final LongList points = new LongList();
+    private final ObjList<BoundExpression> orTreeNodes = new ObjList<>();
+    private final RuntimeIntervalModelBuilder rootIntervals;
+    private final LongList tempInvertedIntervals = new LongList();
+    private final IntList traverseArgIndices = new IntList();
     private IntervalAnalysis analysis;
     private IntervalBoundSource bounds;
     private boolean hasParquetPartitions;
+    private RuntimeIntervalModelBuilder intervals;
     private boolean isBoundSpeculationAllowed;
+    private boolean isInOrSubtree;
     private boolean isIntrinsicFalse;
     private IntervalExtractor offsetIntervals;
     private int timestampType;
@@ -87,11 +105,29 @@ public final class IntervalExtractor implements Mutable {
         this(configuration, new Interval(), false);
     }
 
-    private IntervalExtractor(CairoConfiguration configuration, Interval interval,
-                              boolean isNestedOffset) {
+    /**
+     * Allows subclasses in tests to supply a custom root {@link RuntimeIntervalModelBuilder}
+     * without reflection.
+     */
+    protected IntervalExtractor(CairoConfiguration configuration, RuntimeIntervalModelBuilder rootIntervals) {
+        this(configuration, new Interval(), false, rootIntervals);
+    }
+
+    private IntervalExtractor(CairoConfiguration configuration, Interval interval, boolean isNestedOffset) {
+        this(configuration, interval, isNestedOffset, new RuntimeIntervalModelBuilder());
+    }
+
+    private IntervalExtractor(
+            CairoConfiguration configuration,
+            Interval interval,
+            boolean isNestedOffset,
+            RuntimeIntervalModelBuilder rootIntervals
+    ) {
         this.configuration = configuration;
         this.interval = interval;
         this.isNestedOffset = isNestedOffset;
+        this.rootIntervals = rootIntervals;
+        this.intervals = rootIntervals;
     }
 
     public RuntimeIntrinsicIntervalModel build(int partitionBy) {
@@ -104,14 +140,33 @@ public final class IntervalExtractor implements Mutable {
     public void clear() {
         hasParquetPartitions = false;
         isIntrinsicFalse = false;
+        isInOrSubtree = false;
         bounds = null;
         isBoundSpeculationAllowed = false;
         timestampType = 0;
+        intervals = rootIntervals;
         conjuncts.clearAndTrim(Trimmable.MAX_RETAINED_CAPACITY);
         identityColumn.clear();
-        points.clearAndTrim(Trimmable.MAX_RETAINED_CAPACITY);
+        inIntervals.clearAndTrim(MAX_RETAINED_SCRATCH_CAPACITY);
+        tempInvertedIntervals.clearAndTrim(MAX_RETAINED_SCRATCH_CAPACITY);
+        flattenStack.clear();
+        if (flattenStack.capacity() > MAX_RETAINED_SCRATCH_CAPACITY) {
+            flattenStack.restoreInitialCapacity();
+        }
+        orTreeNodes.clear();
+        if (orTreeNodes.capacity() > MAX_RETAINED_SCRATCH_CAPACITY) {
+            orTreeNodes.restoreInitialCapacity();
+        }
+        traverseArgIndices.clear();
+        if (traverseArgIndices.capacity() > MAX_RETAINED_SCRATCH_CAPACITY) {
+            traverseArgIndices.restoreInitialCapacity();
+        }
         Throwable failure = Misc.clearBestEffort(null, offsetIntervals);
-        failure = Misc.clearBestEffort(failure, intervals);
+        for (int i = 0, n = builderPool.size(); i < n; i++) {
+            failure = Misc.clearBestEffort(failure, builderPool.getQuick(i));
+        }
+        assert builderPool.size() <= MAX_RETAINED_BUILDERS;
+        failure = Misc.clearBestEffort(failure, rootIntervals);
         failure = Misc.clearBestEffort(failure, analysis);
         CairoException.rethrowCleanupFailure(failure);
     }
@@ -119,7 +174,7 @@ public final class IntervalExtractor implements Mutable {
     /**
      * Returns only the conjuncts the intervals do not implement.
      *
-     * @param hasParquetPartitions whether the table has Parquet partitions, see {@link #extractUnion}
+     * @param hasParquetPartitions whether the table has Parquet partitions, see {@link #isOversizedParquetUnion}
      * @param depth                the generation depth of the scan's query level, which caps sub-query bound speculation
      */
     public BoundExpression extract(BoundExpression predicate, int timestampColumnId, OutputSchema input, boolean hasParquetPartitions,
@@ -182,6 +237,14 @@ public final class IntervalExtractor implements Mutable {
         isIntrinsicFalse |= intervals.isEmptySet();
     }
 
+    /**
+     * Creates a scratch {@link RuntimeIntervalModelBuilder} for the builder pool. Overridable so
+     * tests can count interval builder operations without reflection.
+     */
+    protected RuntimeIntervalModelBuilder newIntervalModelBuilder() {
+        return new RuntimeIntervalModelBuilder();
+    }
+
     private static long constantBoundValue(ConstantExpression constant, TimestampDriver driver) {
         final int type = constant.getDataType();
         if (ColumnType.isTimestamp(type)) {
@@ -193,35 +256,22 @@ public final class IntervalExtractor implements Mutable {
         return pointValue(constant);
     }
 
-    private static FunctionExpression findProjectedOffset(BoundExpression expression) {
-        if (!(expression instanceof FunctionExpression call)) {
-            return null;
+    private static boolean isSameStaticUpperBound(IntervalAnalysis analysis, RuntimeIntervalModelBuilder intervals) {
+        final LongList expected = analysis.getStaticUpperBoundIntervals();
+        final LongList actual = intervals.getStaticUpperBoundIntervals();
+        if (expected == null || actual == null) {
+            return expected == actual;
         }
-        if (call.isProjectedOffset()) {
-            return call;
-        }
-        for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
-            final FunctionExpression offset = findProjectedOffset(call.argumentAt(i));
-            if (offset != null) {
-                return offset;
-            }
-        }
-        return null;
-    }
-
-    private static boolean hasMixedProjectedOffsets(BoundExpression expression, FunctionExpression offset) {
-        if (!(expression instanceof FunctionExpression call)) {
+        final int limit = analysis.getStaticUpperBoundLimit();
+        if (limit != intervals.getStaticUpperBoundLimit()) {
             return false;
         }
-        if (call.isProjectedOffset()) {
-            return !isSameOffset(call, offset);
-        }
-        for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
-            if (hasMixedProjectedOffsets(call.argumentAt(i), offset)) {
-                return true;
+        for (int i = 0; i < limit; i++) {
+            if (expected.getQuick(i) != actual.getQuick(i)) {
+                return false;
             }
         }
-        return false;
+        return true;
     }
 
     /**
@@ -274,14 +324,24 @@ public final class IntervalExtractor implements Mutable {
                 && (bound.getFunctionFlags() & BoundExpression.RUNTIME_CONSTANT) != 0;
     }
 
-    private static boolean isSameOffset(BoundExpression left, BoundExpression right) {
-        if (left instanceof ColumnExpression l && right instanceof ColumnExpression r) {
-            return l.getColumnId() == r.getColumnId();
+    private static boolean isSameOffset(FunctionExpression leftOffset, FunctionExpression rightOffset) {
+        BoundExpression left = leftOffset;
+        BoundExpression right = rightOffset;
+        while (left instanceof FunctionExpression l && right instanceof FunctionExpression r) {
+            if (!l.isProjectedOffset()) {
+                return false;
+            }
+            // hasMixedProjectedOffsets() validates the reference offset against itself first, so every
+            // inner call along rightOffset already passed the isProjectedOffset() check above.
+            assert r.isProjectedOffset() : "non-projected call inside validated reference offset chain";
+            if (offsetUnit(l) != offsetUnit(r) || offsetStride(l) != offsetStride(r)) {
+                return false;
+            }
+            left = offsetTimestamp(l);
+            right = offsetTimestamp(r);
         }
-        return left instanceof FunctionExpression l && right instanceof FunctionExpression r
-                && l.isProjectedOffset() && r.isProjectedOffset()
-                && offsetUnit(l) == offsetUnit(r) && offsetStride(l) == offsetStride(r)
-                && isSameOffset(offsetTimestamp(l), offsetTimestamp(r));
+        return left instanceof ColumnExpression l && right instanceof ColumnExpression r
+                && l.getColumnId() == r.getColumnId();
     }
 
     private static TimestampOffsetFunctionFactory offsetLayout(FunctionExpression offset) {
@@ -332,40 +392,12 @@ public final class IntervalExtractor implements Mutable {
         return !cursor.isBoolean() && output.getColumnCount() == 1 && ColumnType.isTimestamp(output.getColumnType(0));
     }
 
-    /**
-     * Whether the conjunct is an OR or an IN of several elements, which alone add a union to the model. One over a
-     * projected timestamp offset narrows the model instead, see {@link #intersectOffset}.
-     */
-    private static boolean isUnionShaped(BoundExpression conjunct) {
-        return conjunct instanceof FunctionExpression call && (call.isOr() || call.isMembershipTest() && call.getArgumentCount() > 2)
-                && findProjectedOffset(call) == null;
-    }
-
     private static long pointValue(ConstantExpression constant) {
         return switch (ColumnType.tagOf(constant.getDataType())) {
             case ColumnType.NULL -> Numbers.LONG_NULL;
             case ColumnType.INT, ColumnType.SHORT, ColumnType.BYTE -> Numbers.intToLong((int) constant.getLongValue());
             default -> constant.getLongValue();
         };
-    }
-
-    /**
-     * The number of timestamps and intervals the union tests.
-     */
-    private static int unionSize(BoundExpression union) {
-        if (union instanceof FunctionExpression call) {
-            if (call.isMembershipTest()) {
-                return call.getArgumentCount() - 1;
-            }
-            if (call.isOr()) {
-                int size = 0;
-                for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
-                    size += unionSize(call.argumentAt(i));
-                }
-                return size;
-            }
-        }
-        return 1;
     }
 
     // A literal bound must parse as a date; any other bound must have a type that reads as a timestamp, however the
@@ -386,9 +418,34 @@ public final class IntervalExtractor implements Mutable {
         }
     }
 
+    private RuntimeIntervalModelBuilder borrowBuilder() {
+        final RuntimeIntervalModelBuilder builder = builderPool.size() > 0
+                ? builderPool.popLast()
+                : newIntervalModelBuilder();
+        builder.of(timestampType, PartitionBy.NONE, configuration);
+        return builder;
+    }
+
     private Function boundFunction(BoundExpression bound, OutputSchema input, SqlExecutionContext executionContext) throws SqlException {
         return bound instanceof CursorExpression cursor ? bounds.instantiateTimestampCursor(cursor, input, executionContext)
                 : runtimeBound(bound, input, executionContext);
+    }
+
+    private void collectStaticInIntervals(FunctionExpression predicate, boolean isNullIncluded) {
+        for (int i = 1, count = predicate.getArgumentCount(); i < count; i++) {
+            final BoundExpression element = predicate.argumentAt(i);
+            if (element instanceof ConstantExpression constant) {
+                final LongList elementIntervals = elementIntervals(constant);
+                if (elementIntervals != null) {
+                    inIntervals.add(elementIntervals);
+                } else if (isExactTimestampElement(constant)) {
+                    final long value = timestampValue(constant);
+                    if (isNullIncluded || value != Numbers.LONG_NULL) {
+                        inIntervals.add(value, value);
+                    }
+                }
+            }
+        }
     }
 
     private BoundExpression extract(BoundExpression predicate, int timestampColumnId, int timestampType, boolean hasParquetPartitions,
@@ -398,45 +455,344 @@ public final class IntervalExtractor implements Mutable {
         this.hasParquetPartitions = hasParquetPartitions;
         this.isBoundSpeculationAllowed = isBoundSpeculationAllowed;
         this.bounds = bounds;
-        if (!(predicate instanceof FunctionExpression call) || !call.isAnd()) {
-            return intersect(predicate, timestampColumnId, input, rewriter, executionContext);
-        }
-        LogicalPlans.collectConjuncts(call, conjuncts);
-        // Only the first intervals of the model can be a union: a union does not narrow intervals it finds there, while
-        // every other conjunct narrows those of the union.
-        final int unionIndex = extractUnion(timestampColumnId, input, rewriter, executionContext);
-        boolean isChanged = unionIndex > -1;
-        for (int i = conjuncts.size() - 1; i > -1; i--) {
-            if (i == unionIndex) {
-                continue;
+        final int sharedMark = bounds.getSharedBoundMark();
+        boolean isSucceeded = false;
+        try {
+            final BoundExpression residual;
+            if (!(predicate instanceof FunctionExpression call) || !call.isAnd()) {
+                residual = intersect(predicate, timestampColumnId, input, rewriter, executionContext);
+            } else {
+                LogicalPlans.collectConjuncts(call, conjuncts);
+                boolean isChanged = false;
+                for (int i = conjuncts.size() - 1; i > -1; i--) {
+                    final BoundExpression conjunct = conjuncts.getQuick(i);
+                    // On Parquet partitions, pass over a long union once a conjunct after it bounds the timestamp.
+                    if (intervals.hasIntervalFilters() && isOversizedParquetUnion(conjunct)) {
+                        continue;
+                    }
+                    final BoundExpression remaining = intersect(conjunct, timestampColumnId, input, rewriter, executionContext);
+                    conjuncts.setQuick(i, remaining);
+                    isChanged |= remaining != conjunct;
+                }
+                // Rewrite descriptions only. The original preparation still owns its
+                // complete closure; generation independently instantiates the residual.
+                residual = isChanged ? rewriter.replaceConjuncts(call, conjuncts) : call;
             }
-            final BoundExpression conjunct = conjuncts.getQuick(i);
-            final BoundExpression residual = intersect(conjunct, timestampColumnId, input, rewriter, executionContext);
-            conjuncts.setQuick(i, residual);
-            isChanged |= residual != conjunct;
+            if (!isNestedOffset) {
+                final boolean isLiveModel = intervals.hasIntervalFilters() && !intervals.isEmptySet() && !isIntrinsicFalse;
+                bounds.reconcileSharedBounds(sharedMark, isLiveModel);
+            }
+            isSucceeded = true;
+            return residual;
+        } finally {
+            if (!isSucceeded) {
+                bounds.rollbackSharedBounds(sharedMark, false);
+            }
         }
-        // Rewrite descriptions only. The original preparation still owns its
-        // complete closure; generation independently instantiates the residual.
-        return isChanged ? rewriter.replaceConjuncts(call, conjuncts) : call;
     }
 
-    /**
-     * Makes the last of the {@link #conjuncts} that is a union of timestamps the first intervals of the model, drops it
-     * from the list and returns its index, or -1 when the model takes none. It passes over a long union when the table has
-     * Parquet partitions, see {@link #MAX_PARQUET_UNION_SIZE}: the model takes such a union only when no conjunct after
-     * it bounds the timestamp.
-     */
-    private int extractUnion(int timestampColumnId, OutputSchema input, BoundExpressionRewriter rewriter,
-                             SqlExecutionContext executionContext) throws SqlException {
-        for (int i = conjuncts.size() - 1; i > -1; i--) {
-            final BoundExpression conjunct = conjuncts.getQuick(i);
-            if (isUnionShaped(conjunct) && !(hasParquetPartitions && unionSize(conjunct) > MAX_PARQUET_UNION_SIZE)
-                    && intersect(conjunct, timestampColumnId, input, rewriter, executionContext) == null) {
-                conjuncts.setQuick(i, null);
-                return i;
+    private int extractSubtree(
+            BoundExpression node,
+            int timestampColumnId,
+            OutputSchema input,
+            BoundExpressionRewriter rewriter,
+            SqlExecutionContext executionContext,
+            int orDepth
+    ) throws SqlException {
+        if (node == null || orDepth > MAX_OR_TREE_DEPTH) {
+            return BRANCH_UNCONSTRAINED;
+        }
+        if (node instanceof FunctionExpression call && call.getArgumentCount() >= 2) {
+            if (call.isAnd()) {
+                final int sliceStart = orTreeNodes.size();
+                final int sharedMark = bounds.getSharedBoundMark();
+                flattenSameOperatorChain(call, false);
+                final int sliceEnd = orTreeNodes.size();
+                try {
+                    boolean isAllExact = true;
+                    boolean isAnyEmpty = false;
+                    boolean isAnyConstrained = false;
+                    boolean isAnyTautology = false;
+                    for (int i = sliceStart; i < sliceEnd; i++) {
+                        final BoundExpression conjunct = orTreeNodes.getQuick(i);
+                        final int outcome = extractSubtree(conjunct, timestampColumnId, input, rewriter, executionContext, orDepth + 1);
+                        switch (outcome) {
+                            case BRANCH_EXACT -> isAnyConstrained = true;
+                            case BRANCH_SUPERSET -> {
+                                isAnyConstrained = true;
+                                isAllExact = false;
+                            }
+                            case BRANCH_EMPTY_EXACT -> isAnyEmpty = true;
+                            case BRANCH_EMPTY_INEXACT -> {
+                                isAnyEmpty = true;
+                                isAllExact = false;
+                            }
+                            case BRANCH_TAUTOLOGY_EXACT -> isAnyTautology = true;
+                            default -> isAllExact = false;
+                        }
+                        if (intervals.isEmptySet() || isIntrinsicFalse) {
+                            isAnyEmpty = true;
+                        }
+                    }
+                    if (isAnyEmpty || intervals.isEmptySet()) {
+                        bounds.rollbackSharedBounds(sharedMark, true);
+                        intervals.freeAndClear();
+                        intervals.intersectEmpty();
+                        isIntrinsicFalse = true;
+                        return isAllExact ? BRANCH_EMPTY_EXACT : BRANCH_EMPTY_INEXACT;
+                    }
+                    if (!isAnyConstrained || !intervals.hasIntervalFilters()) {
+                        bounds.rollbackSharedBounds(sharedMark, true);
+                        intervals.freeAndClear();
+                        return (isAllExact && isAnyTautology) ? BRANCH_TAUTOLOGY_EXACT : BRANCH_UNCONSTRAINED;
+                    }
+                    return isAllExact ? BRANCH_EXACT : BRANCH_SUPERSET;
+                } catch (Throwable th) {
+                    bounds.rollbackSharedBounds(sharedMark, false);
+                    throw th;
+                } finally {
+                    orTreeNodes.setPos(sliceStart);
+                }
+            }
+
+            if (call.isOr()) {
+                final int sliceStart = orTreeNodes.size();
+                flattenSameOperatorChain(call, true);
+                final int sliceEnd = orTreeNodes.size();
+                // Bail out early if any branch does not reference the designated timestamp at all.
+                for (int i = sliceStart; i < sliceEnd; i++) {
+                    if (!referencesTimestamp(orTreeNodes.getQuick(i), timestampColumnId)) {
+                        orTreeNodes.setPos(sliceStart);
+                        return BRANCH_UNCONSTRAINED;
+                    }
+                }
+                final int sharedMark = bounds.getSharedBoundMark();
+                final RuntimeIntervalModelBuilder prevIntervals = intervals;
+                final boolean prevIntrinsicFalse = isIntrinsicFalse;
+                final RuntimeIntervalModelBuilder orBuilder = borrowBuilder();
+                final RuntimeIntervalModelBuilder branchBuilder = borrowBuilder();
+                boolean isMerged = false;
+                Throwable primaryFailure = null;
+                try {
+                    boolean isAllExact = true;
+                    boolean isAnyNonEmpty = false;
+                    boolean isAnyTautology = false;
+                    for (int i = sliceStart; i < sliceEnd; i++) {
+                        final BoundExpression branch = orTreeNodes.getQuick(i);
+                        branchBuilder.freeAndClear();
+                        intervals = branchBuilder;
+                        isIntrinsicFalse = false;
+                        final int branchSharedMark = bounds.getSharedBoundMark();
+                        final int outcome = extractSubtree(branch, timestampColumnId, input, rewriter, executionContext, orDepth + 1);
+                        switch (outcome) {
+                            case BRANCH_EMPTY_EXACT -> branchBuilder.freeAndClear();
+                            case BRANCH_EMPTY_INEXACT -> {
+                                branchBuilder.freeAndClear();
+                                isAllExact = false;
+                            }
+                            case BRANCH_TAUTOLOGY_EXACT -> {
+                                branchBuilder.freeAndClear();
+                                isAnyTautology = true;
+                            }
+                            case BRANCH_EXACT -> {
+                                isAnyNonEmpty = true;
+                                if (isAnyTautology) {
+                                    bounds.rollbackSharedBounds(branchSharedMark, false);
+                                    branchBuilder.freeAndClear();
+                                } else {
+                                    orBuilder.appendOrBranch(branchBuilder, call.getPosition());
+                                }
+                            }
+                            case BRANCH_SUPERSET -> {
+                                isAnyNonEmpty = true;
+                                isAllExact = false;
+                                if (isAnyTautology) {
+                                    bounds.rollbackSharedBounds(branchSharedMark, true);
+                                    branchBuilder.freeAndClear();
+                                } else {
+                                    orBuilder.appendOrBranch(branchBuilder, call.getPosition());
+                                }
+                            }
+                            default -> {
+                                assert outcome == BRANCH_UNCONSTRAINED;
+                                bounds.rollbackSharedBounds(sharedMark, true);
+                                return BRANCH_UNCONSTRAINED;
+                            }
+                        }
+                    }
+
+                    intervals = prevIntervals;
+
+                    if (isAnyTautology) {
+                        bounds.rollbackSharedBounds(sharedMark, !isAllExact);
+                        return isAllExact ? BRANCH_TAUTOLOGY_EXACT : BRANCH_UNCONSTRAINED;
+                    }
+
+                    if (!isAnyNonEmpty) {
+                        bounds.rollbackSharedBounds(sharedMark, !isAllExact);
+                        intervals.intersectEmpty();
+                        return isAllExact ? BRANCH_EMPTY_EXACT : BRANCH_EMPTY_INEXACT;
+                    }
+
+                    orBuilder.finishOrUnion();
+
+                    if (orBuilder.isFullDomain()) {
+                        bounds.rollbackSharedBounds(sharedMark, !isAllExact);
+                        orBuilder.freeAndClear();
+                        isMerged = true;
+                        return isAllExact ? BRANCH_TAUTOLOGY_EXACT : BRANCH_UNCONSTRAINED;
+                    }
+
+                    intervals.intersectBuilder(orBuilder);
+                    isMerged = true;
+                    if (intervals.isEmptySet()) {
+                        bounds.rollbackSharedBounds(sharedMark, !isAllExact);
+                        return isAllExact ? BRANCH_EMPTY_EXACT : BRANCH_EMPTY_INEXACT;
+                    }
+                    return isAllExact ? BRANCH_EXACT : BRANCH_SUPERSET;
+                } catch (Throwable th) {
+                    primaryFailure = th;
+                    throw th;
+                } finally {
+                    intervals = prevIntervals;
+                    isIntrinsicFalse = prevIntrinsicFalse;
+                    orTreeNodes.setPos(sliceStart);
+                    if (!isMerged) {
+                        bounds.rollbackSharedBounds(sharedMark, primaryFailure == null);
+                    }
+                    Throwable failure = branchBuilder.freeAndClearBestEffort(primaryFailure);
+                    failure = orBuilder.freeAndClearBestEffort(failure);
+                    releaseBuilder(branchBuilder);
+                    releaseBuilder(orBuilder);
+                    if (primaryFailure == null) {
+                        CairoException.rethrowCleanupFailure(failure);
+                    }
+                }
             }
         }
-        return -1;
+
+        // Leaf predicate
+        if (!(node instanceof FunctionExpression call)) {
+            return BRANCH_UNCONSTRAINED;
+        }
+        final boolean hadIntervalsBefore = intervals.hasIntervalFilters();
+        final BoundExpression remaining = intersectLeaf(call, timestampColumnId, input, rewriter, executionContext);
+        if (intervals.isEmptySet() || isIntrinsicFalse) {
+            intervals.intersectEmpty();
+            isIntrinsicFalse = true;
+            return remaining == null ? BRANCH_EMPTY_EXACT : BRANCH_EMPTY_INEXACT;
+        }
+        if (remaining == null) {
+            return intervals.hasIntervalFilters() ? BRANCH_EXACT : BRANCH_TAUTOLOGY_EXACT;
+        }
+        return (!hadIntervalsBefore && intervals.hasIntervalFilters()) ? BRANCH_SUPERSET : BRANCH_UNCONSTRAINED;
+    }
+
+    private @Nullable FunctionExpression findProjectedOffset(FunctionExpression root) {
+        final int stackMark = flattenStack.size();
+        final int indexMark = traverseArgIndices.size();
+        FunctionExpression call = root;
+        int argIndex = 0;
+        try {
+            while (true) {
+                if (argIndex == 0 && call.isProjectedOffset()) {
+                    return call;
+                }
+                final int count = call.getArgumentCount();
+                if (argIndex < count) {
+                    final BoundExpression arg = call.argumentAt(argIndex++);
+                    if (arg instanceof FunctionExpression child) {
+                        if (argIndex < count) {
+                            flattenStack.add(call);
+                            traverseArgIndices.add(argIndex);
+                        }
+                        call = child;
+                        argIndex = 0;
+                    }
+                } else if (flattenStack.size() > stackMark) {
+                    final int top = flattenStack.size() - 1;
+                    call = (FunctionExpression) flattenStack.getQuick(top);
+                    flattenStack.setPos(top);
+                    final int indexTop = traverseArgIndices.size() - 1;
+                    argIndex = traverseArgIndices.getQuick(indexTop);
+                    traverseArgIndices.setPos(indexTop);
+                } else {
+                    return null;
+                }
+            }
+        } finally {
+            flattenStack.setPos(stackMark);
+            traverseArgIndices.setPos(indexMark);
+        }
+    }
+
+    private void flattenSameOperatorChain(BoundExpression root, boolean isOr) {
+        final int stackMark = flattenStack.size();
+        flattenStack.add(root);
+        try {
+            while (flattenStack.size() > stackMark) {
+                final int top = flattenStack.size() - 1;
+                final BoundExpression cur = flattenStack.getQuick(top);
+                flattenStack.setPos(top);
+                if (cur instanceof FunctionExpression call
+                        && call.getArgumentCount() >= 2
+                        && (isOr ? call.isOr() : call.isAnd())) {
+                    // Push right-to-left so operands are processed in left-to-right SQL order.
+                    for (int i = call.getArgumentCount() - 1; i >= 0; i--) {
+                        flattenStack.add(call.argumentAt(i));
+                    }
+                } else {
+                    orTreeNodes.add(cur);
+                }
+            }
+        } finally {
+            flattenStack.setPos(stackMark);
+        }
+    }
+
+    private boolean hasMixedProjectedOffsets(FunctionExpression predicate, FunctionExpression offset, int timestampColumnId) {
+        final int stackMark = flattenStack.size();
+        final int indexMark = traverseArgIndices.size();
+        FunctionExpression call = predicate;
+        int argIndex = 0;
+        try {
+            while (true) {
+                if (argIndex == 0 && call.isProjectedOffset()) {
+                    if (!isSameOffset(call, offset)) {
+                        return true;
+                    }
+                    argIndex = call.getArgumentCount();
+                }
+                final int count = call.getArgumentCount();
+                if (argIndex < count) {
+                    final BoundExpression arg = call.argumentAt(argIndex++);
+                    if (arg instanceof ColumnExpression column) {
+                        if (column.getColumnId() == timestampColumnId) {
+                            return true;
+                        }
+                    } else if (arg instanceof FunctionExpression child) {
+                        if (argIndex < count) {
+                            flattenStack.add(call);
+                            traverseArgIndices.add(argIndex);
+                        }
+                        call = child;
+                        argIndex = 0;
+                    }
+                } else if (flattenStack.size() > stackMark) {
+                    final int top = flattenStack.size() - 1;
+                    call = (FunctionExpression) flattenStack.getQuick(top);
+                    flattenStack.setPos(top);
+                    final int indexTop = traverseArgIndices.size() - 1;
+                    argIndex = traverseArgIndices.getQuick(indexTop);
+                    traverseArgIndices.setPos(indexTop);
+                } else {
+                    return false;
+                }
+            }
+        } finally {
+            flattenStack.setPos(stackMark);
+            traverseArgIndices.setPos(indexMark);
+        }
     }
 
     /**
@@ -447,6 +803,14 @@ public final class IntervalExtractor implements Mutable {
         if (!(conjunct instanceof FunctionExpression call)) {
             return conjunct;
         }
+        if (call.isOr() && call.getArgumentCount() >= 2) {
+            return intersectOr(call, timestampColumnId, input, rewriter, executionContext);
+        }
+        return intersectLeaf(call, timestampColumnId, input, rewriter, executionContext);
+    }
+
+    private BoundExpression intersectLeaf(FunctionExpression call, int timestampColumnId, OutputSchema input,
+                                          BoundExpressionRewriter rewriter, SqlExecutionContext executionContext) throws SqlException {
         final FunctionExpression offset = findProjectedOffset(call);
         if (offset != null) {
             return intersectOffset(call, offset, timestampColumnId, input, rewriter, executionContext);
@@ -468,23 +832,135 @@ public final class IntervalExtractor implements Mutable {
             } else if (negated.getArgumentCount() == 2 && FunctionResolver.isOrderingOperator(negated.getName())) {
                 remaining = intersectComparison(negated, true, timestampColumnId, input, executionContext);
             } else {
-                return conjunct;
+                return call;
             }
-            return remaining == null ? null : conjunct;
+            return remaining == null ? null : call;
         }
         if (call.getArgumentCount() != 2) {
-            return conjunct;
-        }
-        if (call.isOr()) {
-            // A union must not widen bounds already extracted from another conjunct.
-            if (!intervals.hasIntervalFilters() && isTimestampUnion(call, timestampColumnId, timestampType)) {
-                unionTimestampPredicates(call, input, executionContext);
-                isIntrinsicFalse |= intervals.isEmptySet();
-                return null;
-            }
-            return conjunct;
+            return call;
         }
         return intersectComparison(call, false, timestampColumnId, input, executionContext);
+    }
+
+    /**
+     * Whether {@code conjunct} is an OR or multi-element IN over the designated timestamp (not a projected offset)
+     * with more than {@link #MAX_PARQUET_UNION_SIZE} union members on a table with Parquet partitions.
+     */
+    private boolean isOversizedParquetUnion(BoundExpression conjunct) {
+        if (!hasParquetPartitions || !(conjunct instanceof FunctionExpression root)
+                || !(root.isOr() || root.isMembershipTest() && root.getArgumentCount() > 2)
+                || findProjectedOffset(root) != null) {
+            return false;
+        }
+        final int stackMark = flattenStack.size();
+        int size = 0;
+        flattenStack.add(root);
+        try {
+            while (flattenStack.size() > stackMark) {
+                final int top = flattenStack.size() - 1;
+                final BoundExpression cur = flattenStack.getQuick(top);
+                flattenStack.setPos(top);
+                if (cur instanceof FunctionExpression call) {
+                    if (call.isMembershipTest()) {
+                        size += call.getArgumentCount() - 1;
+                    } else if (call.isOr()) {
+                        for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
+                            flattenStack.add(call.argumentAt(i));
+                        }
+                        continue;
+                    } else {
+                        size++;
+                    }
+                } else {
+                    size++;
+                }
+                if (size > MAX_PARQUET_UNION_SIZE) {
+                    return true;
+                }
+            }
+            return false;
+        } finally {
+            flattenStack.setPos(stackMark);
+        }
+    }
+
+    private BoundExpression intersectOr(FunctionExpression call, int timestampColumnId, OutputSchema input,
+                                        BoundExpressionRewriter rewriter, SqlExecutionContext executionContext) throws SqlException {
+        final boolean prevInOrSubtree = isInOrSubtree;
+        final RuntimeIntervalModelBuilder prevIntervals = intervals;
+        final boolean prevIntrinsicFalse = isIntrinsicFalse;
+        final int sharedMark = bounds.getSharedBoundMark();
+        final RuntimeIntervalModelBuilder orBuilder = borrowBuilder();
+        boolean isCommitted = false;
+        Throwable primaryFailure = null;
+        isInOrSubtree = true;
+        intervals = orBuilder;
+        isIntrinsicFalse = false;
+        try {
+            final int outcome = extractSubtree(call, timestampColumnId, input, rewriter, executionContext, 0);
+            intervals = prevIntervals;
+            isIntrinsicFalse = prevIntrinsicFalse;
+            switch (outcome) {
+                case BRANCH_UNCONSTRAINED -> {
+                    return call;
+                }
+                case BRANCH_TAUTOLOGY_EXACT -> {
+                    // Exact full-domain tautology (e.g. ts < t OR ts >= t): drop from residual
+                    // without adding [MIN, MAX] so scans stay on FullPartitionFrameCursor.
+                    bounds.rollbackSharedBounds(sharedMark, false);
+                    orBuilder.freeAndClear();
+                    isCommitted = true;
+                    return null;
+                }
+                case BRANCH_EMPTY_EXACT -> {
+                    bounds.rollbackSharedBounds(sharedMark, false);
+                    orBuilder.freeAndClear();
+                    intersectEmpty();
+                    isCommitted = true;
+                    return null;
+                }
+                case BRANCH_EMPTY_INEXACT -> {
+                    // Empty on the timestamp axis while keeping residual predicates.
+                    bounds.rollbackSharedBounds(sharedMark, true);
+                    orBuilder.freeAndClear();
+                    intervals.intersectEmpty();
+                    isCommitted = true;
+                    return call;
+                }
+                default -> {
+                    final boolean isExact = outcome == BRANCH_EXACT;
+                    if (isExact) {
+                        bounds.clearSharedBounds(sharedMark);
+                    }
+                    intervals.intersectBuilder(orBuilder);
+                    isCommitted = true;
+                    if (intervals.isEmptySet()) {
+                        bounds.rollbackSharedBounds(sharedMark, !isExact);
+                        if (isExact) {
+                            isIntrinsicFalse = true;
+                            return null;
+                        }
+                        return call;
+                    }
+                    return isExact ? null : call;
+                }
+            }
+        } catch (Throwable th) {
+            primaryFailure = th;
+            throw th;
+        } finally {
+            isInOrSubtree = prevInOrSubtree;
+            intervals = prevIntervals;
+            if (!isCommitted) {
+                isIntrinsicFalse = prevIntrinsicFalse;
+                bounds.rollbackSharedBounds(sharedMark, primaryFailure == null);
+            }
+            final Throwable failure = orBuilder.freeAndClearBestEffort(primaryFailure);
+            releaseBuilder(orBuilder);
+            if (primaryFailure == null) {
+                CairoException.rethrowCleanupFailure(failure);
+            }
+        }
     }
 
     private BoundExpression intersectBetween(
@@ -511,12 +987,24 @@ public final class IntervalExtractor implements Mutable {
             return intersectMonotonicRange(predicate, operand, lo, hi, (short) 0, (short) 0,
                     true, false, timestampColumnId, input, executionContext);
         }
+        if (isInOrSubtree && negated && (isNullTimestampConstant(lo) || isNullTimestampConstant(hi))) {
+            // NOT BETWEEN with constant NULL matches every non-NULL timestamp: decline as unconstrained inside OR.
+            return predicate;
+        }
         Throwable failure = null;
         try {
             intervals.setBetweenNegated(negated);
-            setBetweenBoundary(lo, input, executionContext);
-            setBetweenBoundary(hi, input, executionContext);
+            final Function loFunc = setBetweenBoundary(lo, input, executionContext);
+            final Function hiFunc = setBetweenBoundary(hi, input, executionContext);
             isIntrinsicFalse |= intervals.isEmptySet();
+            if (isInOrSubtree && !intervals.isEmptySet()) {
+                if (loFunc != null) {
+                    bounds.publishScalarBound(lo, input, loFunc);
+                }
+                if (hiFunc != null && hiFunc != loFunc) {
+                    bounds.publishScalarBound(hi, input, hiFunc);
+                }
+            }
             return null;
         } catch (Throwable th) {
             failure = th;
@@ -586,15 +1074,34 @@ public final class IntervalExtractor implements Mutable {
                     intersectEmpty();
                     return null;
                 }
+                case "<", ">" -> {
+                    if (!isInOrSubtree) {
+                        return predicate;
+                    }
+                    if (!negated) {
+                        intersectEmpty();
+                    }
+                    return null;
+                }
+                case "<=", ">=" -> {
+                    if (!isInOrSubtree) {
+                        return predicate;
+                    }
+                    if (negated) {
+                        intersectEmpty();
+                    }
+                    return null;
+                }
                 default -> {
                     return predicate;
                 }
             }
         }
-        if (!predicate.isPolicyPredicate() && column.isDirectReference() && column.getDataType() == timestampType
-                && FunctionResolver.isOrderingOperator(operator)) {
+        if (!isInOrSubtree && !predicate.isPolicyPredicate() && column.isDirectReference()
+                && column.getDataType() == timestampType && FunctionResolver.isOrderingOperator(operator)) {
             validateRangeBound(bound);
         }
+        final boolean isNullConstant = bound instanceof ConstantExpression && bound.getDataType() == ColumnType.NULL;
         final boolean isIntegralBound = bound instanceof ConstantExpression && column.isDirectReference()
                 && column.getDataType() == timestampType && isIntegralType(bound.getDataType());
         final boolean isCursorBound = bound instanceof CursorExpression cursor && isTimestampCursor(cursor)
@@ -605,7 +1112,7 @@ public final class IntervalExtractor implements Mutable {
                 ? ColumnType.getTimestampDriver(timestampType).from(constantBound.getLongValue(), ColumnType.getTimestampType(bound.getDataType()))
                 : Numbers.LONG_NULL;
         // Precision conversion can round or overflow; retain those constant bounds in the filter.
-        if (!isIntegralBound && !isRuntimeTimestampBound && convertedBound == Numbers.LONG_NULL
+        if (!isNullConstant && !isIntegralBound && !isRuntimeTimestampBound && convertedBound == Numbers.LONG_NULL
                 && (left.getDataType() != timestampType || right.getDataType() != timestampType)) {
             return column.isDirectReference() ? predicate : intersectMonotonic(predicate, negated, timestampColumnId, input, executionContext);
         }
@@ -633,13 +1140,16 @@ public final class IntervalExtractor implements Mutable {
         if (bound instanceof ConstantExpression constant) {
             final long value = convertedBound != Numbers.LONG_NULL ? convertedBound : pointValue(constant);
             if (value == Numbers.LONG_NULL && !isExclusion) {
-                if (isNestedOffset && !negated) {
+                if ((isNestedOffset || isInOrSubtree) && !negated) {
                     intersectEmpty();
                     return null;
                 }
                 return predicate;
             }
             if (isExclusion) {
+                if (isNullConstant || isInOrSubtree && value == Numbers.LONG_NULL) {
+                    return predicate;
+                }
                 intervals.subtractInterval(value, value);
                 isIntrinsicFalse |= intervals.isEmptySet();
             } else if (isEquality) {
@@ -651,8 +1161,12 @@ public final class IntervalExtractor implements Mutable {
                 intersectBound(value, isLower != negated, isStrict != negated);
             }
         } else if (isCursorBound || (bound.getFunctionFlags() & BoundExpression.RUNTIME_CONSTANT) != 0) {
+            if (isCursorBound && isInOrSubtree && !isBoundSpeculationAllowed) {
+                return predicate;
+            }
             final Function function = isCursorBound ? bounds.instantiateTimestampCursor((CursorExpression) bound, input, executionContext)
                     : runtimeBound(bound, input, executionContext);
+            final boolean isPublishCandidate = isCursorBound && isInOrSubtree && !intervals.isEmptySet();
             if (isExclusion) {
                 intervals.subtractEquals(function, bound.getPosition());
             } else if (isEquality) {
@@ -671,6 +1185,9 @@ public final class IntervalExtractor implements Mutable {
                 } else {
                     intervals.intersect(Long.MIN_VALUE, function, adjustment, bound.getPosition());
                 }
+            }
+            if (isPublishCandidate && !intervals.isEmptySet()) {
+                bounds.publishScalarBound(bound, input, function);
             }
         } else {
             return predicate;
@@ -732,9 +1249,12 @@ public final class IntervalExtractor implements Mutable {
                     }
                     final long value = timestampValue(constant);
                     if (negated) {
+                        if (isInOrSubtree && value == Numbers.LONG_NULL) {
+                            return predicate;
+                        }
                         intervals.subtractInterval(value, value);
                         isIntrinsicFalse |= intervals.isEmptySet();
-                    } else if (value == Numbers.LONG_NULL && ColumnType.isTimestamp(constant.getDataType())) {
+                    } else if (value == Numbers.LONG_NULL && (isInOrSubtree || ColumnType.isTimestamp(constant.getDataType()))) {
                         intersectEmpty();
                     } else {
                         intervals.intersect(value, value);
@@ -762,48 +1282,85 @@ public final class IntervalExtractor implements Mutable {
             }
             return null;
         }
-        if (!negated && intervals.hasIntervalFilters()) {
-            return predicate;
-        }
+        boolean hasRuntime = false;
         for (int i = 1; i < count; i++) {
-            if (!(predicate.argumentAt(i) instanceof ConstantExpression) || isUnusableTimestampBound(predicate.argumentAt(i))) {
+            final BoundExpression element = predicate.argumentAt(i);
+            if (element instanceof ConstantExpression) {
+                if (isUnusableTimestampBound(element)) {
+                    return predicate;
+                }
+            } else if (!negated && isRuntimePoint(element)) {
+                hasRuntime = true;
+            } else {
                 return predicate;
             }
         }
-        points.clear();
-        boolean hasMatchable = false;
-        for (int i = count - 1; i > 0; i--) {
-            final ConstantExpression constant = (ConstantExpression) predicate.argumentAt(i);
-            final LongList elementIntervals = elementIntervals(constant);
-            final boolean isInterval = elementIntervals != null;
-            if (!isInterval && !isExactTimestampElement(constant)) {
-                continue;
+        if (negated) {
+            inIntervals.clear();
+            try {
+                collectStaticInIntervals(predicate, true);
+                assert inIntervals.size() > 0;
+                IntervalUtils.sortAndUnionInPlace(inIntervals, 0);
+                intervals.subtractIntervals(inIntervals);
+            } finally {
+                inIntervals.clearAndTrim(MAX_RETAINED_SCRATCH_CAPACITY);
             }
-            hasMatchable = true;
-            if (negated) {
-                if (isInterval) {
-                    intervals.subtractIntervals(elementIntervals);
+            isIntrinsicFalse |= intervals.isEmptySet();
+            return null;
+        }
+        if (!hasRuntime && intervals.isStatic()) {
+            inIntervals.clear();
+            try {
+                collectStaticInIntervals(predicate, false);
+                if (inIntervals.size() == 0) {
+                    intersectEmpty();
                 } else {
-                    final long value = timestampValue(constant);
-                    intervals.subtractInterval(value, value);
+                    IntervalUtils.sortAndUnionInPlace(inIntervals, 0);
+                    intervals.intersectIntervals(inIntervals);
+                    isIntrinsicFalse |= intervals.isEmptySet();
                 }
-            } else if (isInterval) {
-                intervals.unionPoints(points);
-                points.clear();
-                intervals.unionIntervals(elementIntervals);
-            } else {
-                points.add(timestampValue(constant));
+            } finally {
+                inIntervals.clearAndTrim(MAX_RETAINED_SCRATCH_CAPACITY);
+            }
+            return null;
+        }
+        final RuntimeIntervalModelBuilder inBuilder = borrowBuilder();
+        Throwable primaryFailure = null;
+        try {
+            inIntervals.clear();
+            try {
+                collectStaticInIntervals(predicate, false);
+                if (inIntervals.size() > 0) {
+                    IntervalUtils.sortAndUnionInPlace(inIntervals, 0);
+                    inBuilder.unionIntervals(inIntervals);
+                }
+            } finally {
+                inIntervals.clearAndTrim(MAX_RETAINED_SCRATCH_CAPACITY);
+            }
+            if (hasRuntime) {
+                for (int i = 1; i < count; i++) {
+                    final BoundExpression element = predicate.argumentAt(i);
+                    if (!(element instanceof ConstantExpression)) {
+                        inBuilder.unionRuntimeTimestamp(bounds.instantiate(element, input, executionContext), element.getPosition());
+                    }
+                }
+            }
+            if (!inBuilder.hasIntervalFilters()) {
+                inBuilder.intersectEmpty();
+            }
+            intervals.intersectBuilder(inBuilder);
+            isIntrinsicFalse |= intervals.isEmptySet();
+            return null;
+        } catch (Throwable th) {
+            primaryFailure = th;
+            throw th;
+        } finally {
+            final Throwable closeFailure = inBuilder.freeAndClearBestEffort(primaryFailure);
+            releaseBuilder(inBuilder);
+            if (primaryFailure == null) {
+                CairoException.rethrowCleanupFailure(closeFailure);
             }
         }
-        if (!negated) {
-            if (!hasMatchable) {
-                intersectEmpty();
-            } else {
-                intervals.unionPoints(points);
-            }
-        }
-        isIntrinsicFalse |= intervals.isEmptySet();
-        return null;
     }
 
     private BoundExpression intersectInterval(
@@ -884,8 +1441,10 @@ public final class IntervalExtractor implements Mutable {
     }
 
     /**
-     * A one-element IN list over a monotonic operand: a scalar element bounds an INT or LONG operand as equality does,
-     * and text bounds a TIMESTAMP operand to the intervals it spells.
+     * An IN list over a monotonic operand: a single scalar element bounds an INT or LONG operand as equality does,
+     * and one or more compile-time constant elements (points or static interval text) are inverted through the
+     * monotonic chain, unioned, and intersected into the interval builder. Retains the residual filter whenever any
+     * element's inversion returns {@link MonotonicTimestampFunction#SUPERSET}.
      */
     private BoundExpression intersectMonotonicIn(
             FunctionExpression predicate,
@@ -893,50 +1452,168 @@ public final class IntervalExtractor implements Mutable {
             OutputSchema input,
             SqlExecutionContext executionContext
     ) throws SqlException {
-        if (predicate.getArgumentCount() != 2 || !isMonotonicOperand(predicate.argumentAt(0))) {
+        final int count = predicate.getArgumentCount();
+        final BoundExpression operand = predicate.argumentAt(0);
+        if (count < 2 || !isMonotonicOperand(operand)) {
             return predicate;
         }
-        final BoundExpression element = predicate.argumentAt(1);
-        if (!ColumnType.isTimestamp(predicate.argumentAt(0).getDataType())) {
+        final int outputType = operand.getDataType();
+        final boolean isTimestampOut = ColumnType.isTimestamp(outputType);
+        if (!isTimestampOut && outputType != ColumnType.INT && outputType != ColumnType.LONG) {
+            return predicate;
+        }
+        if (count == 2 && !isTimestampOut) {
+            final BoundExpression element = predicate.argumentAt(1);
             return element instanceof CursorExpression || !isScalarBound(element) ? predicate
-                    : intersectMonotonicRange(predicate, predicate.argumentAt(0), element, element, (short) 0, (short) 0,
+                    : intersectMonotonicRange(predicate, operand, element, element, (short) 0, (short) 0,
                     false, false, timestampColumnId, input, executionContext);
         }
-        if (!(element instanceof ConstantExpression constant)) {
-            return predicate;
+        for (int i = 1; i < count; i++) {
+            final BoundExpression element = predicate.argumentAt(i);
+            if (!(element instanceof ConstantExpression constant)) {
+                return predicate;
+            }
+            final int elemType = constant.getDataType();
+            if (!isTimestampOut) {
+                if (elemType != ColumnType.NULL && !isIntegralType(elemType)) {
+                    return predicate;
+                }
+            } else {
+                final IntervalSearch search = constant.getIntervalSearch();
+                if (search != null) {
+                    if (search.getCompiledExpr() != null) {
+                        return predicate;
+                    }
+                    final LongList searched = search.getIntervals();
+                    // A monotonic function of the designated timestamp is never NULL, which NULL text searches.
+                    if (searched == null || searched.size() == 2 && searched.getQuick(0) == Numbers.LONG_NULL) {
+                        return predicate;
+                    }
+                } else if (elemType != ColumnType.NULL && !ColumnType.isTimestamp(elemType)
+                        && elemType != ColumnType.DATE && !isIntegralType(elemType)) {
+                    return predicate;
+                }
+            }
         }
-        final IntervalSearch search = constant.getIntervalSearch();
-        final LongList searched = search != null ? search.getIntervals() : null;
-        // a monotonic function of the designated timestamp is never NULL, which NULL text searches
-        if (searched == null || searched.size() != 2 || searched.getQuick(0) == Numbers.LONG_NULL) {
-            return predicate;
-        }
-        final Function head = bounds.instantiate(predicate.argumentAt(0), input, executionContext);
+        final Function head = bounds.instantiate(operand, input, executionContext);
         Throwable failure = null;
         try {
-            if (bounds.monotonicColumnId(predicate.argumentAt(0), head) != timestampColumnId) {
+            if (bounds.monotonicColumnId(operand, head) != timestampColumnId) {
                 return predicate;
             }
-            interval.of(searched.getQuick(0), searched.getQuick(1));
-            final int soundness;
-            try {
-                soundness = bounds.invertMonotonic(predicate.argumentAt(0), head, interval);
-            } catch (CairoException e) {
-                return predicate;
+            final TimestampDriver outDriver = ColumnType.getTimestampDriver(isTimestampOut ? outputType : timestampType);
+            tempInvertedIntervals.clear();
+            boolean isAllExact = true;
+            boolean hasInverted = false;
+            for (int i = 1; i < count; i++) {
+                final ConstantExpression constant = (ConstantExpression) predicate.argumentAt(i);
+                final IntervalSearch search = isTimestampOut ? constant.getIntervalSearch() : null;
+                if (search != null) {
+                    final LongList searched = search.getIntervals();
+                    assert searched != null;
+                    for (int j = 0, m = searched.size(); j < m; j += 2) {
+                        interval.of(searched.getQuick(j), searched.getQuick(j + 1));
+                        final int soundness;
+                        try {
+                            soundness = bounds.invertMonotonic(operand, head, interval);
+                        } catch (CairoException e) {
+                            return predicate;
+                        }
+                        if (soundness == MonotonicTimestampFunction.NONE) {
+                            return predicate;
+                        }
+                        hasInverted = true;
+                        if (soundness == MonotonicTimestampFunction.SUPERSET) {
+                            isAllExact = false;
+                        }
+                        if (interval.getLo() <= interval.getHi()) {
+                            tempInvertedIntervals.add(interval.getLo(), interval.getHi());
+                        }
+                    }
+                    continue;
+                }
+                final int elemType = constant.getDataType();
+                if (elemType == ColumnType.NULL) {
+                    continue;
+                }
+                final long value;
+                if (isTimestampOut) {
+                    if (ColumnType.isTimestamp(elemType)) {
+                        final long raw = constant.getLongValue();
+                        if (raw == Numbers.LONG_NULL) {
+                            continue;
+                        }
+                        if (elemType != outputType) {
+                            if (ColumnType.isTimestampNano(outputType)) {
+                                if (raw < Long.MIN_VALUE / Micros.MICRO_NANOS || raw > Long.MAX_VALUE / Micros.MICRO_NANOS) {
+                                    continue;
+                                }
+                                value = outDriver.from(raw, ColumnType.getTimestampType(elemType));
+                            } else {
+                                if (raw % Micros.MICRO_NANOS != 0) {
+                                    continue;
+                                }
+                                value = raw / Micros.MICRO_NANOS;
+                            }
+                        } else {
+                            value = raw;
+                        }
+                    } else if (elemType == ColumnType.DATE) {
+                        value = outDriver.fromDate(constant.getLongValue());
+                    } else {
+                        value = pointValue(constant);
+                    }
+                } else {
+                    value = pointValue(constant);
+                }
+                if (value == Numbers.LONG_NULL) {
+                    continue;
+                }
+                interval.of(value, value);
+                final int soundness;
+                try {
+                    soundness = bounds.invertMonotonic(operand, head, interval);
+                } catch (CairoException e) {
+                    return predicate;
+                }
+                if (soundness == MonotonicTimestampFunction.NONE) {
+                    return predicate;
+                }
+                hasInverted = true;
+                if (soundness == MonotonicTimestampFunction.SUPERSET) {
+                    isAllExact = false;
+                }
+                if (interval.getLo() <= interval.getHi()) {
+                    tempInvertedIntervals.add(interval.getLo(), interval.getHi());
+                }
             }
-            if (soundness == MonotonicTimestampFunction.NONE) {
-                return predicate;
+            if (!hasInverted) {
+                // Probe inversion before declaring an all-NULL or out-of-precision IN list empty so a
+                // non-invertible chain (e.g. ts + NULL) that can produce NULL still declines safely.
+                interval.of(Long.MIN_VALUE, Long.MAX_VALUE);
+                final int soundness;
+                try {
+                    soundness = bounds.invertMonotonic(operand, head, interval);
+                } catch (CairoException e) {
+                    return predicate;
+                }
+                if (soundness == MonotonicTimestampFunction.NONE) {
+                    return predicate;
+                }
             }
-            if (interval.getLo() > interval.getHi()) {
+            if (tempInvertedIntervals.size() == 0) {
                 intersectEmpty();
                 return null;
             }
-            intervals.intersect(interval.getLo(), interval.getHi());
-            return soundness == MonotonicTimestampFunction.EXACT ? null : predicate;
+            IntervalUtils.sortAndUnionInPlace(tempInvertedIntervals, 0);
+            intervals.intersectIntervals(tempInvertedIntervals);
+            isIntrinsicFalse |= intervals.isEmptySet();
+            return isAllExact ? null : predicate;
         } catch (Throwable th) {
             failure = th;
             throw th;
         } finally {
+            tempInvertedIntervals.clearAndTrim(MAX_RETAINED_SCRATCH_CAPACITY);
             final Throwable closeFailure = Misc.freeBestEffort(failure, head);
             if (failure == null) {
                 CairoException.rethrowCleanupFailure(closeFailure);
@@ -1023,13 +1700,18 @@ public final class IntervalExtractor implements Mutable {
                     head, loFunction, loFunction != null ? loAdjustment : 0, loValue,
                     hiFunction, hiFunction != null ? hiAdjustment : 0, hiValue, isBetween, negated, driver
             );
-            bounds.publishScalarBound(lo, input, loFunction);
-            if (hi != lo) {
-                bounds.publishScalarBound(hi, input, hiFunction);
-            }
+            final Function loPublished = loFunction;
+            final Function hiPublished = hiFunction;
+            final boolean isPublishCandidate = !intervals.isEmptySet();
             head = loFunction = hiFunction = null;
             intervals.intersectMonotonicTimestamp(inverter);
             isIntrinsicFalse |= intervals.isEmptySet();
+            if (isPublishCandidate && !intervals.isEmptySet()) {
+                bounds.publishScalarBound(lo, input, loPublished);
+                if (hi != lo) {
+                    bounds.publishScalarBound(hi, input, hiPublished);
+                }
+            }
             // A runtime value can make inversion decline at cursor open.
             return predicate;
         } catch (NumericException e) {
@@ -1067,7 +1749,7 @@ public final class IntervalExtractor implements Mutable {
             BoundExpressionRewriter rewriter,
             SqlExecutionContext executionContext
     ) throws SqlException {
-        if (hasMixedProjectedOffsets(predicate, outerOffset)) {
+        if (hasMixedProjectedOffsets(predicate, outerOffset, timestampColumnId)) {
             return predicate;
         }
         FunctionExpression offset = outerOffset;
@@ -1085,6 +1767,7 @@ public final class IntervalExtractor implements Mutable {
             offsetIntervals = new IntervalExtractor(configuration, interval, true);
         }
         final IntervalExtractor source = offsetIntervals;
+        final int sharedMark = bounds.getSharedBoundMark();
         final BoundExpression residual;
         try {
             residual = source.extract(rewriter.unwrapProjectedOffsets(predicate), timestampColumnId, timestampType,
@@ -1094,11 +1777,13 @@ public final class IntervalExtractor implements Mutable {
             throw th;
         }
         if (source.isIntrinsicFalse) {
+            bounds.rollbackSharedBounds(sharedMark, residual != null);
             source.intervals.freeAndClear();
             intersectEmpty();
-            return null;
+            return residual == null ? null : predicate;
         }
         if (!source.intervals.hasIntervalFilters()) {
+            bounds.rollbackSharedBounds(sharedMark, residual != null);
             source.intervals.freeAndClear();
             return residual == null ? null : predicate;
         }
@@ -1106,7 +1791,13 @@ public final class IntervalExtractor implements Mutable {
         final long ceiling = isNestedOffset ? Long.MAX_VALUE : driver.getMaxDesignatedTimestamp();
         final boolean isConsumed = intervals.mergeWithAddMethod(source.intervals, addMethod, -stride, isInjective, ceiling);
         if (!isConsumed) {
+            bounds.rollbackSharedBounds(sharedMark, true);
             source.intervals.freeAndClear();
+        } else {
+            // mergeWithAddMethod never transfers dynamic functions into intervals (it either merges
+            // static intervals or frees source when intervals is already empty), so unpublish any
+            // shared bounds recorded during source extraction.
+            bounds.rollbackSharedBounds(sharedMark, false);
         }
         isIntrinsicFalse |= intervals.isEmptySet();
         return isConsumed && residual == null && isInjective ? null : predicate;
@@ -1164,56 +1855,18 @@ public final class IntervalExtractor implements Mutable {
                 : value % Micros.MICRO_NANOS == 0;
     }
 
-    private boolean isTimestampPoint(ColumnExpression column, BoundExpression bound, int timestampColumnId, int timestampType) {
-        if (column.getColumnId() != timestampColumnId || column.getDataType() != timestampType) {
+    private boolean isNullTimestampConstant(BoundExpression bound) {
+        if (!(bound instanceof ConstantExpression constant)) {
             return false;
         }
-        if (bound instanceof ConstantExpression) {
-            final int type = bound.getDataType();
-            return type == timestampType || type == ColumnType.NULL || isIntegralType(type);
-        }
-        if (bound instanceof CursorExpression cursor) {
-            return isBoundSpeculationAllowed && isTimestampCursor(cursor);
-        }
-        return isRuntimePoint(bound);
-    }
-
-    private boolean isTimestampUnion(BoundExpression expression, int timestampColumnId, int timestampType) {
-        if (!(expression instanceof FunctionExpression call)) {
-            return false;
-        }
-        if (call.isOr() && call.getArgumentCount() == 2) {
-            return isTimestampUnion(call.argumentAt(0), timestampColumnId, timestampType)
-                    && isTimestampUnion(call.argumentAt(1), timestampColumnId, timestampType);
-        }
-        if (call.isMembershipTest() && call.getArgumentCount() >= 2) {
-            if (!(call.argumentAt(0) instanceof ColumnExpression column) || !column.isDirectReference()
-                    || column.getColumnId() != timestampColumnId || column.getDataType() != timestampType) {
-                return false;
-            }
-            for (int i = 1, n = call.getArgumentCount(); i < n; i++) {
-                final BoundExpression bound = call.argumentAt(i);
-                if (bound instanceof ConstantExpression constant) {
-                    if (isUnusableTimestampBound(bound) || ColumnType.isTimestamp(bound.getDataType()) && bound.getDataType() != timestampType
-                            || IntervalSearch.isSingleIntervalText(n, bound.getDataType()) && intervalSearch(constant) == null) {
-                        return false;
-                    }
-                } else if (bound instanceof CursorExpression || !isRuntimePoint(bound)) {
-                    return false;
-                }
-            }
+        final int tag = ColumnType.tagOf(constant.getDataType());
+        if (tag == ColumnType.NULL) {
             return true;
         }
-        if (!call.isEquality()) {
-            return false;
+        if (tag == ColumnType.TIMESTAMP || tag == ColumnType.DATE || isIntegralType(tag)) {
+            return timestampValue(constant) == Numbers.LONG_NULL;
         }
-        final BoundExpression left = call.argumentAt(0);
-        final BoundExpression right = call.argumentAt(1);
-        if (left instanceof ColumnExpression column) {
-            return isTimestampPoint(column, right, timestampColumnId, timestampType);
-        }
-        return right instanceof ColumnExpression column
-                && isTimestampPoint(column, left, timestampColumnId, timestampType);
+        return false;
     }
 
     private boolean isUnusableTimestampBound(BoundExpression expression) {
@@ -1237,6 +1890,55 @@ public final class IntervalExtractor implements Mutable {
         return search.getIntervals();
     }
 
+    private boolean referencesTimestamp(BoundExpression expression, int timestampColumnId) {
+        if (!(expression instanceof FunctionExpression root)) {
+            assert !(expression instanceof ColumnExpression column) || column.getColumnId() != timestampColumnId;
+            return false;
+        }
+        final int stackMark = flattenStack.size();
+        final int indexMark = traverseArgIndices.size();
+        FunctionExpression call = root;
+        int argIndex = 0;
+        try {
+            while (true) {
+                final int count = call.getArgumentCount();
+                if (argIndex < count) {
+                    final BoundExpression arg = call.argumentAt(argIndex++);
+                    if (arg instanceof ColumnExpression column) {
+                        if (column.getColumnId() == timestampColumnId) {
+                            return true;
+                        }
+                    } else if (arg instanceof FunctionExpression child) {
+                        if (argIndex < count) {
+                            flattenStack.add(call);
+                            traverseArgIndices.add(argIndex);
+                        }
+                        call = child;
+                        argIndex = 0;
+                    }
+                } else if (flattenStack.size() > stackMark) {
+                    final int top = flattenStack.size() - 1;
+                    call = (FunctionExpression) flattenStack.getQuick(top);
+                    flattenStack.setPos(top);
+                    final int indexTop = traverseArgIndices.size() - 1;
+                    argIndex = traverseArgIndices.getQuick(indexTop);
+                    traverseArgIndices.setPos(indexTop);
+                } else {
+                    return false;
+                }
+            }
+        } finally {
+            flattenStack.setPos(stackMark);
+            traverseArgIndices.setPos(indexMark);
+        }
+    }
+
+    private void releaseBuilder(RuntimeIntervalModelBuilder builder) {
+        if (builderPool.size() < MAX_RETAINED_BUILDERS) {
+            builderPool.add(builder);
+        }
+    }
+
     /**
      * The function of a runtime bound. The bound tree records the conversion of the text a comparison of the timestamp
      * reads, see {@link TemporalTextFunctionFactory}, so text arrives converted at the precision of the timestamp, read
@@ -1249,7 +1951,7 @@ public final class IntervalExtractor implements Mutable {
         return function;
     }
 
-    private void setBetweenBoundary(BoundExpression bound, OutputSchema input, SqlExecutionContext executionContext)
+    private @Nullable Function setBetweenBoundary(BoundExpression bound, OutputSchema input, SqlExecutionContext executionContext)
             throws SqlException {
         if (bound instanceof ConstantExpression constant) {
             final int type = constant.getDataType();
@@ -1262,11 +1964,12 @@ public final class IntervalExtractor implements Mutable {
                 final long value = timestampValue(constant);
                 intervals.setBetweenBoundary(value, value);
             }
-            return;
+            return null;
         }
         final Function function = boundFunction(bound, input, executionContext);
         try {
             intervals.setBetweenBoundary(function, bound.getPosition());
+            return function;
         } catch (Throwable th) {
             if (!intervals.isBetweenBoundaryFunctionConsumed()) {
                 Misc.free(function, th);
@@ -1302,62 +2005,6 @@ public final class IntervalExtractor implements Mutable {
         };
     }
 
-    /**
-     * Unions an IN list element: the intervals it spells when it is {@link #elementIntervals interval text},
-     * otherwise the timestamp it spells.
-     */
-    private void unionElement(ConstantExpression constant) throws SqlException {
-        final LongList elementIntervals = elementIntervals(constant);
-        if (elementIntervals != null) {
-            intervals.unionIntervals(elementIntervals);
-        } else {
-            final long value = timestampValue(constant);
-            intervals.union(value, value);
-        }
-    }
-
-    /**
-     * Unions the intervals of an interval IN, see {@link #intersectSearch}.
-     */
-    private void unionSearch(IntervalSearch search) {
-        if (search.getCompiledExpr() != null) {
-            intervals.unionCompiledTickExpr(search.getCompiledExpr());
-        } else {
-            intervals.unionIntervals(search.getIntervals());
-        }
-    }
-
-    private void unionTimestampPredicates(FunctionExpression call, OutputSchema input, SqlExecutionContext executionContext) throws SqlException {
-        if (call.isOr()) {
-            unionTimestampPredicates((FunctionExpression) call.argumentAt(0), input, executionContext);
-            unionTimestampPredicates((FunctionExpression) call.argumentAt(1), input, executionContext);
-        } else if (call.isMembershipTest()) {
-            if (call.argumentAt(1) instanceof ConstantExpression constant
-                    && IntervalSearch.isSingleIntervalText(call.getArgumentCount(), constant.getDataType())) {
-                final IntervalSearch search = intervalSearch(constant);
-                assert search != null : "union of text without its interval search";
-                unionSearch(search);
-            } else {
-                for (int i = call.getArgumentCount() - 1; i > 0; i--) {
-                    final BoundExpression bound = call.argumentAt(i);
-                    if (bound instanceof ConstantExpression constant) {
-                        unionElement(constant);
-                    } else {
-                        intervals.unionRuntimeTimestamp(bounds.instantiate(bound, input, executionContext), bound.getPosition());
-                    }
-                }
-            }
-        } else {
-            final BoundExpression bound = call.argumentAt(0) instanceof ColumnExpression ? call.argumentAt(1) : call.argumentAt(0);
-            if (bound instanceof ConstantExpression constant) {
-                final long value = pointValue(constant);
-                intervals.union(value, value);
-            } else {
-                intervals.unionRuntimeTimestamp(boundFunction(bound, input, executionContext), bound.getPosition());
-            }
-        }
-    }
-
     private void verifyAnalysis(BoundExpression predicate, int timestampColumnId, int timestampType, boolean hasParquetPartitions, int depth,
                                 BoundExpressionRewriter rewriter, BoundExpression residual) {
         if (analysis == null) {
@@ -1368,8 +2015,11 @@ public final class IntervalExtractor implements Mutable {
         } catch (SqlException | CairoException e) {
             throw new AssertionError("interval analysis fails where extraction succeeds", e);
         }
-        if (analysis.hasIntervalFilters() != intervals.hasIntervalFilters() || analysis.isStatic() != intervals.isStatic()
+        if (analysis.hasIntervalFilters() != intervals.hasIntervalFilters()
+                || analysis.isStatic() != intervals.isStatic()
+                || analysis.isIntrinsicFalse() != isIntrinsicFalse
                 || !analysis.getStaticIntervals().equals(intervals.getStaticIntervals())
+                || !isSameStaticUpperBound(analysis, intervals)
                 || !isSameResidual(analysis.getResidual(), residual)) {
             throw new AssertionError("interval analysis differs from the extracted intervals");
         }

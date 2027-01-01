@@ -33,6 +33,7 @@ import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.MonotonicTimestampFunction;
+import io.questdb.griffin.engine.functions.ScalarSubQueryTimestampFunction;
 import io.questdb.griffin.engine.functions.UntypedFunction;
 import io.questdb.std.Interval;
 import io.questdb.std.LongList;
@@ -101,6 +102,16 @@ public class TimestampMonotonicInverter extends UntypedFunction {
             failure = Misc.freeBestEffort(failure, hiBound);
         }
         CairoException.rethrowCleanupFailure(failure);
+    }
+
+    @Override
+    public void cursorClosed() {
+        if (loBound != null) {
+            loBound.cursorClosed();
+        }
+        if (hiBound != null && hiBound != loBound) {
+            hiBound.cursorClosed();
+        }
     }
 
     /**
@@ -194,6 +205,15 @@ public class TimestampMonotonicInverter extends UntypedFunction {
         }
         if (hiBound != null && hiBound != loBound) {
             hiBound.init(symbolTableSource, executionContext);
+        }
+    }
+
+    public void initSharedBoundHolders(SqlExecutionContext executionContext) throws SqlException {
+        if (loBound instanceof ScalarSubQueryTimestampFunction loSsf && loSsf.hasPublishHolder()) {
+            loSsf.init(null, executionContext);
+        }
+        if (hiBound != loBound && hiBound instanceof ScalarSubQueryTimestampFunction hiSsf && hiSsf.hasPublishHolder()) {
+            hiSsf.init(null, executionContext);
         }
     }
 

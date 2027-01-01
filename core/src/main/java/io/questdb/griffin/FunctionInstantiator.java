@@ -109,6 +109,8 @@ import org.jetbrains.annotations.Nullable;
  * input layout, evaluates constant calls for the binder, and generates sub-queries on demand.
  */
 public final class FunctionInstantiator implements Mutable {
+    private static final int MAX_RETAINED_CALL_STACK_CAPACITY = 1024;
+    private final ObjList<InstantiationArguments> callStack = new ObjList<>();
     private final MonotonicTimestampFunctionFactory.ConstantArguments constantArguments = new MonotonicTimestampFunctionFactory.ConstantArguments();
     // the arguments the function of a call discards, see FunctionFactory.markDiscardedArguments()
     private final BitSet discardedArguments = new BitSet(BitSet.BITS_PER_WORD);
@@ -261,6 +263,10 @@ public final class FunctionInstantiator implements Mutable {
             instantiations.rewind(0);
         }
         sharedBounds.clear();
+        callStack.clear();
+        if (isEndOfStatement && callStack.capacity() > MAX_RETAINED_CALL_STACK_CAPACITY) {
+            callStack.restoreInitialCapacity();
+        }
         workerCloneDepth = 0;
         CairoException.rethrowCleanupFailure(failure);
     }
@@ -644,18 +650,7 @@ public final class FunctionInstantiator implements Mutable {
         }
     }
 
-    private boolean hasSharedBoundArgument(FunctionExpression call, OutputSchema input) {
-        if (sharedBounds.size() > 0) {
-            for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
-                if (call.argumentAt(i) instanceof CursorExpression cursor && sharedBounds.indexOf(cursor, input) >= 0) {
-                    return true;
-                }
-            }
-        }
-        return false;
-    }
-
-    private Function instantiateCall(
+    private Function finishCall(
             FunctionExpression call,
             InstantiationArguments frame,
             OutputSchema input,
@@ -726,6 +721,17 @@ public final class FunctionInstantiator implements Mutable {
             Misc.free(function, th);
             throw th;
         }
+    }
+
+    private boolean hasSharedBoundArgument(FunctionExpression call, OutputSchema input) {
+        if (sharedBounds.size() > 0) {
+            for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
+                if (call.argumentAt(i) instanceof CursorExpression cursor && sharedBounds.indexOf(cursor, input) >= 0) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     private Function instantiateLeaf(
@@ -802,38 +808,56 @@ public final class FunctionInstantiator implements Mutable {
         throw new IllegalStateException("unexpected bound expression");
     }
 
-    /**
-     * Builds the function of a bound expression, its arguments first. A call nests as deep as the
-     * configured expression depth allows, so only this method recurses, and its frame stays small: the
-     * leaves and the construction of a call happen in methods off the recursion.
-     */
     private Function instantiateNew(
             BoundExpression expression,
             OutputSchema input,
             RecordMetadata metadata,
             SqlExecutionContext executionContext
     ) throws SqlException {
-        if (!(expression instanceof FunctionExpression call)) {
+        if (!(expression instanceof FunctionExpression root)) {
             return instantiateLeaf(expression, input, metadata, executionContext);
         }
-        final InstantiationArguments frame = instantiations.next();
-        final int count = call.getArgumentCount();
-        if (frame.prepare(count)) {
-            hasOversizedInstantiationFrame = true;
-        }
+        // Walk call trees iteratively so deep predicates never overflow the JVM thread stack.
+        // Re-entrant subquery compilation pushes above stackBase and unwinds back to it.
+        final int stackBase = callStack.size();
         try {
-            for (int i = 0; i < count; i++) {
-                // Reserve every slot before construction; each returned child is
-                // immediately owned by this frame until its factory consumes it.
-                frame.functions.setQuick(i, instantiateNew(call.argumentAt(i), input, metadata, executionContext));
-                frame.positions.setQuick(i, call.getArgumentPosition(i));
+            pushCallFrame(root);
+            while (true) {
+                final int top = callStack.size() - 1;
+                final InstantiationArguments frame = callStack.getQuick(top);
+                final FunctionExpression call = frame.call;
+                final int argIndex = frame.nextArgIndex;
+                if (argIndex < call.getArgumentCount()) {
+                    final BoundExpression arg = call.argumentAt(argIndex);
+                    frame.positions.setQuick(argIndex, call.getArgumentPosition(argIndex));
+                    if (arg instanceof FunctionExpression childCall) {
+                        pushCallFrame(childCall);
+                    } else {
+                        frame.functions.setQuick(argIndex, instantiateLeaf(arg, input, metadata, executionContext));
+                        frame.nextArgIndex = argIndex + 1;
+                    }
+                } else {
+                    final Function result = finishCall(call, frame, input, executionContext);
+                    frame.clear();
+                    callStack.setQuick(top, null);
+                    callStack.setPos(top);
+                    if (top == stackBase) {
+                        return result;
+                    }
+                    final InstantiationArguments parent = callStack.getQuick(top - 1);
+                    parent.functions.setQuick(parent.nextArgIndex, result);
+                    parent.nextArgIndex++;
+                }
             }
-            return instantiateCall(call, frame, input, executionContext);
         } catch (Throwable th) {
-            Misc.freeObjList(frame.functions, th);
+            for (int i = callStack.size() - 1; i >= stackBase; i--) {
+                final InstantiationArguments pending = callStack.getQuick(i);
+                callStack.setQuick(i, null);
+                Misc.freeObjList(pending.functions, th);
+                pending.clear();
+            }
+            callStack.setPos(stackBase);
             throw th;
-        } finally {
-            frame.clear();
         }
     }
 
@@ -930,6 +954,16 @@ public final class FunctionInstantiator implements Mutable {
         return isDeclared == isBuilt;
     }
 
+    private void pushCallFrame(FunctionExpression call) {
+        final InstantiationArguments frame = instantiations.next();
+        if (frame.prepare(call.getArgumentCount())) {
+            hasOversizedInstantiationFrame = true;
+        }
+        frame.call = call;
+        frame.nextArgIndex = 0;
+        callStack.add(frame);
+    }
+
     // A shared bound reads a TIMESTAMP value, so select the same operator's timestamp overload.
     private FunctionFactoryDescriptor sharedBoundOverload(FunctionFactoryDescriptor overload) {
         final ObjList<FunctionFactoryDescriptor> candidates = resolver.getFunctionFactoryCache().getOverloadList(overload.getName());
@@ -980,14 +1014,34 @@ public final class FunctionInstantiator implements Mutable {
     /**
      * Later consumers of the cursor over the output of the scan {@code scope} read the value its pruning bound
      * publishes once per execution, until the generation that built the scan releases the bound, see
-     * {@link #releaseSharedBounds}.
+     * {@link #releaseSharedBounds}. Returns any previous holder replaced for the same cursor and scope.
      */
-    void shareScalarBound(CursorExpression cursor, OutputSchema scope, ScalarTimestampBoundHolder holder) {
+    @Nullable ScalarTimestampBoundHolder shareScalarBound(CursorExpression cursor, OutputSchema scope, ScalarTimestampBoundHolder holder) {
         final int index = sharedBounds.indexOf(cursor, scope);
         if (index < 0) {
             sharedBounds.add(cursor, scope, holder);
-        } else {
-            sharedBounds.set(index, holder);
+            return null;
+        }
+        return sharedBounds.set(index, holder);
+    }
+
+    /**
+     * Reverts a {@link #shareScalarBound} publication if {@code holder} is still the active holder for
+     * {@code (cursor, scope)}, restoring {@code previous} or removing the entry when {@code previous} is null.
+     */
+    void unshareScalarBound(
+            CursorExpression cursor,
+            OutputSchema scope,
+            ScalarTimestampBoundHolder holder,
+            @Nullable ScalarTimestampBoundHolder previous
+    ) {
+        final int index = sharedBounds.indexOf(cursor, scope);
+        if (index >= 0 && sharedBounds.valueAt(index) == holder) {
+            if (previous != null) {
+                sharedBounds.set(index, previous);
+            } else {
+                sharedBounds.remove(index);
+            }
         }
     }
 
@@ -1076,10 +1130,14 @@ public final class FunctionInstantiator implements Mutable {
         private final ObjList<Function> functions = new ObjList<>();
         private final IntList positions = new IntList();
         private final RetainedCapacity retainedCapacity = new RetainedCapacity(MIN_RETAINED_CAPACITY);
+        private FunctionExpression call;
+        private int nextArgIndex;
         private int peakCount;
 
         @Override
         public void clear() {
+            call = null;
+            nextArgIndex = 0;
             functions.clear();
             positions.clear();
         }

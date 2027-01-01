@@ -135,7 +135,7 @@ public class IntervalExtractionTest extends AbstractCairoTest {
                 assertEpochScan("ts = 2::BYTE OR ts = 2000000::LONG OR ts = 7::SHORT", isNanos, points(isNanos, 2, 7, 2_000_000), 3);
                 assertEpochScan("ts IN (0, 3000000000)", isNanos, points(isNanos, 0, 3_000_000_000L), 1, 5);
                 assertEpochScan("ts IN (1000000) OR ts = 0", isNanos, points(isNanos, 0, 1_000_000), 1, 2);
-                assertEpochScan("ts = NULL OR ts = 1000000", isNanos, "(\"MIN\",\"MIN\")," + points(isNanos, 1_000_000), 2);
+                assertEpochScan("ts = NULL OR ts = 1000000", isNanos, points(isNanos, 1_000_000), 2);
                 assertEpochScan("ts > 2000000", isNanos, "(\"" + epoch(2_000_001, isNanos) + "\",\"MAX\")", 4, 5);
                 assertEpochScan("ts BETWEEN 1000000 AND 3000000000", isNanos,
                         "(\"" + epoch(1_000_000, isNanos) + "\",\"" + epoch(3_000_000_000L, isNanos) + "\")", 2, 3, 4, 5);
@@ -319,9 +319,9 @@ public class IntervalExtractionTest extends AbstractCairoTest {
             assertInterval(
                     "SELECT ts,id FROM lp_interval WHERE ts < '2020-01-02T00:00:00.000000000Z'"
                             + " OR ts > '2020-01-02T00:00:00.000000001Z'",
-                    "Frame forward scan",
-                    true,
-                    "Async JIT Filter workers: 1 > PageFrame > Row forward scan > Frame forward scan on: lp_interval",
+                    "Interval forward scan",
+                    false,
+                    "PageFrame > Row forward scan > Interval forward scan on: lp_interval",
                     """
                             ts	id
                             2020-01-01T23:59:59.999999998Z	1
@@ -803,13 +803,13 @@ public class IntervalExtractionTest extends AbstractCairoTest {
                         }
                     }
                 }
-                // The scan reads one of two unions, and the filter applies the other.
+                // The scan intersects both unions with no residual filter.
                 for (String predicate : new String[]{
                         list + " AND ts IN ('" + times[3] + "','" + times[4] + "') AND ts>'" + times[0] + '\'',
                         "ts>'" + times[0] + "' AND ts IN ('" + times[4] + "','" + times[3] + "') AND " + ors,
                 }) {
-                    assertInterval("SELECT ts,id FROM lp_interval WHERE " + predicate, "Interval forward scan", true,
-                            "Async JIT Filter workers: 1 > PageFrame > Row forward scan > Interval forward scan on: lp_interval",
+                    assertInterval("SELECT ts,id FROM lp_interval WHERE " + predicate, scan, false,
+                            "PageFrame > Row forward scan > Interval forward scan on: lp_interval",
                             rows("ts\tid", isNanos, "4"));
                 }
                 // A union over a projected offset narrows the one over the timestamp.
@@ -844,11 +844,12 @@ public class IntervalExtractionTest extends AbstractCairoTest {
                             2020-01-02T00:00:00.000001Z	4
                             """
             );
-            assertResidual(
+            assertInterval(
                     "SELECT ts,id FROM lp_interval WHERE " + union
                             + " AND (ts=" + second + " OR ts='2020-01-03T00:00:00.000000Z')",
-                    "filter: (2020-01-01T23:59:59.999999Z=ts or 2020-01-02T00:00:00.000001Z=ts)",
-                    "Async JIT Filter workers: 1 > PageFrame > Row forward scan > Interval forward scan on: lp_interval",
+                    "Interval forward scan",
+                    false,
+                    "PageFrame > Row forward scan > Interval forward scan on: lp_interval",
                     """
                             ts	id
                             2020-01-02T00:00:00.000001Z	4
@@ -887,9 +888,9 @@ public class IntervalExtractionTest extends AbstractCairoTest {
             );
             assertInterval(
                     "SELECT ts,id FROM lp_interval WHERE ts=" + first + " OR (ts=" + second + " AND id=4)",
-                    "Frame forward scan",
+                    "Interval forward scan",
                     true,
-                    "Async JIT Filter workers: 1 > PageFrame > Row forward scan > Frame forward scan on: lp_interval",
+                    "Async JIT Filter workers: 1 > PageFrame > Row forward scan > Interval forward scan on: lp_interval",
                     """
                             ts	id
                             2020-01-01T23:59:59.999999Z	2

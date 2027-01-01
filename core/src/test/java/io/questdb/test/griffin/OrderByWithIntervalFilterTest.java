@@ -329,5 +329,60 @@ public class OrderByWithIntervalFilterTest extends AbstractCairoTest {
                         """);
     }
 
+    @Test
+    public void testOrderByIndexedSymbolSinglePartitionStaticUpperBoundWithDynamicPredicate() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE itest (id SYMBOL INDEX, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO itest VALUES
+                        ('b', '2024-01-01T01:00:00.000000Z'),
+                        ('a', '2024-01-01T02:00:00.000000Z'),
+                        ('b', '2024-01-01T03:00:00.000000Z'),
+                        ('a', '2024-01-02T02:00:00.000000Z')
+                    """);
 
+            bindVariableService.clear();
+            bindVariableService.setTimestamp(0, 1_704_072_600_000_000L); // 2024-01-01T01:30:00Z
+            bindVariableService.setTimestamp(1, 1_704_078_000_000_000L); // 2024-01-01T03:00:00Z
+            // Static upper bound ts IN '2024-01-01' hits a single DAY partition even with dynamic bounds,
+            // allowing ORDER BY id, ts DESC to use SortedSymbolIndex without an external Sort.
+            assertQuery("SELECT id, ts FROM itest WHERE ts > $1 AND ts IN '2024-01-01' ORDER BY id, ts DESC")
+                    .noLeakCheck()
+                    .withPlanContaining("SortedSymbolIndex", "Index backward scan on: id", "Interval backward scan on: itest")
+                    .withPlanNotContaining("Encode sort")
+                    .returns("""
+                            id\tts
+                            a\t2024-01-01T02:00:00.000000Z
+                            b\t2024-01-01T03:00:00.000000Z
+                            """);
+
+            // Tree-mode mixed static+dynamic conjunction keeps the single-partition static upper bound in both orders.
+            for (String sql : new String[]{
+                    "SELECT id, ts FROM itest WHERE ts IN '2024-01-01' AND (ts > $1 OR ts = $2) ORDER BY id, ts DESC",
+                    "SELECT id, ts FROM itest WHERE (ts > $1 OR ts = $2) AND ts IN '2024-01-01' ORDER BY id, ts DESC"
+            }) {
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .withPlanContaining("SortedSymbolIndex", "Index backward scan on: id", "Interval backward scan on: itest")
+                        .withPlanNotContaining("Encode sort")
+                        .returns("""
+                                id\tts
+                                a\t2024-01-01T02:00:00.000000Z
+                                b\t2024-01-01T03:00:00.000000Z
+                                """);
+            }
+
+            // Multi-partition static upper bound must keep Sort
+            assertQuery("SELECT id, ts FROM itest WHERE (ts IN '2024-01-01' OR ts IN '2024-01-02') AND ts > $1 ORDER BY id, ts DESC")
+                    .noLeakCheck()
+                    .withPlanContaining("Encode sort", "Interval forward scan on: itest")
+                    .returns("""
+                            id\tts
+                            a\t2024-01-02T02:00:00.000000Z
+                            a\t2024-01-01T02:00:00.000000Z
+                            b\t2024-01-01T03:00:00.000000Z
+                            """);
+            bindVariableService.clear();
+        });
+    }
 }

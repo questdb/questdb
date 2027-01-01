@@ -211,6 +211,27 @@ public class SqlGenerationFailureTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testReentrantInstantiationFailureFreesOuterSiblings() throws Exception {
+        assertMemoryLeak(() -> {
+            createTable();
+            // The outer OR builds its left native-memory-owning subquery before re-entering
+            // FunctionInstantiator.instantiateNew() for the right subquery's WHERE predicate.
+            // Unwinding the inner call must preserve outer frames above stackBase so the outer
+            // unwind frees the left sibling and its native memory without leaking.
+            final String sql = """
+                    SELECT v FROM t
+                    WHERE (v > (SELECT sum(owned_long(v)) FROM t))
+                       OR (v > (SELECT count() FROM t WHERE k > 0 AND owned_long(v) > 0))
+                    """;
+            try (OwnershipFixture fixture = new OwnershipFixture(engine);
+                 SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
+                fixture.assertLongInstantiationFaultSweep(compiler, sqlExecutionContext, sql);
+                assertQuery(sql).withCompiler(compiler).noLeakCheck().returns("v\n10\n20\n");
+            }
+        });
+    }
+
+    @Test
     public void testScalarSubqueryWrapper() throws Exception {
         // LIMIT keeps the bound out of the scan so the projection instantiates the wrapper itself.
         assertOwnedFailure(GenerationFault.SUBQUERY, """

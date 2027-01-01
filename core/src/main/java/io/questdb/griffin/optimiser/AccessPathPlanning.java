@@ -747,7 +747,7 @@ final class AccessPathPlanning implements Mutable {
                 within = collectWithin(predicate, output);
             }
             final int timestampIndex = output.getColumnIndexById(scan.getNativeTimestampColumnId());
-            if (timestampIndex >= 0) {
+            if (timestampIndex >= 0 && !scan.hasHint(ScanPlan.HINT_NO_INTERVAL_SCAN)) {
                 intervals.analyse(predicate, scan.getNativeTimestampColumnId(), output.getColumnType(timestampIndex),
                         !isSequencedUpdate && context.getTableAccessInfo(scan).hasParquetPartitions(), depth, context.getRewriter());
                 residual = intervals.getResidual();
@@ -765,6 +765,7 @@ final class AccessPathPlanning implements Mutable {
         final boolean isOverridden = executionContext.isOverriddenIntrinsics(scan.getTableToken()) && !isSequencedUpdate;
         final boolean isMerged = step != null && !isSequencedUpdate && capturedTypes.getQuick(captureLevel) == timestampType;
         if (isOverridden || isMerged) {
+            assert !scan.hasHint(ScanPlan.HINT_NO_INTERVAL_SCAN) : "HINT_NO_INTERVAL_SCAN is only set for live view refresh scans";
             if (!hasExtractor) {
                 intervals.of(timestampType);
                 hasExtractor = true;
