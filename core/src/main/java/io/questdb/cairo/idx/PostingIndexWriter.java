@@ -337,6 +337,8 @@ public class PostingIndexWriter implements IndexWriter {
     private long maxValue;
     private long o3CtxColumnNameTxn = TableUtils.COLUMN_NAME_TXN_NONE;
     private long o3CtxUpcomingTxn = -1L;
+    // Committed table _txn of the last of(), -1 when its caller supplied none
+    private long openedAtTableTxn = -1L;
     private long packedResidualsAddr;
     private int packedResidualsCapacity;
     private long partitionNameTxn = -1;
@@ -1143,6 +1145,7 @@ public class PostingIndexWriter implements IndexWriter {
                         entry.fromTableTxn,
                         entry.toTableTxn
                 );
+                task.setReplacementTxnAtSeal(entry.replacementTxnAtSeal);
                 assert task.getToTableTxn() != Long.MAX_VALUE && task.getToTableTxn() > currentTableTxn;
                 sink.add(task);
                 entry.of(0L, 0L, 0L, 0L, Long.MIN_VALUE, -1L);
@@ -1568,6 +1571,7 @@ public class PostingIndexWriter implements IndexWriter {
         indexName.clear();
         indexName.put(name);
         this.postingColumnNameTxn = columnNameTxn;
+        this.openedAtTableTxn = currentTableTxn;
         this.sealTxn = 0;
         final int plen = path.size();
         boolean kFdUnassigned = true;
@@ -5072,8 +5076,8 @@ public class PostingIndexWriter implements IndexWriter {
         //     BELOW every real txn. close() resets the field to -1, so any
         //     extend on a REOPENED writer whose caller did not re-arm
         //     setNextTxnAtSeal lands here and buries a 0 after a real txn.
-        //   - callers legitimately disagree by one: the O3/seal paths tag
-        //     getTxn()+1 while the WAL fast-lag path tags getTxn().
+        //   - callers legitimately disagree by one: a commit in progress tags
+        //     getTxn()+1 while openPartition's rollback tags getTxn().
         // Clamping up to the predecessor is the conservative repair: a later
         // gen must never become visible EARLIER than an earlier one, so the
         // predecessor's txn is the lowest value this slot may legally carry.
@@ -5177,32 +5181,18 @@ public class PostingIndexWriter implements IndexWriter {
             // pendingTxnAtSeal supplied by the upstream caller is the
             // table _txn this seal's chain entry should be tagged with.
             // The required value depends on the context:
-            //   - commit-in-progress paths (TableWriter syncColumns,
+            //   - commit-in-progress paths (TableWriter
+            //     armIndexersForUpcomingTxn, syncColumns,
             //     sealPostingIndexesForO3Partitions, ALTER ADD COLUMN/INDEX
             //     index build): txnAtSeal = txWriter.getTxn() + 1, so a
             //     writer-open recovery walk after a partial-publish
-            //     failure can drop entries with txnAtSeal > committedTxn.
+            //     failure can drop entries with txnAtSeal > committedTxn,
+            //     and the replaced files outlive the readers of getTxn().
             //   - current-state paths (switchPartitionToLast rollback,
             //     IndexBuilder REINDEX, TableSnapshotRestore, the O3
             //     covering rebuildSidecars branch): txnAtSeal = current
             //     committed _txn, so recovery does NOT drop the
             //     legitimately published entry on the next reopen.
-            //   - WAL fast-lag commit
-            //     (publishPostingIndexesForLastPartitionFastLag): commit
-            //     is in-progress, but txnAtSeal = txWriter.getTxn() (the
-            //     pre-commit committed txn), NOT getTxn()+1. The chain
-            //     walk therefore does NOT drop a partial entry on the
-            //     next reopen. That is fine because the partition stays
-            //     attached: openPartition runs
-            //     rollbackConditionally(committed transientRowCount) on
-            //     each posting writer, which evicts the orphan rowids
-            //     directly. Contrast with switchPartition, where the
-            //     retired partition is not reopened and the chain walk
-            //     is the only recovery -- hence its getTxn()+1 tag.
-            //     Note also that commit() takes the extendHead branch
-            //     while a chain head exists, so this value only ends up
-            //     on disk on the first commit after a fresh / truncated
-            //     chain.
             // -1 (unset) means the caller didn't wire the setter; fall
             // back to txnAtSeal=0 so the entry is visible to every pinned
             // reader. The recovery walk cannot drop a 0-tagged entry
@@ -5237,7 +5227,7 @@ public class PostingIndexWriter implements IndexWriter {
             //     writer and armed nothing. None of them publishes itself, and
             //     none commits through commit00, so the writer reached the next
             //     data commit still unset -- and commit00 runs updateIndexes()
-            //     BEFORE syncColumns(), the only arm on that path. updateIndexes
+            //     BEFORE syncColumns(), then the only arm on that path. updateIndexes
             //     publishes twice over on an unarmed writer: through
             //     SymbolColumnIndexer.index's leading rollbackConditionally, and
             //     through the add() loop's mid-stream flush once it crosses
@@ -5247,7 +5237,9 @@ public class PostingIndexWriter implements IndexWriter {
             //     index 0, with no predecessor slot for the monotonicity clamp
             //     above to lift, so the 0 reached disk. All three now arm
             //     getTxn()+1 (each is mid-operation with its own commit right
-            //     after, the same convention addIndex uses). Pinned by
+            //     after, the same convention addIndex uses). Data commits do
+            //     not rely on it: armIndexersForUpcomingTxn arms every indexer
+            //     before updateIndexes() can publish. That arm is pinned by
             //     PostingIndexCriticalIssuesTest#testAddColumnIndexMidCommitSpillFlushCarriesArmedTxnAtSeal,
             //     #testAlterRenameColumnRebindCarriesArmedTxnAtSeal and
             //     #testSquashRestoreIndexersCarriesArmedTxnAtSeal.
@@ -5281,13 +5273,10 @@ public class PostingIndexWriter implements IndexWriter {
             // -- hold a BitmapIndexWriter, not this class. closeNoTruncate()
             // presets 0 explicitly, but nothing under core/src/main calls THIS
             // class's override, and the convenience constructor that presets 0
-            // is @TestOnly. Not searched, and therefore not claimed: whether an
-            // armed value can be STALE by the time a later publish consumes it.
-            // pendingTxnAtSeal is deliberately never reset after a publish, so a
-            // writer that goes untouched across commits carries its last arm
-            // into the next commit's updateIndexes window; that value is always
-            // a real txn at or below the committed one, never -1, but it is not
-            // always the txn the publish belongs to. Note also this narrows the
+            // is @TestOnly. pendingTxnAtSeal is deliberately never reset after
+            // a publish, so a writer that goes untouched across commits still
+            // carries its last arm: every commit must arm again before anything
+            // it runs can publish. Note also this narrows the
             // fallback's reach only: it does not change what a 0 tag MEANS, and
             // a current-state caller legitimately arms 0 while the table's
             // committed _txn is still 0.
@@ -5443,7 +5432,8 @@ public class PostingIndexWriter implements IndexWriter {
      * have seen the file we're purging).
      */
     private void recordPostingSealPurge(long supersededSealTxn) {
-        long toTxn = chain.getCurrentTxnAtSeal();
+        final long replacementTxnAtSeal = chain.getCurrentTxnAtSeal();
+        long toTxn = replacementTxnAtSeal;
         long fromTxn;
         if (toTxn < 0) {
             // The chain is empty -- recordPostingSealPurge was called from a
@@ -5461,6 +5451,9 @@ public class PostingIndexWriter implements IndexWriter {
         } else {
             long prevTxnAtSeal = chain.getSecondEntryTxnAtSeal(keyMem);
             fromTxn = prevTxnAtSeal >= 0 ? prevTxnAtSeal : postingColumnNameTxn;
+            // A rollback at open tags its entry with the committed txn, and readers of that txn may still use the files
+            // it replaced.
+            toTxn = Math.max(toTxn, openedAtTableTxn + 1L);
         }
         // pendingTxnAtSeal is intentionally NOT reset here: a single logical
         // TableWriter operation (e.g. sealPostingIndexForPartition) calls
@@ -5498,6 +5491,7 @@ public class PostingIndexWriter implements IndexWriter {
                 ? pendingPurgePool.popLast()
                 : new PendingSealPurge();
         entry.of(postingColumnNameTxn, supersededSealTxn, fromTxn, toTxn, partitionTimestamp, partitionNameTxn);
+        entry.replacementTxnAtSeal = replacementTxnAtSeal;
         pendingPurges.add(entry);
     }
 
@@ -8601,6 +8595,7 @@ public class PostingIndexWriter implements IndexWriter {
         long partitionNameTxn;
         long partitionTimestamp;
         long postingColumnNameTxn;
+        long replacementTxnAtSeal;
         long sealTxn;
         long toTableTxn;
 
@@ -8618,6 +8613,7 @@ public class PostingIndexWriter implements IndexWriter {
             this.toTableTxn = toTableTxn;
             this.partitionTimestamp = partitionTimestamp;
             this.partitionNameTxn = partitionNameTxn;
+            this.replacementTxnAtSeal = toTableTxn;
         }
     }
 

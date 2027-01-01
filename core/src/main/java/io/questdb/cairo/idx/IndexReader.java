@@ -349,6 +349,15 @@ public interface IndexReader extends Closeable {
     default void setPinnedTableTxn(long pinnedTableTxn) {
     }
 
+    /**
+     * Identifies the period for which the table reader holds its txn. The posting reader keeps the entry it picked for
+     * as long as the hold lasts, since cursors may be open on it. In a new hold it looks for a later publish once, even
+     * at the same txn: REINDEX publishes at a txn that is already committed. The table reader must also name the hold
+     * right after it creates an index reader. Bitmap and null readers ignore the hold.
+     */
+    default void setTxnHoldId(long txnHoldId) {
+    }
+
     interface SourceRowResolver {
         SourceRowResolver NONE = (timestamp, sourceRowRef) -> -1;
 

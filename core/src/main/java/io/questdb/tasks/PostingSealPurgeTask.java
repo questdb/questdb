@@ -35,6 +35,8 @@ public class PostingSealPurgeTask implements Mutable {
     private long partitionNameTxn;
     private long partitionTimestamp;
     private long postingColumnNameTxn;
+    // Txn tag of the index generation that replaced the files. of() sets it to toTableTxn.
+    private long replacementTxnAtSeal;
     private long sealTxn;
     private TableToken tableToken;
     private int timestampType;
@@ -68,6 +70,14 @@ public class PostingSealPurgeTask implements Mutable {
 
     public long getPostingColumnNameTxn() {
         return postingColumnNameTxn;
+    }
+
+    /**
+     * A rollback drops this task only when the replacement is above the committed txn. toTableTxn does not tell: a
+     * reader window can end above the committed txn while the replacement stays.
+     */
+    public long getReplacementTxnAtSeal() {
+        return replacementTxnAtSeal;
     }
 
     public long getSealTxn() {
@@ -113,5 +123,10 @@ public class PostingSealPurgeTask implements Mutable {
         this.timestampType = timestampType;
         this.fromTableTxn = fromTableTxn;
         this.toTableTxn = toTableTxn;
+        this.replacementTxnAtSeal = toTableTxn;
+    }
+
+    public void setReplacementTxnAtSeal(long replacementTxnAtSeal) {
+        this.replacementTxnAtSeal = replacementTxnAtSeal;
     }
 }
