@@ -520,7 +520,11 @@ final class BatchLimit implements BatchOperator {
             isScanLimited = takeRowCount > 0;
         }
         // a chunk of more rows than the limit keeps would hold rows it has dropped
-        chunkRowCount = (int) Math.min(CHUNK_ROW_COUNT, keepRowCount);
+        chunkRowCount = isLagging ? CHUNK_ROW_COUNT : (int) Math.min(CHUNK_ROW_COUNT, keepRowCount);
+        if (keepRowCount == 0 && !isScanLimited && skipRowCount > 0 && input instanceof BatchMerge merge) {
+            merge.setSkipRows(skipRowCount);
+            skipRowCount = 0;
+        }
     }
 
     private void retain(BatchView input, int rowLo, int rowHi) {

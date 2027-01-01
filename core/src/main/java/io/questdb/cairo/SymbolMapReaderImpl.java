@@ -223,6 +223,11 @@ public class SymbolMapReaderImpl implements Closeable, SymbolMapReader {
     }
 
     @Override
+    public boolean hasSortedKeys() {
+        return sortedKeyCount >= symbolCount;
+    }
+
+    @Override
     public void copySortedKeysTo(DirectIntList keys) {
         sortNewKeys();
         for (int i = 0; i < symbolCount; i++) {

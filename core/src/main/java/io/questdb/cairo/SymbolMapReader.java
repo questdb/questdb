@@ -58,6 +58,14 @@ public interface SymbolMapReader extends StaticSymbolTable {
 
     int getSymbolCapacity();
 
+    /**
+     * Returns true when this reader already holds cached sorted symbol key order covering its current
+     * symbol count, so {@link #copySortedKeysTo(DirectIntList)} copies without sorting.
+     */
+    default boolean hasSortedKeys() {
+        return false;
+    }
+
     // Mapped memory to the .o file
     MemoryR getSymbolOffsetsColumn();
 

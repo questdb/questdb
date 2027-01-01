@@ -25,6 +25,7 @@
 package io.questdb.griffin.batch.sort;
 
 import io.questdb.griffin.batch.BatchOpen;
+import io.questdb.griffin.batch.BatchRuntime;
 import io.questdb.griffin.batch.BatchTestHooks;
 import io.questdb.griffin.batch.BatchView;
 import io.questdb.griffin.batch.BufferPool;
@@ -42,6 +43,7 @@ import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.batch.kernel.NativeSlices;
+import io.questdb.griffin.engine.LimitBounds;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
@@ -58,6 +60,7 @@ import org.jetbrains.annotations.Nullable;
  * fused downstream stages on the same driver.
  */
 final class ParallelMergeInput implements SegmentInput {
+    private final @Nullable LimitBounds briefLimit;
     private final @Nullable BatchMerge firstMerge;
     private final boolean hasWaitingTable;
     private final ObjList<SharedOpen.Hold<SqlExecutionContext>> holds;
@@ -70,6 +73,7 @@ final class ParallelMergeInput implements SegmentInput {
     private final ObjList<Reader> readers;
     private final ObjList<FrameTable> tables;
 
+    private boolean isBriefExecution;
     private boolean isPrepared;
     private volatile int nextRange;
     private int openedTables;
@@ -78,7 +82,8 @@ final class ParallelMergeInput implements SegmentInput {
     private long rowBound;
 
     ParallelMergeInput(ObjList<Reader> readers, ObjList<FrameTable> tables, boolean isAscending, boolean isOutputNano,
-                       boolean isFixed, long ownedRowBytes) {
+                       boolean isFixed, long ownedRowBytes, @Nullable LimitBounds briefLimit) {
+        this.briefLimit = briefLimit;
         this.readers = readers;
         this.firstMerge = readers.size() > 0 ? readers.getQuick(0).merge : null;
         this.tables = tables;
@@ -102,12 +107,19 @@ final class ParallelMergeInput implements SegmentInput {
     @Override
     public void beginOpen(BatchOpen open) throws SqlException {
         ranges.reset();
+        isBriefExecution = false;
         isPrepared = false;
         nextRange = 0;
         openedTables = 0;
         pendingInjection = open.getExecutionContext().getCairoEngine().getBatchTestHooks().getPendingInjection();
         rangeCount = 0;
         rowBound = 0;
+        if (briefLimit != null) {
+            briefLimit.initFunctions(null, open.getExecutionContext());
+            briefLimit.evaluate();
+            final LimitBounds.Values values = briefLimit.getValues();
+            isBriefExecution = values.isFirstN() && BatchRuntime.isSmall(values.getHi());
+        }
         if (hasWaitingTable) {
             open.await(openTables);
         } else {
@@ -136,6 +148,7 @@ final class ParallelMergeInput implements SegmentInput {
     @Override
     public void close() {
         Throwable failure = release(null);
+        failure = Misc.freeBestEffort(failure, briefLimit);
         CairoException.rethrowCleanupFailure(Misc.freeObjListBestEffort(failure, readers));
     }
 
@@ -180,7 +193,8 @@ final class ParallelMergeInput implements SegmentInput {
     public int prepare(int phase, SegmentPreparation.Host host) {
         assert phase == 0;
         if (!isPrepared) {
-            rangeCount = ranges.prepare(host.getActiveDriverCount(), isFixed, pendingInjection);
+            final int targetDrivers = isBriefExecution && !isFixed ? 1 : host.getActiveDriverCount();
+            rangeCount = ranges.prepare(targetDrivers, isFixed, pendingInjection);
             isPrepared = true;
             if (rangeCount <= 1 && !isFixed) {
                 host.useOwner();
@@ -192,12 +206,16 @@ final class ParallelMergeInput implements SegmentInput {
     @Override
     public @Nullable Throwable release(@Nullable Throwable failure) {
         ranges.reset();
+        isBriefExecution = false;
         isPrepared = false;
         nextRange = 0;
         openedTables = 0;
         pendingInjection = null;
         rangeCount = 0;
         rowBound = 0;
+        if (briefLimit != null) {
+            failure = briefLimit.release(failure);
+        }
         for (int b = holds.size() - 1; b >= 0; b--) {
             failure = holds.getQuick(b).detach(failure);
         }

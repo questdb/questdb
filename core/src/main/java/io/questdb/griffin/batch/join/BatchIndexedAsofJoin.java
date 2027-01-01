@@ -57,6 +57,7 @@ import io.questdb.griffin.batch.ColumnView;
 import io.questdb.griffin.batch.PlanAnalysis;
 import io.questdb.griffin.batch.kernel.NativeExpressions;
 import io.questdb.griffin.batch.kernel.NativeTimeJoins;
+import io.questdb.griffin.batch.scan.PostingCursor;
 import io.questdb.griffin.engine.functions.constants.ArrayConstant;
 import io.questdb.griffin.engine.table.ConcurrentTimeFrameState;
 import io.questdb.std.DirectIntList;
@@ -66,7 +67,6 @@ import io.questdb.std.IntList;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
-import io.questdb.std.QuietCloseable;
 import io.questdb.std.Unsafe;
 import org.jetbrains.annotations.Nullable;
 
@@ -109,7 +109,8 @@ final class BatchIndexedAsofJoin implements BatchOperator {
     private final boolean isLeftNano;
     private final boolean isRightNano;
     private final IntList masterColumns;
-    private final PostingCursorHelper postingCursor = new PostingCursorHelper();
+    private final PostingCursor postingCursor = new PostingCursor();
+    private final IntHashSet primeKeySet = new IntHashSet(16);
     private final IntList rightOutputColumns;
     private final int[] rightOutputTags;
     private final int[] rightOutputTypes;
@@ -118,6 +119,8 @@ final class BatchIndexedAsofJoin implements BatchOperator {
     private final IntList symKeyCache = new IntList();
     private final IntHashSet tsColSet = new IntHashSet(1);
 
+    private int batchPrimeKeyCount = -1;
+    private int[] batchPrimeKeys = new int[0];
     private @Nullable BitmapBwdProber bitmapProber;
     private @Nullable SymbolTable cachedLeftSymbols;
     private SqlExecutionCircuitBreaker circuitBreaker;
@@ -186,6 +189,7 @@ final class BatchIndexedAsofJoin implements BatchOperator {
         this.configuration = executionContext.getCairoEngine().getConfiguration();
         this.cachedLeftSymbols = null;
         this.symKeyCache.clear();
+        this.batchPrimeKeyCount = -1;
         this.phase = PHASE_IDLE;
         this.resumeRow = 0;
         this.completedRows = 0;
@@ -241,6 +245,7 @@ final class BatchIndexedAsofJoin implements BatchOperator {
             resumeRow = 0;
             completedRows = rowCount;
             hasDeferredError = false;
+            batchPrimeKeyCount = -1;
             phase = PHASE_PROBE;
         }
 
@@ -347,6 +352,7 @@ final class BatchIndexedAsofJoin implements BatchOperator {
                             addresses,
                             framePartitions,
                             frameRowCounts,
+                            batch,
                             output,
                             masterCount
                     );
@@ -528,6 +534,8 @@ final class BatchIndexedAsofJoin implements BatchOperator {
         reportedTsDecodes = 0;
         cachedLeftSymbols = null;
         symKeyCache.clear();
+        batchPrimeKeyCount = -1;
+        primeKeySet.clear();
         error.clear();
         input = null;
         tracker = null;
@@ -755,6 +763,7 @@ final class BatchIndexedAsofJoin implements BatchOperator {
             PageFrameAddressCache addresses,
             DirectIntList framePartitions,
             DirectLongList frameRowCounts,
+            BatchView batch,
             BatchView output,
             int masterCount
     ) {
@@ -806,7 +815,7 @@ final class BatchIndexedAsofJoin implements BatchOperator {
                     && spec.outputCoveringMapping() != null
                     && spec.tsCoverInclude() >= 0
                     && addresses.getFrameFormat(startFrame) == PartitionFormat.PARQUET) {
-                final int kind = frameTable.ensurePartitionIndex(pIdx, spec.rightKeyTableCol(), spec.requiredIncludes());
+                final int kind = ensurePartitionIndex(pIdx, spec.rightKeyTableCol(), spec.requiredIncludes(), batch);
                 if (kind == FrameTable.INDEX_POSTING && frameTable.isPartitionCovered(pIdx)) {
                     rowMax = declaredRows - 1;
                     isStartCoveringBoundary = true;
@@ -881,7 +890,7 @@ final class BatchIndexedAsofJoin implements BatchOperator {
                 frameTable.ensurePartitionOpenedForIndex(pIdx);
                 kind = FrameTable.INDEX_FALLBACK_SCAN;
             } else {
-                kind = frameTable.ensurePartitionIndex(pIdx, rightKeyTableCol, requiredIncludes);
+                kind = ensurePartitionIndex(pIdx, rightKeyTableCol, requiredIncludes, batch);
             }
             final int curRows = (int) frameRowCounts.get(cur);
             if (!isCustom && curRows <= 0) {
@@ -1359,45 +1368,59 @@ final class BatchIndexedAsofJoin implements BatchOperator {
         return cmp != 0 ? cmp : Integer.compare(matchedRow[row], pivotRow);
     }
 
+    private int ensurePartitionIndex(int pIdx, int rightKeyTableCol, @Nullable int[] requiredIncludes, BatchView batch) {
+        final int cached = frameTable.getPartitionIndexKind(pIdx);
+        if (cached != FrameTable.INDEX_UNINIT) {
+            return cached;
+        }
+        if (requiredIncludes != null && requiredIncludes.length > 0) {
+            if (batchPrimeKeyCount < 0) {
+                collectBatchPrimeKeys(batch);
+            }
+            return frameTable.ensurePartitionIndex(pIdx, rightKeyTableCol, requiredIncludes, batchPrimeKeys, batchPrimeKeyCount);
+        }
+        return frameTable.ensurePartitionIndex(pIdx, rightKeyTableCol, requiredIncludes, null, 0);
+    }
+
+    private void collectBatchPrimeKeys(BatchView batch) {
+        primeKeySet.clear();
+        int count = 0;
+        final int rowCount = batch.getRowCount();
+        final ColumnView leftKeyCol = batch.getColumn(spec.leftKeyCol());
+        final boolean hasLeftKeyErrors = leftKeyCol.hasRowErrors();
+        final SymbolTable leftSymbols = leftKeyCol.getSymbolTable();
+        final boolean isLeftStaticSym = leftSymbols instanceof StaticSymbolTable;
+        if (leftKeyCol.getLayout() == ColumnView.LAYOUT_ABSENT) {
+            if (rowCount > 0) {
+                ensurePrimeKeysCapacity(1);
+                batchPrimeKeys[0] = 0;
+                count = 1;
+            }
+            batchPrimeKeyCount = count;
+            return;
+        }
+        for (int r = 0; r < rowCount; r++) {
+            if (hasLeftKeyErrors && leftKeyCol.errorAddress(r) != 0) {
+                continue;
+            }
+            final int slaveIndexKey = resolveSlaveIndexKey(leftKeyCol, leftSymbols, isLeftStaticSym, r);
+            if (slaveIndexKey >= 0 && primeKeySet.add(slaveIndexKey)) {
+                ensurePrimeKeysCapacity(count + 1);
+                batchPrimeKeys[count++] = slaveIndexKey;
+            }
+        }
+        batchPrimeKeyCount = count;
+    }
+
+    private void ensurePrimeKeysCapacity(int needed) {
+        if (batchPrimeKeys.length < needed) {
+            batchPrimeKeys = java.util.Arrays.copyOf(batchPrimeKeys, Math.max(needed, Math.max(16, batchPrimeKeys.length << 1)));
+        }
+    }
+
     private static void swap(int[] arr, int a, int b) {
         final int tmp = arr[a];
         arr[a] = arr[b];
         arr[b] = tmp;
-    }
-
-    private static final class PostingCursorHelper implements QuietCloseable {
-        private @Nullable CoveringRowCursor cursor;
-        private @Nullable int[] lastIncludes;
-        private @Nullable AbstractPostingIndexReader reader;
-
-        @Override
-        public void close() {
-            cursor = Misc.free(cursor);
-            reader = null;
-            lastIncludes = null;
-        }
-
-        CoveringRowCursor current() {
-            assert cursor != null;
-            return cursor;
-        }
-
-        int readLast(AbstractPostingIndexReader targetReader, int key, long lo, long hi, @Nullable int[] requiredIncludes) {
-            if (this.reader == targetReader && this.lastIncludes == requiredIncludes && cursor != null
-                    && !(key == 0 && targetReader.getColumnTop() > lo)) {
-                return cursor.readSingleForKey(key, lo, hi);
-            }
-            if (this.reader != targetReader) {
-                close();
-                this.reader = targetReader;
-            }
-            final CoveringRowCursor next = targetReader.getDetachedLastCursor(key, lo, hi, requiredIncludes, cursor);
-            if (next != cursor) {
-                Misc.free(cursor);
-                cursor = next;
-            }
-            this.lastIncludes = requiredIncludes;
-            return cursor.readSingle();
-        }
     }
 }

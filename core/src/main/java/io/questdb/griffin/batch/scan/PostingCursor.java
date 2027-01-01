@@ -28,16 +28,18 @@ import io.questdb.cairo.idx.AbstractPostingIndexReader;
 import io.questdb.cairo.idx.CoveringRowCursor;
 import io.questdb.std.Misc;
 import io.questdb.std.QuietCloseable;
+import org.jetbrains.annotations.Nullable;
 
 /**
- * The cursor through which a driver reads the keys of the frozen posting index readers of a scan, one key at a time. The
- * cursor of a partition reads all keys and morsels of it, so that none of them builds one.
+ * The cursor through which a driver reads the keys of the frozen posting index readers of a scan or join, one key at a
+ * time. One detached cursor is rebound across partitions and readers of the same direction, avoiding per-partition cursor
+ * allocation.
  */
-final class PostingCursor implements QuietCloseable {
-    private CoveringRowCursor cursor;
+public final class PostingCursor implements QuietCloseable {
+    private @Nullable CoveringRowCursor cursor;
     private boolean isLastMode;
-    private int[] lastIncludes;
-    private AbstractPostingIndexReader reader;
+    private @Nullable int[] lastIncludes;
+    private @Nullable AbstractPostingIndexReader reader;
 
     @Override
     public void close() {
@@ -47,7 +49,7 @@ final class PostingCursor implements QuietCloseable {
         lastIncludes = null;
     }
 
-    CoveringRowCursor current() {
+    public CoveringRowCursor current() {
         return cursor;
     }
 
@@ -55,11 +57,8 @@ final class PostingCursor implements QuietCloseable {
      * The rows of {@code key} in index rows {@code [lo, hi]} of {@code reader}, and their values of {@code requiredIncludes}
      * unless null, until the next call.
      */
-    CoveringRowCursor of(AbstractPostingIndexReader reader, int key, long lo, long hi, int[] requiredIncludes) {
-        if (this.reader != reader) {
-            close();
-            this.reader = reader;
-        }
+    public CoveringRowCursor of(AbstractPostingIndexReader reader, int key, long lo, long hi, @Nullable int[] requiredIncludes) {
+        this.reader = reader;
         isLastMode = false;
         lastIncludes = null;
         final CoveringRowCursor next = reader.getDetachedCursor(key, lo, hi, requiredIncludes, cursor);
@@ -73,11 +72,8 @@ final class PostingCursor implements QuietCloseable {
     /**
      * Single-row specialization of {@link #of} for callers that read only the first matching row of {@code key}.
      */
-    CoveringRowCursor ofLast(AbstractPostingIndexReader reader, int key, long lo, long hi, int[] requiredIncludes) {
-        if (this.reader != reader) {
-            close();
-            this.reader = reader;
-        }
+    public CoveringRowCursor ofLast(AbstractPostingIndexReader reader, int key, long lo, long hi, @Nullable int[] requiredIncludes) {
+        this.reader = reader;
         final CoveringRowCursor next = reader.getDetachedLastCursor(key, lo, hi, requiredIncludes, cursor);
         if (next != cursor) {
             Misc.free(cursor);
@@ -92,7 +88,7 @@ final class PostingCursor implements QuietCloseable {
      * Reads the single newest row of {@code key} in {@code [lo, hi]} of {@code reader}, reusing the configured
      * detached single-row cursor directly without resetting per-key state.
      */
-    int readLast(AbstractPostingIndexReader reader, int key, long lo, long hi, int[] requiredIncludes) {
+    public int readLast(AbstractPostingIndexReader reader, int key, long lo, long hi, @Nullable int[] requiredIncludes) {
         if (this.reader == reader && isLastMode && lastIncludes == requiredIncludes && cursor != null
                 && !(key == 0 && reader.getColumnTop() > lo)) {
             return cursor.readSingleForKey(key, lo, hi);

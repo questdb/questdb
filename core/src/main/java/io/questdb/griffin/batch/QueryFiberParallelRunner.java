@@ -34,8 +34,11 @@ import io.questdb.cairo.sql.async.QueryParallelFiberDispatcher;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.mp.continuation.Fiber;
 import io.questdb.mp.continuation.FiberDispatchContext;
+import io.questdb.mp.continuation.FiberRuntime;
+import io.questdb.mp.continuation.FiberRuntimeState;
 import io.questdb.mp.continuation.FiberTask;
 import io.questdb.mp.continuation.LaunchResult;
+import io.questdb.mp.continuation.SuspensionScope;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.ObjList;
 import io.questdb.std.Unsafe;
@@ -290,6 +293,9 @@ public final class QueryFiberParallelRunner implements BulkParallelRunner {
                 setCancelFlag(cancelFlagAddr);
                 throw th;
             }
+            if (i + 1 < itemCount) {
+                WorkGroup.yieldIfContended();
+            }
         }
     }
 
@@ -349,6 +355,9 @@ public final class QueryFiberParallelRunner implements BulkParallelRunner {
                     recordFailureAndCancel(th);
                     return;
                 }
+                if (nextItem.get() < itemCount && !isAborted.get()) {
+                    yieldIfContended();
+                }
             }
         }
 
@@ -372,6 +381,19 @@ public final class QueryFiberParallelRunner implements BulkParallelRunner {
                     recordFailureAndCancel(th);
                     return;
                 }
+                if (nextItem.get() < itemCount && !isAborted.get()) {
+                    yieldIfContended();
+                }
+            }
+        }
+
+        private static void yieldIfContended() {
+            if (!Fiber.isMounted() || !SuspensionScope.isFiberMode()) {
+                return;
+            }
+            final FiberRuntime runtime = Fiber.currentRuntime();
+            if (runtime != null && runtime.state() == FiberRuntimeState.OPEN && runtime.hasQueuedWorkForCurrentOwner()) {
+                Fiber.yieldCooperatively();
             }
         }
 

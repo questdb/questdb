@@ -44,10 +44,13 @@ import org.jetbrains.annotations.Nullable;
  * segment that builds, which finds its input open, and releases both after it released that segment. The input of the
  * probing segment owns them.
  */
-final class JoinSides implements PhysicalJoinBuild.SideChoice, QuietCloseable {
-    // Only build an unfiltered master against a filtered slave of unknown post-filter size when
-    // the master is small enough that building it is cheap even if the slave filter is very selective.
-    static final int FEW_ROWS = 1 << 12;
+public final class JoinSides implements PhysicalJoinBuild.SideChoice, QuietCloseable {
+    // Small exact/bounded input threshold where building is cheap even against a filtered peer.
+    static final int SMALL_BUILD_ROWS = 65_536;
+    // Minimum peer upper bound paired with SMALL_BUILD_ROWS when both inputs are filtered.
+    static final int LARGE_BOUND_ROWS = 256_000;
+    // Minimum ratio between bounds/sizes to override planner order when at least one side is filtered.
+    static final int DECISIVE_RATIO = 4;
     private final SegmentInput built;
     private final boolean isPlannedMasterBuilt;
     private final EitherInput.Rows master;
@@ -67,25 +70,61 @@ final class JoinSides implements PhysicalJoinBuild.SideChoice, QuietCloseable {
         this.probed = new Side(false);
     }
 
-    static boolean chooseMasterBuilt(
+    /**
+     * Anti-seesaw 3-tier open-time build-side selection:
+     * <ul>
+     *   <li>Tier 1 (both exact {@code preDynamicFilterReportedSize}): build strictly smaller side.</li>
+     *   <li>Tier 2 (one filtered, one exact): if {@code rowBound(filtered) <= reportedSize(exact)},
+     *       build filtered; else if {@code reportedSize(exact) <= 65_536} or
+     *       {@code reportedSize(exact) * 4 <= rowBound(filtered)}, build exact; else keep planner order.</li>
+     *   <li>Tier 3 (both filtered): build smaller {@code rowBound} only when decisively smaller
+     *       ({@code smallBound * 4 <= largeBound || (smallBound <= 65_536 && largeBound > 256_000)});
+     *       else keep planner order.</li>
+     * </ul>
+     */
+    public static boolean chooseMasterBuilt(
             long masterBound,
             long masterReported,
             long slaveReported,
             long slaveBound,
             boolean isPlannedMasterBuilt
     ) {
-        if (masterBound >= 0 && slaveReported >= 0) {
-            return isPlannedMasterBuilt ? masterBound <= slaveReported : masterBound < slaveReported;
+        // Tier 1: both inputs report exact pre-dynamic-filter sizes.
+        if (masterReported >= 0 && slaveReported >= 0) {
+            return isPlannedMasterBuilt ? masterReported <= slaveReported : masterReported < slaveReported;
         }
-        // When the master's exact row count is known and the slave already has a tighter row bound
-        // (e.g. an interval scan, LIMIT, or single-group aggregate), build the slave even if master <= FEW_ROWS.
-        if (masterReported >= 0 && slaveBound >= 0 && slaveBound < masterReported) {
-            return false;
+        // Tier 2: exact master vs filtered/unknown slave.
+        if (masterReported >= 0) {
+            if (slaveBound >= 0 && slaveBound <= masterReported) {
+                return false;
+            }
+            if (masterReported <= SMALL_BUILD_ROWS || (slaveBound >= 0 && masterReported <= slaveBound / DECISIVE_RATIO)) {
+                return true;
+            }
+            return isPlannedMasterBuilt;
         }
-        if (isPlannedMasterBuilt) {
-            return !(slaveReported >= 0 && slaveReported <= FEW_ROWS);
+        // Tier 2: exact slave vs filtered/unknown master.
+        if (slaveReported >= 0) {
+            if (masterBound >= 0 && masterBound <= slaveReported) {
+                return true;
+            }
+            if (slaveReported <= SMALL_BUILD_ROWS || (masterBound >= 0 && slaveReported <= masterBound / DECISIVE_RATIO)) {
+                return false;
+            }
+            return isPlannedMasterBuilt;
         }
-        return masterBound >= 0 && masterBound <= FEW_ROWS;
+        // Tier 3: both inputs are filtered/unknown; flip only on a decisive bound gap.
+        if (masterBound >= 0 && slaveBound >= 0) {
+            if (masterBound < slaveBound && (masterBound <= slaveBound / DECISIVE_RATIO
+                    || (masterBound <= SMALL_BUILD_ROWS && slaveBound > LARGE_BOUND_ROWS))) {
+                return true;
+            }
+            if (slaveBound < masterBound && (slaveBound <= masterBound / DECISIVE_RATIO
+                    || (slaveBound <= SMALL_BUILD_ROWS && masterBound > LARGE_BOUND_ROWS))) {
+                return false;
+            }
+        }
+        return isPlannedMasterBuilt;
     }
 
     @Override

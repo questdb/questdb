@@ -30,7 +30,10 @@ import io.questdb.griffin.batch.BatchOpen;
 import io.questdb.griffin.batch.BatchRuntime;
 import io.questdb.griffin.batch.BatchSource;
 import io.questdb.griffin.batch.BatchView;
+import io.questdb.griffin.batch.BufferOwner;
 import io.questdb.griffin.batch.BufferPool;
+import io.questdb.griffin.batch.ColumnBuffer;
+import io.questdb.griffin.batch.ColumnView;
 import io.questdb.griffin.batch.ExecutionMemory;
 import io.questdb.griffin.batch.KeptBlock;
 import io.questdb.griffin.batch.join.RuntimeFilter;
@@ -64,6 +67,7 @@ public final class BatchMerge implements BatchSource {
     private final BatchCopier copier;
     private final BitSet ended = new BitSet();
     private final boolean isAscending;
+    private final RecordMetadata metadata;
     private final BatchView output;
     // the head row of each source's current batch
     private final IntList rows = new IntList();
@@ -74,13 +78,15 @@ public final class BatchMerge implements BatchSource {
     // the sources whose current batch the merge has not read
     private final BitSet unfed = new BitSet();
     private long allocator;
-    // the description of the timestamps of a batch
+    // scratch native buffer for per-stream column descriptors and skip positions
     private final KeptBlock descriptor;
     private final @Nullable BufferPool pool;
     // per-source pooled copies used only when publishing unretainable input batches (e.g., decoded Parquet frames)
     private final @Nullable ObjList<BatchView> retainedBatches;
     private long demand = Long.MAX_VALUE;
     private long enoughRows = Long.MAX_VALUE;
+    // leading merged rows to skip without copying payload columns (set by direct downstream BatchLimit)
+    private long skipLeft;
     // the native merge of the timestamps, or 0 before the first batch of the execution
     private long streams;
     private @Nullable MemoryTracker tracker;
@@ -110,6 +116,7 @@ public final class BatchMerge implements BatchSource {
         this.timestampIndex = timestampIndex;
         this.isAscending = isAscending;
         this.copier = copier;
+        this.metadata = metadata;
         this.descriptor = new KeptBlock(memory);
         this.pool = pool;
         this.output = pool != null
@@ -177,6 +184,10 @@ public final class BatchMerge implements BatchSource {
         this.enoughRows = enoughRows;
     }
 
+    void setSkipRows(long skipRows) {
+        this.skipLeft = skipRows;
+    }
+
     @Override
     public void finishRead() {
         for (int i = 0, n = sources.size(); i < n; i++) {
@@ -200,74 +211,270 @@ public final class BatchMerge implements BatchSource {
 
     @Override
     public @Nullable BatchView next() {
-        int live = 0;
-        int last = -1;
-        for (int i = 0, n = sources.size(); i < n; i++) {
-            if (batches.getQuick(i) == null && !ended.get(i)) {
-                final BatchSource source = sources.getQuick(i);
-                source.demand(demand, enoughRows);
-                final BatchView batch = source.next();
-                if (batch == null) {
-                    ended.set(i);
-                } else {
-                    final BatchView ready = pool != null && !batch.canRetainColumns() ? copyIntoRetained(i, batch) : batch;
-                    batches.setQuick(i, ready);
-                    rows.setQuick(i, 0);
-                    unfed.set(i);
+        while (true) {
+            final long branchDemand = skipLeft > 0
+                    ? (demand > Long.MAX_VALUE - skipLeft ? Long.MAX_VALUE : demand + skipLeft)
+                    : demand;
+            final long branchEnough = skipLeft > 0
+                    ? (enoughRows > Long.MAX_VALUE - skipLeft ? Long.MAX_VALUE : enoughRows + skipLeft)
+                    : enoughRows;
+            int live = 0;
+            int last = -1;
+            for (int i = 0, n = sources.size(); i < n; i++) {
+                if (batches.getQuick(i) == null && !ended.get(i)) {
+                    final BatchSource source = sources.getQuick(i);
+                    source.demand(branchDemand, branchEnough);
+                    final BatchView batch = source.next();
+                    if (batch == null) {
+                        ended.set(i);
+                    } else {
+                        final BatchView ready = pool != null && !batch.canRetainColumns() ? copyIntoRetained(i, batch) : batch;
+                        batches.setQuick(i, ready);
+                        rows.setQuick(i, 0);
+                        unfed.set(i);
+                    }
+                }
+                if (batches.getQuick(i) != null) {
+                    live++;
+                    last = i;
                 }
             }
-            if (batches.getQuick(i) != null) {
-                live++;
-                last = i;
+            if (live == 0) {
+                return null;
+            }
+            if (live == 1) {
+                if (skipLeft > 0) {
+                    final BatchView batch = batches.getQuick(last);
+                    final int rowLo = rows.getQuick(last);
+                    final int avail = batch.getRowCount() - rowLo;
+                    if (skipLeft >= avail) {
+                        skipLeft -= avail;
+                        batches.setQuick(last, null);
+                        continue;
+                    }
+                    rows.setQuick(last, rowLo + (int) skipLeft);
+                    skipLeft = 0;
+                }
+                return rest(last);
+            }
+            for (int i = 0, n = sources.size(); i < n; i++) {
+                if (unfed.get(i)) {
+                    feed(i, batches.getQuick(i));
+                    unfed.unset(i);
+                }
+            }
+            if (skipLeft > 0) {
+                final int streamCount = sources.size();
+                final long posAddr = descriptor.get((long) streamCount * Integer.BYTES, tracker);
+                final int maxSkip = (int) Math.min(skipLeft, Integer.MAX_VALUE);
+                final int skipped = NativeSort.skipStreams(streams, maxSkip, posAddr, streamCount);
+                if (skipped == 0) {
+                    throw CairoException.nonCritical().put("unsorted stream batch");
+                }
+                for (int i = 0; i < streamCount; i++) {
+                    final BatchView batch = batches.getQuick(i);
+                    if (batch != null) {
+                        final int pos = Unsafe.getInt(posAddr + ((long) i << 2));
+                        rows.setQuick(i, pos);
+                        if (pos == batch.getRowCount()) {
+                            batches.setQuick(i, null);
+                        }
+                    }
+                }
+                skipLeft -= skipped;
+                continue;
+            }
+            // ends at the last row of a source's batch, as its next batch may rank before the rows of the others
+            final long step = NativeSort.stepStreams(streams, BatchRuntime.BATCH_ROW_COUNT);
+            final long n = Unsafe.getLong(step + NativeSort.STEP_COUNT_OFFSET);
+            if (n == 0) {
+                throw CairoException.nonCritical().put("unsorted stream batch");
+            }
+            long stretch = Unsafe.getLong(step + NativeSort.STEP_STRETCHES_OFFSET);
+            if (n == 1) {
+                final int source = Unsafe.getInt(stretch + NativeSort.STRETCH_STREAM_OFFSET);
+                final int lo = Unsafe.getInt(stretch + NativeSort.STRETCH_LO_OFFSET);
+                final int hi = Unsafe.getInt(stretch + NativeSort.STRETCH_HI_OFFSET);
+                final BatchView batch = batches.getQuick(source);
+                rows.setQuick(source, hi);
+                final int rowCount = batch.getRowCount();
+                if (hi == rowCount) {
+                    batches.setQuick(source, null);
+                }
+                if (lo == 0 && hi == rowCount) {
+                    return batch;
+                }
+                slice.slice(batch, lo, hi - lo);
+                return slice;
+            }
+            copier.clear(output);
+            if (canGatherNatively()) {
+                gatherNatively(stretch, n);
+                return output;
+            }
+            for (long i = 0; i < n; i++, stretch += NativeSort.STRETCH_SIZE) {
+                final int source = Unsafe.getInt(stretch + NativeSort.STRETCH_STREAM_OFFSET);
+                final int hi = Unsafe.getInt(stretch + NativeSort.STRETCH_HI_OFFSET);
+                final BatchView batch = batches.getQuick(source);
+                copier.append(batch, Unsafe.getInt(stretch + NativeSort.STRETCH_LO_OFFSET), hi, output);
+                rows.setQuick(source, hi);
+                if (hi == batch.getRowCount()) {
+                    batches.setQuick(source, null);
+                }
+            }
+            return output;
+        }
+    }
+
+    private boolean canGatherNatively() {
+        for (int s = 0, n = sources.size(); s < n; s++) {
+            final BatchView batch = batches.getQuick(s);
+            if (batch != null && (batch.hasRowIds() || batch.deferredProjection != null)) {
+                return false;
             }
         }
-        if (live == 0) {
-            return null;
+        return true;
+    }
+
+    private void gatherNatively(long stretches, long stretchCount) {
+        final int inputs = sources.size();
+        final int columnCount = metadata.getColumnCount();
+        final long end = stretches + stretchCount * NativeSort.STRETCH_SIZE;
+        int totalRows = 0;
+        for (long p = stretches; p < end; p += NativeSort.STRETCH_SIZE) {
+            totalRows += Unsafe.getInt(p + NativeSort.STRETCH_HI_OFFSET) - Unsafe.getInt(p + NativeSort.STRETCH_LO_OFFSET);
         }
-        if (live == 1) {
-            return rest(last);
-        }
-        for (int i = 0, n = sources.size(); i < n; i++) {
-            if (unfed.get(i)) {
-                feed(i, batches.getQuick(i));
-                unfed.unset(i);
+        final long descs = descriptor.get((long) inputs * NativeExpressions.COLUMN_DESC_SIZE, tracker);
+        for (int c = 0; c < columnCount; c++) {
+            final int type = metadata.getColumnType(c);
+            final int tag = ColumnType.tagOf(type);
+            SymbolTable symbols = null;
+            BufferOwner symbolOwner = null;
+            boolean hasErrors = false;
+            final int varKind = switch (tag) {
+                case ColumnType.VARCHAR -> NativeSort.GATHER_VAR_VARCHAR;
+                case ColumnType.STRING, ColumnType.ARRAY_STRING -> NativeSort.GATHER_VAR_STRING;
+                case ColumnType.BINARY -> NativeSort.GATHER_VAR_BINARY;
+                default -> -1;
+            };
+            boolean isFixedEligible = varKind < 0
+                    && tag != ColumnType.RECORD
+                    && ColumnView.layoutOf(type, false) == ColumnView.LAYOUT_FIXED;
+            boolean isVarEligible = varKind >= 0;
+            for (int s = 0; s < inputs; s++) {
+                final BatchView batch = batches.getQuick(s);
+                if (batch == null) {
+                    continue;
+                }
+                final ColumnView col = batch.getColumn(c);
+                if (symbols == null) {
+                    symbols = col.getSymbolTable();
+                    if (symbols != null) {
+                        symbolOwner = col.getSymbolOwner();
+                    }
+                }
+                if (col.hasRowErrors()) {
+                    hasErrors = true;
+                    isFixedEligible = false;
+                    isVarEligible = false;
+                    continue;
+                }
+                final int layout = col.getLayout();
+                if (isFixedEligible && layout != ColumnView.LAYOUT_FIXED && layout != ColumnView.LAYOUT_ABSENT) {
+                    isFixedEligible = false;
+                }
+                if (isVarEligible) {
+                    isVarEligible = switch (varKind) {
+                        case NativeSort.GATHER_VAR_VARCHAR ->
+                                (layout == ColumnView.LAYOUT_VARCHAR && !col.isAuxOnlyVarchar()) || layout == ColumnView.LAYOUT_ABSENT;
+                        case NativeSort.GATHER_VAR_STRING ->
+                                layout == ColumnView.LAYOUT_STRING || layout == ColumnView.LAYOUT_ABSENT;
+                        case NativeSort.GATHER_VAR_BINARY ->
+                                layout == ColumnView.LAYOUT_BINARY || layout == ColumnView.LAYOUT_ABSENT;
+                        default -> false;
+                    };
+                }
+            }
+            if (!hasErrors && isFixedEligible) {
+                describeColumnForGather(descs, inputs, c, type);
+                final ColumnBuffer buffer = output.getBuffer(c, type);
+                final long dst = buffer.appendFixedRows(totalRows);
+                NativeSort.gatherFixed(streams, descs, inputs, type, dst);
+                final ColumnView outCol = output.getColumn(c);
+                buffer.publish(outCol, symbols != null ? symbols : outCol.getSymbolTable());
+                if (symbols != null && outCol.getSymbolTable() == symbols) {
+                    outCol.setSymbolOwner(symbolOwner);
+                }
+            } else if (!hasErrors && isVarEligible) {
+                describeColumnForGather(descs, inputs, c, type);
+                final long dataBytes = NativeSort.varSize(streams, descs, inputs, varKind);
+                final ColumnBuffer buffer = output.getBuffer(c, type);
+                if (varKind != NativeSort.GATHER_VAR_VARCHAR) {
+                    buffer.initVarOffsetZero();
+                }
+                final long auxBytes = varKind == NativeSort.GATHER_VAR_VARCHAR
+                        ? ((long) totalRows << 4)
+                        : ((long) totalRows << 3);
+                final long baseDataOff = buffer.getDataAppendOffset();
+                final long dstAux = buffer.appendAuxBytes(auxBytes);
+                final long dstData = dataBytes > 0 ? buffer.appendDataBytes(dataBytes) : 0L;
+                NativeSort.gatherVar(streams, descs, inputs, varKind, dstAux, dstData, baseDataOff);
+                buffer.publish(output.getColumn(c), null);
+            } else {
+                appendColumnStretches(c, type, symbols, symbolOwner, stretches, end);
             }
         }
-        // ends at the last row of a source's batch, as its next batch may rank before the rows of the others
-        final long step = NativeSort.stepStreams(streams, BatchRuntime.BATCH_ROW_COUNT);
-        final long n = Unsafe.getLong(step + NativeSort.STEP_COUNT_OFFSET);
-        if (n == 0) {
-            throw CairoException.nonCritical().put("unsorted stream batch");
+        output.setRowCount(totalRows);
+        for (long p = stretches; p < end; p += NativeSort.STRETCH_SIZE) {
+            final int source = Unsafe.getInt(p + NativeSort.STRETCH_STREAM_OFFSET);
+            rows.setQuick(source, Unsafe.getInt(p + NativeSort.STRETCH_HI_OFFSET));
         }
-        long stretch = Unsafe.getLong(step + NativeSort.STEP_STRETCHES_OFFSET);
-        if (n == 1) {
-            final int source = Unsafe.getInt(stretch + NativeSort.STRETCH_STREAM_OFFSET);
-            final int lo = Unsafe.getInt(stretch + NativeSort.STRETCH_LO_OFFSET);
-            final int hi = Unsafe.getInt(stretch + NativeSort.STRETCH_HI_OFFSET);
-            final BatchView batch = batches.getQuick(source);
-            rows.setQuick(source, hi);
-            final int rowCount = batch.getRowCount();
-            if (hi == rowCount) {
-                batches.setQuick(source, null);
-            }
-            if (lo == 0 && hi == rowCount) {
-                return batch;
-            }
-            slice.slice(batch, lo, hi - lo);
-            return slice;
-        }
-        copier.clear(output);
-        for (long i = 0; i < n; i++, stretch += NativeSort.STRETCH_SIZE) {
-            final int source = Unsafe.getInt(stretch + NativeSort.STRETCH_STREAM_OFFSET);
-            final int hi = Unsafe.getInt(stretch + NativeSort.STRETCH_HI_OFFSET);
-            final BatchView batch = batches.getQuick(source);
-            copier.append(batch, Unsafe.getInt(stretch + NativeSort.STRETCH_LO_OFFSET), hi, output);
-            rows.setQuick(source, hi);
-            if (hi == batch.getRowCount()) {
-                batches.setQuick(source, null);
+        for (int s = 0; s < inputs; s++) {
+            final BatchView batch = batches.getQuick(s);
+            if (batch != null && rows.getQuick(s) == batch.getRowCount()) {
+                batches.setQuick(s, null);
             }
         }
-        return output;
+    }
+
+    private void describeColumnForGather(long descs, int inputs, int colIndex, int type) {
+        for (int s = 0; s < inputs; s++) {
+            final long desc = descs + (long) s * NativeExpressions.COLUMN_DESC_SIZE;
+            final BatchView batch = batches.getQuick(s);
+            if (batch != null) {
+                batch.getColumn(colIndex).describe(desc, type);
+            } else {
+                Unsafe.putInt(desc + NativeExpressions.COLUMN_DESC_LAYOUT_OFFSET, ColumnView.LAYOUT_ABSENT);
+                Unsafe.putInt(desc + NativeExpressions.COLUMN_DESC_TYPE_OFFSET, type);
+                Unsafe.putLong(desc + NativeExpressions.COLUMN_DESC_DATA_OFFSET, 0L);
+                Unsafe.putLong(desc + NativeExpressions.COLUMN_DESC_AUX_OFFSET, 0L);
+                Unsafe.putLong(desc + NativeExpressions.COLUMN_DESC_INDEX_OFFSET, 0L);
+            }
+        }
+    }
+
+    private void appendColumnStretches(
+            int colIndex,
+            int type,
+            @Nullable SymbolTable symbols,
+            @Nullable BufferOwner symbolOwner,
+            long stretches,
+            long end
+    ) {
+        final ColumnBuffer buffer = output.getBuffer(colIndex, type);
+        int outRow = 0;
+        for (long p = stretches; p < end; p += NativeSort.STRETCH_SIZE) {
+            final int source = Unsafe.getInt(p + NativeSort.STRETCH_STREAM_OFFSET);
+            final int lo = Unsafe.getInt(p + NativeSort.STRETCH_LO_OFFSET);
+            final int hi = Unsafe.getInt(p + NativeSort.STRETCH_HI_OFFSET);
+            buffer.appendColumnKeepingErrors(batches.getQuick(source).getColumn(colIndex), lo, hi, outRow, false);
+            outRow += hi - lo;
+        }
+        final ColumnView outCol = output.getColumn(colIndex);
+        buffer.publish(outCol, symbols != null ? symbols : outCol.getSymbolTable());
+        if (symbols != null && outCol.getSymbolTable() == symbols) {
+            outCol.setSymbolOwner(symbolOwner);
+        }
     }
 
     @Override
@@ -403,6 +610,7 @@ public final class BatchMerge implements BatchSource {
         }
         ended.clear();
         unfed.clear();
+        skipLeft = 0;
         if (streams != 0) {
             NativeSort.destroyStreams(streams);
             streams = 0;

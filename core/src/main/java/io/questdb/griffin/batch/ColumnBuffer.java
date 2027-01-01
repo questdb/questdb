@@ -489,6 +489,24 @@ public final class ColumnBuffer implements QuietCloseable {
         return data.appendAddressFor((long) count << ColumnType.pow2SizeOf(type));
     }
 
+    public long appendAuxBytes(long bytes) {
+        return aux.appendAddressFor(bytes);
+    }
+
+    public long appendDataBytes(long bytes) {
+        return data.appendAddressFor(bytes);
+    }
+
+    public long getDataAppendOffset() {
+        return data.getAppendOffset();
+    }
+
+    public void initVarOffsetZero() {
+        if (aux.getAppendOffset() == 0) {
+            aux.putLong(0);
+        }
+    }
+
     public void append128(long lo, long hi) {
         data.putLong128(lo, hi);
     }

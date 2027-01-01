@@ -27,6 +27,7 @@ package io.questdb.griffin.batch.sort;
 import io.questdb.griffin.batch.BatchCopier;
 import io.questdb.griffin.batch.BatchOpen;
 import io.questdb.griffin.batch.BatchOperator;
+import io.questdb.griffin.batch.BatchSource;
 import io.questdb.griffin.batch.BatchTraits;
 import io.questdb.griffin.batch.BatchView;
 import io.questdb.griffin.batch.ColumnView;
@@ -108,7 +109,9 @@ final class BatchSort implements BatchOperator {
         isEmitting = false;
         isProjecting = false;
         nextRow = 0;
-        rows.beginOpen(input, inputSize, this, open);
+        final BatchSource source = open.getInputSource();
+        final long inputBound = inputSize >= 0 ? inputSize : (source != null ? source.rowBound() : -1);
+        rows.beginOpen(input, inputSize, inputBound, this, open);
         reader.open(executionContext.getMemoryTracker(), payload != null ? payload.traits().ownedRowBytes() : 0, metrics);
         if (payload != null) {
             emitted.open(executionContext.getMemoryTracker());

@@ -99,8 +99,9 @@ final class KeyColumns implements Mutable {
     }
 
     /**
-     * Whether both sides have the same floating-point type (both FLOAT or both DOUBLE), where a join key compares raw
-     * bits and must normalize {@code -0.0} to {@code +0.0} via {@code + 0.0} before hashing.
+     * Whether both sides have the same floating-point type (both FLOAT or both DOUBLE). The batch engine's Rust
+     * KeyReader canonicalizes {@code -0.0} and {@code -NaN} natively, so filtering steps can key directly on plain
+     * matching floating-point columns without projecting {@code + 0.0}.
      */
     static boolean isFloatPair(int leftType, int rightType) {
         return leftType == rightType && LogicalPlans.isFloatingPoint(leftType);
@@ -112,9 +113,9 @@ final class KeyColumns implements Mutable {
 
     /**
      * Whether the conjunct equates a plain floating-point column of the step's input with a plain column of the rows
-     * before the step of the same floating-point type, so a filtering step can normalize {@code -0.0} to {@code +0.0}.
+     * before the step of the same floating-point type, so a batch filtering step can key on them directly.
      */
-    static boolean isNormalizedFloatStepKey(BoundExpression conjunct, OutputSchema output) {
+    static boolean isFloatStepKey(BoundExpression conjunct, OutputSchema output) {
         if (!isEquality(conjunct) || LogicalPlans.hasOuterColumn(conjunct)) {
             return false;
         }
@@ -234,57 +235,6 @@ final class KeyColumns implements Mutable {
         final JoinKind kind = input.getJoinType();
         return input.getInput() != null && !kind.isTemporal() && !(input.isDependent() && kind.isNulling()) && isComputable(side)
                 && (!isNullExtended(join, source, step) || nullRowEvaluator.overNullRow(side) instanceof ConstantExpression constant && constant.isNull());
-    }
-
-    /**
-     * Whether {@link #hasColumn} permits projecting a normalized {@code + 0.0} / {@code + 0.0f} key for a plain
-     * floating-point column on {@code source}. Addition of {@code +0.0} is pure and null-propagating.
-     */
-    boolean hasNormalizedFloatColumn(JoinPlan join, int source, int step) {
-        final JoinInput input = join.getInputs().getQuick(source);
-        final JoinKind kind = input.getJoinType();
-        return input.getInput() != null && !kind.isTemporal() && !(input.isDependent() && kind.isNulling());
-    }
-
-    /**
-     * The column of {@code input} that holds {@code side + 0.0} (or {@code + 0.0f} for FLOAT), normalizing
-     * {@code -0.0} to {@code +0.0} so bit-wise join hashing matches SQL equality on signed zeros.
-     */
-    int normalizedFloatColumnOf(JoinPlan join, JoinInput input, BoundExpression side, int type) throws SqlException {
-        if (side instanceof ColumnExpression col && context.isNormalizedFloatKey(col.getColumnId())
-                && isColumn(side, input.getSourceOutput(), type)) {
-            return col.getColumnId();
-        }
-        final ProjectPlan projection;
-        if (input.getInput() instanceof ProjectPlan project && projections.indexOf(project) > -1) {
-            projection = project;
-        } else {
-            projection = context.firstColumns(input.getInput(), input.getSourceOutput().getColumnCount());
-            projections.add(projection);
-            input.setInput(projection);
-        }
-        final OutputSchema output = projection.getOutput();
-        final int columnCount = output.getColumnCount();
-        final int columnId = projectNormalizedFloat(projection, side, type);
-        if (output.getColumnCount() > columnCount) {
-            join.getOutput().add(columnId, output.getColumnName(columnCount), output.getColumnType(columnCount), null, false, input.getBindingAlias());
-        }
-        return columnId;
-    }
-
-    /**
-     * Projects {@code value + 0.0} (DOUBLE) or {@code value + 0.0f} (FLOAT) onto {@code projection}, marking the
-     * resulting column as a normalized float key in {@link OptimiserContext}.
-     */
-    int projectNormalizedFloat(ProjectPlan projection, BoundExpression value, int type) throws SqlException {
-        final OutputSchema input = projection.getChild().getOutput();
-        final ConstantExpression zero = ColumnType.tagOf(type) == ColumnType.FLOAT
-                ? context.floatZero(value.getPosition())
-                : context.doubleZero(value.getPosition());
-        final BoundExpression normalized = context.bindCall("+", value.getPosition(), value, zero, input);
-        final int columnId = project(projection, normalized, type);
-        context.markNormalizedFloatKey(columnId);
-        return columnId;
     }
 
     /**

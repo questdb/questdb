@@ -115,6 +115,11 @@ public final class IndexScan implements QuietCloseable {
     private static final int MAX_COUNTED_ROWS = 64 * BatchRuntime.BATCH_ROW_COUNT;
     private static final int MAX_COUNT_PROBES_PER_RANGE = 4096;
     private static final int MAX_ESTIMATE_PROBES = 256;
+    private static final int SAMPLE_ESTIMATE_KEYS = 64;
+    private static final int BITMAP_KEY_PROBE_COST = 8;
+    private static final int PARQUET_COVERING_KEY_PROBE_COST = 8;
+    private static final int POSTING_KEY_PROBE_COST = 16;
+    private static final int POSTING_WINDOW_SHIFT = 17;
     private static final int MULTI_KEY_SHARE_DIVISOR = 20;
     private static final int SINGLE_KEY_SHARE_DIVISOR = 4;
     // Adaptive covering SYMBOL_PATTERN selectivity thresholds (denominator of row share)
@@ -201,6 +206,7 @@ public final class IndexScan implements QuietCloseable {
     // the rows of the keys at most, or -1 unless they were counted
     private long rowBound;
     private long sampledMatches;
+    private long sampledProbeCost;
     private long sampledRows;
     private int tableKeyColumnIndex = -1;
 
@@ -550,6 +556,10 @@ public final class IndexScan implements QuietCloseable {
         final int divisor = lastEffectiveDivisor > 0
                 ? lastEffectiveDivisor
                 : (keys.size() == 1 ? SINGLE_KEY_SHARE_DIVISOR : MULTI_KEY_SHARE_DIVISOR);
+        if (sampledProbeCost > 0 && sampledMatches <= sampledRows / divisor) {
+            return "at least " + sampledMatches + " of " + sampledRows + " sampled rows, threshold 1/" + divisor
+                    + " (" + keys.size() + " key probes)";
+        }
         return "at least " + sampledMatches + " of " + sampledRows + " sampled rows, threshold 1/" + divisor;
     }
 
@@ -704,7 +714,7 @@ public final class IndexScan implements QuietCloseable {
     private boolean isIndexForced() {
         return isKeyOrder
                 || kind == KEYS_SUBQUERY
-                || (coveringMapping != null && (kind != KEYS_PATTERN || isCoveringForced));
+                || (coveringMapping != null && isCoveringForced);
     }
 
     private void openKeys(TablePageFrameCursor cursor, SqlExecutionContext executionContext) throws SqlException {
@@ -863,18 +873,22 @@ public final class IndexScan implements QuietCloseable {
             return false;
         }
         final int partition = frame.getPartitionIndex();
-        if (isLatest || keyHi() - keyLo() > MAX_ESTIMATE_PROBES) {
+        if (isLatest) {
             if (!openPartition(frame)) {
                 return openNonParallelFrame(frame, partition);
             }
             return true;
         }
+        final int openKeyLo = keyLo();
+        final int openKeyHi = keyHi();
+        final int openKeyCount = openKeyHi - openKeyLo;
+        final boolean isSampled = openKeyCount > MAX_ESTIMATE_PROBES;
         final long frameLo = frame.getIndexRowLo();
         final long frameHi = frame.getIndexRowHi();
         final int cached = findCountedFrame(partition, frameLo, frameHi);
         if (cached >= 0) {
             final long cachedMatches = countedFrames.getQuick(cached + 3);
-            if (cachedMatches == 0) {
+            if (cachedMatches == 0 && !isSampled) {
                 frameMatches = 0;
                 return false;
             }
@@ -885,14 +899,15 @@ public final class IndexScan implements QuietCloseable {
                 final long cachedLo = countedFrames.getQuick(cached + 1);
                 final long cachedHi = countedFrames.getQuick(cached + 2);
                 if (cachedLo == frameLo && cachedHi == frameHi) {
-                    frameMatches = cachedMatches;
+                    frameMatches = isSampled ? Math.max(1L, cachedMatches) : cachedMatches;
                     return true;
                 }
                 if (frozenPostingReaders.getQuiet(partition) == null) {
                     final long span = cachedHi - cachedLo;
-                    frameMatches = span > 0
+                    final long scaled = span > 0
                             ? Math.min(frameRows, Math.max(1L, (long) Math.ceil((double) cachedMatches * frameRows / span)))
                             : 0;
+                    frameMatches = isSampled ? Math.max(1L, scaled) : scaled;
                     return frameMatches > 0;
                 }
             } else if (!openPartition(frame)) {
@@ -903,9 +918,44 @@ public final class IndexScan implements QuietCloseable {
         }
         final int slot = partition * BitmapSnapshot.SIZE;
         final AbstractPostingIndexReader posting = frozenPostingReaders.getQuiet(partition);
+        if (isSampled) {
+            final int sampleCount = SAMPLE_ESTIMATE_KEYS;
+            long sampleMatches = 0;
+            if (posting != null) {
+                for (int s = 0; s < sampleCount; s++) {
+                    if (metrics != null) {
+                        metrics.addMetric(PlanAnalysis.Metric.INDEX_MATCH_COUNTS, 1);
+                    }
+                    final int keyIdx = openKeyLo + (int) ((long) s * openKeyCount / sampleCount);
+                    final long matches = countMatches(posting, keys.get(keyIdx), frameLo, frameHi - 1);
+                    if (matches < 0) {
+                        frameMatches = -1;
+                        return true;
+                    }
+                    sampleMatches += matches;
+                }
+                final long est = (long) Math.ceil((double) sampleMatches * openKeyCount / sampleCount);
+                frameMatches = Math.min(frameRows, Math.max(1L, est));
+            } else {
+                if (metrics != null) {
+                    metrics.addMetric(PlanAnalysis.Metric.INDEX_MATCH_COUNTS, sampleCount);
+                }
+                for (int s = 0; s < sampleCount; s++) {
+                    final int keyIdx = openKeyLo + (int) ((long) s * openKeyCount / sampleCount);
+                    sampleMatches += BitmapSnapshot.countRows(snapshots, slot, keys, keyIdx, keyIdx + 1);
+                }
+                final long estPartitionMatches = Math.min(partitionRows, (long) Math.ceil((double) sampleMatches * openKeyCount / sampleCount));
+                final long denom = Math.max(frameRows, partitionRows);
+                final long scaled = estPartitionMatches > 0
+                        ? Math.min(frameRows, Math.max(1L, (long) Math.ceil((double) estPartitionMatches * frameRows / denom)))
+                        : 1L;
+                frameMatches = Math.min(frameRows, Math.max(1L, scaled));
+            }
+            return true;
+        }
         if (posting != null) {
             frameMatches = 0;
-            for (int i = keyLo(); i < keyHi(); i++) {
+            for (int i = openKeyLo; i < openKeyHi; i++) {
                 if (metrics != null) {
                     metrics.addMetric(PlanAnalysis.Metric.INDEX_MATCH_COUNTS, 1);
                 }
@@ -919,9 +969,9 @@ public final class IndexScan implements QuietCloseable {
         } else {
             // the index counts the rows of the partition alone
             if (metrics != null) {
-                metrics.addMetric(PlanAnalysis.Metric.INDEX_MATCH_COUNTS, keyHi() - keyLo());
+                metrics.addMetric(PlanAnalysis.Metric.INDEX_MATCH_COUNTS, openKeyCount);
             }
-            final long matches = Math.min(partitionRows, BitmapSnapshot.countRows(snapshots, slot, keys, keyLo(), keyHi()));
+            final long matches = Math.min(partitionRows, BitmapSnapshot.countRows(snapshots, slot, keys, openKeyLo, openKeyHi));
             final long denom = Math.max(frameRows, partitionRows);
             frameMatches = matches > 0
                     ? Math.min(frameRows, Math.max(1L, (long) Math.ceil((double) matches * frameRows / denom)))
@@ -982,6 +1032,7 @@ public final class IndexScan implements QuietCloseable {
         parquetRows = 0;
         rowBound = -1;
         sampledMatches = 0;
+        sampledProbeCost = 0;
         sampledRows = 0;
         lastEffectiveDivisor = 0;
         lastMaxProbes = 0;
@@ -1026,6 +1077,7 @@ public final class IndexScan implements QuietCloseable {
         parquetRows = 0;
         rowBound = -1;
         sampledMatches = 0;
+        sampledProbeCost = 0;
         sampledRows = 0;
         lastEffectiveDivisor = 0;
         lastMaxProbes = 0;
@@ -1137,6 +1189,7 @@ public final class IndexScan implements QuietCloseable {
         firstNLimit = -1;
         rowBound = -1;
         sampledMatches = 0;
+        sampledProbeCost = 0;
         sampledRows = 0;
         lastEffectiveDivisor = 0;
         lastMaxProbes = 0;
@@ -1407,13 +1460,15 @@ public final class IndexScan implements QuietCloseable {
             isBriefFirst = false;
             isBriefTail = false;
         }
-        if (keyCount > maxProbes) {
+        if (kind == KEYS_PATTERN && keyCount > maxProbes) {
             isIndexRead = isIndexForced;
             return;
         }
-        final boolean isAdaptiveCoveringPattern = coveringMapping != null && kind == KEYS_PATTERN && !isCoveringForced;
+        final boolean isSampledKeys = keyCount > maxProbes;
+        final int probeKeyCount = isSampledKeys ? Math.min(SAMPLE_ESTIMATE_KEYS, maxProbes) : keyCount;
+        final boolean isAdaptiveCovering = coveringMapping != null && !isCoveringForced;
         final boolean isBrief = isBriefFirst || isBriefTail;
-        if ((isBrief && isIndexForced) || isBriefTail || (isBriefFirst && isAdaptiveCoveringPattern)) {
+        if ((isBrief && isIndexForced) || isBriefTail || (isBriefFirst && isAdaptiveCovering)) {
             isIndexRead = true;
             return;
         }
@@ -1425,8 +1480,10 @@ public final class IndexScan implements QuietCloseable {
         try {
             PageFrame frame = cursor.next();
             for (int partitions = 0; frame != null; partitions++) {
-                if (partitions >= ESTIMATE_PARTITION_COUNT && !BatchRuntime.isSmall(sampledMatches)
-                        && (sampledMatches > MAX_COUNTED_ROWS || partitions >= MAX_COUNTED_PARTITIONS)) {
+                if (partitions >= ESTIMATE_PARTITION_COUNT
+                        && (isSampledKeys
+                        || (!BatchRuntime.isSmall(sampledMatches)
+                        && (sampledMatches > MAX_COUNTED_ROWS || partitions >= MAX_COUNTED_PARTITIONS)))) {
                     return;
                 }
                 final IndexReader reader = indexReader(frame);
@@ -1436,7 +1493,7 @@ public final class IndexScan implements QuietCloseable {
                     hasNativeSampled = true;
                 }
                 final int divisor;
-                if (isAdaptiveCoveringPattern) {
+                if (isAdaptiveCovering) {
                     if (keyCount == 1) {
                         divisor = hasNativeSampled && isWideProjection
                                 ? COVERING_PATTERN_SINGLE_KEY_WIDE_DIVISOR
@@ -1474,14 +1531,28 @@ public final class IndexScan implements QuietCloseable {
                         }
                     }
                     sampledRows += deltaRows;
-                    final int[] keysArr = copyKeysToScratch(0, keyCount);
-                    final long maxMatches = isIndexForced ? Long.MAX_VALUE : Math.max(1L, sampledRows / divisor) + 1L;
-                    if (metrics != null) {
-                        metrics.addMetric(PlanAnalysis.Metric.INDEX_MATCH_COUNTS, keyCount);
+                    sampledProbeCost += partitionProbeCost(keyCount, deltaRows, isParquet, true, coveringMapping != null);
+                    if (!isIndexForced && partitions < ESTIMATE_PARTITION_COUNT && exceedsIndexCost(sampledMatches, sampledProbeCost, sampledRows, divisor)) {
+                        isIndexRead = false;
+                        return;
                     }
-                    final long matches = reader.estimateMatches(
+                    final int[] keysArr = isSampledKeys
+                            ? copySampledKeysToScratch(keyCount, probeKeyCount)
+                            : copyKeysToScratch(0, keyCount);
+                    final long remainingRowBudget = sampledProbeCost >= sampledRows
+                            ? 0L
+                            : Math.max(1L, (sampledRows - sampledProbeCost) / divisor - sampledMatches);
+                    final long maxMatches = isIndexForced
+                            ? Long.MAX_VALUE
+                            : isSampledKeys
+                              ? Math.max(1L, (long) Math.ceil((double) remainingRowBudget * probeKeyCount / keyCount)) + 1L
+                              : remainingRowBudget + 1L;
+                    if (metrics != null) {
+                        metrics.addMetric(PlanAnalysis.Metric.INDEX_MATCH_COUNTS, probeKeyCount);
+                    }
+                    final long rawMatches = reader.estimateMatches(
                             keysArr,
-                            keyCount,
+                            probeKeyCount,
                             tsLo,
                             tsHi,
                             maxMatches,
@@ -1490,13 +1561,16 @@ public final class IndexScan implements QuietCloseable {
                             executionContext.getCircuitBreaker()
                     );
                     remainingBlockHops -= reader.getLastEstimateBlockHops();
-                    if (matches < 0) {
+                    if (rawMatches < 0) {
                         sampledMatches = -1;
-                        isIndexRead = isIndexForced || (isAdaptiveCoveringPattern && keyCount == 1);
+                        isIndexRead = isIndexForced || (isAdaptiveCovering && keyCount == 1);
                         return;
                     }
+                    final long matches = isSampledKeys
+                            ? Math.min(deltaRows, (long) Math.ceil((double) rawMatches * keyCount / probeKeyCount))
+                            : rawMatches;
                     sampledMatches += matches;
-                    if (!isIndexForced && partitions < ESTIMATE_PARTITION_COUNT && sampledMatches > sampledRows / divisor) {
+                    if (!isIndexForced && partitions < ESTIMATE_PARTITION_COUNT && exceedsIndexCost(sampledMatches, sampledProbeCost, sampledRows, divisor)) {
                         isIndexRead = false;
                         return;
                     }
@@ -1516,10 +1590,20 @@ public final class IndexScan implements QuietCloseable {
                     rowLo = Math.min(rowLo, frame.getIndexRowLo());
                     rowHi = Math.max(rowHi, frame.getIndexRowHi());
                 }
-                sampledRows += rowHi - rowLo;
+                final long partRows = rowHi - rowLo;
+                sampledRows += partRows;
                 final AbstractPostingIndexReader posting = reader.unwrapBasePostingReader();
-                for (int i = 0; i < keyCount; i++) {
-                    final int key = keys.get(i);
+                if (!(reader instanceof IndexFwdNullReader) && !(reader instanceof IndexBwdNullReader)) {
+                    sampledProbeCost += partitionProbeCost(keyCount, partRows, isParquet, posting != null, coveringMapping != null);
+                }
+                if (!isIndexForced && partitions < ESTIMATE_PARTITION_COUNT && exceedsIndexCost(sampledMatches, sampledProbeCost, sampledRows, divisor)) {
+                    isIndexRead = false;
+                    return;
+                }
+                long partSampleMatches = 0;
+                for (int i = 0; i < probeKeyCount; i++) {
+                    final int keyIdx = isSampledKeys ? (int) ((long) i * keyCount / probeKeyCount) : i;
+                    final int key = keys.get(keyIdx);
                     if (metrics != null) {
                         metrics.addMetric(PlanAnalysis.Metric.INDEX_MATCH_COUNTS, 1);
                     }
@@ -1530,38 +1614,75 @@ public final class IndexScan implements QuietCloseable {
                         matches = bitmap.countMatchesInRange(key, rowLo, rowHi - 1, remainingBlockHops);
                         remainingBlockHops -= bitmap.getLastRangeCountBlockHops();
                     } else if (reader instanceof IndexFwdNullReader || reader instanceof IndexBwdNullReader) {
-                        matches = key == 0 ? rowHi - rowLo : 0;
+                        matches = key == 0 ? partRows : 0;
                     } else {
                         matches = -1;
                     }
                     if (matches < 0) {
                         sampledMatches = -1;
-                        isIndexRead = isIndexForced || (isAdaptiveCoveringPattern && keyCount == 1);
+                        isIndexRead = isIndexForced || (isAdaptiveCovering && keyCount == 1);
                         return;
                     }
-                    sampledMatches += matches;
-                    // later partitions could dilute the share, so this may reject an index that would have won, never the
-                    // reverse
-                    if (!isIndexForced && partitions < ESTIMATE_PARTITION_COUNT && sampledMatches > sampledRows / divisor) {
+                    if (isSampledKeys) {
+                        partSampleMatches += matches;
+                    } else {
+                        sampledMatches += matches;
+                        // later partitions could dilute the share, so this may reject an index that would have won, never the
+                        // reverse
+                        if (!isIndexForced && partitions < ESTIMATE_PARTITION_COUNT && exceedsIndexCost(sampledMatches, sampledProbeCost, sampledRows, divisor)) {
+                            isIndexRead = false;
+                            return;
+                        }
+                    }
+                }
+                final long partMatches;
+                if (isSampledKeys) {
+                    partMatches = Math.min(partRows, (long) Math.ceil((double) partSampleMatches * keyCount / probeKeyCount));
+                    sampledMatches += partMatches;
+                    if (!isIndexForced && partitions < ESTIMATE_PARTITION_COUNT && exceedsIndexCost(sampledMatches, sampledProbeCost, sampledRows, divisor)) {
                         isIndexRead = false;
                         return;
                     }
+                } else {
+                    partMatches = sampledMatches - earlierMatches;
                 }
-                countedFrames.add(partition);
-                countedFrames.add(rowLo);
-                countedFrames.add(rowHi);
-                countedFrames.add(sampledMatches - earlierMatches);
+                if (!isSampledKeys || partMatches > 0) {
+                    countedFrames.add(partition);
+                    countedFrames.add(rowLo);
+                    countedFrames.add(rowHi);
+                    countedFrames.add(partMatches);
+                }
                 if (isParquet && sampledMatches > earlierMatches) {
-                    parquetRows += rowHi - rowLo;
+                    parquetRows += partRows;
                 }
                 if (isBrief) {
                     return;
                 }
             }
-            rowBound = sampledMatches;
+            if (!isSampledKeys) {
+                rowBound = sampledMatches;
+            }
         } finally {
             cursor.toTop();
         }
+    }
+
+    private static boolean exceedsIndexCost(long sampledMatches, long sampledProbeCost, long sampledRows, int divisor) {
+        return sampledProbeCost >= sampledRows || sampledMatches > (sampledRows - sampledProbeCost) / divisor;
+    }
+
+    private static long partitionProbeCost(int keyCount, long partRows, boolean isParquet, boolean isPosting, boolean isCovering) {
+        if (keyCount <= MAX_ESTIMATE_PROBES) {
+            return 0;
+        }
+        if (isParquet) {
+            return (long) keyCount * (isCovering ? PARQUET_COVERING_KEY_PROBE_COST : BITMAP_KEY_PROBE_COST);
+        }
+        if (isPosting) {
+            final long windows = isCovering ? 1L : Math.max(1L, partRows >>> POSTING_WINDOW_SHIFT);
+            return (long) keyCount * POSTING_KEY_PROBE_COST * windows;
+        }
+        return (long) keyCount * BITMAP_KEY_PROBE_COST;
     }
 
     private long countPartitionRange(
@@ -1764,6 +1885,16 @@ public final class IndexScan implements QuietCloseable {
         }
         for (int i = 0; i < count; i++) {
             deltaKeysScratch[i] = keys.get(lo + i);
+        }
+        return deltaKeysScratch;
+    }
+
+    private int[] copySampledKeysToScratch(int keyCount, int sampleCount) {
+        if (deltaKeysScratch == null || deltaKeysScratch.length < sampleCount) {
+            deltaKeysScratch = new int[Math.max(16, sampleCount)];
+        }
+        for (int i = 0; i < sampleCount; i++) {
+            deltaKeysScratch[i] = keys.get((int) ((long) i * keyCount / sampleCount));
         }
         return deltaKeysScratch;
     }

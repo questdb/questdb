@@ -52,6 +52,7 @@ import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.BuildSide;
 import io.questdb.griffin.plan.logical.FilterPlan;
 import io.questdb.griffin.plan.logical.JoinInput;
+import io.questdb.griffin.plan.logical.JoinKey;
 import io.questdb.griffin.plan.logical.JoinKind;
 import io.questdb.griffin.plan.logical.JoinPlan;
 import io.questdb.griffin.plan.logical.LogicalPlan;
@@ -59,6 +60,7 @@ import io.questdb.griffin.plan.logical.LogicalPlans;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.ProjectPlan;
 import io.questdb.griffin.plan.logical.ScanPlan;
+import io.questdb.griffin.plan.logical.SetOperationPlan;
 import io.questdb.griffin.plan.logical.SortPlan;
 import io.questdb.griffin.plan.logical.UnnestSpec;
 import io.questdb.std.IntList;
@@ -115,20 +117,33 @@ final class DriverJoinPlanner {
         final boolean isPaired = step.getJoinType().isMasterNullExtensionRead();
         final BoundExpression residual = stepFilter(step);
         final boolean isObservedResidual = residual != null && SqlExecutionRequirements.isObserved(residual);
+        final BatchDelivery joinDelivery = generator.deliveries.of(join);
+        final boolean consumesTimestamp = LogicalPlans.consumesInputTimestamp(join, 0);
         final boolean isOrdered = !isPaired
-                && (isObservedResidual || generator.deliveries.of(join).mode() != BatchDelivery.Mode.UNORDERED || LogicalPlans.consumesInputTimestamp(join, 0));
+                && (isObservedResidual || joinDelivery.mode() != BatchDelivery.Mode.UNORDERED || consumesTimestamp);
+        // Order-sensitive joins must keep their probe side fixed: any residual with side effects,
+        // designated-timestamp consumers, LEFT_OUTER whenever any order is observed, or non-positional
+        // ordered/sequenced deliveries (e.g. result order or first()/last() token ordering).
+        // Positional deliveries (e.g. ORDER BY ... LIMIT N) on INNER/RIGHT/FULL still allow build-side
+        // rederivation because the probe order stays deterministic for the chosen build side.
+        final boolean isOrderPinned = isObservedResidual
+                || consumesTimestamp
+                || (isOrdered && (step.getJoinType() == JoinKind.LEFT_OUTER
+                        || joinDelivery.mode() == BatchDelivery.Mode.SEQUENCED
+                        || !joinDelivery.isPositional()));
         // a build whose rows are only counted keeps none
         final boolean isCountingRows = isCounting && residual == null;
         final BuildRowNumbers.Build numbered = numbers != null ? numbers.getBuild(position) : null;
         final int drivers = choice.stage().workers();
         final BuildSide plannedSide = JoinStepRules.buildSide(steps, position, state.observedDrivingPlans);
-        final boolean isRederivedBuildSide = !isCountingRows && numbered == null
+        final boolean isRederivedBuildSide = !isOrderPinned
                 && (drivers == 1 && state.parallelism().getDrivers() == 1
-                || !isOrdered && drivers == state.parallelism().getDrivers())
+                || drivers == state.parallelism().getDrivers())
                 && !feedsSharedProducer(join)
                 && !isDrivingSerial(steps, position)
                 && plannedSide != BuildSide.SMALLER
-                && JoinStepRules.canRederiveBuildSide(steps, position, state.observedDrivingPlans);
+                && JoinStepRules.canRederiveBuildSide(steps, position, state.observedDrivingPlans)
+                && !wouldDowngradeSymbolKey(step, masterOutput, master.metadata(), slaveOutput, slave.metadata(), plannedSide);
         final BuildSide side = isRederivedBuildSide
                 || !isOrdered && !isCountingRows && JoinStepRules.canBuildSmaller(steps, position, state.observedDrivingPlans)
                 ? BuildSide.SMALLER
@@ -234,7 +249,9 @@ final class DriverJoinPlanner {
                 // the drivers of the plan find the keys of the rows of a serial stage and lay them out faster than its one, also
                 // for a step that one driver probes
                 final LogicalPlan buildPlan = !isMasterBuilt ? step.getInput() : position == 1 ? steps.getQuick(0).getInput() : join;
-                built = Subplan.ofBuild(step.isKeyed() ? DriverRows.of(generator, building, buildPlan, state.parallelism().getDrivers()) : building);
+                built = Subplan.ofBuild(step.isKeyed() && state.parallelism().getDrivers() > 1
+                        ? DriverRows.of(generator, building, buildPlan, state.parallelism().getDrivers())
+                        : building);
                 master = slave = null;
                 if (drivers == 1 && state.parallelism().getDrivers() == 1
                         && (driving instanceof Subplan || driving instanceof DriverRows drivingRows && drivingRows.getDrivers() == 1 && !drivingRows.isShared())
@@ -557,6 +574,7 @@ final class DriverJoinPlanner {
         final boolean isDrivenInDrivers = choice.stage().workers() > 1 && !isDrivingSerial(steps, position);
         PlanRows master = joined;
         final PlanRows slave;
+        final int perBatchMark = pushUnionPerBatchSymbols(join, steps, position, choice);
         try {
             if (master == null) {
                 final LogicalPlan first = steps.getQuick(0).getInput();
@@ -570,8 +588,144 @@ final class DriverJoinPlanner {
         } catch (Throwable th) {
             Misc.free(master, th);
             throw th;
+        } finally {
+            generator.sets.popPerBatchSymbolColumns(perBatchMark);
         }
         return filtered(addProbe(master, slave, join, position, choice, isCounting, numbers), join, step);
+    }
+
+    /**
+     * Registers UNION ALL SYMBOL columns that are consumed solely as equality join keys on {@code step}, so
+     * {@link BatchSetPlanner} preserves each branch's native dictionary per batch instead of materializing a merged
+     * {@link io.questdb.griffin.batch.expr.SharedDictionaries.Common} dictionary across all rows.
+     */
+    private int pushUnionPerBatchSymbols(JoinPlan join, ObjList<JoinInput> steps, int position, StepChoice choice) {
+        final int mark = generator.sets.perBatchSymbolMark();
+        final JoinInput step = steps.getQuick(position);
+        final int drivers = choice.stage().workers();
+        if (!step.isKeyed()
+                || step.getNullKeyMatch() != null
+                || drivers != state.parallelism().getDrivers()
+                || feedsSharedProducer(join)
+                || isDrivingSerial(steps, position)
+                || JoinStepRules.isMarked(steps, position)
+                || JoinStepRules.isGated(steps, position)
+                || step.getJoinType() == JoinKind.OUTER_CROSS) {
+            return mark;
+        }
+        if (position == 1 && steps.getQuick(0).getInput() instanceof SetOperationPlan masterUnion) {
+            maybePushUnionSide(masterUnion, step, true, drivers);
+        }
+        if (step.getInput() instanceof SetOperationPlan slaveUnion) {
+            maybePushUnionSide(slaveUnion, step, false, drivers);
+        }
+        return mark;
+    }
+
+    private void maybePushUnionSide(SetOperationPlan union, JoinInput step, boolean isMaster, int expectedDrivers) {
+        if (union.isMerged()
+                || !union.isSymbolRestorationRequired()
+                || union.getSymbolColumns().size() == 0
+                || generator.sharedResults.isShared(union)
+                || (state.runtimeFilters != null && state.runtimeFilters.hasTargets(union))) {
+            return;
+        }
+        final OutputSchema unionOutput = union.getOutput();
+        final OutputSchema stepOutput = step.getOutput();
+        final BoundExpression residual = stepFilter(step);
+        final BoundExpression joinedFilter = step.getJoinedRowFilter();
+        final ObjList<JoinKey> keys = step.getKeys();
+        IntList cols = null;
+        final IntList unionSymCols = union.getSymbolColumns();
+        for (int i = 0, n = unionSymCols.size(); i < n; i++) {
+            final int colIdx = unionSymCols.getQuick(i);
+            final int colId = unionOutput.getColumnId(colIdx);
+            // Column must not escape the join step or be read by residuals/post-join filters.
+            if (stepOutput.getColumnIndexById(colId) >= 0) {
+                continue;
+            }
+            if (residual != null && LogicalPlans.readsColumn(residual, colId)) {
+                continue;
+            }
+            if (joinedFilter != null && LogicalPlans.readsColumn(joinedFilter, colId)) {
+                continue;
+            }
+            boolean isJoinKey = false;
+            for (int k = 0, kn = keys.size(); k < kn; k++) {
+                final JoinKey key = keys.getQuick(k);
+                if (key.getLookupKeyIndex() != -1) {
+                    continue;
+                }
+                final int keyColId = isMaster ? key.getMasterColumnId() : key.getSlaveColumnId();
+                if (keyColId == colId) {
+                    isJoinKey = true;
+                    break;
+                }
+            }
+            if (!isJoinKey || !allBranchesEmitSymbol(union, colIdx)) {
+                continue;
+            }
+            if (cols == null) {
+                cols = new IntList(unionSymCols.size());
+            }
+            cols.add(colIdx);
+        }
+        if (cols != null) {
+            generator.sets.pushPerBatchSymbolColumns(union, cols, expectedDrivers);
+        }
+    }
+
+    private boolean allBranchesEmitSymbol(SetOperationPlan union, int colIdx) {
+        for (int i = 0, n = union.inputCount(); i < n; i++) {
+            final LogicalPlan child = union.inputAt(i);
+            if (child instanceof SetOperationPlan nested
+                    && !nested.isMerged()
+                    && !nested.isSymbolRestorationRequired()
+                    && !generator.sharedResults.isShared(nested)) {
+                if (!allBranchesEmitSymbol(nested, colIdx)) {
+                    return false;
+                }
+            } else if (colIdx >= child.getOutput().getColumnCount()
+                    || !ColumnType.isSymbol(child.getOutput().getColumnType(colIdx))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Returns true when {@code plannedSide} builds a static-dictionary SYMBOL key against a non-static SYMBOL probe key
+     * (such as a UNION ALL with per-branch dictionaries), so widening {@code plannedSide} to {@link BuildSide#SMALLER}
+     * would force {@link JoinKeyColumns} to downgrade the key from SYMBOL to STRING and lose {@code BySymbol}.
+     */
+    private static boolean wouldDowngradeSymbolKey(
+            JoinInput step,
+            OutputSchema masterOutput,
+            RecordMetadata masterMeta,
+            OutputSchema slaveOutput,
+            RecordMetadata slaveMeta,
+            BuildSide plannedSide
+    ) {
+        final boolean isPlannedMasterBuilt = plannedSide == BuildSide.MASTER;
+        final ObjList<JoinKey> keys = step.getKeys();
+        for (int i = 0, n = keys.size(); i < n; i++) {
+            final JoinKey key = keys.getQuick(i);
+            if (key.getLookupKeyIndex() != -1) {
+                continue;
+            }
+            final int masterCol = masterOutput.getColumnIndexById(key.getMasterColumnId());
+            final int slaveCol = slaveOutput.getColumnIndexById(key.getSlaveColumnId());
+            if (!ColumnType.isSymbol(masterMeta.getColumnType(masterCol))
+                    || !ColumnType.isSymbol(slaveMeta.getColumnType(slaveCol))) {
+                continue;
+            }
+            final boolean isMasterStatic = masterMeta.isSymbolTableStatic(masterCol);
+            final boolean isSlaveStatic = slaveMeta.isSymbolTableStatic(slaveCol);
+            if (isPlannedMasterBuilt ? (isMasterStatic && !isSlaveStatic) : (isSlaveStatic && !isMasterStatic)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**

@@ -2245,7 +2245,8 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                                 expected.append(id).append('\t').append(tk).append('\n');
                             }
                         }
-                        final String sql = "SELECT t.id, b.w FROM (SELECT * FROM t WHERE id > 0) t JOIN (SELECT * FROM big WHERE k <= " + rows + ") b ON t." + key + " = b." + key;
+                        // Pin b as the build side so this test exercises b's 16,384-row partition threshold rather than building smaller t
+                        final String sql = "SELECT /*+ leading(t b) */ t.id, b.w FROM (SELECT * FROM t WHERE id > 0) t JOIN (SELECT * FROM big WHERE k <= " + rows + ") b ON t." + key + " = b." + key;
                         isPartitioned.set(false);
                         assertParallelBatchUnordered(compiler, context, sql, expected);
                         Assert.assertEquals(sql, rows >= threshold, isPartitioned.get());
@@ -4917,7 +4918,8 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                 }
                 return id;
             });
-            final String sql = "SELECT t.id, w.c, y.id FROM (SELECT * FROM t WHERE id > 0) t JOIN (SELECT * FROM w WHERE see_w(j) >= 0) w ON t.j = w.j"
+            // Pin w as the build side so this test exercises cancelling the in-flight build of w rather than building smaller t
+            final String sql = "SELECT /*+ leading(t w y) */ t.id, w.c, y.id FROM (SELECT * FROM t WHERE id > 0) t JOIN (SELECT * FROM w WHERE see_w(j) >= 0) w ON t.j = w.j"
                     + " JOIN (SELECT * FROM y WHERE fail_y(id) > 0) y ON w.c = y.c";
             final QueryEngine previousEngine = context.getQueryEngine();
             try {
@@ -5486,8 +5488,9 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                             "1\t10\n1\t20\n1\t30\n2\t40\n2\t50\n3\t60\n3\t70\n5\t10\n5\t20\n5\t30\n"
                     },
                     {
+                            // the light join hashes the smaller master and probes with the slave
                             "SELECT a.i, b.y FROM t a RIGHT JOIN u b ON a.x = b.x",
-                            "1\t30\n1\t20\n1\t10\n2\t50\n2\t40\n3\t70\n3\t60\n5\t30\n5\t20\n5\t10\nnull\t80\n",
+                            "5\t10\n1\t10\n5\t20\n1\t20\n5\t30\n1\t30\n2\t40\n2\t50\n3\t60\n3\t70\nnull\t80\n",
                             "1\t10\n1\t20\n1\t30\n2\t40\n2\t50\n3\t60\n3\t70\n5\t10\n5\t20\n5\t30\nnull\t80\n"
                     },
                     {

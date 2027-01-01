@@ -91,7 +91,6 @@ public final class FrameTable implements ExecutionMemory.Kept, QuietCloseable, S
     static final int INDEX_POSTING = 1;
     static final int INDEX_UNINIT = 0;
     private static final int[] EMPTY_INT_ARRAY = new int[0];
-    private static final int MAX_COVERING_PRIME_KEYS = 262_144;
     private final LongList bwdBitmapSnapshots = new LongList();
     private final ObjList<AbstractPostingIndexReader> bwdPostingReaders = new ObjList<>();
     private final KeptBlock description;
@@ -130,7 +129,6 @@ public final class FrameTable implements ExecutionMemory.Kept, QuietCloseable, S
         }
     };
     private SqlExecutionContext context;
-    private int @Nullable [] coveringPrimeScratch;
     // the decompressed pages the decode of the largest Parquet frame holds in this execution, or -1 before it is measured
     private long decodePageBytes = -1;
     // the most native bytes the decoded frames of one reader took at once in this execution, 0 before measured
@@ -786,12 +784,27 @@ public final class FrameTable implements ExecutionMemory.Kept, QuietCloseable, S
     }
 
     /**
+     * Lock-free probe of the cached backward index kind for {@code partitionIndex}.
+     */
+    int getPartitionIndexKind(int partitionIndex) {
+        return partitionIndexKind.getVolatile(partitionIndex);
+    }
+
+    /**
      * Lazily initializes and returns the backward index kind for {@code partitionIndex}
      * ({@link #INDEX_POSTING}, {@link #INDEX_BITMAP}, {@link #INDEX_ALL_NULL}, or
      * {@link #INDEX_FALLBACK_SCAN}). Hot path after first touch per partition is lock-free.
      * Also ensures the partition is opened before reading its index or frame addresses.
+     * When {@code primeKeys} is provided on an unsealed covering posting partition, only those
+     * distinct left-side keys are primed instead of every symbol in the partition.
      */
-    int ensurePartitionIndex(int partitionIndex, int rightKeyTableCol, @Nullable int[] requiredIncludes) {
+    int ensurePartitionIndex(
+            int partitionIndex,
+            int rightKeyTableCol,
+            @Nullable int[] requiredIncludes,
+            @Nullable int[] primeKeys,
+            int primeKeyCount
+    ) {
         final int cached = partitionIndexKind.getVolatile(partitionIndex);
         if (cached != INDEX_UNINIT) {
             return cached;
@@ -826,15 +839,10 @@ public final class FrameTable implements ExecutionMemory.Kept, QuietCloseable, S
                         posting.prepareForDetachedReads(EMPTY_INT_ARRAY, 0, null);
                         isCovered = true;
                     } else {
-                        final int keyCount = posting.getKeyCount();
-                        if (keyCount <= MAX_COVERING_PRIME_KEYS) {
-                            final int[] allKeys = ensureCoveringPrimeScratch(keyCount);
-                            posting.prepareForDetachedReads(allKeys, keyCount, requiredIncludes);
-                            isCovered = posting.hasPreparedCoveringColumns(requiredIncludes);
-                        } else {
-                            posting.prepareForDetachedReads(EMPTY_INT_ARRAY, 0, null);
-                            isCovered = false;
-                        }
+                        final int[] keysToPrime = primeKeys != null && primeKeyCount > 0 ? primeKeys : EMPTY_INT_ARRAY;
+                        final int countToPrime = primeKeys != null && primeKeyCount > 0 ? primeKeyCount : 0;
+                        posting.prepareForDetachedReads(keysToPrime, countToPrime, requiredIncludes);
+                        isCovered = posting.hasPreparedCoveringColumns(requiredIncludes);
                     }
                 } else {
                     posting.prepareForDetachedReads(EMPTY_INT_ARRAY, 0, null);
@@ -994,21 +1002,6 @@ public final class FrameTable implements ExecutionMemory.Kept, QuietCloseable, S
 
     void markIndexFrameEmpty(int frame) {
         indexFrameStates.setOrdered(frame, FRAME_EMPTY);
-    }
-
-    private int[] ensureCoveringPrimeScratch(int keyCount) {
-        int[] scratch = coveringPrimeScratch;
-        if (scratch == null || scratch.length < keyCount) {
-            final int oldLen = scratch != null ? scratch.length : 0;
-            final int newLen = Math.max(keyCount, Math.min(MAX_COVERING_PRIME_KEYS, Math.max(64, oldLen << 1)));
-            final int[] grown = new int[newLen];
-            for (int i = 0; i < newLen; i++) {
-                grown[i] = i;
-            }
-            coveringPrimeScratch = grown;
-            return grown;
-        }
-        return scratch;
     }
 
     private @Nullable Throwable releaseIndexState(@Nullable Throwable failure) {

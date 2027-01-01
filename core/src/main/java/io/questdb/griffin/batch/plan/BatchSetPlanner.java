@@ -51,6 +51,7 @@ import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ColumnExpression;
 import io.questdb.griffin.plan.logical.FilterPlan;
 import io.questdb.griffin.plan.logical.FunctionExpression;
+import io.questdb.griffin.plan.logical.LimitPlan;
 import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.PhysicalProperties;
@@ -79,6 +80,10 @@ import static io.questdb.griffin.batch.plan.PlanRules.requiresLiveGetters;
 final class BatchSetPlanner {
     private final CastColumnPredicate castColumnPredicate = new CastColumnPredicate();
     private final BatchPlanGenerator generator;
+    private final ObjList<SetOperationPlan> perBatchSymbolOps = new ObjList<>();
+    private final ObjList<IntList> perBatchSymbolCols = new ObjList<>();
+    private final IntList perBatchSymbolDrivers = new IntList();
+    private final ObjList<PlanRows> perBatchSymbolPlans = new ObjList<>();
     private final GenerationState state;
     private final BitSet symbolColumnsBuf = new BitSet();
 
@@ -87,14 +92,75 @@ final class BatchSetPlanner {
         this.state = generator.state;
     }
 
-    /**
-     * The columns of {@code operation}, which casts its branches: those that have one of {@code dictionaries} are SYMBOL.
-     */
+    int perBatchSymbolMark() {
+        return perBatchSymbolOps.size();
+    }
+
+    void pushPerBatchSymbolColumns(SetOperationPlan operation, IntList columns, int expectedDrivers) {
+        perBatchSymbolOps.add(operation);
+        perBatchSymbolCols.add(columns);
+        perBatchSymbolDrivers.add(expectedDrivers);
+    }
+
+    void popPerBatchSymbolColumns(int mark) {
+        perBatchSymbolOps.setPos(mark);
+        perBatchSymbolCols.setPos(mark);
+        perBatchSymbolDrivers.setPos(mark);
+        if (mark == 0) {
+            perBatchSymbolPlans.clear();
+        }
+    }
+
+    private @Nullable IntList perBatchSymbolColumns(SetOperationPlan operation) {
+        for (int i = perBatchSymbolOps.size() - 1; i >= 0; i--) {
+            if (perBatchSymbolOps.getQuick(i) == operation) {
+                return perBatchSymbolCols.getQuick(i);
+            }
+        }
+        return null;
+    }
+
+    private int perBatchSymbolExpectedDrivers(SetOperationPlan operation) {
+        for (int i = perBatchSymbolOps.size() - 1; i >= 0; i--) {
+            if (perBatchSymbolOps.getQuick(i) == operation) {
+                return perBatchSymbolDrivers.getQuick(i);
+            }
+        }
+        return -1;
+    }
+
+    private boolean isPerBatchSymbolPlan(PlanRows rows) {
+        for (int i = perBatchSymbolPlans.size() - 1; i >= 0; i--) {
+            if (perBatchSymbolPlans.getQuick(i) == rows) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isDirectDriverRows(PlanRows rows, int drivers) {
+        return rows instanceof DriverRows driven && !driven.isSerial() && driven.getDrivers() == drivers;
+    }
+
     private static GenericRecordMetadata castMetadata(SetOperationPlan operation, @Nullable ObjList<Handle<SharedDictionaries.Common>> dictionaries) {
+        return castMetadata(operation, dictionaries, null);
+    }
+
+    /**
+     * The columns of {@code operation}, which casts its branches: those that have one of {@code dictionaries} or
+     * preserve per-branch dictionaries in {@code perBatchSymbols} are SYMBOL.
+     */
+    private static GenericRecordMetadata castMetadata(
+            SetOperationPlan operation,
+            @Nullable ObjList<Handle<SharedDictionaries.Common>> dictionaries,
+            @Nullable IntList perBatchSymbols
+    ) {
         final GenericRecordMetadata metadata = new GenericRecordMetadata();
         for (int i = 0, n = operation.getOutput().getColumnCount(); i < n; i++) {
             final String name = Chars.toString(operation.getOutput().getColumnName(i));
-            metadata.add(dictionaries != null && dictionaries.getQuick(i) != null
+            final boolean isSymbol = (dictionaries != null && dictionaries.getQuick(i) != null)
+                    || (perBatchSymbols != null && perBatchSymbols.contains(i));
+            metadata.add(isSymbol
                     ? new TableColumnMetadata(name, ColumnType.SYMBOL, IndexType.NONE, 0, false, null)
                     : new TableColumnMetadata(name, operation.getCastTypes().getQuick(i)));
         }
@@ -184,23 +250,36 @@ final class BatchSetPlanner {
      * which the branches share: each translates the keys of its column, so that whatever reads the UNION compares keys.
      * The UNIONs of a chain, which restores the SYMBOLs at its end, use the dictionaries of the last.
      */
-    private @Nullable ObjList<Handle<SharedDictionaries.Common>> dictionaries(SetOperationPlan operation) {
+    private @Nullable ObjList<Handle<SharedDictionaries.Common>> dictionaries(
+            SetOperationPlan operation,
+            @Nullable IntList perBatchSymbols
+    ) {
         ObjList<Handle<SharedDictionaries.Common>> dictionaries = state.unionDictionaries.get(operation);
         if (dictionaries == null) {
             final IntList symbolColumns = operation.getSymbolColumns();
             if (!operation.isSymbolRestorationRequired() || symbolColumns.size() == 0) {
                 return null;
             }
-            dictionaries = new ObjList<>();
-            dictionaries.setAll(operation.getOutput().getColumnCount(), null);
             for (int i = 0, n = symbolColumns.size(); i < n; i++) {
-                dictionaries.setQuick(symbolColumns.getQuick(i), new Handle<>("dictionary of a UNION"));
+                final int colIdx = symbolColumns.getQuick(i);
+                if (perBatchSymbols != null && perBatchSymbols.contains(colIdx)) {
+                    continue;
+                }
+                if (dictionaries == null) {
+                    dictionaries = new ObjList<>();
+                    dictionaries.setAll(operation.getOutput().getColumnCount(), null);
+                }
+                dictionaries.setQuick(colIdx, new Handle<>("dictionary of a UNION"));
             }
-            state.unionDictionaries.put(operation, dictionaries);
+            if (dictionaries != null) {
+                state.unionDictionaries.put(operation, dictionaries);
+            }
         }
-        for (int i = 0, n = operation.inputCount(); i < n; i++) {
-            if (operation.inputAt(i) instanceof SetOperationPlan branch && !branch.isSymbolRestorationRequired() && !generator.sharedResults.isShared(branch)) {
-                state.unionDictionaries.put(branch, dictionaries);
+        if (dictionaries != null) {
+            for (int i = 0, n = operation.inputCount(); i < n; i++) {
+                if (operation.inputAt(i) instanceof SetOperationPlan branch && !branch.isSymbolRestorationRequired() && !generator.sharedResults.isShared(branch)) {
+                    state.unionDictionaries.put(branch, dictionaries);
+                }
             }
         }
         return dictionaries;
@@ -229,12 +308,26 @@ final class BatchSetPlanner {
             }
         }
         final LogicalPlan consumer = top >= base ? state.chain.getLast() : null;
-        final ObjList<Handle<SharedDictionaries.Common>> dictionaries = dictionaries(operation);
+        final IntList perBatchSymbols = operation.isMerged() ? null : perBatchSymbolColumns(operation);
+        final int perBatchDrivers = perBatchSymbols != null ? perBatchSymbolExpectedDrivers(operation) : -1;
+        final ObjList<Handle<SharedDictionaries.Common>> dictionaries = dictionaries(operation, perBatchSymbols);
+        final int nestedPerBatchMark = perBatchSymbolMark();
+        if (perBatchSymbols != null) {
+            for (int i = 0, n = operation.inputCount(); i < n; i++) {
+                if (operation.inputAt(i) instanceof SetOperationPlan branch
+                        && !branch.isMerged()
+                        && !branch.isSymbolRestorationRequired()
+                        && !generator.sharedResults.isShared(branch)) {
+                    pushPerBatchSymbolColumns(branch, perBatchSymbols, perBatchDrivers);
+                }
+            }
+        }
         PlanRows left = null;
         PlanRows right = null;
         PhysicalSource<?> source = null;
         try {
-            final boolean deferProjects = !operation.isMerged() && operation.getRightBranchSort() == null && dictionaries == null
+            final boolean deferProjects = !operation.isMerged() && operation.getRightBranchSort() == null
+                    && dictionaries == null && perBatchSymbols == null
                     && (deferOutput || consumer instanceof ProjectPlan || consumer instanceof FilterPlan);
             final boolean result = operation == state.deferredResultStage;
             left = unionBranch(operation.getLeft(), deferProjects, result);
@@ -252,21 +345,66 @@ final class BatchSetPlanner {
                     right = sorted((Subplan) right, operation.getRight().getOutput(), orderIndex, isDescending);
                 }
             }
+            final int drivers = state.parallelism().getDrivers();
+            final boolean canBeParallelUnion = !operation.isMerged()
+                    && !JoinStepRules.hasObservedDrivingPlan(operation, state.observedDrivingPlans)
+                    && (isDriven(left, drivers) || isDriven(right, drivers)) && !isDeferred(left) && !isDeferred(right);
+            // At T=1 with per-batch SYMBOL keys, build PhysicalConcat (Subplan) directly so the join does not wrap
+            // DriverRows(1) in DriverSegment.deliveredView (which overwrites branch 1+'s SymbolTable with branch 0's).
+            final boolean useParallelUnion = canBeParallelUnion && !(perBatchSymbols != null && perBatchDrivers == 1);
+            // Per-branch SYMBOL dictionaries are safe ONLY when neither this union nor any per-batch child crosses
+            // FanOutInput or a DriverSegment gather boundary.
+            final boolean canKeepPerBatch = perBatchSymbols != null
+                    && top < base
+                    && operation.getRightBranchSort() == null
+                    && (perBatchDrivers > 1
+                        ? useParallelUnion && drivers == perBatchDrivers
+                          && (!isPerBatchSymbolPlan(left) || isDirectDriverRows(left, drivers))
+                          && (!isPerBatchSymbolPlan(right) || isDirectDriverRows(right, drivers))
+                        : perBatchDrivers == 1
+                          && !useParallelUnion
+                          && (!isPerBatchSymbolPlan(left) || left instanceof Subplan)
+                          && (!isPerBatchSymbolPlan(right) || right instanceof Subplan));
+            final IntList effectivePerBatch = canKeepPerBatch ? perBatchSymbols : null;
+            ObjList<Handle<SharedDictionaries.Common>> effectiveDicts = dictionaries;
+            ObjList<Handle<SharedDictionaries.Common>> fallbackDicts = null;
+            if (perBatchSymbols != null && effectivePerBatch == null) {
+                final int colCount = operation.getOutput().getColumnCount();
+                fallbackDicts = new ObjList<>(colCount);
+                fallbackDicts.setAll(colCount, null);
+                for (int i = 0, n = perBatchSymbols.size(); i < n; i++) {
+                    fallbackDicts.setQuick(perBatchSymbols.getQuick(i), new Handle<>("dictionary of a UNION"));
+                }
+                if (dictionaries == null) {
+                    effectiveDicts = fallbackDicts;
+                } else {
+                    effectiveDicts = new ObjList<>(colCount);
+                    for (int i = 0; i < colCount; i++) {
+                        final Handle<SharedDictionaries.Common> fb = fallbackDicts.getQuick(i);
+                        effectiveDicts.add(fb != null ? fb : dictionaries.getQuick(i));
+                    }
+                }
+            }
             final GenericRecordMetadata metadata;
-            if (operation.isCastRequired()) {
-                metadata = castMetadata(operation, dictionaries);
-                left = cast(left, operation.getLeft(), metadata, dictionaries, operation.getPosition());
-                right = cast(right, operation.getRight(), metadata, dictionaries, operation.getRightPosition());
+            if (operation.isCastRequired() || effectiveDicts != null) {
+                metadata = castMetadata(operation, effectiveDicts, effectivePerBatch);
+                final ObjList<Handle<SharedDictionaries.Common>> leftDicts = fallbackDicts != null
+                        && dictionaries != null
+                        && state.unionDictionaries.get(operation.getLeft()) == dictionaries
+                        ? fallbackDicts : effectiveDicts;
+                final ObjList<Handle<SharedDictionaries.Common>> rightDicts = fallbackDicts != null
+                        && dictionaries != null
+                        && state.unionDictionaries.get(operation.getRight()) == dictionaries
+                        ? fallbackDicts : effectiveDicts;
+                left = cast(left, operation.getLeft(), metadata, leftDicts, operation.getPosition());
+                right = cast(right, operation.getRight(), metadata, rightDicts, operation.getRightPosition());
             } else {
                 metadata = GenericRecordMetadata.copyOfNew(left.metadata());
             }
             metadata.setTimestampIndex(PhysicalProperties.timestampIndex(operation));
             // the label of the operation, which the physical source that combines the branches shows over them
             final ExplainNode node = new ExplainNode(operation.isMerged() ? "Merge Union All" : "Union All").output(metadata).keepRows();
-            final int drivers = state.parallelism().getDrivers();
-            if (!operation.isMerged()
-                    && !JoinStepRules.hasObservedDrivingPlan(operation, state.observedDrivingPlans)
-                    && (isDriven(left, drivers) || isDriven(right, drivers)) && !isDeferred(left) && !isDeferred(right)) {
+            if (useParallelUnion) {
                 left = DriverRows.of(generator, left, operation.getLeft(), drivers);
                 right = DriverRows.of(generator, right, operation.getRight(), drivers);
                 final DriverRows rows = DriverRows.ofUnion(generator, (DriverRows) left, (DriverRows) right, operation, metadata, node);
@@ -277,7 +415,11 @@ final class BatchSetPlanner {
                     Misc.free(rows, th);
                     throw th;
                 }
-                return generator.driven(rows, base, top);
+                final PlanRows driven = generator.driven(rows, base, top);
+                if (effectivePerBatch != null) {
+                    perBatchSymbolPlans.add(driven);
+                }
+                return driven;
             }
             left = left.serial();
             right = right.serial();
@@ -303,12 +445,18 @@ final class BatchSetPlanner {
             }
             final PhysicalSource<?> builtSource = source;
             source = null;
-            return generator.pipeline(builtSource, metadata, base, top, null, ops);
+            final PlanRows serialOut = generator.pipeline(builtSource, metadata, base, top, null, ops);
+            if (effectivePerBatch != null) {
+                perBatchSymbolPlans.add(serialOut);
+            }
+            return serialOut;
         } catch (Throwable th) {
             Misc.free(source, th);
             Misc.free(left, th);
             Misc.free(right, th);
             throw th;
+        } finally {
+            popPerBatchSymbolColumns(nestedPerBatchMark);
         }
     }
 
@@ -321,8 +469,12 @@ final class BatchSetPlanner {
      */
     private @Nullable PlanRows tryParallelMerge(SetOperationPlan operation, int base, int top, int orderIndex, boolean isDescending,
                                                 BatchDelivery delivery) throws SqlException {
+        final LimitPlan briefLimit = delivery.limit();
+        final LimitPlan runtimeBriefLimit = briefLimit != null && BatchOperatorLowering.constantBounds(briefLimit) == null
+                ? briefLimit
+                : null;
         if (!state.parallelism().isParallel()
-                || delivery.isBrief()
+                || (briefLimit != null && (runtimeBriefLimit == null || BatchOpen.canSuspend(briefLimit.getLo(), briefLimit.getHi())))
                 || operation.getRightBranchSort() != null
                 || orderIndex < 0
                 || state.parallelMergeDeclined.contains(operation)
@@ -474,7 +626,7 @@ final class BatchSetPlanner {
                     .detail("order", generator.explainer.orderText(operation.getOutput(), orderIndex, isDescending, false))
                     .output(metadata).keepRows()
                     .choice(state.parallelism().parallel("merges time ranges in parallel"));
-            merge = new PhysicalParallelMerge(branches, metadata, orderIndex, !isDescending, drivers);
+            merge = new PhysicalParallelMerge(branches, metadata, orderIndex, !isDescending, drivers, runtimeBriefLimit);
         } catch (Throwable th) {
             freeCompiled(compiled, th);
             Misc.freeObjList(branches, th);

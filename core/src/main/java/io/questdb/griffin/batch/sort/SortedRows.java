@@ -430,7 +430,7 @@ final class SortedRows implements ExecutionMemory.Kept, PipelineSink, QuietClose
     /**
      * Begins the order of the open execution, unless its LIMIT keeps no row.
      */
-    private void beginOrder(SymbolTableSource input, long expectedRows) throws SqlException {
+    private void beginOrder(SymbolTableSource input, long expectedRows, long rowBound) throws SqlException {
         long limit = -1;
         int flags = ties.hasRowIds() ? NativeOrderBy.FLAG_HAS_IDS : 0;
         if (hasLocatedColumns()) {
@@ -476,10 +476,13 @@ final class SortedRows implements ExecutionMemory.Kept, PipelineSink, QuietClose
                     // so reading the backing SymbolMapReader's cached sorted key order is safe even
                     // when symbols is a SymbolTableView from a parallel TableScan / IoTableScan.
                     final SymbolMapReader reader = symbols.getBackingSymbolMapReader();
-                    if (reader != null && expectedRows > 0) {
+                    final long rankRows = expectedRows > 0
+                            ? expectedRows
+                            : (reader != null && reader.hasSortedKeys() ? rowBound : -1);
+                    if (reader != null && rankRows > 0) {
                         final int symbolCount = reader.getSymbolCount();
                         if (symbolCount > 0
-                                && (long) symbolCount * ROWS_PER_SYMBOL <= expectedRows
+                                && (long) symbolCount * ROWS_PER_SYMBOL <= rankRows
                                 && (long) symbolCount * Integer.BYTES * 2L <= freeBytes()) {
                             final DirectIntList list = sortedKeys.getQuick(i);
                             list.setMemoryTracker(tracker);
@@ -690,6 +693,10 @@ final class SortedRows implements ExecutionMemory.Kept, PipelineSink, QuietClose
      * the operation that the rounds of the order work for.
      */
     void beginOpen(SymbolTableSource input, long expectedRows, Object owner, BatchOpen open) throws SqlException {
+        beginOpen(input, expectedRows, expectedRows, owner, open);
+    }
+
+    void beginOpen(SymbolTableSource input, long expectedRows, long rowBound, Object owner, BatchOpen open) throws SqlException {
         final SqlExecutionContext executionContext = open.getExecutionContext();
         tracker = executionContext.getMemoryTracker();
         analysis = PlanAnalysis.of(executionContext);
@@ -712,11 +719,11 @@ final class SortedRows implements ExecutionMemory.Kept, PipelineSink, QuietClose
         if (bounds != null) {
             bounds.initFunctions(input, executionContext);
             if (bounds.isWaiting()) {
-                open.await(_ -> beginOrder(input, expectedRows));
+                open.await(_ -> beginOrder(input, expectedRows, rowBound));
                 return;
             }
         }
-        beginOrder(input, expectedRows);
+        beginOrder(input, expectedRows, rowBound);
     }
 
     /**

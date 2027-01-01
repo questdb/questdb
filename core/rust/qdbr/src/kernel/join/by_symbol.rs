@@ -75,6 +75,10 @@ struct CompactRows {
     keys: Block,
     /// Matching build row entry (`>= PRESENT`), parallel to `keys`.
     rows: Block,
+    /// Presence bitset over `0..=up_to`: bit `0` is set iff `null_entry > MISSING`, and bit
+    /// `probe_key + 1` is set iff `probe_key` has a matching entry in `keys`/`rows`.
+    bitset: Block,
+    bitset_words: usize,
     mask: usize,
     null_entry: u64,
     /// Probe symbol count covered when this map was built.
@@ -89,9 +93,35 @@ impl CompactRows {
         allocator: &QdbAllocator,
     ) -> KernelResult<Self> {
         let slots = capacity.max(16).next_power_of_two();
+        let bitset_words = (up_to as usize + 1).div_ceil(64);
         let keys = Block::zeroed(slots * size_of::<AtomicU32>(), allocator)?;
         let rows = Block::zeroed(slots * size_of::<AtomicU64>(), allocator)?;
-        Ok(Self { keys, rows, mask: slots - 1, null_entry, up_to })
+        let bitset = Block::zeroed(bitset_words * size_of::<AtomicU64>(), allocator)?;
+        if null_entry > MISSING {
+            // SAFETY: `bitset_words >= 1` and `bitset` holds aligned `AtomicU64` words.
+            unsafe { (*(bitset.ptr() as *const AtomicU64)).store(1, Ordering::Relaxed) };
+        }
+        Ok(Self {
+            keys,
+            rows,
+            bitset,
+            bitset_words,
+            mask: slots - 1,
+            null_entry,
+            up_to,
+        })
+    }
+
+    #[inline(always)]
+    fn bitset_slice(&self) -> &[u64] {
+        // SAFETY: `bitset` holds `bitset_words` initialized `u64` words, read immutably after publication.
+        unsafe { slice::from_raw_parts(self.bitset.ptr() as *const u64, self.bitset_words) }
+    }
+
+    #[inline(always)]
+    fn bitset_atomic(&self) -> &[AtomicU64] {
+        // SAFETY: `bitset` holds `bitset_words` aligned `AtomicU64` words.
+        unsafe { slice::from_raw_parts(self.bitset.ptr() as *const AtomicU64, self.bitset_words) }
     }
 
     #[inline(always)]
@@ -121,6 +151,7 @@ impl CompactRows {
     /// Lock-free insertion safe for concurrent reverse-build workers (distinct probe keys).
     #[inline(always)]
     fn insert_concurrent(&self, probe_key: u32, row: u64) {
+        debug_assert!(probe_key < self.up_to);
         let needle = probe_key.wrapping_add(1);
         let mask = self.mask;
         let keys = self.keys_atomic();
@@ -133,14 +164,46 @@ impl CompactRows {
                 Ok(_) => {
                     // SAFETY: this worker exclusively claimed `slot`.
                     unsafe { rows.get_unchecked(slot) }.store(row, Ordering::Relaxed);
-                    return;
+                    break;
                 }
                 Err(cur) if cur == needle => {
                     unsafe { rows.get_unchecked(slot) }.store(row, Ordering::Relaxed);
-                    return;
+                    break;
                 }
                 Err(_) => slot = (slot + 1) & mask,
             }
+        }
+        if probe_key < self.up_to {
+            let bit_idx = probe_key as usize + 1;
+            // SAFETY: `bit_idx <= up_to < bitset_words * 64`.
+            unsafe { self.bitset_atomic().get_unchecked(bit_idx >> 6) }
+                .fetch_or(1u64 << (bit_idx & 63), Ordering::Relaxed);
+        }
+    }
+
+    /// Looks up `word` known to have its presence bit set in `bitset` and `< up_to` or NULL.
+    #[inline(always)]
+    fn get_present(&self, word: u64) -> u64 {
+        if word >= self.up_to as u64 {
+            return self.null_entry;
+        }
+        let key = word as u32;
+        let needle = key + 1;
+        let mask = self.mask;
+        let keys = self.keys_slice();
+        let rows = self.rows_slice();
+        let mut slot = mix_symbol_key(key) & mask;
+        loop {
+            // SAFETY: `slot <= mask < keys.len() == rows.len()`.
+            let cur = unsafe { *keys.get_unchecked(slot) };
+            if cur == needle {
+                // SAFETY: occupied slot has a valid entry in `rows`.
+                return unsafe { *rows.get_unchecked(slot) };
+            }
+            if cur == 0 {
+                return MISSING;
+            }
+            slot = (slot + 1) & mask;
         }
     }
 
@@ -580,7 +643,7 @@ impl RowsBySymbol {
 
                 let target = if build_count <= COMPACT_MAX_BUILD {
                     let compact = match CompactRows::new(
-                        build_count.saturating_mul(2),
+                        build_count.saturating_mul(4),
                         null_entry,
                         up_to,
                         &self.allocator,
@@ -896,27 +959,84 @@ impl RowsBySymbol {
         mut at: u32,
     ) -> KernelResult<F> {
         let own_count = finder.own.count();
+        let up = compact.up_to as u64;
+        let grown = own_count.saturating_sub(compact.up_to) as u64;
+        let bs = compact.bitset_slice();
+        let takes_hits_only = found.taken().is_some();
+        let mut hits = [0u32; CHUNK];
         while pos < words.len() {
             let end = (pos + CHUNK).min(words.len());
             let chunk = &words[pos..end];
-            let out = &mut entries[..chunk.len()];
+            let mut hit_count = 0usize;
             let mut has_unknown = false;
-            for (entry, &word) in out.iter_mut().zip(chunk) {
-                *entry = compact.get(word, own_count);
-                has_unknown |= *entry == UNKNOWN;
+            for (i, &word) in chunk.iter().enumerate() {
+                let p = select_unpredictable(word < up, word.wrapping_add(1), 0) as usize;
+                has_unknown |= word.wrapping_sub(up) < grown;
+                // SAFETY: `p <= up < bs.len() * 64`.
+                let bit = (unsafe { *bs.get_unchecked(p >> 6) } >> (p & 63)) & 1;
+                // SAFETY: `hit_count <= i < CHUNK`.
+                unsafe { *hits.get_unchecked_mut(hit_count) = i as u32 };
+                hit_count += bit as usize;
             }
-            if has_unknown {
+            if !has_unknown {
+                if takes_hits_only {
+                    if hit_count > 0 {
+                        let hit_indices = &hits[..hit_count];
+                        let hit_entries = &mut entries[..hit_count];
+                        for (entry, &idx) in hit_entries.iter_mut().zip(hit_indices) {
+                            // SAFETY: `idx < chunk.len()`.
+                            let word = unsafe { *chunk.get_unchecked(idx as usize) };
+                            *entry = compact.get_present(word);
+                        }
+                        if asks_for_rows {
+                            for &entry in hit_entries.iter() {
+                                prefetch_row(
+                                    select_unpredictable(entry > MISSING, entry, there),
+                                    finder.stride,
+                                );
+                            }
+                        }
+                        for (&idx, &entry) in hit_indices.iter().zip(hit_entries.iter()) {
+                            // SAFETY: caller checked room, and each hit row comes once in order.
+                            unsafe { found.put(at + idx, entry, entry > MISSING) };
+                        }
+                    }
+                    at += chunk.len() as u32;
+                } else {
+                    let out = &mut entries[..chunk.len()];
+                    out.fill(MISSING);
+                    for &idx in &hits[..hit_count] {
+                        let idx = idx as usize;
+                        // SAFETY: `idx < chunk.len() == out.len()`.
+                        let word = unsafe { *chunk.get_unchecked(idx) };
+                        // SAFETY: `idx < out.len()`.
+                        unsafe { *out.get_unchecked_mut(idx) = compact.get_present(word) };
+                    }
+                    emit_chunk(
+                        out,
+                        asks_for_rows,
+                        finder.stride,
+                        there,
+                        &mut found,
+                        &mut at,
+                    );
+                }
+            } else {
+                let out = &mut entries[..chunk.len()];
+                for (entry, &word) in out.iter_mut().zip(chunk) {
+                    *entry = compact.get(word, own_count);
+                }
                 // SAFETY: forwarded to the caller.
                 unsafe { self.resolve_direct(chunk, out, finder) }?;
+                emit_chunk(
+                    out,
+                    asks_for_rows,
+                    finder.stride,
+                    there,
+                    &mut found,
+                    &mut at,
+                );
             }
-            emit_chunk(
-                out,
-                asks_for_rows,
-                finder.stride,
-                there,
-                &mut found,
-                &mut at,
-            );
             pos = end;
         }
         Ok(found)
@@ -1538,6 +1658,159 @@ mod tests {
         assert!(rows.reverse_job.lock().unwrap().is_none());
 
         drop((stale_job, live_job, rows, build, spec, allocator));
+        assert_eq!(tas.rss_mem_used(), 0);
+    }
+
+    /// P1-8: CompactRows probe-symbol bitset pre-filter matches INNER, LEFT, ANTI, NULLs,
+    /// low hit-rate misses, and dictionaries that grow past `up_to`.
+    #[test]
+    fn p1_8_compact_bitset_hits_misses_nulls_and_grown_dict() {
+        let tas = TestAllocatorState::new();
+        let allocator = tas.allocator();
+        let build_texts: Vec<Vec<u8>> = (0..100)
+            .map(|i| utf16(&format!("sym_{:05}", i * 20)))
+            .collect();
+        let (spec, build, _build_rel) = build_symbol_table(build_texts, true, &allocator);
+
+        // Large probe dictionary (>= REVERSE_MIN_PROBE = 4_096, > 4x build_count) forces ReverseState::Compact with bitset.
+        let probe_texts: Vec<Vec<u8>> = (0..6_000).map(|i| utf16(&format!("sym_{i:05}"))).collect();
+        let probe_dict = Dictionary::new(probe_texts, 2);
+        let probe_map = probe_dict.map();
+        let initial_sym = SymbolsDesc {
+            count: 5_000,
+            symbol_map: &raw const probe_map as u64,
+            ..*probe_dict.desc
+        };
+
+        // Trigger compact reverse build and probe low hit rate (~2%) + NULLs (`is_null_equal: true` matches 999_999).
+        let mut probe_keys: Vec<i32> = (0..5_000).collect();
+        probe_keys.push(i32::MIN); // NULL symbol key
+        let matched = collect_matched_longs(&spec, &build, &probe_keys, &initial_sym, &allocator);
+        let mut expected: HashSet<i64> = (0..100).collect();
+        expected.insert(999_999);
+        assert_eq!(matched.into_iter().collect::<HashSet<_>>(), expected);
+
+        // Verify reverse state actually built Compact with populated bitset.
+        let own = unsafe { Symbols::at(&raw const initial_sym as u64) }
+            .unwrap()
+            .unwrap();
+        let rows = build.table().unwrap().by_symbol.of(&own).unwrap().unwrap();
+        assert!(
+            matches!(rows.reverse.get(), Some(ReverseState::Compact(_))),
+            "expected ReverseState::Compact for sparse build over large probe dictionary"
+        );
+
+        // Probe a second time now that Compact is published, exercising search_compact directly.
+        let matched2 = collect_matched_longs(&spec, &build, &probe_keys, &initial_sym, &allocator);
+        assert_eq!(matched2.into_iter().collect::<HashSet<_>>(), expected);
+
+        // Now grow the probe dictionary past `up_to` (5_000 -> 6_000) and probe keys in [4_900..6_000)
+        // plus misses and NULLs to exercise the `has_unknown` fallback path cleanly.
+        let grown_sym = SymbolsDesc {
+            count: 6_000,
+            symbol_map: &raw const probe_map as u64,
+            ..*probe_dict.desc
+        };
+        let mut grown_probe: Vec<i32> = (4_900..6_000).collect();
+        grown_probe.push(i32::MIN);
+        let matched_grown =
+            collect_matched_longs(&spec, &build, &grown_probe, &grown_sym, &allocator);
+        assert_eq!(matched_grown, vec![999_999]);
+
+        // Also test LEFT join (`Found::taken().is_none()`) through Compact bitset path!
+        let mut rng = StdRng::seed_from_u64(0x5B_0099);
+        let build_texts_left: Vec<Vec<u8>> = (0..50)
+            .map(|i| utf16(&format!("sym_{:05}", i * 50)))
+            .collect();
+        let build_rows_l: Vec<Row> = build_texts_left
+            .iter()
+            .enumerate()
+            .map(|(i, text)| vec![Some(text.clone()), long(i as i64)])
+            .collect();
+        let mut build_rel_l = Relation::new(
+            vec![SqlType::SYMBOL, SqlType::LONG],
+            build_rows_l,
+            1,
+            &mut rng,
+        );
+        build_rel_l.dictionaries[0] = Some(Dictionary::new(build_texts_left, 1));
+        let left_keys = [KeyColumn {
+            ty: SqlType::SYMBOL,
+            build: 0,
+            probe: 0,
+            is_null_equal: false,
+        }];
+        let stored_l = [(0, SqlType::SYMBOL), (1, SqlType::LONG)];
+        let left_spec = Arc::try_new_in(
+            JoinSpec::new(
+                SpecParts {
+                    kind: JoinKind::Pairs { keeps_probe: true, keeps_build: false },
+                    extension: Extension::ByKeys,
+                    is_marked: false,
+                    is_counting: false,
+                    keys: &left_keys,
+                    stored: &stored_l,
+                    output: &[1],
+                    residual: None,
+                    extremes: None,
+                    deferred: None,
+                },
+                &allocator,
+            )
+            .unwrap(),
+            allocator.clone(),
+        )
+        .unwrap();
+        let left_build = Arc::new(Build::new(Arc::clone(&left_spec), 64, 0, &allocator).unwrap());
+        let mut bdrv = BuildDriver::new(Arc::clone(&left_spec), &allocator).unwrap();
+        let lasting = [0u8; 2];
+        for chunk in build_rel_l.rows.chunks(2_048) {
+            let batch = build_rel_l.batch(chunk, &mut rng);
+            assert!(unsafe {
+                bdrv.push(
+                    left_build.partitioning(),
+                    &batch.descs,
+                    chunk.len(),
+                    &lasting,
+                )
+            }
+            .unwrap());
+            batch.end();
+        }
+        left_build.finish(&mut bdrv).unwrap();
+        let syms_l = build_rel_l.symbols();
+        loop {
+            let tasks = unsafe { left_build.next_round(&syms_l, 1) }.unwrap();
+            if tasks == 0 {
+                break;
+            }
+            for task in 0..tasks {
+                left_build.merge(&mut bdrv, task).unwrap();
+            }
+        }
+        drop(bdrv);
+
+        let probe_subset: Vec<i32> = (0..1_000).collect();
+        let all_vals = collect_matched_longs(
+            &left_spec,
+            &left_build,
+            &probe_subset,
+            &initial_sym,
+            &allocator,
+        );
+        // 1_000 probe rows total; 20 match (0, 50, ..., 950) and 980 emit NULL (i64::MIN).
+        assert_eq!(all_vals.len(), 1_000);
+        assert_eq!(all_vals.iter().filter(|&&v| v != i64::MIN).count(), 20);
+
+        drop((
+            left_build,
+            build_rel_l,
+            left_spec,
+            rows,
+            build,
+            spec,
+            allocator,
+        ));
         assert_eq!(tas.rss_mem_used(), 0);
     }
 }

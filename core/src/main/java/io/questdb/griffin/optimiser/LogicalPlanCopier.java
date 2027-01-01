@@ -162,11 +162,7 @@ final class LogicalPlanCopier implements PlanExpressionVisitor, Mutable {
         for (int i = 0, n = output.getColumnCount(); i < n; i++) {
             final int columnId = output.getColumnId(i);
             if (columnIds.keyIndex(columnId) > -1) {
-                final int newId = context.newColumnId();
-                columnIds.put(columnId, newId);
-                if (context.isNormalizedFloatKey(columnId)) {
-                    context.markNormalizedFloatKey(newId);
-                }
+                columnIds.put(columnId, context.newColumnId());
             }
         }
     }

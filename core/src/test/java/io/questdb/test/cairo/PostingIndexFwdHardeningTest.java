@@ -100,24 +100,23 @@ public class PostingIndexFwdHardeningTest extends AbstractCairoTest {
                         Assert.assertEquals(14L, c1.next());
                         Assert.assertFalse(c1.hasNext());
 
-                        // Passing r1's cursor to r2 must NOT reuse c1.
+                        // P1-97: static detached cursor rebinds cleanly across forward readers without reallocating.
                         final CoveringRowCursor c2 = r2.getDetachedCursor(1, 0, 500, null, c1);
-                        try {
-                            Assert.assertNotSame("foreign cursor must not be reused across forward readers", c1, c2);
-                            Assert.assertTrue(c2.hasNext());
-                            Assert.assertEquals(100L, c2.next());
-                            Assert.assertTrue(c2.hasNext());
-                            Assert.assertEquals(200L, c2.next());
-                            Assert.assertFalse(c2.hasNext());
-                        } finally {
-                            Misc.free(c2);
-                        }
+                        Assert.assertSame("static detached cursor should rebind and reuse across forward readers", c1, c2);
+                        Assert.assertTrue(c2.hasNext());
+                        Assert.assertEquals(100L, c2.next());
+                        Assert.assertTrue(c2.hasNext());
+                        Assert.assertEquals(200L, c2.next());
+                        Assert.assertFalse(c2.hasNext());
 
-                        // Passing r1's own cursor back to r1 DOES reuse c1.
-                        final CoveringRowCursor c1Reused = r1.getDetachedCursor(1, 0, 500, null, c1);
+                        // Rebinding back to r1 reuses the same cursor and restores r1's rows cleanly.
+                        final CoveringRowCursor c1Reused = r1.getDetachedCursor(1, 0, 500, null, c2);
                         Assert.assertSame("same-owner detached cursor should be reused", c1, c1Reused);
                         Assert.assertTrue(c1Reused.hasNext());
                         Assert.assertEquals(11L, c1Reused.next());
+                        Assert.assertTrue(c1Reused.hasNext());
+                        Assert.assertEquals(14L, c1Reused.next());
+                        Assert.assertFalse(c1Reused.hasNext());
                     } finally {
                         Misc.free(c1);
                     }

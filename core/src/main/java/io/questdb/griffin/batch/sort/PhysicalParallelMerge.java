@@ -42,9 +42,12 @@ import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.engine.LimitBounds;
+import io.questdb.griffin.plan.logical.LimitPlan;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.QuietCloseable;
+import org.jetbrains.annotations.Nullable;
 
 /**
  * Physical segment input for {@link ParallelMergeInput}: merges {@code K >= 2} seekable table branches in timestamp order
@@ -56,6 +59,7 @@ import io.questdb.std.QuietCloseable;
  */
 public final class PhysicalParallelMerge extends PhysicalSegmentInput {
     private final ObjList<Branch> branches;
+    private final @Nullable LimitPlan briefLimit;
     private final BatchCopier copier;
     private final int drivers;
     private final boolean isAscending;
@@ -64,8 +68,20 @@ public final class PhysicalParallelMerge extends PhysicalSegmentInput {
     private boolean isFixed;
 
     public PhysicalParallelMerge(ObjList<Branch> branches, RecordMetadata metadata, int timestampIndex, boolean isAscending, int drivers) {
+        this(branches, metadata, timestampIndex, isAscending, drivers, null);
+    }
+
+    public PhysicalParallelMerge(
+            ObjList<Branch> branches,
+            RecordMetadata metadata,
+            int timestampIndex,
+            boolean isAscending,
+            int drivers,
+            @Nullable LimitPlan briefLimit
+    ) {
         assert branches.size() >= 2;
         this.branches = branches;
+        this.briefLimit = briefLimit;
         this.metadata = metadata;
         this.copier = BatchCopier.forExecution(metadata);
         this.timestampIndex = timestampIndex;
@@ -100,8 +116,16 @@ public final class PhysicalParallelMerge extends PhysicalSegmentInput {
             for (int b = 0, n = branches.size(); b < n; b++) {
                 tables.add(branches.getQuick(b).table.getFrames(scope));
             }
-            return new ParallelMergeInput(readers, tables, isAscending, ColumnType.isTimestampNano(metadata.getColumnType(timestampIndex)),
-                    isFixed, copier.fixedRowBytes());
+            final LimitBounds limitBounds = briefLimit != null
+                    ? PhysicalLimit.bounds(briefLimit, briefLimit.getChild().getOutput(), scope.getFunctionInstantiator(), scope.getExecutionContext())
+                    : null;
+            try {
+                return new ParallelMergeInput(readers, tables, isAscending, ColumnType.isTimestampNano(metadata.getColumnType(timestampIndex)),
+                        isFixed, copier.fixedRowBytes(), limitBounds);
+            } catch (Throwable th) {
+                Misc.free(limitBounds, th);
+                throw th;
+            }
         } catch (Throwable th) {
             Misc.freeObjList(readers, th);
             throw th;

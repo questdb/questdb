@@ -323,8 +323,9 @@ public final class JoinStepRules {
             final LogicalPlan master = steps.getQuick(0).getInput();
             final LogicalPlan slave = step.getInput();
             // only the first step reads its master from an input, which reports its rows; JoinSides handles
-            // the master knowing its count (FEW_ROWS threshold) when the slave is a filtered scan, while an
-            // unordered GROUP BY slave or a filtered master against an unfiltered slave builds the slave directly
+            // the master knowing its count when the slave is a filtered scan, while an unordered GROUP BY slave
+            // or a filtered master against an unfiltered slave builds the slave directly in the plan and lets
+            // open-time rederivation choose when eligible
             return index == 1
                     && canReportRows(master, false)
                     && (canReportRows(slave, false) || isOrderedBoundSource(slave))
@@ -337,23 +338,36 @@ public final class JoinStepRules {
     }
 
     /**
-     * Whether an unpinned first-step INNER hash join with a {@link io.questdb.griffin.plan.logical.BuildSideRule} can
-     * re-derive its build side at execution open time across cached-factory reuses when table row counts change.
+     * Whether an unpinned first-step light-hash keyed INNER, FULL, RIGHT, or LEFT join can re-derive its
+     * build side at execution open time from reported sizes and row bounds (including across cached-plan
+     * reuses and filtered inputs). Callers must still enforce order preservation for LEFT_OUTER and
+     * order-observing consumers.
      */
     public static boolean canRederiveBuildSide(ObjList<JoinInput> steps, int index, ObjIntHashMap<LogicalPlan> observedCache) {
         final JoinInput step = steps.getQuick(index);
-        return index == 1
-                && step.getJoinType() == JoinKind.INNER
-                && step.isKeyed()
-                && step.getBuildSideRule() != null
-                && step.getHintedBuildSide() == null
-                && !isMarked(steps, index)
-                && !isGated(steps, index)
-                && canReportRows(steps.getQuick(0).getInput(), false)
-                && canReportRows(step.getInput(), false)
+        if (index != 1
+                || !step.isKeyed()
+                || step.getAlgorithm() != JoinInput.Algorithm.LIGHT_HASH
+                || step.getHintedBuildSide() != null
+                || step.getBuildSide() == BuildSide.FIXED_MASTER
+                || isMarked(steps, index)
+                || isGated(steps, index)) {
+            return false;
+        }
+        final boolean isEligibleKind = switch (step.getJoinType()) {
+            case INNER, FULL_OUTER, RIGHT_OUTER, LEFT_OUTER -> true;
+            default -> false;
+        };
+        if (!isEligibleKind) {
+            return false;
+        }
+        final LogicalPlan master = steps.getQuick(0).getInput();
+        final LogicalPlan slave = step.getInput();
+        return canReportRows(master, true)
+                && canReportRows(slave, true)
                 && canProbeInParallel(stepFilter(step))
-                && !hasObservedDrivingPlan(steps.getQuick(0).getInput(), observedCache)
-                && !hasObservedDrivingPlan(step.getInput(), observedCache);
+                && !hasObservedDrivingPlan(master, observedCache)
+                && !hasObservedDrivingPlan(slave, observedCache);
     }
 
     /**

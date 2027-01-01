@@ -28,6 +28,7 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionRequirements;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.BoundExpressionRewriter.ConjunctTest;
+import io.questdb.griffin.plan.logical.ColumnExpression;
 import io.questdb.griffin.plan.logical.ExpressionVisitor;
 import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.JoinInput;
@@ -67,7 +68,7 @@ final class StepKeyProjection implements OptimiserPass {
             return TreeWalk.STOP;
         }
         if (KeyColumns.isStepKey(conjunct, step.getSourceOutput())
-                || step.getJoinType().isFiltering() && KeyColumns.isNormalizedFloatStepKey(conjunct, step.getSourceOutput())) {
+                || step.getJoinType().isFiltering() && KeyColumns.isFloatStepKey(conjunct, step.getSourceOutput())) {
             hasKeyableConjunct = true;
             return TreeWalk.STOP;
         }
@@ -162,24 +163,21 @@ final class StepKeyProjection implements OptimiserPass {
             isObservedKept = true;
             return false;
         }
-        final boolean isFloatFilterKey = step.getJoinType().isFiltering()
-                && KeyColumns.isNormalizedFloatStepKey(conjunct, step.getSourceOutput());
-        if (!isFloatFilterKey && !KeyColumns.isStepKey(conjunct, step.getSourceOutput())) {
+        final boolean isFloatKey = step.getJoinType().isFiltering()
+                && KeyColumns.isFloatStepKey(conjunct, step.getSourceOutput());
+        if (!isFloatKey && !KeyColumns.isStepKey(conjunct, step.getSourceOutput())) {
             return false;
         }
         final FunctionExpression call = (FunctionExpression) conjunct;
         final boolean isLeftMaster = LogicalPlans.columnReads(call.argumentAt(0), step.getSourceOutput()) == LogicalPlans.READS_OTHER_COLUMN;
         final BoundExpression master = call.argumentAt(isLeftMaster ? 0 : 1);
         final BoundExpression slave = call.argumentAt(isLeftMaster ? 1 : 0);
-        final int masterId;
-        final int slaveId;
-        if (isFloatFilterKey) {
-            masterId = keyColumns.normalizedFloatColumnOf(join, join.getOrderedInputs().getQuick(0), master, master.getDataType());
-            slaveId = keyColumns.normalizedFloatColumnOf(join, step, slave, slave.getDataType());
-        } else {
-            masterId = keyColumns.columnOf(join, join.getOrderedInputs().getQuick(0), master, KeyColumns.keyType(master.getDataType(), slave.getDataType()));
-            slaveId = keyColumns.columnOf(join, step, slave, KeyColumns.keyType(slave.getDataType(), master.getDataType()));
-        }
+        final int masterId = isFloatKey
+                ? ((ColumnExpression) master).getColumnId()
+                : keyColumns.columnOf(join, join.getOrderedInputs().getQuick(0), master, KeyColumns.keyType(master.getDataType(), slave.getDataType()));
+        final int slaveId = isFloatKey
+                ? ((ColumnExpression) slave).getColumnId()
+                : keyColumns.columnOf(join, step, slave, KeyColumns.keyType(slave.getDataType(), master.getDataType()));
         final OutputSchema output = join.getOutput();
         step.addKey(masterId, slaveId, context.joinedName(output, masterId), context.joinedName(output, slaveId), conjunct.getPosition());
         return true;

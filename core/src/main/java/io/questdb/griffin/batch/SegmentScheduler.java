@@ -28,6 +28,7 @@ import io.questdb.griffin.batch.join.RuntimeFilter;
 import io.questdb.cairo.CairoException;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.std.FiberLocal;
 import io.questdb.std.IntList;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
@@ -52,8 +53,8 @@ import org.jetbrains.annotations.Nullable;
  * drivers start with its rows. The first preparation to fail ends the execution and stops the others.
  */
 public final class SegmentScheduler {
-    // Active visited set for runtime-filter DAG traversals on the current thread; cleared and restored in finally.
-    private static final ThreadLocal<ObjHashSet<Object>> ACTIVE_VISITED = new ThreadLocal<>();
+    // Active visited set for runtime-filter DAG traversals on the current fiber/carrier; cleared and restored in finally.
+    private static final FiberLocal<VisitedSlot> ACTIVE_VISITED = new FiberLocal<>(VisitedSlot::new);
     // the RIGHT and FULL steps, in step order, and -1 for the late rows of another stage
     private final IntList outerSteps = new IntList(0);
     private final ObjList<RuntimeFilter> otherUnbuiltFilters = new ObjList<>(0);
@@ -140,7 +141,7 @@ public final class SegmentScheduler {
     }
 
     static boolean markVisited(Object node) {
-        final ObjHashSet<Object> active = ACTIVE_VISITED.get();
+        final ObjHashSet<Object> active = ACTIVE_VISITED.get().active;
         return active == null || active.add(node);
     }
 
@@ -148,15 +149,16 @@ public final class SegmentScheduler {
      * Collects every unbuilt runtime filter produced by scheduled preparations, visiting each DAG node once.
      */
     void collectUnbuiltProducedFilters(ObjList<RuntimeFilter> out) {
-        final ObjHashSet<Object> active = ACTIVE_VISITED.get();
+        final VisitedSlot slot = ACTIVE_VISITED.get();
+        final ObjHashSet<Object> active = slot.active;
         if (active == null) {
             final ObjHashSet<Object> visited = getVisited();
-            ACTIVE_VISITED.set(visited);
+            slot.active = visited;
             try {
                 collectUnbuiltProducedFiltersVisited(out, visited);
             } finally {
                 visited.clear();
-                ACTIVE_VISITED.set(null);
+                ACTIVE_VISITED.get().active = null;
             }
             return;
         }
@@ -164,15 +166,16 @@ public final class SegmentScheduler {
     }
 
     boolean hasUnreadyRuntimeFilter(ObjList<RuntimeFilter> candidates) {
-        final ObjHashSet<Object> active = ACTIVE_VISITED.get();
+        final VisitedSlot slot = ACTIVE_VISITED.get();
+        final ObjHashSet<Object> active = slot.active;
         if (active == null) {
             final ObjHashSet<Object> visited = getVisited();
-            ACTIVE_VISITED.set(visited);
+            slot.active = visited;
             try {
                 return hasUnreadyRuntimeFilterVisited(candidates, visited);
             } finally {
                 visited.clear();
-                ACTIVE_VISITED.set(null);
+                ACTIVE_VISITED.get().active = null;
             }
         }
         return hasUnreadyRuntimeFilterVisited(candidates, active);
@@ -326,9 +329,10 @@ public final class SegmentScheduler {
      * blocking the first blocked preparation. Returns {@code true} if at least one filter was bypassed.
      */
     private boolean breakRuntimeFilterCycle() {
-        final ObjHashSet<Object> previous = ACTIVE_VISITED.get();
+        final VisitedSlot slot = ACTIVE_VISITED.get();
+        final ObjHashSet<Object> previous = slot.active;
         final ObjHashSet<Object> visited = getVisited();
-        ACTIVE_VISITED.set(visited);
+        slot.active = visited;
         try {
             for (int i = 0, n = runs.size(); i < n; i++) {
                 final Run run = runs.getQuick(i);
@@ -380,7 +384,7 @@ public final class SegmentScheduler {
         } finally {
             singleFilter.clear();
             visited.clear();
-            ACTIVE_VISITED.set(previous);
+            ACTIVE_VISITED.get().active = previous;
         }
     }
 
@@ -395,9 +399,10 @@ public final class SegmentScheduler {
         if (runs.size() <= 1) {
             return false;
         }
-        final ObjHashSet<Object> previous = ACTIVE_VISITED.get();
+        final VisitedSlot slot = ACTIVE_VISITED.get();
+        final ObjHashSet<Object> previous = slot.active;
         final ObjHashSet<Object> visited = getVisited();
-        ACTIVE_VISITED.set(visited);
+        slot.active = visited;
         try {
             selfUnbuiltFilters.clear();
             visited.add(this);
@@ -427,8 +432,12 @@ public final class SegmentScheduler {
             return runs.getQuick(index).preparation.hasUnreadyRuntimeFilter(otherUnbuiltFilters);
         } finally {
             visited.clear();
-            ACTIVE_VISITED.set(previous);
+            ACTIVE_VISITED.get().active = previous;
         }
+    }
+
+    private static final class VisitedSlot {
+        @Nullable ObjHashSet<Object> active;
     }
 
     private boolean canStart(int index) {

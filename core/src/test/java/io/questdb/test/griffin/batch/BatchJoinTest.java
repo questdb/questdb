@@ -920,7 +920,9 @@ public class BatchJoinTest extends AbstractCairoTest {
                     for (String join : new String[]{"LEFT JOIN b ON a.k = b.k AND ", "LEFT JOIN b ON ", "RIGHT JOIN b ON a.k = b.k AND ", "JOIN b ON a.k = b.k AND "}) {
                         final String sql = "SELECT " + hint + "a.k, b.n FROM a " + join + "test_timestamp_counter(a.ts + b.n) > a.ts LIMIT 1";
                         TestTimestampCounterFactory.COUNTER.set(0);
-                        TestUtils.assertEquals(sql, "k\tn\n5\t1", rows(sql, compiler, context));
+                        // RIGHT JOIN builds the smaller 1-row table a and probes b, so b's first row (n=0) fails the residual and emits (null, 0) immediately
+                        final String expected = join.startsWith("RIGHT") ? "k\tn\nnull\t0" : "k\tn\n5\t1";
+                        TestUtils.assertEquals(sql, expected, rows(sql, compiler, context));
                         final long tested = TestTimestampCounterFactory.COUNTER.get();
                         LOG.info().$(sql).$(" tested ").$(tested).$();
                         final int drivers = hint.isEmpty() && !join.startsWith("LEFT") ? 5 : 1;
@@ -979,7 +981,8 @@ public class BatchJoinTest extends AbstractCairoTest {
             ((SqlExecutionContextImpl) context).with(breaker);
             try {
                 for (String key : new String[]{"k", "far"}) {
-                    final String sql = "SELECT p.id % 10 g, count(*) c, sum(b.v) s FROM p LEFT JOIN b ON p.%1$s = b.%1$s GROUP BY g".replace("%1$s", key);
+                    // Pin b (600k rows with 60% heavy key 7) as the build side so multi-round merge cancellation is exercised even though p is smaller (300k rows)
+                    final String sql = "SELECT /*+ leading(p b) */ p.id % 10 g, count(*) c, sum(b.v) s FROM p LEFT JOIN b ON p.%1$s = b.%1$s GROUP BY g".replace("%1$s", key);
                     context.setQueryEngine(QueryEngine.BATCH);
                     try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
                         // the drivers move rows to their partitions while they collect or in a round of its own, so

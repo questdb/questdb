@@ -126,7 +126,7 @@ public final class BatchOperatorLowering {
      */
     static boolean readsFewRows(LimitPlan limit) {
         final LimitBounds.Values bounds = constantBounds(limit);
-        return bounds == null || bounds.isFirstN() && BatchRuntime.isSmall(bounds.getHi() - bounds.getLo());
+        return bounds == null || bounds.isFirstN() && BatchRuntime.isSmall(bounds.getHi());
     }
 
     public static boolean isElided(ProjectPlan project, RecordMetadata base) {

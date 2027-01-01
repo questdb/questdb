@@ -84,7 +84,7 @@ final class SortedInput implements SegmentInput {
 
     private void openRows(BatchOpen open) throws SqlException {
         segment.deliverLocally(rows);
-        rows.beginOpen(segment, segment.reportedSize(), this, open);
+        rows.beginOpen(segment, segment.reportedSize(), segment.rowBound(), this, open);
     }
 
     @Override

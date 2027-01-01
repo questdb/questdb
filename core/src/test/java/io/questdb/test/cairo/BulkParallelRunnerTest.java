@@ -699,6 +699,89 @@ public class BulkParallelRunnerTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testQueryFiberRunnerYieldsBetweenItemsOnlyWhenQueuedWorkExists() throws Exception {
+        final TestWorkerPool pool = new TestWorkerPool("qf-yield-fair", 1, Metrics.DISABLED, WorkerPoolMode.FIBER_HOST);
+        assertMemoryLeak(() -> TestUtils.execute(pool, (localEngine, compiler, context) -> {
+            final FiberRuntime runtime = pool.getFiberRuntime();
+            Assert.assertNotNull(runtime);
+            final long cancelFlagAddr = Unsafe.malloc(Long.BYTES, MemoryTag.NATIVE_DEFAULT);
+            try {
+                final CountDownLatch finished = new CountDownLatch(1);
+                final AtomicReference<Throwable> failure = new AtomicReference<>();
+                final AtomicBoolean peerRan = new AtomicBoolean();
+                final AtomicBoolean peerRanBeforeItem1 = new AtomicBoolean();
+                final AtomicIntegerArray soloSeen = new AtomicIntegerArray(8);
+                final AtomicIntegerArray contendedSeen = new AtomicIntegerArray(8);
+
+                final FiberTask peerTask = new FiberTask() {
+                    @Override
+                    protected void onError(Throwable th) {
+                        failure.compareAndSet(null, th);
+                    }
+
+                    @Override
+                    protected boolean runStep() {
+                        peerRan.set(true);
+                        return true;
+                    }
+                };
+
+                final FiberTask ownerTask = new FiberTask() {
+                    @Override
+                    protected void onDone() {
+                        finished.countDown();
+                    }
+
+                    @Override
+                    protected void onError(Throwable th) {
+                        failure.compareAndSet(null, th);
+                        finished.countDown();
+                    }
+
+                    @Override
+                    protected boolean runStep() {
+                        SuspensionScope.enterTimerShards(localEngine.getTimerShards());
+                        final QueryFiberParallelRunner runner = new QueryFiberParallelRunner(localEngine, context);
+
+                        // 1. Solo execution: no queued work exists, every item runs cleanly once
+                        Unsafe.putLong(cancelFlagAddr, 0L);
+                        runner.run(8, 1, idx -> {
+                            Assert.assertFalse("solo run should observe no queued work", runtime.hasQueuedWork());
+                            soloSeen.incrementAndGet(idx);
+                        }, SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER, cancelFlagAddr);
+
+                        // 2. Contended execution on a 1-worker pool: item 0 enqueues a peer task;
+                        //    waiter-aware yield between items must let the peer run before item 1 starts.
+                        Unsafe.putLong(cancelFlagAddr, 0L);
+                        runner.run(8, 1, idx -> {
+                            contendedSeen.incrementAndGet(idx);
+                            if (idx == 0) {
+                                Assert.assertEquals(LaunchResult.LAUNCHED, runtime.launch(peerTask));
+                            } else if (idx == 1) {
+                                peerRanBeforeItem1.set(peerRan.get());
+                            }
+                        }, SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER, cancelFlagAddr);
+                        return true;
+                    }
+                };
+
+                Assert.assertEquals(LaunchResult.LAUNCHED, runtime.launch(ownerTask));
+                Assert.assertTrue("owner fiber timed out", finished.await(15, TimeUnit.SECONDS));
+                if (failure.get() != null) {
+                    throw new AssertionError("fiber failed", failure.get());
+                }
+                for (int i = 0; i < 8; i++) {
+                    Assert.assertEquals("solo item " + i, 1, soloSeen.get(i));
+                    Assert.assertEquals("contended item " + i, 1, contendedSeen.get(i));
+                }
+                Assert.assertTrue("queued peer fiber must execute on yield before bulk item 1", peerRanBeforeItem1.get());
+            } finally {
+                Unsafe.free(cancelFlagAddr, Long.BYTES, MemoryTag.NATIVE_DEFAULT);
+            }
+        }, configuration, LOG));
+    }
+
     private static void assertCopyQueueEmpty(MessageBus bus) {
         final long pub = bus.getCopyImportPubSeq().current();
         final long sub = bus.getCopyImportSubSeq().current();

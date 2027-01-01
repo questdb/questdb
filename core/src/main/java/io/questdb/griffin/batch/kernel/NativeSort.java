@@ -37,6 +37,10 @@ import static java.lang.foreign.ValueLayout.JAVA_LONG;
  * refused.
  */
 public final class NativeSort {
+    // variable-width gather kinds matching qdbr/src/kernel/sort/streams.rs
+    public static final int GATHER_VAR_BINARY = 2;
+    public static final int GATHER_VAR_STRING = 1;
+    public static final int GATHER_VAR_VARCHAR = 0;
     // a key: ints, the column it reads, the column type, the flags below, and one that qdbr sets
     public static final int KEY_COLUMN_OFFSET = 0;
     public static final int KEY_FLAGS_OFFSET = 8;
@@ -58,9 +62,13 @@ public final class NativeSort {
     private static final MethodHandle CREATE_STREAMS = NativeCalls.bind("qdb_sort_create_streams", JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_INT, JAVA_BYTE);
     private static final MethodHandle DESTROY_STREAMS = NativeCalls.bind("qdb_sort_destroy_streams", null, JAVA_LONG);
     private static final MethodHandle FEED_STREAM = NativeCalls.bind("qdb_sort_feed_stream", JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_LONG, JAVA_INT);
+    private static final MethodHandle GATHER_FIXED = NativeCalls.bind("qdb_sort_gather_fixed", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_INT, JAVA_LONG);
+    private static final MethodHandle GATHER_VAR = NativeCalls.bind("qdb_sort_gather_var", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_INT, JAVA_LONG, JAVA_LONG, JAVA_LONG);
     private static final MethodHandle SIZE_OF_KEY = NativeCalls.bindGetter("qdb_sort_key_desc_size");
     private static final MethodHandle SIZE_OF_STRETCH = NativeCalls.bindGetter("qdb_sort_stretch_size");
+    private static final MethodHandle SKIP_STREAMS = NativeCalls.bind("qdb_sort_skip_streams", JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_LONG, JAVA_INT);
     private static final MethodHandle STEP_STREAMS = NativeCalls.bind("qdb_sort_step_streams", JAVA_LONG, JAVA_LONG, JAVA_INT);
+    private static final MethodHandle VAR_SIZE = NativeCalls.bind("qdb_sort_var_size", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_INT);
 
     private NativeSort() {
     }
@@ -116,6 +124,61 @@ public final class NativeSort {
     public static long stepStreams(long streams, int maxRows) {
         try {
             return NativeCalls.check((long) STEP_STREAMS.invokeExact(streams, maxRows));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
+
+    /**
+     * Skips up to {@code maxRows} merged rows without copying payload columns, writing each stream's updated
+     * row cursor into {@code positions} ({@code streamCount} ints) and returning the number of rows skipped.
+     */
+    public static int skipStreams(long streams, int maxRows, long positions, int streamCount) {
+        try {
+            return (int) NativeCalls.check((long) SKIP_STREAMS.invokeExact(streams, maxRows, positions, streamCount));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
+
+    /**
+     * Gathers a fixed-width column of {@code type} from {@code streamCount} descriptors at {@code descs} into
+     * {@code dst} in the order computed by the last {@link #stepStreams}.
+     */
+    public static void gatherFixed(long streams, long descs, int streamCount, int type, long dst) {
+        try {
+            NativeCalls.check((long) GATHER_FIXED.invokeExact(streams, descs, streamCount, type, dst));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
+
+    /**
+     * Computes the data byte length required for {@link #gatherVar} over the last {@link #stepStreams}.
+     */
+    public static long varSize(long streams, long descs, int streamCount, int varKind) {
+        try {
+            return NativeCalls.check((long) VAR_SIZE.invokeExact(streams, descs, streamCount, varKind));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
+
+    /**
+     * Gathers a variable-width column ({@link #GATHER_VAR_VARCHAR}, {@link #GATHER_VAR_STRING}, or
+     * {@link #GATHER_VAR_BINARY}) from {@code streamCount} descriptors into {@code dstAux}/{@code dstData}.
+     */
+    public static void gatherVar(
+            long streams,
+            long descs,
+            int streamCount,
+            int varKind,
+            long dstAux,
+            long dstData,
+            long dstDataBaseOff
+    ) {
+        try {
+            NativeCalls.check((long) GATHER_VAR.invokeExact(streams, descs, streamCount, varKind, dstAux, dstData, dstDataBaseOff));
         } catch (Throwable th) {
             throw NativeCalls.rethrow(th);
         }
