@@ -4530,3 +4530,33 @@ fn mode_merge_step_frees_less_table_and_bounds_small_into_full_rehash() {
     }
     assert_eq!(tas.rss_mem_used(), 0);
 }
+
+#[test]
+fn w2_p1_105_mode_is_not_morsel_ordered() {
+    let tas = TestAllocatorState::new();
+    {
+        let alloc = tas.allocator();
+        let params = [bits(0.7), 0];
+        for &ty in &[
+            SqlType::SYMBOL,
+            SqlType::LONG,
+            SqlType::DOUBLE,
+            SqlType::STRING,
+            SqlType::VARCHAR,
+        ] {
+            let call = Call {
+                function: Function::Mode,
+                args: &[ty],
+                result: ty,
+                params: &params,
+                allocator: &alloc,
+            };
+            let agg = aggregate::<Views>(&call, Tier::detect()).unwrap();
+            assert!(
+                !agg.is_morsel_ordered(),
+                "mode({ty:?}) must accumulate across morsels in one driver state"
+            );
+        }
+    }
+    assert_eq!(tas.rss_mem_used(), 0);
+}

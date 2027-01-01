@@ -708,7 +708,7 @@ impl Apart {
                                 row_size,
                                 partitioning,
                                 arg_partitions,
-                                None,
+                                swwc,
                                 spilled_bytes,
                                 |tier, first, count, chunk_idx, _, dsts| {
                                     let words = word_chunks.get(chunk_idx).ok_or_else(|| {
@@ -843,7 +843,7 @@ impl Apart {
                         row_size,
                         partitioning,
                         arg_partitions,
-                        None,
+                        swwc,
                         spilled_bytes,
                         |tier, first, count, _, _, dsts| {
                             let mut chunk_args = packed;

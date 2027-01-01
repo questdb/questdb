@@ -1134,6 +1134,10 @@ impl<V: Values> Aggregate for Mode<V> {
         true
     }
 
+    fn is_morsel_ordered(&self) -> bool {
+        false
+    }
+
     fn init(&self, states: States) {
         states
             .iter()

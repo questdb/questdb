@@ -2690,3 +2690,146 @@ fn capped_concurrent_peer_drivers_push_admitting_race() {
     drop(allocator);
     assert_eq!(tas.rss_mem_used(), 0);
 }
+
+#[test]
+fn w2_m3_high_match_few_key_code_map_drops_admission_cap() {
+    use rand::Rng;
+    let tas = TestAllocatorState::new();
+    let allocator = tas.allocator();
+    let calls = [AggregateCall {
+        function: Function::CountStar,
+        args: &[],
+        result: SqlType::LONG,
+        params: &[],
+        condition: None,
+        position: 0,
+    }];
+
+    // 1. High-match 100-group pair (`GROUP BY s20, z5 LIMIT 95` shape): coupon-collector
+    //    admission sees >= 3x cap rows before hitting 95 groups -> drops cap cleanly!
+    {
+        let spec = shared(
+            GroupSpec::new(&[(0, SqlType::INT), (1, SqlType::INT)], &calls, &allocator).unwrap(),
+            &allocator,
+        )
+        .unwrap();
+        let mut grouping = Grouping::new(Arc::clone(&spec), 2, 0, 0, &allocator).unwrap();
+        grouping.set_admission_cap(95).unwrap();
+        let mut d0 = GroupDriver::new(Arc::clone(&spec), &allocator).unwrap();
+        let n = 4_000usize;
+        let mut rng = StdRng::seed_from_u64(0xC0DE_0095);
+        let mut k0 = Vec::with_capacity(n);
+        let mut k1 = Vec::with_capacity(n);
+        let mut oracle: HashMap<(i32, i32), i64> = HashMap::new();
+        for _ in 0..n {
+            let a = (rng.next_u32() % 20) as i32;
+            let b = (rng.next_u32() % 5) as i32;
+            k0.push(a);
+            k1.push(b);
+            *oracle.entry((a, b)).or_insert(0) += 1;
+        }
+        let cols = [
+            ColumnDesc {
+                layout: layout::FIXED,
+                ty: SqlType::INT.code(),
+                data: k0.as_ptr() as u64,
+                data_size: (n * 4) as u64,
+                identity_step: 1,
+                ..ColumnDesc::default()
+            },
+            ColumnDesc {
+                layout: layout::FIXED,
+                ty: SqlType::INT.code(),
+                data: k1.as_ptr() as u64,
+                data_size: (n * 4) as u64,
+                identity_step: 1,
+                ..ColumnDesc::default()
+            },
+        ];
+        unsafe {
+            d0.push(
+                &grouping,
+                &GroupInput {
+                    columns: &cols,
+                    rows: n,
+                    tokens: Tokens::From(0),
+                    lasting: &[],
+                },
+            )
+        }
+        .unwrap();
+        assert_eq!(
+            grouping.capped_state_for_test(),
+            STATE_DISABLED,
+            "high-match 95/100 pair must disable admission cap"
+        );
+        grouping.finish(&mut d0).unwrap();
+        let parts = grouping.next_round().unwrap();
+        for p in 0..parts {
+            grouping.merge(&mut d0, p).unwrap();
+        }
+        assert_eq!(grouping.next_round().unwrap(), 0);
+        assert_eq!(grouping.count().unwrap(), oracle.len());
+    }
+
+    // 2. Low-match 5,000-group pair with `cap = 95`: first 95 rows are almost all distinct
+    //    (seen < 3 * cap) -> STILL freezes cleanly (`STATE_FROZEN`)!
+    {
+        let spec = shared(
+            GroupSpec::new(&[(0, SqlType::INT), (1, SqlType::INT)], &calls, &allocator).unwrap(),
+            &allocator,
+        )
+        .unwrap();
+        let mut grouping = Grouping::new(Arc::clone(&spec), 2, 0, 0, &allocator).unwrap();
+        grouping.set_admission_cap(95).unwrap();
+        let mut d0 = GroupDriver::new(Arc::clone(&spec), &allocator).unwrap();
+        let n = 4_000usize;
+        let k0: Vec<i32> = (0..n as i32).map(|i| i % 5_000).collect();
+        let k1: Vec<i32> = (0..n as i32).map(|i| (i * 7) % 5_000).collect();
+        let cols = [
+            ColumnDesc {
+                layout: layout::FIXED,
+                ty: SqlType::INT.code(),
+                data: k0.as_ptr() as u64,
+                data_size: (n * 4) as u64,
+                identity_step: 1,
+                ..ColumnDesc::default()
+            },
+            ColumnDesc {
+                layout: layout::FIXED,
+                ty: SqlType::INT.code(),
+                data: k1.as_ptr() as u64,
+                data_size: (n * 4) as u64,
+                identity_step: 1,
+                ..ColumnDesc::default()
+            },
+        ];
+        unsafe {
+            d0.push(
+                &grouping,
+                &GroupInput {
+                    columns: &cols,
+                    rows: n,
+                    tokens: Tokens::From(0),
+                    lasting: &[],
+                },
+            )
+        }
+        .unwrap();
+        assert_eq!(
+            grouping.capped_state_for_test(),
+            STATE_FROZEN,
+            "low-match 95/5000 pair must still freeze admission cap"
+        );
+        grouping.finish(&mut d0).unwrap();
+        let parts = grouping.next_round().unwrap();
+        for p in 0..parts {
+            grouping.merge(&mut d0, p).unwrap();
+        }
+        assert_eq!(grouping.next_round().unwrap(), 0);
+        assert_eq!(grouping.count().unwrap(), 95);
+    }
+
+    drop(allocator);
+    assert_eq!(tas.rss_mem_used(), 0);
+}

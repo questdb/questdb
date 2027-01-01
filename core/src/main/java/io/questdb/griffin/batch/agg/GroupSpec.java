@@ -155,20 +155,30 @@ public final class GroupSpec {
     /**
      * Whether the states of the morsels of {@code plan}, which has no key, merge in the order of these, see
      * {@link NativeGroups#begin}: an aggregate rounds, and its digits are to be the same for any number of drivers that
-     * read the same morsels, or it merges in the order of its rows alone. A GROUP BY with a key does not promise the
-     * digits of its results.
+     * read the same morsels, or it merges in the order of its rows alone, or it collects an ordered list of values
+     * whose per-morsel scan-order merge avoids a single-threaded end-of-query sort. A GROUP BY with a key does not
+     * promise the digits of its results.
      */
     public static boolean isMorselOrdered(AggregatePlan plan) {
         if (plan.isSingleGroup()) {
             final ObjList<FunctionExpression> calls = plan.getAggregates();
             for (int i = 0, n = calls.size(); i < n; i++) {
                 final FunctionExpression call = calls.getQuick(i);
-                if (BatchAggregateCompiler.isRounded(call) || BatchAggregateCompiler.mergesInOrder(call)) {
+                if (BatchAggregateCompiler.isRounded(call)
+                        || BatchAggregateCompiler.mergesInOrder(call)
+                        || isOrderedListAggregate(call)) {
                     return true;
                 }
             }
         }
         return false;
+    }
+
+    private static boolean isOrderedListAggregate(FunctionExpression call) {
+        return switch (call.withoutAggregateFilters().getOverload().getAggregateLowering()) {
+            case ARRAY_AGG, STRING_AGG, TWAP -> true;
+            case null, default -> false;
+        };
     }
 
     /**
@@ -807,7 +817,7 @@ public final class GroupSpec {
     /**
      * Whether this grouping supports probe-only admission capping for unordered {@code GROUP BY ... LIMIT N}.
      * Rejects unkeyed, multi-set, stream, count-only, morsel-ordered, row-numbered, text-limited, order-merging,
-     * and update-failing aggregates so dropping unadmitted groups can never change query errors or semantics.
+     * growing-state, and update-failing aggregates.
      */
     boolean supportsAdmissionCap() {
         if (sets.size() != 1
@@ -829,15 +839,17 @@ public final class GroupSpec {
             if (family == null || BatchAggregateCompiler.mergesInOrder(call)) {
                 return false;
             }
-            final boolean isUpdateFallible = switch (family) {
-                case APPROX_MEDIAN, APPROX_PERCENTILE, ARRAY_AGG, ARRAY_ELEM_AVG, ARRAY_ELEM_MAX,
-                     ARRAY_ELEM_MIN, ARRAY_ELEM_SUM, SPARKLINE -> true;
+            final boolean isDisallowed = switch (family) {
+                case APPROX_COUNT_DISTINCT, APPROX_MEDIAN, APPROX_PERCENTILE, ARRAY_AGG, ARRAY_ELEM_AVG,
+                     ARRAY_ELEM_MAX, ARRAY_ELEM_MIN, ARRAY_ELEM_SUM, AVG_RESCALE, COUNT_DISTINCT, MODE,
+                     PERCENTILE_CONT, PERCENTILE_DISC, SPARKLINE, STRING_AGG, STRING_DISTINCT_AGG, TWAP -> true;
                 case FIRST, FIRST_NOT_NULL, LAST, LAST_NOT_NULL, ARG_MIN, ARG_MAX ->
-                        ColumnType.isArray(call.getDataType());
+                        ColumnType.isArray(call.getDataType()) || ColumnType.isVarSize(call.getDataType());
+                case MIN, MAX -> ColumnType.isVarSize(call.getDataType());
                 case SUM, AVG -> ColumnType.isDecimal(call.getDataType());
                 default -> false;
             };
-            if (isUpdateFallible) {
+            if (isDisallowed) {
                 return false;
             }
         }

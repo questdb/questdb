@@ -46,7 +46,7 @@ use crate::kernel::expr::input::{layout, ColumnDesc};
 use crate::kernel::expr::types::SqlType;
 use crate::kernel::fixtures::{long, read, Outputs, Relation, Row};
 use crate::kernel::group::evict::{min_hit_pct, HeavyHitterTable};
-use crate::kernel::group::hash::{fixed_chunk_for, Limits};
+use crate::kernel::group::hash::{fixed_chunk_for, merge_l2_bytes, min_ratio_for, Limits};
 use crate::kernel::group::inplace::{
     count_distinct_inplace, merge_arg_buffers_inplace, merge_state_buffers_inplace, InPlaceScratch,
 };
@@ -3647,44 +3647,44 @@ fn t3_heavy_hitter_cross_cpu_l1_l2_sizing_and_budget() {
         ),
     ];
     let spec_q04 = GroupSpec::new(&[(0, SqlType::LONG)], &[], &alloc).unwrap();
-    assert_eq!(min_hit_pct(&spec_q04), 45);
+    assert_eq!(min_hit_pct(&spec_q04), 50);
     let spec_q15 = GroupSpec::new(&[(0, SqlType::LONG)], &count_star, &alloc).unwrap();
-    assert_eq!(min_hit_pct(&spec_q15), 45);
+    assert_eq!(min_hit_pct(&spec_q15), 50);
     let spec_q35 = GroupSpec::new(
         &[(0, SqlType::LONG), (1, SqlType::INT)],
         &count_star,
         &alloc,
     )
     .unwrap();
-    assert_eq!(min_hit_pct(&spec_q35), 40);
+    assert_eq!(min_hit_pct(&spec_q35), 45);
     let spec_pair32 =
         GroupSpec::new(&[(0, SqlType::LONG), (1, SqlType::LONG)], &sum_long, &alloc).unwrap();
-    assert_eq!(min_hit_pct(&spec_pair32), 30);
+    assert_eq!(min_hit_pct(&spec_pair32), 38);
     let spec_avg_f = GroupSpec::new(&[(0, SqlType::INT)], &avg_filter, &alloc).unwrap();
-    assert_eq!(min_hit_pct(&spec_avg_f), 25);
+    assert_eq!(min_hit_pct(&spec_avg_f), 35);
     let spec_q33 = GroupSpec::new(&[(0, SqlType::VARCHAR)], &count_star, &alloc).unwrap();
-    assert_eq!(min_hit_pct(&spec_q33), 25);
+    assert_eq!(min_hit_pct(&spec_q33), 32);
     let spec_q16 = GroupSpec::new(
         &[(0, SqlType::LONG), (1, SqlType::VARCHAR)],
         &count_star,
         &alloc,
     )
     .unwrap();
-    assert_eq!(min_hit_pct(&spec_q16), 25);
+    assert_eq!(min_hit_pct(&spec_q16), 32);
     let spec_q34 = GroupSpec::new(
         &[(0, SqlType::INT), (1, SqlType::VARCHAR)],
         &count_star,
         &alloc,
     )
     .unwrap();
-    assert_eq!(min_hit_pct(&spec_q34), 25);
+    assert_eq!(min_hit_pct(&spec_q34), 32);
     let spec_q18 = GroupSpec::new(
         &[(0, SqlType::LONG), (1, SqlType::INT), (2, SqlType::VARCHAR)],
         &count_star,
         &alloc,
     )
     .unwrap();
-    assert_eq!(min_hit_pct(&spec_q18), 20);
+    assert_eq!(min_hit_pct(&spec_q18), 30);
 
     drop((
         spec_q04,
@@ -6019,7 +6019,10 @@ fn t3_heavy_hitter_bypass_plan_variants_and_u32_varchar_ipv4_symbol() {
                 unsafe { d.push(&g, &input) }.unwrap();
             }
             assert!(d.is_evicting() && d.evicting_is_frozen() == Some(true));
-            assert_eq!(d.spilled_arg_info().1, !two_vals);
+            assert!(
+                d.spilled_arg_info().1,
+                "ArgWord64One8 (16B) and ArgWord64Two8 (24B) must both use arg_swwc"
+            );
             g.finish(&mut d).unwrap();
             run_rounds(&g, &spec, &alloc, 4);
             let got = read_all_rows(&g, &spec, &alloc);
@@ -6997,5 +7000,1080 @@ fn sole_count_star_direct_count_topn_single_key_asc_and_desc_with_ties() {
     }
 
     drop((spec, alloc));
+    assert_eq!(tas.rss_mem_used(), 0);
+}
+
+#[test]
+fn w2_swwc_multiline_24_40_48_unaligned_prefix_nt_and_oom_all_tiers() {
+    let tas = TestAllocatorState::new();
+    let alloc = tas.allocator();
+    let part = Partitioning { prior_bits: 0, bits: 4 }; // 16 partitions
+
+    for &stride in &[24usize, 40, 48] {
+        assert!(SwwcBuffer::supports_stride(stride));
+        assert!(!SwwcBuffer::is_single_line_stride(stride));
+        for &isa in Isa::ALL {
+            if !isa.is_supported() {
+                continue;
+            }
+            let tier = Tier::new(isa).unwrap();
+            let mut spread = Spread::of_partitions_fixed_chunk(part, 8 << 10, &alloc).unwrap();
+            let mut swwc = SwwcBuffer::try_new(part, stride, &alloc)
+                .unwrap()
+                .expect("expected multiline SWWC allocation");
+            let mut spilled_bytes = 0usize;
+
+            // Prefix 1 single row into partition 0 via `Spread::place` so subsequent bursts in
+            // partition 0 land on a non-64B-aligned address (verifies lazy activation alignment
+            // guard before NT stores).
+            let mut expected: Vec<Vec<u8>> = vec![Vec::new(); part.count()];
+            let prefix_hash = 0u64;
+            let mut prefix_dst = [0u64; 1];
+            spread
+                .place(part, &[prefix_hash], stride, &mut prefix_dst)
+                .unwrap();
+            let prefix_row: Vec<u8> = (0..stride).map(|b| (0xA0 + b) as u8).collect();
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    prefix_row.as_ptr(),
+                    prefix_dst[0] as *mut u8,
+                    stride,
+                );
+            }
+            expected[0].extend_from_slice(&prefix_row);
+            spilled_bytes += stride;
+
+            // Phase 1 (below NT threshold): 3,000 rows covering full bursts + chunk growth.
+            let n1 = 3_000usize;
+            let mut hashes1 = Vec::with_capacity(n1);
+            let mut staged1 = vec![0u8; n1 * stride];
+            let shift = u64::BITS - part.bits;
+            for i in 0..n1 {
+                let p = (i * 7 + 3) % part.count();
+                let h = ((p as u64) << shift)
+                    | ((i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> part.bits);
+                hashes1.push(h);
+                let row = &mut staged1[i * stride..(i + 1) * stride];
+                for (b, slot) in row.iter_mut().enumerate() {
+                    *slot = ((i.wrapping_mul(13) ^ b.wrapping_mul(29)) & 0xFF) as u8;
+                }
+                expected[p].extend_from_slice(row);
+            }
+            unsafe {
+                swwc.scatter_staged(
+                    tier,
+                    part,
+                    &hashes1,
+                    staged1.as_ptr(),
+                    n1,
+                    &mut spread,
+                    &mut spilled_bytes,
+                )
+            }
+            .unwrap();
+            assert!(!swwc.has_nt_stores() && !swwc.has_crossed_nt_threshold());
+
+            // Phase 2 (above NT threshold): verify NT flag & alignment-safe multi-line stream.
+            spilled_bytes = NT_STORE_THRESHOLD_BYTES;
+            let n2 = 1_000usize;
+            let mut hashes2 = Vec::with_capacity(n2);
+            let mut staged2 = vec![0u8; n2 * stride];
+            for i in 0..n2 {
+                let p = i % part.count();
+                let h = ((p as u64) << shift)
+                    | ((i as u64).wrapping_mul(0x517C_C1B7_2722_0A95) >> part.bits);
+                hashes2.push(h);
+                let row = &mut staged2[i * stride..(i + 1) * stride];
+                for (b, slot) in row.iter_mut().enumerate() {
+                    *slot = ((i.wrapping_mul(17) ^ b.wrapping_mul(31) ^ 0x5A) & 0xFF) as u8;
+                }
+                expected[p].extend_from_slice(row);
+            }
+            unsafe {
+                swwc.scatter_staged(
+                    tier,
+                    part,
+                    &hashes2,
+                    staged2.as_ptr(),
+                    n2,
+                    &mut spread,
+                    &mut spilled_bytes,
+                )
+            }
+            .unwrap();
+            assert!(
+                swwc.has_crossed_nt_threshold(),
+                "stride={stride} isa={isa:?}"
+            );
+            assert_eq!(
+                swwc.has_nt_stores(),
+                HAS_FULL_LINE_64_NT,
+                "stride={stride} isa={isa:?}"
+            );
+
+            swwc.flush_all(tier, &mut spread, &mut spilled_bytes)
+                .unwrap();
+            assert_eq!(swwc.pending_rows(), 0);
+            assert!(!swwc.has_nt_stores() && !swwc.has_crossed_nt_threshold());
+            assert_eq!(spread.rows(), 1 + n1 + n2);
+
+            let mut bufs = crate::allocator::AcVec::new_in(alloc.clone());
+            let mut runs = crate::allocator::AcVec::new_in(alloc.clone());
+            for (p_idx, exp_bytes) in expected.iter().enumerate() {
+                bufs.clear();
+                spread.take(part, p_idx, stride, &mut bufs).unwrap();
+                assert_eq!(bufs.len(), 1);
+                // ~250 rows/partition (~6-12 KiB) must pack into <= 3 grown 8 KiB chunks
+                // via `RowBuffer::add_burst`, NOT 31-62 per-burst 192B/320B chunks.
+                assert!(
+                    bufs[0].chunk_count() <= 3,
+                    "stride={stride} isa={isa:?} part={p_idx} chunk_count={} (expected <= 3)",
+                    bufs[0].chunk_count()
+                );
+                let mut got = Vec::new();
+                for buf in bufs.iter_mut() {
+                    runs.clear();
+                    buf.runs(stride, &mut runs).unwrap();
+                    for run in runs.iter() {
+                        let slice =
+                            unsafe { std::slice::from_raw_parts(run.start, run.rows * stride) };
+                        got.extend_from_slice(slice);
+                    }
+                }
+                assert_eq!(
+                    got, *exp_bytes,
+                    "mismatch stride={stride} isa={isa:?} part={p_idx}"
+                );
+            }
+        }
+    }
+
+    // `RowBuffer::add_burst` OOM halving fallback: when an 8 KiB burst chunk exceeds the memory
+    // limit, `grow_burst` falls back to 1/4 size or single `burst_bytes` cleanly with zero leak.
+    {
+        let tas_lim = TestAllocatorState::new().with_memory_tracker();
+        tas_lim.set_tracker_limit(3 << 10);
+        let lim_alloc = tas_lim.allocator();
+        for &burst in &[192usize, 320] {
+            let mut buf = RowBuffer::new_fixed_chunk(8 << 10, &lim_alloc);
+            let p0 = buf.add_burst(burst).expect("1/4 OOM fallback must succeed");
+            assert_eq!((p0 as usize) & 63, 0, "burst chunk must be 64B-aligned");
+            let p1 = buf
+                .add_burst(burst)
+                .expect("second burst must fit inside fallback chunk");
+            assert_eq!(p1 as usize, p0 as usize + burst);
+            assert_eq!(buf.chunk_count(), 1);
+            drop(buf);
+        }
+        tas_lim.set_tracker_limit(640);
+        {
+            let mut buf = RowBuffer::new_fixed_chunk(8 << 10, &lim_alloc);
+            let p0 = buf
+                .add_burst(320)
+                .expect("exact single-burst OOM fallback must succeed");
+            assert_eq!((p0 as usize) & 63, 0);
+            assert_eq!(buf.chunk_count(), 1);
+        }
+        tas_lim.set_tracker_limit(64);
+        {
+            let mut buf = RowBuffer::new_fixed_chunk(8 << 10, &lim_alloc);
+            let err = buf.add_burst(320).unwrap_err();
+            assert!(err.is_out_of_memory());
+        }
+        drop(lim_alloc);
+        assert_eq!(tas_lim.rss_mem_used(), 0);
+    }
+
+    // End-to-end 24B `apart` `Pass::Skip` SWWC paths (`scatter_word64_2x8` and
+    // `scatter_compact_pair_24`) at `bits = 10` (1024 partitions).
+    {
+        let calls_2x8 = [
+            agg(Function::Sum, &[(1, SqlType::LONG)], SqlType::LONG, None),
+            agg(Function::Sum, &[(2, SqlType::LONG)], SqlType::LONG, None),
+        ];
+        let spec_2x8 = shared_spec(
+            GroupSpec::new(&[(0, SqlType::LONG)], &calls_2x8, &alloc).unwrap(),
+            &alloc,
+        );
+        let mut g = Grouping::new(Arc::clone(&spec_2x8), 4, 0, 0, &alloc).unwrap();
+        g.partitioning = Partitioning { prior_bits: 0, bits: 10 };
+        g.set_expected_rows(4_000_000);
+        g.limits = Limits {
+            run_groups: 32,
+            watched_groups: 64,
+            max_groups: 64,
+            watched_rows: 128,
+            skipped_rows: 1 << 20,
+            compacted_rows: 1 << 20,
+        };
+        let mut d = GroupDriver::new(Arc::clone(&spec_2x8), &alloc).unwrap();
+        let n = 16_384usize;
+        let ks: Vec<i64> = (0..n as i64).map(|i| i % 12_000).collect();
+        let v1: Vec<i64> = (0..n as i64).map(|i| (i * 3) % 97 - 40).collect();
+        let v2: Vec<i64> = (0..n as i64).map(|i| (i * 5) % 113 - 50).collect();
+        let mut oracle: HashMap<i64, (i64, i64)> = HashMap::new();
+        for i in 0..n {
+            let e = oracle.entry(ks[i]).or_insert((0, 0));
+            e.0 += v1[i];
+            e.1 += v2[i];
+        }
+        for off in (0..n).step_by(1_024) {
+            let end = (off + 1_024).min(n);
+            let cols = [
+                fixed_col(&ks[off..end], SqlType::LONG),
+                fixed_col(&v1[off..end], SqlType::LONG),
+                fixed_col(&v2[off..end], SqlType::LONG),
+            ];
+            let input = GroupInput {
+                columns: &cols,
+                rows: end - off,
+                tokens: Tokens::From(0),
+                lasting: &[],
+            };
+            unsafe { d.push(&g, &input) }.unwrap();
+        }
+        assert!(d.is_skipping(), "24B Word64+2x8 must enter Pass::Skip");
+        g.finish(&mut d).unwrap();
+        run_rounds(&g, &spec_2x8, &alloc, 4);
+        let got = read_all_rows(&g, &spec_2x8, &alloc);
+        assert_eq!(got.len(), oracle.len());
+        for row in &got {
+            let k = i64::from_le_bytes(row[0].as_ref().unwrap()[..].try_into().unwrap());
+            let s1 = i64::from_le_bytes(row[1].as_ref().unwrap()[..].try_into().unwrap());
+            let s2 = i64::from_le_bytes(row[2].as_ref().unwrap()[..].try_into().unwrap());
+            assert_eq!((s1, s2), oracle[&k], "24B Word64+2x8 key={k}");
+        }
+
+        let calls_pair = [agg(
+            Function::Sum,
+            &[(2, SqlType::LONG)],
+            SqlType::LONG,
+            None,
+        )];
+        let spec_pair = shared_spec(
+            GroupSpec::new(
+                &[(0, SqlType::LONG), (1, SqlType::LONG)],
+                &calls_pair,
+                &alloc,
+            )
+            .unwrap(),
+            &alloc,
+        );
+        let mut gp = Grouping::new(Arc::clone(&spec_pair), 4, 0, 0, &alloc).unwrap();
+        gp.partitioning = Partitioning { prior_bits: 0, bits: 10 };
+        gp.set_expected_rows(4_000_000);
+        gp.limits = g.limits;
+        let mut dp = GroupDriver::new(Arc::clone(&spec_pair), &alloc).unwrap();
+        let k0: Vec<i64> = (0..n as i64).map(|i| i % 12_000).collect();
+        let k1: Vec<i64> = (0..n as i64).map(|i| (i % 12_000) * 7 + 1).collect();
+        let mut pair_oracle: HashMap<(i64, i64), i64> = HashMap::new();
+        for i in 0..n {
+            *pair_oracle.entry((k0[i], k1[i])).or_insert(0) += v1[i];
+        }
+        for off in (0..n).step_by(1_024) {
+            let end = (off + 1_024).min(n);
+            let cols = [
+                fixed_col(&k0[off..end], SqlType::LONG),
+                fixed_col(&k1[off..end], SqlType::LONG),
+                fixed_col(&v1[off..end], SqlType::LONG),
+            ];
+            let input = GroupInput {
+                columns: &cols,
+                rows: end - off,
+                tokens: Tokens::From(0),
+                lasting: &[],
+            };
+            unsafe { dp.push(&gp, &input) }.unwrap();
+        }
+        assert!(dp.is_skipping(), "24B compact pair must enter Pass::Skip");
+        gp.finish(&mut dp).unwrap();
+        run_rounds(&gp, &spec_pair, &alloc, 4);
+        let got_pair = read_all_rows(&gp, &spec_pair, &alloc);
+        assert_eq!(got_pair.len(), pair_oracle.len());
+        for row in &got_pair {
+            let a = i64::from_le_bytes(row[0].as_ref().unwrap()[..].try_into().unwrap());
+            let b = i64::from_le_bytes(row[1].as_ref().unwrap()[..].try_into().unwrap());
+            let s = i64::from_le_bytes(row[2].as_ref().unwrap()[..].try_into().unwrap());
+            assert_eq!(s, pair_oracle[&(a, b)], "24B compact pair key=({a},{b})");
+        }
+    }
+
+    // Tight memory OOM during multiline SWWC allocation falls back cleanly to Ok(None), zero leak.
+    {
+        let tas_lim = TestAllocatorState::new().with_memory_tracker();
+        tas_lim.set_tracker_limit(16 << 10);
+        let lim_alloc = tas_lim.allocator();
+        let p10 = Partitioning { prior_bits: 0, bits: 10 };
+        assert!(SwwcBuffer::try_new(p10, 40, &lim_alloc).unwrap().is_none());
+        drop(lim_alloc);
+        assert_eq!(tas_lim.rss_mem_used(), 0);
+    }
+
+    drop(alloc);
+    assert_eq!(tas.rss_mem_used(), 0);
+}
+
+#[test]
+fn w2_evict_branchless_multi_way_tag_collision_and_session_rewarm() {
+    let tas = TestAllocatorState::new();
+    let alloc = tas.allocator();
+
+    // 1. Fixed-key branchless probe parity with 100% miss burst, 100% hit burst, and ChunkStates
+    //    (MIN/MAX alongside COUNT(*)/SUM).
+    let calls_sum_min = [
+        agg(Function::CountStar, &[], SqlType::LONG, None),
+        agg(Function::Sum, &[(1, SqlType::LONG)], SqlType::LONG, None),
+        agg(Function::Min, &[(1, SqlType::LONG)], SqlType::LONG, None),
+    ];
+    let spec_chunk = shared_spec(
+        GroupSpec::new(&[(0, SqlType::INT)], &calls_sum_min, &alloc).unwrap(),
+        &alloc,
+    );
+    let mut g = Grouping::new(Arc::clone(&spec_chunk), 4, 0, 0, &alloc).unwrap();
+    g.partitioning = Partitioning { prior_bits: 0, bits: 6 };
+    g.limits = Limits {
+        run_groups: 32,
+        watched_groups: 64,
+        max_groups: 64,
+        watched_rows: 128,
+        skipped_rows: 1 << 20,
+        compacted_rows: 1 << 20,
+    };
+    let mut d = GroupDriver::new(Arc::clone(&spec_chunk), &alloc).unwrap();
+    let mut oracle: HashMap<i32, (i64, i64, i64)> = HashMap::new();
+    let total = 24_000usize;
+    let mut ks = Vec::with_capacity(total);
+    let mut vs = Vec::with_capacity(total);
+    for i in 0..total as i32 {
+        let k = if (12_000..13_000).contains(&i) {
+            5_000_000 + i
+        } else if (13_000..14_000).contains(&i) || i % 100 < 65 {
+            i % 32
+        } else {
+            100_000 + i
+        };
+        let v = i64::from((i % 997) - 498);
+        ks.push(k);
+        vs.push(v);
+        let e = oracle.entry(k).or_insert((0, 0, i64::MAX));
+        e.0 += 1;
+        e.1 += v;
+        e.2 = e.2.min(v);
+    }
+    for off in (0..total).step_by(512) {
+        let end = (off + 512).min(total);
+        let cols = [
+            fixed_col(&ks[off..end], SqlType::INT),
+            fixed_col(&vs[off..end], SqlType::LONG),
+        ];
+        let input = GroupInput {
+            columns: &cols,
+            rows: end - off,
+            tokens: Tokens::From(0),
+            lasting: &[],
+        };
+        unsafe { d.push(&g, &input) }.unwrap();
+    }
+    assert!(d.is_evicting() && d.evicting_is_frozen() == Some(true));
+    g.finish(&mut d).unwrap();
+    run_rounds(&g, &spec_chunk, &alloc, 4);
+    let got = read_all_rows(&g, &spec_chunk, &alloc);
+    assert_eq!(got.len(), oracle.len());
+    for row in &got {
+        let k = i32::from_le_bytes(row[0].as_ref().unwrap()[..].try_into().unwrap());
+        let c = i64::from_le_bytes(row[1].as_ref().unwrap()[..].try_into().unwrap());
+        let s = i64::from_le_bytes(row[2].as_ref().unwrap()[..].try_into().unwrap());
+        let m = i64::from_le_bytes(row[3].as_ref().unwrap()[..].try_into().unwrap());
+        assert_eq!((c, s, m), oracle[&k], "key={k}");
+    }
+
+    // 2. Session drift re-warm activates after ONLY 1 productive Frozen window (24K rows = 4K
+    //    warmup + 20K frozen = 1 full 16K window), instead of staying frozen across phase shifts.
+    let count_calls = [agg(Function::CountStar, &[], SqlType::LONG, None)];
+    let spec_sess = shared_spec(
+        GroupSpec::new(&[(0, SqlType::LONG)], &count_calls, &alloc).unwrap(),
+        &alloc,
+    );
+    let mut gs = Grouping::new(Arc::clone(&spec_sess), 4, 0, 0, &alloc).unwrap();
+    gs.set_expected_rows_filtered(80_000_000, false);
+    gs.limits = Limits {
+        run_groups: 32,
+        watched_groups: 64,
+        max_groups: 128,
+        watched_rows: 128,
+        skipped_rows: 1 << 20,
+        compacted_rows: 1 << 20,
+    };
+    let mut ds = GroupDriver::new(Arc::clone(&spec_sess), &alloc).unwrap();
+    let mut sess_oracle: HashMap<i64, i64> = HashMap::new();
+    let push_keys = |drv: &mut GroupDriver, grp: &Grouping, data: &[i64]| {
+        for chunk in data.chunks(512) {
+            let cols = [fixed_col(chunk, SqlType::LONG)];
+            let input = GroupInput {
+                columns: &cols,
+                rows: chunk.len(),
+                tokens: Tokens::From(0),
+                lasting: &[],
+            };
+            unsafe { drv.push(grp, &input) }.unwrap();
+        }
+    };
+    let mut s1 = Vec::with_capacity(24_000);
+    for i in 0..24_000i64 {
+        let k = if i % 10 < 7 { i % 40 } else { 100_000 + i };
+        s1.push(k);
+        *sess_oracle.entry(k).or_insert(0) += 1;
+    }
+    push_keys(&mut ds, &gs, &s1);
+    assert!(ds.is_evicting() && ds.evicting_is_frozen() == Some(true));
+    assert_eq!(ds.evicting_reseed_count(), Some(0));
+
+    let mut s2 = Vec::with_capacity(28_000);
+    for i in 0..28_000i64 {
+        let k = if i % 10 < 7 {
+            2_000_000 + (i % 40)
+        } else {
+            3_000_000 + i
+        };
+        s2.push(k);
+        *sess_oracle.entry(k).or_insert(0) += 1;
+    }
+    push_keys(&mut ds, &gs, &s2);
+    assert!(ds.is_evicting());
+    assert!(
+        ds.evicting_reseed_count().unwrap_or(0) >= 1,
+        "expected session drift re-warm after 1 productive Frozen window"
+    );
+    gs.finish(&mut ds).unwrap();
+    run_rounds(&gs, &spec_sess, &alloc, 4);
+    for row in read_all_rows(&gs, &spec_sess, &alloc) {
+        let k = i64::from_le_bytes(row[0].as_ref().unwrap()[..].try_into().unwrap());
+        let c = i64::from_le_bytes(row[1].as_ref().unwrap()[..].try_into().unwrap());
+        assert_eq!(sess_oracle.get(&k), Some(&c));
+    }
+
+    // 3. Deterministic 3-way `(set, evict_tag)` collision on fixed-key `LONG` (`Word64Probe`,
+    //    `P::IS_BRANCHLESS_FIXED == true`): `k0` and `k1` occupy two ways of the same set with the
+    //    exact same 15-bit tag while `k2` shares that exact `(set, tag)` and is NOT resident,
+    //    directly exercising the multi-way collision loop `(match_bits & (match_bits - 1)) != 0`.
+    {
+        let tag_of = |h: u64| ((h >> 16) as u16) | 1;
+        let [k0, k1, k2] = [63_598i64, 155_860i64, 214_933i64];
+        let h0 = crate::kernel::hash::hash_word(k0 as u64);
+        let h1 = crate::kernel::hash::hash_word(k1 as u64);
+        let h2 = crate::kernel::hash::hash_word(k2 as u64);
+        let target_set = (h0 as usize) & 2_047;
+        assert_eq!((h1 as usize) & 2_047, target_set);
+        assert_eq!((h2 as usize) & 2_047, target_set);
+        assert_eq!(tag_of(h0), tag_of(h1));
+        assert_eq!(tag_of(h0), tag_of(h2));
+
+        let spec_fc = shared_spec(
+            GroupSpec::new(&[(0, SqlType::LONG)], &calls_sum_min, &alloc).unwrap(),
+            &alloc,
+        );
+        let mut gfc = Grouping::new(Arc::clone(&spec_fc), 4, 0, 0, &alloc).unwrap();
+        gfc.partitioning = Partitioning { prior_bits: 0, bits: 6 };
+        gfc.set_expected_rows_filtered(80_000_000, false);
+        gfc.limits = g.limits;
+        let mut dfc = GroupDriver::new(Arc::clone(&spec_fc), &alloc).unwrap();
+
+        // Pick non-colliding hot and cold filler keys so `target_set` holds ONLY `{k0, k1}`.
+        let mut hot_fillers = Vec::with_capacity(32);
+        let mut cand = 1i64;
+        while hot_fillers.len() < 32 {
+            if ((crate::kernel::hash::hash_word(cand as u64) as usize) & 2_047) != target_set
+                && cand != k0
+                && cand != k1
+                && cand != k2
+            {
+                hot_fillers.push(cand);
+            }
+            cand += 1;
+        }
+        let next_cold = |state: &mut i64| -> i64 {
+            loop {
+                *state += 1;
+                let v = *state;
+                if ((crate::kernel::hash::hash_word(v as u64) as usize) & 2_047) != target_set
+                    && v != k0
+                    && v != k1
+                    && v != k2
+                {
+                    return v;
+                }
+            }
+        };
+
+        let mut fc_oracle: HashMap<i64, (i64, i64, i64)> = HashMap::new();
+        let mut ks = Vec::with_capacity(512);
+        let mut vs = Vec::with_capacity(512);
+        let mut cold_cur = 1_000_000i64;
+        let mut row_seq = 0usize;
+
+        // Ramp Stage-1 through `EVICT_MIN_SPILLS` with a 70% hot / 30% cold skewed mix
+        // (`are_all_new == false` and `is_kept == false`) using non-colliding fillers so `dfc`
+        // enters `Pass::Evict` Warmup cleanly before `{k0, k1}`.
+        for _ in 0..32 {
+            if dfc.is_evicting() {
+                break;
+            }
+            ks.clear();
+            vs.clear();
+            for _ in 0..512 {
+                let k = if row_seq % 10 >= 7 {
+                    next_cold(&mut cold_cur)
+                } else {
+                    hot_fillers[row_seq % hot_fillers.len()]
+                };
+                let v = ((row_seq as i64) % 401) - 200;
+                ks.push(k);
+                vs.push(v);
+                let e = fc_oracle.entry(k).or_insert((0, 0, i64::MAX));
+                e.0 += 1;
+                e.1 += v;
+                e.2 = e.2.min(v);
+                row_seq += 1;
+            }
+            let cols = [fixed_col(&ks, SqlType::LONG), fixed_col(&vs, SqlType::LONG)];
+            let input = GroupInput {
+                columns: &cols,
+                rows: ks.len(),
+                tokens: Tokens::From(0),
+                lasting: &[],
+            };
+            unsafe { dfc.push(&gfc, &input) }.unwrap();
+        }
+        assert!(
+            dfc.is_evicting(),
+            "fixed-key collision driver must enter Pass::Evict"
+        );
+
+        // Warmup (`WARMUP_ROWS = 4096`): admit `k0` and `k1` repeatedly (never `k2`!) plus hot fillers.
+        for _ in 0..10 {
+            ks.clear();
+            vs.clear();
+            for _ in 0..512 {
+                let k = match row_seq % 16 {
+                    0 => k0,
+                    1 => k1,
+                    2..=13 => hot_fillers[row_seq % hot_fillers.len()],
+                    _ => next_cold(&mut cold_cur),
+                };
+                let v = ((row_seq as i64) % 401) - 200;
+                ks.push(k);
+                vs.push(v);
+                let e = fc_oracle.entry(k).or_insert((0, 0, i64::MAX));
+                e.0 += 1;
+                e.1 += v;
+                e.2 = e.2.min(v);
+                row_seq += 1;
+            }
+            let cols = [fixed_col(&ks, SqlType::LONG), fixed_col(&vs, SqlType::LONG)];
+            let input = GroupInput {
+                columns: &cols,
+                rows: ks.len(),
+                tokens: Tokens::From(0),
+                lasting: &[],
+            };
+            unsafe { dfc.push(&gfc, &input) }.unwrap();
+        }
+        assert!(
+            dfc.is_evicting() && dfc.evicting_is_frozen() == Some(true),
+            "fixed-key collision table must freeze after warmup"
+        );
+
+        // Frozen phase: hammer `k0` (way 0 hit), `k1` (way 1 hit via multi-way loop), and
+        // `k2` (same set & tag, non-resident miss via multi-way loop).
+        ks.clear();
+        vs.clear();
+        for i in 0..4_096usize {
+            let k = match i % 10 {
+                0 | 1 => k0,
+                2 | 3 => k1,
+                4 => k2,
+                _ => hot_fillers[i % hot_fillers.len()],
+            };
+            let v = ((i as i64) % 701) - 350;
+            ks.push(k);
+            vs.push(v);
+            let e = fc_oracle.entry(k).or_insert((0, 0, i64::MAX));
+            e.0 += 1;
+            e.1 += v;
+            e.2 = e.2.min(v);
+        }
+        for off in (0..ks.len()).step_by(512) {
+            let end = (off + 512).min(ks.len());
+            let cols = [
+                fixed_col(&ks[off..end], SqlType::LONG),
+                fixed_col(&vs[off..end], SqlType::LONG),
+            ];
+            let input = GroupInput {
+                columns: &cols,
+                rows: end - off,
+                tokens: Tokens::From(0),
+                lasting: &[],
+            };
+            unsafe { dfc.push(&gfc, &input) }.unwrap();
+        }
+        assert!(
+            dfc.is_evicting() && dfc.evicting_is_frozen() == Some(true),
+            "fixed-key collision table must stay frozen during collision probes"
+        );
+        gfc.finish(&mut dfc).unwrap();
+        run_rounds(&gfc, &spec_fc, &alloc, 4);
+        let got_fc = read_all_rows(&gfc, &spec_fc, &alloc);
+        assert_eq!(got_fc.len(), fc_oracle.len());
+        let mut saw = [false; 3];
+        for row in &got_fc {
+            let k = i64::from_le_bytes(row[0].as_ref().unwrap()[..].try_into().unwrap());
+            let c = i64::from_le_bytes(row[1].as_ref().unwrap()[..].try_into().unwrap());
+            let s = i64::from_le_bytes(row[2].as_ref().unwrap()[..].try_into().unwrap());
+            let m = i64::from_le_bytes(row[3].as_ref().unwrap()[..].try_into().unwrap());
+            assert_eq!((c, s, m), fc_oracle[&k], "fixed collision key={k}");
+            if k == k0 {
+                saw[0] = true;
+            } else if k == k1 {
+                saw[1] = true;
+            } else if k == k2 {
+                saw[2] = true;
+            }
+        }
+        assert_eq!(saw, [true, true, true]);
+    }
+
+    // 4. Deterministic 3-way `(set, evict_tag)` collision on out-of-line `VARCHAR` (`TextProbe`,
+    //    `P::IS_BRANCHLESS_FIXED == false`, exercising `CAND_MULTI_BIT` in Pass 2).
+    {
+        let tag_of = |h: u64| ((h >> 16) as u16) | 1;
+        let format_20 = |buf: &mut [u8; 20], mut id: u32| {
+            buf[..13].copy_from_slice(b"coll_payload_");
+            for pos in (13..20).rev() {
+                buf[pos] = b'0' + (id % 10) as u8;
+                id /= 10;
+            }
+        };
+        let mut seen: HashMap<u32, (u32, u32)> = HashMap::with_capacity(262_144);
+        let mut buf = [0u8; 20];
+        let mut triple_ids = None;
+        for id in 0u32..5_000_000 {
+            format_20(&mut buf, id);
+            let h = crate::kernel::key_columns::hash_utf8(&buf);
+            let bucket = ((h as u32) & 2_047) | ((tag_of(h) as u32) << 11);
+            match seen.entry(bucket) {
+                std::collections::hash_map::Entry::Vacant(v) => {
+                    v.insert((id, u32::MAX));
+                }
+                std::collections::hash_map::Entry::Occupied(mut o) => {
+                    let (a, b) = *o.get();
+                    if b == u32::MAX {
+                        o.insert((a, id));
+                    } else {
+                        triple_ids = Some([a, b, id]);
+                        break;
+                    }
+                }
+            }
+        }
+        let [id0, id1, id2] = triple_ids.expect("must find 3-way VARCHAR (set, tag) collision");
+        let make_bytes = |id: u32| -> Vec<u8> {
+            let mut b = [0u8; 20];
+            format_20(&mut b, id);
+            b.to_vec()
+        };
+        let [s0, s1, s2] = [make_bytes(id0), make_bytes(id1), make_bytes(id2)];
+        let hv0 = crate::kernel::key_columns::hash_utf8(&s0);
+        let hv1 = crate::kernel::key_columns::hash_utf8(&s1);
+        let hv2 = crate::kernel::key_columns::hash_utf8(&s2);
+        let target_set = (hv0 as usize) & 2_047;
+        assert_eq!((hv1 as usize) & 2_047, target_set);
+        assert_eq!((hv2 as usize) & 2_047, target_set);
+        assert_eq!(tag_of(hv0), tag_of(hv1));
+        assert_eq!(tag_of(hv0), tag_of(hv2));
+
+        let vc_calls = [
+            agg(Function::CountStar, &[], SqlType::LONG, None),
+            agg(Function::Sum, &[(1, SqlType::LONG)], SqlType::LONG, None),
+        ];
+        let spec_vc = shared_spec(
+            GroupSpec::new(&[(0, SqlType::VARCHAR)], &vc_calls, &alloc).unwrap(),
+            &alloc,
+        );
+        let mut gvc = Grouping::new(Arc::clone(&spec_vc), 4, 0, 0, &alloc).unwrap();
+        gvc.partitioning = Partitioning { prior_bits: 0, bits: 6 };
+        gvc.set_expected_rows_filtered(80_000_000, false);
+        gvc.limits = g.limits;
+        let mut dvc = GroupDriver::new(Arc::clone(&spec_vc), &alloc).unwrap();
+
+        let mut hot_vc: Vec<Vec<u8>> = Vec::with_capacity(32);
+        let mut fid = 0u32;
+        while hot_vc.len() < 32 {
+            let s = format!("hot_filler_str_{fid:05}").into_bytes();
+            fid += 1;
+            if ((crate::kernel::key_columns::hash_utf8(&s) as usize) & 2_047) != target_set {
+                hot_vc.push(s);
+            }
+        }
+        let mut cold_fid = 0u32;
+        let mut next_cold_vc = || -> Vec<u8> {
+            loop {
+                let s = format!("cold_filler_str_{cold_fid:06}").into_bytes();
+                cold_fid += 1;
+                if ((crate::kernel::key_columns::hash_utf8(&s) as usize) & 2_047) != target_set {
+                    return s;
+                }
+            }
+        };
+
+        let mut vc_oracle: HashMap<Option<Vec<u8>>, (i64, i64)> = HashMap::new();
+        let mut rng = StdRng::seed_from_u64(0xC011_1510);
+        let mut vc_seq = 0usize;
+        for _ in 0..32 {
+            if dvc.is_evicting() {
+                break;
+            }
+            let mut batch_rows: Vec<Row> = Vec::with_capacity(512);
+            for _ in 0..512 {
+                let s = if vc_seq % 10 >= 7 {
+                    next_cold_vc()
+                } else {
+                    hot_vc[vc_seq % hot_vc.len()].clone()
+                };
+                let v = ((vc_seq as i64) % 199) - 99;
+                let e = vc_oracle.entry(Some(s.clone())).or_insert((0, 0));
+                e.0 += 1;
+                e.1 += v;
+                batch_rows.push(vec![Some(s), Some(v.to_le_bytes().to_vec())]);
+                vc_seq += 1;
+            }
+            let rel = Relation::new(
+                vec![SqlType::VARCHAR, SqlType::LONG],
+                batch_rows,
+                1,
+                &mut rng,
+            );
+            let batch = rel.batch(&rel.rows, &mut rng);
+            let input = GroupInput {
+                columns: &batch.descs,
+                rows: rel.rows.len(),
+                tokens: Tokens::From(0),
+                lasting: &[],
+            };
+            unsafe { dvc.push(&gvc, &input) }.unwrap();
+        }
+        assert!(
+            dvc.is_evicting(),
+            "VARCHAR collision driver must enter Pass::Evict"
+        );
+
+        let mut warm_rows: Vec<Row> = Vec::with_capacity(5_120);
+        for _ in 0..5_120usize {
+            let s = match vc_seq % 16 {
+                0 => s0.clone(),
+                1 => s1.clone(),
+                2..=13 => hot_vc[vc_seq % hot_vc.len()].clone(),
+                _ => next_cold_vc(),
+            };
+            let v = ((vc_seq as i64) % 199) - 99;
+            let e = vc_oracle.entry(Some(s.clone())).or_insert((0, 0));
+            e.0 += 1;
+            e.1 += v;
+            warm_rows.push(vec![Some(s), Some(v.to_le_bytes().to_vec())]);
+            vc_seq += 1;
+        }
+        let rel_warm = Relation::new(
+            vec![SqlType::VARCHAR, SqlType::LONG],
+            warm_rows,
+            1,
+            &mut rng,
+        );
+        for chunk in rel_warm.rows.chunks(512) {
+            let batch = rel_warm.batch(chunk, &mut rng);
+            let input = GroupInput {
+                columns: &batch.descs,
+                rows: chunk.len(),
+                tokens: Tokens::From(0),
+                lasting: &[],
+            };
+            unsafe { dvc.push(&gvc, &input) }.unwrap();
+        }
+        assert!(
+            dvc.is_evicting() && dvc.evicting_is_frozen() == Some(true),
+            "VARCHAR collision table must freeze after warmup"
+        );
+
+        let mut probe_rows: Vec<Row> = Vec::with_capacity(4_096);
+        for i in 0..4_096usize {
+            let s = match i % 10 {
+                0 | 1 => s0.clone(),
+                2 | 3 => s1.clone(),
+                4 => s2.clone(),
+                _ => hot_vc[i % hot_vc.len()].clone(),
+            };
+            let v = ((i as i64) % 307) - 150;
+            let e = vc_oracle.entry(Some(s.clone())).or_insert((0, 0));
+            e.0 += 1;
+            e.1 += v;
+            probe_rows.push(vec![Some(s), Some(v.to_le_bytes().to_vec())]);
+        }
+        let rel_probe = Relation::new(
+            vec![SqlType::VARCHAR, SqlType::LONG],
+            probe_rows,
+            1,
+            &mut rng,
+        );
+        for chunk in rel_probe.rows.chunks(512) {
+            let batch = rel_probe.batch(chunk, &mut rng);
+            let input = GroupInput {
+                columns: &batch.descs,
+                rows: chunk.len(),
+                tokens: Tokens::From(0),
+                lasting: &[],
+            };
+            unsafe { dvc.push(&gvc, &input) }.unwrap();
+        }
+        assert!(
+            dvc.is_evicting() && dvc.evicting_is_frozen() == Some(true),
+            "VARCHAR collision table must stay frozen during collision probes"
+        );
+        gvc.finish(&mut dvc).unwrap();
+        run_rounds(&gvc, &spec_vc, &alloc, 4);
+        let got_vc = read_all_rows(&gvc, &spec_vc, &alloc);
+        assert_eq!(got_vc.len(), vc_oracle.len());
+        let mut saw_vc = [false; 3];
+        for row in &got_vc {
+            let c = i64::from_le_bytes(row[1].as_ref().unwrap()[..].try_into().unwrap());
+            let s = i64::from_le_bytes(row[2].as_ref().unwrap()[..].try_into().unwrap());
+            assert_eq!(vc_oracle.get(&row[0]), Some(&(c, s)));
+            if row[0].as_deref() == Some(s0.as_slice()) {
+                saw_vc[0] = true;
+            } else if row[0].as_deref() == Some(s1.as_slice()) {
+                saw_vc[1] = true;
+            } else if row[0].as_deref() == Some(s2.as_slice()) {
+                saw_vc[2] = true;
+            }
+        }
+        assert_eq!(saw_vc, [true, true, true]);
+    }
+
+    drop((d, g, ds, gs, spec_chunk, spec_sess, alloc));
+    assert_eq!(tas.rss_mem_used(), 0);
+}
+
+#[test]
+fn w2_hash_state_width_min_ratio_cross_driver_skip_and_solo_lead() {
+    let tas = TestAllocatorState::new();
+    let alloc = tas.allocator();
+
+    // 1. CPU-aware L2 clamp and state-width-dependent `min_ratio_for`.
+    let l2 = merge_l2_bytes();
+    assert!((1 << 20..=4 << 20).contains(&l2));
+
+    let c_star = [agg(Function::CountStar, &[], SqlType::LONG, None)];
+    let c_sum = [agg(
+        Function::Sum,
+        &[(1, SqlType::LONG)],
+        SqlType::LONG,
+        None,
+    )];
+    let c_two = [
+        agg(Function::CountStar, &[], SqlType::LONG, None),
+        agg(Function::Sum, &[(1, SqlType::LONG)], SqlType::LONG, None),
+    ];
+    let c_four = [
+        agg(Function::CountStar, &[], SqlType::LONG, None),
+        agg(Function::Sum, &[(1, SqlType::LONG)], SqlType::LONG, None),
+        agg(Function::Avg, &[(1, SqlType::LONG)], SqlType::DOUBLE, None),
+        agg(Function::Min, &[(1, SqlType::LONG)], SqlType::LONG, None),
+    ];
+    let spec_int_cnt = GroupSpec::new(&[(0, SqlType::INT)], &c_star, &alloc).unwrap();
+    let spec_int_sum = GroupSpec::new(&[(0, SqlType::INT)], &c_sum, &alloc).unwrap();
+    let spec_int_two = GroupSpec::new(&[(0, SqlType::INT)], &c_two, &alloc).unwrap();
+    let spec_int_four = GroupSpec::new(&[(0, SqlType::INT)], &c_four, &alloc).unwrap();
+    assert_eq!(min_ratio_for(&spec_int_cnt, true), 2);
+    assert_eq!(min_ratio_for(&spec_int_sum, true), 2);
+    assert_eq!(min_ratio_for(&spec_int_two, true), 6);
+    assert_eq!(min_ratio_for(&spec_int_four, true), 8);
+
+    let spec_long_cnt = GroupSpec::new(&[(0, SqlType::LONG)], &c_star, &alloc).unwrap();
+    let spec_long_sum = GroupSpec::new(&[(0, SqlType::LONG)], &c_sum, &alloc).unwrap();
+    let spec_long_two = GroupSpec::new(&[(0, SqlType::LONG)], &c_two, &alloc).unwrap();
+    let spec_long_four = GroupSpec::new(&[(0, SqlType::LONG)], &c_four, &alloc).unwrap();
+    assert_eq!(min_ratio_for(&spec_long_cnt, false), 5);
+    assert_eq!(min_ratio_for(&spec_long_sum, false), 10);
+    assert_eq!(min_ratio_for(&spec_long_two, false), 12);
+    assert!(min_ratio_for(&spec_long_four, false) >= 15);
+
+    // 2. Cross-driver immediate `Pass::Skip`: once Driver 0 bypasses on high-cardinality input,
+    //    newly pushing Driver 1 enters `Pass::Skip` on batch 0 (100% bypassed, zero Stage-1 table).
+    {
+        let spec = shared_spec(
+            GroupSpec::new(&[(0, SqlType::LONG)], &c_star, &alloc).unwrap(),
+            &alloc,
+        );
+        let g = Grouping::new(Arc::clone(&spec), 4, 0, 0, &alloc).unwrap();
+        g.set_expected_rows(4_000_000);
+        let mut d0 = GroupDriver::new(Arc::clone(&spec), &alloc).unwrap();
+        let mut d1 = GroupDriver::new(Arc::clone(&spec), &alloc).unwrap();
+        let mut oracle: HashMap<i64, i64> = HashMap::new();
+
+        let k0: Vec<i64> = (0..32_768i64).collect();
+        for &k in &k0 {
+            *oracle.entry(k).or_insert(0) += 1;
+        }
+        for chunk in k0.chunks(2_048) {
+            let cols = [fixed_col(chunk, SqlType::LONG)];
+            let input = GroupInput {
+                columns: &cols,
+                rows: chunk.len(),
+                tokens: Tokens::From(0),
+                lasting: &[],
+            };
+            unsafe { d0.push(&g, &input) }.unwrap();
+        }
+        assert!(d0.is_skipping(), "driver 0 must enter Pass::Skip");
+
+        let k1: Vec<i64> = (100_000..108_192i64).collect();
+        for &k in &k1 {
+            *oracle.entry(k).or_insert(0) += 1;
+        }
+        for chunk in k1.chunks(2_048) {
+            let cols = [fixed_col(chunk, SqlType::LONG)];
+            let input = GroupInput {
+                columns: &cols,
+                rows: chunk.len(),
+                tokens: Tokens::From(0),
+                lasting: &[],
+            };
+            unsafe { d1.push(&g, &input) }.unwrap();
+        }
+        assert!(d1.is_skipping());
+        assert_eq!(
+            d1.bypassed_rows(),
+            k1.len(),
+            "late sibling driver must bypass 100% of rows from batch 0"
+        );
+        g.finish(&mut d0).unwrap();
+        g.finish(&mut d1).unwrap();
+        run_rounds(&g, &spec, &alloc, 4);
+        assert_eq!(g.count().unwrap(), oracle.len());
+    }
+
+    // 3. Solo-lead high-card deferral (`<= 1.5M`, native fixed key, plain GROUP BY) and
+    //    automatic spill-on-fanout when a 2nd driver joins.
+    {
+        let spec = shared_spec(
+            GroupSpec::new(&[(0, SqlType::INT)], &c_sum, &alloc).unwrap(),
+            &alloc,
+        );
+        let g_solo = Grouping::new(Arc::clone(&spec), 4, 0, 0, &alloc).unwrap();
+        g_solo.set_expected_rows(300_000);
+        let mut d0 = GroupDriver::new(Arc::clone(&spec), &alloc).unwrap();
+        let ks: Vec<i32> = (0..40_000i32).collect();
+        let vs: Vec<i64> = (0..40_000i64).map(|x| x * 3 + 1).collect();
+        for off in (0..ks.len()).step_by(2_048) {
+            let end = (off + 2_048).min(ks.len());
+            let cols = [
+                fixed_col(&ks[off..end], SqlType::INT),
+                fixed_col(&vs[off..end], SqlType::LONG),
+            ];
+            let input = GroupInput {
+                columns: &cols,
+                rows: end - off,
+                tokens: Tokens::From(0),
+                lasting: &[],
+            };
+            unsafe { d0.push(&g_solo, &input) }.unwrap();
+        }
+        assert!(
+            !d0.is_skipping(),
+            "solo lead driver must stay in local table"
+        );
+        assert_eq!(
+            g_solo.bypassed_rows(),
+            1,
+            "solo lead must signal high cardinality to DriverSegment before finish"
+        );
+        g_solo.finish(&mut d0).unwrap();
+        assert_eq!(
+            g_solo.bypassed_rows(),
+            0,
+            "post-finish bypassed_rows must report exact bypassed count (0)"
+        );
+        run_rounds(&g_solo, &spec, &alloc, 4);
+        assert_eq!(g_solo.count().unwrap(), ks.len());
+
+        // If Driver 1 joins after Driver 0 deferred, Driver 0 spills into Pass::Skip on its next
+        // batch and Driver 1 bypasses immediately from batch 0.
+        let g_fan = Grouping::new(Arc::clone(&spec), 4, 0, 0, &alloc).unwrap();
+        g_fan.set_expected_rows(300_000);
+        let mut f0 = GroupDriver::new(Arc::clone(&spec), &alloc).unwrap();
+        let mut f1 = GroupDriver::new(Arc::clone(&spec), &alloc).unwrap();
+        for off in (0..32_768usize).step_by(2_048) {
+            let end = off + 2_048;
+            let cols = [
+                fixed_col(&ks[off..end], SqlType::INT),
+                fixed_col(&vs[off..end], SqlType::LONG),
+            ];
+            let input = GroupInput {
+                columns: &cols,
+                rows: 2_048,
+                tokens: Tokens::From(0),
+                lasting: &[],
+            };
+            unsafe { f0.push(&g_fan, &input) }.unwrap();
+        }
+        assert!(!f0.is_skipping());
+        let k1: Vec<i32> = (100_000..104_096i32).collect();
+        let v1: Vec<i64> = vec![7; k1.len()];
+        let cols1 = [fixed_col(&k1, SqlType::INT), fixed_col(&v1, SqlType::LONG)];
+        unsafe {
+            f1.push(
+                &g_fan,
+                &GroupInput {
+                    columns: &cols1,
+                    rows: k1.len(),
+                    tokens: Tokens::From(0),
+                    lasting: &[],
+                },
+            )
+        }
+        .unwrap();
+        assert!(f1.is_skipping());
+        assert_eq!(f1.bypassed_rows(), k1.len());
+        let cols0_tail = [
+            fixed_col(&ks[32_768..34_816], SqlType::INT),
+            fixed_col(&vs[32_768..34_816], SqlType::LONG),
+        ];
+        unsafe {
+            f0.push(
+                &g_fan,
+                &GroupInput {
+                    columns: &cols0_tail,
+                    rows: 2_048,
+                    tokens: Tokens::From(0),
+                    lasting: &[],
+                },
+            )
+        }
+        .unwrap();
+        assert!(f0.is_skipping());
+        g_fan.finish(&mut f0).unwrap();
+        g_fan.finish(&mut f1).unwrap();
+        run_rounds(&g_fan, &spec, &alloc, 4);
+        assert_eq!(g_fan.count().unwrap(), 34_816 + k1.len());
+    }
+
+    drop((
+        spec_int_cnt,
+        spec_int_sum,
+        spec_int_two,
+        spec_int_four,
+        spec_long_cnt,
+        spec_long_sum,
+        spec_long_two,
+        spec_long_four,
+        alloc,
+    ));
     assert_eq!(tas.rss_mem_used(), 0);
 }

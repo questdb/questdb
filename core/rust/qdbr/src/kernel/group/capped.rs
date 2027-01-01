@@ -690,7 +690,9 @@ pub(super) unsafe fn push_admitting(
         while offset < input.rows {
             let current_groups = driver.table_group_count();
             if current_groups >= cap {
-                break;
+                return Err(KernelError::invalid(
+                    "capped admission driver reached cap without freezing",
+                ));
             }
             if use_find_mode {
                 let step = BATCH_ROWS.min(input.rows - offset);
@@ -757,6 +759,26 @@ pub(super) unsafe fn push_admitting(
 
             let new_groups = driver.table_group_count();
             if new_groups >= cap {
+                // Drop the cap when most lead rows (>= 50%) already matched existing groups on a
+                // few-key code map or small cap (e.g. `GROUP BY s20, z5 LIMIT 95` of 100 groups):
+                // frozen key hashing loses to direct code/array indexing when nearly every row hits.
+                let is_high_match_small_set = seen >= cap.saturating_mul(2)
+                    && ((driver.table_map_ref()?.takes_codes() && seen >= 32)
+                        || (16..=256).contains(&cap));
+                if is_high_match_small_set {
+                    return unsafe {
+                        disable_and_finish_tail(
+                            driver,
+                            grouping,
+                            capped,
+                            input,
+                            offset,
+                            seen,
+                            false,
+                            &mut scratch.admit_cols,
+                        )
+                    };
+                }
                 // Freeze Driver 0's KeyMap via CAS. If `end_admission()` won the race
                 // (`STATE_DISABLED`), fall back to uncapped ingestion from `offset` with zero
                 // lost or double-counted rows.

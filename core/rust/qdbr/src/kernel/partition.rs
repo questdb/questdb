@@ -214,7 +214,25 @@ impl Spread {
         unsafe { self.parts.get_unchecked_mut(part_idx) }.add_line_64()
     }
 
-    /// Advances `self.rows` by `rows` after batched [`Spread::add_line_64_raw_unchecked`] writes.
+    /// Reserves `burst_bytes` contiguous bytes in partition `part_idx` for a multi-line SWWC burst
+    /// flush (`burst_bytes` is a non-zero multiple of 64) without touching `self.rows` (caller
+    /// commits the batch total via [`Spread::add_rows`] once after the scatter loop).
+    ///
+    /// # Safety
+    /// `part_idx < self.part_count()`.
+    #[inline(always)]
+    pub unsafe fn add_burst_raw_unchecked(
+        &mut self,
+        part_idx: usize,
+        burst_bytes: usize,
+    ) -> KernelResult<*mut u8> {
+        debug_assert!(part_idx < self.parts.len());
+        // SAFETY: caller guarantees `part_idx < self.parts.len()`.
+        unsafe { self.parts.get_unchecked_mut(part_idx) }.add_burst(burst_bytes)
+    }
+
+    /// Advances `self.rows` by `rows` after batched [`Spread::add_line_64_raw_unchecked`] or
+    /// [`Spread::add_burst_raw_unchecked`] writes.
     #[inline(always)]
     pub fn add_rows(&mut self, rows: usize) {
         self.rows += rows;

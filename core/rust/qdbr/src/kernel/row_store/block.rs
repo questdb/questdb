@@ -797,6 +797,50 @@ impl RowBuffer {
         }
     }
 
+    /// Reserves `burst_bytes` contiguous bytes for a multi-line SWWC flush (`burst_bytes` is a
+    /// non-zero multiple of `ALIGNMENT = 64`, e.g., 192 bytes for 24/48B strides or 320 bytes for
+    /// 40B).
+    ///
+    /// Allocates a fresh 64-byte-aligned chunk whose usable size is a multiple of `burst_bytes`
+    /// (respecting `fixed_chunk` and exponential chunk growth, with OOM halving fallback down to
+    /// `burst_bytes`) when fewer than `burst_bytes` remain in the current chunk. Callers emitting
+    /// aligned non-temporal stores check `(ptr as usize) & 63 == 0` when earlier unaligned writes
+    /// preceded SWWC activation.
+    #[inline(always)]
+    pub fn add_burst(&mut self, burst_bytes: usize) -> KernelResult<*mut u8> {
+        debug_assert!(burst_bytes >= ALIGNMENT && burst_bytes.is_multiple_of(ALIGNMENT));
+        let rem = (self.end as usize).wrapping_sub(self.next as usize);
+        if rem < burst_bytes {
+            self.grow_burst(burst_bytes)?;
+        }
+        let dst = self.next;
+        self.next = dst.wrapping_add(burst_bytes);
+        Ok(dst)
+    }
+
+    /// Adds a 64-byte-aligned chunk whose usable room is a non-zero multiple of `burst_bytes`.
+    #[cold]
+    #[inline(never)]
+    fn grow_burst(&mut self, burst_bytes: usize) -> KernelResult<()> {
+        self.close();
+        let raw = self.next_chunk_size(burst_bytes, burst_bytes);
+        let size = (raw / burst_bytes).max(1) * burst_bytes;
+        match self.add_chunk(size, size) {
+            Err(error) if error.is_out_of_memory() && size > burst_bytes => {
+                let fallback = ((size / 4) / burst_bytes).max(1) * burst_bytes;
+                let fallback = fallback.min(size - burst_bytes);
+                self.add_chunk(fallback, fallback).or_else(|err| {
+                    if err.is_out_of_memory() && fallback > burst_bytes {
+                        self.add_chunk(burst_bytes, burst_bytes)
+                    } else {
+                        Err(err)
+                    }
+                })
+            }
+            result => result,
+        }
+    }
+
     /// Computes the next chunk byte size for `min_size` bytes with `req` requested bytes.
     fn next_chunk_size(&self, req: usize, min_size: usize) -> usize {
         let query_limit = self.chunks.allocator().query_limit();

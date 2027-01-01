@@ -68,7 +68,7 @@ use crate::kernel::group::part_distinct::{
     KeySource, L1PairFilter, PartDistinctScratch, PartDistinctSource, SpreadDistinctMerge,
 };
 use crate::kernel::group::spec::{GroupSpec, PartDistinctSpec};
-use crate::kernel::group::swwc::SwwcBuffer;
+use crate::kernel::group::swwc::{SwwcBuffer, HAS_FULL_LINE_64_NT};
 use crate::kernel::group::table::{
     add_empty, arg_merge_chunk_rows, merge_states, GroupMergeState, GroupRun, Groups, Merging,
     StoredGroups,
@@ -79,13 +79,14 @@ use crate::kernel::key_spec::KeySpec;
 use crate::kernel::lists::{pop, Excess, Renew};
 use crate::kernel::order_by;
 use crate::kernel::partition::{Partitioning, Spread};
+use crate::kernel::prefetch::l2_cache_bytes;
 use crate::kernel::progress::Progress;
 use crate::kernel::rounds::{lock, Next, Rounds};
 use crate::kernel::row_store::{copy_stride_to_targets, RowArray, RowBatch, RowBuffer, RowRun};
 use crate::kernel::simd::{Tier, CHUNK};
 use crate::kernel::BATCH_ROWS;
 use std::cell::UnsafeCell;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 /// When the drivers of a GROUP BY change how they treat their rows.
@@ -161,14 +162,16 @@ impl Limits {
                 compacted_rows,
             };
         }
+        let l2 = merge_l2_bytes();
         let (base_watched, base_max, base_l2) = if drivers == 2 {
-            (1 << 17, 1 << 18, 16 << 20)
+            (1 << 17, 1 << 18, l2.saturating_mul(4))
         } else {
-            (1 << 16, 1 << 16, 4 << 20)
+            let cap_groups = if l2 <= (1 << 20) { 1 << 15 } else { 1 << 16 };
+            (cap_groups, cap_groups, l2)
         };
         let (l2_bytes, floor_groups) = match query_limit {
             Some(limit) => (base_l2.min(limit / 4 / drivers), 1 << 10),
-            None => (base_l2, 1 << 14),
+            None => (base_l2, if l2 <= (2 << 20) { 1 << 13 } else { 1 << 14 }),
         };
         let by_bytes = (l2_bytes / 16usize.saturating_add(row_size)).max(floor_groups);
         let max_groups = base_max.min(by_bytes);
@@ -260,10 +263,46 @@ pub(super) fn fixed_chunk_for(
     }
 }
 
-/// Target L2 memory footprint (4 MiB total: ~2 MiB hash lines + ~2 MiB keys/states, i.e. ~64K
-/// narrow groups) for a single partition merge before triggering a second-level hash re-split
-/// into 8..32 sub-partitions.
-const MERGE_L2_BYTES: usize = 4 << 20;
+/// CPU-aware L2 target for Stage-1 local hash tables and Stage-2 partition merge residency
+/// (clamped to `[1 MiB, 4 MiB]`: 1-2 MiB on x86-64, 4 MiB on Apple Silicon aarch64).
+#[inline(always)]
+pub(super) fn merge_l2_bytes() -> usize {
+    l2_cache_bytes().clamp(1 << 20, 4 << 20)
+}
+
+/// Minimum per-driver `rows / groups` reduction ratio required before keeping a Stage-1 local
+/// hash table above the L2 cap instead of bypassing into partitioned Stage-2. Derived purely
+/// from index representation (`Array` vs `Lines`) and key/state byte width.
+#[inline(always)]
+pub(super) fn min_ratio_for(spec: &GroupSpec, is_array: bool) -> usize {
+    if is_array {
+        if spec.state_size <= 16 {
+            2
+        } else if spec.state_size <= 32 {
+            6
+        } else {
+            8
+        }
+    } else {
+        let row_size = spec.row_size();
+        if row_size <= 16 {
+            5
+        } else if row_size <= 24 {
+            10
+        } else if row_size <= 40 {
+            12
+        } else if row_size <= 64 {
+            15
+        } else {
+            17
+        }
+    }
+}
+
+/// Maximum expected input rows eligible for single-driver solo high-cardinality deferral when
+/// `DriverSegment` keeps execution on one thread for cheap native fixed-key scans.
+const SOLO_HIGH_CARD_MAX_ROWS: usize = 1_500_000;
+
 const RESPLIT_MIN_GROUPS: usize = 32_768;
 const RESPLIT_MAX_GROUPS: usize = 65_536;
 const RESPLIT_SAMPLE_ROWS: usize = 4_096;
@@ -433,7 +472,11 @@ impl Spilled {
                 allocator,
             )?);
         }
-        let is_swwc_active = has_swwc_support && partitioning.bits >= SCATTER_MEDIUM_BITS;
+        let is_swwc_active = has_swwc_support
+            && (partitioning.bits >= SCATTER_MEDIUM_BITS
+                || (HAS_FULL_LINE_64_NT
+                    && partitioning.bits >= SCATTER_MAX_BITS
+                    && self.spilled_bytes >= merge_l2_bytes()));
         if is_swwc_active && !self.has_tried_rows_swwc {
             self.has_tried_rows_swwc = true;
             self.rows_swwc = SwwcBuffer::try_new(partitioning, stride, allocator)?;
@@ -466,7 +509,11 @@ impl Spilled {
                 allocator,
             )?);
         }
-        let is_swwc_active = has_swwc_support && partitioning.bits >= SCATTER_MEDIUM_BITS;
+        let is_swwc_active = has_swwc_support
+            && (partitioning.bits >= SCATTER_MEDIUM_BITS
+                || (HAS_FULL_LINE_64_NT
+                    && partitioning.bits >= SCATTER_MAX_BITS
+                    && self.spilled_bytes >= merge_l2_bytes()));
         if is_swwc_active && !self.has_tried_arg_swwc {
             self.has_tried_arg_swwc = true;
             self.arg_swwc = SwwcBuffer::try_new(partitioning, stride, allocator)?;
@@ -791,6 +838,9 @@ pub struct GroupDriver {
     /// Set while `Pass::Evict` is active and non-lasting text arena growth reached
     /// `evict_text_compact_at`, triggering compaction (advancing the threshold if compaction skips).
     has_evict_text_pressure: bool,
+    /// True when this sole lead driver deferred spilling into a local table for a bounded
+    /// fixed-key high-cardinality query; if a second driver starts pushing, it spills immediately.
+    is_solo_high_card: bool,
 }
 
 /// What a thread needs to merge groups by a key.
@@ -1260,6 +1310,7 @@ impl GroupDriver {
             evict_text_compact_at: 0,
             is_exiting_evict: false,
             has_evict_text_pressure: false,
+            is_solo_high_card: false,
             spec,
         })
     }
@@ -1336,6 +1387,7 @@ impl GroupDriver {
         self.evict_text_compact_at = 0;
         self.is_exiting_evict = false;
         self.has_evict_text_pressure = false;
+        self.is_solo_high_card = false;
     }
 
     /// Makes what the driver finds its groups in, before the first ones.
@@ -1892,6 +1944,27 @@ impl GroupDriver {
                 "an aggregate that needs the order of its rows, by several drivers",
             ));
         }
+        let self_id = std::ptr::from_ref(self) as usize;
+        let is_solo = grouping.observe_pusher(self_id);
+        if !is_solo
+            && grouping.drivers > 1
+            && self.seen_rows == 0
+            && matches!(self.pass, Pass::Group { limit: 0 })
+            && spec.keys.is_some()
+            && spec.part_distinct.is_none()
+        {
+            let skip_hint = grouping.high_card_skip_limit.load(Ordering::Relaxed);
+            if skip_hint != 0 {
+                let sample_limit = skip_hint - 1;
+                if sample_limit > 0 {
+                    self.apart.sample.begin(sample_limit)?;
+                }
+                self.pass = Pass::Skip {
+                    rows: grouping.limits.skipped_rows,
+                    limit: sample_limit,
+                };
+            }
+        }
         self.is_ended = true;
         // SAFETY: forwarded to the caller.
         let failure = unsafe { self.add(spec, grouping, input) }?;
@@ -2157,7 +2230,7 @@ impl GroupDriver {
                     allocator,
                 )?),
             };
-            let (sibling_err, used_dict, used_apart) = if !is_skipping || !collected.has_rows() {
+            let (sibling_err, used_dict, used_apart) = if !is_skipping {
                 let had_pending_dict = keys.has_pending_dict();
                 let (numbers, states) = unsafe { groups.find(spec, keys, rows) }?;
                 let target = Target::Numbered { numbers, states };
@@ -2237,7 +2310,7 @@ impl GroupDriver {
             )?;
             return Ok(None);
         }
-        if !is_skipping || !collected.has_rows() {
+        if !is_skipping {
             let (numbers, states) = unsafe { groups.find(spec, keys, rows) }?;
             let target = Target::Numbered { numbers, states };
             return unsafe { inputs.add(spec, input, target, &mut collected.heaps) };
@@ -2320,6 +2393,7 @@ impl GroupDriver {
         if matches!(self.pass, Pass::Skip { .. }) {
             self.bypassed_rows = self.bypassed_rows.saturating_add(rows);
         }
+        let self_id = std::ptr::from_ref(self) as usize;
         let query_limit = self.allocator().query_limit();
         let allocator = self.counted.allocator().clone();
         let tier = self.tier;
@@ -2335,6 +2409,7 @@ impl GroupDriver {
             evict_text_compact_at,
             is_exiting_evict,
             has_evict_text_pressure,
+            is_solo_high_card,
             ..
         } = self;
         let Source { groups, collected, .. } = &mut **source.as_mut().ok_or_else(ended)?;
@@ -2363,7 +2438,7 @@ impl GroupDriver {
                 Some(cand) => groups.is_array_candidate(cand),
                 None => groups.is_array(),
             };
-            let min_ratio = if is_array { 2usize } else { 5usize };
+            let min_ratio = min_ratio_for(spec, is_array);
             let index_bytes = if is_array { 4usize } else { 32usize };
             let base_bytes_per_group = spec.row_size().saturating_add(index_bytes).max(1);
             // Under a query memory limit, account for power-of-2 capacity headroom on both the
@@ -2388,6 +2463,33 @@ impl GroupDriver {
             let mem_max_groups = (driver_budget / bytes_per_group).min(hard_cap);
             (is_array, min_ratio, mem_max_groups)
         };
+        if *is_solo_high_card && !grouping.is_solo_pusher(self_id) {
+            *is_solo_high_card = false;
+            *prev_est_groups = 0;
+            *spill_count = spill_count.saturating_add(1);
+            let (_, min_ratio, mem_max_groups) = budget_for(None);
+            collected.add(
+                spec,
+                grouping.effective_partitioning(),
+                cap.min(mem_max_groups),
+                groups,
+            )?;
+            groups.free_table();
+            let reduction_cap = if expected_rows > 0 {
+                driver_rows / min_ratio
+            } else {
+                (driver_rows / min_ratio).max(cap)
+            };
+            let sample_limit = mem_max_groups.min(reduction_cap).min(limits.skipped_rows);
+            grouping
+                .high_card_skip_limit
+                .store(sample_limit.saturating_add(1), Ordering::Relaxed);
+            if sample_limit > 0 {
+                apart.sample.begin(sample_limit)?;
+            }
+            *pass = Pass::Skip { rows: limits.skipped_rows, limit: sample_limit };
+            return Ok(());
+        }
         *pass = match *pass {
             Pass::Group { limit } if groups.len() < limit.max(limits.run_groups) => {
                 return Ok(());
@@ -2500,6 +2602,32 @@ impl GroupDriver {
                                 .min(grace_cap),
                         }
                     } else {
+                        if are_all_new && is_shared {
+                            // Broadcast high-cardinality bypass so late-joining sibling drivers
+                            // jump straight into `Pass::Skip` from batch 0 instead of building
+                            // disposable Stage-1 local tables.
+                            grouping
+                                .high_card_skip_limit
+                                .store(sample_limit.saturating_add(1), Ordering::Relaxed);
+                            let is_solo_high_card_candidate = grouping.consumer_kind
+                                == ConsumerKind::None
+                                && spec.keys.is_some()
+                                && spec.key_size() <= 8
+                                && query_limit.is_none()
+                                && known_bound == 0
+                                && limits.max_groups >= (1 << 15)
+                                && expected_rows > 0
+                                && expected_rows <= SOLO_HIGH_CARD_MAX_ROWS
+                                && !grouping.is_expected_rows_filtered()
+                                && grouping.is_solo_pusher(self_id)
+                                && groups.len().saturating_mul(4) > seen_rows;
+                            if is_solo_high_card_candidate {
+                                grouping.lead_high_card.store(true, Ordering::Relaxed);
+                                *is_solo_high_card = true;
+                                *pass = Pass::Group { limit: usize::MAX };
+                                return Ok(());
+                            }
+                        }
                         *prev_est_groups = 0;
                         *spill_count = spill_count.saturating_add(1);
                         collected.add(
@@ -2592,10 +2720,13 @@ impl GroupDriver {
                         }
                     }
                     *evicting = None;
-                    if (is_shared || expected_rows > 0) && limit > 0 {
-                        apart.sample.begin(limit)?;
+                    // Never bounce back from an exhausted heavy-hitter filter into an oversized
+                    // local table; cap recapture at the L2-sized `cap`.
+                    let skip_limit = limit.min(cap);
+                    if (is_shared || expected_rows > 0) && skip_limit > 0 {
+                        apart.sample.begin(skip_limit)?;
                     }
-                    Pass::Skip { rows: limits.skipped_rows, limit }
+                    Pass::Skip { rows: limits.skipped_rows, limit: skip_limit }
                 } else {
                     Pass::Evict { limit }
                 }
@@ -2611,7 +2742,12 @@ impl GroupDriver {
                         >= est_keys.saturating_mul(min_ratio.saturating_sub(1).max(1));
                 if fits_budget && pays_off {
                     apart.sample.end();
-                    Pass::Group { limit: limit.max(1) }
+                    let next_limit = est_keys
+                        .saturating_mul(2)
+                        .max(limits.watched_groups)
+                        .min(limit)
+                        .max(1);
+                    Pass::Group { limit: next_limit }
                 } else if left > rows {
                     Pass::Skip { rows: left - rows, limit }
                 } else if (is_shared || expected_rows > 0) && limit > 0 {
@@ -3313,6 +3449,14 @@ pub struct Grouping {
     bypassed_rows: AtomicU64,
     /// Total rows pushed across finished drivers during this execution.
     seen_rows: AtomicU64,
+    /// Tracks whether only one driver has pushed rows so far (`0` = none, driver ptr = solo,
+    /// `usize::MAX` = multiple drivers).
+    lead_driver_id: AtomicUsize,
+    /// Cross-driver high-cardinality bypass signal (`0` = unset, `sample_limit + 1` = skip).
+    high_card_skip_limit: AtomicUsize,
+    /// Set when the sole lead driver detected bounded fixed-key high cardinality (`>25%` distinct)
+    /// so `DriverSegment` can stay on `T=1` without paying 2-pass spill + merge.
+    lead_high_card: AtomicBool,
     pub(super) limits: Limits,
     /// Non-deterministic per-execution hash seed for `part_distinct` (P1-55).
     pub(super) distinct_seed: u64,
@@ -3519,6 +3663,9 @@ impl Grouping {
             key_cardinality_bound: AtomicU64::new(0),
             bypassed_rows: AtomicU64::new(0),
             seen_rows: AtomicU64::new(0),
+            lead_driver_id: AtomicUsize::new(0),
+            high_card_skip_limit: AtomicUsize::new(0),
+            lead_high_card: AtomicBool::new(false),
             limits,
             distinct_seed: part_distinct::next_execution_seed(),
             consumer: RwLock::new(consumer),
@@ -3697,7 +3844,7 @@ impl Grouping {
             .max(8);
         // Match `Resplit`'s per-partition residency target so 256 partitions stay untouched when
         // expected input already fits merge residency without re-splitting.
-        let target_per_part = (MERGE_L2_BYTES / scatter_row_size.saturating_add(32))
+        let target_per_part = (merge_l2_bytes() / scatter_row_size.saturating_add(32))
             .clamp(RESPLIT_MIN_GROUPS, RESPLIT_MAX_GROUPS) as u64;
         let parts_256_cap = 256u64.saturating_mul(target_per_part);
         let parts_1024_cap = 1_024u64.saturating_mul(target_per_part);
@@ -3710,20 +3857,26 @@ impl Grouping {
         let is_filtered = self.is_expected_rows_filtered.load(Ordering::Relaxed);
         // Fan out above 256 partitions when SWWC write-combining collapses active scatter
         // destinations (or when unfiltered volume exceeds 1,024 L2-resident partitions and would
-        // otherwise force Resplit). Non-SWWC wide rows below 1,024 * target_per_part stay at
-        // `base` so direct scatter stays dTLB-resident.
+        // otherwise force Resplit). Multi-line SWWC strides (24, 40, 48B) use 3-5x larger staging
+        // buffers, so keep moderate inputs (<= 16M rows) at 256 parts (<= 80 KiB SWWC in L2) and
+        // scale up to 1,024/2,048 parts above 16M rows.
         let has_swwc_support =
             SwwcBuffer::supports_stride(scatter_row_size) && !self.spec.merges_in_order;
+        let medium_min_rows = if SwwcBuffer::is_single_line_stride(scatter_row_size) {
+            parts_256_cap
+        } else {
+            parts_256_cap.max(16 << 20)
+        };
         let desired = if !is_filtered {
             if expected_rows > parts_1024_cap {
                 SCATTER_LARGE_BITS
-            } else if has_swwc_support && expected_rows > parts_256_cap {
+            } else if has_swwc_support && expected_rows > medium_min_rows {
                 SCATTER_MEDIUM_BITS
             } else {
                 base
             }
         } else if has_swwc_support
-            && expected_rows > parts_256_cap
+            && expected_rows > medium_min_rows
             && expected_rows >= SCATTER_FILTERED_MIN_ROWS
         {
             SCATTER_MEDIUM_BITS
@@ -3755,9 +3908,48 @@ impl Grouping {
         self.key_cardinality_bound.load(Ordering::Relaxed)
     }
 
+    /// Records `driver_id` as an active pusher on this execution. Returns `true` while
+    /// `driver_id` is the sole driver that has pushed rows so far.
+    #[inline(always)]
+    fn observe_pusher(&self, driver_id: usize) -> bool {
+        let cur = self.lead_driver_id.load(Ordering::Relaxed);
+        if cur == driver_id {
+            return true;
+        }
+        if cur == usize::MAX {
+            return false;
+        }
+        if cur == 0 {
+            match self.lead_driver_id.compare_exchange(
+                0,
+                driver_id,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(other) if other == driver_id => return true,
+                Err(_) => {}
+            }
+        }
+        self.lead_driver_id.store(usize::MAX, Ordering::Relaxed);
+        false
+    }
+
+    #[inline(always)]
+    fn is_solo_pusher(&self, driver_id: usize) -> bool {
+        self.lead_driver_id.load(Ordering::Relaxed) == driver_id
+    }
+
     /// Total rows across finished drivers that bypassed local pre-aggregation via `Pass::Skip`.
+    /// Before any driver finishes (`seen_rows == 0`), reports `1` when the sole lead driver
+    /// detected bounded fixed-key high cardinality so `DriverSegment` can stay on `T=1`.
     pub fn bypassed_rows(&self) -> u64 {
-        self.bypassed_rows.load(Ordering::Relaxed)
+        let bypassed = self.bypassed_rows.load(Ordering::Relaxed);
+        if bypassed > 0 || self.seen_rows.load(Ordering::Relaxed) > 0 {
+            bypassed
+        } else {
+            u64::from(self.lead_high_card.load(Ordering::Relaxed))
+        }
     }
 
     /// Makes the grouping as it was when it was new, for the next execution, which has at most
@@ -3833,6 +4025,9 @@ impl Grouping {
         self.key_cardinality_bound.store(0, Ordering::Relaxed);
         self.bypassed_rows.store(0, Ordering::Relaxed);
         self.seen_rows.store(0, Ordering::Relaxed);
+        self.lead_driver_id.store(0, Ordering::Relaxed);
+        self.high_card_skip_limit.store(0, Ordering::Relaxed);
+        self.lead_high_card.store(false, Ordering::Relaxed);
         self.distinct_seed = part_distinct::next_execution_seed();
         let empty = AcVec::new_in(self.spare.allocator().clone());
         let mut sources = std::mem::replace(&mut self.spare, empty);
@@ -4645,7 +4840,7 @@ impl Merge {
                 let next_prior = merge_part.prior_bits + merge_part.bits;
                 let row_size = spec.row_size();
                 let arg_row_size = spec.arg_row.as_ref().map_or(0, |a| a.row_size);
-                let resplit_threshold = (MERGE_L2_BYTES / row_size.saturating_add(32))
+                let resplit_threshold = (merge_l2_bytes() / row_size.saturating_add(32))
                     .clamp(RESPLIT_MIN_GROUPS, RESPLIT_MAX_GROUPS);
                 let max_table_len = tables.iter().map(Groups::len).max().unwrap_or(0);
                 let table_rows: usize = tables.iter().map(Groups::len).sum();
@@ -4676,7 +4871,7 @@ impl Merge {
                                 &mut input.work,
                             )
                         }?;
-                        if sampled_runs >= RESPLIT_MIN_SAMPLE_RUNS
+                        let combined_est = if sampled_runs >= RESPLIT_MIN_SAMPLE_RUNS
                             && distinct * 4 >= sampled_runs * 3
                         {
                             let collisions = sampled_runs - distinct;
@@ -4694,6 +4889,101 @@ impl Merge {
                             (est > resplit_threshold).then_some(est)
                         } else {
                             None
+                        };
+                        if combined_est.is_some() {
+                            combined_est
+                        } else {
+                            // Lower bound `|A U B| >= |A|`: when multiple buffers exist and
+                            // cross-driver sample windows overlapped due to different spill
+                            // offsets (whether lowering `est` or pushing `distinct / sampled_runs`
+                            // below 75%), verify whether the largest single buffer alone exceeds
+                            // `resplit_threshold`.
+                            let mut non_empty_count = 0usize;
+                            let mut best_arg: Option<(usize, usize)> = None;
+                            if arg_row_size > 0 {
+                                for (idx, b) in arg_buffers.iter().enumerate() {
+                                    let rows = b.count(arg_row_size);
+                                    if rows > 0 {
+                                        non_empty_count += 1;
+                                        if best_arg.is_none_or(|(_, best)| rows > best) {
+                                            best_arg = Some((idx, rows));
+                                        }
+                                    }
+                                }
+                            }
+                            let mut best_state: Option<(usize, usize)> = None;
+                            for (idx, b) in buffers.iter().enumerate() {
+                                let rows = b.count(row_size);
+                                if rows > 0 {
+                                    non_empty_count += 1;
+                                    if best_state.is_none_or(|(_, best)| rows > best) {
+                                        best_state = Some((idx, rows));
+                                    }
+                                }
+                            }
+                            let single = if non_empty_count > 1 {
+                                match (best_arg, best_state) {
+                                    (Some((ai, ar)), Some((si, sr))) => {
+                                        if ar >= sr {
+                                            Some((true, ai, ar))
+                                        } else {
+                                            Some((false, si, sr))
+                                        }
+                                    }
+                                    (Some((ai, ar)), None) => Some((true, ai, ar)),
+                                    (None, Some((si, sr))) => Some((false, si, sr)),
+                                    (None, None) => None,
+                                }
+                            } else {
+                                None
+                            };
+                            if let Some((is_arg, idx, single_rows)) = single {
+                                if single_rows > resplit_threshold {
+                                    probe.clear();
+                                    let (_, s_runs, s_distinct) = unsafe {
+                                        if is_arg {
+                                            probe.sample_distinct(
+                                                spec,
+                                                &mut [],
+                                                &mut arg_buffers[idx..=idx],
+                                                RESPLIT_SAMPLE_ROWS,
+                                                &mut input.work,
+                                            )
+                                        } else {
+                                            probe.sample_distinct(
+                                                spec,
+                                                &mut buffers[idx..=idx],
+                                                &mut [],
+                                                RESPLIT_SAMPLE_ROWS,
+                                                &mut input.work,
+                                            )
+                                        }
+                                    }?;
+                                    if s_runs >= RESPLIT_MIN_SAMPLE_RUNS
+                                        && s_distinct * 4 >= s_runs * 3
+                                    {
+                                        let s_coll = s_runs - s_distinct;
+                                        let s_est = if s_coll == 0 {
+                                            single_rows
+                                        } else {
+                                            let n = s_runs as u128;
+                                            let c = s_coll as u128;
+                                            let num = n * (3 * n - 2 * c);
+                                            let den = 6 * c;
+                                            (num / den)
+                                                .clamp(s_distinct as u128, single_rows as u128)
+                                                as usize
+                                        };
+                                        (s_est > resplit_threshold).then_some(s_est)
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
                         }
                     } else {
                         None

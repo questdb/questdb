@@ -25,6 +25,7 @@
 package io.questdb.griffin.batch;
 
 import io.questdb.griffin.batch.expr.NativeRun;
+import io.questdb.griffin.batch.kernel.NativeGroups;
 import io.questdb.griffin.batch.scan.ScanAccess;
 import io.questdb.griffin.batch.join.RuntimeFilter;
 import io.questdb.griffin.batch.scan.IndexScan;
@@ -83,9 +84,21 @@ import java.lang.invoke.VarHandle;
 public final class DriverSegment extends QueryTaskGroup implements BatchSource, ScanAccess {
     // Maximum raw input rows driver 0 scans alone during sink-requested admission lead before releasing peers.
     static final long ADMISSION_LEAD_INPUT_ROWS = 262_144L;
+    // Maximum active CPU time driver 0 spends alone during non-costly admission lead before releasing peers.
+    private static final long ADMISSION_LEAD_NANOS = 500_000L;
     // Read-wait budget during sink-requested admission lead so multi-phase explicit-IO / Parquet opens do not
     // prematurely disable admission capping before ADMISSION_LEAD_INPUT_ROWS or Rust ADMISSION_SCAN_ROWS.
     private static final int ADMISSION_LEAD_READ_WAITS = 64;
+    // Cardinality-aware solo lead bounds for cheap native fixed-key high-cardinality GROUP BY.
+    private static final long GROUP_CARD_SOLO_MAX_ROWS = 1_500_000L;
+    private static final int GROUP_CARD_LEAD_MORSEL_ROWS = SegmentInput.MIN_MORSEL_ROWS;
+    private static final long GROUP_CARD_LEAD_PROBE_ROWS = 2L * SegmentInput.MIN_MORSEL_ROWS;
+    private static final long GROUP_CARD_LEAD_MAX_NANOS = 5_000_000L;
+    private static final long GROUP_CARD_MAX_NANOS_PER_ROW = 150L;
+    private static final int GROUP_CARD_LEAD_NONE = 0;
+    private static final int GROUP_CARD_LEAD_PROBING = 1;
+    private static final int GROUP_CARD_LEAD_SOLO = 2;
+    private static final int GROUP_CARD_LEAD_FANOUT = 3;
     // the rows of the first batches of a driver whose operators write values of a width they cannot tell
     static final int FIRST_BATCH_ROWS = 32;
     private static final VarHandle PEER_LAUNCH_DEFERRED;
@@ -248,6 +261,8 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
     private long leadRows;
     private long leadStart;
     private int leadWaits;
+    // state of cardinality-aware solo lead for bounded native GROUP BY (GROUP_CARD_LEAD_*)
+    private int groupCardLeadState;
     // the drivers of the execution that are open
     private int openDriverCount;
     // the open of the drivers that open late, or null before the first of them
@@ -564,6 +579,7 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
         isPeerLaunchDeferred = false;
         deferredPeerWaits = 0;
         isWaitingForSinkLead = false;
+        groupCardLeadState = GROUP_CARD_LEAD_NONE;
         isSmallLimitRamp = false;
         launchedDriverCount = 0;
         rampAtOrdinal = Integer.MAX_VALUE;
@@ -829,13 +845,36 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
             if (local.isLeadComplete()) {
                 return true;
             }
-            if (scheduler.getClaimedRows() >= ADMISSION_LEAD_INPUT_ROWS
+            final long claimedRows = scheduler.getClaimedRows();
+            final boolean isMapped = scan == null || scan.hasMappedPages();
+            final int maxReadWaits = isMapped ? LEAD_READ_WAITS : ADMISSION_LEAD_READ_WAITS;
+            if (claimedRows >= ADMISSION_LEAD_INPUT_ROWS
                     || leadWaits > LEAD_WAITS
-                    || leadReadWaits > ADMISSION_LEAD_READ_WAITS) {
-                local.endLead();
+                    || leadReadWaits > maxReadWaits) {
                 return true;
             }
+            if (rows.hasCostlyRows() || (isMapped && claimedRows > 0)) {
+                final long nanos = leadNanos + nanoClock.getTicks() - leadStart;
+                final boolean isPaceOver = leadRows < 0 || claimedRows == 0
+                        ? nanos >= LEAD_NANOS
+                        : nanos * (leadRows - claimedRows) > activeDriverCount * DRIVER_NANOS * claimedRows;
+                if (isPaceOver && (rows.hasCostlyRows() || nanos >= ADMISSION_LEAD_NANOS)) {
+                    return true;
+                }
+            }
             return false;
+        }
+        if (groupCardLeadState != GROUP_CARD_LEAD_NONE) {
+            if (groupCardLeadState == GROUP_CARD_LEAD_FANOUT
+                    || leadWaits > LEAD_WAITS
+                    || leadReadWaits > LEAD_READ_WAITS) {
+                return true;
+            }
+            if (groupCardLeadState == GROUP_CARD_LEAD_SOLO) {
+                return false;
+            }
+            final long nanos = leadNanos + nanoClock.getTicks() - leadStart;
+            return nanos >= GROUP_CARD_LEAD_MAX_NANOS;
         }
         if (leadWaits > LEAD_WAITS || leadReadWaits > LEAD_READ_WAITS) {
             return true;
@@ -867,6 +906,20 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
             final BatchLease lease = delivery.take(wakeups);
             assert lease == null : "a leading driver delivers a batch";
             scheduler.resumeClaims(delivery.consumed(), wakeups);
+            if (groupCardLeadState == GROUP_CARD_LEAD_PROBING) {
+                final long claimedRows = scheduler.getClaimedRows();
+                if (claimedRows >= GROUP_CARD_LEAD_PROBE_ROWS) {
+                    morselRowLimit = baseMorselRowLimit;
+                    final long nanos = leadNanos + nanoClock.getTicks() - leadStart;
+                    final boolean isCheapPerRow = nanos <= claimedRows * GROUP_CARD_MAX_NANOS_PER_ROW;
+                    final long groupingHandle = tailGroupTarget != null ? tailGroupTarget.getGroupingHandle() : 0L;
+                    if (isCheapPerRow && groupingHandle != 0L && NativeGroups.bypassedRows(groupingHandle) > 0L) {
+                        groupCardLeadState = GROUP_CARD_LEAD_SOLO;
+                    } else {
+                        groupCardLeadState = GROUP_CARD_LEAD_FANOUT;
+                    }
+                }
+            }
         }
     }
 
@@ -874,6 +927,13 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
      * Has the other drivers join the first one, which goes on from where it is, now with a task as they do.
      */
     private void endLead() {
+        groupCardLeadState = GROUP_CARD_LEAD_NONE;
+        if (!isSmallLimitRamp) {
+            morselRowLimit = baseMorselRowLimit;
+        }
+        if (usesLocalDelivery() && local.wantsLead() && !local.isLeadComplete()) {
+            local.endLead();
+        }
         onSinkLeadDecided();
         transitionMode(Mode.PARALLEL);
         rows.setLeading(false);
@@ -959,6 +1019,7 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
         isPeerLaunchDeferred = false;
         deferredPeerWaits = 0;
         isWaitingForSinkLead = false;
+        groupCardLeadState = GROUP_CARD_LEAD_NONE;
         isSmallLimitRamp = false;
         launchedDriverCount = 0;
         rampAtOrdinal = Integer.MAX_VALUE;
@@ -1194,6 +1255,7 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
         isPeerLaunchDeferred = false;
         deferredPeerWaits = 0;
         isWaitingForSinkLead = false;
+        groupCardLeadState = GROUP_CARD_LEAD_NONE;
         isSmallLimitRamp = false;
         launchedDriverCount = 0;
         rampAtOrdinal = Integer.MAX_VALUE;
@@ -1224,8 +1286,7 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
     }
 
     boolean isYieldDue(long runStart, boolean isOwner) {
-        final long sliceNanos = isOwner && isOwnerParkable() ? ownerSlice() : SLICE_NANOS;
-        return nanoClock.getTicks() - runStart >= sliceNanos;
+        return nanoClock.getTicks() - runStart >= ownerSlice();
     }
 
     /**
@@ -1378,8 +1439,8 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
 
     /**
      * Whether this segment is eligible to run inline on a network thread when open-time bounds prove it tiny:
-     * requires a bounded mapped {@link TableScan} (with an inline-safe LIMIT) or {@link SeriesInput} with no joins,
-     * no preparations, no runtime filters, and only inline-safe driver stages.
+     * requires a bounded mapped {@link TableScan} (with an inline-safe LIMIT or explicit timestamp intervals)
+     * or {@link SeriesInput} with no joins, no preparations, no runtime filters, and only inline-safe driver stages.
      */
     boolean isInlineEligible(boolean hasOuterInlineLimit) {
         if (handedInput != null || local != null || !canReadAhead || rows.needsPreparation(0) || rows.hasRuntimeFilters() || rows.hasSecondInput()) {
@@ -1401,7 +1462,7 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
                 hasInlineLimit = true;
             }
         }
-        return !isTableScan || hasInlineLimit;
+        return !isTableScan || hasInlineLimit || ((TableScan) scan).hasIntervals();
     }
 
     /**
@@ -2330,17 +2391,36 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
             }
             final boolean canEndEarly = hasFewRows || hasBriefSinkOrLatestDemand();
             final boolean wantsSinkLead = !isSmallDataShared && usesLocalDelivery() && local.wantsLead() && handedInput == null;
+            final long workBound = rows.workBound();
+            final boolean isGroupCardLead = !isSmallDataShared
+                    && !wantsSinkLead
+                    && usesLocalDelivery()
+                    && tailGroupTarget != null
+                    && handedInput == null
+                    && openDriverCount < activeDriverCount
+                    && canRunWithoutTask()
+                    && !rows.hasCostlyRows()
+                    && !rows.hasSecondInput()
+                    && scan instanceof TableScan tableScan
+                    && !tableScan.hasNonInlinePartitions()
+                    && workBound > LEAD_ROWS
+                    && workBound <= GROUP_CARD_SOLO_MAX_ROWS;
             final boolean isLeading = scheduler.getFailedMorsel() < 0
                     && ((wantsSinkLead && canRunWithoutTask())
+                    || isGroupCardLead
                     || (openDriverCount < activeDriverCount && !rows.hasCostlyRows() && (canEndEarly || isInputBrief())));
             leadNanos = 0;
             leadReadWaits = 0;
-            leadRows = canEndEarly ? -1 : rows.workBound();
+            leadRows = canEndEarly ? -1 : workBound;
             leadWaits = 0;
+            groupCardLeadState = GROUP_CARD_LEAD_NONE;
             if (isLeading) {
                 target = Mode.LEADING;
                 rows.setLeading(true);
-                if (hasFewRows && rows.getTraits().isProjection()) {
+                if (isGroupCardLead) {
+                    groupCardLeadState = GROUP_CARD_LEAD_PROBING;
+                    morselRowLimit = Math.min(baseMorselRowLimit, GROUP_CARD_LEAD_MORSEL_ROWS);
+                } else if (hasFewRows && rows.getTraits().isProjection()) {
                     // the driver reads no more rows than the consumer
                     drivers.getQuick(0).limitBatchRows((int) Math.max(1, rowCount));
                 }
