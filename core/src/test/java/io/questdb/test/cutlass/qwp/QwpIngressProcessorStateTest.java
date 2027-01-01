@@ -9115,7 +9115,7 @@ public class QwpIngressProcessorStateTest extends AbstractCairoTest {
                 }
 
                 Assert.assertEquals(QwpIngressProcessorState.Status.PARSE_ERROR, state.getStatus());
-                Assert.assertTrue(state.getErrorText().contains("invalid UTF8 in value for"));
+                TestUtils.assertContains(state.getErrorText(), "invalid UTF8 in value for a\\xC3");
                 // Commit anything left in the writer so the query below proves the columnar
                 // cancellation removed the malformed row, independently of disconnect rollback.
                 state.commit();

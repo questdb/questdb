@@ -1099,7 +1099,8 @@ public class MemoryPARWImplTest {
                     mem.putStrUtf8(new DirectUtf8String().of(ptr, ptr + 2));
                     Assert.fail("expected the malformed value to be rejected");
                 } catch (CairoException e) {
-                    TestUtils.assertContains(e.getFlyweightMessage(), "invalid UTF8 in value for");
+                    Assert.assertTrue(e.isMalformedUtf8());
+                    TestUtils.assertEquals("invalid UTF8 in value for 1\\xC3", e.getFlyweightMessage());
                 }
                 // the rejected value consumed no space, so the next write lands where it would have
                 Assert.assertEquals(rejectedOffset, mem.getAppendOffset());

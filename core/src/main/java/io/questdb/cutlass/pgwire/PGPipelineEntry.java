@@ -92,6 +92,7 @@ import io.questdb.std.ObjectStackPool;
 import io.questdb.std.QuietCloseable;
 import io.questdb.std.SimpleAssociativeCache;
 import io.questdb.std.Transient;
+import io.questdb.std.Trimmable;
 import io.questdb.std.Unsafe;
 import io.questdb.std.Uuid;
 import io.questdb.std.Vect;
@@ -347,7 +348,7 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
             operation = null;
         }
 
-        errorMessageSink.clear();
+        errorMessageSink.clearAndTrim(Trimmable.MAX_RETAINED_CAPACITY);
         msgBindParameterFormatCodes.clear();
         msgBindSelectFormatCodes.clear();
         msgParseParameterTypeOIDs.clear();
@@ -583,7 +584,7 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
 
     public StringSink getErrorMessageSink() {
         if (!error) {
-            errorMessageSink.clear();
+            errorMessageSink.clearAndTrim(Trimmable.MAX_RETAINED_CAPACITY);
             error = true;
         }
         return errorMessageSink;
@@ -785,7 +786,7 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
                 // we want to see a full stack trace in server logs and log it as critical
                 LOG.critical().$("error in pgwire execute, ex=").$(th).$();
             } else {
-                LOG.error().$(getErrorMessageSink()).$();
+                LOG.error().$safe(getErrorMessageSink()).$();
             }
         } finally {
             // after execute is complete, bind variable values have been used and no longer needed in the cache
@@ -1311,7 +1312,7 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
                 } catch (PGMessageProcessingException e) {
                     // A second failure while finishing the message leaves no valid position
                     // for an ErrorResponse. Disconnect instead of corrupting the frame.
-                    LOG.error().$("could not complete pgwire message [error=").$(e.getFlyweightMessage()).I$();
+                    LOG.error().$("could not complete pgwire message [error=").$safe(e.getFlyweightMessage()).I$();
                     throw PeerDisconnectedException.INSTANCE;
                 } finally {
                     // Admission was not reacquired, so owner unmount cannot detach allocations

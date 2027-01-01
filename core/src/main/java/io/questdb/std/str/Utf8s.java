@@ -30,6 +30,7 @@ import io.questdb.griffin.engine.functions.str.TrimType;
 import io.questdb.std.Chars;
 import io.questdb.std.FiberLocal;
 import io.questdb.std.Numbers;
+import io.questdb.std.RetainedRoom;
 import io.questdb.std.SwarUtils;
 import io.questdb.std.Unsafe;
 import io.questdb.std.Utf8StringIntHashMap;
@@ -51,7 +52,7 @@ public final class Utf8s {
     private static final long ASCII_MASK = 0x8080808080808080L;
     private static final long DOT_WORD = SwarUtils.broadcast((byte) '.');
     private static final char[] HEX_CHARS = "0123456789ABCDEF".toCharArray();
-    private static final FiberLocal<StringSink> tlSink = new FiberLocal<>(StringSink::new);
+    private static final FiberLocal<RetainedStringSink> tlSink = new FiberLocal<>(RetainedStringSink::new);
 
     private Utf8s() {
     }
@@ -977,46 +978,28 @@ public final class Utf8s {
         return h;
     }
 
+    public static void putSafe(long lo, long hi, @NotNull Utf16Sink sink) {
+        putSafe0(lo, hi, sink);
+    }
+
     public static void putSafe(long lo, long hi, @NotNull Utf8Sink sink) {
-        long p = lo;
-        while (p < hi) {
-            byte b = Unsafe.getByte(p);
-            if (b < 0) {
-                int n = putMultibyteSafe(p, hi, b, sink);
-                p += n;
-            } else {
-                char c = (char) b;
-                if (!Character.isISOControl(c)) {
-                    sink.put(c);
-                } else {
-                    putNonAsciiAsHex(sink, b);
-                }
-                ++p;
-            }
-        }
+        putSafe0(lo, hi, sink);
+    }
+
+    public static void putSafe(@NotNull Utf8Sequence source, @NotNull Utf16Sink sink) {
+        putSafe0(source, 0, source.size(), sink);
     }
 
     public static void putSafe(@NotNull Utf8Sequence source, @NotNull Utf8Sink sink) {
-        putSafe(source, 0, source.size(), sink);
+        putSafe0(source, 0, source.size(), sink);
+    }
+
+    public static void putSafe(@NotNull Utf8Sequence source, int lo, int hi, @NotNull Utf16Sink sink) {
+        putSafe0(source, lo, hi, sink);
     }
 
     public static void putSafe(@NotNull Utf8Sequence source, int lo, int hi, @NotNull Utf8Sink sink) {
-        int pos = lo;
-        while (pos < hi) {
-            byte b = source.byteAt(pos);
-            if (b < 0) {
-                int n = putMultibyteSafe(source, pos, hi, b, sink);
-                pos += n;
-            } else {
-                char c = (char) b;
-                if (!Character.isISOControl(c)) {
-                    sink.put(c);
-                } else {
-                    putNonAsciiAsHex(sink, b);
-                }
-                ++pos;
-            }
-        }
+        putSafe0(source, lo, hi, sink);
     }
 
     /**
@@ -1158,13 +1141,12 @@ public final class Utf8s {
         if (hi == lo) {
             return "";
         }
-        Utf16Sink r = getThreadLocalSink();
+        StringSink r = getThreadLocalSink();
         if (!utf8ToUtf16(lo, hi, r)) {
-            Utf8StringSink sink = getThreadLocalUtf8Sink();
-            CairoException ex = CairoException.malformedUtf8().put("cannot convert invalid UTF-8 sequence to UTF-16 [seq=");
-            putSafe(lo, hi, sink);
-            ex.put(sink).put(']');
-            throw ex;
+            throw CairoException.malformedUtf8()
+                    .put("cannot convert invalid UTF-8 sequence to UTF-16 [seq=")
+                    .putSafe(lo, hi)
+                    .put(']');
         }
         return r.toString();
     }
@@ -1173,16 +1155,15 @@ public final class Utf8s {
         if (seq.size() == 0) {
             return "";
         }
-        Utf16Sink b = getThreadLocalSink();
-        if (!utf8ToUtf16(seq, b)) {
-            if (seq instanceof DirectUtf8Sequence) {
-                Utf8StringSink sink = getThreadLocalUtf8Sink();
-                CairoException ex = CairoException.malformedUtf8().put("cannot convert invalid UTF-8 sequence to UTF-16 [seq=");
-                putSafe(seq.ptr(), seq.ptr() + seq.size(), sink);
-                ex.put(sink).put(']');
-                throw ex;
-            }
-            throw CairoException.malformedUtf8().put("cannot convert invalid UTF-8 sequence to UTF-16 [seq=").put(seq).put(']');
+        StringSink b = getThreadLocalSink();
+        final boolean isValid = seq instanceof DirectUtf8Sequence direct
+                ? utf8ToUtf16(direct, b)
+                : utf8ToUtf16(seq, b);
+        if (!isValid) {
+            throw CairoException.malformedUtf8()
+                    .put("cannot convert invalid UTF-8 sequence to UTF-16 [seq=")
+                    .putSafe(seq)
+                    .put(']');
         }
         return b.toString();
     }
@@ -1191,8 +1172,8 @@ public final class Utf8s {
         if (seq.size() == 0) {
             return "";
         }
-        Utf16Sink b = getThreadLocalSink();
-        utf8ToUtf16(seq, b);
+        StringSink b = getThreadLocalSink();
+        utf8ToUtf16OrPutSafe(seq, b);
         return b.toString();
     }
 
@@ -1445,7 +1426,7 @@ public final class Utf8s {
         while (i < seqHi) {
             byte b = seq.byteAt(i);
             if (b < 0) {
-                int n = utf8DecodeMultiByte(seq, i, b, sink);
+                int n = utf8DecodeMultiByte(seq, i, seqHi, b, sink);
                 if (n == -1) {
                     // UTF-8 error
                     return false;
@@ -1500,7 +1481,7 @@ public final class Utf8s {
                 return i;
             }
             if (b < 0) {
-                int n = utf8DecodeMultiByte(seq, i, b, sink);
+                int n = utf8DecodeMultiByte(seq, i, size, b, sink);
                 if (n == -1) {
                     // UTF-8 error
                     return -1;
@@ -1548,6 +1529,28 @@ public final class Utf8s {
             }
         }
         return true;
+    }
+
+    /**
+     * Decodes {@code seq} into {@code sink} as UTF-16, or does nothing when {@code seq} is null.
+     * For valid UTF-8, this method appends every code point verbatim, including ASCII control
+     * characters. For malformed UTF-8, it rewinds {@code sink} to its prior length and delegates
+     * to {@link #putSafe(Utf8Sequence, Utf16Sink)}, which hex-escapes both invalid UTF-8 bytes
+     * and ASCII control characters ({@code 0x00..0x1F}, {@code 0x7F}) instead of truncating at
+     * the first invalid byte.
+     */
+    public static void utf8ToUtf16OrPutSafe(@Nullable Utf8Sequence seq, @NotNull StringSink sink) {
+        if (seq == null) {
+            return;
+        }
+        final int startLen = sink.length();
+        final boolean isValid = seq instanceof DirectUtf8Sequence direct
+                ? utf8ToUtf16(direct, sink)
+                : utf8ToUtf16(seq, sink);
+        if (!isValid) {
+            sink.clear(startLen);
+            putSafe(seq, sink);
+        }
     }
 
     /**
@@ -1814,9 +1817,7 @@ public final class Utf8s {
     }
 
     private static StringSink getThreadLocalSink() {
-        StringSink b = tlSink.get();
-        b.clear();
-        return b;
+        return tlSink.get().acquire();
     }
 
     private static boolean isAsciiBytes0(@NotNull Utf8Sequence utf8) {
@@ -1857,75 +1858,95 @@ public final class Utf8s {
         return (b & 192) != 128;
     }
 
-    private static void put2BytesSafe(byte b1, @NotNull Utf8Sink sink, byte b2) {
+    private static void put2BytesSafe(byte b1, byte b2, @NotNull CharSink<?> sink) {
         if (isNotContinuation(b2)) {
-            putNonAsciiAsHex(sink, b1);
-            putNonAsciiAsHex(sink, b2);
+            putHexByte(b1, sink);
+            putPrintableOrHexByte(b2, sink);
             return;
         }
-        sink.put(b1);
-        sink.put(b2);
+        if (sink instanceof Utf8Sink utf8Sink) {
+            utf8Sink.put(b1);
+            utf8Sink.put(b2);
+        } else {
+            sink.put((char) (b1 << 6 ^ b2 ^ 3968));
+        }
     }
 
-    private static int put3BytesSafe(byte b1, byte b2, byte b3, @NotNull Utf8Sink sink) {
+    private static void put3BytesSafe(byte b1, byte b2, byte b3, @NotNull CharSink<?> sink) {
         if (!isMalformed3(b1, b2, b3)) {
             char c = utf8ToChar(b1, b2, b3);
             if (!Character.isSurrogate(c)) {
-                sink.put(b1);
-                sink.put(b2);
-                sink.put(b3);
+                if (sink instanceof Utf8Sink utf8Sink) {
+                    utf8Sink.put(b1);
+                    utf8Sink.put(b2);
+                    utf8Sink.put(b3);
+                } else {
+                    sink.put(c);
+                }
+                return;
             }
-        } else {
-            putNonAsciiAsHex(sink, b1);
-            putNonAsciiAsHex(sink, b2);
-            putNonAsciiAsHex(sink, b3);
         }
-        return 3;
+        putHexByte(b1, sink);
+        putPrintableOrHexByte(b2, sink);
+        putPrintableOrHexByte(b3, sink);
     }
 
-    private static void put4ByteSafe(byte b1, byte b2, byte b3, byte b4, @NotNull Utf8Sink sink) {
-        if (!isMalformed4(b2, b3, b4) && Character.isSupplementaryCodePoint(getUtf8Codepoint(b1, b2, b3, b4))) {
-            sink.put(b1);
-            sink.put(b2);
-            sink.put(b3);
-            sink.put(b4);
-            return;
+    private static void put4BytesSafe(byte b1, byte b2, byte b3, byte b4, @NotNull CharSink<?> sink) {
+        if (!isMalformed4(b2, b3, b4)) {
+            final int codePoint = getUtf8Codepoint(b1, b2, b3, b4);
+            if (Character.isSupplementaryCodePoint(codePoint)) {
+                if (sink instanceof Utf8Sink utf8Sink) {
+                    utf8Sink.put(b1);
+                    utf8Sink.put(b2);
+                    utf8Sink.put(b3);
+                    utf8Sink.put(b4);
+                } else {
+                    sink.put(Character.highSurrogate(codePoint));
+                    sink.put(Character.lowSurrogate(codePoint));
+                }
+                return;
+            }
         }
-        putNonAsciiAsHex(sink, b1);
-        putNonAsciiAsHex(sink, b2);
-        putNonAsciiAsHex(sink, b3);
-        putNonAsciiAsHex(sink, b4);
+        putHexByte(b1, sink);
+        putPrintableOrHexByte(b2, sink);
+        putPrintableOrHexByte(b3, sink);
+        putPrintableOrHexByte(b4, sink);
     }
 
-    private static int putInvalidBytes(long lo, long hi, byte b, @NotNull Utf8Sink sink) {
-        putNonAsciiAsHex(sink, b);
-        int i = 1;
+    private static void putHexByte(byte b, @NotNull CharSink<?> sink) {
+        sink.putAscii('\\');
+        sink.putAscii('x');
+        sink.putAscii(HEX_CHARS[(b & 0xFF) >>> 4]);
+        sink.putAscii(HEX_CHARS[b & 0x0F]);
+    }
+
+    private static long putInvalidBytes(long lo, long hi, byte b, @NotNull CharSink<?> sink) {
+        putHexByte(b, sink);
+        long i = 1;
         for (; lo + i < hi; i++) {
             byte val = Unsafe.getByte(lo + i);
             if (val >= 0) {
-                i--;
                 break;
             }
-            putNonAsciiAsHex(sink, val);
+            putHexByte(val, sink);
         }
-        return i + 1;
+        return i;
     }
 
-    private static int putInvalidBytes(@NotNull Utf8Sequence source, int lo, int hi, byte b, @NotNull Utf8Sink sink) {
-        putNonAsciiAsHex(sink, b);
+    private static int putInvalidBytes(@NotNull Utf8Sequence source, int lo, int hi, byte b, @NotNull CharSink<?> sink) {
+        putHexByte(b, sink);
         int i = 1;
         for (; lo + i < hi; i++) {
             byte val = source.byteAt(lo + i);
             if (val >= 0) {
-                i--;
                 break;
             }
-            putNonAsciiAsHex(sink, val);
+            putHexByte(val, sink);
         }
-        return i + 1;
+        return i;
     }
 
-    private static int putMultibyteSafe(long lo, long hi, byte b, @NotNull Utf8Sink sink) {
+    private static long putMultibyteSafe(long lo, long hi, byte b, @NotNull CharSink<?> sink) {
         if (b >> 5 == -2 && (b & 30) != 0) {
             return putUpTo2BytesSafe(lo, hi, b, sink);
         }
@@ -1938,7 +1959,7 @@ public final class Utf8s {
         return putInvalidBytes(lo, hi, b, sink);
     }
 
-    private static int putMultibyteSafe(@NotNull Utf8Sequence source, int lo, int hi, byte b, @NotNull Utf8Sink sink) {
+    private static int putMultibyteSafe(@NotNull Utf8Sequence source, int lo, int hi, byte b, @NotNull CharSink<?> sink) {
         if (b >> 5 == -2 && (b & 30) != 0) {
             return putUpTo2BytesSafe(source, lo, hi, b, sink);
         }
@@ -1951,78 +1972,113 @@ public final class Utf8s {
         return putInvalidBytes(source, lo, hi, b, sink);
     }
 
-    private static void putNonAsciiAsHex(@NotNull Utf8Sink sink, byte b) {
+    private static void putPrintableOrHexByte(byte b, @NotNull CharSink<?> sink) {
         if (b >= ' ' && b < 127) {
-            sink.putAny(b);
+            sink.putAscii((char) b);
             return;
         }
-        sink.putAny(((byte) '\\'));
-        sink.putAny(((byte) 'x'));
-        sink.put(HEX_CHARS[(b & 0xFF) >>> 4]);
-        sink.put(HEX_CHARS[b & 0x0F]);
+        putHexByte(b, sink);
     }
 
-    private static int putUpTo2BytesSafe(long lo, long hi, byte b1, @NotNull Utf8Sink sink) {
+    private static void putSafe0(long lo, long hi, @NotNull CharSink<?> sink) {
+        long p = lo;
+        while (p < hi) {
+            byte b = Unsafe.getByte(p);
+            if (b < 0) {
+                p += putMultibyteSafe(p, hi, b, sink);
+            } else {
+                putPrintableOrHexByte(b, sink);
+                ++p;
+            }
+        }
+    }
+
+    private static void putSafe0(@NotNull Utf8Sequence source, int lo, int hi, @NotNull CharSink<?> sink) {
+        if (source instanceof DirectUtf8Sequence direct && !(sink instanceof DirectUtf8Sequence)) {
+            if (lo < hi) {
+                try {
+                    putSafe0(direct.ptr() + lo, direct.ptr() + hi, sink);
+                } finally {
+                    Reference.reachabilityFence(direct);
+                }
+            }
+            return;
+        }
+        int pos = lo;
+        while (pos < hi) {
+            byte b = source.byteAt(pos);
+            if (b < 0) {
+                pos += putMultibyteSafe(source, pos, hi, b, sink);
+            } else {
+                putPrintableOrHexByte(b, sink);
+                ++pos;
+            }
+        }
+    }
+
+    private static int putUpTo2BytesSafe(long lo, long hi, byte b1, @NotNull CharSink<?> sink) {
         if (hi - lo >= 2) {
             byte b2 = Unsafe.getByte(lo + 1);
-            put2BytesSafe(b1, sink, b2);
+            put2BytesSafe(b1, b2, sink);
             return 2;
         }
-        putNonAsciiAsHex(sink, b1);
+        putHexByte(b1, sink);
         return 1;
     }
 
-    private static int putUpTo2BytesSafe(@NotNull Utf8Sequence source, int lo, int hi, byte b1, @NotNull Utf8Sink sink) {
+    private static int putUpTo2BytesSafe(@NotNull Utf8Sequence source, int lo, int hi, byte b1, @NotNull CharSink<?> sink) {
         if (hi - lo >= 2) {
             byte b2 = source.byteAt(lo + 1);
-            put2BytesSafe(b1, sink, b2);
+            put2BytesSafe(b1, b2, sink);
             return 2;
         }
-        putNonAsciiAsHex(sink, b1);
+        putHexByte(b1, sink);
         return 1;
     }
 
-    private static int putUpTo3BytesSafe(long lo, long hi, byte b1, @NotNull Utf8Sink sink) {
+    private static int putUpTo3BytesSafe(long lo, long hi, byte b1, @NotNull CharSink<?> sink) {
         if (hi - lo >= 3) {
             byte b2 = Unsafe.getByte(lo + 1);
             byte b3 = Unsafe.getByte(lo + 2);
-            return put3BytesSafe(b1, b2, b3, sink);
+            put3BytesSafe(b1, b2, b3, sink);
+            return 3;
         }
-        putNonAsciiAsHex(sink, b1);
+        putHexByte(b1, sink);
         if (hi - lo > 1) {
-            putNonAsciiAsHex(sink, Unsafe.getByte(lo + 1));
+            putPrintableOrHexByte(Unsafe.getByte(lo + 1), sink);
             return 2;
         }
         return 1;
     }
 
-    private static int putUpTo3BytesSafe(@NotNull Utf8Sequence source, int lo, int hi, byte b1, @NotNull Utf8Sink sink) {
+    private static int putUpTo3BytesSafe(@NotNull Utf8Sequence source, int lo, int hi, byte b1, @NotNull CharSink<?> sink) {
         if (hi - lo >= 3) {
             byte b2 = source.byteAt(lo + 1);
             byte b3 = source.byteAt(lo + 2);
-            return put3BytesSafe(b1, b2, b3, sink);
+            put3BytesSafe(b1, b2, b3, sink);
+            return 3;
         }
-        putNonAsciiAsHex(sink, b1);
+        putHexByte(b1, sink);
         if (hi - lo > 1) {
-            putNonAsciiAsHex(sink, source.byteAt(lo + 1));
+            putPrintableOrHexByte(source.byteAt(lo + 1), sink);
             return 2;
         }
         return 1;
     }
 
-    private static int putUpTo4BytesSafe(long lo, long hi, byte b, @NotNull Utf8Sink sink) {
+    private static int putUpTo4BytesSafe(long lo, long hi, byte b1, @NotNull CharSink<?> sink) {
         if (hi - lo >= 4) {
             byte b2 = Unsafe.getByte(lo + 1);
             byte b3 = Unsafe.getByte(lo + 2);
             byte b4 = Unsafe.getByte(lo + 3);
-            put4ByteSafe(b, b2, b3, b4, sink);
+            put4BytesSafe(b1, b2, b3, b4, sink);
             return 4;
         }
-        putNonAsciiAsHex(sink, b);
+        putHexByte(b1, sink);
         if (hi - lo > 1) {
-            putNonAsciiAsHex(sink, Unsafe.getByte(lo + 1));
+            putPrintableOrHexByte(Unsafe.getByte(lo + 1), sink);
             if (hi - lo > 2) {
-                putNonAsciiAsHex(sink, Unsafe.getByte(lo + 2));
+                putPrintableOrHexByte(Unsafe.getByte(lo + 2), sink);
                 return 3;
             }
             return 2;
@@ -2030,19 +2086,19 @@ public final class Utf8s {
         return 1;
     }
 
-    private static int putUpTo4BytesSafe(@NotNull Utf8Sequence source, int lo, int hi, byte b, @NotNull Utf8Sink sink) {
+    private static int putUpTo4BytesSafe(@NotNull Utf8Sequence source, int lo, int hi, byte b1, @NotNull CharSink<?> sink) {
         if (hi - lo >= 4) {
             byte b2 = source.byteAt(lo + 1);
             byte b3 = source.byteAt(lo + 2);
             byte b4 = source.byteAt(lo + 3);
-            put4ByteSafe(b, b2, b3, b4, sink);
+            put4BytesSafe(b1, b2, b3, b4, sink);
             return 4;
         }
-        putNonAsciiAsHex(sink, b);
+        putHexByte(b1, sink);
         if (hi - lo > 1) {
-            putNonAsciiAsHex(sink, source.byteAt(lo + 1));
+            putPrintableOrHexByte(source.byteAt(lo + 1), sink);
             if (hi - lo > 2) {
-                putNonAsciiAsHex(sink, source.byteAt(lo + 2));
+                putPrintableOrHexByte(source.byteAt(lo + 2), sink);
                 return 3;
             }
             return 2;
@@ -2134,8 +2190,8 @@ public final class Utf8s {
         return -1;
     }
 
-    private static int utf8Decode2Bytes(@NotNull Utf8Sequence seq, int index, int b1, @NotNull Utf16Sink sink) {
-        if (seq.size() - index < 2) {
+    private static int utf8Decode2Bytes(@NotNull Utf8Sequence seq, int index, int seqHi, int b1, @NotNull Utf16Sink sink) {
+        if (seqHi - index < 2) {
             return -1;
         }
         byte b2 = seq.byteAt(index + 1);
@@ -2191,8 +2247,8 @@ public final class Utf8s {
         return utf8Decode3Byte0(b1, sink, b2, b3);
     }
 
-    private static int utf8Decode3Bytes(@NotNull Utf8Sequence seq, int index, byte b1, @NotNull Utf16Sink sink) {
-        if (seq.size() - index < 3) {
+    private static int utf8Decode3Bytes(@NotNull Utf8Sequence seq, int index, int seqHi, byte b1, @NotNull Utf16Sink sink) {
+        if (seqHi - index < 3) {
             return -1;
         }
         byte b2 = seq.byteAt(index + 1);
@@ -2222,8 +2278,8 @@ public final class Utf8s {
         return utf8Decode4Bytes0(b, sink, b2, b3, b4);
     }
 
-    private static int utf8Decode4Bytes(@NotNull Utf8Sequence seq, int index, int b, @NotNull Utf16Sink sink) {
-        if (b >> 3 != -2 || seq.size() - index < 4) {
+    private static int utf8Decode4Bytes(@NotNull Utf8Sequence seq, int index, int seqHi, int b, @NotNull Utf16Sink sink) {
+        if (b >> 3 != -2 || seqHi - index < 4) {
             return -1;
         }
         byte b2 = seq.byteAt(index + 1);
@@ -2264,15 +2320,15 @@ public final class Utf8s {
         return utf8Decode4Bytes0(b, sink, b2, b3, b4);
     }
 
-    private static int utf8DecodeMultiByte(Utf8Sequence seq, int index, byte b, @NotNull Utf16Sink sink) {
+    private static int utf8DecodeMultiByte(Utf8Sequence seq, int index, int seqHi, byte b, @NotNull Utf16Sink sink) {
         if (b >> 5 == -2 && (b & 30) != 0) {
             // we should allow 11000001, as it is a valid UTF8 byte?
-            return utf8Decode2Bytes(seq, index, b, sink);
+            return utf8Decode2Bytes(seq, index, seqHi, b, sink);
         }
         if (b >> 4 == -2) {
-            return utf8Decode3Bytes(seq, index, b, sink);
+            return utf8Decode3Bytes(seq, index, seqHi, b, sink);
         }
-        return utf8Decode4Bytes(seq, index, b, sink);
+        return utf8Decode4Bytes(seq, index, seqHi, b, sink);
     }
 
     private static int utf8DecodeMultiByteZ(long lo, byte b, @NotNull Utf16Sink sink) {
@@ -2397,5 +2453,20 @@ public final class Utf8s {
             return validateUtf8Decode3Bytes(seq, index, b);
         }
         return validateUtf8Decode4Bytes(seq, index, b);
+    }
+
+    private static final class RetainedStringSink {
+        private final RetainedRoom room;
+        private final StringSink sink;
+
+        private RetainedStringSink() {
+            this.sink = new StringSink();
+            this.room = new RetainedRoom(sink.capacity());
+        }
+
+        private StringSink acquire() {
+            room.clearAndTrim(sink);
+            return sink;
+        }
     }
 }

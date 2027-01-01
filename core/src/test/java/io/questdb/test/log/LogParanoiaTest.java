@@ -27,6 +27,9 @@ package io.questdb.test.log;
 import io.questdb.log.Log;
 import io.questdb.log.LogError;
 import io.questdb.log.LogFactory;
+import io.questdb.std.str.Utf8String;
+import io.questdb.test.tools.LogCapture;
+import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -51,7 +54,8 @@ public class LogParanoiaTest {
                 LOG.info().$(broken).$();
                 Assert.fail();
             } catch (LogError e) {
-                // expected
+                // validateUtf8 formats invalid bytes via Utf8s.stringFromUtf8BytesSafe
+                TestUtils.assertContains(e.getMessage(), "\u0175\\xB5\\xB5aa");
             }
             LOG.info().$("good follows").$();
             LOG.info().$(good).$();
@@ -82,5 +86,18 @@ public class LogParanoiaTest {
     @Test
     public void testLogParanoiaModeEnabled() {
         Assert.assertNotEquals(LOG_PARANOIA_MODE_NONE, LOG_PARANOIA_MODE);
+    }
+
+    @Test
+    public void testSafeLogsSurrogatesAsHex() {
+        final LogCapture capture = new LogCapture();
+        capture.start();
+        try {
+            final Utf8String surrogate = new Utf8String(new byte[]{'s', (byte) 0xED, (byte) 0xA0, (byte) 0x80, 'e'}, false);
+            LOG.info().$("surrogate=").$safe(surrogate).$();
+            capture.waitFor("surrogate=s\\xED\\xA0\\x80e");
+        } finally {
+            capture.stop();
+        }
     }
 }

@@ -1785,7 +1785,7 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
                 } else {
                     msg = e.getMessage();
                 }
-                LOG.info().$("could not use cached select [error=").$(msg).$(']').$();
+                LOG.info().$("could not use cached select [error=").$safe(msg).$(']').$();
                 pipelineCurrentEntry.clearState();
                 tas.close();
                 return true;

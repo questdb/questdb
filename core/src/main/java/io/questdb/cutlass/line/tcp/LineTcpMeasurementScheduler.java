@@ -353,7 +353,7 @@ public class LineTcpMeasurementScheduler implements Closeable {
             return true;
         } catch (CairoException ex) {
             // Table could not be created
-            LOG.error().$("could not create table [tableName=").$(measurementName)
+            LOG.error().$("could not create table [tableName=").$safe(measurementName)
                     .$(", msg=").$safe(ex.getFlyweightMessage())
                     .$(", errno=").$(ex.getErrno())
                     .I$();
@@ -535,7 +535,12 @@ public class LineTcpMeasurementScheduler implements Closeable {
         final DirectUtf8Sequence tableNameUtf8 = parser.getMeasurementName();
         final StringSink tableNameUtf16 = tableNameSinks[netIoJob.getWorkerId()];
         tableNameUtf16.clear();
-        Utf8s.utf8ToUtf16(tableNameUtf8.lo(), tableNameUtf8.hi(), tableNameUtf16);
+        if (!Utf8s.utf8ToUtf16(tableNameUtf8.lo(), tableNameUtf8.hi(), tableNameUtf16)) {
+            throw CairoException.malformedUtf8()
+                    .put("invalid UTF8 in table name [name=")
+                    .putSafe(tableNameUtf8)
+                    .put(']');
+        }
 
         tableUpdateDetailsLock.writeLock().lock();
         try {

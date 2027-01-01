@@ -58,6 +58,19 @@ public class Utf8StringSinkTest {
     }
 
     @Test
+    public void testCheckCapacityGuardsAgainstSignedOverflow() {
+        final Utf8StringSink sink = new Utf8StringSink(4);
+        sink.putAscii('a');
+        try {
+            sink.repeat('b', Integer.MAX_VALUE);
+            Assert.fail("expected OutOfMemoryError from checkCapacity on signed int wrap");
+        } catch (OutOfMemoryError e) {
+            TestUtils.assertContains(e.getMessage(), "StringSink capacity overflow");
+        }
+        TestUtils.assertEquals("a", sink);
+    }
+
+    @Test
     public void testClear() {
         Utf8StringSink sink = new Utf8StringSink();
         final String str = "foobar";
@@ -320,6 +333,44 @@ public class Utf8StringSinkTest {
         sink.resetCapacity();
         Assert.assertEquals(0, sink.size());
         Assert.assertEquals(initialCapacity, sink.getCapacity());
+    }
+
+    @Test
+    public void testTrimmableClearAndTrimAndTakePeakSize() {
+        final Utf8StringSink sink = new Utf8StringSink(8);
+        Assert.assertEquals(8, sink.capacity());
+        Assert.assertEquals(0, sink.takePeakSize());
+
+        sink.repeat("ab", 500);
+        final int grown = sink.capacity();
+        Assert.assertTrue(grown >= 1_000);
+        Assert.assertEquals(1_000, sink.takePeakSize());
+
+        // clearAndTrim keeps capacity when within limit, restores initial capacity when above limit
+        sink.clearAndTrim(grown);
+        Assert.assertEquals(0, sink.size());
+        Assert.assertEquals(grown, sink.capacity());
+        Assert.assertEquals(1_000, sink.takePeakSize());
+        Assert.assertEquals(0, sink.takePeakSize());
+
+        // Smaller clear after larger peak preserves higher peak
+        sink.putAscii("abcdefgh");
+        sink.clear(4);
+        sink.clear(2, false);
+        Assert.assertEquals(8, sink.takePeakSize());
+        Assert.assertEquals(2, sink.takePeakSize());
+
+        sink.clear();
+        Assert.assertEquals(2, sink.takePeakSize());
+        sink.repeat("ab", 500);
+        sink.clearAndTrim(grown - 1);
+        Assert.assertEquals(0, sink.size());
+        Assert.assertEquals(8, sink.capacity());
+        Assert.assertTrue(sink.isAscii());
+        Assert.assertEquals(1_000, sink.takePeakSize());
+
+        sink.putAscii("ok");
+        TestUtils.assertEquals("ok", sink);
     }
 
     @Test

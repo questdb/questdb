@@ -34,9 +34,11 @@ import io.questdb.std.Chars;
 import io.questdb.std.Files;
 import io.questdb.std.LongList;
 import io.questdb.std.MemoryTag;
+import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.Os;
+import io.questdb.std.RetainedCapacity;
 import io.questdb.std.Rnd;
 import io.questdb.std.Unsafe;
 import io.questdb.std.str.DirectUtf8Sequence;
@@ -44,13 +46,16 @@ import io.questdb.std.str.DirectUtf8Sink;
 import io.questdb.std.str.DirectUtf8String;
 import io.questdb.std.str.GcUtf8String;
 import io.questdb.std.str.MutableUtf8Sink;
+import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf16Sink;
 import io.questdb.std.str.Utf8Sequence;
+import io.questdb.std.str.Utf8SplitString;
 import io.questdb.std.str.Utf8String;
 import io.questdb.std.str.Utf8StringSink;
 import io.questdb.std.str.Utf8s;
 import io.questdb.test.tools.TestUtils;
+import org.jetbrains.annotations.NotNull;
 import org.junit.Assert;
 import org.junit.Assume;
 import org.junit.Test;
@@ -1386,6 +1391,263 @@ public class Utf8sTest {
     }
 
     @Test
+    public void testPutSafeUtf16SinkParityAndSurrogates() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final byte[][] inputs = {
+                    {},
+                    {b('a'), b(' '), b('~')},
+                    {b(0x00), b(0x09), b(0x0A), b(0x1F), b(0x7F)},
+                    "čćžšđ".getBytes(StandardCharsets.UTF_8),
+                    "你好世界".getBytes(StandardCharsets.UTF_8),
+                    "\uD800\uDC00a\uD83D\uDE00b\uDBFF\uDFFF".getBytes(StandardCharsets.UTF_8),
+                    // putSafe hex-escapes UTF-8 encoded surrogates (U+D800 and U+DFFF) instead of dropping them
+                    {b(0xED), b(0xA0), b(0x80)},
+                    {b(0xED), b(0xBF), b(0xBF)},
+                    {b('x'), b(0xED), b(0xA0), b(0x80), b('y')},
+                    // Valid boundary codepoints immediately flanking the surrogate range (U+D7FF, U+E000)
+                    {b(0xED), b(0x9F), b(0xBF)},
+                    {b(0xEE), b(0x80), b(0x80)},
+                    // Overlong 2/3/4-byte and >U+10FFFF
+                    {b(0xC0), b(0x80)},
+                    {b(0xE0), b(0x80), b(0x80)},
+                    {b(0xE0), b(0x9F), b(0xBF)},
+                    {b(0xF0), b(0x8F), b(0xBF), b(0xBF)},
+                    {b(0xF4), b(0x90), b(0x80), b(0x80)},
+                    // Truncated 2/3/4-byte leads and non-continuation bytes (printable & non-printable)
+                    {b(0xC3)},
+                    {b(0xC3), b('!')},
+                    {b(0xC3), b(0xC3)},
+                    {b(0xE4)},
+                    {b(0xE4), b(0xBD)},
+                    {b(0xE4), b('a')},
+                    {b(0xE4), b(0xBD), b('a')},
+                    {b(0xF0)},
+                    {b(0xF0), b(0x9F)},
+                    {b(0xF0), b(0x9F), b(0x92)},
+                    {b(0xF0), b('a'), b(0x92), b(0xA9)},
+                    // Invalid lead runs ending at EOF and terminated by ASCII
+                    {b(0xFF)},
+                    {b(0xFF), b(0xFE)},
+                    {b(0xFF), b(0xFE), b('~'), b('1')},
+                    // Mixed valid multibyte + malformed + ASCII
+                    {b('a'), b(0xC3), b(0xA9), b(0xE2), b(0x82), b(0xAC), b(0xF0), b(0x9F), b(0x9A), b(0x80), b(0xFF), b(0xFE), b('~'), b('1')},
+            };
+            final String[] expected = {
+                    "",
+                    "a ~",
+                    "\\x00\\x09\\x0A\\x1F\\x7F",
+                    "čćžšđ",
+                    "你好世界",
+                    "\uD800\uDC00a\uD83D\uDE00b\uDBFF\uDFFF",
+                    "\\xED\\xA0\\x80",
+                    "\\xED\\xBF\\xBF",
+                    "x\\xED\\xA0\\x80y",
+                    "\uD7FF",
+                    "\uE000",
+                    "\\xC0\\x80",
+                    "\\xE0\\x80\\x80",
+                    "\\xE0\\x9F\\xBF",
+                    "\\xF0\\x8F\\xBF\\xBF",
+                    "\\xF4\\x90\\x80\\x80",
+                    "\\xC3",
+                    "\\xC3!",
+                    "\\xC3\\xC3",
+                    "\\xE4",
+                    "\\xE4\\xBD",
+                    "\\xE4a",
+                    "\\xE4\\xBDa",
+                    "\\xF0",
+                    "\\xF0\\x9F",
+                    "\\xF0\\x9F\\x92",
+                    "\\xF0a\\x92\\xA9",
+                    "\\xFF",
+                    "\\xFF\\xFE",
+                    "\\xFF\\xFE~1",
+                    "a\u00e9\u20ac\uD83D\uDE80\\xFF\\xFE~1",
+            };
+            Assert.assertEquals(inputs.length, expected.length);
+
+            final Utf8StringSink heapSource = new Utf8StringSink();
+            final Utf8StringSink utf8Out = new Utf8StringSink();
+            final StringSink utf16Out = new StringSink();
+            try (
+                    DirectUtf8Sink directSource = new DirectUtf8Sink(64);
+                    DirectUtf8Sink directUtf8Out = new DirectUtf8Sink(64)
+            ) {
+                for (int i = 0; i < inputs.length; i++) {
+                    byte[] bytes = inputs[i];
+                    String exp = expected[i];
+                    boolean isExpAscii = isPureAscii(exp);
+
+                    heapSource.clear();
+                    directSource.clear();
+                    for (byte b : bytes) {
+                        heapSource.putAny(b);
+                        directSource.putAny(b);
+                    }
+
+                    // 1. Pointer overloads (Utf8StringSink, DirectUtf8Sink, and Utf16Sink)
+                    utf8Out.clear();
+                    Utf8s.putSafe(directSource.lo(), directSource.hi(), utf8Out);
+                    Assert.assertEquals("ptr->utf8 case " + i, exp, utf8Out.toString());
+                    Assert.assertEquals("ptr->utf8 isAscii case " + i, isExpAscii, utf8Out.isAscii());
+
+                    directUtf8Out.clear();
+                    Utf8s.putSafe(directSource.lo(), directSource.hi(), directUtf8Out);
+                    Assert.assertEquals("ptr->directUtf8 case " + i, exp, directUtf8Out.toString());
+                    Assert.assertEquals("ptr->directUtf8 isAscii case " + i, isExpAscii, directUtf8Out.isAscii());
+
+                    utf16Out.clear();
+                    Utf8s.putSafe(directSource.lo(), directSource.hi(), utf16Out);
+                    Assert.assertEquals("ptr->utf16 case " + i, exp, utf16Out.toString());
+
+                    // 2. DirectUtf8Sequence overloads (Utf8Sink and Utf16Sink)
+                    utf8Out.clear();
+                    Utf8s.putSafe(directSource, utf8Out);
+                    Assert.assertEquals("direct->utf8 case " + i, exp, utf8Out.toString());
+                    Assert.assertEquals("direct->utf8 isAscii case " + i, isExpAscii, utf8Out.isAscii());
+
+                    utf16Out.clear();
+                    Utf8s.putSafe(directSource, utf16Out);
+                    Assert.assertEquals("direct->utf16 case " + i, exp, utf16Out.toString());
+
+                    // 3. Non-direct Utf8Sequence overloads (Utf8Sink and Utf16Sink)
+                    utf8Out.clear();
+                    Utf8s.putSafe(heapSource, utf8Out);
+                    Assert.assertEquals("heap->utf8 case " + i, exp, utf8Out.toString());
+                    Assert.assertEquals("heap->utf8 isAscii case " + i, isExpAscii, utf8Out.isAscii());
+
+                    utf16Out.clear();
+                    Utf8s.putSafe(heapSource, utf16Out);
+                    Assert.assertEquals("heap->utf16 case " + i, exp, utf16Out.toString());
+
+                    // 4. Subrange overloads (lo, hi) with sentinel flanking bytes
+                    heapSource.clear();
+                    directSource.clear();
+                    heapSource.putAscii('[');
+                    directSource.putAscii('[');
+                    for (byte b : bytes) {
+                        heapSource.putAny(b);
+                        directSource.putAny(b);
+                    }
+                    heapSource.putAscii(']');
+                    directSource.putAscii(']');
+
+                    utf8Out.clear();
+                    Utf8s.putSafe(directSource, 1, 1 + bytes.length, utf8Out);
+                    Assert.assertEquals("direct-slice->utf8 case " + i, exp, utf8Out.toString());
+                    Assert.assertEquals("direct-slice->utf8 isAscii case " + i, isExpAscii, utf8Out.isAscii());
+
+                    utf16Out.clear();
+                    Utf8s.putSafe(directSource, 1, 1 + bytes.length, utf16Out);
+                    Assert.assertEquals("direct-slice->utf16 case " + i, exp, utf16Out.toString());
+
+                    utf8Out.clear();
+                    Utf8s.putSafe(heapSource, 1, 1 + bytes.length, utf8Out);
+                    Assert.assertEquals("heap-slice->utf8 case " + i, exp, utf8Out.toString());
+                    Assert.assertEquals("heap-slice->utf8 isAscii case " + i, isExpAscii, utf8Out.isAscii());
+
+                    utf16Out.clear();
+                    Utf8s.putSafe(heapSource, 1, 1 + bytes.length, utf16Out);
+                    Assert.assertEquals("heap-slice->utf16 case " + i, exp, utf16Out.toString());
+                }
+
+                // 5. Inverted ranges (lo > hi) do nothing on all overloads
+                heapSource.clear();
+                heapSource.putAscii("abc");
+                directSource.clear();
+                directSource.putAscii("abc");
+                utf8Out.clear();
+                utf16Out.clear();
+                Utf8s.putSafe(directSource.hi(), directSource.lo(), utf8Out);
+                Utf8s.putSafe(directSource.hi(), directSource.lo(), utf16Out);
+                Utf8s.putSafe(directSource, 2, 1, utf8Out);
+                Utf8s.putSafe(directSource, 2, 1, utf16Out);
+                Utf8s.putSafe(heapSource, 2, 1, utf8Out);
+                Utf8s.putSafe(heapSource, 2, 1, utf16Out);
+                Assert.assertEquals("", utf8Out.toString());
+                Assert.assertEquals("", utf16Out.toString());
+
+                // 6. Empty subrange on an unallocated DirectUtf8Sink never dereferences ptr()
+                try (DirectUtf8Sink unallocated = new DirectUtf8Sink(0, false)) {
+                    Utf8s.putSafe(unallocated, 0, 0, utf8Out);
+                    Utf8s.putSafe(unallocated, 0, 0, utf16Out);
+                    Assert.assertEquals("", utf8Out.toString());
+                    Assert.assertEquals("", utf16Out.toString());
+                }
+
+                // 7. Self-aliasing putSafe(directSink, directSink) and putSafe(path.$(), path) avoid
+                //    snapshotting direct.ptr() before native reallocation.
+                boolean[] isPtrForbidden = {false};
+                try (DirectUtf8Sink selfAlias = new DirectUtf8Sink(4) {
+                    @Override
+                    public long ptr() {
+                        if (isPtrForbidden[0]) {
+                            Assert.fail("putSafe must not snapshot direct.ptr() when sink is a DirectUtf8Sequence");
+                        }
+                        return super.ptr();
+                    }
+                }) {
+                    for (int i = 0; i < 16; i++) {
+                        selfAlias.putAny(b(0xFF));
+                    }
+                    isPtrForbidden[0] = true;
+                    try {
+                        Utf8s.putSafe(selfAlias, selfAlias);
+                    } finally {
+                        isPtrForbidden[0] = false;
+                    }
+                    Assert.assertEquals(16 + 16 * 4, selfAlias.size());
+                    utf16Out.clear();
+                    Utf8s.putSafe(selfAlias, 16, selfAlias.size(), utf16Out);
+                    Assert.assertEquals("\\xFF".repeat(16), utf16Out.toString());
+
+                    // Distinct DirectUtf8Sequence view aliasing selfAlias (source != sink) must also avoid ptr()
+                    DirectUtf8Sequence aliasView = new DirectUtf8Sequence() {
+                        @Override
+                        public @NotNull CharSequence asAsciiCharSequence() {
+                            return selfAlias.asAsciiCharSequence();
+                        }
+
+                        @Override
+                        public byte byteAt(int index) {
+                            return selfAlias.byteAt(index);
+                        }
+
+                        @Override
+                        public long ptr() {
+                            Assert.fail("putSafe must not snapshot direct.ptr() for a distinct DirectUtf8Sequence view into a DirectUtf8Sequence sink");
+                            return 0;
+                        }
+
+                        @Override
+                        public int size() {
+                            return 16;
+                        }
+                    };
+                    int beforeViewAppend = selfAlias.size();
+                    Utf8s.putSafe(aliasView, selfAlias);
+                    Assert.assertEquals(beforeViewAppend + 16 * 4, selfAlias.size());
+                    utf16Out.clear();
+                    Utf8s.putSafe(selfAlias, beforeViewAppend, selfAlias.size(), utf16Out);
+                    Assert.assertEquals("\\xFF".repeat(16), utf16Out.toString());
+                }
+
+                try (Path path = new Path(8)) {
+                    for (int i = 0; i < 16; i++) {
+                        path.putAny(b(0xFF));
+                    }
+                    Utf8s.putSafe(path.$(), path);
+                    Assert.assertEquals(16 + 16 * 4, path.size());
+                    utf16Out.clear();
+                    Utf8s.putSafe(path, 16, path.size(), utf16Out);
+                    Assert.assertEquals("\\xFF".repeat(16), utf16Out.toString());
+                }
+            }
+        });
+    }
+
+    @Test
     public void testPutSafeValid() {
         final Utf8StringSink sink = new Utf8StringSink();
         final String[] testStrs = {
@@ -1953,36 +2215,93 @@ public class Utf8sTest {
     @Test
     public void testStringFromUtf8BytesInvalidNonDirect() {
         // Invalid UTF-8 in a non-DirectUtf8Sequence (Utf8StringSink is heap-based)
-        // This covers the else branch at line 1256 of Utf8s.java
         Utf8StringSink invalid = new Utf8StringSink();
         invalid.putAny((byte) 0xC0);
         invalid.putAny((byte) 0x80); // overlong 2-byte => invalid
-        try {
-            Utf8s.stringFromUtf8Bytes(invalid);
-            Assert.fail("expected CairoException");
-        } catch (CairoException e) {
-            Assert.assertTrue(e.isMalformedUtf8());
-            TestUtils.assertContains(e.getFlyweightMessage(), "cannot convert invalid UTF-8 sequence to UTF-16");
+        assertMalformedStringFromUtf8Bytes(() -> Utf8s.stringFromUtf8Bytes(invalid), "\\xC0\\x80");
+
+        // Mixed valid UTF-8 and malformed bytes in non-direct Utf8String
+        Utf8String mixed = new Utf8String(
+                new byte[]{'a', b(0xC3), b(0xA9), b(0xFF), b(0xFE), '~', '1'},
+                false
+        );
+        assertMalformedStringFromUtf8Bytes(() -> Utf8s.stringFromUtf8Bytes(mixed), "a\u00e9\\xFF\\xFE~1");
+
+        // Aliasing guard: passing Misc.getThreadLocalUtf8Sink() itself preserves the offending bytes
+        Utf8StringSink tlUtf8 = Misc.getThreadLocalUtf8Sink();
+        tlUtf8.putAny(b(0xFF));
+        tlUtf8.putAny(b(0xFE));
+        tlUtf8.putAscii('~');
+        tlUtf8.putAscii('1');
+        // Utf8StringSink.toString() delegates to Utf8s.stringFromUtf8Bytes(this)
+        assertMalformedStringFromUtf8Bytes(tlUtf8::toString, "\\xFF\\xFE~1");
+    }
+
+    @Test
+    public void testStringFromUtf8BytesInvalidSurrogate() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            // stringFromUtf8Bytes hex-escapes UTF-8 encoded surrogates on every overload
+            Utf8String surrogate = new Utf8String(new byte[]{b(0xED), b(0xA0), b(0x80)}, false);
+            assertMalformedStringFromUtf8Bytes(() -> Utf8s.stringFromUtf8Bytes(surrogate), "\\xED\\xA0\\x80");
+
+            try (DirectUtf8Sink directSurrogate = new DirectUtf8Sink(4)) {
+                directSurrogate.putAny(b(0xED));
+                directSurrogate.putAny(b(0xA0));
+                directSurrogate.putAny(b(0x80));
+                assertMalformedStringFromUtf8Bytes(() -> Utf8s.stringFromUtf8Bytes(directSurrogate), "\\xED\\xA0\\x80");
+                assertMalformedStringFromUtf8Bytes(
+                        () -> Utf8s.stringFromUtf8Bytes(directSurrogate.lo(), directSurrogate.hi()),
+                        "\\xED\\xA0\\x80"
+                );
+            }
+        });
+    }
+
+    @Test
+    public void testStringFromUtf8BytesReusesAndTrimsThreadLocalSink() {
+        final String oversized = "a".repeat(2048);
+        final Utf8String big = new Utf8String(oversized);
+        // Repeated large conversions keep the grown buffer via RetainedRoom without thrashing
+        for (int i = 0; i < 4; i++) {
+            Assert.assertEquals(oversized, Utf8s.stringFromUtf8Bytes(big));
+        }
+        // Subsequent small conversions trigger RetainedRoom reclamation after two windows
+        final Utf8String tiny = new Utf8String("tiny");
+        for (int i = 0; i < RetainedCapacity.USES_TO_FLOOR; i++) {
+            Assert.assertEquals("tiny", Utf8s.stringFromUtf8Bytes(tiny));
         }
     }
 
     @Test
-    public void testStringFromUtf8BytesSafe() {
-        // Empty
-        Assert.assertEquals("", Utf8s.stringFromUtf8BytesSafe(Utf8String.EMPTY));
+    public void testStringFromUtf8BytesSafe() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            // Empty
+            Assert.assertEquals("", Utf8s.stringFromUtf8BytesSafe(Utf8String.EMPTY));
 
-        // Valid ASCII
-        Assert.assertEquals("hello", Utf8s.stringFromUtf8BytesSafe(utf8("hello")));
+            // Valid ASCII including control characters preserved verbatim
+            Assert.assertEquals("hello", Utf8s.stringFromUtf8BytesSafe(utf8("hello")));
+            Assert.assertEquals("a\nb\tc", Utf8s.stringFromUtf8BytesSafe(utf8("a\nb\tc")));
 
-        // Valid non-ASCII
-        Assert.assertEquals("привет", Utf8s.stringFromUtf8BytesSafe(utf8("привет")));
+            // Valid non-ASCII
+            Assert.assertEquals("привет", Utf8s.stringFromUtf8BytesSafe(utf8("привет")));
 
-        // Invalid UTF-8 doesn't throw (unlike stringFromUtf8Bytes)
-        Utf8StringSink invalid = new Utf8StringSink();
-        invalid.putAny((byte) 0x80);
-        invalid.putAny((byte) 0xFF);
-        // Should not throw; the result is best-effort
-        Utf8s.stringFromUtf8BytesSafe(invalid);
+            // Invalid UTF-8 does not throw and preserves hex-escaped offending bytes
+            Utf8StringSink invalid = new Utf8StringSink();
+            invalid.putAny((byte) 0x80);
+            invalid.putAny((byte) 0xFF);
+            Assert.assertEquals("\\x80\\xFF", Utf8s.stringFromUtf8BytesSafe(invalid));
+
+            // Mixed valid prefix with control char + malformed bytes rewinds and hex-escapes cleanly
+            Utf8String mixed = new Utf8String(new byte[]{'a', '\n', b(0xFF), 'b'}, false);
+            Assert.assertEquals("a\\x0A\\xFFb", Utf8s.stringFromUtf8BytesSafe(mixed));
+
+            // DirectUtf8Sequence invalid bytes
+            try (DirectUtf8Sink direct = new DirectUtf8Sink(8)) {
+                direct.putAscii('a');
+                direct.putAny(b(0xC3));
+                Assert.assertEquals("a\\xC3", Utf8s.stringFromUtf8BytesSafe(direct));
+            }
+        });
     }
 
     @Test
@@ -2221,6 +2540,38 @@ public class Utf8sTest {
     }
 
     @Test
+    public void testUtf8SplitStringClearResetsAllFields() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final byte[] bytes = "hello".getBytes(StandardCharsets.UTF_8);
+            final long ptr = Unsafe.malloc(bytes.length, MemoryTag.NATIVE_DEFAULT);
+            final Utf8SplitString split = new Utf8SplitString();
+            try {
+                copyBytes(ptr, bytes);
+                split.of(ptr, ptr, ptr + bytes.length, bytes.length, true);
+                Assert.assertEquals(5, split.size());
+                Assert.assertEquals(ptr, split.ptr());
+                Assert.assertEquals(0, split.tailPadding());
+                Assert.assertTrue(split.isAscii());
+                Assert.assertEquals("hello", split.toString());
+                split.clear();
+            } finally {
+                Unsafe.free(ptr, bytes.length, MemoryTag.NATIVE_DEFAULT);
+            }
+
+            Assert.assertEquals(0, split.size());
+            Assert.assertEquals(0, split.ptr());
+            Assert.assertEquals(0, split.tailPadding());
+            Assert.assertFalse(split.isAscii());
+            Assert.assertEquals("", split.toString());
+            final StringSink out = new StringSink();
+            Assert.assertTrue(Utf8s.utf8ToUtf16(split, out));
+            TestUtils.assertEquals("", out);
+            Utf8s.putSafe(split, out);
+            TestUtils.assertEquals("", out);
+        });
+    }
+
+    @Test
     public void testUtf8Support() {
         StringBuilder expected = new StringBuilder();
         for (int i = 0; i < 0xD800; i++) {
@@ -2431,13 +2782,54 @@ public class Utf8sTest {
     }
 
     @Test
+    public void testUtf8ToUtf16OrPutSafe() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            StringSink sink = new StringSink();
+            sink.put("prefix:");
+
+            // Null is a no-op
+            Utf8s.utf8ToUtf16OrPutSafe(null, sink);
+            TestUtils.assertEquals("prefix:", sink);
+
+            // Valid UTF-8 preserves control characters verbatim
+            Utf8s.utf8ToUtf16OrPutSafe(utf8("line1\nline2\t€\uD83D\uDE80"), sink);
+            TestUtils.assertEquals("prefix:line1\nline2\t€\uD83D\uDE80", sink);
+
+            // Malformed heap sequence rewinds only its own partial decode, keeping existing sink content
+            sink.clear();
+            sink.put("prefix:");
+            Utf8String malformed = new Utf8String(new byte[]{'a', '\n', b(0xC3), b(0xA9), b(0xFF), 'z'}, false);
+            Utf8s.utf8ToUtf16OrPutSafe(malformed, sink);
+            TestUtils.assertEquals("prefix:a\\x0A\u00e9\\xFFz", sink);
+
+            // Valid and malformed DirectUtf8Sequence
+            try (DirectUtf8Sink direct = new DirectUtf8Sink(16)) {
+                direct.put("ok\n€");
+                sink.clear();
+                sink.put("prefix:");
+                Utf8s.utf8ToUtf16OrPutSafe(direct, sink);
+                TestUtils.assertEquals("prefix:ok\n€", sink);
+
+                direct.clear();
+                direct.putAscii('1');
+                direct.putAny(b(0xC3));
+                sink.clear();
+                sink.put("prefix:");
+                Utf8s.utf8ToUtf16OrPutSafe(direct, sink);
+                TestUtils.assertEquals("prefix:1\\xC3", sink);
+            }
+        });
+    }
+
+    @Test
     public void testUtf8ToUtf16OrThrowRejectsMalformedInput() {
         Utf8String malformed = new Utf8String(new byte[]{'1', (byte) 0xC3}, false);
         try {
             Utf8s.utf8ToUtf16OrThrow(malformed, new StringSink());
             Assert.fail("expected the malformed value to be rejected");
         } catch (CairoException e) {
-            TestUtils.assertContains(e.getFlyweightMessage(), "invalid UTF8 in value for");
+            Assert.assertTrue(e.isMalformedUtf8());
+            TestUtils.assertEquals("invalid UTF8 in value for 1\\xC3", e.getFlyweightMessage());
         }
 
         // well-formed input still returns the same views utf8ToUtf16OrView would
@@ -2454,6 +2846,44 @@ public class Utf8sTest {
     }
 
     @Test
+    public void testUtf8ToUtf16RespectsSeqHiBoundary() {
+        final StringSink sink = new StringSink();
+
+        // 2-byte UTF-8 sequence (\u00e9 = C3 A9) cut off at 1 byte by seqHi < seq.size()
+        final Utf8StringSink s2 = new Utf8StringSink();
+        s2.put("a\u00e9z");
+        sink.clear();
+        Assert.assertFalse(Utf8s.utf8ToUtf16(s2, 0, 2, sink));
+        sink.clear();
+        Assert.assertTrue(Utf8s.utf8ToUtf16(s2, 1, 3, sink));
+        TestUtils.assertEquals("\u00e9", sink);
+
+        // 3-byte UTF-8 sequence (\u20ac = E2 82 AC) cut off at 1 and 2 bytes by seqHi < seq.size()
+        final Utf8StringSink s3 = new Utf8StringSink();
+        s3.put("a\u20acz");
+        sink.clear();
+        Assert.assertFalse(Utf8s.utf8ToUtf16(s3, 0, 2, sink));
+        sink.clear();
+        Assert.assertFalse(Utf8s.utf8ToUtf16(s3, 0, 3, sink));
+        sink.clear();
+        Assert.assertTrue(Utf8s.utf8ToUtf16(s3, 1, 4, sink));
+        TestUtils.assertEquals("\u20ac", sink);
+
+        // 4-byte UTF-8 sequence (\uD83D\uDE80 = F0 9F 9A 80) cut off at 1, 2, and 3 bytes by seqHi < seq.size()
+        final Utf8StringSink s4 = new Utf8StringSink();
+        s4.put("a\uD83D\uDE80z");
+        sink.clear();
+        Assert.assertFalse(Utf8s.utf8ToUtf16(s4, 0, 2, sink));
+        sink.clear();
+        Assert.assertFalse(Utf8s.utf8ToUtf16(s4, 0, 3, sink));
+        sink.clear();
+        Assert.assertFalse(Utf8s.utf8ToUtf16(s4, 0, 4, sink));
+        sink.clear();
+        Assert.assertTrue(Utf8s.utf8ToUtf16(s4, 1, 5, sink));
+        TestUtils.assertEquals("\uD83D\uDE80", sink);
+    }
+
+    @Test
     public void testUtf8ToUtf16UncheckedError() {
         // Invalid UTF-8 in DirectUtf8Sequence — exercises utf8ToUtf16Unchecked error path
         try (DirectUtf8Sink dirSink = new DirectUtf8Sink(8)) {
@@ -2465,7 +2895,7 @@ public class Utf8sTest {
                 Assert.fail("expected CairoException");
             } catch (CairoException e) {
                 Assert.assertTrue(e.isMalformedUtf8());
-                TestUtils.assertContains(e.getFlyweightMessage(), "invalid UTF8 in value for");
+                TestUtils.assertEquals("invalid UTF8 in value for \\xC0\\x80", e.getFlyweightMessage());
             }
         }
     }
@@ -2757,6 +3187,16 @@ public class Utf8sTest {
         }
     }
 
+    private static void assertMalformedStringFromUtf8Bytes(Runnable action, String expectedSeq) {
+        try {
+            action.run();
+            Assert.fail("expected CairoException");
+        } catch (CairoException e) {
+            Assert.assertTrue(e.isMalformedUtf8());
+            TestUtils.assertEquals("cannot convert invalid UTF-8 sequence to UTF-16 [seq=" + expectedSeq + ']', e.getFlyweightMessage());
+        }
+    }
+
     private static void assertUtf8ToUtf16WithTerminator(
             DirectUtf8Sink utf8Sink,
             StringSink utf16Sink,
@@ -2788,6 +3228,15 @@ public class Utf8sTest {
             Unsafe.putByte(buf + i, bytes[i]);
         }
         return buf + bytes.length;
+    }
+
+    private static boolean isPureAscii(String s) {
+        for (int i = 0, n = s.length(); i < n; i++) {
+            if (s.charAt(i) >= 128) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private static String readUtf8(long addr, int len) {

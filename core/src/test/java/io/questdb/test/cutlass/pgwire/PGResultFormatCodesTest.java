@@ -24,22 +24,34 @@
 
 package io.questdb.test.cutlass.pgwire;
 
+import io.questdb.cairo.AbstractRecordCursorFactory;
+import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.GenericRecordMetadata;
 import io.questdb.cairo.TableColumnMetadata;
+import io.questdb.cairo.sql.Function;
+import io.questdb.cairo.sql.NoRandomAccessRecordCursor;
+import io.questdb.cairo.sql.Record;
+import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cutlass.pgwire.PGMessageProcessingException;
 import io.questdb.cutlass.pgwire.PGPipelineEntry;
 import io.questdb.cutlass.pgwire.TypesAndSelect;
 import io.questdb.griffin.CompiledQuery;
 import io.questdb.griffin.FunctionFactory;
+import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.EmptyTableRecordCursorFactory;
+import io.questdb.griffin.engine.functions.CursorFunction;
 import io.questdb.griffin.engine.functions.catalogue.AbstractEmptyCatalogueFunctionFactory;
+import io.questdb.std.BinarySequence;
 import io.questdb.std.IntList;
 import io.questdb.std.LongList;
 import io.questdb.std.ObjList;
+import io.questdb.std.str.Utf8Sequence;
+import io.questdb.std.str.Utf8String;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.tools.LogCapture;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Before;
@@ -89,6 +101,7 @@ public class PGResultFormatCodesTest extends BasePGTest {
                         newLongArrayMetadata()
                 ) {
                 });
+                factories.add(new PartialErrorRowFunctionFactory());
                 return factories;
             }
         };
@@ -364,6 +377,25 @@ public class PGResultFormatCodesTest extends BasePGTest {
                 } finally {
                     simplePlan.close();
                 }
+            }
+        });
+    }
+
+    @Test
+    public void testCompletePendingMessageOnErrorLogsSafelyAndDisconnects() throws Exception {
+        assertWithPgServerExtendedBinaryOnly((connection, binary, mode, port) -> {
+            final LogCapture capture = new LogCapture();
+            capture.start();
+            try {
+                try (RawPGClient client = newRawClient(port)) {
+                    client.query("SELECT * FROM test_partial_error_row()", formats(2, FORMAT_BINARY));
+                    Assert.fail("expected disconnect when completing a partial DataRow fails");
+                } catch (IOException ignored) {
+                    // Server disconnects once completePendingMessageOnError fails to finish the DataRow.
+                }
+                capture.waitFor("could not complete pgwire message");
+            } finally {
+                capture.stop();
             }
         });
     }
@@ -728,6 +760,31 @@ public class PGResultFormatCodesTest extends BasePGTest {
     }
 
     @Test
+    public void testSimpleCachedSelectLogsNonAsciiErrorSafely() throws Exception {
+        assertWithPgServer(CONN_AWARE_SIMPLE, (connection, binary, mode, port) -> {
+            final LogCapture capture = new LogCapture();
+            capture.start();
+            try (Statement statement = connection.createStatement()) {
+                statement.execute("CREATE TABLE \"t_caf\u00e9\" (x INT)");
+                statement.execute("INSERT INTO \"t_caf\u00e9\" VALUES (1)");
+                try (ResultSet rs = statement.executeQuery("SELECT * FROM \"t_caf\u00e9\"")) {
+                    Assert.assertTrue(rs.next());
+                    Assert.assertEquals(1, rs.getInt(1));
+                }
+                statement.execute("ALTER TABLE \"t_caf\u00e9\" ADD COLUMN y INT");
+                try (ResultSet rs = statement.executeQuery("SELECT * FROM \"t_caf\u00e9\"")) {
+                    Assert.assertTrue(rs.next());
+                    Assert.assertEquals(1, rs.getInt(1));
+                    Assert.assertEquals(2, rs.getMetaData().getColumnCount());
+                }
+                capture.waitFor("could not use cached select");
+            } finally {
+                capture.stop();
+            }
+        });
+    }
+
+    @Test
     public void testSingleBinaryFormatCodeAppliesToEveryColumn() throws Exception {
         // One format code covers all columns (getPgResultSetColumnFormatCode() reads codes.get(0)
         // when the count is <= 1), which is the shape libpq-style binary clients send. It reaches
@@ -936,5 +993,127 @@ public class PGResultFormatCodesTest extends BasePGTest {
 
     private static RawPGClient newRawClient(int port) throws IOException {
         return new RawPGClient(port, MAX_MESSAGE_LEN, SOCKET_TIMEOUT_MS);
+    }
+
+    /**
+     * Emits one row whose first VARCHAR column fits inside the 1024-byte send buffer while its
+     * second BINARY column initially triggers a partial DataRow send (200 bytes) and then reports
+     * a length exceeding max_blob_size_on_query on retry, exercising completePendingMessageOnError.
+     */
+    private static final class PartialErrorRowFunctionFactory implements FunctionFactory {
+        private static final GenericRecordMetadata METADATA = new GenericRecordMetadata();
+        private static final Utf8String PAD = new Utf8String("a".repeat(900));
+
+        static {
+            METADATA.add(new TableColumnMetadata("pad", ColumnType.VARCHAR));
+            METADATA.add(new TableColumnMetadata("blob", ColumnType.BINARY));
+        }
+
+        @Override
+        public String getSignature() {
+            return "test_partial_error_row()";
+        }
+
+        @Override
+        public boolean isCursor() {
+            return true;
+        }
+
+        @Override
+        public Function newInstance(
+                int position,
+                ObjList<Function> args,
+                IntList argPositions,
+                CairoConfiguration configuration,
+                SqlExecutionContext sqlExecutionContext
+        ) {
+            return new CursorFunction(new AbstractRecordCursorFactory(METADATA) {
+                @Override
+                public RecordCursor getCursor(SqlExecutionContext executionContext) {
+                    return new NoRandomAccessRecordCursor() {
+                        private final BinarySequence largeBlob = new SizedBlob(1024 * 1024);
+                        private final BinarySequence oversizedForBufferBlob = new SizedBlob(1200);
+                        private final Record record = new Record() {
+                            @Override
+                            public BinarySequence getBin(int col) {
+                                final int read = ++binReads;
+                                if (read <= 2) {
+                                    return smallBlob;
+                                }
+                                if (read == 3) {
+                                    return oversizedForBufferBlob;
+                                }
+                                return largeBlob;
+                            }
+
+                            @Override
+                            public Utf8Sequence getVarcharA(int col) {
+                                return PAD;
+                            }
+                        };
+                        private final BinarySequence smallBlob = new SizedBlob(200);
+                        private int binReads;
+                        private boolean isReturned;
+
+                        @Override
+                        public void close() {
+                        }
+
+                        @Override
+                        public Record getRecord() {
+                            return record;
+                        }
+
+                        @Override
+                        public boolean hasNext() {
+                            if (isReturned) {
+                                return false;
+                            }
+                            isReturned = true;
+                            return true;
+                        }
+
+                        @Override
+                        public long preComputedStateSize() {
+                            return 0;
+                        }
+
+                        @Override
+                        public long size() {
+                            return 1;
+                        }
+
+                        @Override
+                        public void toTop() {
+                            isReturned = false;
+                            binReads = 0;
+                        }
+                    };
+                }
+
+                @Override
+                public boolean recordCursorSupportsRandomAccess() {
+                    return false;
+                }
+            });
+        }
+
+        private static final class SizedBlob implements BinarySequence {
+            private final long len;
+
+            private SizedBlob(long len) {
+                this.len = len;
+            }
+
+            @Override
+            public byte byteAt(long index) {
+                return (byte) 'x';
+            }
+
+            @Override
+            public long length() {
+                return len;
+            }
+        }
     }
 }

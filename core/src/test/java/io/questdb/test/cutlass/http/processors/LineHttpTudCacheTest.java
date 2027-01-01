@@ -48,11 +48,13 @@ import io.questdb.std.FilesFacade;
 import io.questdb.std.LowerCaseUtf8SequenceObjHashMap;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.ObjList;
+import io.questdb.std.Trimmable;
 import io.questdb.std.Unsafe;
 import io.questdb.std.WeakClosableObjectPool;
 import io.questdb.std.Zip;
 import io.questdb.std.datetime.CommonUtils;
 import io.questdb.std.str.Utf8String;
+import io.questdb.std.str.Utf8StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.std.TestFilesFacadeImpl;
 import io.questdb.test.tools.LogCapture;
@@ -61,6 +63,8 @@ import org.junit.Assert;
 import org.junit.Test;
 
 import java.lang.ref.WeakReference;
+import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -678,6 +682,156 @@ public class LineHttpTudCacheTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testLineHttpProcessorStateEscapesMalformedUtf8AcrossAllErrorPaths() throws Exception {
+        assertMemoryLeak(() -> {
+            final LineHttpProcessorConfiguration lineConfig =
+                    new DefaultHttpServerConfiguration.DefaultLineHttpProcessorConfiguration(configuration);
+            final Utf8StringSink json = new Utf8StringSink();
+
+            try (LineHttpProcessorState state = new LineHttpProcessorState(1024, 4096, engine, lineConfig)) {
+                // 1. handleLineError(LineTcpParser) - MISSING_FIELD_VALUE
+                parseLine(state, AllowAllSecurityContext.INSTANCE, new byte[]{'t', ' ', 'f', (byte) 0xFF, '\n'}, json);
+                TestUtils.assertContains(json.toString(), "Field value is missing: f\\\\xFF");
+
+                // 2. handleLineError(LineTcpParser) - MISSING_TAG_VALUE
+                parseLine(state, AllowAllSecurityContext.INSTANCE, new byte[]{'t', ',', 'k', (byte) 0xFF, ' ', 'x', '=', '1', 'i', '\n'}, json);
+                TestUtils.assertContains(json.toString(), "Symbol value is missing: k\\\\xFF");
+
+                // 3. handleLineError(LineTcpParser) - INVALID_TIMESTAMP
+                parseLine(state, AllowAllSecurityContext.INSTANCE, new byte[]{'t', ' ', 'x', '=', '1', 'i', ' ', '1', '2', (byte) 0xFF, '\n'}, json);
+                TestUtils.assertContains(json.toString(), "Could not parse timestamp: 12\\\\xFF");
+
+                // 4. handleLineError(LineTcpParser) - INVALID_FIELD_VALUE
+                parseLine(state, AllowAllSecurityContext.INSTANCE, new byte[]{'t', ' ', 'f', (byte) 0xFF, '=', '1', (byte) 0xFE, 'i', '\n'}, json);
+                TestUtils.assertContains(json.toString(), "Field: f\\\\xFF; value: 1\\\\xFEi");
+
+                // 5. handleLineError(LineTcpParser) - INVALID_COLUMN_NAME
+                parseLine(state, AllowAllSecurityContext.INSTANCE, new byte[]{'t', (byte) 0xFF, ' ', 'c', (byte) 0xFE, '\\', '\\', '=', '1', 'i', '\n'}, json);
+                TestUtils.assertContains(json.toString(), "table: t\\\\xFF; invalid column name: c\\\\xFE");
+
+                // 6. handleLineError(LineTcpParser, TableCreateException)
+                parseLine(state, AllowAllSecurityContext.INSTANCE, "t?caf\u00e9 x=1i\n".getBytes(StandardCharsets.UTF_8), json);
+                TestUtils.assertContains(json.toString(), "table: t?caf\u00e9; invalid table name");
+
+                // 7. handleUnknownParseError(Throwable) - non-ASCII exception message & table name
+                final SecurityContext throwingCtx = new AllowAllSecurityContext() {
+                    @Override
+                    public void authorizeTableCreate(int tableKind) {
+                        throw new RuntimeException("unexpected caf\u00e9 failure");
+                    }
+                };
+                parseLine(state, throwingCtx, "u_caf\u00e9 x=1i\n".getBytes(StandardCharsets.UTF_8), json);
+                TestUtils.assertContains(json.toString(), "write error: u_caf\u00e9, error: java.lang.RuntimeException");
+
+                // 8. handleCommitError(Throwable) - non-ASCII table name logged safely under LOG_PARANOIA_MODE
+                execute("CREATE TABLE \"t_caf\u00e9\" (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                final AtomicBoolean denyCommit = new AtomicBoolean();
+                final SecurityContext denyCommitCtx = new AllowAllSecurityContext() {
+                    @Override
+                    public void authorizeInsert(TableToken tableToken) {
+                        if (denyCommit.get()) {
+                            throw CairoException.authorization().put("denied for t_caf\u00e9");
+                        }
+                    }
+                };
+                final byte[] commitLine = "t_caf\u00e9 x=1i\n".getBytes(StandardCharsets.UTF_8);
+                final long ptr = Unsafe.malloc(commitLine.length, MemoryTag.NATIVE_DEFAULT);
+                try {
+                    for (int i = 0; i < commitLine.length; i++) {
+                        Unsafe.putByte(ptr + i, commitLine[i]);
+                    }
+                    state.clear();
+                    state.of(1, CommonUtils.TIMESTAMP_UNIT_NANOS, denyCommitCtx);
+                    state.parse(ptr, ptr + commitLine.length);
+                    Assert.assertTrue(state.isOk());
+                    denyCommit.set(true);
+                    state.commit();
+                    Assert.assertFalse(state.isOk());
+                    json.clear();
+                    state.formatError(json);
+                    TestUtils.assertContains(json.toString(), "commit error for table: t_caf\u00e9");
+                    TestUtils.assertContains(json.toString(), "denied for t_caf\u00e9");
+                } finally {
+                    Unsafe.free(ptr, commitLine.length, MemoryTag.NATIVE_DEFAULT);
+                }
+
+                // 9. clear() resets and trims oversized error buffer so subsequent lines parse cleanly
+                final byte[] hugeLine = new byte[Trimmable.MAX_RETAINED_CAPACITY + 256];
+                hugeLine[0] = 't';
+                hugeLine[1] = ' ';
+                Arrays.fill(hugeLine, 2, hugeLine.length - 1, (byte) 'a');
+                hugeLine[hugeLine.length - 1] = '\n';
+                parseLine(state, AllowAllSecurityContext.INSTANCE, hugeLine, json);
+                state.clear();
+                Assert.assertTrue(state.isOk());
+                final byte[] validLine = "t_caf\u00e9 x=2i\n".getBytes(StandardCharsets.UTF_8);
+                final long validPtr = Unsafe.malloc(validLine.length, MemoryTag.NATIVE_DEFAULT);
+                try {
+                    for (int i = 0; i < validLine.length; i++) {
+                        Unsafe.putByte(validPtr + i, validLine[i]);
+                    }
+                    state.of(1, CommonUtils.TIMESTAMP_UNIT_NANOS, AllowAllSecurityContext.INSTANCE);
+                    state.parse(validPtr, validPtr + validLine.length);
+                    Assert.assertTrue(state.isOk());
+                } finally {
+                    Unsafe.free(validPtr, validLine.length, MemoryTag.NATIVE_DEFAULT);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testLineHttpProcessorStateLogsMalformedUtf8WithTrailingNonAsciiSafely() throws Exception {
+        assertMemoryLeak(() -> {
+            final LineHttpProcessorConfiguration lineConfig =
+                    new DefaultHttpServerConfiguration.DefaultLineHttpProcessorConfiguration(configuration);
+            final Utf8StringSink json = new Utf8StringSink();
+            try (LineHttpProcessorState state = new LineHttpProcessorState(1024, 4096, engine, lineConfig)) {
+                // 1. Malformed UTF-8 in measurement name must fail with HTTP 400 without truncating to "t_bad"
+                final byte[] badTableLine = new byte[]{
+                        't', '_', 'b', 'a', 'd', (byte) 0xFF, ' ', 'x', '=', '1', 'i', '\n'
+                };
+                parseLine(state, AllowAllSecurityContext.INSTANCE, badTableLine, json);
+                Assert.assertEquals(400, state.getHttpResponseCode());
+                TestUtils.assertContains(json.toString(), "\"code\":\"invalid\"");
+                TestUtils.assertContains(
+                        json.toString(),
+                        "write error: t_bad\\\\xFF, errno: -1, error: invalid UTF8 in table name [name=t_bad\\\\xFF]"
+                );
+                Assert.assertNull("malformed measurement name must not create truncated table", engine.getTableTokenIfExists("t_bad"));
+
+                // 2. Valid non-ASCII measurement name with malformed UTF-8 column name followed by
+                // an ASCII separator and valid non-ASCII UTF-8 (0xFF 'a' 0xC3 0xA9 = \xFFaé). Under
+                // LOG_PARANOIA_MODE, handleLineError logs both measurement name and exception via $safe
+                // and returns HTTP 400.
+                final byte[] prefix = "t_col_caf\u00e9 ".getBytes(StandardCharsets.UTF_8);
+                final byte[] suffix = new byte[]{(byte) 0xFF, 'a', (byte) 0xC3, (byte) 0xA9, '=', '1', 'i', '\n'};
+                final byte[] badColLine = new byte[prefix.length + suffix.length];
+                System.arraycopy(prefix, 0, badColLine, 0, prefix.length);
+                System.arraycopy(suffix, 0, badColLine, prefix.length, suffix.length);
+                parseLine(state, AllowAllSecurityContext.INSTANCE, badColLine, json);
+                Assert.assertEquals(400, state.getHttpResponseCode());
+                TestUtils.assertContains(json.toString(), "\"code\":\"invalid\"");
+                TestUtils.assertContains(
+                        json.toString(),
+                        "write error: t_col_caf\u00e9, errno: -1, error: invalid UTF8 in value for \\\\xFFa\u00e9"
+                );
+
+                // 3. Non-malformed CairoException (authorization refusal) still maps to HTTP 403
+                final SecurityContext denyCreateCtx = new AllowAllSecurityContext() {
+                    @Override
+                    public void authorizeTableCreate(int tableKind) {
+                        throw CairoException.authorization().put("denied for t_auth_caf\u00e9");
+                    }
+                };
+                parseLine(state, denyCreateCtx, "t_auth_caf\u00e9 x=1i\n".getBytes(StandardCharsets.UTF_8), json);
+                Assert.assertEquals(403, state.getHttpResponseCode());
+                TestUtils.assertContains(json.toString(), "\"code\":\"unauthorised\"");
+            }
+        });
+    }
+
+    @Test
     public void testReplacedEntryKeepsEntryOfCollidingTable() throws Exception {
         // Two table names share a slot of the connection's table map, and the entry of the first one is replaced: its
         // table was dropped and created again, or renamed. The removal moves the entry of the second table into the freed
@@ -849,6 +1003,28 @@ public class LineHttpTudCacheTest extends AbstractCairoTest {
             cache.reset();
         }
         return refs;
+    }
+
+    private static void parseLine(
+            LineHttpProcessorState state,
+            SecurityContext securityContext,
+            byte[] line,
+            Utf8StringSink json
+    ) {
+        final long ptr = Unsafe.malloc(line.length, MemoryTag.NATIVE_DEFAULT);
+        try {
+            for (int i = 0; i < line.length; i++) {
+                Unsafe.putByte(ptr + i, line[i]);
+            }
+            state.clear();
+            state.of(1, CommonUtils.TIMESTAMP_UNIT_NANOS, securityContext);
+            state.parse(ptr, ptr + line.length);
+            Assert.assertFalse("line must fail parse", state.isOk());
+            json.clear();
+            state.formatError(json);
+        } finally {
+            Unsafe.free(ptr, line.length, MemoryTag.NATIVE_DEFAULT);
+        }
     }
 
     private static long seqTxn(String tableName) {

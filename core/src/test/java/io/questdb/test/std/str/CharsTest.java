@@ -385,6 +385,29 @@ public class CharsTest {
     }
 
     @Test
+    public void testFileNameExtractorToString() {
+        final FileNameExtractorUtf8Sequence uninitialized = new FileNameExtractorUtf8Sequence();
+        Assert.assertTrue(uninitialized.isAscii());
+        Assert.assertEquals("", uninitialized.toString());
+        Assert.assertEquals("", extractor.of(Utf8String.EMPTY).toString());
+        Assert.assertEquals("file.csv", extractor.of(new Utf8String("a" + Files.SEPARATOR + "b" + Files.SEPARATOR + "file.csv")).toString());
+        Assert.assertTrue(extractor.isAscii());
+        Assert.assertEquals("r\u00e9sum\u00e9.csv", extractor.of(new Utf8String("caf\u00e9" + Files.SEPARATOR + "r\u00e9sum\u00e9.csv")).toString());
+        Assert.assertFalse(extractor.isAscii());
+        Assert.assertEquals("plain.txt", extractor.of(new Utf8String("plain.txt")).toString());
+        Assert.assertEquals("", extractor.of(new Utf8String("dir" + Files.SEPARATOR)).toString());
+
+        final Utf8StringSink malformed = new Utf8StringSink();
+        malformed.putAscii("dir").putAscii(Files.SEPARATOR).putAscii("bad").putAny((byte) 0xFF);
+        try {
+            Assert.fail("expected malformed UTF-8 exception, got: " + extractor.of(malformed));
+        } catch (CairoException e) {
+            Assert.assertTrue(e.isMalformedUtf8());
+            TestUtils.assertContains(e.getFlyweightMessage(), "bad\\xFF");
+        }
+    }
+
+    @Test
     public void testGreaterThanAndLessThan() {
         Assert.assertFalse(Chars.greaterThan(null, "a"));
         Assert.assertFalse(Chars.greaterThan("a", null));

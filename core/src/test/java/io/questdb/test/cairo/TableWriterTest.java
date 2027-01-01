@@ -2431,7 +2431,8 @@ public class TableWriterTest extends AbstractCairoTest {
                         row.putStrUtf8(0, new DirectUtf8String().of(ptr, ptr + 2));
                         Assert.fail("expected the malformed value to be rejected");
                     } catch (CairoException e) {
-                        TestUtils.assertContains(e.getFlyweightMessage(), "invalid UTF8 in value for");
+                        Assert.assertTrue(e.isMalformedUtf8());
+                        TestUtils.assertEquals("invalid UTF8 in value for 1\\xC3", e.getFlyweightMessage());
                     }
                     row.cancel();
 
@@ -2466,7 +2467,8 @@ public class TableWriterTest extends AbstractCairoTest {
                     row.putStrUtf8(0, new Utf8String(new byte[]{'1', (byte) 0xC3}, false));
                     Assert.fail("expected the malformed value to be rejected");
                 } catch (CairoException e) {
-                    TestUtils.assertContains(e.getFlyweightMessage(), "invalid UTF8 in value for");
+                    Assert.assertTrue(e.isMalformedUtf8());
+                    TestUtils.assertEquals("invalid UTF8 in value for 1\\xC3", e.getFlyweightMessage());
                 }
                 row.cancel();
 

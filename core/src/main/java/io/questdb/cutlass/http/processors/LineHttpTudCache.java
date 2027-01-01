@@ -198,7 +198,12 @@ public class LineHttpTudCache implements QuietCloseable {
         }
 
         tableNameUtf16.clear();
-        Utf8s.utf8ToUtf16(parser.getMeasurementName(), tableNameUtf16);
+        if (!Utf8s.utf8ToUtf16(parser.getMeasurementName(), tableNameUtf16)) {
+            throw CairoException.malformedUtf8()
+                    .put("invalid UTF8 in table name [name=")
+                    .putSafe(parser.getMeasurementName())
+                    .put(']');
+        }
         TableToken tableToken = getOrCreateTable(securityContext, parser, tableNameUtf16);
         if (!engine.isWalTable(tableToken)) {
             throw parseException.of("cannot insert in non-WAL table", null);

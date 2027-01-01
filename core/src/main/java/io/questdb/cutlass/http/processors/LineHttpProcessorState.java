@@ -43,11 +43,16 @@ import io.questdb.log.LogRecord;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
 import io.questdb.std.QuietCloseable;
+import io.questdb.std.Trimmable;
 import io.questdb.std.Unsafe;
 import io.questdb.std.WeakClosableObjectPool;
 import io.questdb.std.Zip;
 import io.questdb.std.str.StringSink;
+import io.questdb.std.str.Utf16Sink;
+import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8Sink;
+import io.questdb.std.str.Utf8s;
+import org.jetbrains.annotations.Nullable;
 
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicLong;
@@ -62,7 +67,13 @@ public class LineHttpProcessorState implements QuietCloseable, ConnectionAware {
     @SuppressWarnings("FieldMayBeFinal")
     private static Log LOG = LogFactory.getLog(LineHttpProcessorState.class);
     private final LineWalAppender appender;
-    private final StringSink error = new StringSink();
+    private final StringSink error = new StringSink() {
+        @Override
+        public Utf16Sink put(@Nullable Utf8Sequence us) {
+            Utf8s.utf8ToUtf16OrPutSafe(us, this);
+            return this;
+        }
+    };
     private final LineHttpTudCache ilpTudCache;
     private final boolean logMessageOnError;
     private final int maxResponseErrorMessageLength;
@@ -126,7 +137,7 @@ public class LineHttpProcessorState implements QuietCloseable, ConnectionAware {
             ilpTudCache.clear();
         } finally {
             recvBuffer.clear();
-            error.clear();
+            error.clearAndTrim(Trimmable.MAX_RETAINED_CAPACITY);
             currentStatus = Status.OK;
             errorLine = 0;
             line = 0;
@@ -396,7 +407,7 @@ public class LineHttpProcessorState implements QuietCloseable, ConnectionAware {
             status = Status.INTERNAL_ERROR;
         }
 
-        errorRec.$('[').$(fd).$("] could not commit [table=").$(parser.getMeasurementName())
+        errorRec.$('[').$(fd).$("] could not commit [table=").$safe(parser.getMeasurementName())
                 .$(", errorId=").$(ERROR_ID).$('-').$(errorId)
                 .$(", ex=").$safe(ex.getMessage())
                 .I$();
@@ -422,10 +433,6 @@ public class LineHttpProcessorState implements QuietCloseable, ConnectionAware {
                 break;
             case INVALID_FIELD_VALUE:
                 error.put(": Could not parse entire line, field value is invalid. Field: ")
-                        .put(parser.getLastEntityName()).put("; value: ").put(parser.getErrorFieldValue());
-                break;
-            case INVALID_TAG_VALUE:
-                error.put(": Could not parse entire line, tag value is invalid. Tag: ")
                         .put(parser.getLastEntityName()).put("; value: ").put(parser.getErrorFieldValue());
                 break;
             case INVALID_COLUMN_NAME:
@@ -459,13 +466,13 @@ public class LineHttpProcessorState implements QuietCloseable, ConnectionAware {
         errorId = ERROR_COUNT.incrementAndGet();
         final LogRecord errorRec = ex.isCritical() ? LOG.critical() : LOG.error();
         errorRec
-                .$('[').$(fd).$("] could not process line data 4 [table=").$(parser.getMeasurementName())
+                .$('[').$(fd).$("] could not process line data 4 [table=").$safe(parser.getMeasurementName())
                 .$(", errorId=").$(ERROR_ID).$('-').$(errorId)
                 .$(", errno=").$(ex.getErrno());
         if (logMessageOnError) {
             errorRec.$(", mangledLine=`").$safe(recvBuffer.getBufStartOfMeasurement(), getErrorLogLineHi(parser)).$('`');
         }
-        errorRec.$(", ex=").$(ex.getFlyweightMessage()).I$();
+        errorRec.$(", ex=").$safe(ex.getFlyweightMessage()).I$();
 
         error.put("write error: ").put(parser.getMeasurementName())
                 .put(", errno: ").put(ex.getErrno())
@@ -476,13 +483,16 @@ public class LineHttpProcessorState implements QuietCloseable, ConnectionAware {
             // without user action: the client retries
             return Status.MANAGED_ZONE_REFUSAL;
         }
+        if (ex.isMalformedUtf8()) {
+            return Status.PARSE_ERROR;
+        }
         return ex.isAuthorizationError() ? Status.SECURITY_ERROR : Status.INTERNAL_ERROR;
     }
 
     private Status handleUnknownParseError(Throwable ex) {
         errorId = ERROR_COUNT.incrementAndGet();
         final LogRecord errorRec = LOG.critical()
-                .$('[').$(fd).$("] could not process line data 3 [table=").$(parser.getMeasurementName())
+                .$('[').$(fd).$("] could not process line data 3 [table=").$safe(parser.getMeasurementName())
                 .$(", errorId=").$(ERROR_ID).$('-').$(errorId);
         if (logMessageOnError) {
             errorRec.$(", mangledLine=`").$safe(recvBuffer.getBufStartOfMeasurement(), getErrorLogLineHi(parser)).$('`');

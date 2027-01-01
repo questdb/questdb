@@ -26,19 +26,22 @@ package io.questdb.cutlass.http;
 
 import io.questdb.std.FiberLocal;
 import io.questdb.std.FlyweightMessageContainer;
+import io.questdb.std.Trimmable;
 import io.questdb.std.str.CharSink;
 import io.questdb.std.str.Sinkable;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8Sequence;
+import io.questdb.std.str.Utf8s;
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
 
 public class HttpException extends RuntimeException implements Sinkable, FlyweightMessageContainer {
     private static final FiberLocal<HttpException> tlException = new FiberLocal<>(HttpException::new);
-    private final StringSink message = new StringSink();
+    protected final StringSink message = new StringSink();
 
     public static HttpException instance(CharSequence message) {
         HttpException ex = tlException.get();
-        ex.message.clear();
+        ex.message.clearAndTrim(Trimmable.MAX_RETAINED_CAPACITY);
         ex.message.put(message);
         return ex;
     }
@@ -57,8 +60,8 @@ public class HttpException extends RuntimeException implements Sinkable, Flyweig
         return this;
     }
 
-    public HttpException put(Utf8Sequence us) {
-        message.put(us);
+    public HttpException put(@Nullable Utf8Sequence us) {
+        Utf8s.utf8ToUtf16OrPutSafe(us, message);
         return this;
     }
 

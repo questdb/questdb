@@ -28,6 +28,8 @@ import io.questdb.cairo.TableToken;
 import io.questdb.std.FlyweightMessageContainer;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8Sequence;
+import io.questdb.std.str.Utf8s;
+import org.jetbrains.annotations.Nullable;
 
 public class TableReferenceOutOfDateException extends RuntimeException implements FlyweightMessageContainer {
     private static final String prefix = "cached query plan cannot be used because table schema has changed [table=";
@@ -40,10 +42,11 @@ public class TableReferenceOutOfDateException extends RuntimeException implement
         return ex;
     }
 
-    public static TableReferenceOutOfDateException of(Utf8Sequence outdatedTableName) {
+    public static TableReferenceOutOfDateException of(@Nullable Utf8Sequence outdatedTableName) {
         TableReferenceOutOfDateException ex = new TableReferenceOutOfDateException();
         ex.message.clear(prefix.length());
-        ex.message.put(outdatedTableName).put(']');
+        Utf8s.utf8ToUtf16OrPutSafe(outdatedTableName, ex.message);
+        ex.message.put(']');
         return ex;
     }
 

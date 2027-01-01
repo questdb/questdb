@@ -29,10 +29,12 @@ import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.FlyweightMessageContainer;
 import io.questdb.std.Os;
+import io.questdb.std.Trimmable;
 import io.questdb.std.str.CharSink;
 import io.questdb.std.str.Sinkable;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8Sequence;
+import io.questdb.std.str.Utf8s;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
@@ -276,7 +278,7 @@ public class CairoException extends RuntimeException implements Sinkable, Flywei
     }
 
     public static CairoException malformedUtf8(@NotNull Utf8Sequence value) {
-        return malformedUtf8().put("invalid UTF8 in value for ").put(value);
+        return malformedUtf8().put("invalid UTF8 in value for ").putSafe(value);
     }
 
     /**
@@ -664,7 +666,7 @@ public class CairoException extends RuntimeException implements Sinkable, Flywei
     }
 
     public CairoException put(@Nullable Utf8Sequence us) {
-        message.put(us);
+        Utf8s.utf8ToUtf16OrPutSafe(us, message);
         return this;
     }
 
@@ -685,6 +687,18 @@ public class CairoException extends RuntimeException implements Sinkable, Flywei
 
     public CairoException putAsPrintable(CharSequence nonPrintable) {
         message.putAsPrintable(nonPrintable);
+        return this;
+    }
+
+    public CairoException putSafe(@Nullable Utf8Sequence us) {
+        if (us != null) {
+            Utf8s.putSafe(us, message);
+        }
+        return this;
+    }
+
+    public CairoException putSafe(long lo, long hi) {
+        Utf8s.putSafe(lo, hi, message);
         return this;
     }
 
@@ -831,8 +845,8 @@ public class CairoException extends RuntimeException implements Sinkable, Flywei
     }
 
     protected void clear(int errno) {
-        message.clear();
-        nativeBacktrace.clear();
+        message.clearAndTrim(Trimmable.MAX_RETAINED_CAPACITY);
+        nativeBacktrace.clearAndTrim(Trimmable.MAX_RETAINED_CAPACITY);
         this.errno = errno;
         // clear() fully resets state so the instance starts from a clean slate. The base
         // CairoException.instance() allocates a fresh object every call, so for it these resets

@@ -28,10 +28,12 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.TableToken;
 import io.questdb.std.FiberLocal;
 import io.questdb.std.FlyweightMessageContainer;
+import io.questdb.std.Trimmable;
 import io.questdb.std.str.CharSink;
 import io.questdb.std.str.Sinkable;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8Sequence;
+import io.questdb.std.str.Utf8s;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
@@ -195,11 +197,8 @@ public class SqlException extends Exception implements Sinkable, FlyweightMessag
 
     public static SqlException tableDoesNotExist(int position, CharSequence tableName) {
         final SqlException ex = position(position).errorCode(EXCEPTION_TABLE_DOES_NOT_EXIST);
-        // Cleared at the write, not remotely in position(): the sink is written in exactly one
-        // place, so clearing it here is what makes it impossible for a name left by an earlier
-        // throw on this carrier to be appended to. Copied, not referenced, because callers hand
-        // over a lexer flyweight that parsing goes on reusing.
-        ex.tableName.clear();
+        // Copy rather than reference because callers hand over a lexer flyweight that parsing
+        // continues to reuse. position() -> reset() already cleared and trimmed tableName.
         ex.tableName.put(tableName);
         return ex.put("table does not exist [table=").put(tableName).put(']');
     }
@@ -324,9 +323,7 @@ public class SqlException extends Exception implements Sinkable, FlyweightMessag
     }
 
     public SqlException put(@Nullable Utf8Sequence cs) {
-        if (cs != null) {
-            message.put(cs);
-        }
+        Utf8s.utf8ToUtf16OrPutSafe(cs, message);
         return this;
     }
 
@@ -380,7 +377,8 @@ public class SqlException extends Exception implements Sinkable, FlyweightMessag
     }
 
     SqlException reset(int position) {
-        message.clear();
+        message.clearAndTrim(Trimmable.MAX_RETAINED_CAPACITY);
+        tableName.clearAndTrim(Trimmable.MAX_RETAINED_CAPACITY);
         this.position = position;
         error = 0;
         isTableBusy = false;

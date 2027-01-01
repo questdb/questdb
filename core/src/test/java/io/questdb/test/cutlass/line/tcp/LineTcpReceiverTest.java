@@ -75,9 +75,11 @@ import io.questdb.std.CharSequenceObjHashMap;
 import io.questdb.std.Chars;
 import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
+import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
 import io.questdb.std.Os;
 import io.questdb.std.Rnd;
+import io.questdb.std.Unsafe;
 import io.questdb.std.datetime.microtime.Micros;
 import io.questdb.std.datetime.microtime.MicrosFormatUtils;
 import io.questdb.std.str.LPSZ;
@@ -90,6 +92,7 @@ import io.questdb.test.cairo.TableModel;
 import io.questdb.test.cairo.TestTableReaderRecordCursor;
 import io.questdb.test.mp.TestWorkerPool;
 import io.questdb.test.std.TestFilesFacadeImpl;
+import io.questdb.test.tools.LogCapture;
 import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.NotNull;
 import org.junit.After;
@@ -1190,6 +1193,44 @@ public class LineTcpReceiverTest extends AbstractLineTcpReceiverTest {
             sendLinger("test_alive value=1i 1000000000000\n", "test_alive");
             mayDrainWalQueue();
             assertTable("value\ttimestamp\n1\t1970-01-01T00:16:40.000000Z\n", "test_alive");
+        });
+    }
+
+    @Test
+    public void testMalformedUtf8TableNameRejectedWithoutCreatingTruncatedTable() throws Exception {
+        final byte[] payload = new byte[]{
+                'b', 'a', 'd', '_', 't', 'b', 'l', (byte) 0xFF, ' ', 'x', '=', '1', 'i', '\n'
+        };
+        runInContext(_ -> {
+            final LogCapture capture = new LogCapture();
+            capture.start();
+            try {
+                final int ipv4address = Net.parseIPv4("127.0.0.1");
+                final long sockaddr = Net.sockaddr(ipv4address, bindPort);
+                final long fd = Net.socketTcp(true);
+                try {
+                    TestUtils.connect(fd, sockaddr);
+                    final long bufAddr = Unsafe.malloc(payload.length, MemoryTag.NATIVE_DEFAULT);
+                    try {
+                        for (int n = 0; n < payload.length; n++) {
+                            Unsafe.putByte(bufAddr + n, payload[n]);
+                        }
+                        Net.send(fd, bufAddr, payload.length);
+                    } finally {
+                        Unsafe.free(bufAddr, payload.length, MemoryTag.NATIVE_DEFAULT);
+                    }
+                    capture.waitFor("could not process line data 1 [table=bad_tbl\\xFF, msg=invalid UTF8 in table name [name=bad_tbl\\xFF]");
+                    capture.drain();
+                    capture.assertNotLogged("LogError");
+                } finally {
+                    Net.close(fd);
+                    Net.freeSockAddr(sockaddr);
+                }
+            } finally {
+                capture.stop();
+            }
+            Assert.assertEquals(0, engine.getMetrics().healthMetrics().unhandledErrorsCount());
+            Assert.assertNull("malformed table name must not create truncated table", engine.getTableTokenIfExists("bad_tbl"));
         });
     }
 

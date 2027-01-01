@@ -28,6 +28,7 @@ import io.questdb.std.str.CharSink;
 import io.questdb.std.str.Sinkable;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8Sequence;
+import io.questdb.std.str.Utf8s;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
@@ -92,7 +93,7 @@ public class NumericException extends RuntimeException implements Sinkable, Flyw
     }
 
     public NumericException put(@Nullable Utf8Sequence us) {
-        message.put(us);
+        Utf8s.utf8ToUtf16OrPutSafe(us, message);
         return this;
     }
 
@@ -122,7 +123,7 @@ public class NumericException extends RuntimeException implements Sinkable, Flyw
     }
 
     private void clear() {
-        message.clear();
+        message.clearAndTrim(Trimmable.MAX_RETAINED_CAPACITY);
         messagePosition = 0;
     }
 }

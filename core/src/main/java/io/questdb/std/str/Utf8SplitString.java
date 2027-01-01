@@ -69,7 +69,8 @@ public class Utf8SplitString implements DirectUtf8Sequence, Mutable {
 
     @Override
     public void clear() {
-        this.prefixLo = this.dataLo = 0;
+        this.prefixLo = this.dataLo = this.dataLim = 0;
+        this.size = 0;
         this.ascii = false;
     }
 

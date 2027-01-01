@@ -186,7 +186,7 @@ public class LineProtocolException extends CairoException {
     }
 
     public LineProtocolException put(@Nullable Utf8Sequence us) {
-        message.put(us);
+        super.put(us);
         return this;
     }
 
@@ -207,6 +207,18 @@ public class LineProtocolException extends CairoException {
 
     public LineProtocolException put(char c) {
         message.put(c);
+        return this;
+    }
+
+    @Override
+    public LineProtocolException putSafe(@Nullable Utf8Sequence us) {
+        super.putSafe(us);
+        return this;
+    }
+
+    @Override
+    public LineProtocolException putSafe(long lo, long hi) {
+        super.putSafe(lo, hi);
         return this;
     }
 

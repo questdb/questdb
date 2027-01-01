@@ -27,12 +27,16 @@ package io.questdb.test.std;
 import io.questdb.std.Misc;
 import io.questdb.std.Mutable;
 import io.questdb.std.ObjList;
+import io.questdb.std.RetainedCapacity;
 import io.questdb.std.ex.FatalError;
+import io.questdb.std.str.StringSink;
+import io.questdb.std.str.Utf8StringSink;
 import org.junit.Assert;
 import org.junit.Test;
 
 import java.io.Closeable;
 import java.io.IOException;
+import java.util.concurrent.atomic.AtomicReference;
 
 public class MiscTest {
 
@@ -355,6 +359,104 @@ public class MiscTest {
         Misc.free(selfThrowing, selfPrimary);
         Assert.assertEquals(1, selfThrowing.closeCount);
         Assert.assertEquals(0, selfPrimary.getSuppressed().length);
+    }
+
+    @Test
+    public void testThreadLocalSinksReuseAndTrimWithRetainedRoom() throws Exception {
+        // Run on a dedicated thread so prior tests in a reused JVM fork cannot pre-seed
+        // FiberLocal RetainedCapacity state, and the grown pool slot does not linger on main.
+        final AtomicReference<Throwable> failure = new AtomicReference<>();
+        final Thread thread = new Thread(() -> {
+            try {
+                // 1. Misc.getThreadLocalSink()
+                final StringSink charSink = Misc.getThreadLocalSink();
+                charSink.repeat("a", 2_048);
+                final int charGrown = charSink.capacity();
+                Assert.assertTrue(charGrown >= 2_048);
+                for (int i = 0; i < 4; i++) {
+                    final StringSink reused = Misc.getThreadLocalSink();
+                    Assert.assertSame(charSink, reused);
+                    Assert.assertEquals(charGrown, reused.capacity());
+                    reused.repeat("b", 2_048);
+                }
+                for (int i = 0; i < RetainedCapacity.USES_TO_FLOOR; i++) {
+                    Misc.getThreadLocalSink().put('x');
+                }
+                Assert.assertEquals(16, Misc.getThreadLocalSink().capacity());
+
+                // 2. Misc.getThreadLocalUtf8Sink()
+                final Utf8StringSink utf8Sink = Misc.getThreadLocalUtf8Sink();
+                utf8Sink.repeat('a', 2_048);
+                final int utf8Grown = utf8Sink.capacity();
+                Assert.assertTrue(utf8Grown >= 2_048);
+                for (int i = 0; i < 4; i++) {
+                    final Utf8StringSink reused = Misc.getThreadLocalUtf8Sink();
+                    Assert.assertSame(utf8Sink, reused);
+                    Assert.assertEquals(utf8Grown, reused.capacity());
+                    reused.repeat('b', 2_048);
+                }
+                for (int i = 0; i < RetainedCapacity.USES_TO_FLOOR; i++) {
+                    Misc.getThreadLocalUtf8Sink().putAscii('x');
+                }
+                Assert.assertEquals(32, Misc.getThreadLocalUtf8Sink().capacity());
+
+                // 3. Misc.acquireUtf8Sink() / releaseUtf8Sink() pool (including nested depth)
+                final Utf8StringSink outer = Misc.acquireUtf8Sink();
+                try {
+                    outer.repeat('a', 2_048);
+                    final Utf8StringSink inner = Misc.acquireUtf8Sink();
+                    try {
+                        inner.repeat('b', 2_048);
+                        Assert.assertNotSame(outer, inner);
+                        Assert.assertTrue(inner.capacity() >= 2_048);
+                    } finally {
+                        Misc.releaseUtf8Sink();
+                    }
+                } finally {
+                    Misc.releaseUtf8Sink();
+                }
+                final int outerGrown = outer.capacity();
+                Assert.assertTrue(outerGrown >= 2_048);
+                for (int i = 0; i < 4; i++) {
+                    final Utf8StringSink reused = Misc.acquireUtf8Sink();
+                    try {
+                        Assert.assertSame(outer, reused);
+                        Assert.assertEquals(outerGrown, reused.capacity());
+                        reused.repeat('c', 2_048);
+                    } finally {
+                        Misc.releaseUtf8Sink();
+                    }
+                }
+                for (int i = 0; i < RetainedCapacity.USES_TO_FLOOR; i++) {
+                    final Utf8StringSink small = Misc.acquireUtf8Sink();
+                    try {
+                        small.putAscii('x');
+                    } finally {
+                        Misc.releaseUtf8Sink();
+                    }
+                }
+                final Utf8StringSink trimmed = Misc.acquireUtf8Sink();
+                try {
+                    Assert.assertEquals(32, trimmed.capacity());
+                } finally {
+                    Misc.releaseUtf8Sink();
+                }
+            } catch (Throwable th) {
+                failure.set(th);
+            }
+        });
+        thread.start();
+        thread.join();
+        final Throwable th = failure.get();
+        if (th != null) {
+            if (th instanceof Error error) {
+                throw error;
+            }
+            if (th instanceof RuntimeException runtimeException) {
+                throw runtimeException;
+            }
+            throw new AssertionError(th);
+        }
     }
 
     private static class TestCloseable implements Closeable {

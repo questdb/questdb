@@ -29,6 +29,7 @@ import io.questdb.std.FlyweightMessageContainer;
 import io.questdb.std.str.Sinkable;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8Sequence;
+import io.questdb.std.str.Utf8s;
 import org.jetbrains.annotations.Nullable;
 
 public class ImplicitCastException extends RuntimeException implements FlyweightMessageContainer {
@@ -183,7 +184,7 @@ public class ImplicitCastException extends RuntimeException implements Flyweight
     }
 
     public ImplicitCastException put(@Nullable Utf8Sequence us) {
-        message.put(us);
+        Utf8s.utf8ToUtf16OrPutSafe(us, message);
         return this;
     }
 

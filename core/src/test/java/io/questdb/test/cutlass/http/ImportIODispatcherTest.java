@@ -1069,6 +1069,17 @@ public class ImportIODispatcherTest extends AbstractTest {
     }
 
     @Test
+    public void testImportJsonEscapesQuotesAndBackslashesInErrorMessage() throws Exception {
+        getSimpleTester().run((engine, context) -> new SendAndReceiveRequestBuilder().execute(
+                importRawCsvRequest("name=t&fmt=json&timestamp=a%22b%5Cc&delimiter=,", """
+                        x\r
+                        1\r
+                        """),
+                importResponse(true, "{\"status\":\"invalid timestamp column 'a\\\"b\\\\c'\"}")
+        ));
+    }
+
+    @Test
     public void testImportMatViewBackfillAfterDropColumn() throws Exception {
         getSimpleTester().run(newChunkedTxnLogConfiguration(), (engine, context) -> {
             engine.load();
