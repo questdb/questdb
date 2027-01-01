@@ -530,7 +530,7 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
      * <p>
      * The primary snapshot reads the frontier of the strongest granted tier ({@link #durableAckTiers}):
      * <ul>
-     *   <li>{@link DurabilityTier#REPLICATED} granted: {@link DurableAckRegistry#getReplicatedDurableSeqTxn(CharSequence)},
+     *   <li>{@link DurabilityTier#REPLICATED} granted: {@link DurableAckRegistry#getReplicatedAckSeqTxn(CharSequence)},
      *       uploaded to an object store (Enterprise replication only)</li>
      *   <li>otherwise ({@link DurabilityTier#LOCAL}): {@link DurableAckRegistry#getLocalDurableSeqTxn(CharSequence)},
      *       fdatasynced to local disk (ADAPTIVE tables)</li>
@@ -1971,16 +1971,6 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
                     return;
                 }
 
-                // Delta tables support neither local nor replicated durable acknowledgements yet.
-                if (durableAckEnabled) {
-                    final TableToken current = engine.getUpdatedTableToken(tud.getTableToken());
-                    final TableToken target = current != null ? current : tud.getTableToken();
-                    if (target.isDelta()) {
-                        throw CairoException.schemaMismatch().put("durable acknowledgements are not supported for Delta tables [table=")
-                                .put(target).put(']');
-                    }
-                }
-
                 // Read BEFORE the append: the cursor is consumed by it, and a
                 // metadata-change retry resets row iteration.
                 final boolean blockHasRows = tableBlock.getRowCount() > 0;
@@ -2363,7 +2353,7 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
 
     private static long readFrontier(DurableAckRegistry registry, boolean isReplicatedTier, CharSequence tableDirName) {
         return isReplicatedTier
-                ? registry.getReplicatedDurableSeqTxn(tableDirName)
+                ? registry.getReplicatedAckSeqTxn(tableDirName)
                 : registry.getLocalDurableSeqTxn(tableDirName);
     }
 

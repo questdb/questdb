@@ -63,6 +63,15 @@ public interface DurableAckRegistry {
     long getReplicatedDurableSeqTxn(CharSequence tableDirName);
 
     /**
+     * Returns the highest seqTxn of the given table that a {@link DurabilityTier#REPLICATED} connection may be
+     * acknowledged for. It is {@link #getReplicatedDurableSeqTxn(CharSequence)}, unless the registry knows that
+     * the table has no upload to wait for.
+     */
+    default long getReplicatedAckSeqTxn(CharSequence tableDirName) {
+        return getReplicatedDurableSeqTxn(tableDirName);
+    }
+
+    /**
      * Returns the highest seqTxn whose WAL commit was fdatasync'd locally for the given table,
      * {@link #TABLE_GONE} if the directory no longer resolves to a live table, or -1 if no
      * local-fsync guarantee has been established (e.g. NOSYNC tables, or a registry that does not
