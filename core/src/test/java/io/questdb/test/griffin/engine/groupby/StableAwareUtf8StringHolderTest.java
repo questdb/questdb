@@ -256,6 +256,40 @@ public class StableAwareUtf8StringHolderTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testToStringDirectAndCopied() throws Exception {
+        assertMemoryLeak(() -> {
+            try (
+                    GroupByAllocator allocator = new FastGroupByAllocator(64, Numbers.SIZE_1MB);
+                    DirectUtf8Sink directSink = new DirectUtf8Sink(64)
+            ) {
+                StableAwareUtf8StringHolder holder = new StableAwareUtf8StringHolder();
+                holder.setAllocator(allocator);
+                Assert.assertEquals("", holder.toString());
+                Assert.assertEquals("", holder.asAsciiCharSequence().toString());
+
+                TestDirectUtf8String stableDirectString = new TestDirectUtf8String(true);
+                for (String value : new String[]{"", "hello", "żółw", "😀🚀"}) {
+                    // Non-stable (copied) path
+                    holder.clearAndSet(new Utf8String(value));
+                    Assert.assertEquals(value, holder.toString());
+                    Assert.assertEquals(value, holder.asAsciiCharSequence().toString());
+
+                    // Stable (direct pointer) path
+                    directSink.clear();
+                    directSink.put(value);
+                    stableDirectString.of(directSink.lo(), directSink.hi());
+                    holder.clearAndSet(stableDirectString);
+                    Assert.assertEquals(value, holder.toString());
+                    Assert.assertEquals(value, holder.asAsciiCharSequence().toString());
+                }
+
+                holder.clearAndSet(null);
+                Assert.assertEquals("", holder.toString());
+            }
+        });
+    }
+
     /**
      * Asserts the {@link Utf8Sequence#ptr()} contract: -1 for a holder without a buffer, otherwise
      * the address of the first byte. A positive address also shows that the colour bit of

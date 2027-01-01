@@ -72,7 +72,14 @@ fn the_first_rows_of_the_keys_are_selected_up_to_the_limit() {
         let keys = random_keys(&types, 9_000, values, rng.random(), &mut rng);
         let mut seen = HashSet::new();
         let first: Vec<usize> = (0..keys.len())
-            .filter(|&row| seen.insert(&keys[row]))
+            .filter(|&row| {
+                let canonical: Row = types
+                    .iter()
+                    .zip(&keys[row])
+                    .map(|(&ty, cell)| canonical_float_cell(ty, cell))
+                    .collect();
+                seen.insert(canonical)
+            })
             .collect();
         for limit in [0, 1, 5, first.len(), first.len() + 1] {
             println!("{types:?} of {values} values, LIMIT {limit}");

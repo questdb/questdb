@@ -4294,7 +4294,14 @@ public class BatchEngineMemoryAndFaultTest extends AbstractBatchEngineTest {
         runParallel(4, (engine, compiler, context) -> {
             engine.execute(MEMORY_FLOOR_PAGES_TABLE, context);
             engine.execute("ALTER TABLE t ALTER COLUMN id SET PARQUET(PLAIN)", context);
-            engine.execute("ALTER TABLE t CONVERT PARTITION TO PARQUET WHERE ts >= 0", context);
+            // Adaptive primitive page sizing defaults to 32_768 rows (~256 KiB for LONG); pin 8 MiB explicitly so id
+            // stays a single ~675 KiB page exceeding half of the 1.25 MiB query limit, exercising page-wait contention.
+            setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_DATA_PAGE_SIZE, 8 << 20);
+            try {
+                engine.execute("ALTER TABLE t CONVERT PARTITION TO PARQUET WHERE ts >= 0", context);
+            } finally {
+                setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_DATA_PAGE_SIZE, 0);
+            }
             final String sql = "SELECT id, rpad(id::VARCHAR, 1024, 'p')::VARCHAR p FROM t";
             final String expected = formatSequentialIdAndRpad(200_000, 1024, 'p');
             final QueryEngine previousEngine = context.getQueryEngine();

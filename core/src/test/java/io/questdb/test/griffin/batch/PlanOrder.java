@@ -211,6 +211,8 @@ final class PlanOrder {
         final boolean absorbsHiddenKeyCut = isHiddenKeyCut && (
                 node instanceof SortPlan
                         || node instanceof GroupingPlan group && isOrderIndependent(group)
+                        || node instanceof JoinPlan join && isNonTemporalJoin(join)
+                        || node instanceof SetOperationPlan set && set.getOperation().isRowKeyed()
         );
         if (input != null && !(node instanceof ProjectPlan) && !absorbsHiddenKeyCut && (input.mode == Mode.CUT || input.limit != null)) {
             return new PlanOrder(Mode.CUT, null, tolerance, isFpColumn, input.limit, input.boundary != null ? input.boundary : input.limit);
@@ -472,9 +474,30 @@ final class PlanOrder {
     }
 
     private static boolean isHiddenKeyProjectionCut(LogicalPlan node, PlanOrder input, LimitPlan ignored, boolean isLegacyOrder) {
-        return input != null && input.mode == Mode.CUT && input.limit == null && input.boundary != null
-                && node.inputAt(0) instanceof ProjectPlan
+        if (input == null || input.mode != Mode.CUT || input.limit != null || input.boundary == null) {
+            return false;
+        }
+        LogicalPlan cursor = node.inputAt(0);
+        boolean sawProject = false;
+        while (cursor != null && cursor != input.boundary) {
+            if (cursor instanceof ProjectPlan) {
+                sawProject = true;
+            } else if (!(cursor instanceof FilterPlan)) {
+                return false;
+            }
+            cursor = cursor.inputAt(0);
+        }
+        return sawProject && cursor == input.boundary
                 && of(input.boundary, ignored, isLegacyOrder).mode == Mode.KEYS;
+    }
+
+    private static boolean isNonTemporalJoin(JoinPlan join) {
+        for (int i = 1, n = join.getInputs().size(); i < n; i++) {
+            if (join.getInputs().getQuick(i).getJoinType().isTemporal()) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private static boolean isOrderIndependent(GroupingPlan group) {

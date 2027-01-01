@@ -1374,13 +1374,13 @@ impl Evaluator {
                     }
                     _ => alias(&mut memory.registers.vectors, frame.instr, arg_at(args, 1)?)?,
                 },
+                Op::Ref => alias(&mut memory.registers.vectors, frame.instr, arg_at(args, 0)?)?,
                 // the builder resolves the last two, and leaves are straight
                 Op::Column { .. }
                 | Op::Constant { .. }
                 | Op::ConstantList { .. }
                 | Op::Bind { .. }
                 | Op::BindList { .. }
-                | Op::Ref
                 | Op::Forward
                 | Op::Through(_) => {
                     return Err(KernelError::invalid(format!(

@@ -176,6 +176,42 @@ fn plain(ty: SqlType, cell: Cell) -> Cell {
     cell
 }
 
+/// Canonicalizes FLOAT/DOUBLE key cells (`-0.0 -> +0.0`, any NaN -> canonical NaN) to match
+/// `KeyMap` key equality semantics.
+fn canonical_key_cell(ty: SqlType, cell: &Cell) -> Cell {
+    let Some(bytes) = cell else {
+        return None;
+    };
+    if is_failed(cell) {
+        return Some(bytes.clone());
+    }
+    match ty.tag() {
+        tag::FLOAT => {
+            let v = f32::from_le_bytes(bytes[..].try_into().unwrap());
+            let c = if v.is_nan() {
+                f32::NAN
+            } else if v == 0.0 {
+                0.0f32
+            } else {
+                v
+            };
+            Some(c.to_le_bytes().to_vec())
+        }
+        tag::DOUBLE => {
+            let v = f64::from_le_bytes(bytes[..].try_into().unwrap());
+            let c = if v.is_nan() {
+                f64::NAN
+            } else if v == 0.0 {
+                0.0f64
+            } else {
+                v
+            };
+            Some(c.to_le_bytes().to_vec())
+        }
+        _ => Some(bytes.clone()),
+    }
+}
+
 impl Case {
     /// `density`: how many of 100 buckets of a key have a row of data.
     fn new(
@@ -208,7 +244,14 @@ impl Case {
             }
         }
         let mut seen = HashSet::new();
-        rows.retain(|row| seen.insert(row[..=keys].to_vec()));
+        rows.retain(|row| {
+            let canonical: Row = all[..=keys]
+                .iter()
+                .zip(&row[..=keys])
+                .map(|(&(ty, _), cell)| canonical_key_cell(ty, cell))
+                .collect();
+            seen.insert(canonical)
+        });
         for at in (1..rows.len()).rev() {
             rows.swap(at, rng.random_range(0..=at));
         }
@@ -292,13 +335,17 @@ impl Case {
         if self.keys == 0 {
             // without a key there are buckets even without data
             series.push((vec![], vec![]));
-            numbers.insert(&[][..], 0);
+            numbers.insert(vec![], 0);
         }
         for row in rows {
-            let key = &row[1..=self.keys];
-            let number = *numbers.entry(key).or_insert(series.len());
+            let key: Row = self.types()[1..=self.keys]
+                .iter()
+                .zip(&row[1..=self.keys])
+                .map(|(&ty, cell)| canonical_key_cell(ty, cell))
+                .collect();
+            let number = *numbers.entry(key.clone()).or_insert(series.len());
             if number == series.len() {
-                series.push((key.to_vec(), vec![]));
+                series.push((key, vec![]));
             }
             series[number].1.push(row);
         }
@@ -332,7 +379,9 @@ impl Case {
         let next = series.partition_point(|row| as_long(&row[0]) <= own);
         let previous = next.checked_sub(1).map(|at| series[at]);
         if let Some(row) = previous.filter(|row| as_long(&row[0]) == own) {
-            return (row.clone(), std::ptr::from_ref(row).addr());
+            let mut out = row.clone();
+            out[1..=self.keys].clone_from_slice(key);
+            return (out, std::ptr::from_ref(row).addr());
         }
         let mut row = vec![];
         for (at, (&ty, &fill)) in self.types().iter().zip(&self.fills).enumerate() {

@@ -24,7 +24,9 @@
 
 package io.questdb.test.griffin.batch;
 
+import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.QueryEngine;
+import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.griffin.fuzz.GeneratedQuery;
@@ -674,6 +676,87 @@ public class PlanOrderTest extends AbstractCairoTest {
                 changed.set(0, List.of(Double.toString(Math.nextUp(Double.parseDouble(rows.getFirst().getFirst())))));
                 Assert.assertThrows(AssertionError.class, () -> query.compare(changed));
             });
+        });
+    }
+
+    @Test
+    public void testSetOperationHiddenKeyCutAndOracleCaptureWithMixedTemporalIntersect() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t0 (k INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE t1 (k INT, c1 INT, c4 BYTE, c6 INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t0 VALUES
+                        (1, '2024-01-01T00:00:00.000000Z'),
+                        (2, '2024-01-01T01:00:00.000000Z'),
+                        (3, '2024-01-01T02:00:00.000000Z'),
+                        (1, '2024-01-01T03:00:00.000000Z')
+                    """);
+            execute("""
+                    INSERT INTO t1 VALUES
+                        (1, 5, 10, 2, '2024-01-01T00:00:00.000000Z'),
+                        (1, 1, 100, 9, '2024-01-01T00:00:00.000000Z'),
+                        (2, 1, 100, 9, '2024-01-01T01:00:00.000000Z'),
+                        (3, 5, 10, 2, '2024-01-01T02:00:00.000000Z'),
+                        (4, 5, 10, 2, '2024-01-01T04:00:00.000000Z')
+                    """);
+
+            final String joinedSql = """
+                    SELECT u.v, u.id, x.ts
+                    FROM (
+                        SELECT ts v, k id FROM t1
+                        INTERSECT
+                        SELECT ts::DATE v1, k id1 FROM t1 WHERE (86::BYTE > c4 OR c1 > c6)
+                        INTERSECT ALL
+                        SELECT ts::TIMESTAMP_NS v2, k id2 FROM t0
+                    ) u
+                    JOIN t0 x ON u.id = x.k AND NOT (u.v IS NULL)
+                    """;
+
+            final PlanOrderOracle oracle = new PlanOrderOracle(engine, sqlExecutionContext);
+            final QueryEngine previous = sqlExecutionContext.getQueryEngine();
+            try {
+                // 1. Non-temporal joins absorb hidden-key projection cuts produced by Stream Group By
+                //    under a type-widening set-operation cast, so capture() returns null and both engines match.
+                sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+                try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine);
+                     RecordCursorFactory ignored = compiler.compile(joinedSql, sqlExecutionContext).getRecordCursorFactory()) {
+                    Assert.assertEquals(PlanOrder.Mode.UNORDERED, PlanOrder.of(compiler.getPlanForTesting()).mode);
+                    Assert.assertNull(oracle.capture(joinedSql, compiler));
+                }
+
+                // 2. When a standalone cast projection above a lowered INTERSECT produces a BATCH-only
+                //    hidden-key cut while LEGACY is UNORDERED, capture() returns null instead of walking
+                //    BATCH's path into LEGACY's SetOperationPlan left branch.
+                final String castOnlySql = """
+                        SELECT u.v::TIMESTAMP_NS v_ns, u.id
+                        FROM (
+                            SELECT ts v, k id FROM t1
+                            INTERSECT
+                            SELECT ts::DATE v1, k id1 FROM t1 WHERE (86::BYTE > c4 OR c1 > c6)
+                        ) u
+                        """;
+                sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+                try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine);
+                     RecordCursorFactory ignored = compiler.compile(castOnlySql, sqlExecutionContext).getRecordCursorFactory()) {
+                    Assert.assertNull(oracle.capture(castOnlySql, compiler));
+                }
+
+                // 3. Verify LEGACY and BATCH agree on both queries.
+                final String expectedJoined = """
+                        v\tid\tts
+                        2024-01-01T00:00:00.000000000Z\t1\t2024-01-01T00:00:00.000000Z
+                        2024-01-01T00:00:00.000000000Z\t1\t2024-01-01T03:00:00.000000Z
+                        2024-01-01T02:00:00.000000000Z\t3\t2024-01-01T02:00:00.000000Z
+                        """;
+                for (QueryEngine mode : new QueryEngine[]{QueryEngine.LEGACY, QueryEngine.BATCH}) {
+                    sqlExecutionContext.setQueryEngine(mode);
+                    final StringSink actual = new StringSink();
+                    printSql(joinedSql, actual);
+                    oracle.comparePrinted(joinedSql, expectedJoined, actual);
+                }
+            } finally {
+                sqlExecutionContext.setQueryEngine(previous);
+            }
         });
     }
 

@@ -105,8 +105,9 @@ impl Layout {
 /// Marks the instructions whose values an execution computes once: constants,
 /// bind variables, and what depends on them alone, cannot fail, and has a reader that a
 /// batch evaluates. A root of such a value evaluates once anyway. The value of a LET is
-/// that of its body, which holds with it.
-pub fn mark_held(instrs: &mut [Instr], args: &[u16]) {
+/// that of its body, which holds with its bound value.
+pub fn mark_held(instrs: &mut [Instr], args: &[u16], allocator: &QdbAllocator) -> KernelResult<()> {
+    let mut work = AcVec::new_in(allocator.clone());
     for at in 0..instrs.len() {
         let instr = &mut instrs[at];
         if matches!(instr.op, Op::Constant { .. } | Op::Bind { .. }) {
@@ -117,18 +118,47 @@ pub fn mark_held(instrs: &mut [Instr], args: &[u16]) {
         }
         let (op, operands) = (instr.op, args_of(args, instr));
         for index in op.operands(operands.len()) {
-            let operand = operands.get(index).copied();
-            let mut next = operand.filter(|&operand| {
-                let instr = instrs.get(operand as usize);
-                instr.is_some_and(|instr| instr.scope < Scope::Row && !instr.can_fail)
-            });
-            while let Some(instr) = next.and_then(|at| instrs.get_mut(at as usize)) {
-                instr.is_held = true;
-                let is_let = matches!(instr.op, Op::Let);
-                next = args_of(args, instr).get(1).copied().filter(|_| is_let);
+            let Some(&operand) = operands.get(index) else {
+                continue;
+            };
+            let Some(op_instr) = instrs.get_mut(operand as usize) else {
+                continue;
+            };
+            if op_instr.is_held || op_instr.scope >= Scope::Row || op_instr.can_fail {
+                continue;
+            }
+            op_instr.is_held = true;
+            if matches!(op_instr.op, Op::Let) {
+                let let_args = args_of(args, op_instr);
+                if let Some(&value) = let_args.first() {
+                    work.push(value)?;
+                }
+                if let Some(&body) = let_args.get(1) {
+                    work.push(body)?;
+                }
+            }
+        }
+        while let Some(&at) = work.as_slice().last() {
+            work.truncate(work.len() - 1);
+            let Some(instr) = instrs.get_mut(at as usize) else {
+                continue;
+            };
+            if instr.is_held {
+                continue;
+            }
+            instr.is_held = true;
+            if matches!(instr.op, Op::Let) {
+                let let_args = args_of(args, instr);
+                if let Some(&value) = let_args.first() {
+                    work.push(value)?;
+                }
+                if let Some(&body) = let_args.get(1) {
+                    work.push(body)?;
+                }
             }
         }
     }
+    Ok(())
 }
 
 /// Assigns the rooms of `program`, whose instructions know whether their values are

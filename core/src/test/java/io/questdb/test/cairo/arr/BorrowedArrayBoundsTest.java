@@ -138,8 +138,17 @@ public class BorrowedArrayBoundsTest extends AbstractTest {
 
                 // Invalid column type, weak-dim type, unsupported elemSize <= 0, and null/out-of-range aux coordinates.
                 assertThrowsCairo(() -> array.of(ColumnType.LONG, auxAddr, auxAddr + auxSize, dataAddr, dataAddr + dataSize, 0), "invalid array column type");
+                assertThrowsCairo(() -> array.of(ColumnType.LONG, auxAddr, auxAddr + auxSize, dataAddr, dataAddr + dataSize, 1), "invalid array column type");
                 final int weakDouble2d = ColumnType.encodeArrayTypeWithWeakDims(ColumnType.DOUBLE, false);
+                final int weakVarchar = ColumnType.encodeArrayTypeWithWeakDims(ColumnType.VARCHAR, false);
+                // Non-null rows with weak-dim column type have unknown shape header width and must fail.
                 assertThrowsCairo(() -> array.of(weakDouble2d, auxAddr, auxAddr + auxSize, dataAddr, dataAddr + dataSize, 0), "invalid array column type");
+                assertThrowsCairo(() -> array.of(weakVarchar, auxAddr, auxAddr + auxSize, dataAddr, dataAddr + dataSize, 0), "invalid array column type");
+                // NULL rows (sizeBytes == 0) on weak-dim DOUBLE[] and VARCHAR[] columns have no shape header and return NULL cleanly.
+                array.of(weakDouble2d, auxAddr, auxAddr + auxSize, dataAddr, dataAddr + dataSize, 1);
+                Assert.assertTrue(array.isNull());
+                array.of(weakVarchar, auxAddr, auxAddr + auxSize, dataAddr, dataAddr + dataSize, 1);
+                Assert.assertTrue(array.isNull());
                 final int null1d = ColumnType.encodeArrayType(ColumnType.NULL, 1, false);
                 final int str1d = ColumnType.encodeArrayType(ColumnType.STRING, 1, false);
                 assertThrowsCairo(() -> array.of(null1d, auxAddr, auxAddr + auxSize, dataAddr, dataAddr + dataSize, 0), "unsupported array element type");

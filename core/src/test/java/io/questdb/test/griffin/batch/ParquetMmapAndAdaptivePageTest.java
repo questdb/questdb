@@ -644,8 +644,9 @@ public class ParquetMmapAndAdaptivePageTest extends AbstractBatchEngineTest {
             }
         }
 
-        // 3. End-to-end FORMAT PARQUET WAL table: default (0) activates 256 KiB varlen & ARRAY pages
-        // while keeping fixed-width LONG at 1 MiB, whereas explicit 1 MiB produces ~4x fewer varlen/array pages.
+        // 3. End-to-end FORMAT PARQUET WAL table: default (0) activates 256 KiB varlen/ARRAY pages
+        // and 32_768-row (~256 KiB for LONG) primitive pages, whereas explicit 1 MiB keeps fixed-width
+        // and ARRAY in a single page and produces ~4x fewer varlen pages.
         runParallelWal(2, (engine, compiler, context) -> {
             setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "mmap");
             setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 50_000);
@@ -717,10 +718,14 @@ public class ParquetMmapAndAdaptivePageTest extends AbstractBatchEngineTest {
             Assert.assertEquals(2L, autoArr.getMetric(PlanAnalysis.Metric.DECOMPRESSED_PAGES));
             Assert.assertEquals(1L, explicitArr.getMetric(PlanAnalysis.Metric.DECOMPRESSED_PAGES));
 
-            // Fixed-width LONG column (50K * 8B = 400 KiB < 1 MiB) stays a single page under default 0!
+            // Fixed-width LONG column (50_000 rows): default 0 splits at DEFAULT_PRIMITIVE_PAGE_ROWS = 32_768
+            // (ceil(50_000 / 32_768) = 2 pages), whereas explicit 1 MiB keeps all 50_000 * 8B = 400 KiB in 1 page.
             final PlanAnalysis autoFixed = assertBatchResultWithMetrics(compiler, context,
                     "SELECT sum(id) FROM auto_ps", "sum\n1250025000\n");
-            Assert.assertEquals(1L, autoFixed.getMetric(PlanAnalysis.Metric.DECOMPRESSED_PAGES));
+            final PlanAnalysis explicitFixed = assertBatchResultWithMetrics(compiler, context,
+                    "SELECT sum(id) FROM explicit_1m_ps", "sum\n1250025000\n");
+            Assert.assertEquals(2L, autoFixed.getMetric(PlanAnalysis.Metric.DECOMPRESSED_PAGES));
+            Assert.assertEquals(1L, explicitFixed.getMetric(PlanAnalysis.Metric.DECOMPRESSED_PAGES));
         });
     }
 

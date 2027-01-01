@@ -7602,6 +7602,59 @@ mod multi_dict_tests {
     }
 
     #[test]
+    fn park_all_preserves_page_order_for_multi_page_reuse_without_growing_tail_buffer() {
+        let tas = TestAllocatorState::new().with_memory_tracker();
+        let mut owner = ColumnChunkBuffers::new(tas.allocator());
+        let mut pool = PageBufferPool::default();
+
+        // Simulate a 3-page decode where the first two pages are full (256B) and the tail page
+        // is smaller (64B).
+        let page_sizes = [256usize, 256, 64];
+        let mut initial_ptrs = Vec::new();
+        for &size in &page_sizes {
+            let mut persistent = Vec::new();
+            fill_persistent_buffer(size, &mut persistent, &mut pool, &mut owner, |buf| {
+                buf.clear();
+                buf.reserve_exact(size);
+                buf.resize(size, 1);
+                Ok(())
+            })
+            .unwrap();
+            initial_ptrs.push(persistent[0].as_ptr());
+            owner.page_buffers.append(&mut persistent);
+        }
+        owner.refresh_ptrs().unwrap();
+        let initial_capacity = owner.page_buffers_capacity;
+        assert_eq!(initial_capacity, 256 + 256 + 64);
+
+        // Reuse the same buffers for an identical 3-page chunk (256B, 256B, 64B): `park_all`
+        // must hand back page 0 -> page 1 -> page 2 in original order so the 64B tail buffer is
+        // never given to page 0 and forced to regrow to 256B.
+        owner.reset_for_decode(&mut pool);
+        let mut reused_ptrs = Vec::new();
+        for &size in &page_sizes {
+            let mut persistent = Vec::new();
+            fill_persistent_buffer(size, &mut persistent, &mut pool, &mut owner, |buf| {
+                buf.clear();
+                buf.reserve_exact(size.saturating_sub(buf.capacity()));
+                buf.resize(size, 2);
+                Ok(())
+            })
+            .unwrap();
+            reused_ptrs.push(persistent[0].as_ptr());
+            owner.page_buffers.append(&mut persistent);
+        }
+        owner.refresh_ptrs().unwrap();
+        assert_eq!(reused_ptrs, initial_ptrs);
+        assert_eq!(owner.page_buffers_capacity, initial_capacity);
+        assert!(pool.is_empty());
+
+        pool.release();
+        drop(owner);
+        assert_eq!(tas.tracker_used(), 0);
+    }
+
+    #[test]
     fn compressed_data_rejects_before_taking_or_growing_a_buffer() {
         let payload: Vec<u8> = (0..32u8).collect();
         let compressed = snappy_compress(&payload);

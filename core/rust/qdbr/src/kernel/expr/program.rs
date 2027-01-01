@@ -256,7 +256,7 @@ impl Program {
         for (site, &Site { instr, .. }) in self.sites.iter().enumerate() {
             self.instrs[instr as usize].site = Some(site as u16);
         }
-        registers::mark_held(&mut self.instrs, &self.args);
+        registers::mark_held(&mut self.instrs, &self.args, allocator)?;
         for at in 0..self.instrs.len() {
             self.instrs[at].levels = self.levels(&self.instrs[at]);
         }
@@ -779,6 +779,26 @@ impl Claim for Written {}
 /// compact 80-byte size.
 pub(crate) const BUILD_CAN_FAIL_ROW: u8 = 1;
 pub(crate) const BUILD_IMPURE: u8 = 2;
+const BUILD_SCOPE_SHIFT: u8 = 2;
+const BUILD_SCOPE_MASK: u8 = 0b11 << BUILD_SCOPE_SHIFT;
+
+#[inline]
+fn encode_scope(scope: Scope) -> u8 {
+    match scope {
+        Scope::Program => 0,
+        Scope::Execution => 1 << BUILD_SCOPE_SHIFT,
+        Scope::Row => 2 << BUILD_SCOPE_SHIFT,
+    }
+}
+
+#[inline]
+fn decode_scope(bits: u8) -> Scope {
+    match (bits & BUILD_SCOPE_MASK) >> BUILD_SCOPE_SHIFT {
+        0 => Scope::Program,
+        1 => Scope::Execution,
+        _ => Scope::Row,
+    }
+}
 
 struct Builder {
     allocator: QdbAllocator,
@@ -788,9 +808,12 @@ struct Builder {
     /// The final indexes of the current instruction's arguments.
     converted: AcVec<u16>,
     instrs: AcVec<Instr>,
-    /// Per-instruction transient flags ([`BUILD_CAN_FAIL_ROW`], [`BUILD_IMPURE`]),
-    /// parallel to `instrs`.
+    /// Per-instruction transient flags ([`BUILD_CAN_FAIL_ROW`], [`BUILD_IMPURE`], and
+    /// true [`Scope`] ignoring open `Op::Ref`s), parallel to `instrs`.
     builder_flags: AcVec<u8>,
+    /// Minimum unresolved `Op::Ref` target instruction index reachable from each
+    /// instruction, or `u16::MAX` when closed. Allocated lazily on the first `Op::Ref`.
+    min_open_ref: AcVec<u16>,
     args: AcVec<u16>,
     imms: AcVec<i64>,
     constants: RefCell<AcVec<Constant>>,
@@ -805,6 +828,7 @@ impl Builder {
             converted: AcVec::new_in(allocator.clone()),
             instrs: AcVec::new_in(allocator.clone()),
             builder_flags: AcVec::new_in(allocator.clone()),
+            min_open_ref: AcVec::new_in(allocator.clone()),
             args: AcVec::new_in(allocator.clone()),
             imms: AcVec::new_in(allocator.clone()),
             constants: RefCell::new(AcVec::new_in(allocator.clone())),
@@ -812,6 +836,19 @@ impl Builder {
             preparations: AcVec::new_in(allocator.clone()),
             allocator,
         }
+    }
+
+    #[inline]
+    fn true_scope_of(&self, index: u16) -> Scope {
+        decode_scope(self.builder_flags[index as usize])
+    }
+
+    #[inline]
+    fn min_open_ref_of(&self, index: u16) -> u16 {
+        self.min_open_ref
+            .get(index as usize)
+            .copied()
+            .unwrap_or(u16::MAX)
     }
 
     fn parse(mut self, bytes: &[u8]) -> KernelResult<Program> {
@@ -1164,21 +1201,27 @@ impl Builder {
         let mut can_fail = op.can_fail();
         let mut can_fail_row = op.can_fail_row();
         let mut work = op.work(self.converted.len());
-        let mut scope = match op {
-            Op::Constant { .. } => Scope::Program,
+        let mut true_scope = match op {
+            Op::Constant { .. } | Op::Ref => Scope::Program,
             Op::Column { .. } | Op::Ordered(_) => Scope::Row,
             Op::Bind { .. } | Op::BindList { .. } => Scope::Execution,
-            // the value holds in the LET that reads it, where no kernel prepares
-            Op::Ref => Scope::Row,
             _ => volatility(raw.flags),
         };
+        let mut min_open_ref = u16::MAX;
         let mut setup_scope = Scope::Program;
         for (index, &arg_index) in self.converted.iter().enumerate() {
             let arg = self
                 .instrs
                 .get(arg_index as usize)
                 .ok_or_else(|| KernelError::invalid(format!("no instruction {arg_index}")))?;
-            scope = scope.max(arg.scope);
+            true_scope = true_scope.max(self.true_scope_of(arg_index));
+            if matches!(op, Op::Ref) {
+                min_open_ref = min_open_ref
+                    .min(arg_index)
+                    .min(self.min_open_ref_of(arg_index));
+            } else {
+                min_open_ref = min_open_ref.min(self.min_open_ref_of(arg_index));
+            }
             if op.is_setup(index) {
                 setup_scope = setup_scope.max(arg.scope);
             } else if !matches!(op, Op::Ref) {
@@ -1193,6 +1236,19 @@ impl Builder {
                 }
             }
         }
+        if matches!(op, Op::Let) {
+            if let Some(&value) = self.converted.first() {
+                if min_open_ref == value {
+                    min_open_ref = u16::MAX;
+                }
+            }
+        }
+        let scope = if min_open_ref != u16::MAX {
+            // an open REF holds only inside its enclosing LET, where no kernel prepares
+            Scope::Row
+        } else {
+            true_scope
+        };
         if scope < Scope::Row {
             work = 0;
         } else if raw.flags & flags::LOOKED_UP != 0 {
@@ -1228,6 +1284,8 @@ impl Builder {
             },
             can_fail_row,
             is_impure,
+            true_scope,
+            min_open_ref,
         )?;
         self.prepare(op, instr, setup_scope, raw.name)?;
         Ok(instr)
@@ -1456,6 +1514,8 @@ impl Builder {
             can_fail_row,
             work,
             scope,
+            true_scope,
+            min_open_ref,
             flags,
         ) = if matches!(op, Op::Constant { .. }) {
             (
@@ -1467,12 +1527,16 @@ impl Builder {
                 false,
                 0,
                 Scope::Program,
+                Scope::Program,
+                u16::MAX,
                 from_flags & (flags::CONSTANT | flags::RUNTIME_CONSTANT),
             )
         } else {
             let can_fail = op.can_fail() || from.can_fail && !op.is_setup(0);
             let can_fail_row = op.can_fail_row() || from_can_fail_row && !op.is_setup(0);
             let scope = from.scope;
+            let true_scope = self.true_scope_of(arg);
+            let min_open_ref = self.min_open_ref_of(arg);
             let work = if scope < Scope::Row {
                 0
             } else {
@@ -1490,6 +1554,8 @@ impl Builder {
                 can_fail_row,
                 work,
                 scope,
+                true_scope,
+                min_open_ref,
                 from_flags
                     & (flags::CONSTANT
                         | flags::RUNTIME_CONSTANT
@@ -1522,6 +1588,8 @@ impl Builder {
             },
             can_fail_row,
             false,
+            true_scope,
+            min_open_ref,
         )?;
         // a conversion prepares from its argument, or from its type and mode alone
         let setup_scope = if op.is_setup(0) {
@@ -1593,7 +1661,14 @@ impl Builder {
         Ok((self.imms.len() - imms.len()) as u32)
     }
 
-    fn push(&mut self, instr: Instr, can_fail_row: bool, is_impure: bool) -> KernelResult<u16> {
+    fn push(
+        &mut self,
+        instr: Instr,
+        can_fail_row: bool,
+        is_impure: bool,
+        true_scope: Scope,
+        min_open_ref: u16,
+    ) -> KernelResult<u16> {
         let index = self.instrs.len();
         if index >= MAX_INSTRUCTIONS {
             return Err(KernelError::invalid(format!(
@@ -1601,8 +1676,15 @@ impl Builder {
             )));
         }
         let bits = (if can_fail_row { BUILD_CAN_FAIL_ROW } else { 0 })
-            | (if is_impure { BUILD_IMPURE } else { 0 });
+            | (if is_impure { BUILD_IMPURE } else { 0 })
+            | encode_scope(true_scope);
         self.builder_flags.push(bits)?;
+        if min_open_ref != u16::MAX || !self.min_open_ref.is_empty() {
+            if self.min_open_ref.is_empty() {
+                self.min_open_ref.resize(index, u16::MAX)?;
+            }
+            self.min_open_ref.push(min_open_ref)?;
+        }
         self.instrs.push(instr)?;
         Ok(index as u16)
     }

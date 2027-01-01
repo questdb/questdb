@@ -1668,3 +1668,158 @@ fn dict_varchar_output_copies_out_of_state_arena() {
         );
     }
 }
+
+#[test]
+fn closed_let_preserves_scope_for_prepared_setup_and_held_evaluation() {
+    use crate::kernel::expr::registry::Scope;
+    let tas = TestAllocatorState::new();
+
+    // 1. `CASE :b0::INT WHEN -1 THEN '84.35.254.222' END != c0` (IPv4 comparison):
+    //    The closed `Op::Let` depends only on a bind variable, so its scope is `Scope::Execution`
+    //    and `EQ_IPV4`'s prepared address conversion succeeds across bind re-executions.
+    {
+        let mut w = Writer::default();
+        let b0 = w.bind(0, SqlType::INT);
+        let r = w.instr("REF", 0, SqlType::INT, &[b0], &[]);
+        let when_k = w.int(-1);
+        let sw = w.call("SWITCH_KEY", SqlType::INT, &[r, when_k]);
+        let ip_str = w.constant(SqlType::STRING, &utf16("84.35.254.222"));
+        let body = w.instr("CHOOSE", 0, SqlType::STRING, &[sw, ip_str], &[0]);
+        let let_ip = w.instr("LET", 0, SqlType::STRING, &[b0, body], &[]);
+        let c0 = w.column(0, SqlType::IPV4);
+        let root = w.instr(
+            "EQ_IPV4",
+            flags::NEGATED,
+            SqlType::BOOLEAN,
+            &[let_ip, c0],
+            &[SqlType::IPV4.code() as i64, SqlType::IPV4.code() as i64],
+        );
+        w.root(root);
+
+        let ip_target = i32::from_be_bytes([84, 35, 254, 222]);
+        let ip_other = i32::from_be_bytes([10, 0, 0, 1]);
+        let cols = [fixed(SqlType::IPV4, &[ip_target, ip_other, 0])];
+
+        let mut s = slotted(&w, &tas);
+        // Bind = -1 -> target IP is 84.35.254.222; rows != target are ip_other and NULL (0).
+        s.bind_value(0, Some(&(-1i32).to_le_bytes()));
+        s.open().unwrap();
+        let mut out = vec![0u32; 3];
+        // SAFETY: `cols` outlives filter.
+        let n = unsafe { s.filter(&cols, 3, 0, 0, None, &mut out) }.unwrap();
+        assert_eq!(&out[..n], &[1u32, 2]);
+
+        // Re-execute with bind = 0 -> CASE evaluates to NULL IPv4 (0); rows != NULL are non-nulls.
+        s.bind_value(0, Some(&0i32.to_le_bytes()));
+        s.open().unwrap();
+        // SAFETY: `cols` outlives filter.
+        let n = unsafe { s.filter(&cols, 3, 0, 0, None, &mut out) }.unwrap();
+        assert_eq!(&out[..n], &[0u32, 1]);
+    }
+
+    // 2. Held `Op::Let` with computed non-failing bound value (`ADD_INT(:b0, 1)`) inside a
+    //    `Scope::Row` expression: `mark_held` must hold both value and body so `hold()` computes
+    //    value before body.
+    {
+        let mut w = Writer::default();
+        let b0 = w.bind(0, SqlType::INT);
+        let one = w.int(1);
+        let val = w.call("ADD_INT", SqlType::INT, &[b0, one]);
+        let r = w.instr("REF", 0, SqlType::INT, &[val], &[]);
+        let when_k = w.int(10);
+        let sw = w.call("SWITCH_KEY", SqlType::INT, &[r, when_k]);
+        let hit = w.int(100);
+        let miss = w.int(200);
+        let body = w.instr("CHOOSE", 0, SqlType::INT, &[sw, hit, miss], &[1]);
+        let let_e = w.instr("LET", 0, SqlType::INT, &[val, body], &[]);
+        let c0 = w.column(0, SqlType::INT);
+        let root = w.call("ADD_INT", SqlType::INT, &[let_e, c0]);
+        w.root(root);
+
+        let prog = parse(&w, &tas).unwrap();
+        let let_instr = prog
+            .instrs()
+            .iter()
+            .find(|i| matches!(i.op, Op::Let))
+            .unwrap();
+        assert_eq!(let_instr.scope, Scope::Execution);
+        assert!(let_instr.is_held);
+
+        let cols = [fixed(SqlType::INT, &[1i32, 2, 3])];
+        let mut s = slotted(&w, &tas);
+        s.bind_value(0, Some(&9i32.to_le_bytes()));
+        s.open().unwrap();
+        assert_eq!(evaluate::<i32>(&mut s, &cols, 3), vec![vec![101, 102, 103]]);
+
+        s.bind_value(0, Some(&4i32.to_le_bytes()));
+        s.open().unwrap();
+        assert_eq!(evaluate::<i32>(&mut s, &cols, 3), vec![vec![201, 202, 203]]);
+    }
+
+    // 3. Nested `LET`s (inner `LET` referencing outer `REF` + inner `LET` aliasing outer `REF`)
+    //    both hold cleanly and keep `Scope::Row` on the inner `LET` until the outer `LET` closes.
+    {
+        let mut w = Writer::default();
+        let b0 = w.bind(0, SqlType::INT);
+        let one = w.int(1);
+        let v1 = w.call("ADD_INT", SqlType::INT, &[b0, one]);
+        let r1_for_v2 = w.instr("REF", 0, SqlType::INT, &[v1], &[]);
+        let r2 = w.instr("REF", 0, SqlType::INT, &[r1_for_v2], &[]);
+        let k2 = w.int(5);
+        let sw2 = w.call("SWITCH_KEY", SqlType::INT, &[r2, k2]);
+        let a2 = w.int(50);
+        let e2 = w.int(60);
+        let body2 = w.instr("CHOOSE", 0, SqlType::INT, &[sw2, a2, e2], &[1]);
+        let inner_let = w.instr("LET", 0, SqlType::INT, &[r1_for_v2, body2], &[]);
+        let outer_let = w.instr("LET", 0, SqlType::INT, &[v1, inner_let], &[]);
+        let c0 = w.column(0, SqlType::INT);
+        let root = w.call("ADD_INT", SqlType::INT, &[outer_let, c0]);
+        w.root(root);
+
+        let prog = parse(&w, &tas).unwrap();
+        let lets: Vec<_> = prog
+            .instrs()
+            .iter()
+            .filter(|i| matches!(i.op, Op::Let))
+            .collect();
+        assert_eq!(lets.len(), 2);
+        assert_eq!(lets[0].scope, Scope::Row);
+        assert_eq!(lets[1].scope, Scope::Execution);
+        assert!(lets[1].is_held);
+
+        let cols = [fixed(SqlType::INT, &[1i32, 2])];
+        let mut s = slotted(&w, &tas);
+        s.bind_value(0, Some(&4i32.to_le_bytes()));
+        s.open().unwrap();
+        assert_eq!(evaluate::<i32>(&mut s, &cols, 2), vec![vec![51, 52]]);
+
+        s.bind_value(0, Some(&1i32.to_le_bytes()));
+        s.open().unwrap();
+        assert_eq!(evaluate::<i32>(&mut s, &cols, 2), vec![vec![61, 62]]);
+    }
+
+    // 4. Open `Op::Ref` inside a `LET` body still has `Scope::Row` so a conversion inside the
+    //    body cannot prepare from it.
+    {
+        let mut w = Writer::default();
+        let ip_str = w.constant(SqlType::STRING, &utf16("84.35.254.222"));
+        let r = w.instr("REF", 0, SqlType::STRING, &[ip_str], &[]);
+        let c0 = w.column(0, SqlType::IPV4);
+        let body = w.instr(
+            "EQ_IPV4",
+            0,
+            SqlType::BOOLEAN,
+            &[r, c0],
+            &[SqlType::IPV4.code() as i64, SqlType::IPV4.code() as i64],
+        );
+        let root = w.instr("LET", 0, SqlType::BOOLEAN, &[ip_str, body], &[]);
+        w.root(root);
+
+        let err = parse(&w, &tas).err().unwrap();
+        assert!(
+            err.to_string()
+                .contains("a conversion prepares from a value that changes from row to row"),
+            "unexpected error: {err}"
+        );
+    }
+}

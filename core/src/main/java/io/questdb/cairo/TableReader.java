@@ -126,6 +126,7 @@ public class TableReader implements Closeable, SymbolTableSource {
     private ObjList<MemoryCMR> parquetMetadataPartitions;
     private ObjList<MemoryCMR> parquetPartitions;
     private int partitionCount;
+    private PartitionFrameSource explicitCheckFrameSource;
     private PartitionFrameSource partitionFrameSource;
     private PartitionFrameStateFactory partitionFrameStateFactory;
     // A reader without Delta partitions holds no list, and all its base ids are 0.
@@ -1227,8 +1228,14 @@ public class TableReader implements Closeable, SymbolTableSource {
             if (partitionFrameStates != null) {
                 for (int i = partitionFrameStatesLo; i < partitionCount; i++) {
                     final long state = partitionFrameStates.getQuick(i * PARTITION_STATES_SLOT_SIZE);
-                    if (state != 0 && !partitionFrameStateFactory.isExplicitIo(state)) {
-                        return false;
+                    if (state != 0) {
+                        if (explicitCheckFrameSource == null) {
+                            explicitCheckFrameSource = new PartitionFrameSource();
+                        }
+                        partitionFrameStateFactory.readSource(state, explicitCheckFrameSource);
+                        if (explicitCheckFrameSource.getKind() == PartitionFrameSource.REMOTE_PARQUET) {
+                            return false;
+                        }
                     }
                 }
             }

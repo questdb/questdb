@@ -55,8 +55,7 @@ public class BorrowedArray extends MutableArray implements Mutable {
     }
 
     public BorrowedArray of(int columnType, long auxAddr, long auxLim, long dataAddr, long dataLim, long rowNum) {
-        final int dims = ColumnType.decodeKnownArrayDimensionality(columnType);
-        if (dims < 1 || dims > ColumnType.ARRAY_NDIMS_LIMIT) {
+        if (!ColumnType.isArray(columnType)) {
             throw CairoException.nonCritical()
                     .put("invalid array column type [columnType=").put(columnType).put(']');
         }
@@ -85,6 +84,11 @@ public class BorrowedArray extends MutableArray implements Mutable {
         if (sizeBytes == 0) {
             ofNull();
             return this;
+        }
+        final int dims = ColumnType.decodeKnownArrayDimensionality(columnType);
+        if (dims < 1 || dims > ColumnType.ARRAY_NDIMS_LIMIT) {
+            throw CairoException.nonCritical()
+                    .put("invalid array column type [columnType=").put(columnType).put(']');
         }
 
         final short elemType = ColumnType.decodeArrayElementType(columnType);

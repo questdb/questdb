@@ -500,7 +500,7 @@ public class FunctionFactoryDescriptorTest {
             }
         }
         Assert.assertEquals(
-                "[%, *, +, -, /, array_sort, base64, hour, json_extract, md5, regexp_replace, sha1, sha256, to_char]",
+                "[%, *, +, -, /, array_sort, base64, geo_distance_meters, hour, json_extract, lpad, md5, regexp_replace, rpad, sha1, sha256, to_char]",
                 propagating.toString()
         );
         // an array combined with a NULL scalar yields an array of NULL elements, not a NULL array

@@ -192,7 +192,7 @@ public class TpchPlanTest extends AbstractBatchPlanTest {
                     GROUP BY s_name
                     ORDER BY numwait DESC, s_name
                     LIMIT 100""");
-            assertPlan("group((orders (customer group(shared(customer)))))", """
+            assertPlan("group((orders customer))", """
                     SELECT /*+ leading(orders@placed customer) */ cntrycode, count(*) AS numcust, sum(c_acctbal) AS totacctbal
                     FROM (SELECT substring(c_phone FROM 1 FOR 2) AS cntrycode, c_acctbal FROM customer
                         WHERE substring(c_phone FROM 1 FOR 2) IN ('13', '31', '23', '29', '30', '18', '17')

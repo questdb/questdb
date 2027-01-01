@@ -334,7 +334,10 @@ impl PageBufferPool {
         for buf in bufs.iter() {
             self.charged += buf.capacity();
         }
-        self.bufs.append(bufs);
+        // Push in reverse so LIFO `take()` returns buffers in original page order
+        // (matching earlier full pages to earlier full pages and the smaller tail page
+        // to the tail page without regrowing the tail buffer on reuse).
+        self.bufs.extend(bufs.drain(..).rev());
     }
 }
 

@@ -9913,6 +9913,80 @@ public class BatchEngineExprAndCastTest extends AbstractBatchEngineTest {
         assertBatch("SELECT * FROM " + seriesSql, expected.toString(), "generate_series", stride < 0);
     }
 
+    @Test
+    public void testCaseBindVariablePreparedIpv4ComparisonAndHeldLet() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (c1 IPv4, k INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t VALUES
+                        ('84.35.254.222', 1, '2024-01-01T00:00:00.000000Z'),
+                        ('10.0.0.1', 2, '2024-01-01T00:01:00.000000Z'),
+                        (NULL, 3, '2024-01-01T00:06:00.000000Z'),
+                        ('84.35.254.222', 4, '2024-01-01T00:11:00.000000Z'),
+                        ('192.168.1.1', 5, '2024-01-01T00:16:00.000000Z')
+                    """);
+
+            final String ipv4Sql = """
+                    SELECT DISTINCT ts AS ts_a
+                    FROM t
+                    WHERE CASE :b0::INT WHEN -1 THEN '84.35.254.222' END != c1
+                    SAMPLE BY 5m ALIGN TO CALENDAR
+                    HAVING count() < 10
+                    """;
+            final String heldLetSql = "SELECT k + CASE (:b0::INT + 1) WHEN 10 THEN 100 ELSE 200 END AS v FROM t ORDER BY ts";
+            final String nestedLetSql = """
+                    SELECT k, CASE :b0::INT
+                        WHEN -1 THEN CASE :b1::INT WHEN 2 THEN '84.35.254.222' END
+                    END != c1 AS neq
+                    FROM t
+                    ORDER BY ts
+                    """;
+
+            final QueryEngine previous = sqlExecutionContext.getQueryEngine();
+            try {
+                // Re-execute the same compiled factories across different bind values on both engines.
+                for (String sql : new String[]{ipv4Sql, heldLetSql, nestedLetSql}) {
+                    final StringSink legacyOut = new StringSink();
+                    final StringSink batchOut = new StringSink();
+                    for (QueryEngine mode : new QueryEngine[]{QueryEngine.LEGACY, QueryEngine.BATCH}) {
+                        sqlExecutionContext.setQueryEngine(mode);
+                        final StringSink sink = mode == QueryEngine.LEGACY ? legacyOut : batchOut;
+                        bindVariableService.clear();
+                        bindVariableService.setStr("b0", "-1");
+                        bindVariableService.setStr("b1", "2");
+                        try (RecordCursorFactory factory = select(sql)) {
+                            for (String[] binds : new String[][]{{"-1", "2"}, {"0", "2"}, {"9", "2"}, {null, "2"}, {"-1", "3"}}) {
+                                bindVariableService.setStr("b0", binds[0]);
+                                bindVariableService.setStr("b1", binds[1]);
+                                sink.put("--- b0=").put(binds[0]).put(" b1=").put(binds[1]).put(" ---\n");
+                                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                                    println(factory.getMetadata(), cursor, sink);
+                                }
+                            }
+                        }
+                    }
+                    TestUtils.assertEquals(sql, legacyOut, batchOut);
+                }
+
+                // Also verify exact expected rows for the IPv4 CASE-bind query on BATCH.
+                sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+                bindVariableService.clear();
+                bindVariableService.setStr("b0", "-1");
+                final StringSink actual = new StringSink();
+                printSql(ipv4Sql, actual);
+                TestUtils.assertEquals("""
+                        ts_a
+                        2024-01-01T00:00:00.000000Z
+                        2024-01-01T00:05:00.000000Z
+                        2024-01-01T00:15:00.000000Z
+                        """, actual);
+            } finally {
+                bindVariableService.clear();
+                sqlExecutionContext.setQueryEngine(previous);
+            }
+        });
+    }
+
     private String printBatch(String sql) throws Exception {
         final StringSink sink = new StringSink();
         withQueryEngine(QueryEngine.BATCH, () -> printSql(sql, sink));

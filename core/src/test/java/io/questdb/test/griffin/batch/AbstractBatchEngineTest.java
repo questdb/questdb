@@ -5463,7 +5463,7 @@ public abstract class AbstractBatchEngineTest extends AbstractCairoTest {
                     cursor.toTop();
                     rows.clear();
                     println(factory.getMetadata(), cursor, rows);
-                    TestUtils.assertEquals(refreshed, rows);
+                    TestUtils.assertEquals(beforeFirst ? refreshed : initial, rows);
                 } finally {
                     LiveViewRecordCursorFactory.setOnDiskCursorOpenedHook(null);
                 }

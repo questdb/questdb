@@ -57,6 +57,7 @@ import io.questdb.griffin.plan.logical.PlanStage;
 import io.questdb.griffin.plan.logical.PlanTable;
 import io.questdb.griffin.plan.logical.ProjectPlan;
 import io.questdb.griffin.plan.logical.ScanPlan;
+import io.questdb.griffin.plan.logical.SetOperationPlan;
 import io.questdb.griffin.plan.logical.SortDirection;
 import io.questdb.griffin.plan.logical.SortPlan;
 import io.questdb.griffin.plan.logical.Subquery;
@@ -119,10 +120,18 @@ public final class PlanOrderOracle {
                      RecordCursorFactory ignored = legacyCompiler.compile(sql, context).getRecordCursorFactory()) {
                     final LogicalPlan legacyRoot = legacyCompiler.getPlanForTesting();
                     final PlanOrder legacyOrder = PlanOrder.of(legacyRoot);
+                    // When LEGACY itself leaves the entire output unordered with no LIMIT (for example,
+                    // a SetOperationPlan that BATCH lowered to a Stream Group By whose stream key was
+                    // cast away), no order cut is needed: PlanOrderOracle.compare checks multiset equality.
+                    if (legacyOrder.mode == PlanOrder.Mode.UNORDERED && legacyOrder.limit == null) {
+                        return null;
+                    }
                     // When BATCH adds a cut-local projection (such as CSE) whose column IDs do not exist in LEGACY,
+                    // or lowers a SetOperationPlan so BATCH's boundary path would descend into a set-op branch in LEGACY,
                     // cut at LEGACY's boundary instead so both engines materialize and replay the common child.
                     if (legacyOrder.mode == PlanOrder.Mode.CUT && legacyOrder.boundary != null
-                            && !SubtreeCompiler.containsAllColumnIds(legacyOrder.boundary.getOutput(), rootOrder.boundary.getOutput())) {
+                            && (!SubtreeCompiler.containsAllColumnIds(legacyOrder.boundary.getOutput(), rootOrder.boundary.getOutput())
+                            || crossesLoweredSetOperation(root, legacyRoot, rootOrder.boundary))) {
                         final Case query = new Case(sql, legacyRoot, List.of());
                         return query.hasChoice() ? query.capture(mode, null) : null;
                     }
@@ -1328,6 +1337,26 @@ public final class PlanOrderOracle {
         } finally {
             context.setQueryEngine(previous);
         }
+    }
+
+    private static boolean crossesLoweredSetOperation(LogicalPlan batchRoot, LogicalPlan legacyRoot, LogicalPlan batchBoundary) {
+        final List<Integer> path = new ArrayList<>();
+        if (!findPath(batchRoot, batchBoundary, path)) {
+            return false;
+        }
+        LogicalPlan batchNode = batchRoot;
+        LogicalPlan legacyNode = legacyRoot;
+        for (int next : path) {
+            if (legacyNode instanceof SetOperationPlan && !(batchNode instanceof SetOperationPlan)) {
+                return true;
+            }
+            if (next < 0 || next >= legacyNode.inputCount()) {
+                return true;
+            }
+            batchNode = batchNode.inputAt(next);
+            legacyNode = legacyNode.inputAt(next);
+        }
+        return false;
     }
 
     private static boolean findPath(LogicalPlan root, LogicalPlan node, List<Integer> path) {

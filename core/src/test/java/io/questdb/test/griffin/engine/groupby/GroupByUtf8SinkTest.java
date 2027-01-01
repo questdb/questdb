@@ -24,6 +24,7 @@
 
 package io.questdb.test.griffin.engine.groupby;
 
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.engine.groupby.FastGroupByAllocator;
 import io.questdb.griffin.engine.groupby.GroupByAllocator;
 import io.questdb.griffin.engine.groupby.GroupByUtf8Sink;
@@ -213,6 +214,62 @@ public class GroupByUtf8SinkTest extends AbstractCairoTest {
                     Assert.assertEquals(expectedSink.isAscii(), sink.isAscii());
                     sink.clear();
                 }
+            }
+        });
+    }
+
+    @Test
+    public void testToStringAndInSymbolSubqueryParity() throws Exception {
+        assertMemoryLeak(() -> {
+            try (GroupByAllocator allocator = new FastGroupByAllocator(64, Numbers.SIZE_1MB)) {
+                GroupByUtf8Sink sink = new GroupByUtf8Sink();
+                sink.setAllocator(allocator);
+                Assert.assertEquals("", sink.toString());
+                Assert.assertEquals("", sink.asAsciiCharSequence().toString());
+                for (String value : new String[]{"", "alpha", "żółw", "😀🚀", "a,b,c"}) {
+                    sink.clear();
+                    sink.put(new Utf8String(value));
+                    Assert.assertEquals(value, sink.toString());
+                    Assert.assertEquals(value, sink.asAsciiCharSequence().toString());
+                }
+            }
+
+            execute("CREATE TABLE t (x INT, s SYMBOL)");
+            execute("INSERT INTO t VALUES (1, 'alpha'), (2, 'zeta'), (3, 'żółw'), (4, 'alpha,zeta'), (5, ''), (6, NULL)");
+            execute("CREATE TABLE w (v VARCHAR)");
+            execute("INSERT INTO w VALUES ('alpha'), ('zeta'), (NULL)");
+
+            final String[] queries = {
+                    "SELECT x FROM (SELECT x, s FROM t UNION ALL SELECT x, s FROM t) WHERE s IN (SELECT max(v) FROM w) ORDER BY x",
+                    "SELECT x FROM (SELECT x, s FROM t UNION ALL SELECT x, s FROM t) WHERE s IN (SELECT min(v) FROM w) ORDER BY x",
+                    "SELECT x FROM (SELECT x, s FROM t UNION ALL SELECT x, s FROM t) WHERE s IN (SELECT string_agg(v, ',') FROM w) ORDER BY x",
+            };
+            final String[] expected = {
+                    "x\n2\n2\n",
+                    "x\n1\n1\n",
+                    "x\n4\n4\n",
+            };
+
+            final QueryEngine previous = sqlExecutionContext.getQueryEngine();
+            try {
+                for (int i = 0; i < queries.length; i++) {
+                    for (QueryEngine mode : new QueryEngine[]{QueryEngine.LEGACY, QueryEngine.BATCH}) {
+                        sqlExecutionContext.setQueryEngine(mode);
+                        assertQuery(queries[i]).returns(expected[i]);
+                    }
+                }
+                // Multi-byte UTF-8 and empty string values through max(v) / min(v) / string_agg(v, ',').
+                execute("TRUNCATE TABLE w");
+                execute("INSERT INTO w VALUES (''), ('żółw')");
+                for (QueryEngine mode : new QueryEngine[]{QueryEngine.LEGACY, QueryEngine.BATCH}) {
+                    sqlExecutionContext.setQueryEngine(mode);
+                    assertQuery("SELECT x FROM (SELECT x, s FROM t UNION ALL SELECT x, s FROM t) WHERE s IN (SELECT max(v) FROM w) ORDER BY x")
+                            .returns("x\n3\n3\n");
+                    assertQuery("SELECT x FROM (SELECT x, s FROM t UNION ALL SELECT x, s FROM t) WHERE s IN (SELECT min(v) FROM w) ORDER BY x")
+                            .returns("x\n5\n5\n");
+                }
+            } finally {
+                sqlExecutionContext.setQueryEngine(previous);
             }
         });
     }
