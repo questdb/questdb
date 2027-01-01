@@ -53,6 +53,10 @@ public class QwpIngressOversizeAckTest extends AbstractQwpBootstrapTest {
     private static final int MAX_TABLE_NAME_LENGTH = 127;
     // Payload bytes of an OK ack before its tables: status (1), sequence (8) and table count (2).
     private static final int OK_ACK_FIXED_SIZE = 11;
+    // Only flushes cut frames: the default 100 ms auto-flush interval would split a frame whose
+    // rows take longer to write, as they do when each new table costs a schema lookup.
+    private static final String SENDER_CONFIG = "auto_flush_rows=2147483647;auto_flush_bytes=0;"
+            + "auto_flush_interval=2147483646;close_flush_timeout_millis=30000;";
     // Small, so that a few tables outgrow it: the server creates each table on its first row.
     private static final int SEND_BUFFER_SIZE = 1024;
     // Bytes a table takes in an ack besides its name: name length (2) and seqTxn (8).
@@ -80,7 +84,7 @@ public class QwpIngressOversizeAckTest extends AbstractQwpBootstrapTest {
                 final ObjList<String> tables = tablesForOkAckFrame(3 * SEND_BUFFER_SIZE, 100);
                 final CursorWebSocketSendLoop loop;
                 try (QwpWebSocketSender sender = (QwpWebSocketSender) Sender.fromConfig("ws::addr=localhost:"
-                        + serverMain.getHttpServerPort() + ";request_durable_ack=local;close_flush_timeout_millis=30000;")) {
+                        + serverMain.getHttpServerPort() + ";request_durable_ack=local;" + SENDER_CONFIG)) {
                     final long fsn = publishOneFrame(sender, tables);
                     assertAcked(sender, fsn);
                     loop = sender.cursorSendLoopForTest();
@@ -164,7 +168,7 @@ public class QwpIngressOversizeAckTest extends AbstractQwpBootstrapTest {
 
     private static QwpWebSocketSender connect(TestServerMain serverMain) {
         return (QwpWebSocketSender) Sender.fromConfig("ws::addr=localhost:" + serverMain.getHttpServerPort()
-                + ";close_flush_timeout_millis=30000;");
+                + ";" + SENDER_CONFIG);
     }
 
     // Publishes one row to each table in a single frame and returns the frame's FSN.

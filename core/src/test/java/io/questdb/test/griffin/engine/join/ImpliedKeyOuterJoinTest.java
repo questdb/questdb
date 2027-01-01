@@ -1227,6 +1227,40 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testImpliedKeyBesideEqualitiesThatCannotKey() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE a (k INT, x INT, y INT, z INT)");
+            execute("CREATE TABLE b (k INT, u STRING, w DOUBLE, d DECIMAL(10, 2), i INT)");
+            execute("CREATE TABLE c (k INT)");
+            execute("INSERT INTO a VALUES (1, 1, 1, 1), (2, 2, 2, 2), (3, 3, 3, 9), (4, 4, 9, 4), (5, 9, 5, 5), (NULL, 6, 6, 6)");
+            execute("INSERT INTO b VALUES (1, '1', 1, 1, 1), (2, '2', 2, 2, 2), (3, '3', 3, 3, 3), (4, '4', 4, 4, 4), (5, '5', 5, 5, 5), (NULL, '6', 6, 6, 6)");
+            execute("INSERT INTO c VALUES (1), (2), (3), (4), (5), (NULL)");
+            // No equality of the ON clause compares two columns of one key type, so the key that the join with c implies
+            // keys the LEFT JOIN, and every stated equality filters it. Rows 3, 4 and 5 of a each fail one of them.
+            final String sql = "SELECT a.k, b.i, c.k ck FROM a LEFT JOIN b ON a.x = b.u AND a.y = b.w AND a.z = b.d%s"
+                    + " JOIN c ON c.k = a.k AND c.k = b.k ORDER BY 1";
+            assertQuery(String.format(sql, ""))
+                    .noLeakCheck()
+                    .withPlanContaining("condition: b.k=a.k", "impliedKey: true", "filter: (a.z::DECIMAL(10,0)=b.d and a.y=b.w and a.x=b.u)")
+                    .returns("""
+                            k\ti\tck
+                            null\t6\tnull
+                            1\t1\t1
+                            2\t2\t2
+                            """);
+            // The residual is NULL for the NULL key, so its row takes the NULL row of b, whose key equals that of c.
+            assertQuery(String.format(sql, " AND b.i + a.k > 2"))
+                    .noLeakCheck()
+                    .withPlanContaining("condition: b.k=a.k", "impliedKey: true", "filter: (a.z::DECIMAL(10,0)=b.d and a.y=b.w and a.x=b.u and 2<b.i+a.k)")
+                    .returns("""
+                            k\ti\tck
+                            null\tnull\tnull
+                            2\t2\t2
+                            """);
+        });
+    }
+
+    @Test
     public void testImpliedKeyNullExtensionParquetCacheEvictionAndVolatileSlave() throws Exception {
         // Exercises shouldEmitNullExtendedMaster() over:
         // 1. A >256-frame Parquet slave (exceeding ParquetDecodeHint.SCATTERED's 256-buffer cap on

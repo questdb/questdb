@@ -602,7 +602,8 @@ public class QwpIngressOracleFuzzTest extends AbstractCairoTest {
     public void testOraclePoisonRowsFailFastAsTerminal() throws Exception {
         // Pin down the per-frame error contract under NACK policy v2 (there
         // is no drop policy -- a deterministically rejected frame can never
-        // be silently skipped):
+        // be silently skipped), using schema_mode=off so the decimal overflow
+        // reaches the server rather than failing client-side:
         //   1. Frame-drop atomicity: a NACKed frame is atomically not
         //      applied -- no row from the poisoned chunk lands, including
         //      the well-formed rows sitting next to the bad one.
@@ -717,6 +718,7 @@ public class QwpIngressOracleFuzzTest extends AbstractCairoTest {
                             // terminal SCHEMA_MISMATCH latched on the first NACK,
                             // so the frame is never reconnect-replayed.
                             String connect = "ws::addr=localhost:" + port + ";sf_dir=" + mySfDir
+                                    + ";schema_mode=off"
                                     + ";initial_connect_retry=true"
                                     + ";reconnect_max_duration_millis=120000"
                                     + ";close_flush_timeout_millis=120000"
@@ -858,6 +860,7 @@ public class QwpIngressOracleFuzzTest extends AbstractCairoTest {
                     }
                 };
                 String replayConnect = "ws::addr=localhost:" + port + ";sf_dir=" + sfDirs[0]
+                        + ";schema_mode=off"
                         + ";initial_connect_retry=true"
                         + ";reconnect_max_duration_millis=120000"
                         + ";close_flush_timeout_millis=120000"
@@ -1429,7 +1432,7 @@ public class QwpIngressOracleFuzzTest extends AbstractCairoTest {
         //                                            plus full 64-bit lh, ll
         // The server rejects out-of-range values per binary frame with a
         // terminal SCHEMA_MISMATCH NACK; testOraclePoisonRowsFailFastAsTerminal
-        // pins the client-side fail-fast contract.
+        // pins the client-side fail-fast contract under schema_mode=off.
         if (!shouldFuzz(rnd, COLUMN_SKIP_FACTOR)) {
             setSignedDecimal64(row, "dec64", id * 10_000_007L + 13L, 3, rnd.nextBoolean());
         }

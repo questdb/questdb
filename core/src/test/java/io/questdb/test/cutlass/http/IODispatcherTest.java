@@ -151,6 +151,7 @@ import io.questdb.test.tools.TestMicroClock;
 import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
+import org.junit.After;
 import org.junit.AfterClass;
 import org.junit.Assert;
 import org.junit.Assume;
@@ -247,10 +248,22 @@ public class IODispatcherTest extends AbstractTest {
 
     @Before
     public void setUp() {
+        // The tests wait for a line that CairoEngine logs, which the async log drops while its ring is full.
+        LogFactory.enableGuaranteedLogging(CairoEngine.class);
         super.setUp();
         SharedRandom.RANDOM.set(new Rnd());
         testHttpClient.setKeepConnection(false);
         Metrics.ENABLED.clear();
+    }
+
+    @Override
+    @After
+    public void tearDown() throws Exception {
+        try {
+            super.tearDown();
+        } finally {
+            LogFactory.disableGuaranteedLogging(CairoEngine.class);
+        }
     }
 
     @Test
@@ -3225,6 +3238,27 @@ public class IODispatcherTest extends AbstractTest {
                 \r
                 58\r
                 {"query":"�������","error":"Bad UTF8 encoding in query text","position":0}\r
+                00\r
+                \r
+                """);
+    }
+
+    @Test
+    public void testJsonQueryBadUtf8InResourceGroup() throws Exception {
+        testJsonQuery(20, """
+                GET /query?query=select+1&resource_group=%C3%28 HTTP/1.1\r
+                Host: localhost:9001\r
+                \r
+                """, """
+                HTTP/1.1 400 Bad request\r
+                Server: questDB/1.0\r
+                Date: Thu, 1 Jan 1970 00:00:00 GMT\r
+                Transfer-Encoding: chunked\r
+                Content-Type: application/json; charset=utf-8\r
+                Keep-Alive: timeout=5, max=10000\r
+                \r
+                40\r
+                {"query":"select 1","error":"resource_group is not valid UTF-8"}\r
                 00\r
                 \r
                 """);
@@ -8147,6 +8181,49 @@ public class IODispatcherTest extends AbstractTest {
                 "UPDATE upd SET w = vw.v FROM vw WHERE upd.k = vw.k",
                 "[[1,110],[2,120],[3,130]]"
         );
+    }
+
+    @Test
+    public void testUpdateIgnoresQueryTimeout() throws Exception {
+        // An UPDATE answers cancellation but not the query timeout of the request: the WAL apply job reads the rows
+        // of a WAL table, and the request thread reads those of a non-WAL table under the cancel-only breaker. For a
+        // WAL table, "updated" reports the sequencer txn of the UPDATE, 2 after the INSERT, rather than a row count.
+        new HttpQueryTestBuilder().withTempFolder(root).withWorkerCount(1).withHttpServerConfigBuilder(new HttpServerConfigurationBuilder()).withTelemetry(false).withQueryTimeout(SqlExecutionCircuitBreaker.TIMEOUT_FAIL_ON_FIRST_CHECK).run((engine, _) -> {
+            try (SqlExecutionContext executionContext = TestUtils.createSqlExecutionCtx(engine)) {
+                for (String walMode : new String[]{"WAL", "BYPASS WAL"}) {
+                    engine.execute("CREATE TABLE tab (b BOOLEAN, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY " + walMode, executionContext);
+                    engine.execute(
+                            """
+                                    INSERT INTO tab VALUES
+                                    (true, '2024-01-01T00:00:00'),
+                                    (false, '2024-01-02T00:00:00'),
+                                    (true, '2024-01-03T00:00:00')
+                                    """,
+                            executionContext
+                    );
+                    drainWalQueue(engine);
+                    testHttpClient.assertGet(
+                            "/exec",
+                            "WAL".equals(walMode) ? "{\"dml\":\"OK\",\"updated\":2}" : "{\"dml\":\"OK\",\"updated\":3}",
+                            "UPDATE tab SET b = NOT b WHERE ts > '2023-12-31'"
+                    );
+                    drainWalQueue(engine);
+                    assertQuery("SELECT b, ts FROM tab")
+                            .withEngine(engine)
+                            .withContext(executionContext)
+                            .noLeakCheck()
+                            .timestamp("ts")
+                            .expectSize()
+                            .returns("""
+                                    b\tts
+                                    false\t2024-01-01T00:00:00.000000Z
+                                    true\t2024-01-02T00:00:00.000000Z
+                                    false\t2024-01-03T00:00:00.000000Z
+                                    """);
+                    engine.execute("DROP TABLE tab", executionContext);
+                }
+            }
+        });
     }
 
     @Test

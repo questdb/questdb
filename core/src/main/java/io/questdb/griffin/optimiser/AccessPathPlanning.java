@@ -112,6 +112,8 @@ final class AccessPathPlanning implements Mutable {
     // The time a row merge of index keys spends to sift a row through one level of its heap, in postings that a frame
     // merge drains into its bit set in the same time, as SymbolIndexTopKBenchmark measures it.
     private static final double HEAP_LEVEL_POSTING_COST = 1.5;
+    // The rows of a table a scan filters in the time an index looks one symbol up in one interval.
+    private static final int LOOKUP_ROW_COST = 20;
     private static final int MODEL_NONE = -1;
     private final ConjunctTest advisoryLatestByConjuncts = this::isAdvisoryLatestByConjunct;
     private final ExpressionVisitor advisoryNodeChecker = this::checkAdvisoryNode;
@@ -160,6 +162,7 @@ final class AccessPathPlanning implements Mutable {
     private int falseComparisonPosition = -1;
     private boolean hasPendingOuterLatestByLowerBound;
     private ScanPlan horizonSlaveScan;
+    private boolean isJoinInput;
     private @Nullable BoundExpression pendingOuterLatestByPredicate;
     private @Nullable ScanPlan pendingOuterLatestByScan;
     private WindowJoinStep pendingStep;
@@ -199,6 +202,7 @@ final class AccessPathPlanning implements Mutable {
         hasAdvisoryLowerBound = false;
         hasPendingOuterLatestByLowerBound = false;
         horizonSlaveScan = null;
+        isJoinInput = false;
         pendingOuterLatestByPredicate = null;
         pendingOuterLatestByScan = null;
         pendingStep = null;
@@ -411,9 +415,7 @@ final class AccessPathPlanning implements Mutable {
         }
         final LongList captured = capturedIntervals.getQuick(captureLevel);
         captured.clear();
-        if (intervals.isStatic()) {
-            captured.add(intervals.getStaticIntervals());
-        }
+        intervals.copyStaticBounds(captured);
         capturedTypes.setQuick(captureLevel, intervals.getTimestampType());
     }
 
@@ -669,6 +671,15 @@ final class AccessPathPlanning implements Mutable {
                     && isIndexedSymbolColumn(call.argumentAt(0), output);
         }
         return false;
+    }
+
+    /**
+     * Whether an index of the column, which looks every symbol up in each interval, costs more than a scan of the whole
+     * table when each interval is a single timestamp, whose rows alone the scan reads.
+     */
+    private boolean isKeyLookupCostly(TableAccessInfo table, int tableColumnIndex) {
+        return intervals.isStaticPoints()
+                && (long) intervals.getStaticIntervals().size() / 2 * table.getSymbolCount(tableColumnIndex) * LOOKUP_ROW_COST > table.getRowCount();
     }
 
     private boolean isNegatedIndexedSymbolPattern(BoundExpression expression, OutputSchema output) {
@@ -932,7 +943,8 @@ final class AccessPathPlanning implements Mutable {
 
     /**
      * Mirrors the generator's posting-index DISTINCT: a single SYMBOL key without aggregates over a scan of a posting
-     * index, whose predicate, if any, the intervals implement whole and leave non-empty.
+     * index, whose predicate, if any, the intervals implement whole and leave non-empty, unless it is cheaper to read
+     * the rows, see {@link #isKeyLookupCostly}.
      */
     private boolean planPosting(AggregatePlan aggregate) throws SqlException {
         if (aggregate.getAggregates().size() != 0 || aggregate.getGroupingExpressions().size() != 1 || aggregate.hasGroupingSets()
@@ -956,7 +968,8 @@ final class AccessPathPlanning implements Mutable {
             if (timestampIndex < 0) {
                 return false;
             }
-            intervals.analyse(predicate, scan.getNativeTimestampColumnId(), output.getColumnType(timestampIndex), depth, context.getRewriter());
+            intervals.analyse(predicate, scan.getNativeTimestampColumnId(), output.getColumnType(timestampIndex),
+                    context.getTableAccessInfo(scan).hasParquetPartitions(), depth, context.getRewriter());
             if (intervals.getResidual() != null) {
                 return false;
             }
@@ -965,11 +978,13 @@ final class AccessPathPlanning implements Mutable {
         final int index = table.getColumnIndex(output.getColumnName(output.getColumnIndexById(key.getColumnId())));
         assert index > -1 : "bound column is missing from its table version";
         if (!IndexType.isPosting(table.getIndexType(index))
-                || predicate != null && (!intervals.hasIntervalFilters() || intervals.isStatic() && intervals.getStaticIntervals().size() == 0)) {
+                || predicate != null && (!intervals.hasIntervalFilters() || intervals.isStatic() && intervals.getStaticIntervals().size() == 0
+                || isKeyLookupCostly(table, index))) {
             return false;
         }
         scan.clearAccessPath();
         scan.setDepth(depth);
+        scan.setHasParquetPartitions(table.hasParquetPartitions());
         scan.setIntervalScan(predicate != null ? intervals.getIntervalScan() : ScanPlan.IntervalScan.NONE, intervals.getStaticIntervals());
         scan.setAccessPath(ScanPlan.AccessPath.POSTING_DISTINCT, null);
         scan.setIndex(key.getColumnId(), ScanPlan.IndexRead.INDEX);
@@ -1021,6 +1036,7 @@ final class AccessPathPlanning implements Mutable {
                 final int savedDepth = depth;
                 final ScanPlan savedCaptureScan = captureScan;
                 final boolean hasSavedOuterLatestByLowerBound = hasPendingOuterLatestByLowerBound;
+                final boolean wasJoinInput = isJoinInput;
                 final BoundExpression savedOuterLatestBy = pendingOuterLatestByPredicate;
                 final ScanPlan savedOuterLatestByScan = pendingOuterLatestByScan;
                 final WindowJoinStep savedStep = pendingStep;
@@ -1028,6 +1044,7 @@ final class AccessPathPlanning implements Mutable {
                 depth = savedDepth + 1;
                 captureScan = null;
                 hasPendingOuterLatestByLowerBound = false;
+                isJoinInput = false;
                 pendingOuterLatestByPredicate = null;
                 pendingOuterLatestByScan = null;
                 pendingStep = null;
@@ -1038,6 +1055,7 @@ final class AccessPathPlanning implements Mutable {
                     depth = savedDepth;
                     captureScan = savedCaptureScan;
                     hasPendingOuterLatestByLowerBound = hasSavedOuterLatestByLowerBound;
+                    isJoinInput = wasJoinInput;
                     pendingOuterLatestByPredicate = savedOuterLatestBy;
                     pendingOuterLatestByScan = savedOuterLatestByScan;
                     pendingStep = savedStep;
@@ -1078,7 +1096,8 @@ final class AccessPathPlanning implements Mutable {
             }
             final int timestampIndex = output.getColumnIndexById(scan.getNativeTimestampColumnId());
             if (timestampIndex >= 0) {
-                intervals.analyse(predicate, scan.getNativeTimestampColumnId(), output.getColumnType(timestampIndex), depth, context.getRewriter());
+                intervals.analyse(predicate, scan.getNativeTimestampColumnId(), output.getColumnType(timestampIndex),
+                        !isSequencedUpdate && context.getTableAccessInfo(scan).hasParquetPartitions(), depth, context.getRewriter());
                 residual = intervals.getResidual();
             } else {
                 intervals.of(timestampType);
@@ -1128,7 +1147,7 @@ final class AccessPathPlanning implements Mutable {
                     intervals.intersectEmpty();
                 } else {
                     assert foldedOuter != null;
-                    outerIntervals.analyse(foldedOuter, nativeTsId, timestampType, depth, context.getRewriter());
+                    outerIntervals.analyse(foldedOuter, nativeTsId, timestampType, false, depth, context.getRewriter());
                     if (outerIntervals.hasIntervalFilters()) {
                         if (outerIntervals.isStatic()) {
                             if (outerIntervals.isIntrinsicFalse() || outerIntervals.getStaticIntervals().size() == 0) {
@@ -1159,6 +1178,7 @@ final class AccessPathPlanning implements Mutable {
         scan.setIntervalScan(hasExtractor ? intervals.getIntervalScan() : ScanPlan.IntervalScan.NONE, intervals.getStaticIntervals());
         table = context.getTableAccessInfo(scan);
         scan.setHasDelta(table.hasDelta());
+        scan.setHasParquetPartitions(table.hasParquetPartitions());
         tableColumnIndexes.clear();
         for (int i = 0, n = output.getColumnCount(); i < n; i++) {
             final int columnIndex = table.getColumnIndex(output.getColumnName(i));
@@ -1267,11 +1287,12 @@ final class AccessPathPlanning implements Mutable {
 
     private BoundExpression restoreExclusions(BoundExpression residual) throws SqlException {
         final ObjList<BoundExpression> excluded = keys.getExcludedConjuncts();
-        BoundExpression root = excluded.getQuick(0);
-        for (int i = 1, n = excluded.size(); i < n; i++) {
-            root = context.getRewriter().combineConjunction(excluded.getQuick(i), root, 0);
+        BoundExpression restored = residual;
+        // the extraction reads the conjuncts from the last to the first
+        for (int i = excluded.size() - 1; i > -1; i--) {
+            restored = context.getRewriter().combineConjunction(restored, excluded.getQuick(i), 0);
         }
-        return context.getRewriter().combineConjunction(residual, root, 0);
+        return restored;
     }
 
     private @Nullable BoundExpression retainAdvisoryLatestByConjuncts(
@@ -1291,7 +1312,8 @@ final class AccessPathPlanning implements Mutable {
 
     /**
      * The output index of the key a single-partition scan can read the requested order of from its bitmap index, or
-     * -1.
+     * -1. Without the index, a sort orders the rows, which is cheaper when {@link #isKeyLookupCostly} says so, except
+     * over a join, where the sort would order the rows of the join.
      */
     private int sortedSymbolIndexKey(ScanPlan scan, BoundExpression residual, boolean hasModel, boolean isTimestampRequired) {
         final SortKeys order = scan.getRequestedOrder();
@@ -1304,7 +1326,11 @@ final class AccessPathPlanning implements Mutable {
             return -1;
         }
         final int index = scan.getOutput().getColumnIndexById(order.getColumnIds().getQuick(0));
-        return index >= 0 && table.getIndexType(tableColumnIndexes.getQuick(index)) == IndexType.BITMAP ? index : -1;
+        if (index < 0) {
+            return -1;
+        }
+        final int tableIndex = tableColumnIndexes.getQuick(index);
+        return table.getIndexType(tableIndex) == IndexType.BITMAP && (isJoinInput || !isKeyLookupCostly(table, tableIndex)) ? index : -1;
     }
 
     /**
@@ -1451,6 +1477,8 @@ final class AccessPathPlanning implements Mutable {
     private void walkJoin(JoinPlan join, boolean isTimestampRequired) throws SqlException {
         final ObjList<JoinInput> ordered = join.getOrderedInputs();
         final ScanPlan savedCaptureScan = captureScan;
+        final boolean wasJoinInput = isJoinInput;
+        isJoinInput = true;
         try {
             walk(ordered.getQuick(0).getInput(), operatorPlanning.requiresInputTimestamp(join, 0, isTimestampRequired));
             operatorPlanning.addGeneratedInput(ordered.getQuick(0));
@@ -1464,6 +1492,7 @@ final class AccessPathPlanning implements Mutable {
             }
         } finally {
             captureScan = savedCaptureScan;
+            isJoinInput = wasJoinInput;
         }
     }
 
@@ -1534,6 +1563,7 @@ final class AccessPathPlanning implements Mutable {
         hasAdvisoryLowerBound = false;
         hasPendingOuterLatestByLowerBound = false;
         horizonSlaveScan = null;
+        isJoinInput = false;
         pendingOuterLatestByPredicate = null;
         pendingOuterLatestByScan = null;
         pendingStep = null;

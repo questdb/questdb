@@ -87,6 +87,7 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
     private final ObjList<PageFrameSequence<?>> pageFrameSequences = new ObjList<>();
     // see getRequestVariables(), empty for none
     private final StringSink requestVariables = new StringSink();
+    private final StringSink sessionResourceGroup = new StringSink();
     private final int sharedQueryWorkerCount;
     private final AtomicBooleanCircuitBreaker simpleCircuitBreaker;
     private final Telemetry<TelemetryTask> telemetry;
@@ -106,6 +107,7 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
     private CharSequence expiryMaterializingViewName;
     private TableToken expiryRawReadTable;
     private ExpiryReadPolicy expiryReadPolicy = ExpiryReadPolicy.FILTER;
+    private boolean hasSessionResourceGroup;
     // See hasViewSqlGeneratedColumnNames(): true, positional copy, until the parser reports.
     private boolean hasViewSqlGeneratedColumnNames = true;
     private int intervalFunctionType;
@@ -113,6 +115,7 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
     private long intervalPlanGenerationCounter;
     private boolean isMatViewCompile;
     private boolean isMetadataProbe;
+    private boolean isSessionScoped;
     private boolean isViewCompile;
     private boolean isViewMetadataSubquery;
     private boolean isViewSqlCompile;
@@ -470,6 +473,11 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
     }
 
     @Override
+    public @Nullable CharSequence getSessionResourceGroup() {
+        return hasSessionResourceGroup ? sessionResourceGroup : null;
+    }
+
+    @Override
     public int getSharedQueryWorkerCount() {
         return sharedQueryWorkerCount;
     }
@@ -589,6 +597,11 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
     @Override
     public boolean isParallelWindowJoinEnabled() {
         return parallelWindowJoinEnabled;
+    }
+
+    @Override
+    public boolean isSessionScoped() {
+        return isSessionScoped;
     }
 
     @Override
@@ -921,6 +934,19 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
     }
 
     @Override
+    public void setSessionResourceGroup(@Nullable CharSequence resourceGroup) {
+        hasSessionResourceGroup = resourceGroup != null;
+        sessionResourceGroup.clear();
+        if (resourceGroup != null) {
+            sessionResourceGroup.put(resourceGroup);
+        }
+    }
+
+    public void setSessionScoped(boolean isSessionScoped) {
+        this.isSessionScoped = isSessionScoped;
+    }
+
+    @Override
     public void setStreamGroupByEnabled(boolean isEnabled) {
         this.streamGroupByEnabled = isEnabled;
     }
@@ -1002,6 +1028,7 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
         this.securityContext = securityContext;
         this.bindVariableService = bindVariableService;
         this.random = rnd;
+        setSessionResourceGroup(null);
         resetState();
         return this;
     }
@@ -1043,6 +1070,7 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
         this.bindVariableService = bindVariableService;
         this.random = rnd;
         this.requestFd = requestFd;
+        setSessionResourceGroup(null);
         this.circuitBreaker = circuitBreaker == null ? SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER : circuitBreaker;
         this.pageFrameMaxRows = defaultPageFrameMaxRows;
         this.pageFrameMinRows = defaultPageFrameMinRows;

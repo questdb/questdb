@@ -57,6 +57,15 @@ public interface Socket extends QuietCloseable {
     boolean isMorePlaintextBuffered();
 
     /**
+     * Checks whether the remote peer has closed or broken this socket.
+     *
+     * @return true if the socket is closed or the peer closed the connection.
+     */
+    default boolean isPeerClosed() {
+        return isClosed();
+    }
+
+    /**
      * @return true if TLS session was already started.
      */
     boolean isTlsSessionStarted();
@@ -113,6 +122,11 @@ public interface Socket extends QuietCloseable {
      * @throws TlsSessionInitFailedException if the call fails.
      */
     void startTlsSession(@Nullable CharSequence peerName) throws TlsSessionInitFailedException;
+
+    default void startTlsSession(@Nullable CharSequence peerName, SocketReadinessWaiter waiter)
+            throws TlsSessionInitFailedException {
+        startTlsSession(peerName);
+    }
 
     /**
      * @return true if the socket support TLS encryption; false otherwise.

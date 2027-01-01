@@ -944,10 +944,7 @@ final class TemporalJoinBinder implements Mutable {
             final BoundExpression onKeyFilter = bindHorizonKeys(occurrence.getJoinCriteria(), null, horizonSlavePredicates, step,
                     masterOutput, masterAlias, slaveOutput, slaveAlias, executionContext);
             final BoundExpression keyFilter = JoinKeyRules.demoteUnkeyableHorizonKeys(ctx, step, onKeyFilter, masterOutput, slaveOutput, executionContext);
-            ExpressionNode slaveFilter = null;
-            for (int k = 0, m = horizonSlavePredicates.size(); k < m; k++) {
-                slaveFilter = ctx.combinePredicates(slaveFilter, horizonSlavePredicates.getQuick(k));
-            }
+            final ExpressionNode slaveFilter = ctx.combinePredicates(horizonSlavePredicates, 0);
             BoundExpression predicate = keyFilter;
             if (slaveFilter != null) {
                 predicate = keyFilter == null
@@ -1122,6 +1119,9 @@ final class TemporalJoinBinder implements Mutable {
         final ObjList<ExpressionNode> groupBy = groupingBlock.getGroupBy();
         if (source.getSampleBy() == null && hasBlockGrouping(model, source)) {
             throw SqlException.$(groupBy.size() > 0 ? groupBy.getQuick(0).position : groupingBlock.getGroupByPosition(), "GROUP BY cannot be used with WINDOW JOIN");
+        }
+        if (groupingBlock.getHavingClause() != null) {
+            throw SqlException.$(groupingBlock.getHavingPosition(), "HAVING cannot be used with WINDOW JOIN");
         }
         final WindowJoinPlan plan = bindWindowJoin(model, model.getColumns(), source, where, null, executionContext);
         final OutputSchema output = plan.getOutput();

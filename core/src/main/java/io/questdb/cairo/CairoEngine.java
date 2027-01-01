@@ -25,6 +25,7 @@
 package io.questdb.cairo;
 
 import io.questdb.ConfigReloader;
+import io.questdb.ConsoleActivity;
 import io.questdb.MessageBus;
 import io.questdb.MessageBusImpl;
 import io.questdb.Metrics;
@@ -262,7 +263,10 @@ public class CairoEngine implements Closeable, WriterSource {
     public static final String REASON_CHECKPOINT_IN_PROGRESS = "checkpointInProgress";
     public static final String REASON_TABLE_EXISTS = "table exists";
     private static final long LOCK_ALL_RETRY_MAX_SLEEP_MILLIS = 32;
-    private static final Log LOG = LogFactory.getLog(CairoEngine.class);
+    // Not final: LogFactory.enableGuaranteedLogging() swaps in a logger that never drops a line, so a
+    // test can assert a line the async log would drop when its ring is full.
+    @SuppressWarnings("FieldMayBeFinal")
+    private static Log LOG = LogFactory.getLog(CairoEngine.class);
     // Every engine between construction and close: a failed flush is told to the engines whose files facade ran it.
     private static final CopyOnWriteArrayList<CairoEngine> LIVE_ENGINES = new CopyOnWriteArrayList<>();
     // Hard cap on TableReferenceOutOfDateException recompile retries in execute(). A
@@ -307,9 +311,10 @@ public class CairoEngine implements Closeable, WriterSource {
     private final AtomicLong asyncCommandCorrelationId = new AtomicLong();
     private final BackupSeqPartLock backupSeqPartLock = new BackupSeqPartLock();
     private final DatabaseCheckpointAgent checkpointAgent;
+    private final ConsoleActivity consoleActivity;
     private final CopyExportContext copyExportContext;
     private final CopyImportContext copyImportContext;
-    private final ConcurrentHashMap<TableToken> createTableLock = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<TableToken> createTableLock = new ConcurrentHashMap<>(false);
     private final DataID dataID;
     private final DependentViewGraph dependentViewGraph;
     private final AtomicReference<DurabilityFailure> durabilityFailure = new AtomicReference<>();
@@ -471,6 +476,7 @@ public class CairoEngine implements Closeable, WriterSource {
             this.ffCache = new FunctionFactoryCache(configuration, getFunctionFactories());
             this.tableFlagResolver = newTableFlagResolver(configuration);
             this.configuration = configuration;
+            this.consoleActivity = new ConsoleActivity(configuration.getMicrosecondClock());
             LIVE_ENGINES.add(this);
             this.copyImportContext = new CopyImportContext(this, configuration);
             this.copyExportContext = new CopyExportContext(this);
@@ -945,7 +951,7 @@ public class CairoEngine implements Closeable, WriterSource {
                 Path liveViewDirPath = new Path();
                 BlockFileReader reader = new BlockFileReader(configuration);
                 WalEventReader walEventReader = new WalEventReader(configuration);
-                MemoryCMR txnMem = Vm.getCMRInstance(configuration.getBypassWalFdCache())
+                MemoryCMR txnMem = Vm.getCMRInstance(configuration)
         ) {
             path.of(configuration.getDbRoot());
             final int pathLen = path.size();
@@ -2376,23 +2382,36 @@ public class CairoEngine implements Closeable, WriterSource {
             CharSequence lockedReason = lockAllAfterViewCompiles(tableToken, "removeTable");
             if (lockedReason == null) {
                 try {
-                    path.of(configuration.getDbRoot()).concat(tableToken).$();
-                    if (!configuration.getFilesFacade().unlinkOrRemove(path, LOG)) {
-                        throw CairoException.critical(configuration.getFilesFacade().errno())
-                                .put("could not remove table [table=").put(tableToken).put(", thread=").put(Thread.currentThread().threadId()).put(']');
+                    verifyTableToken(tableToken);
+                    while (!lockTableCreate(tableToken)) {
+                        Os.pause();
                     }
-
-                    tableNameRegistry.dropTable(tableToken);
-                    // Remove the scoreboard after dropping the table from the registry
-                    // Otherwise someone (like Column Purge Job) can create pooled instances of the scoreboard
-                    // it from the registry without knowing that the table is being dropped.
-                    // Then it can push the scoreboard max txn value into incorrect state.
-                    scoreboardPool.remove(tableToken);
-                    notifyViewStoresAboutDrop(tableToken);
-                    invalidateLiveViewsForBaseTable(tableToken, "base table drop");
-                    recentWriteTracker.removeTable(tableToken);
-                } finally {
+                } catch (Throwable th) {
                     unlockTableUnsafe(tableToken, null, false);
+                    throw th;
+                }
+                try {
+                    try {
+                        path.of(configuration.getDbRoot()).concat(tableToken).$();
+                        if (!configuration.getFilesFacade().unlinkOrRemove(path, LOG)) {
+                            throw CairoException.critical(configuration.getFilesFacade().errno())
+                                    .put("could not remove table [table=").put(tableToken).put(", thread=").put(Thread.currentThread().threadId()).put(']');
+                        }
+
+                        tableNameRegistry.dropTable(tableToken);
+                        // Remove the scoreboard after dropping the table from the registry
+                        // Otherwise someone (like Column Purge Job) can create pooled instances of the scoreboard
+                        // it from the registry without knowing that the table is being dropped.
+                        // Then it can push the scoreboard max txn value into incorrect state.
+                        scoreboardPool.remove(tableToken);
+                        notifyViewStoresAboutDrop(tableToken);
+                        invalidateLiveViewsForBaseTable(tableToken, "base table drop");
+                        recentWriteTracker.removeTable(tableToken);
+                    } finally {
+                        unlockTableUnsafe(tableToken, null, false);
+                    }
+                } finally {
+                    unlockTableCreate(tableToken);
                 }
                 return;
             }
@@ -2503,6 +2522,10 @@ public class CairoEngine implements Closeable, WriterSource {
 
     public CairoConfiguration getConfiguration() {
         return configuration;
+    }
+
+    public ConsoleActivity getConsoleActivity() {
+        return consoleActivity;
     }
 
     public CopyExportContext getCopyExportContext() {
@@ -3239,7 +3262,7 @@ public class CairoEngine implements Closeable, WriterSource {
                 Path path = new Path();
                 BlockFileReader reader = new BlockFileReader(configuration);
                 WalEventReader walEventReader = new WalEventReader(configuration);
-                MemoryCMR txnMem = Vm.getCMRInstance(configuration.getBypassWalFdCache())
+                MemoryCMR txnMem = Vm.getCMRInstance(configuration)
         ) {
             path.of(configuration.getDbRoot());
             final int pathLen = path.size();
@@ -3975,7 +3998,7 @@ public class CairoEngine implements Closeable, WriterSource {
     public long readLiveViewAppliedMaxBaseSeqTxn(TableToken liveViewToken) {
         try (
                 Path path = new Path();
-                MemoryCMR txnLogMem = Vm.getCMRInstance(configuration.getBypassWalFdCache());
+                MemoryCMR txnLogMem = Vm.getCMRInstance(configuration);
                 WalEventReader walEventReader = new WalEventReader(configuration)
         ) {
             path.of(configuration.getDbRoot()).concat(liveViewToken);
@@ -4242,20 +4265,33 @@ public class CairoEngine implements Closeable, WriterSource {
                 String lockedReason = lockAllAfterViewCompiles(fromTableToken, "renameTable");
                 if (lockedReason == null) {
                     try {
-                        // No readers exist for the table, no checkpoint
-                        // it is ok to remove the scoreboard in case it's in memory implementation
-                        scoreboardPool.remove(fromTableToken);
-                        toTableToken = rename0(fromPath, fromTableToken, toPath, toTableName);
-                        TableUtils.overwriteTableNameFile(
-                                fromPath.of(configuration.getDbRoot()).concat(toTableToken),
-                                memory,
-                                configuration.getFilesFacade(),
-                                toTableToken.getTableName()
-                        );
-                    } finally {
-                        unlock(securityContext, fromTableToken, null, false);
+                        verifyTableToken(fromTableToken);
+                        while (!lockTableCreate(fromTableToken)) {
+                            Os.pause();
+                        }
+                    } catch (Throwable th) {
+                        unlockTableUnsafe(fromTableToken, null, false);
+                        throw th;
                     }
-                    tableNameRegistry.dropTable(fromTableToken);
+                    try {
+                        try {
+                            // No readers exist for the table, no checkpoint
+                            // it is ok to remove the scoreboard in case it's in memory implementation
+                            scoreboardPool.remove(fromTableToken);
+                            toTableToken = rename0(fromPath, fromTableToken, toPath, toTableName);
+                            TableUtils.overwriteTableNameFile(
+                                    fromPath.of(configuration.getDbRoot()).concat(toTableToken),
+                                    memory,
+                                    configuration.getFilesFacade(),
+                                    toTableToken.getTableName()
+                            );
+                            tableNameRegistry.dropTable(fromTableToken);
+                        } finally {
+                            unlockTableUnsafe(fromTableToken, null, false);
+                        }
+                    } finally {
+                        unlockTableCreate(fromTableToken);
+                    }
                 } else {
                     LOG.error()
                             .$("could not lock and rename [from=").$safe(fromTableName)
@@ -5793,7 +5829,9 @@ public class CairoEngine implements Closeable, WriterSource {
             // no sequencer. A short read gives -1.
             final FilesFacade ff = configuration.getFilesFacade();
             path.trimTo(pathLen).concat(viewToken).concat(WalUtils.SEQ_DIR).concat(WalUtils.TXNLOG_FILE_NAME);
-            final long fd = TableUtils.openRO(ff, path.$(), LOG);
+            final long fd = configuration.getBypassWalFdCache()
+                    ? TableUtils.openRONoCache(ff, path.$(), LOG)
+                    : TableUtils.openRO(ff, path.$(), LOG);
             final long publishedTxn;
             try {
                 publishedTxn = ff.readNonNegativeLong(fd, TableTransactionLogFile.MAX_TXN_OFFSET_64);

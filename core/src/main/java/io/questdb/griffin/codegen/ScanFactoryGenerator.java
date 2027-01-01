@@ -78,6 +78,7 @@ import io.questdb.griffin.model.LowerBoundRuntimeIntervalModel;
 import io.questdb.griffin.model.RuntimeIntervalModel;
 import io.questdb.griffin.model.RuntimeIntrinsicIntervalModel;
 import io.questdb.griffin.plan.logical.AggregatePlan;
+import io.questdb.griffin.plan.logical.BindVariableExpression;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.BoundExpressionRewriter;
 import io.questdb.griffin.plan.logical.ColumnExpression;
@@ -306,6 +307,16 @@ final class ScanFactoryGenerator {
     }
 
     /**
+     * Restricts the key of a scan of one key that a bind variable holds to the lists of its values in the residual, so
+     * that an execution with another value reads no rows.
+     */
+    private static void restrictBoundKey(ObjList<Function> keys, ScanPlan scan) {
+        if (keys.size() == 1 && scan.getIndexKeys().getQuick(0) instanceof BindVariableExpression) {
+            keys.setQuick(0, SymbolKeyExtractor.restrictKey(keys.getQuick(0), scan.getResidual(), scan.getIndexColumnId()));
+        }
+    }
+
+    /**
      * Filters the base, the scan the generator placed at {@code placementLo}, see {@link GenerationFrame#placeScan}.
      */
     private RecordCursorFactory filterScan(GenerationFrame frame, RecordCursorFactory base, ScanPlan scan, BoundExpression residual,
@@ -339,8 +350,8 @@ final class ScanFactoryGenerator {
             IntervalExtractor scanIntervals = null;
             if (predicate != null && scan.getOutput().getColumnIndexById(scan.getNativeTimestampColumnId()) >= 0
                     && isIntervalExtractionRequired(scan)) {
-                frame.intervals.extract(predicate, scan.getNativeTimestampColumnId(), scan.getOutput(), intervalBounds,
-                        expressionRewriter, scan.getDepth(), executionContext);
+                frame.intervals.extract(predicate, scan.getNativeTimestampColumnId(), scan.getOutput(), scan.hasParquetPartitions(),
+                        intervalBounds, expressionRewriter, scan.getDepth(), executionContext);
                 scanIntervals = frame.intervals;
             }
             factory = builder.build(scanIntervals);
@@ -372,6 +383,9 @@ final class ScanFactoryGenerator {
             }
             final ObjList<Function> keys = frame.ownList(new ObjList<>(keyCount));
             instantiateKeys(values, keys, scan, metadata, executionContext);
+            if (!isExcluded) {
+                restrictBoundKey(keys, scan);
+            }
             final int[] coveringMapping = !isExcluded && isCovering ? buildCoveringMapping(table, indexes.getQuick(keyIndex), indexes) : null;
             frame.untrack(mark, intervalModel);
             final PartitionFrameCursorFactory frames = frame.own(newFrames(scan, intervalModel, table, frameOrder(scan)));
@@ -445,13 +459,16 @@ final class ScanFactoryGenerator {
             }
             final ObjList<Function> keys = frame.ownList(new ObjList<>());
             instantiateKeys(scan.getIndexKeys(), keys, scan, metadata, executionContext);
+            if (keySubquery == null) {
+                restrictBoundKey(keys, scan);
+            }
             final ObjList<Function> excludedKeys = frame.ownList(new ObjList<>());
             instantiateKeys(scan.getExcludedKeys(), excludedKeys, scan, metadata, executionContext);
             RuntimeIntrinsicIntervalModel intervalModel = frame.own(buildIntervals(scan, scanIntervals, table));
             final BoundExpression outerLowerBound = scan.getOuterLatestByLowerBound();
             if (outerLowerBound != null) {
                 Misc.clear(frame.intervals);
-                frame.intervals.extract(outerLowerBound, scan.getNativeTimestampColumnId(), scan.getOutput(),
+                frame.intervals.extract(outerLowerBound, scan.getNativeTimestampColumnId(), scan.getOutput(), false,
                         intervalBounds, expressionRewriter, scan.getDepth(), executionContext);
                 final RuntimeIntrinsicIntervalModel outerModel = frame.own(frame.intervals.build(table.getPartitionedBy()));
                 assert outerModel != null;

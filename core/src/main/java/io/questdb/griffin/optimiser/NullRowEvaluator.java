@@ -255,14 +255,9 @@ final class NullRowEvaluator implements Mutable {
                 values.add(value);
             }
             if (call.isAnd() || call.isOr()) {
-                // a constant decides the AND and the OR, or leaves the other argument, which the function then skips
-                final boolean identity = call.isAnd();
-                for (int i = 0; i < 2; i++) {
-                    if (arguments.getQuick(i) instanceof ConstantExpression constant) {
-                        final int kept = constant.getBooleanValue() == identity ? 1 - i : i;
-                        foldedValue = values.getQuick(kept);
-                        return arguments.getQuick(kept);
-                    }
+                final BoundExpression folded = foldConstantOperands(call, arguments, values);
+                if (folded != null) {
+                    return folded;
                 }
             }
             final int value = isFallible ? NullValue.MAY_FAIL : callValue(call, values);
@@ -287,6 +282,43 @@ final class NullRowEvaluator implements Mutable {
         } finally {
             arguments.clear();
         }
+    }
+
+    /**
+     * What the AND or the OR over the folded arguments, whose {@link NullValue}s are {@code values}, is when one of them
+     * is a constant, which the function then skips: the constant that decides it, or else what the others leave, the
+     * last constant when there are none; null when no argument is a constant. Sets {@link #foldedValue} to the
+     * {@link NullValue} of what it returns.
+     */
+    private @Nullable BoundExpression foldConstantOperands(FunctionExpression call, ObjList<BoundExpression> arguments, IntList values) {
+        final boolean identity = call.isAnd();
+        final int count = arguments.size();
+        int keptCount = 0;
+        for (int i = 0; i < count; i++) {
+            final BoundExpression argument = arguments.getQuick(i);
+            final int value = values.getQuick(i);
+            if (!(argument instanceof ConstantExpression constant)) {
+                arguments.setQuick(keptCount, argument);
+                values.setQuick(keptCount++, value);
+            } else if (constant.getBooleanValue() != identity || keptCount == 0 && i == count - 1) {
+                foldedValue = value;
+                return argument;
+            }
+        }
+        if (keptCount == count) {
+            return null;
+        }
+        foldedValue = values.getQuick(0);
+        if (keptCount == 1) {
+            return arguments.getQuick(0);
+        }
+        for (int i = 1; i < keptCount; i++) {
+            final int value = values.getQuick(i);
+            foldedValue = foldedValue == NullValue.MAY_FAIL || value == NullValue.MAY_FAIL ? NullValue.MAY_FAIL : NullValue.and(foldedValue, value);
+        }
+        // an AND, for an OR has two arguments
+        arguments.setPos(keptCount);
+        return context.getRewriter().replaceConjuncts(call, arguments);
     }
 
     /**

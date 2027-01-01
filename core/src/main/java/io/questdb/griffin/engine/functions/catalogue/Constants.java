@@ -65,6 +65,7 @@ public class Constants {
             "from",
             "grant",
             "group",
+            "having",
             "header",
             "if",
             "in",

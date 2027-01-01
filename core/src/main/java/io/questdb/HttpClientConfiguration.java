@@ -33,10 +33,17 @@ import io.questdb.network.NetworkFacade;
 import io.questdb.network.NetworkFacadeImpl;
 import io.questdb.network.SelectFacade;
 import io.questdb.network.SelectFacadeImpl;
+import org.jetbrains.annotations.Nullable;
+
+import java.util.function.BooleanSupplier;
 
 public interface HttpClientConfiguration {
     default boolean fixBrokenConnection() {
         return true;
+    }
+
+    default int getConnectTimeout() {
+        return -1;
     }
 
     HttpClientCookieHandlerFactory getCookieHandlerFactory();
@@ -51,6 +58,10 @@ public interface HttpClientConfiguration {
 
     default KqueueFacade getKQueueFacade() {
         return KqueueFacadeImpl.INSTANCE;
+    }
+
+    default long getMaxResponseBodySize() {
+        return -1L;
     }
 
     default int getMaximumRequestBufferSize() {
@@ -73,11 +84,27 @@ public interface HttpClientConfiguration {
         return "/settings";
     }
 
+    default @Nullable BooleanSupplier getStopCheck() {
+        return null;
+    }
+
+    default int getStopCheckIntervalMillis() {
+        return 200;
+    }
+
     default int getTimeout() {
         return 600_000;
     }
 
     default int getWaitQueueCapacity() {
         return 4;
+    }
+
+    default boolean isBoundedResponseFramingRequired() {
+        return false;
+    }
+
+    default boolean isCookieParsingEnabled() {
+        return true;
     }
 }

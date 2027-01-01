@@ -31,6 +31,7 @@ import io.questdb.cairo.sql.AsyncWriterCommand;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.wal.MetadataService;
+import io.questdb.griffin.QueryRegistry;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.std.Chars;
@@ -199,19 +200,29 @@ public class UpdateOperation extends AbstractOperation {
      * applies the statement. Every scan of the client plan, a sub-query's included, has no rows and takes no reader,
      * so the probe checks the statement, sub-queries included, as if each table it reads were empty, and only the WAL
      * apply job reads rows. The open is a {@link SqlExecutionContext#isMetadataProbe() metadata probe}: it hands
-     * nobody rows. Does nothing without a client plan.
+     * nobody rows. As the apply does, the probe runs registered in the query registry and under the simple circuit
+     * breaker, which answers the cancellation of that registration but not the query timeout of the caller's request.
+     * Does nothing without a client plan.
      */
     @Override
     public void validate() {
         if (clientPlan != null) {
+            final QueryRegistry queryRegistry = sqlExecutionContext.getCairoEngine().getQueryRegistry();
             final boolean wasMetadataProbe = sqlExecutionContext.isMetadataProbe();
+            long queryId = -1;
             sqlExecutionContext.setMetadataProbe(true);
+            sqlExecutionContext.setUseSimpleCircuitBreaker(true);
             try {
+                // The registration binds the simple circuit breaker to the cancellation of this statement; unbound,
+                // the breaker reports the statement cancelled.
+                queryId = queryRegistry.register(getSqlText(), sqlExecutionContext);
                 Misc.free(clientPlan.getCursor(sqlExecutionContext));
             } catch (SqlException e) {
                 throw CairoException.nonCritical().position(e.getPosition()).put(e.getFlyweightMessage());
             } finally {
+                sqlExecutionContext.setUseSimpleCircuitBreaker(false);
                 sqlExecutionContext.setMetadataProbe(wasMetadataProbe);
+                queryRegistry.unregister(queryId, sqlExecutionContext);
             }
         }
     }

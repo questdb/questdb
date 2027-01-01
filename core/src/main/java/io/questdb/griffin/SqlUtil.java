@@ -198,6 +198,7 @@ public class SqlUtil {
             collectSubQueryModels(m.getLimitHi(), pending);
             collectSubQueryModels(m.getJoinColumns(), pending);
             collectSubQueryModels(m.getGroupBy(), pending);
+            collectSubQueryModels(m.getHavingClause(), pending);
             collectSubQueryModels(m.getOrderBy(), pending);
             collectSubQueryModels(m.getSampleByFill(), pending);
             collectSubQueryModels(m.getLatestBy(), pending);
@@ -1770,7 +1771,15 @@ public class SqlUtil {
      * ordering comparison: a NULL operand makes both the comparison and its complement false.
      */
     public static ExpressionNode optimiseBooleanNot(ExpressionNode node, ObjectPool<ExpressionNode> pool) {
-        return optimiseBooleanNot(node, false, pool);
+        return optimiseBooleanNot(node, false, pool, null);
+    }
+
+    /**
+     * {@link #optimiseBooleanNot(ExpressionNode, ObjectPool)} that leaves the nodes of {@code opaqueNodes} as they are:
+     * a NOT over one stays above it.
+     */
+    public static ExpressionNode optimiseBooleanNot(ExpressionNode node, ObjectPool<ExpressionNode> pool, ObjHashSet<ExpressionNode> opaqueNodes) {
+        return optimiseBooleanNot(node, false, pool, opaqueNodes);
     }
 
     public static int parseArrayDimensionality(GenericLexer lexer, int columnType, int typeTagPosition) throws SqlException {
@@ -2639,19 +2648,27 @@ public class SqlUtil {
         return true;
     }
 
-    private static ExpressionNode optimiseBooleanNot(ExpressionNode node, boolean reverse, ObjectPool<ExpressionNode> pool) {
+    private static ExpressionNode optimiseBooleanNot(
+            ExpressionNode node,
+            boolean reverse,
+            ObjectPool<ExpressionNode> pool,
+            @Nullable ObjHashSet<ExpressionNode> opaqueNodes
+    ) {
+        if (opaqueNodes != null && opaqueNodes.contains(node)) {
+            return reverse ? negate(node, pool) : node;
+        }
         if (node.token != null && node.type != ExpressionNode.LITERAL) {
             switch (notOps.get(node.token)) {
                 case NOT_OP_NOT:
                     if (reverse) {
-                        return optimiseBooleanNot(node.rhs, false, pool);
+                        return optimiseBooleanNot(node.rhs, false, pool, opaqueNodes);
                     } else {
                         switch (node.rhs.type) {
                             case ExpressionNode.LITERAL:
                             case ExpressionNode.CONSTANT:
                                 break;
                             default:
-                                return optimiseBooleanNot(node.rhs, true, pool);
+                                return optimiseBooleanNot(node.rhs, true, pool, opaqueNodes);
                         }
                     }
                     break;
@@ -2659,15 +2676,15 @@ public class SqlUtil {
                     if (reverse) {
                         node.token = "or";
                     }
-                    node.lhs = optimiseBooleanNot(node.lhs, reverse, pool);
-                    node.rhs = optimiseBooleanNot(node.rhs, reverse, pool);
+                    node.lhs = optimiseBooleanNot(node.lhs, reverse, pool, opaqueNodes);
+                    node.rhs = optimiseBooleanNot(node.rhs, reverse, pool, opaqueNodes);
                     break;
                 case NOT_OP_OR:
                     if (reverse) {
                         node.token = "and";
                     }
-                    node.lhs = optimiseBooleanNot(node.lhs, reverse, pool);
-                    node.rhs = optimiseBooleanNot(node.rhs, reverse, pool);
+                    node.lhs = optimiseBooleanNot(node.lhs, reverse, pool, opaqueNodes);
+                    node.rhs = optimiseBooleanNot(node.rhs, reverse, pool, opaqueNodes);
                     break;
                 case NOT_OP_EQUAL:
                     if (reverse) {

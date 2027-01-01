@@ -33,6 +33,7 @@ import io.questdb.log.LogFactory;
 import io.questdb.mp.ConcurrentPool;
 import io.questdb.std.Unsafe;
 import io.questdb.std.str.Path;
+import org.jetbrains.annotations.NotNull;
 
 /**
  * Cursors returned by this class are thread-safe since they never extend key and
@@ -47,6 +48,10 @@ public class ConcurrentBitmapIndexFwdReader extends AbstractBitmapIndexReader {
     private final ConcurrentPool<Cursor> freeCursors = new ConcurrentPool<>();
 
     public ConcurrentBitmapIndexFwdReader() {
+    }
+
+    public ConcurrentBitmapIndexFwdReader(@NotNull CairoConfiguration configuration) {
+        super(configuration);
     }
 
     // test only

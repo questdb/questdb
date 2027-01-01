@@ -530,7 +530,7 @@ public class IntervalExtractionTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testRuntimeTimestampUnionsPreserveNullIdentityAndConjunctOrder() throws Exception {
+    public void testRuntimeTimestampUnionsPreserveNullIdentity() throws Exception {
         for (boolean isNanos : new boolean[]{false, true}) {
             assertMemoryLeak(() -> {
                 createRows(isNanos);
@@ -555,14 +555,13 @@ public class IntervalExtractionTest extends AbstractCairoTest {
                         {"5 4 3 1", "5 4 3 2 1", "5 4 3 1", "5 4 3 2 1", "5 4 3 1"},
                         {"5 3 1", "5 3 2 1", "5 4 3 1", "5 4 3 2 1", "5 3 1"}
                 };
-                final String[] shapes = {"PageFrame > Row backward scan > Interval backward scan on: lp_interval", "PageFrame > Row backward scan > Interval backward scan on: lp_interval", "PageFrame > Row backward scan > Interval backward scan on: lp_interval", "PageFrame > Row backward scan > Interval backward scan on: lp_interval", "PageFrame > Row backward scan > Interval backward scan on: lp_interval", "Async JIT Filter workers: 1 > PageFrame > Row backward scan > Interval backward scan on: lp_interval", "PageFrame > Row backward scan > Interval backward scan on: lp_interval", "PageFrame > Row backward scan > Interval backward scan on: lp_interval", "PageFrame > Row backward scan > Interval backward scan on: lp_interval", "Async JIT Filter workers: 1 > PageFrame > Row backward scan > Interval backward scan on: lp_interval", "PageFrame > Row backward scan > Interval backward scan on: lp_interval", "PageFrame > Row backward scan > Interval backward scan on: lp_interval"};
                 for (int i = 0; i < predicates.size(); i++) {
                     final String predicate = predicates.getQuick(i);
                     setTimestamp(0, point - 2, isNanos);
                     setTimestamp(1, point, isNanos);
                     final String sql = "SELECT id,ts FROM lp_interval WHERE " + predicate + " ORDER BY ts DESC";
                     try (RecordCursorFactory factory = select(sql)) {
-                        assertPlan(factory, "Interval backward scan", predicate.startsWith("("), shapes[i]);
+                        assertPlan(factory, "Interval backward scan", false, "PageFrame > Row backward scan > Interval backward scan on: lp_interval");
                         for (int state = 0; state < 5; state++) {
                             setTimestamp(0, state == 1 || state == 3 ? Numbers.LONG_NULL : point - 2, isNanos);
                             setTimestamp(1, state == 2 || state == 3 ? Numbers.LONG_NULL : point, isNanos);
@@ -767,16 +766,79 @@ public class IntervalExtractionTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testTimestampUnionPreservesConjunctOrderAndDeclinesMixedBranches() throws Exception {
+    public void testTimestampUnionIsNarrowedWhereverItStands() throws Exception {
+        for (boolean isNanos : new boolean[]{false, true}) {
+            assertMemoryLeak(() -> {
+                createRows(isNanos);
+                final String[] times = isNanos ? NANO_TIMES : MICRO_TIMES;
+                final String list = "ts IN ('" + times[1] + "','" + times[3] + "')";
+                final String ors = "(ts='" + times[1] + "' OR ts='" + times[3] + "')";
+                final String scan = "intervals: [(\"" + times[3] + "\",\"" + times[3] + "\")]";
+                bindVariableService.clear();
+                if (isNanos) {
+                    bindVariableService.setTimestampNano("bound", 1_577_923_199_999_999_999L);
+                } else {
+                    bindVariableService.setTimestamp("bound", 1_577_923_199_999_999L);
+                }
+                for (String union : new String[]{list, ors}) {
+                    for (String bound : new String[]{"ts>'" + times[1] + '\'', "ts>:bound", "ts!='" + times[1] + '\''}) {
+                        for (String predicate : new String[]{
+                                union + " AND " + bound,
+                                bound + " AND " + union,
+                        }) {
+                            assertInterval("SELECT ts,id FROM lp_interval WHERE " + predicate, scan, false,
+                                    "PageFrame > Row forward scan > Interval forward scan on: lp_interval", rows("ts\tid", isNanos, "4"));
+                        }
+                        for (String predicate : new String[]{
+                                union + " AND (id>0 AND " + bound + ')',
+                                bound + " AND (" + union + " AND id>0)",
+                                "id>0 AND " + union + " AND " + bound,
+                                bound + " AND id>0 AND " + union,
+                        }) {
+                            final String sql = "SELECT ts,id FROM lp_interval WHERE " + predicate;
+                            assertResidual(sql, "filter: 0<id",
+                                    "Async JIT Filter workers: 1 > PageFrame > Row forward scan > Interval forward scan on: lp_interval",
+                                    rows("ts\tid", isNanos, "4"));
+                            assertQuery(sql).noLeakCheck().assertsPlanContaining(scan);
+                        }
+                    }
+                }
+                // The scan reads one of two unions, and the filter applies the other.
+                for (String predicate : new String[]{
+                        list + " AND ts IN ('" + times[3] + "','" + times[4] + "') AND ts>'" + times[0] + '\'',
+                        "ts>'" + times[0] + "' AND ts IN ('" + times[4] + "','" + times[3] + "') AND " + ors,
+                }) {
+                    assertInterval("SELECT ts,id FROM lp_interval WHERE " + predicate, "Interval forward scan", true,
+                            "Async JIT Filter workers: 1 > PageFrame > Row forward scan > Interval forward scan on: lp_interval",
+                            rows("ts\tid", isNanos, "4"));
+                }
+                // A union over a projected offset narrows the one over the timestamp.
+                final String type = isNanos ? "TIMESTAMP_NS" : "TIMESTAMP";
+                final String offsets = "(o=dateadd('s',1,'" + times[3] + "'::" + type + ") OR o=dateadd('s',1,'" + times[4] + "'::" + type + "))";
+                for (String union : new String[]{list, ors}) {
+                    assertQuery("SELECT id FROM (SELECT dateadd('s',1,ts) o, id FROM lp_interval WHERE " + union + ") WHERE " + offsets)
+                            .noLeakCheck()
+                            .withPlanContaining(scan)
+                            .returns("id\n4\n");
+                }
+                bindVariableService.clear();
+                execute("DROP TABLE lp_interval");
+            });
+        }
+    }
+
+    @Test
+    public void testTimestampUnionTakesOneUnionAndDeclinesMixedBranches() throws Exception {
         assertMemoryLeak(() -> {
             createRows(false);
             final String first = "'2020-01-01T23:59:59.999999Z'";
             final String second = "'2020-01-02T00:00:00.000001Z'";
             final String union = "(ts=" + first + " OR ts=" + second + ')';
-            assertResidual(
+            assertInterval(
                     "SELECT ts,id FROM lp_interval WHERE " + union + " AND ts>" + first,
-                    "filter: (2020-01-01T23:59:59.999999Z=ts or 2020-01-02T00:00:00.000001Z=ts)",
-                    "Async JIT Filter workers: 1 > PageFrame > Row forward scan > Interval forward scan on: lp_interval",
+                    "Interval forward scan",
+                    false,
+                    "PageFrame > Row forward scan > Interval forward scan on: lp_interval",
                     """
                             ts	id
                             2020-01-02T00:00:00.000001Z	4

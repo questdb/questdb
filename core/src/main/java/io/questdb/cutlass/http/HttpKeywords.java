@@ -147,6 +147,19 @@ public class HttpKeywords {
                 && (tok.byteAt(14) | 32) == 'd';
     }
 
+    public static boolean isDelivered(@Nullable Utf8Sequence tok) {
+        return tok != null && tok.size() == 9
+                && (tok.byteAt(0) | 32) == 'd'
+                && (tok.byteAt(1) | 32) == 'e'
+                && (tok.byteAt(2) | 32) == 'l'
+                && (tok.byteAt(3) | 32) == 'i'
+                && (tok.byteAt(4) | 32) == 'v'
+                && (tok.byteAt(5) | 32) == 'e'
+                && (tok.byteAt(6) | 32) == 'r'
+                && (tok.byteAt(7) | 32) == 'e'
+                && (tok.byteAt(8) | 32) == 'd';
+    }
+
     public static boolean isFalse(@Nullable Utf8Sequence tok) {
         return tok != null && tok.size() == 5
                 && (tok.byteAt(0) | 32) == 'f'

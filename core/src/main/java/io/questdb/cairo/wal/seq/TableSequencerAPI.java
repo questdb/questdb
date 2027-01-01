@@ -793,7 +793,9 @@ public class TableSequencerAPI implements QuietCloseable {
         final long header = Unsafe.malloc(SCAN_HEADER_SIZE, MemoryTag.NATIVE_DEFAULT);
         long fdTxn = -1;
         try {
-            fdTxn = TableUtils.openRO(ff, path, TXNLOG_FILE_NAME, LOG);
+            fdTxn = configuration.getBypassWalFdCache()
+                    ? TableUtils.openRONoCache(ff, path, TXNLOG_FILE_NAME, LOG)
+                    : TableUtils.openRO(ff, path, TXNLOG_FILE_NAME, LOG);
             if (ff.read(fdTxn, header, SCAN_HEADER_SIZE, 0) == SCAN_HEADER_SIZE) {
                 lastTxn = Math.max(Unsafe.getLong(header + TableTransactionLogFile.MAX_TXN_OFFSET_64), -1);
                 if (lastTxn > 0) {

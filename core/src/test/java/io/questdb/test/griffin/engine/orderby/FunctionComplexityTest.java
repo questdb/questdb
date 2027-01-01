@@ -410,6 +410,7 @@ public class FunctionComplexityTest extends AbstractCairoTest {
                 "io.questdb.griffin.engine.functions.str.TrimVarcharFunctionFactory$ConstFunc",
                 "io.questdb.griffin.engine.functions.bool.OrFunctionFactory$MyBooleanFunction",
                 "io.questdb.griffin.engine.functions.bool.AndFunctionFactory$AndBooleanFunction",
+                "io.questdb.griffin.engine.functions.bool.AndFunctionFactory$MultiAndBooleanFunction",
                 "io.questdb.griffin.engine.functions.bool.AndFunctionFactory$TernaryAndBooleanFunction",
                 "io.questdb.griffin.engine.functions.bool.AndFunctionFactory$QuaternaryAndBooleanFunction"
         );

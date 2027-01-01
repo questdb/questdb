@@ -1169,3 +1169,58 @@ jobs:
           echo "AMI_REGIONS=${AMI_REGIONS}" >> "${GITHUB_ENV}"
       - name: Deploy AMI without destructive replacement
         run: .github/scripts/publish-ami-release.sh publish "${GITHUB_REF_NAME}" "${AMI_REGIONS}"
+
+  # Submit the newly copied us-east-1 AMI to the AWS Marketplace OSS listing
+  # using the latest Public version as a template. Fire-and-forget: AWS
+  # Marketplace scans and publishes asynchronously (~60-70 min) and emits
+  # completion/security events via EventBridge to Slack.
+  publish-marketplace:
+    if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/') }}
+    needs:
+      - publish-ami
+    concurrency:
+      group: aws-marketplace-release
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      AWS_DEFAULT_REGION: us-east-1
+      MARKETPLACE_PRODUCT_ID: 4f5319bd-6c55-47f6-86d8-c1786f470cc6
+    steps:
+      - name: Verify AWS Marketplace release secret
+        env:
+          MARKETPLACE_RELEASE_AWS_ROLE_ARN: ${{ secrets.MARKETPLACE_RELEASE_AWS_ROLE_ARN }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${MARKETPLACE_RELEASE_AWS_ROLE_ARN}" ]]; then
+            echo "::error::Repository secret MARKETPLACE_RELEASE_AWS_ROLE_ARN is not configured"
+            exit 1
+          fi
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          submodules: false
+          persist-credentials: false
+      - name: Configure AWS credentials for Marketplace publication
+        uses: aws-actions/configure-aws-credentials@d979d5b3a71173a29b74b5b88418bfda9437d885 # v6.1.1
+        with:
+          aws-region: us-east-1
+          role-to-assume: ${{ secrets.MARKETPLACE_RELEASE_AWS_ROLE_ARN }}
+          role-session-name: questdb-marketplace-release
+      - name: Preflight AWS Marketplace submission
+        id: preflight
+        run: |
+          set -euo pipefail
+          ami_id="$(.github/scripts/publish-marketplace-release.sh preflight "${GITHUB_REF_NAME}")"
+          if [[ ! "${ami_id}" =~ ^ami-([0-9a-f]{8}|[0-9a-f]{17})$ ]]; then
+            echo "::error::Preflight returned invalid AMI ID: ${ami_id}"
+            exit 1
+          fi
+          echo "ami_id=${ami_id}" >> "${GITHUB_OUTPUT}"
+      - name: Submit release AMI to AWS Marketplace
+        run: |
+          set -euo pipefail
+          .github/scripts/publish-marketplace-release.sh publish "${GITHUB_REF_NAME}" "${{ steps.preflight.outputs.ami_id }}"
