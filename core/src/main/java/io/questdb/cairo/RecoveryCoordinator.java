@@ -116,7 +116,7 @@ public class RecoveryCoordinator {
                 if (!token.isWal() || token.isView()) {
                     continue;
                 }
-                if (token.isDelta()) {
+                if (token.isDelta() && !configuration.isReadOnlyInstance()) {
                     repairDeltaMetadata(token, src, dst);
                 }
                 if (!hasAnchor(token, dir)) {
