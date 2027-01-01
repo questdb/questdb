@@ -498,7 +498,8 @@ public final class MatViewResume {
                         isCatchUp ? viewState.getRefreshIntervals() : null,
                         isCatchUp ? viewState.getRefreshIntervalsBaseTxn() : -1,
                         baseTableToken.getTableId(),
-                        null
+                        null,
+                        isCatchUp && viewState.hasTruncateKeptIntervals()
                 );
                 viewState.resumeSuccess(refreshBaseTxn, periodHi, baseTableToken.getTableId(), isCatchUp, mode);
                 isResumed = true;

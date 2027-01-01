@@ -667,6 +667,7 @@ public class WalEventCursor {
         private final LongList refreshIntervals = new LongList();
         private int baseTableId;
         private boolean hasBacklogLostReason;
+        private boolean hasTruncateKeptIntervals;
         private boolean invalid;
         private long lastPeriodHi;
         private long lastRefreshBaseTableTxn;
@@ -714,6 +715,10 @@ public class WalEventCursor {
             return refreshIntervalsBaseTxn;
         }
 
+        public boolean hasTruncateKeptIntervals() {
+            return hasTruncateKeptIntervals;
+        }
+
         public boolean isInvalid() {
             return invalid;
         }
@@ -758,6 +763,8 @@ public class WalEventCursor {
                     hasBacklogLostReason = true;
                 }
             }
+
+            hasTruncateKeptIntervals = nextOffset - offset >= Byte.BYTES && readBool();
         }
     }
 

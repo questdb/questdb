@@ -186,7 +186,7 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
         close();
     }
 
-    private static long calculateSkipTransactionCount(TableToken tableToken, long initialSeqTxn, WalTxnDetails walTxnDetails) {
+    private static long calculateSkipTransactionCount(TableWriter writer, TableToken tableToken, long initialSeqTxn, WalTxnDetails walTxnDetails) {
         // Check all future transactions to see if any fully replace this transaction's range or table is truncated
         final long lastSeqTxn = walTxnDetails.getLastSeqTxn();
         // Loop-invariant for the whole scan; hoisted out of the inner loop below.
@@ -233,7 +233,34 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                     // firstNonSkippableTxn stays MAX (we break at the first barrier below before ever reaching a
                     // truncate), so this skips everything up to the truncate. For a mat view we scan past
                     // structural changes (see below), so the clamp prevents skipping past one.
-                    return Math.min(firstNonSkippableTxn, futureSeqTxn) - initialSeqTxn;
+                    //
+                    // A mat view's TRUNCATE runs TableWriter.removeWritablePartitions(), which keeps every logical
+                    // partition that has a read-only part (including its writable parts and any writable part a
+                    // commit creates in a leading gap before a split first part). No SQL or downstream event sits
+                    // between seqTxn and futureSeqTxn (the check below breaks at either), so the read-only parts are
+                    // unchanged at futureSeqTxn. Check each pending commit's own range up to limit and stop at the
+                    // first commit that reaches a read-only logical partition with writable space.
+                    final long limit = Math.min(firstNonSkippableTxn, futureSeqTxn);
+                    if (isMatView) {
+                        for (long s = seqTxn; s < limit; s++) {
+                            final long sTypeAndFlags = walTxnDetails.getWalTxnTypeAndFlags(s);
+                            assert walTxnDetails.getWalId(s) > 0 && isDataType(walTxnTypeOf(sTypeAndFlags));
+                            final long sLo;
+                            final long sHi;
+                            if (dedupModeOf(sTypeAndFlags) == WalUtils.WAL_DEDUP_MODE_REPLACE_RANGE) {
+                                sLo = walTxnDetails.getReplaceRangeTsLow(s);
+                                sHi = walTxnDetails.getReplaceRangeTsHi(s);
+                            } else {
+                                sLo = walTxnDetails.getMinTimestamp(s);
+                                final long sMax = walTxnDetails.getMaxTimestamp(s);
+                                sHi = sMax == Long.MAX_VALUE ? Long.MAX_VALUE : sMax + 1;
+                            }
+                            if (writer.overlapsReadOnlyPartitionWithWritableSpace(sLo, sHi)) {
+                                return s - initialSeqTxn;
+                            }
+                        }
+                    }
+                    return limit - initialSeqTxn;
                 }
 
                 if (futureWalId < 1 || !isDataType(futureType)) {
@@ -264,7 +291,16 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                     // divergence; WalWriterReplaceRangeTest's testMatViewPermittedColumnAltersStayNonStructural
                     // pins which alters are structural, and testReplaceRangeSkipsInsertAcrossViewColumnChanges
                     // that a skip across view ADD and DROP COLUMN leaves the rows a full apply leaves.
-                    if (isMatView && futureType != SQL) {
+                    //
+                    // A downstream event (WalTxnType.isDownstreamType()) stays a hard barrier for a mat view too.
+                    // Its handler is opaque here, and one can change how the transactions after it apply:
+                    // Enterprise's partition seal makes a partition read-only, so a REPLACE_RANGE before the seal
+                    // writes into the partition and a covering one after it skips the partition. Skipping the first
+                    // would leave the partition with the rows from before both, and only on an instance that
+                    // applies the three in one batch, so a replica could diverge from its primary.
+                    // MatViewSealedZoneTest's testSealBetweenCoveringReplaceCommitsAppliesAlikeInOneOrManyPasses
+                    // pins it.
+                    if (isMatView && futureType != SQL && !isDownstreamType(futureType)) {
                         firstNonSkippableTxn = Math.min(firstNonSkippableTxn, futureSeqTxn);
                         continue;
                     }
@@ -1052,7 +1088,7 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                 long skipTxnCount = 0;
                 // A transaction into a Delta-active partition is never skipped, so the O(pending) scan would be wasted.
                 if (!writer.walTxnRangeOverlapsDeltaActivePartition(seqTxn, seqTxn)) {
-                    skipTxnCount = calculateSkipTransactionCount(tableToken, seqTxn, txnDetails);
+                    skipTxnCount = calculateSkipTransactionCount(writer, tableToken, seqTxn, txnDetails);
                     if (skipTxnCount > 0 && writer.walTxnRangeOverlapsDeltaActivePartition(seqTxn, seqTxn + skipTxnCount)) {
                         skipTxnCount = 0;
                     }
@@ -1141,7 +1177,8 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                                         matViewStateReader.getBaseTableId(),
                                         // A data commit makes the view valid, which drops the backlog-lost marker
                                         // along with the cached intervals.
-                                        null
+                                        null,
+                                        false
                                 );
                                 recordBackfillRecordsPersisted(state, backfillFrontier, backfillBucketEnd);
                                 refreshStateWritten = true;
@@ -1239,10 +1276,27 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                 clearChangedRange();
                 long txn = writer.getTxn();
                 writer.setSeqTxn(seqTxn);
-                writer.removeAllPartitions();
-                if (writer.getTxn() == txn) {
-                    // force mark the transaction as applied
-                    writer.markSeqTxnCommitted(seqTxn);
+                try {
+                    if (writer.getTableToken().isMatView()) {
+                        // A mat view's TRUNCATE comes from a full refresh alone, which recomputes the writable rows after
+                        // it. Read-only view partitions are final and the refresh's replace commits skip them, so the
+                        // TRUNCATE clears only the writable partitions and keeps every logical partition with a read-only
+                        // part. Any seal sequenced before the TRUNCATE applies first, and the seal is in the view's WAL,
+                        // so every instance keeps the same partitions.
+                        writer.removeWritablePartitions();
+                    } else {
+                        writer.removeAllPartitions();
+                    }
+                    if (writer.getTxn() == txn) {
+                        // force mark the transaction as applied
+                        writer.markSeqTxnCommitted(seqTxn);
+                    }
+                } catch (Throwable th) {
+                    if (writer.getCommittedSeqTxn() < seqTxn) {
+                        // Don't mark transaction as applied if _txn did not commit it
+                        writer.setSeqTxn(seqTxn - 1);
+                    }
+                    throw th;
                 }
                 if (writer.getTableToken().isMatView() && recordMatViewWalApplied(writer.getTableToken(), seqTxn)) {
                     redeliverParkedMatViewWork(writer.getTableToken());
@@ -1278,7 +1332,8 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                             frozenBoundaryLimitHoursOrMonths(state),
                             backfillBucketEnd,
                             info.getBaseTableId(),
-                            info.getBacklogLostReason()
+                            info.getBacklogLostReason(),
+                            info.hasTruncateKeptIntervals()
                     );
                     recordBackfillRecordsPersisted(state, backfillFrontier, backfillBucketEnd);
                 } catch (CairoException e) {
@@ -1332,6 +1387,9 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                     final WalEventCursor walEventCursor = eventReader.of(walPath, segmentTxn);
                     walTelemetryFacade.store(WAL_TXN_APPLY_START, writer.getTableToken(), walId, seqTxn, -1L, -1L, start - commitTimestamp, Numbers.LONG_NULL, Numbers.LONG_NULL);
                     final long txnBeforeApply = writer.getTxn();
+                    // The handler is opaque here, and one can make a partition read-only, as Enterprise's partition
+                    // seal does.
+                    engine.getTableSequencerAPI().getTxnTracker(writer.getTableToken()).recordDownstreamEvent(seqTxn);
                     int rows = engine.getWalTxnTypeHandler().applyUnknownWalTxn(walTxnType, writer, walEventCursor, seqTxn);
                     if (writer.getTxn() == txnBeforeApply) {
                         // The handler did not commit (e.g. an idempotent no-op event): force-mark this
@@ -1676,7 +1734,8 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
             int frozenBoundaryLimitHoursOrMonths,
             long backfillBucketEnd,
             int baseTableId,
-            @Nullable CharSequence backlogLostReason
+            @Nullable CharSequence backlogLostReason,
+            boolean hasTruncateKeptIntervals
     ) {
         try (BlockFileWriter stateWriter = blockFileWriter) {
             stateWriter.of(tablePath.concat(MatViewState.MAT_VIEW_STATE_FILE_NAME).$());
@@ -1695,6 +1754,7 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                     backfillBucketEnd,
                     baseTableId,
                     backlogLostReason,
+                    hasTruncateKeptIntervals,
                     stateWriter
             );
         }
@@ -1879,6 +1939,7 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                         newBucketEnd,
                         matViewStateReader.getBaseTableId(),
                         matViewStateReader.getBacklogLostReason(),
+                        matViewStateReader.hasTruncateKeptIntervals(),
                         stateWriter
                 );
             } else {
@@ -1898,6 +1959,7 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                         newBucketEnd,
                         MatViewState.BASE_TABLE_ID_UNKNOWN,
                         null,
+                        false,
                         stateWriter
                 );
             }

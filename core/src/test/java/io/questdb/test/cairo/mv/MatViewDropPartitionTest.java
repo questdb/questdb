@@ -205,10 +205,11 @@ public class MatViewDropPartitionTest extends AbstractCairoTest {
 
     @Test
     public void testErrorPositions() throws Exception {
-        // ALTER TABLE's grammar and errors. DETACH, ATTACH, CONVERT, SQUASH and FORCE DROP stay unsupported.
+        // ALTER TABLE's grammar and errors. DETACH, ATTACH, SQUASH and FORCE DROP stay unsupported; CONVERT is
+        // MatViewParquetTest's.
         assertMemoryLeak(() -> {
             createBaseAndView();
-            final String expected = "'add', 'alter', 'as', 'drop', 'rename', 'resume', 'set', 'suspend' or 'with' expected";
+            final String expected = "'add', 'alter', 'as', 'convert', 'drop', 'rename', 'resume', 'set', 'suspend' or 'with' expected";
             final String dropWhat = "'column', 'partition' or 'expire' expected";
             assertError("ALTER MATERIALIZED VIEW price_1h DROP", null, dropWhat);
             assertError("ALTER MATERIALIZED VIEW price_1h DROP foo", "foo", dropWhat);
@@ -223,7 +224,6 @@ public class MatViewDropPartitionTest extends AbstractCairoTest {
             assertError("ALTER MATERIALIZED VIEW price_1h DROP PARTITION WHERE ts > 0 foo", "foo", "unexpected token");
             assertError("ALTER MATERIALIZED VIEW price_1h DETACH PARTITION LIST '2024-01-01'", "DETACH", expected);
             assertError("ALTER MATERIALIZED VIEW price_1h ATTACH PARTITION LIST '2024-01-01'", "ATTACH", expected);
-            assertError("ALTER MATERIALIZED VIEW price_1h CONVERT PARTITION TO PARQUET LIST '2024-01-01'", "CONVERT", expected);
             assertError("ALTER MATERIALIZED VIEW price_1h SQUASH PARTITIONS", "SQUASH", expected);
             assertError("ALTER MATERIALIZED VIEW price_1h FORCE DROP PARTITION LIST '2024-01-01'", "FORCE", expected);
             drainWalQueue();

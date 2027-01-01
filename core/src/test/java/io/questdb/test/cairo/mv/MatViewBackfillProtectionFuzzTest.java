@@ -53,6 +53,7 @@ import io.questdb.std.datetime.microtime.MicrosFormatUtils;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.QueryAssertion;
+import io.questdb.test.tools.ExhaustedReaderPool;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Before;
@@ -151,6 +152,12 @@ import java.util.concurrent.atomic.AtomicReference;
  * that covers the LENGTH plus DELAY, or removes it. A period refresh that starts without a limit adds one before or right
  * after it publishes the floor of its lowest bucket, where it plans again under the limit, or between its batch commits,
  * a backfill follows in the same seam, and more in its other seams. Same oracle as the unlimited rounds.
+ * <p>
+ * In every round, a quarter of the backfills, those in a refresh's seams included, run while queries hold every pooled
+ * reader of the view, see {@link BackfillInserter}. The check accepts and refuses by the same rules then. Before the
+ * view's first refresh and after a restart, it looks for read-only partitions in the view's files instead. A refresh
+ * finds none, which spares the checks after it the look; {@link MatViewSealedZoneTest} fuzzes a view with read-only
+ * partitions.
  */
 public class MatViewBackfillProtectionFuzzTest extends AbstractCairoTest {
     private static final long HOUR_MICROS = 3_600_000_000L;
@@ -203,12 +210,13 @@ public class MatViewBackfillProtectionFuzzTest extends AbstractCairoTest {
     @Test
     public void testBackfillSurvivesRefreshesFuzz() throws Exception {
         final Rnd rnd = TestUtils.generateRandom(LOG);
+        final BackfillInserter inserter = new BackfillInserter(TestUtils.generateRandom(LOG));
         final int rounds = Integer.getInteger(ROUNDS_PROPERTY, 3);
         final ShapeCounts counts = new ShapeCounts();
         assertMemoryLeak(() -> {
             for (int round = 0; round < rounds; round++) {
                 LOG.info().$("fuzz: backfill protection round ").$(round).$();
-                runRound(rnd, counts, false);
+                runRound(rnd, inserter, counts, false);
             }
         });
         LOG.info().$("fuzz: backfill protection shapes ").$(counts.toString()).$();
@@ -219,12 +227,13 @@ public class MatViewBackfillProtectionFuzzTest extends AbstractCairoTest {
         // Rounds that end with a restart while the view's WAL holds accepted backfills, which each round makes sure of,
         // and the last FULL before the view's WAL applies them.
         final Rnd rnd = TestUtils.generateRandom(LOG);
+        final BackfillInserter inserter = new BackfillInserter(TestUtils.generateRandom(LOG));
         final int rounds = Integer.getInteger(ROUNDS_PROPERTY, 3);
         final ShapeCounts counts = new ShapeCounts();
         assertMemoryLeak(() -> {
             for (int round = 0; round < rounds; round++) {
                 LOG.info().$("fuzz: backfill protection restart round ").$(round).$();
-                runRound(rnd, counts, true);
+                runRound(rnd, inserter, counts, true);
             }
         });
         LOG.info().$("fuzz: backfill protection shapes ").$(counts.toString()).$();
@@ -251,12 +260,13 @@ public class MatViewBackfillProtectionFuzzTest extends AbstractCairoTest {
         final Rnd rnd = TestUtils.generateRandom(LOG);
         // A separate Rnd for the shapes of a limit that waits in the view's WAL keeps the rounds each seed of rnd draws.
         final Rnd pendingLimitRnd = TestUtils.generateRandom(LOG);
+        final BackfillInserter inserter = new BackfillInserter(TestUtils.generateRandom(LOG));
         final int rounds = Integer.getInteger(ROUNDS_PROPERTY, 3);
         final UnlimitedShapeCounts counts = new UnlimitedShapeCounts();
         assertMemoryLeak(() -> {
             for (int round = 0; round < rounds; round++) {
                 LOG.info().$("fuzz: unlimited backfill protection round ").$(round).$();
-                runUnlimitedRound(rnd, pendingLimitRnd, counts);
+                runUnlimitedRound(rnd, pendingLimitRnd, inserter, counts);
             }
         });
         LOG.info().$("fuzz: unlimited backfill protection shapes ").$(counts.toString()).$();
@@ -266,12 +276,13 @@ public class MatViewBackfillProtectionFuzzTest extends AbstractCairoTest {
     public void testBackfillSurvivesUnlimitedPeriodRefreshFuzz() throws Exception {
         // The unlimited period rounds, see the class comment.
         final Rnd rnd = TestUtils.generateRandom(LOG);
+        final BackfillInserter inserter = new BackfillInserter(TestUtils.generateRandom(LOG));
         final int rounds = Integer.getInteger(ROUNDS_PROPERTY, 3);
         final UnlimitedShapeCounts counts = new UnlimitedShapeCounts();
         assertMemoryLeak(() -> {
             for (int round = 0; round < rounds; round++) {
                 LOG.info().$("fuzz: unlimited period backfill protection round ").$(round).$();
-                runUnlimitedPeriodRound(rnd, counts);
+                runUnlimitedPeriodRound(rnd, inserter, counts);
             }
         });
         LOG.info().$("fuzz: unlimited period backfill protection shapes ").$(counts.toString()).$();
@@ -297,9 +308,10 @@ public class MatViewBackfillProtectionFuzzTest extends AbstractCairoTest {
         // accepted and refused while it runs, among them backfills that a refresh starting at the base's first row would
         // replace if it did not plan again under the limit. The unlimited rounds' shapes of a limit that waits in the view's
         // WAL, over a fixed seed of their own, reach a backfill refused while an ALTER that adds the limit waits, ALTERs
-        // that add and remove the limit in one WAL apply run, and a restart while one that adds it waits. All run in one
-        // block: the restart opens a second engine on the table registry file, which the leak check's reset of the
-        // registry leaves unreadable to it.
+        // that add and remove the limit in one WAL apply run, and a restart while one that adds it waits. The backfills
+        // of all of them, over a fixed seed of their own, reach ones accepted and refused while queries hold every
+        // pooled reader of the view. All run in one block: the restart opens a second engine on the table registry
+        // file, which the leak check's reset of the registry leaves unreadable to it.
         final ShapeCounts counts = new ShapeCounts();
         final Rnd rnd = new Rnd(4242, 42);
         final PeriodShapeCounts periodCounts = new PeriodShapeCounts();
@@ -311,18 +323,19 @@ public class MatViewBackfillProtectionFuzzTest extends AbstractCairoTest {
         final Rnd unlimitedPeriodRnd = new Rnd(4245, 45);
         final UnappliedLimitChangeShapeCounts unappliedLimitCounts = new UnappliedLimitChangeShapeCounts();
         final Rnd unappliedLimitRnd = new Rnd(4247, 47);
+        final BackfillInserter inserter = new BackfillInserter(new Rnd(4249, 49));
         assertMemoryLeak(() -> {
             for (int round = 0; round < 8; round++) {
-                runRound(rnd, counts, false);
+                runRound(rnd, inserter, counts, false);
             }
             for (int round = 0; round < 12; round++) {
-                runPeriodRound(periodRnd, periodCounts, round % 3 == 2);
+                runPeriodRound(periodRnd, inserter, periodCounts, round % 3 == 2);
             }
             for (int round = 0; round < 8; round++) {
-                runUnlimitedRound(unlimitedRnd, pendingLimitRnd, unlimitedCounts);
+                runUnlimitedRound(unlimitedRnd, pendingLimitRnd, inserter, unlimitedCounts);
             }
             for (int round = 0; round < 8; round++) {
-                runUnlimitedPeriodRound(unlimitedPeriodRnd, unlimitedPeriodCounts);
+                runUnlimitedPeriodRound(unlimitedPeriodRnd, inserter, unlimitedPeriodCounts);
             }
             for (int round = 0; round < 20; round++) {
                 runUnappliedLimitChangeRound(unappliedLimitRnd, unappliedLimitCounts, round);
@@ -333,6 +346,7 @@ public class MatViewBackfillProtectionFuzzTest extends AbstractCairoTest {
         LOG.info().$("fuzz: unlimited backfill protection shapes ").$(unlimitedCounts.toString()).$();
         LOG.info().$("fuzz: unlimited period backfill protection shapes ").$(unlimitedPeriodCounts.toString()).$();
         LOG.info().$("fuzz: unapplied limit change shapes ").$(unappliedLimitCounts.toString()).$();
+        LOG.info().$("fuzz: backfill inserter shapes ").$(inserter.toString()).$();
         // the seed gives 3, 15, 13 and 5; the floors are half of each
         Assert.assertTrue(counts.toString(), counts.retreatThenRefreshBeforeApply >= 1);
         Assert.assertTrue(counts.toString(), counts.acceptedDuringRun >= 7);
@@ -375,18 +389,22 @@ public class MatViewBackfillProtectionFuzzTest extends AbstractCairoTest {
         Assert.assertTrue(unappliedLimitCounts.toString(), unappliedLimitCounts.immediateKickstart >= 2);
         Assert.assertTrue(unappliedLimitCounts.toString(), unappliedLimitCounts.fullRefresh >= 2);
         Assert.assertTrue(unappliedLimitCounts.toString(), unappliedLimitCounts.incrementalRefresh >= 2);
+        // the inserter's seed gives 77 and 45; the floors are half of each
+        Assert.assertTrue(inserter.toString(), inserter.acceptedWithoutFreeReader >= 38);
+        Assert.assertTrue(inserter.toString(), inserter.refusedWithoutFreeReader >= 22);
     }
 
     @Test
     public void testPeriodViewBackfillSurvivesPeriodRefreshesFuzz() throws Exception {
         // The period rounds, see the class comment; every third round on average ends with a restart.
         final Rnd rnd = TestUtils.generateRandom(LOG);
+        final BackfillInserter inserter = new BackfillInserter(TestUtils.generateRandom(LOG));
         final int rounds = Integer.getInteger(ROUNDS_PROPERTY, 3);
         final PeriodShapeCounts counts = new PeriodShapeCounts();
         assertMemoryLeak(() -> {
             for (int round = 0; round < rounds; round++) {
                 LOG.info().$("fuzz: period backfill protection round ").$(round).$();
-                runPeriodRound(rnd, counts, rnd.nextInt(3) == 0);
+                runPeriodRound(rnd, inserter, counts, rnd.nextInt(3) == 0);
             }
         });
         LOG.info().$("fuzz: period backfill protection shapes ").$(counts.toString()).$();
@@ -715,7 +733,7 @@ public class MatViewBackfillProtectionFuzzTest extends AbstractCairoTest {
         final String sym = "b" + r.nextSym++;
         final long anchorAtCheck = anchor(readTimestamp(engine, sqlExecutionContext, "SELECT max(ts) FROM base_price"), r.clock);
         try {
-            execute("INSERT INTO price_1h VALUES ('" + sym + "', 99.0, '" + ts(ts) + "')");
+            r.inserter.insert(engine, sqlExecutionContext, "INSERT INTO price_1h VALUES ('" + sym + "', 99.0, '" + ts(ts) + "')");
             r.accepted.put(sym, ts);
             r.acceptedBackfillFrontiers.put(sym, bucketEnd(ts) + r.limitHours * HOUR_MICROS);
             r.unappliedAnchors.put(sym, anchorAtCheck);
@@ -741,7 +759,7 @@ public class MatViewBackfillProtectionFuzzTest extends AbstractCairoTest {
         }
         final String sym = "b" + r.nextSym++;
         final long anchorAtCheck = anchor(readTimestamp(engine, sqlExecutionContext, "SELECT max(ts) FROM base_price"), r.clock);
-        execute("INSERT INTO price_1h VALUES ('" + sym + "', 99.0, '" + ts(ts) + "')");
+        r.inserter.insert(engine, sqlExecutionContext, "INSERT INTO price_1h VALUES ('" + sym + "', 99.0, '" + ts(ts) + "')");
         r.accepted.put(sym, ts);
         r.acceptedBackfillFrontiers.put(sym, bucketEnd(ts) + r.limitHours * HOUR_MICROS);
         r.unappliedAnchors.put(sym, anchorAtCheck);
@@ -916,7 +934,7 @@ public class MatViewBackfillProtectionFuzzTest extends AbstractCairoTest {
                 .noRandomAccess()
                 .returns("backfill_max_ts\n" + ts(backfillMaxTs) + '\n');
         // the floor without the period cap
-        final PeriodRound uncappedRound = new PeriodRound();
+        final PeriodRound uncappedRound = new PeriodRound(r.inserter);
         uncappedRound.clock = r.clock;
         uncappedRound.limitHours = r.limitHours;
         final long uncappedFloor = expectedBackfillMaxTs(uncappedRound, state, baseMax);
@@ -935,7 +953,7 @@ public class MatViewBackfillProtectionFuzzTest extends AbstractCairoTest {
             counts.backfillDuringPeriodRefresh++;
         }
         try {
-            engine.execute("INSERT INTO price_1h VALUES ('" + sym + "', 99.0, '" + ts(ts) + "')", context);
+            r.inserter.insert(engine, context, "INSERT INTO price_1h VALUES ('" + sym + "', 99.0, '" + ts(ts) + "')");
             Assert.assertTrue("backfill accepted above backfill_max_ts " + ts(backfillMaxTs) + ": " + sym + " at " + ts(ts), isAcceptable);
             r.accepted.put(sym, ts);
             r.unapplied.add(sym);
@@ -1266,8 +1284,8 @@ public class MatViewBackfillProtectionFuzzTest extends AbstractCairoTest {
         assertCommittedFloor(r, viewState(engine), runStagedBoundary[0], runLimitHours);
     }
 
-    private void runRound(Rnd rnd, ShapeCounts counts, boolean isRestartRound) throws Exception {
-        final Round r = new Round();
+    private void runRound(Rnd rnd, BackfillInserter inserter, ShapeCounts counts, boolean isRestartRound) throws Exception {
+        final Round r = new Round(inserter);
         r.committedFloors.add(floorKey(r.committedFloor, r.committedFloorLimitHours));
         r.clock = START_MICROS + rnd.nextInt(48) * HOUR_MICROS;
         setClock(r);
@@ -1368,8 +1386,8 @@ public class MatViewBackfillProtectionFuzzTest extends AbstractCairoTest {
         counts.refused += r.refused.size();
     }
 
-    private void runPeriodRound(Rnd rnd, PeriodShapeCounts counts, boolean isRestartRound) throws Exception {
-        final PeriodRound r = new PeriodRound();
+    private void runPeriodRound(Rnd rnd, BackfillInserter inserter, PeriodShapeCounts counts, boolean isRestartRound) throws Exception {
+        final PeriodRound r = new PeriodRound(inserter);
         r.clock = START_MICROS + rnd.nextInt(48) * HOUR_MICROS + rnd.nextInt(60) * MINUTE_MICROS;
         r.maxClock = r.clock;
         setClock(r);
@@ -1479,8 +1497,8 @@ public class MatViewBackfillProtectionFuzzTest extends AbstractCairoTest {
 
     // A round whose view refreshes IMMEDIATE and starts without REFRESH LIMIT and without a period, see the class comment.
     // It uses the round model's accepted, refused and may-be-overwritten backfills, clock, limit and counters only.
-    private void runUnlimitedPeriodRound(Rnd rnd, UnlimitedShapeCounts counts) throws Exception {
-        final Round r = new Round();
+    private void runUnlimitedPeriodRound(Rnd rnd, BackfillInserter inserter, UnlimitedShapeCounts counts) throws Exception {
+        final Round r = new Round(inserter);
         r.clock = START_MICROS + rnd.nextInt(48) * HOUR_MICROS + rnd.nextInt(60) * MINUTE_MICROS;
         setClock(r);
         execute("CREATE TABLE base_price (sym SYMBOL, price DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
@@ -1568,8 +1586,8 @@ public class MatViewBackfillProtectionFuzzTest extends AbstractCairoTest {
     // A round whose view starts without REFRESH LIMIT, see the class comment. It uses the round model's accepted,
     // refused and may-be-overwritten backfills, clock, limit and counters only. pendingLimitRnd draws the shapes of a
     // limit that waits in the view's WAL.
-    private void runUnlimitedRound(Rnd rnd, Rnd pendingLimitRnd, UnlimitedShapeCounts counts) throws Exception {
-        final Round r = new Round();
+    private void runUnlimitedRound(Rnd rnd, Rnd pendingLimitRnd, BackfillInserter inserter, UnlimitedShapeCounts counts) throws Exception {
+        final Round r = new Round(inserter);
         r.pendingLimitRnd = pendingLimitRnd;
         r.clock = START_MICROS + rnd.nextInt(48) * HOUR_MICROS;
         setClock(r);
@@ -1659,7 +1677,7 @@ public class MatViewBackfillProtectionFuzzTest extends AbstractCairoTest {
         }
         final String sym = "b" + r.nextSym++;
         try {
-            execute("INSERT INTO price_1h VALUES ('" + sym + "', 99.0, '" + ts(ts) + "')");
+            r.inserter.insert(engine, sqlExecutionContext, "INSERT INTO price_1h VALUES ('" + sym + "', 99.0, '" + ts(ts) + "')");
             r.accepted.put(sym, ts);
             if (isDuringUnlimitedRun) {
                 counts.acceptedDuringUnlimitedRun++;
@@ -1966,12 +1984,47 @@ public class MatViewBackfillProtectionFuzzTest extends AbstractCairoTest {
         currentMicros = r.clock;
     }
 
+    // Executes the INSERTs of the backfills, a quarter of them while queries hold every pooled reader of the view, and
+    // counts those by their outcome. An Rnd of its own draws them, which keeps the rounds that each seed of the other
+    // Rnds draws.
+    private static class BackfillInserter {
+        private final Rnd rnd;
+        private int acceptedWithoutFreeReader;
+        private int refusedWithoutFreeReader;
+
+        private BackfillInserter(Rnd rnd) {
+            this.rnd = rnd;
+        }
+
+        @Override
+        public String toString() {
+            return "[acceptedWithoutFreeReader=" + acceptedWithoutFreeReader
+                    + ", refusedWithoutFreeReader=" + refusedWithoutFreeReader
+                    + ']';
+        }
+
+        private void insert(CairoEngine engine, SqlExecutionContext context, String sql) throws SqlException {
+            if (rnd.nextInt(4) > 0) {
+                engine.execute(sql, context);
+                return;
+            }
+            try (ExhaustedReaderPool ignored = new ExhaustedReaderPool(engine, engine.verifyTableName("price_1h"))) {
+                engine.execute(sql, context);
+                acceptedWithoutFreeReader++;
+            } catch (CairoException e) {
+                refusedWithoutFreeReader++;
+                throw e;
+            }
+        }
+    }
+
     private static class Round {
         final Map<String, Long> accepted = new HashMap<>();
         // the accepted-backfill frontier each accepted backfill records at its check: its bucket end plus the limit
         final Map<String, Long> acceptedBackfillFrontiers = new HashMap<>();
         // the committed floors and their limits that the view's state held, the initial none included
         final Set<String> committedFloors = new HashSet<>();
+        final BackfillInserter inserter;
         final Set<String> mayBeOverwritten = new HashSet<>();
         final Set<String> refused = new HashSet<>();
         // the anchor min(max(base_ts), now) each accepted backfill was checked against, while its WAL has not applied
@@ -1990,10 +2043,15 @@ public class MatViewBackfillProtectionFuzzTest extends AbstractCairoTest {
         int nextSym;
         // draws the shapes of a limit that waits in the view's WAL in an unlimited round, null in every other round
         Rnd pendingLimitRnd;
+
+        private Round(BackfillInserter inserter) {
+            this.inserter = inserter;
+        }
     }
 
     private static class PeriodRound {
         final Map<String, Long> accepted = new HashMap<>();
+        final BackfillInserter inserter;
         final Set<String> mayBeOverwritten = new HashSet<>();
         final Set<String> refused = new HashSet<>();
         // the accepted backfills that the view's WAL has not applied
@@ -2022,6 +2080,10 @@ public class MatViewBackfillProtectionFuzzTest extends AbstractCairoTest {
         int nextSym;
         // PERIOD_IMMEDIATE, PERIOD_EVERY or PERIOD_MANUAL
         int refreshType;
+
+        private PeriodRound(BackfillInserter inserter) {
+            this.inserter = inserter;
+        }
     }
 
     private static class PeriodShapeCounts {

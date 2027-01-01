@@ -419,7 +419,8 @@ class WalEventWriter implements Closeable {
             @Nullable LongList refreshIntervals,
             long refreshIntervalsBaseTxn,
             int baseTableId,
-            @Nullable CharSequence backlogLostReason
+            @Nullable CharSequence backlogLostReason,
+            boolean hasTruncateKeptIntervals
     ) {
         startOffset = eventMem.getAppendOffset() - Integer.BYTES;
         eventMem.putLong(txn);
@@ -442,6 +443,7 @@ class WalEventWriter implements Closeable {
             // Trailing fields: older readers stop at the record's length, which the size prefix gives.
             eventMem.putInt(baseTableId);
             eventMem.putStr(backlogLostReason);
+            eventMem.putBool(hasTruncateKeptIntervals);
         }
         eventMem.putInt(startOffset, (int) (eventMem.getAppendOffset() - startOffset));
         eventMem.putInt(-1);

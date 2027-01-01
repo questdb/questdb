@@ -101,6 +101,27 @@ public class MatViewUpgradeTest extends AbstractCairoTest {
             2024-01-02T10:00:00.000000Z\tb\t1
             """;
     private static final String FIXTURE = "/migration/mat_views_10.1.0.zip";
+    /**
+     * The data directory of a QuestDB 8.3.3 server run with {@code cairo.mat.view.enabled=true}, after these statements:
+     * <pre>
+     * CREATE TABLE base (sym SYMBOL, price DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL;
+     * CREATE MATERIALIZED VIEW v AS (SELECT ts, sym, last(price) AS price FROM base SAMPLE BY 1h) PARTITION BY DAY;
+     * INSERT INTO base VALUES ('a', 1.0, '2024-01-01T00:10:00.000000Z'), ('b', 2.0, '2024-01-02T00:10:00.000000Z'),
+     *     ('c', 3.0, '2024-01-03T00:10:00.000000Z'), ('d', 4.0, '2024-01-04T00:10:00.000000Z');
+     * CREATE TABLE dbase (sym SYMBOL, price DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL;
+     * CREATE MATERIALIZED VIEW dv AS (SELECT ts, sym, last(price) AS price FROM dbase
+     *     SAMPLE BY 1d ALIGN TO CALENDAR TIME ZONE 'Europe/Berlin' WITH OFFSET '02:30') PARTITION BY DAY;
+     * INSERT INTO dbase VALUES ('a', 1.0, '2023-03-25T06:00:00.000000Z'), ('a', 2.0, '2023-03-26T06:00:00.000000Z'),
+     *     ('a', 3.0, '2023-03-27T06:00:00.000000Z');
+     * CREATE TABLE sbase (sym SYMBOL, price DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL;
+     * CREATE MATERIALIZED VIEW sv AS (SELECT ts, sym, last(price) AS price FROM sbase
+     *     SAMPLE BY 1d ALIGN TO CALENDAR TIME ZONE 'America/Santiago') PARTITION BY DAY;
+     * INSERT INTO sbase VALUES ('a', 1.0, '2024-09-06T12:00:00.000000Z'), ('a', 2.0, '2024-09-07T12:00:00.000000Z'),
+     *     ('a', 3.0, '2024-09-08T12:00:00.000000Z'), ('a', 4.0, '2024-09-09T12:00:00.000000Z'), ('a', 5.0, '2024-09-10T12:00:00.000000Z');
+     * </pre>
+     * The timestamp and the symbol of each view are upsert keys. {@link MatViewSealedZoneTest} runs on it.
+     */
+    static final String FIXTURE_8_3_3 = "/migration/mat_views_8.3.3.zip";
     private static final String GEN_MV_AFTER_INSERTS = """
             ts\tsym\tavg\tmax
             2024-01-01T00:00:00.000000Z\ta\t3.8333333333333335\t60.0
@@ -187,7 +208,7 @@ public class MatViewUpgradeTest extends AbstractCairoTest {
     public void testUpgradeKeepsViewsValidAndWritingTheSameValues() throws Exception {
         assertMemoryLeak(() -> {
             final String root = temp.newFolder().getAbsolutePath();
-            unzipFixture(root);
+            unzipFixture(FIXTURE, root);
             final DefaultTestCairoConfiguration conf = new DefaultTestCairoConfiguration(root) {
                 @Override
                 public int getCommitMode() {
@@ -315,9 +336,9 @@ public class MatViewUpgradeTest extends AbstractCairoTest {
         Assert.assertNull(viewName, state.getRecordProjectionForTesting());
     }
 
-    private static void unzipFixture(String root) throws IOException {
+    static void unzipFixture(String fixture, String root) throws IOException {
         final byte[] buffer = new byte[64 * 1024];
-        try (InputStream is = MatViewUpgradeTest.class.getResourceAsStream(FIXTURE)) {
+        try (InputStream is = MatViewUpgradeTest.class.getResourceAsStream(fixture)) {
             Assert.assertNotNull(is);
             try (ZipInputStream zip = new ZipInputStream(is)) {
                 ZipEntry entry;

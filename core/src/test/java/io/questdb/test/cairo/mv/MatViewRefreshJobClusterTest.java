@@ -24,6 +24,8 @@
 
 package io.questdb.test.cairo.mv;
 
+import io.questdb.cairo.DefaultCairoConfiguration;
+import io.questdb.cairo.mv.MatViewBacklog;
 import io.questdb.cairo.mv.MatViewRefreshJob;
 import io.questdb.std.LongList;
 import org.junit.Assert;
@@ -89,6 +91,102 @@ public class MatViewRefreshJobClusterTest {
     public void testComputeStepsPointInterval() {
         // Point interval at 100: width 0 -> max(1, 0/10 + 1) = 1.
         Assert.assertEquals(list(1), perClusterSteps(list(100, 100), 10, 50));
+    }
+
+    @Test
+    public void testCapIntervalsWithBarriers() {
+        final DefaultCairoConfiguration cap3 = new DefaultCairoConfiguration(null) {
+            @Override
+            public int getMatViewMaxRefreshIntervals() {
+                return 3;
+            }
+        };
+        final DefaultCairoConfiguration cap1 = new DefaultCairoConfiguration(null) {
+            @Override
+            public int getMatViewMaxRefreshIntervals() {
+                return 1;
+            }
+        };
+
+        // Under cap: untouched.
+        final LongList underCap = list(10, 20, 30, 40, 50, 60);
+        MatViewBacklog.capIntervals(cap3, underCap, list(25));
+        Assert.assertEquals(list(10, 20, 30, 40, 50, 60), underCap);
+
+        // Null and empty barriers squash the newest intervals into the last slot.
+        final LongList noBarriers = list(10, 20, 30, 40, 50, 60, 70, 80);
+        MatViewBacklog.capIntervals(cap3, noBarriers, null);
+        Assert.assertEquals(list(10, 20, 30, 40, 50, 80), noBarriers);
+
+        final LongList emptyBarriers = list(10, 20, 30, 40, 50, 60, 70, 80);
+        MatViewBacklog.capIntervals(cap3, emptyBarriers, new LongList());
+        Assert.assertEquals(list(10, 20, 30, 40, 50, 80), emptyBarriers);
+
+        // Barrier between sealed [10..60] (3 intervals) and rebuilt [100..110] (1 interval):
+        // squashes the last two sealed intervals [30, 40] and [50, 60] instead of bridging across barrier 100.
+        final LongList sealedAndRebuilt = list(10, 20, 30, 40, 50, 60, 100, 110);
+        MatViewBacklog.capIntervals(cap3, sealedAndRebuilt, list(100));
+        Assert.assertEquals(list(10, 20, 30, 60, 100, 110), sealedAndRebuilt);
+
+        // When rebuilt side has the excess intervals, squashes the rebuilt side first and leaves sealed intact.
+        final LongList sealedAndManyRebuilt = list(10, 20, 100, 110, 120, 130, 140, 150);
+        MatViewBacklog.capIntervals(cap3, sealedAndManyRebuilt, list(100));
+        Assert.assertEquals(list(10, 20, 100, 110, 120, 150), sealedAndManyRebuilt);
+
+        // Barrier equal to prevHi does not block merge; trailing barrier after last interval is skipped.
+        final LongList edgeBarriers = list(10, 20, 30, 40, 50, 60, 70, 80);
+        MatViewBacklog.capIntervals(cap3, edgeBarriers, list(5, 20, 60, 200));
+        Assert.assertEquals(list(10, 20, 30, 40, 50, 80), edgeBarriers);
+
+        // maxIntervals=1 with a barrier keeps one interval on each side rather than bridging across the barrier.
+        final LongList capOneSplit = list(10, 20, 30, 40, 100, 110, 120, 130);
+        MatViewBacklog.capIntervals(cap1, capOneSplit, list(100));
+        Assert.assertEquals(list(10, 40, 100, 130), capOneSplit);
+
+        // Multiple barriers with excess on every side stay disjoint across every barrier.
+        final LongList multiBarrier = list(10, 20, 30, 40, 100, 110, 200, 210);
+        MatViewBacklog.capIntervals(cap1, multiBarrier, list(100, 200));
+        Assert.assertEquals(list(10, 40, 100, 110, 200, 210), multiBarrier);
+
+        // When no pair can merge (every gap crosses a barrier), intervals stay untouched in place.
+        final LongList unmergeable = list(10, 20, 100, 110);
+        MatViewBacklog.capIntervals(cap1, unmergeable, list(100));
+        Assert.assertEquals(list(10, 20, 100, 110), unmergeable);
+    }
+
+    @Test
+    public void testClusterBarriersBlockMergeAcrossThresholdAndMaxClusters() {
+        // Barriers at 100 and 200 split [10, 50], [60, 99] from [100, 120], [130, 150]
+        // and from [210, 220], [230, 240], even with a huge threshold and maxClusters=1.
+        final LongList intervals = list(
+                10, 50,
+                60, 99,
+                100, 120,
+                130, 150,
+                210, 220,
+                230, 240
+        );
+        final LongList barriers = list(100, 200);
+        final LongList clustered = new LongList();
+        final int clusters = MatViewRefreshJob.clusterIntervals(intervals, clustered, 1_000_000, 1, barriers);
+        Assert.assertEquals(3, clusters);
+        Assert.assertEquals(list(10, 99, 100, 150, 210, 240), clustered);
+    }
+
+    @Test
+    public void testClusterBarriersEdgeCases() {
+        // Empty barriers behave identically to null barriers.
+        final LongList intervals = list(10, 20, 25, 30, 35, 40);
+        final LongList clustered = new LongList();
+        Assert.assertEquals(1, MatViewRefreshJob.clusterIntervals(intervals, clustered, 1_000, 8, new LongList()));
+        Assert.assertEquals(list(10, 40), clustered);
+
+        // A barrier equal to prevHi (20) does not satisfy prevHi < b <= lo, so [10, 20] and [25, 30] merge;
+        // multiple barriers before prevHi (5, 10, 15) are skipped; multiple barriers inside one gap (32, 34)
+        // still split [25, 30] from [35, 40]; a trailing barrier (100) after the last interval has no effect.
+        final LongList barriers = list(5, 10, 15, 20, 32, 34, 100);
+        Assert.assertEquals(2, MatViewRefreshJob.clusterIntervals(intervals, clustered, 1_000, 1, barriers));
+        Assert.assertEquals(list(10, 30, 35, 40), clustered);
     }
 
     @Test

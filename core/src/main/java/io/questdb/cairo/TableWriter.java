@@ -2865,8 +2865,11 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
 
         final int partitionIndex = txWriter.getLogicalPartitionFirstIndex(partitionTimestamp);
         if (partitionIndex < 0) {
+            // SQL does not check that a WAL table's partition exists, the WAL apply does: it stops the statement at
+            // this partition (leaving earlier listed ones converted), as it does for DROP PARTITION of a missing
+            // partition, instead of suspending the table.
             formatPartitionForTimestamp(partitionTimestamp, -1);
-            throw CairoException.nonCritical().put("cannot convert partition to parquet, partition does not exist [table=").put(tableToken.getTableName())
+            throw CairoException.partitionManipulationRecoverable().put("cannot convert partition to parquet, partition does not exist [table=").put(tableToken.getTableName())
                     .put(", partition=").put(utf8Sink).put(']');
         }
 
@@ -3035,8 +3038,9 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         partitionTimestamp = txWriter.getLogicalPartitionTimestamp(partitionTimestamp);
         final int partitionIndex = txWriter.getLogicalPartitionFirstIndex(partitionTimestamp);
         if (partitionIndex < 0) {
+            // as in convertPartitionNativeToParquet()
             formatPartitionForTimestamp(partitionTimestamp, -1);
-            throw CairoException.nonCritical().put("cannot convert parquet partition to native, partition does not exist [table=").put(tableToken.getTableName())
+            throw CairoException.partitionManipulationRecoverable().put("cannot convert parquet partition to native, partition does not exist [table=").put(tableToken.getTableName())
                     .put(", partition=").put(utf8Sink)
                     .put(']');
         }
@@ -3048,9 +3052,13 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         // logical partition and sits at the floor.
         assert txWriter.getPartitionTimestampByIndex(partitionIndex) == partitionTimestamp;
 
+        // SQL refuses a read-only partition before WAL. A seal sequenced between the statement's compile and its apply
+        // makes the partition read-only too late for that check; WAL apply tolerates it and stops the statement at the
+        // refused partition while keeping earlier partitions in the list converted, as every node that applies the seal
+        // first does.
         if (txWriter.isPartitionReadOnly(partitionIndex)) {
             formatPartitionForTimestamp(partitionTimestamp, -1);
-            throw CairoException.nonCritical().put("cannot convert read-only partition to native [table=")
+            throw CairoException.partitionManipulationRecoverable().put("cannot convert read-only partition to native [table=")
                     .put(tableToken.getTableName())
                     .put(", partition=").put(utf8Sink)
                     .put(']');
@@ -4341,6 +4349,10 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         return txWriter.getRowCount();
     }
 
+    public long getCommittedSeqTxn() {
+        return txWriter.getCommittedSeqTxn();
+    }
+
     public long getSeqTxn() {
         return txWriter.getSeqTxn();
     }
@@ -4752,6 +4764,58 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
 
     public boolean isPartitionParquet(int partitionIndex) {
         return txWriter.isPartitionParquet(partitionIndex);
+    }
+
+    /**
+     * Returns true when {@code [loTs, hiTsExcl)} reaches a logical partition that has at least one read-only physical
+     * part and room for new rows: either an existing writable part, or a first physical part that starts strictly after
+     * the logical partition's floor (leaving a writable leading gap). {@link #removeWritablePartitions()} keeps the
+     * entire logical partition whenever it has a read-only part, so WAL apply cannot skip a data commit reaching such
+     * a partition before a {@code TRUNCATE}.
+     */
+    public boolean overlapsReadOnlyPartitionWithWritableSpace(long loTs, long hiTsExcl) {
+        final int n = txWriter.getPartitionCount();
+        if (n == 0 || partitionBy == PartitionBy.NONE || loTs >= hiTsExcl) {
+            return false;
+        }
+        int i;
+        if (loTs <= txWriter.getPartitionTimestampByIndex(0)) {
+            i = 0;
+        } else {
+            final long startLogicalLo = txWriter.getLogicalPartitionTimestamp(loTs);
+            final int lookup = txWriter.findAttachedPartitionIndexByLoTimestamp(startLogicalLo);
+            i = lookup < 0 ? -lookup - 1 : lookup;
+        }
+        while (i < n) {
+            final long firstPartTs = txWriter.getPartitionTimestampByIndex(i);
+            final long logicalLo = txWriter.getLogicalPartitionTimestamp(firstPartTs);
+            if (logicalLo >= hiTsExcl) {
+                return false;
+            }
+            boolean hasReadOnly = false;
+            boolean hasWritable = false;
+            while (i < n && txWriter.getLogicalPartitionTimestamp(txWriter.getPartitionTimestampByIndex(i)) == logicalLo) {
+                if (txWriter.isPartitionReadOnly(i)) {
+                    hasReadOnly = true;
+                } else {
+                    hasWritable = true;
+                }
+                i++;
+            }
+            if (hasReadOnly && (hasWritable || (firstPartTs > logicalLo && loTs < firstPartTs))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public boolean hasReadOnlyPartition() {
+        for (int i = 0, n = txWriter.getPartitionCount(); i < n; i++) {
+            if (txWriter.isPartitionReadOnly(i)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     public boolean isPartitionReadOnly(int partitionIndex) {
@@ -5299,6 +5363,64 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         }
 
         LOG.info().$("removed all partitions (soft truncated) [name=").$(tableToken).I$();
+    }
+
+    /**
+     * Removes the partitions as {@link #removeAllPartitions()} does, but keeps every logical partition that has a
+     * read-only part, with all its parts and rows. The WAL apply of a materialized view's TRUNCATE calls it: the
+     * TRUNCATE clears the writable partitions before a full refresh rebuilds them, and read-only view partitions are
+     * final. A writable part of a logical partition that has a read-only one stays too, so that the refresh's replace
+     * commit of the partition can replace its rows: once the part is gone, the commit's rows for it would land in the
+     * read-only part, which skips them.
+     */
+    public void removeWritablePartitions() {
+        if (!hasReadOnlyPartition()) {
+            removeAllPartitions();
+            return;
+        }
+
+        partitionRemoveCandidates.clear();
+        // commit changes, there may be uncommitted rows of any partition
+        commit();
+
+        // Removing a partition shifts the ones after it down, so partitionIndex stays on the next part to look at.
+        // Removing from the front reads the next partition's min timestamp, removing the last partition reads the
+        // max timestamp of the one before; a partition in the middle needs no read.
+        boolean isRemoved = false;
+        int keptCount = 0;
+        int partitionIndex = 0;
+        while (partitionIndex < txWriter.getPartitionCount()) {
+            final long logicalPartitionTimestamp = txWriter.getLogicalPartitionTimestamp(
+                    txWriter.getPartitionTimestampByIndex(partitionIndex)
+            );
+            int partCount = 0;
+            boolean isReadOnly = false;
+            for (int i = partitionIndex, n = txWriter.getPartitionCount(); i < n; i++) {
+                if (txWriter.getLogicalPartitionTimestamp(txWriter.getPartitionTimestampByIndex(i)) != logicalPartitionTimestamp) {
+                    break;
+                }
+                isReadOnly |= txWriter.isPartitionReadOnly(i);
+                partCount++;
+            }
+            if (isReadOnly) {
+                keptCount += partCount;
+                partitionIndex += partCount;
+                continue;
+            }
+            for (int i = 0; i < partCount; i++) {
+                final boolean isPartRemoved = dropPartitionByExactTimestamp(txWriter.getPartitionTimestampByIndex(partitionIndex));
+                // the drop finds the part by the timestamp the partition table lists for it
+                assert isPartRemoved;
+            }
+            isRemoved = true;
+        }
+        if (isRemoved) {
+            commitRemovePartitionOperation(false);
+        }
+
+        LOG.info().$("removed partitions that are not read-only (soft truncated) [name=").$(tableToken)
+                .$(", keptPartitions=").$(keptCount)
+                .I$();
     }
 
     @Override
@@ -6013,9 +6135,6 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         if (tableFormat == TableUtils.TABLE_FORMAT_PARQUET) {
             if (!metadata.isWalEnabled()) {
                 throw CairoException.nonCritical().put("FORMAT PARQUET is only supported on WAL tables");
-            }
-            if (tableToken.isMatView()) {
-                throw CairoException.nonCritical().put("FORMAT PARQUET is not supported on materialized views");
             }
         }
         commit();
@@ -15549,7 +15668,11 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                         CharSequence tsColumnName = metadata.getColumnName(metadata.getTimestampIndex());
                         if (!readCompositePartitionBoundaryTimestamp(0, path, tsColumnName, false)
                                 && !readDeltaParquetBaseMinMaxTimestamps(0)) {
-                            readPartitionMinMaxTimestamps(firstPartitionTimestamp, path, tsColumnName, txWriter.isPartitionParquet(0), -1, partitionSize);
+                            // The committed size, not the length of the local data.parquet: a remotely served
+                            // partition has only its _pm here.
+                            final boolean isParquet = txWriter.isPartitionParquet(0);
+                            final long parquetFileSize = isParquet ? txWriter.getPartitionParquetFileSize(0) : -1L;
+                            readPartitionMinMaxTimestamps(firstPartitionTimestamp, path, tsColumnName, isParquet, parquetFileSize, partitionSize);
                         }
                         includeDeltaTimestampBounds(0);
                         txWriter.minTimestamp = attachMinTimestamp;
@@ -15563,7 +15686,9 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                         CharSequence tsColumnName = metadata.getColumnName(metadata.getTimestampIndex());
                         if (!readCompositePartitionBoundaryTimestamp(lastPartitionIndex, path, tsColumnName, true)
                                 && !readDeltaParquetBaseMinMaxTimestamps(lastPartitionIndex)) {
-                            readPartitionMinMaxTimestamps(lastPartitionTimestamp, path, tsColumnName, txWriter.isPartitionParquet(lastPartitionIndex), -1, partitionSize);
+                            final boolean isParquet = txWriter.isPartitionParquet(lastPartitionIndex);
+                            final long parquetFileSize = isParquet ? txWriter.getPartitionParquetFileSize(lastPartitionIndex) : -1L;
+                            readPartitionMinMaxTimestamps(lastPartitionTimestamp, path, tsColumnName, isParquet, parquetFileSize, partitionSize);
                         }
                         includeDeltaTimestampBounds(lastPartitionIndex);
                         txWriter.maxTimestamp = attachMaxTimestamp;
@@ -16929,7 +17054,11 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                         continue;
                     }
                     if (partitionIsReadOnly) {
-                        if (metadata.isWalEnabled() && srcOooBatchRowSize > 0 && isDeduplicationEnabled()) {
+                        // Views that QuestDB 8.2.3 to 8.3.3 created have dedup keys. A replace commit does not deduplicate,
+                        // and the skip below loses no row that a user wrote: a refresh computes the rows of its commit from
+                        // the base table, and those of a row expiry cleanup's commit are in the partition already.
+                        final boolean isMatViewReplaceCommit = isCommitReplaceMode() && tableToken.isMatView();
+                        if (!isMatViewReplaceCommit && metadata.isWalEnabled() && srcOooBatchRowSize > 0 && isDeduplicationEnabled()) {
                             // Dedup rows may replace sealed rows: fail the transaction so WAL apply
                             // rolls it back and suspends the table instead of dropping them.
                             // A sealed partition's read-only flag is sequenced, so every instance fails
@@ -16940,9 +17069,12 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                                     .put(", rowCount=").put(srcOooBatchRowSize)
                                     .put(']');
                         }
-                        // move over read-only partitions
-                        LOG.critical()
-                                .$("o3 ignoring write on read-only partition [table=").$(tableToken)
+                        // Move over read-only partitions. A materialized view's refresh leaves the read-only
+                        // partitions out of its replace commits, but a seal sequenced after the refresh read the
+                        // view's partitions still applies before the commit, so for a view's replace commit the skip
+                        // is an expected race rather than an incident. Everything else keeps the alarm.
+                        final LogRecord log = isMatViewReplaceCommit ? LOG.info() : LOG.critical();
+                        log.$("o3 ignoring write on read-only partition [table=").$(tableToken)
                                 .$(", timestamp=").$ts(timestampDriver, partitionTimestamp)
                                 .$(", numRows=").$(srcOooBatchRowSize)
                                 .$();

@@ -472,13 +472,15 @@ public class MatViewPartitionClipTest extends AbstractCairoTest {
         // Performance property: a refresh whose working interval crosses partition gaps in which the view holds no
         // row, here the gaps of a base that never held rows there, writes as many REPLACE_RANGE commits as the same
         // refresh over a base without gaps, for an incremental refresh, a user RANGE and the min..max recompute alike.
+        // The view's partitions are native or in Parquet, and the gaps lie between them or inside of one.
         setProperty(PropertyKey.DEBUG_MAT_VIEW_REFRESH_MISSING_WAL_FILES_FATAL, "false");
         assertMemoryLeak(() -> {
-            assertGapsWithoutViewRowsCostNoCommits(1);
-            assertGapsWithoutViewRowsCostNoCommits(3);
+            for (String partitionClause : new String[]{"DAY", "DAY FORMAT PARQUET", "MONTH FORMAT PARQUET"}) {
+                assertGapsWithoutViewRowsCostNoCommits(1, partitionClause);
+                assertGapsWithoutViewRowsCostNoCommits(3, partitionClause);
+            }
         });
     }
-
 
     @Test
     public void testIncrementalRefreshAfterDstGapAcrossZones() throws Exception {
@@ -1001,10 +1003,9 @@ public class MatViewPartitionClipTest extends AbstractCairoTest {
 
     @Test
     public void testParquetViewPartitionKeepsGapCommit() throws Exception {
-        // The view keeps its row of 2024-01-02, a day the base drops, in a partition that is in Parquet, as a storage
-        // policy can leave it. The gap check reads only native timestamps and counts a Parquet partition it reaches as
-        // holding rows, so a user RANGE keeps a commit for that gap, and joins the days around 2024-01-04, which never
-        // held rows. Neither commit reaches the Parquet partition, which a replace commit cannot change.
+        // The view keeps its row of 2024-01-02, a day the base drops, in a partition that is in Parquet. The gap check
+        // finds the row there, so a user RANGE keeps a commit for that gap, and joins the days around 2024-01-04, which
+        // never held rows. Neither commit reaches the Parquet partition.
         assertMemoryLeak(() -> {
             currentMicros = parseFloorPartialTimestamp("2024-01-06T00:00:00.000000Z");
             createBase("DAY", null);
@@ -1031,6 +1032,50 @@ public class MatViewPartitionClipTest extends AbstractCairoTest {
                             2024-01-02\ttrue
                             2024-01-03\tfalse
                             2024-01-05\tfalse
+                            """);
+
+            final long viewTxns = walTxnCount("price_1h");
+            execute("REFRESH MATERIALIZED VIEW price_1h RANGE FROM '2024-01-01T00:00:00.000000Z' TO '2024-01-06T00:00:00.000000Z'");
+            drainWalAndMatViewQueues();
+            assertWalTxnCount("price_1h", viewTxns + 2);
+            assertViewRows("""
+                    ts\tsym\tprice
+                    2024-01-01T00:00:00.000000Z\ta\t1.0
+                    2024-01-02T00:00:00.000000Z\tb\t2.0
+                    2024-01-03T00:00:00.000000Z\tc\t3.0
+                    2024-01-05T00:00:00.000000Z\te\t5.0
+                    """);
+            assertViewValid();
+        });
+    }
+
+    @Test
+    public void testParquetViewPartitionKeepsRowsInsideDroppedGap() throws Exception {
+        // The month partition of a FORMAT PARQUET view holds the row of 2024-01-02, a day the base drops, between rows
+        // that a user RANGE recomputes. The gap check reads the partition's timestamps: it finds the row, so the RANGE
+        // keeps a commit for that gap and the view its row, and it finds none on 2024-01-04, which never held rows, so
+        // the days around it share a commit.
+        assertMemoryLeak(() -> {
+            currentMicros = parseFloorPartialTimestamp("2024-01-06T00:00:00.000000Z");
+            createBase("DAY", null);
+            createView("1h", "MONTH FORMAT PARQUET");
+            execute("""
+                    INSERT INTO base VALUES
+                    ('a', 1.0, '2024-01-01T00:10:00.000000Z'),
+                    ('b', 2.0, '2024-01-02T00:10:00.000000Z'),
+                    ('c', 3.0, '2024-01-03T00:10:00.000000Z'),
+                    ('e', 5.0, '2024-01-05T00:10:00.000000Z')
+                    """);
+            drainWalAndMatViewQueues();
+            execute("ALTER TABLE base DROP PARTITION LIST '2024-01-02'");
+            drainWalAndMatViewQueues();
+            assertQuery("SELECT name, isParquet, numRows FROM table_partitions('price_1h')")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            name\tisParquet\tnumRows
+                            2024-01\ttrue\t4
                             """);
 
             final long viewTxns = walTxnCount("price_1h");
@@ -2664,13 +2709,13 @@ public class MatViewPartitionClipTest extends AbstractCairoTest {
     // same three ways: incrementally, with a user RANGE and with the min..max recompute after missing
     // WAL files. The views hold no rows in the gaps, so each refresh of the view over the base with gaps
     // writes as many view WAL transactions as the same refresh over the dense base.
-    private void assertGapsWithoutViewRowsCostNoCommits(int gapCount) throws Exception {
+    private void assertGapsWithoutViewRowsCostNoCommits(int gapCount, String partitionClause) throws Exception {
         final int dayCount = 2 * gapCount + 1;
         final String dense = "dense" + gapCount;
         final String gappy = "gappy" + gapCount;
         for (String base : new String[]{dense, gappy}) {
             execute("CREATE TABLE " + base + " (sym SYMBOL, price DOUBLE, ts " + tsType() + ") TIMESTAMP(ts) PARTITION BY DAY WAL");
-            execute("CREATE MATERIALIZED VIEW " + base + "_v AS (SELECT ts, sym, last(price) AS price FROM " + base + " SAMPLE BY 1h) PARTITION BY DAY");
+            execute("CREATE MATERIALIZED VIEW " + base + "_v AS (SELECT ts, sym, last(price) AS price FROM " + base + " SAMPLE BY 1h) PARTITION BY " + partitionClause);
         }
         final StringBuilder denseRows = new StringBuilder();
         final StringBuilder gappyRows = new StringBuilder();
@@ -2722,7 +2767,14 @@ public class MatViewPartitionClipTest extends AbstractCairoTest {
                     base + "_v ORDER BY ts, sym",
                     "(SELECT ts, sym, last(price) AS price FROM " + base + " SAMPLE BY 1h) ORDER BY ts, sym"
             );
+            assertQuery("SELECT DISTINCT isParquet FROM table_partitions('" + base + "_v')")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("isParquet\n" + partitionClause.endsWith("PARQUET") + '\n');
+            execute("DROP MATERIALIZED VIEW " + base + "_v");
+            execute("DROP TABLE " + base);
         }
+        drainWalAndMatViewQueues();
     }
 
     // A MANUAL view queues changes to 2024-01-02 and 2024-01-03, and the base then drops 2024-01-02, which lies

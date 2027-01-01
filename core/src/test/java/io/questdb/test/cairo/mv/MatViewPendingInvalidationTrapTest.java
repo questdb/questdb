@@ -3204,6 +3204,47 @@ public class MatViewPendingInvalidationTrapTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testPeriodRefreshStoppedByInvalidationParksNothing() throws Exception {
+        // A pending invalidation stops a period refresh before the view lock and at its base reader, as it stops a
+        // user's range refresh. Unlike the latter, a period refresh parks nothing: it leaves the period the view reached
+        // as it was, so the view's next refresh re-includes the period.
+        assertMemoryLeak(() -> {
+            final MatViewFixture fixture = createFullRefreshedAutoPriceViewFixture();
+            final TableToken viewToken = fixture.viewToken();
+            final MatViewState state = fixture.state();
+            final MatViewStateStore store = engine.getMatViewStateStore();
+            final TableToken baseToken = engine.verifyTableName("base_price");
+            final AtomicInteger dequeuedTaskCount = new AtomicInteger();
+            try (MatViewRefreshJob job = createMatViewRefreshJob(engine)) {
+                job.setOnRefreshTaskDequeuedForTesting(dequeuedTaskCount::incrementAndGet);
+
+                // before the lock
+                state.markAsPendingInvalidationForTesting("covered invalidation", baseToken, 1, false);
+                store.enqueueRangeRefresh(viewToken, Numbers.LONG_NULL, Micros.DAY_MICROS);
+                drainMatViewQueue(job);
+                Assert.assertEquals("the stopped period refresh", 1, dequeuedTaskCount.get());
+                Assert.assertEquals("a period refresh parks nothing", 0, state.getParkedRangeRefreshCountForTesting());
+                clearPendingInvalidation(state);
+
+                // at the base reader, under the lock: the release wakes the INVALIDATE, which consumes the invalidation
+                final AtomicBoolean isPublished = new AtomicBoolean();
+                job.setOnHoldingLockForTesting(() -> {
+                    if (isPublished.compareAndSet(false, true)) {
+                        state.markAsPendingInvalidationForTesting("covered invalidation", baseToken, 1, false);
+                    }
+                });
+                store.enqueueRangeRefresh(viewToken, Numbers.LONG_NULL, Micros.DAY_MICROS);
+                drainMatViewQueue(job);
+                Assert.assertTrue("the period refresh must take the lock", isPublished.get());
+            }
+            Assert.assertEquals("then the stopped period refresh and the INVALIDATE", 3, dequeuedTaskCount.get());
+            assertNoRangeRefreshLeft(state);
+            Assert.assertFalse(state.hasPendingInvalidationReason());
+            Assert.assertFalse(state.isInvalid());
+        });
+    }
+
+    @Test
     public void testPeriodRefreshThatLosesTheLockIsDeferred() throws Exception {
         // The period timer enqueues a range refresh with no lower bound. When it loses the lock it goes back on
         // the queue as a deferral, like a user's range refresh, rather than leaving its run to the lock holder:
@@ -3361,6 +3402,178 @@ public class MatViewPendingInvalidationTrapTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testRangeRefreshMeetingCoveredInvalidationRunsAfterIt() throws Exception {
+        // REFRESH ... RANGE is the way to rebuild a view partition that ALTER MATERIALIZED VIEW ... DROP PARTITION
+        // removed. The bare-name guard's invalidation, which the view's last FULL refresh covers, is pending when the
+        // range refresh runs, which parks its range before the view lock without writing. The INVALIDATE consumes the
+        // invalidation, and the release of the view lock enqueues the range refresh, which rebuilds the day.
+        assertMemoryLeak(() -> {
+            final MatViewFixture fixture = createFullRefreshedAutoPriceViewFixture();
+            final MatViewState state = fixture.state();
+
+            dropViewDayAndQueueRangeRefresh();
+            publishCoveredInvalidation(fixture.viewToken(), state);
+            final AtomicInteger dequeuedTaskCount = new AtomicInteger();
+            try (MatViewRefreshJob job = createMatViewRefreshJob(engine)) {
+                job.setOnRefreshTaskDequeuedForTesting(dequeuedTaskCount::incrementAndGet);
+                drainMatViewQueue(job);
+            }
+            Assert.assertEquals("the stopped range refresh, the INVALIDATE and the range refresh again", 3, dequeuedTaskCount.get());
+            Assert.assertEquals("a range refresh does not move the refresh position", 1, state.getLastRefreshBaseTxn());
+            assertRangeRefreshedAfterSettledInvalidation(state);
+        });
+    }
+
+    @Test
+    public void testRangeRefreshMeetingDeclinedInvalidationRunsAfterIt() throws Exception {
+        // REFRESH ... RANGE of a view that never completed a refresh meets a pending invalidation, which the
+        // INVALIDATE handler then declines. The range refresh runs once the handler has declined it.
+        assertMemoryLeak(() -> {
+            final MatViewFixture fixture = createManualPriceViewAndDrainFixture();
+            final MatViewState state = fixture.state();
+
+            execute("REFRESH MATERIALIZED VIEW price_1h RANGE FROM '2024-09-10' TO '2024-09-11'");
+            publishDeclinedInvalidation(fixture.viewToken(), state);
+            final AtomicInteger dequeuedTaskCount = new AtomicInteger();
+            try (MatViewRefreshJob job = createMatViewRefreshJob(engine)) {
+                job.setOnRefreshTaskDequeuedForTesting(dequeuedTaskCount::incrementAndGet);
+                drainMatViewQueue(job);
+            }
+            Assert.assertEquals("the stopped range refresh, the INVALIDATE and the range refresh again", 3, dequeuedTaskCount.get());
+            Assert.assertEquals("a range refresh does not move the refresh position", -1, state.getLastRefreshBaseTxn());
+            assertRangeRefreshedAfterSettledInvalidation(state);
+        });
+    }
+
+    @Test
+    public void testRangeRefreshMeetingInvalidationSettledBeforeItsParkRunsAtOnce() throws Exception {
+        // The invalidation is settled, and the settler's release has found no parked range, between the range refresh's
+        // read of the invalidation before the view lock and its park. The range refresh reads the invalidation again
+        // after the park, finds it settled and enqueues its range itself: no INVALIDATE is left to do it.
+        assertMemoryLeak(() -> {
+            final MatViewFixture fixture = createFullRefreshedAutoPriceViewFixture();
+            final TableToken viewToken = fixture.viewToken();
+            final MatViewState state = fixture.state();
+            final MatViewStateStore store = engine.getMatViewStateStore();
+
+            dropViewDayAndQueueRangeRefresh();
+            state.markAsPendingInvalidationForTesting("covered invalidation", engine.verifyTableName("base_price"), 1, false);
+            final AtomicBoolean isSettled = new AtomicBoolean();
+            state.setOnRangeRefreshParkForTesting(() -> {
+                Assert.assertTrue(state.tryLock());
+                state.clearPendingInvalidationForTesting();
+                MatViewRefreshJob.finalizeAndUnlock(engine, store, viewToken, state, false);
+                isSettled.set(true);
+            });
+            final AtomicInteger dequeuedTaskCount = new AtomicInteger();
+            try (MatViewRefreshJob job = createMatViewRefreshJob(engine)) {
+                job.setOnRefreshTaskDequeuedForTesting(dequeuedTaskCount::incrementAndGet);
+                drainMatViewQueue(job);
+            } finally {
+                state.setOnRangeRefreshParkForTesting(null);
+            }
+            Assert.assertTrue("the stopped range refresh must park its range", isSettled.get());
+            Assert.assertEquals("the stopped range refresh and the range refresh it enqueued", 2, dequeuedTaskCount.get());
+            assertRangeRefreshedAfterSettledInvalidation(state);
+        });
+    }
+
+    @Test
+    public void testRangeRefreshMeetingInvalidationThatInvalidatesRunsNothing() throws Exception {
+        // An invalidation that marks the view invalid leaves the range refresh it stopped nothing to do: the release of
+        // the view lock enqueues the range refresh, which finds the view invalid and finishes without writing or
+        // parking its range again, as a range refresh of any invalid view does.
+        assertMemoryLeak(() -> {
+            final MatViewFixture fixture = createFullRefreshedAutoPriceViewFixture();
+            final MatViewState state = fixture.state();
+
+            dropViewDayAndQueueRangeRefresh();
+            state.markAsPendingInvalidationForTesting("forced invalidation", null, Numbers.LONG_NULL, true);
+            engine.getMatViewStateStore().enqueueInvalidate(fixture.viewToken(), "forced invalidation", null, Numbers.LONG_NULL, true);
+            final AtomicInteger dequeuedTaskCount = new AtomicInteger();
+            try (MatViewRefreshJob job = createMatViewRefreshJob(engine)) {
+                job.setOnRefreshTaskDequeuedForTesting(dequeuedTaskCount::incrementAndGet);
+                drainMatViewQueue(job);
+            }
+            Assert.assertEquals("the stopped range refresh, the INVALIDATE and the range refresh again", 3, dequeuedTaskCount.get());
+            assertNoRangeRefreshLeft(state);
+            Assert.assertTrue("the view must go invalid", state.isInvalid());
+            Assert.assertFalse(state.hasPendingInvalidationReason());
+            drainWalQueue();
+            assertQuery("select view_status, invalidation_reason from materialized_views")
+                    .noRandomAccess()
+                    .noLeakCheck()
+                    .returns("""
+                            view_status\tinvalidation_reason
+                            invalid\tforced invalidation
+                            """);
+            assertQuery("select count() from price_1h").noLeakCheck().noRandomAccess().expectSize().returns("count\n0\n");
+        });
+    }
+
+    @Test
+    public void testRangeRefreshOfDroppedViewParksNothing() throws Exception {
+        // A range refresh of a view that DROP MATERIALIZED VIEW removed from the state store meanwhile finds no view
+        // state and finishes, whatever invalidation was pending on the view.
+        assertMemoryLeak(() -> {
+            final MatViewFixture fixture = createFullRefreshedAutoPriceViewFixture();
+            final TableToken viewToken = fixture.viewToken();
+            final MatViewState state = fixture.state();
+
+            state.markAsPendingInvalidationForTesting("covered invalidation", engine.verifyTableName("base_price"), 1, false);
+            execute("REFRESH MATERIALIZED VIEW price_1h RANGE FROM '2024-09-10' TO '2024-09-11'");
+            execute("DROP MATERIALIZED VIEW price_1h");
+            Assert.assertNull(engine.getMatViewStateStore().getViewState(viewToken));
+            final AtomicInteger dequeuedTaskCount = new AtomicInteger();
+            try (MatViewRefreshJob job = createMatViewRefreshJob(engine)) {
+                job.setOnRefreshTaskDequeuedForTesting(dequeuedTaskCount::incrementAndGet);
+                drainMatViewQueue(job);
+            }
+            Assert.assertEquals(
+                    "the range refresh of the dropped view and the invalidation of the views that read it",
+                    2,
+                    dequeuedTaskCount.get()
+            );
+            assertNoRangeRefreshLeft(state);
+        });
+    }
+
+    @Test
+    public void testRangeRefreshParkedWhileInvalidationStaysPendingRunsOnceSettled() throws Exception {
+        // A read-only node keeps a pending invalidation and wakes nothing for it, as a suspended view does until RESUME
+        // WAL. A range refresh that meets the invalidation parks its range without taking the view lock, so it does not
+        // cycle with the INVALIDATE, and the queue drains. Once the INVALIDATE runs again on a writable node, the
+        // release of the view lock that settles the invalidation enqueues the range refresh.
+        assertMemoryLeak(() -> {
+            final MatViewFixture fixture = createFullRefreshedAutoPriceViewFixture();
+            final MatViewState state = fixture.state();
+
+            dropViewDayAndQueueRangeRefresh();
+            publishCoveredInvalidation(fixture.viewToken(), state);
+            final AtomicInteger dequeuedTaskCount = new AtomicInteger();
+            try (MatViewRefreshJob job = createMatViewRefreshJob(engine)) {
+                job.setOnRefreshTaskDequeuedForTesting(dequeuedTaskCount::incrementAndGet);
+                isReadOnly.set(true);
+                try {
+                    drainMatViewQueue(job);
+                } finally {
+                    isReadOnly.set(false);
+                }
+                Assert.assertEquals("the stopped range refresh and the INVALIDATE", 2, dequeuedTaskCount.get());
+                Assert.assertTrue("the read-only node keeps the invalidation", state.hasPendingInvalidationReason());
+                Assert.assertTrue("the refresh queue must be empty", engine.getMatViewStateStore().isRefreshQueueEmpty());
+                Assert.assertEquals("the range refresh waits parked", 1, state.getParkedRangeRefreshCountForTesting());
+
+                // the INVALIDATE again, as a promote delivers a kept invalidation
+                publishCoveredInvalidation(fixture.viewToken(), state);
+                drainMatViewQueue(job);
+            }
+            Assert.assertEquals("then the INVALIDATE and the range refresh", 4, dequeuedTaskCount.get());
+            assertRangeRefreshedAfterSettledInvalidation(state);
+        });
+    }
+
+    @Test
     public void testRangeRefreshRechecksViewStateUnderLock() throws Exception {
         // A range refresh reads the view's state before it takes the lock and again once it holds it, like an
         // incremental refresh, so it writes nothing into a view invalidated in between.
@@ -3376,6 +3589,165 @@ public class MatViewPendingInvalidationTrapTest extends AbstractCairoTest {
             drainWalQueue();
             Assert.assertTrue("the refresh must leave the invalidated view invalid", state.isInvalid());
             assertQuery("select count() from price_1h").noLeakCheck().noRandomAccess().expectSize().returns("count\n0\n");
+        });
+    }
+
+    @Test
+    public void testRangeRefreshStoppedAtCompileForCoveredInvalidationRunsAfterIt() throws Exception {
+        // The invalidation is published when the range refresh is about to compile the view's SQL, which the base's
+        // column change made stale in the view's cached plan, and the range refresh stops before the compile. The
+        // release of the view lock wakes the INVALIDATE, which consumes the invalidation the view's last FULL refresh
+        // covers, and enqueues the range refresh after it, which rebuilds the day.
+        assertMemoryLeak(() -> {
+            final MatViewFixture fixture = createFullRefreshedAutoPriceViewFixture();
+            final MatViewState state = fixture.state();
+
+            execute("ALTER TABLE base_price ADD COLUMN extra INT");
+            drainWalAndMatViewQueues();
+            dropViewDayAndQueueRangeRefresh();
+            final AtomicBoolean isPublished = new AtomicBoolean();
+            final AtomicInteger dequeuedTaskCount = new AtomicInteger();
+            try (MatViewRefreshJob job = createMatViewRefreshJob(engine)) {
+                job.setOnRefreshTaskDequeuedForTesting(dequeuedTaskCount::incrementAndGet);
+                job.setOnBeforeCompileForTesting(() -> {
+                    if (isPublished.compareAndSet(false, true)) {
+                        publishCoveredInvalidation(fixture.viewToken(), state);
+                    }
+                });
+                drainMatViewQueue(job);
+            }
+            Assert.assertTrue("the range refresh must reach the compile", isPublished.get());
+            Assert.assertEquals(
+                    "the stopped range refresh, the INVALIDATE, the one its release woke and the range refresh again",
+                    4,
+                    dequeuedTaskCount.get()
+            );
+            assertRangeRefreshedAfterSettledInvalidation(state);
+        });
+    }
+
+    @Test
+    public void testRangeRefreshStoppedAtReaderForCoveredInvalidationRunsAfterIt() throws Exception {
+        // The invalidation is published while the range refresh holds the view lock, before it opens its base reader,
+        // which then stops the range refresh. The release of the view lock wakes the INVALIDATE, which consumes the
+        // invalidation the view's last FULL refresh covers, and enqueues the range refresh after it, which rebuilds the
+        // day.
+        assertMemoryLeak(() -> {
+            final MatViewFixture fixture = createFullRefreshedAutoPriceViewFixture();
+            final MatViewState state = fixture.state();
+
+            dropViewDayAndQueueRangeRefresh();
+            final AtomicBoolean isPublished = new AtomicBoolean();
+            final AtomicInteger dequeuedTaskCount = new AtomicInteger();
+            try (MatViewRefreshJob job = createMatViewRefreshJob(engine)) {
+                job.setOnRefreshTaskDequeuedForTesting(dequeuedTaskCount::incrementAndGet);
+                job.setOnHoldingLockForTesting(() -> {
+                    if (isPublished.compareAndSet(false, true)) {
+                        publishCoveredInvalidation(fixture.viewToken(), state);
+                    }
+                });
+                drainMatViewQueue(job);
+            }
+            Assert.assertTrue("the range refresh must take the lock", isPublished.get());
+            Assert.assertEquals(
+                    "the stopped range refresh, the INVALIDATE, the one its release woke and the range refresh again",
+                    4,
+                    dequeuedTaskCount.get()
+            );
+            assertRangeRefreshedAfterSettledInvalidation(state);
+        });
+    }
+
+    @Test
+    public void testRangeRefreshStoppedAtRecheckForCoveredInvalidationRunsAfterIt() throws Exception {
+        // The invalidation is published between the range refresh's first read of the view's state and the lock, so the
+        // re-check under the lock stops the range refresh. The release of the view lock wakes the INVALIDATE, which
+        // consumes the invalidation the view's last FULL refresh covers, and enqueues the range refresh after it, which
+        // rebuilds the day.
+        assertMemoryLeak(() -> {
+            final MatViewFixture fixture = createFullRefreshedAutoPriceViewFixture();
+            final MatViewState state = fixture.state();
+
+            dropViewDayAndQueueRangeRefresh();
+            final AtomicBoolean isPublished = new AtomicBoolean();
+            final AtomicInteger dequeuedTaskCount = new AtomicInteger();
+            try (MatViewRefreshJob job = createMatViewRefreshJob(engine)) {
+                job.setOnRefreshTaskDequeuedForTesting(dequeuedTaskCount::incrementAndGet);
+                job.setOnBeforeRefreshLockForTesting(() -> {
+                    if (isPublished.compareAndSet(false, true)) {
+                        publishCoveredInvalidation(fixture.viewToken(), state);
+                    }
+                });
+                drainMatViewQueue(job);
+            }
+            Assert.assertTrue("the range refresh must reach the lock", isPublished.get());
+            Assert.assertEquals(
+                    "the stopped range refresh, the INVALIDATE, the one its release woke and the range refresh again",
+                    4,
+                    dequeuedTaskCount.get()
+            );
+            assertRangeRefreshedAfterSettledInvalidation(state);
+        });
+    }
+
+    @Test
+    public void testRangeRefreshThatFailsParksNothing() throws Exception {
+        // A user's range refresh whose compile of the view's SQL fails, after the base table dropped a column the SQL
+        // reads, ends with its error, which tells the user to rerun it. It parks no range, since no invalidation
+        // stopped it.
+        assertMemoryLeak(() -> {
+            final MatViewFixture fixture = createAutoPriceViewFixture();
+            final MatViewState state = fixture.state();
+
+            execute("ALTER TABLE base_price DROP COLUMN price");
+            drainWalAndMatViewQueues();
+            execute("REFRESH MATERIALIZED VIEW price_1h RANGE FROM '2024-09-10' TO '2024-09-11'");
+            final AtomicInteger dequeuedTaskCount = new AtomicInteger();
+            try (MatViewRefreshJob job = createMatViewRefreshJob(engine)) {
+                job.setOnRefreshTaskDequeuedForTesting(dequeuedTaskCount::incrementAndGet);
+                drainMatViewQueue(job);
+            }
+            Assert.assertEquals("the failed range refresh", 1, dequeuedTaskCount.get());
+            assertNoRangeRefreshLeft(state);
+            Assert.assertFalse(state.isInvalid());
+            // the error of the compile of the view's SQL, at its first reference to price
+            final int pricePosition = "SELECT sym, last(price) AS price, ts FROM base_price SAMPLE BY 1h".indexOf("price");
+            Assert.assertEquals("[" + pricePosition + "]: Invalid column: price", state.getLastRefreshError());
+        });
+    }
+
+    @Test
+    public void testRangeRefreshWakeQueueGrowthFailureKeepsUndeliveredRangeParked() throws Exception {
+        // A release of the view lock whose enqueue of a parked range refresh fails, as when the queue cannot grow, keeps
+        // the ranges it did not deliver parked, logs the failure and does not throw. The release of the range refresh
+        // that it delivered delivers the rest.
+        assertMemoryLeak(() -> {
+            final MatViewFixture fixture = createFullRefreshedAutoPriceViewFixture();
+            final TableToken viewToken = fixture.viewToken();
+            final MatViewState state = fixture.state();
+            final MatViewStateStore store = engine.getMatViewStateStore();
+
+            dropViewDayAndQueueRangeRefresh();
+            execute("REFRESH MATERIALIZED VIEW price_1h RANGE FROM '2024-09-10T12:00' TO '2024-09-10T13:00'");
+            state.markAsPendingInvalidationForTesting("covered invalidation", engine.verifyTableName("base_price"), 1, false);
+            final AtomicInteger dequeuedTaskCount = new AtomicInteger();
+            try (MatViewRefreshJob job = createMatViewRefreshJob(engine)) {
+                job.setOnRefreshTaskDequeuedForTesting(dequeuedTaskCount::incrementAndGet);
+                drainMatViewQueue(job);
+                Assert.assertEquals("both range refreshes stop", 2, dequeuedTaskCount.get());
+                Assert.assertEquals("both range refreshes park", 2, state.getParkedRangeRefreshCountForTesting());
+
+                // settles the invalidation and releases the lock through a store that fails the second enqueue
+                Assert.assertTrue(state.tryLock());
+                state.clearPendingInvalidationForTesting();
+                MatViewRefreshJob.finalizeAndUnlock(engine, new FailSecondRangeRefreshStateStore(store), viewToken, state, false);
+                Assert.assertEquals("the failed enqueue keeps its range parked", 1, state.getParkedRangeRefreshCountForTesting());
+                Assert.assertFalse("the release delivers the first range", store.isRefreshQueueEmpty());
+
+                drainMatViewQueue(job);
+            }
+            Assert.assertEquals("then both range refreshes run", 4, dequeuedTaskCount.get());
+            assertRangeRefreshedAfterSettledInvalidation(state);
         });
     }
 
@@ -4920,6 +5292,13 @@ public class MatViewPendingInvalidationTrapTest extends AbstractCairoTest {
         });
     }
 
+    // Asserts that the range refresh that an invalidation stopped left nothing behind: it ran, or finished on the
+    // invalid view, and the refresh queue is empty.
+    private void assertNoRangeRefreshLeft(MatViewState state) {
+        Assert.assertTrue("the refresh queue must be empty", engine.getMatViewStateStore().isRefreshQueueEmpty());
+        Assert.assertEquals("no range refresh may stay parked", 0, state.getParkedRangeRefreshCountForTesting());
+    }
+
     private void assertPendingReasonAndFullFacets(TableToken viewToken, MatViewState state, String expectedReason) {
         final MatViewStateStore stateStore = engine.getMatViewStateStore();
         final MatViewRefreshTask firstTask = new MatViewRefreshTask();
@@ -4977,6 +5356,20 @@ public class MatViewPendingInvalidationTrapTest extends AbstractCairoTest {
                         view_name\tbase_table_name\tview_status
                         price_1h\tbase_price\tvalid
                         """);
+    }
+
+    // The view after a range refresh that an invalidation stopped ran once the invalidation was settled: valid, with no
+    // invalidation, refresh request or parked range left, and holding the rows of the day the range refresh rebuilt
+    // once its WAL applied. A range refresh persists no refresh state, so the catalogue keeps the finish timestamp of
+    // the refresh before it, and the test reads the view's in-memory state instead of view_status.
+    private void assertRangeRefreshedAfterSettledInvalidation(MatViewState state) throws Exception {
+        Assert.assertFalse("the invalidation must leave the view valid", state.isInvalid());
+        Assert.assertFalse("the invalidation must be settled", state.hasPendingInvalidationReason());
+        Assert.assertFalse("no incremental refresh may be requested", state.hasPendingIncrementalRefreshForTesting());
+        Assert.assertNull("the range refresh must succeed", state.getLastRefreshError());
+        assertNoRangeRefreshLeft(state);
+        drainWalQueue();
+        assertQuery("price_1h order by sym, ts").expectSize().noLeakCheck().returns(FIXTURE_ROWS);
     }
 
     // The view after a refresh that an invalidation stopped ran again once the invalidation was settled: valid, with
@@ -5083,6 +5476,14 @@ public class MatViewPendingInvalidationTrapTest extends AbstractCairoTest {
         createAutoPriceViewDefinition();
         drainWalAndMatViewQueues();
         return resolvePriceViewFixture();
+    }
+
+    // Drops the view's partition of 2024-09-10, all of its rows, and queues the REFRESH ... RANGE that rebuilds it.
+    private void dropViewDayAndQueueRangeRefresh() throws Exception {
+        execute("ALTER MATERIALIZED VIEW price_1h DROP PARTITION LIST '2024-09-10'");
+        drainWalAndMatViewQueues();
+        assertQuery("select count() from price_1h").noLeakCheck().noRandomAccess().expectSize().returns("count\n0\n");
+        execute("REFRESH MATERIALIZED VIEW price_1h RANGE FROM '2024-09-10' TO '2024-09-11'");
     }
 
     // Publishes the invalidation that an apply-time base change publishes for the view at the base's last applied
@@ -5270,6 +5671,24 @@ public class MatViewPendingInvalidationTrapTest extends AbstractCairoTest {
             super.enqueueInvalidate(
                     matViewToken, invalidationReason, invalidationBaseTableToken, invalidationBaseTxn, isInvalidationForced
             );
+        }
+    }
+
+    // Throws on the second enqueueRangeRefresh it gets, as a queue that cannot grow does, so that a release of the view
+    // lock delivers the first parked range refresh and keeps the second.
+    private static final class FailSecondRangeRefreshStateStore extends ForwardingMatViewStateStore {
+        private final AtomicInteger rangeRefreshEnqueueCount = new AtomicInteger();
+
+        FailSecondRangeRefreshStateStore(MatViewStateStore delegate) {
+            super(delegate);
+        }
+
+        @Override
+        public void enqueueRangeRefresh(TableToken matViewToken, long rangeFrom, long rangeTo) {
+            if (rangeRefreshEnqueueCount.incrementAndGet() == 2) {
+                throw new OutOfMemoryError("test queue growth failure");
+            }
+            super.enqueueRangeRefresh(matViewToken, rangeFrom, rangeTo);
         }
     }
 

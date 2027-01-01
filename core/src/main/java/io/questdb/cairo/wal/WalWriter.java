@@ -190,6 +190,8 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
     private CharSequence matViewBacklogLostReason;
     // The base table id that the next view state event carries, see resetMatViewState().
     private int matViewBaseTableId = MatViewState.BASE_TABLE_ID_UNKNOWN;
+    // Whether the cached intervals in the next view state event include pre-truncate kept changes.
+    private boolean matViewHasTruncateKeptIntervals;
     private @Nullable WalPreCommitValidator preCommitValidator;
     // What rollbackToSavepoint() restores: the transaction's bounds and its row count
     // at markSavepoint(). The row count is relative to currentTxnStartRowNum, which a
@@ -944,8 +946,35 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
             int baseTableId,
             @Nullable CharSequence backlogLostReason
     ) {
+        resetMatViewState(
+                lastRefreshBaseTxn,
+                lastRefreshTimestamp,
+                invalid,
+                invalidationReason,
+                lastPeriodHi,
+                refreshIntervals,
+                refreshIntervalsBaseTxn,
+                baseTableId,
+                backlogLostReason,
+                false
+        );
+    }
+
+    public void resetMatViewState(
+            long lastRefreshBaseTxn,
+            long lastRefreshTimestamp,
+            boolean invalid,
+            @Nullable CharSequence invalidationReason,
+            long lastPeriodHi,
+            @Nullable LongList refreshIntervals,
+            long refreshIntervalsBaseTxn,
+            int baseTableId,
+            @Nullable CharSequence backlogLostReason,
+            boolean hasTruncateKeptIntervals
+    ) {
         matViewBaseTableId = baseTableId;
         matViewBacklogLostReason = backlogLostReason;
+        matViewHasTruncateKeptIntervals = hasTruncateKeptIntervals;
         try {
             resetMatViewState(
                     lastRefreshBaseTxn,
@@ -959,6 +988,7 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
         } finally {
             matViewBaseTableId = MatViewState.BASE_TABLE_ID_UNKNOWN;
             matViewBacklogLostReason = null;
+            matViewHasTruncateKeptIntervals = false;
         }
     }
 
@@ -985,7 +1015,8 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
                     refreshIntervals,
                     refreshIntervalsBaseTxn,
                     matViewBaseTableId,
-                    matViewBacklogLostReason
+                    matViewBacklogLostReason,
+                    matViewHasTruncateKeptIntervals
             );
             final int syncedMode = syncAdaptiveEventsBeforeSequencing();
             final long seqTxn = getSequencerTxn();
