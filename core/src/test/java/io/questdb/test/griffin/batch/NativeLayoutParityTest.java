@@ -579,6 +579,17 @@ public class NativeLayoutParityTest {
                 f("position", callsConsts.get("FAILURE_POSITION_OFFSET")),
                 f("is_query_error", callsConsts.get("FAILURE_IS_QUERY_ERROR_OFFSET")));
 
+        final Path idxJava = coreDir.resolve("src/main/java/io/questdb/cairo/idx");
+        final Map<String, Long> efConsts = parseJavaIntConsts(idxJava.resolve("NativeEliasFano.java"));
+        verify(rust, "boundary.rs:FailureDesc", 56,
+                f("message", efConsts.get("FAILURE_MESSAGE_OFFSET")),
+                f("message_size", efConsts.get("FAILURE_MESSAGE_SIZE_OFFSET")),
+                f("backtrace", efConsts.get("FAILURE_BACKTRACE_OFFSET")),
+                f("backtrace_size", efConsts.get("FAILURE_BACKTRACE_SIZE_OFFSET")),
+                f("is_out_of_memory", efConsts.get("FAILURE_IS_OUT_OF_MEMORY_OFFSET")),
+                f("position", efConsts.get("FAILURE_POSITION_OFFSET")),
+                f("is_query_error", efConsts.get("FAILURE_IS_QUERY_ERROR_OFFSET")));
+
         final Map<String, Long> batchConsts = parseJavaIntConsts(kernelJava.resolve("NativeRowBatch.java"));
         verify(rust, "row_store/batch.rs:RowBatchDesc", NativeRowBatch.DESC_SIZE,
                 f("rows", batchConsts.get("ROWS_OFFSET")),

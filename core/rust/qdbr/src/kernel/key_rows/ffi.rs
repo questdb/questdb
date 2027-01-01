@@ -32,10 +32,10 @@
 
 use crate::allocator::QdbAllocator;
 use crate::kernel::bitmap_index::{BitmapIndex, Direction};
-use crate::kernel::boundary::{assert_layout, call, free_handle, live_mut, slice_at_mut};
+use crate::kernel::boundary::{assert_layout, call, free_handle, live_mut, read, slice_at_mut};
 use crate::kernel::error::{KernelError, KernelResult};
 use crate::kernel::held::{make, size, values_at, Held};
-use crate::kernel::key_rows::{list_symbols, KeyRows, Span};
+use crate::kernel::key_rows::{elias_fano, list_symbols, KeyRows, Span};
 use crate::kernel::simd::{Tier, WORD};
 use std::ptr;
 
@@ -294,4 +294,68 @@ pub extern "C" fn qdb_key_rows_list_symbols(
         Ok((next as i64) << 32 | listed as i64)
     };
     call(CONTEXT, run)
+}
+
+/// Decodes a complete Elias-Fano posting blob at `src` into `dest` (bounded by `max_values`),
+/// returning the number of decoded values. See [`elias_fano::decode_all`].
+#[no_mangle]
+pub extern "C" fn qdb_ef_decode_all(src: *const u8, max_values: i64, dest: *mut u64) -> i64 {
+    // SAFETY: caller passes valid native buffers for the duration of the call.
+    let run = || unsafe {
+        let max_values = size(max_values, "max values")?;
+        elias_fano::decode_all(Tier::detect(), src, max_values, dest)
+    };
+    read(CONTEXT, run)
+}
+
+/// Decodes up to `max_words` Elias-Fano high-bit words starting at `start_word_idx` into `dest`
+/// (bounded by `capacity`), returning `((next_word_idx as i64) << 32) | (decoded_count as i64)`.
+/// See [`elias_fano::decode_chunk`].
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn qdb_ef_decode_chunk(
+    low: *const u8,
+    low_bytes: i64,
+    high: *const u8,
+    num_high_words: i64,
+    total_count: i64,
+    bits_l: i64,
+    start_word_idx: i64,
+    start_output_idx: i64,
+    max_words: i64,
+    dest: *mut u64,
+    capacity: i64,
+) -> i64 {
+    // SAFETY: caller passes valid native buffers for the duration of the call.
+    let run = || unsafe {
+        let low_bytes = size(low_bytes, "low bytes")?;
+        let num_high_words = size(num_high_words, "high word count")?;
+        let total_count = size(total_count, "total count")?;
+        let bits_l = size(bits_l, "bits_l")?;
+        if bits_l > 63 {
+            return Err(KernelError::invalid(format!(
+                "corrupt posting index: invalid EF bitsL [bitsL={bits_l}]"
+            )));
+        }
+        let start_word_idx = size(start_word_idx, "start word")?;
+        let start_output_idx = size(start_output_idx, "start output")?;
+        let max_words = size(max_words, "max words")?;
+        let capacity = size(capacity, "capacity")?;
+        let (next_word_idx, decoded_count) = elias_fano::decode_chunk(
+            Tier::detect(),
+            low,
+            low_bytes,
+            high,
+            num_high_words,
+            total_count,
+            bits_l as u32,
+            start_word_idx,
+            start_output_idx,
+            max_words,
+            dest,
+            capacity,
+        )?;
+        Ok(((next_word_idx as i64) << 32) | (decoded_count as i64))
+    };
+    read(CONTEXT, run)
 }

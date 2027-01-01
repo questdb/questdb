@@ -732,8 +732,7 @@ public final class PostingIndexUtils {
     }
 
     /**
-     * Decodes an Elias-Fano encoded key directly to native memory.
-     * Two-pass: (1) SIMD bulk-unpack low bits, (2) scan high bits and merge.
+     * Decodes an Elias-Fano encoded key directly to native memory in a single L1-tiled SIMD pass.
      */
     public static void decodeKeyEFToNative(long srcAddr, long destAddr) {
         decodeKeyEFToNative(srcAddr, destAddr, Integer.MAX_VALUE);
@@ -746,6 +745,14 @@ public final class PostingIndexUtils {
      * gen-dir count; validate it before any write.
      */
     public static void decodeKeyEFToNative(long srcAddr, long destAddr, int maxValues) {
+        if (srcAddr == 0) {
+            throw CairoException.critical(0).put("corrupt posting index: EF source address is null");
+        }
+        final int sentinel = Unsafe.getInt(srcAddr);
+        if (sentinel != EF_FORMAT_SENTINEL) {
+            throw CairoException.critical(0)
+                    .put("corrupt posting index: invalid EF sentinel [sentinel=").put(sentinel).put(']');
+        }
         long pos = srcAddr + 4; // skip sentinel
         int n = Unsafe.getInt(pos);
         if (n < 0 || n > maxValues) {
@@ -755,41 +762,25 @@ public final class PostingIndexUtils {
         }
         pos += 4;
         int L = Unsafe.getByte(pos) & 0xFF;
+        if (L > 63) {
+            throw CairoException.critical(0)
+                    .put("corrupt posting index: invalid EF bitsL [bitsL=").put(L).put(']');
+        }
         pos += 1;
         long u = Unsafe.getLong(pos);
-        pos += 8;
-
-        long lowStart = pos;
-        int lowBytes = efLowBytesAligned(n, L);
-        long highStart = pos + lowBytes;
-        long numHighWordsL = (n + (u >>> L) + 63) / 64;
+        efLowBytesAligned(n, L);
+        long highPart = u >>> L;
+        if (highPart < 0 || highPart > Long.MAX_VALUE - n - 63L) {
+            throw CairoException.critical(0).put("EF index too large");
+        }
+        long numHighWordsL = (n + highPart + 63L) >>> 6;
         if (numHighWordsL > Integer.MAX_VALUE) {
             throw CairoException.critical(0).put("EF index too large");
         }
-        int numHighWords = (int) numHighWordsL;
-
-        // Pass 1: SIMD bulk-unpack all low bits into destAddr
-        if (L > 0) {
-            BitpackUtils.unpackAllValues(lowStart, n, L, 0, destAddr);
-        } else {
-            Unsafe.setMemory(destAddr, (long) n * Long.BYTES, (byte) 0);
+        if (n == 0) {
+            return;
         }
-
-        // Pass 2: scan high bits, merge into destAddr via read-modify-write
-        int outputIdx = 0;
-        for (int w = 0; w < numHighWords && outputIdx < n; w++) {
-            long word = Unsafe.getLong(highStart + (long) w * 8);
-            if (word == 0) continue;
-            long base = (long) w * 64 - outputIdx;
-            while (word != 0 && outputIdx < n) {
-                int trail = Long.numberOfTrailingZeros(word);
-                long addr = destAddr + (long) outputIdx * 8;
-                Unsafe.putLong(addr, Unsafe.getLong(addr) | ((base + trail) << L));
-                outputIdx++;
-                base--;
-                word &= word - 1;
-            }
-        }
+        NativeEliasFano.decodeAll(srcAddr, destAddr, maxValues);
     }
 
     /**

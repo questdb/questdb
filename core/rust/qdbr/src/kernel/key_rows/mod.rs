@@ -40,6 +40,7 @@
 //! A driver reads the ranges of a partition in the order of the read, so each key goes on in
 //! the block where the range before ended.
 
+pub mod elias_fano;
 #[cfg(feature = "jni-exports")]
 mod ffi;
 mod marks;
