@@ -56,6 +56,7 @@ import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.std.Chars;
+import io.questdb.std.FilesFacade;
 import io.questdb.std.LowerCaseCharSequenceIntHashMap;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.datetime.microtime.MicrosFormatUtils;
@@ -75,6 +76,7 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.file.Files;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Stream;
 
 public class DeltaTableModeTest extends AbstractCairoTest {
@@ -324,6 +326,95 @@ public class DeltaTableModeTest extends AbstractCairoTest {
                 }
                 assertRefused(() -> reopened.getTableWriterAPI(reopenedToken, "test"), "Delta table writer is not available");
             }
+        });
+    }
+
+    @Test
+    public void testReadOnlyStartSkipsDeltaMetadataRepair() throws Exception {
+        setProperty(PropertyKey.CAIRO_COMMIT_MODE, "nosync");
+        spinLockTimeout = 100;
+        setCurrentMicros(-1);
+        assertMemoryLeak(() -> {
+            EngineMigration.migrateEngineTo(engine, ColumnType.VERSION, ColumnType.MIGRATION_VERSION, false);
+            final TableToken token = createDelta();
+            final java.nio.file.Path dir = java.nio.file.Path.of(configuration.getDbRoot().toString(), token.getDirName());
+            final java.nio.file.Path meta = dir.resolve(TableUtils.META_FILE_NAME);
+            final java.nio.file.Path prev = dir.resolve(TableUtils.META_PREV_FILE_NAME);
+            final java.nio.file.Path cv = dir.resolve(TableUtils.COLUMN_VERSION_FILE_NAME);
+
+            try (TableWriter writer = engine.getWriter(token, "test")) {
+                writer.addColumn("a", ColumnType.INT, AllowAllSecurityContext.INSTANCE);
+            }
+            RecoveryCoordinatorTest.crashMetaSwap(token, true);
+            try (Path path = new Path();
+                 ColumnVersionWriter columnVersions = new ColumnVersionWriter(configuration, path.of(dir.toString()).concat(TableUtils.COLUMN_VERSION_FILE_NAME).$(), true)) {
+                columnVersions.upsertDefaultTxnName(2, 7, 0);
+                columnVersions.commit();
+            }
+
+            final byte[] metaBefore = Files.readAllBytes(meta);
+            final byte[] prevBefore = Files.readAllBytes(prev);
+            final byte[] cvBefore = Files.readAllBytes(cv);
+            final String tableDirName = token.getDirName();
+            final AtomicInteger tableWriteOps = new AtomicInteger();
+            final FilesFacade roFf = new TestFilesFacadeImpl() {
+                @Override
+                public long openRW(LPSZ name, int opts) {
+                    recordIfTable(name);
+                    return super.openRW(name, opts);
+                }
+
+                @Override
+                public long openRWExisting(LPSZ name) {
+                    recordIfTable(name);
+                    return super.openRWExisting(name);
+                }
+
+                @Override
+                public long openRWNoCache(LPSZ name, int opts) {
+                    recordIfTable(name);
+                    return super.openRWNoCache(name, opts);
+                }
+
+                @Override
+                public boolean removeQuiet(LPSZ name) {
+                    recordIfTable(name);
+                    return super.removeQuiet(name);
+                }
+
+                @Override
+                public int rename(LPSZ from, LPSZ to) {
+                    recordIfTable(from);
+                    recordIfTable(to);
+                    return super.rename(from, to);
+                }
+
+                private void recordIfTable(LPSZ name) {
+                    if (Utf8s.containsAscii(name, tableDirName)) {
+                        tableWriteOps.incrementAndGet();
+                    }
+                }
+            };
+            final DefaultTestCairoConfiguration roConfig = new DefaultTestCairoConfiguration(root) {
+                @Override
+                public FilesFacade getFilesFacade() {
+                    return roFf;
+                }
+
+                @Override
+                public boolean isReadOnlyInstance() {
+                    return true;
+                }
+            };
+            try (CairoEngine ignored = new CairoEngine(roConfig)) {
+                Assert.assertEquals("read-only boot must not open or mutate Delta metadata files", 0, tableWriteOps.get());
+            }
+            Assert.assertArrayEquals(metaBefore, Files.readAllBytes(meta));
+            Assert.assertArrayEquals(prevBefore, Files.readAllBytes(prev));
+            Assert.assertArrayEquals(cvBefore, Files.readAllBytes(cv));
+
+            // A subsequent writable start still repairs the interrupted metadata change.
+            assertRepairedAtStart(token, 3);
         });
     }
 
