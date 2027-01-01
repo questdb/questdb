@@ -512,14 +512,24 @@ impl<U: ZoneUnit> WriteStarts<'_, U> {
     fn each(self, local: impl Fn(V<i64>) -> V<i64>, start: impl Fn(V<i64>) -> V<i64>) {
         let mut line = splat(self.line as i64) + V::from_array([0, 1, 2, 3, 4, 5, 6, 7]);
         let null = splat(LONG_NULL);
-        for starts in self.starts.chunks_mut(LANES) {
+        let (chunks, rest) = self.starts.as_chunks_mut::<LANES>();
+        for starts in chunks {
+            let local_ts = local(line);
+            *starts = local_ts
+                .simd_eq(null)
+                .select(null, start(local_ts))
+                .to_array();
+            line += splat(LANES as i64);
+        }
+        if !rest.is_empty() {
             let local_ts = local(line);
             let values = local_ts
                 .simd_eq(null)
                 .select(null, start(local_ts))
                 .to_array();
-            starts.copy_from_slice(&values[..starts.len()]);
-            line += splat(LANES as i64);
+            for (dst, &src) in rest.iter_mut().zip(values.iter()) {
+                *dst = src;
+            }
         }
     }
 
@@ -554,6 +564,11 @@ impl<U: ZoneUnit> SimdTask for WriteStarts<'_, U> {
             ($in_range:expr, $local_simd:expr) => {
                 if $in_range {
                     match zone {
+                        ZoneRef::Fixed(0) => self.each(
+                            $local_simd,
+                            #[inline(always)]
+                            |local| local,
+                        ),
                         ZoneRef::Fixed(offset) => self.each(
                             $local_simd,
                             #[inline(always)]
@@ -616,15 +631,31 @@ impl<U: ZoneUnit> FloorInstants<'_, U> {
     ) {
         let first = splat(self.lines.first);
         let null = splat(LONG_NULL);
-        for instants in self.instants.chunks_mut(LANES) {
-            let instant = V::load_or(instants, null);
+        let (chunks, rest) = self.instants.as_chunks_mut::<LANES>();
+        for instants in chunks {
+            let instant = V::from_array(*instants);
             let is_null = instant.simd_eq(null);
             let local_ts = local(instant);
             let floored = local_ts.simd_eq(null).select(null, line(local_ts));
             let utc = floored.simd_eq(null).select(null, start(floored));
             let bucket = utc.simd_max(first);
-            let buckets = is_null.select(instant, bucket);
-            instants.copy_from_slice(&buckets.as_array()[..instants.len()]);
+            *instants = is_null.select(instant, bucket).to_array();
+        }
+        if !rest.is_empty() {
+            let mut tail = [LONG_NULL; LANES];
+            for (dst, &src) in tail.iter_mut().zip(rest.iter()) {
+                *dst = src;
+            }
+            let instant = V::from_array(tail);
+            let is_null = instant.simd_eq(null);
+            let local_ts = local(instant);
+            let floored = local_ts.simd_eq(null).select(null, line(local_ts));
+            let utc = floored.simd_eq(null).select(null, start(floored));
+            let bucket = utc.simd_max(first);
+            let buckets = is_null.select(instant, bucket).to_array();
+            for (dst, &src) in rest.iter_mut().zip(buckets.iter()) {
+                *dst = src;
+            }
         }
     }
 }
@@ -638,6 +669,13 @@ impl<U: ZoneUnit> SimdTask for FloorInstants<'_, U> {
         macro_rules! each_zone {
             ($line:expr) => {
                 match zone {
+                    ZoneRef::Fixed(0) => self.each(
+                        #[inline(always)]
+                        |instant| instant,
+                        $line,
+                        #[inline(always)]
+                        |line| line,
+                    ),
                     ZoneRef::Fixed(offset) => self.each(
                         #[inline(always)]
                         |instant| shift_within_range(instant, splat(offset)),
@@ -888,5 +926,236 @@ mod tests {
         .unwrap();
         assert_eq!(months_add.local_of(i128::MAX), LONG_NULL);
         assert_eq!(months_add.local_of(i128::MIN), LONG_NULL);
+    }
+
+    #[test]
+    fn floor_and_write_starts_match_scalar_oracle_across_tiers_and_lengths() {
+        use crate::kernel::simd::Isa;
+
+        const HOUR_US: i64 = 3_600_000_000;
+        const HOUR_NS: i64 = 3_600_000_000_000;
+        crate::kernel::expr::tests::time::register();
+
+        let specs: Vec<(&str, GridSpec<'static>, i64)> = vec![
+            (
+                "us_utc_1h",
+                GridSpec {
+                    is_nano: false,
+                    unit: b'h',
+                    stride: 1,
+                    clock: Clock::Ahead(0),
+                    origin: LONG_NULL,
+                    first: LONG_NULL,
+                    end: LONG_NULL,
+                },
+                HOUR_US,
+            ),
+            (
+                "us_utc_1h_clamped",
+                GridSpec {
+                    is_nano: false,
+                    unit: b'h',
+                    stride: 1,
+                    clock: Clock::Ahead(0),
+                    origin: 0,
+                    first: 0,
+                    end: LONG_NULL,
+                },
+                HOUR_US,
+            ),
+            (
+                "us_plus2h_1h",
+                GridSpec {
+                    is_nano: false,
+                    unit: b'h',
+                    stride: 1,
+                    clock: Clock::Ahead(2 * HOUR_US),
+                    origin: LONG_NULL,
+                    first: LONG_NULL,
+                    end: LONG_NULL,
+                },
+                HOUR_US,
+            ),
+            (
+                "us_minus2h_1h",
+                GridSpec {
+                    is_nano: false,
+                    unit: b'h',
+                    stride: 1,
+                    clock: Clock::Ahead(-2 * HOUR_US),
+                    origin: LONG_NULL,
+                    first: LONG_NULL,
+                    end: LONG_NULL,
+                },
+                HOUR_US,
+            ),
+            (
+                "us_dst_30m",
+                GridSpec {
+                    is_nano: false,
+                    unit: b'm',
+                    stride: 30,
+                    clock: Clock::Zone("test/zone"),
+                    origin: 0,
+                    first: LONG_NULL,
+                    end: LONG_NULL,
+                },
+                HOUR_US / 2,
+            ),
+            (
+                "us_utc_1M",
+                GridSpec {
+                    is_nano: false,
+                    unit: b'M',
+                    stride: 1,
+                    clock: Clock::Ahead(0),
+                    origin: 0,
+                    first: LONG_NULL,
+                    end: LONG_NULL,
+                },
+                24 * HOUR_US,
+            ),
+            (
+                "us_plus2h_1M",
+                GridSpec {
+                    is_nano: false,
+                    unit: b'M',
+                    stride: 1,
+                    clock: Clock::Ahead(2 * HOUR_US),
+                    origin: 0,
+                    first: LONG_NULL,
+                    end: LONG_NULL,
+                },
+                24 * HOUR_US,
+            ),
+            (
+                "ns_utc_15m",
+                GridSpec {
+                    is_nano: true,
+                    unit: b'm',
+                    stride: 15,
+                    clock: Clock::Ahead(0),
+                    origin: LONG_NULL,
+                    first: LONG_NULL,
+                    end: LONG_NULL,
+                },
+                HOUR_NS / 4,
+            ),
+            (
+                "ns_dst_30m",
+                GridSpec {
+                    is_nano: true,
+                    unit: b'm',
+                    stride: 30,
+                    clock: Clock::Zone("test/zone"),
+                    origin: 0,
+                    first: LONG_NULL,
+                    end: LONG_NULL,
+                },
+                HOUR_NS / 2,
+            ),
+        ];
+
+        let lengths = [0, 1, 2, 7, 8, 9, 15, 16, 17, 23, 24, 25, 63, 64, 65];
+        let scalar = Tier::new(Isa::Scalar).unwrap();
+
+        for (label, spec, step) in &specs {
+            let buckets = Buckets::new(spec).unwrap();
+            let base = if spec.is_nano {
+                1_729_987_200_000_000_000i64
+            } else {
+                1_729_987_200_000_000i64
+            };
+            // Mix NULL, extreme boundaries, pre-1970, epoch, DST window, and positive instants.
+            let sample: Vec<i64> = (0..65i64)
+                .map(|i| match i {
+                    0 => LONG_NULL,
+                    1 => i64::MIN + 1,
+                    2 => -50 * step - 13,
+                    3 => -1,
+                    4 => 0,
+                    5 => 1,
+                    6 => i64::MAX,
+                    7 => LONG_NULL,
+                    8 => i64::MAX - step / 2,
+                    9 => i64::MIN + step + 7,
+                    n => base + (n - 20) * (step / 3 + 17),
+                })
+                .collect();
+
+            for &len in &lengths {
+                let mut oracle = sample[..len].to_vec();
+                buckets.floor(scalar, &mut oracle);
+                // Also verify each element individually against 1-element scalar floor.
+                for (idx, &raw) in sample[..len].iter().enumerate() {
+                    let mut single = [raw];
+                    buckets.floor(scalar, &mut single);
+                    assert_eq!(
+                        oracle[idx], single[0],
+                        "{label}: scalar batch vs single len={len} idx={idx}"
+                    );
+                }
+
+                for &isa in Isa::ALL {
+                    if !isa.is_supported() {
+                        continue;
+                    }
+                    let tier = Tier::new(isa).unwrap();
+                    let mut actual = sample[..len].to_vec();
+                    buckets.floor(tier, &mut actual);
+                    assert_eq!(
+                        actual, oracle,
+                        "{label}: floor mismatch on tier={isa:?} len={len}"
+                    );
+
+                    // Exercise `WriteStarts` across all tiers and chunk boundaries.
+                    let mut starts_actual = vec![0i64; len];
+                    let mut starts_oracle = vec![0i64; len];
+                    let start_line: i128 = 5;
+                    match &buckets {
+                        Buckets::Micros(lines) => {
+                            dispatch(
+                                tier,
+                                WriteStarts {
+                                    lines,
+                                    line: start_line,
+                                    starts: &mut starts_actual,
+                                },
+                            );
+                            dispatch(
+                                scalar,
+                                WriteStarts {
+                                    lines,
+                                    line: start_line,
+                                    starts: &mut starts_oracle,
+                                },
+                            );
+                        }
+                        Buckets::Nanos(lines) => {
+                            dispatch(
+                                tier,
+                                WriteStarts {
+                                    lines,
+                                    line: start_line,
+                                    starts: &mut starts_actual,
+                                },
+                            );
+                            dispatch(
+                                scalar,
+                                WriteStarts {
+                                    lines,
+                                    line: start_line,
+                                    starts: &mut starts_oracle,
+                                },
+                            );
+                        }
+                    }
+                    assert_eq!(
+                        starts_actual, starts_oracle,
+                        "{label}: starts mismatch on tier={isa:?} len={len}"
+                    );
+                }
+            }
+        }
     }
 }

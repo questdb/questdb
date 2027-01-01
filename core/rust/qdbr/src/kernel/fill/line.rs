@@ -230,7 +230,8 @@ impl LineTable {
                 &data.nexts,
                 data_rows.start,
             );
-            let ends = |row: usize| {
+            let ends = #[inline(always)]
+            |row: usize| {
                 let line = picks.get(row).copied().unwrap_or_default();
                 (from.get(line), to.get(line))
             };
@@ -861,7 +862,8 @@ mod tests {
                     tier,
                     Interpolate {
                         weights: &weights[..],
-                        ends: |row: usize| (pairs[row].0, pairs[row].1),
+                        ends: #[inline(always)]
+                        |row: usize| (pairs[row].0, pairs[row].1),
                         values: &mut out,
                     },
                 );
@@ -966,7 +968,8 @@ mod tests {
                     tier,
                     Interpolate {
                         weights: &weights[..],
-                        ends: |row: usize| (pairs[row].0, pairs[row].1),
+                        ends: #[inline(always)]
+                        |row: usize| (pairs[row].0, pairs[row].1),
                         values: &mut out,
                     },
                 );
@@ -993,5 +996,211 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn interpolates_all_numeric_types_across_chunk_boundaries_and_tiers() {
+        let tas = TestAllocatorState::new();
+        let lengths: [usize; 8] = [0, 1, 7, 8, 9, 15, 16, 17];
+        let ws: &[(f64, f64, f64)] = &[
+            (1.0, 1.0, 2.0),
+            (3.0, 1.0, 4.0),
+            (1.0, 3.0, 4.0),
+            (0.0, 0.0, 0.0),
+            (2.0, 5.0, 7.0),
+            (1.0, 0.0, 1.0),
+            (0.0, 1.0, 1.0),
+            (5.0, 5.0, 10.0),
+            (1.0, 2.0, 3.0),
+            (4.0, 1.0, 5.0),
+            (1.0, 4.0, 5.0),
+            (0.0, 0.0, 0.0),
+            (7.0, 3.0, 10.0),
+            (3.0, 7.0, 10.0),
+            (1.0, 1.0, 2.0),
+            (2.0, 1.0, 3.0),
+            (9.0, 1.0, 10.0),
+        ];
+
+        macro_rules! check_type {
+            ($T:ty, $pairs:expr, $eq:expr) => {{
+                let pairs: &[($T, $T)] = $pairs;
+                for tier in Isa::ALL.iter().filter_map(|&isa| Tier::new(isa).ok()) {
+                    for &len in &lengths {
+                        let chunks = len.div_ceil(LANES);
+                        let mut weights = AcVec::new_in(tas.allocator());
+                        weights
+                            .resize(
+                                chunks,
+                                Weights {
+                                    from: splat(0.0),
+                                    to: splat(0.0),
+                                    sum: splat(1.0),
+                                },
+                            )
+                            .unwrap();
+                        for (i, &(wf, wt, wsum)) in ws[..len].iter().enumerate() {
+                            let w = &mut weights[i / LANES];
+                            let lane = i % LANES;
+                            w.from[lane] = wf;
+                            w.to[lane] = wt;
+                            w.sum[lane] = wsum;
+                        }
+                        let mut out = vec![<$T>::default(); len];
+                        dispatch(
+                            tier,
+                            Interpolate {
+                                weights: &weights[..],
+                                ends: #[inline(always)]
+                                |row: usize| pairs[row],
+                                values: &mut out,
+                            },
+                        );
+                        for row in 0..len {
+                            let (wf, wt, wsum) = ws[row];
+                            let point_w = Weights {
+                                from: splat(wf),
+                                to: splat(wt),
+                                sum: splat(wsum),
+                            };
+                            let expected = dispatch(
+                                tier,
+                                WritePoint {
+                                    from: pairs[row].0,
+                                    to: pairs[row].1,
+                                    weights: point_w,
+                                },
+                            );
+                            assert!(
+                                $eq(out[row], expected),
+                                "{} {}: len={len} row={row} got={:?} expected={:?}",
+                                std::any::type_name::<$T>(),
+                                tier.isa().name(),
+                                out[row],
+                                expected
+                            );
+                        }
+                    }
+                }
+            }};
+        }
+
+        check_type!(
+            i8,
+            &[
+                (-100, 100),
+                (i8::MIN, i8::MAX),
+                (0, 127),
+                (-5, 12),
+                (10, 20),
+                (-128, -64),
+                (42, 42),
+                (-1, 1),
+                (50, -50),
+                (0, 0),
+                (1, 3),
+                (7, -7),
+                (120, 126),
+                (-120, -126),
+                (33, 99),
+                (-33, 99),
+                (15, 30),
+            ],
+            |a, b| a == b
+        );
+        check_type!(
+            i16,
+            &[
+                (-1000, 1000),
+                (i16::MIN, i16::MAX),
+                (0, 30_000),
+                (-500, 250),
+                (100, 200),
+                (-32_000, -16_000),
+                (42, 42),
+                (-1, 1),
+                (500, -500),
+                (0, 0),
+                (1, 3),
+                (7, -7),
+                (30_000, 32_000),
+                (-30_000, -32_000),
+                (333, 999),
+                (-333, 999),
+                (150, 300),
+            ],
+            |a, b| a == b
+        );
+        // CHAR: 0 is NULL
+        check_type!(
+            u16,
+            &[
+                (0, 100),
+                (100, 0),
+                (0, 0),
+                (10, 0),
+                (65, 90),
+                (1, u16::MAX),
+                (42, 42),
+                (1000, 2000),
+                (500, 100),
+                (1, 2),
+                (60_000, 65_000),
+                (99, 77),
+                (33, 99),
+                (0, 99),
+                (15, 30),
+                (100, 400),
+                (5, 50),
+            ],
+            |a, b| a == b
+        );
+        // INT: i32::MIN is NULL
+        check_type!(
+            i32,
+            &[
+                (i32::MIN, 100),
+                (100, i32::MIN),
+                (i32::MIN, i32::MIN),
+                (10, i32::MIN),
+                (i32::MIN + 1, i32::MAX),
+                (-1_000_000, 1_000_000),
+                (42, 42),
+                (-1, 1),
+                (500_000, -500_000),
+                (0, 0),
+                (1, 3),
+                (7, -7),
+                (2_000_000_000, 2_100_000_000),
+                (-2_000_000_000, -2_100_000_000),
+                (333, 999),
+                (-333, 999),
+                (150, 300),
+            ],
+            |a, b| a == b
+        );
+        check_type!(
+            f32,
+            &[
+                (f32::NAN, 10.0),
+                (10.0, f32::NAN),
+                (f32::INFINITY, 10.0),
+                (1.0, f32::NAN),
+                (-0.0, 0.0),
+                (10.0, 20.0),
+                (20.0, 10.0),
+                (-100.5, -250.5),
+                (1e20, -1e20),
+                (0.0, 0.0),
+                (1.5, 4.5),
+                (7.25, -7.25),
+                (1e-30, -1e-30),
+                (f32::NEG_INFINITY, 5.0),
+                (3.5, 3.5),
+                (-42.0, 84.0),
+                (0.125, 0.875),
+            ],
+            |a: f32, b: f32| (a.is_nan() && b.is_nan()) || a.to_bits() == b.to_bits()
+        );
     }
 }

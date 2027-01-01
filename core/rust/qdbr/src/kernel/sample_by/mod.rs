@@ -342,6 +342,20 @@ impl SimdTask for IsAscendingPtr {
 
     #[inline(always)]
     fn run<S: Simd>(self, _simd: S) -> bool {
+        if !S::HAS_I64_ORDER {
+            // SAFETY: `is_ascending_ptr` guarantees `self.len > 1` and `self.ptr` holds
+            // `self.len` readable `i64` values.
+            let mut prev = unsafe { self.ptr.read_unaligned() };
+            for i in 1..self.len {
+                // SAFETY: `i < self.len`.
+                let curr = unsafe { self.ptr.add(i).read_unaligned() };
+                if curr < prev {
+                    return false;
+                }
+                prev = curr;
+            }
+            return true;
+        }
         const CHUNK_PAIRS: usize = 256;
         let pairs = self.len - 1;
         let mut i = 0usize;

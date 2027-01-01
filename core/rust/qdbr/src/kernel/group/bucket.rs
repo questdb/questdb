@@ -54,7 +54,7 @@ use crate::kernel::group::inputs::GroupInput;
 use crate::kernel::key_spec::KeySpec;
 use crate::kernel::lists::{Excess, Renew};
 use crate::kernel::prefetch::prefetch_read;
-use crate::kernel::sample_by::{is_ascending_i64, is_ascending_ptr, Sampler};
+use crate::kernel::sample_by::{is_ascending_ptr, Sampler};
 use crate::kernel::simd::{dispatch, Simd, SimdTask, Tier};
 use crate::kernel::BATCH_ROWS;
 use std::mem::{offset_of, swap};
@@ -74,10 +74,15 @@ const NEAR_ROWS: usize = 32;
 /// the bucket so many further on, as the processor sees no pattern in the ends.
 const FAR_ROWS: usize = 64;
 const BUCKETS_AHEAD: usize = 4;
-/// Average rows per bucket below which a contiguous SIMD scan beats per-bucket binary search.
+/// Average rows per bucket below which a contiguous SIMD scan beats per-bucket search.
 const LINEAR_AVG_ROWS: usize = 64;
+/// Average rows per bucket at or above which 16-bucket batched anchor prefetching activates.
+/// Below this threshold the existing single-bucket/linear paths avoid anchor overhead.
+const GROUPED_AVG_ROWS: usize = 128;
 /// Bucket boundaries searched together in one prefetched group for anchor-interpolated cuts.
 const CUT_GROUP: usize = 16;
+/// Anchors prefetched together in one sliding batch so requests stay within hardware fill buffers.
+const ANCHOR_BATCH: usize = 16;
 /// The numbers of rows to search.
 const INPUT_ROWS: RangeInclusive<usize> = 128..=BATCH_ROWS * BATCH_ROWS;
 
@@ -535,7 +540,6 @@ impl ComputedKey {
         self.runs.clear();
         self.runs.reserve(count as usize + 1)?;
         let runs = &mut self.runs;
-        let near = &mut self.rows;
         let cut = CutRuns {
             column,
             rows,
@@ -544,7 +548,6 @@ impl ComputedKey {
             width,
             count: count as usize,
             runs,
-            near,
         };
         dispatch(self.tier, cut)?;
         Ok(true)
@@ -710,7 +713,6 @@ struct CutRuns<'a> {
     width: i64,
     count: usize,
     runs: &'a mut AcVec<KeyRun>,
-    near: &'a mut AcVec<u32>,
 }
 
 impl SimdTask for CutRuns<'_> {
@@ -728,7 +730,7 @@ impl SimdTask for CutRuns<'_> {
                 let ptr = data.offset(start);
                 if avg < LINEAR_AVG_ROWS {
                     self.cut_linear_simd(ptr)
-                } else if self.count >= 4 {
+                } else if avg >= GROUPED_AVG_ROWS && self.count >= 4 {
                     self.cut_grouped_contiguous(ptr)
                 } else {
                     self.cut_contiguous(ptr)
@@ -737,7 +739,7 @@ impl SimdTask for CutRuns<'_> {
                 let index = self.column.index as *const i32;
                 let value_of = #[inline(always)]
                 |row| data.offset(*index.add(row) as isize);
-                if self.count >= 4 && avg >= LINEAR_AVG_ROWS {
+                if avg >= GROUPED_AVG_ROWS && self.count >= 4 {
                     self.cut_grouped(value_of)
                 } else {
                     self.cut(value_of)
@@ -745,7 +747,7 @@ impl SimdTask for CutRuns<'_> {
             } else {
                 let value_of = #[inline(always)]
                 |row| data.offset(start + step * row as isize);
-                if self.count >= 4 && avg >= LINEAR_AVG_ROWS {
+                if avg >= GROUPED_AVG_ROWS && self.count >= 4 {
                     self.cut_grouped(value_of)
                 } else {
                     self.cut(value_of)
@@ -866,14 +868,14 @@ impl CutRuns<'_> {
         Ok(())
     }
 
-    /// Interpolates boundary guesses from prefetched anchors, then searches 16 bucket boundaries
-    /// per prefetched group using SIMD 32-row window scans over contiguous timestamps.
+    /// Interpolates boundary guesses from sliding 16-anchor prefetched batches, prefetches
+    /// 16 narrow search windows together, and searches each bounded window with SIMD 32-row scans.
     ///
     /// # Safety
     /// `ptr` points to `self.rows` readable `i64` values.
     #[inline(always)]
     unsafe fn cut_grouped_contiguous(self, ptr: *const i64) -> KernelResult<()> {
-        let Self { rows, first, last, width, count, runs, near, .. } = self;
+        let Self { rows, first, last, width, count, runs, .. } = self;
         let (step_key, turn) = if first < last {
             (width, 0i64)
         } else {
@@ -887,72 +889,101 @@ impl CutRuns<'_> {
         };
         let width_u = width as u64;
         let b0_ord = order_u64(first_bound);
+        let anchor_step = (rows / (count + 1)).saturating_mul(2).clamp(256, 4096);
 
-        let anchor_step = ((rows / (count + 1)) * 2).clamp(256, 4096);
-        let na = rows.div_ceil(anchor_step) + 1;
-        near.clear();
-        near.resize(count + 1, 0)?;
-
-        for a in 0..na {
-            // SAFETY: `(a * anchor_step).min(end) < rows`.
-            prefetch_read(unsafe { ptr.add((a * anchor_step).min(end)) });
-        }
-        let mut k = 1usize;
-        let mut a0 = 0usize;
+        let mut anchor_rows = [0usize; ANCHOR_BATCH + 1];
+        let mut anchor_ts = [0u64; ANCHOR_BATCH + 1];
         // SAFETY: `rows > 0`.
-        let mut t0_ord = order_u64(unsafe { ptr.read_unaligned() } ^ turn);
-        for a in 1..na {
-            let r = (a * anchor_step).min(end);
-            // SAFETY: `r < rows`.
-            let t_ord = order_u64(unsafe { ptr.add(r).read_unaligned() } ^ turn);
-            let dt = t_ord.saturating_sub(t0_ord).max(1) as f64;
-            let slope = (r - a0) as f64 / dt;
-            while k <= count {
-                let b_ord = b0_ord.wrapping_add(((k - 1) as u64).wrapping_mul(width_u));
-                if b_ord > t_ord {
-                    break;
-                }
-                let guess = if b_ord <= t0_ord {
-                    a0
-                } else {
-                    (a0 as f64 + (b_ord - t0_ord) as f64 * slope) as usize
-                };
-                near[k] = guess.min(end) as u32;
-                k += 1;
-            }
-            a0 = r;
-            t0_ord = t_ord;
-        }
-        while k <= count {
-            near[k] = end as u32;
-            k += 1;
-        }
-
-        // Prefetch the first group of 32-row search windows.
-        for j in 1..=(CUT_GROUP.min(count)) {
-            let from = (near[j] as usize).saturating_sub(NEAR_ROWS / 2);
-            for ahead in (0..NEAR_ROWS + 8).step_by(8) {
-                // SAFETY: `end.min(from + ahead) < rows`.
-                prefetch_read(unsafe { ptr.add(end.min(from + ahead)) });
-            }
-        }
+        anchor_ts[0] = order_u64(unsafe { ptr.read_unaligned() } ^ turn);
+        let mut a_len = 1usize;
+        let mut a_pos = 0usize;
 
         let mut row = 0usize;
         let mut key = first;
         for g in (1..=count).step_by(CUT_GROUP) {
             let ge = (g + CUT_GROUP).min(count + 1);
-            for j in ge..(ge + CUT_GROUP).min(count + 1) {
-                let from = (near[j] as usize).saturating_sub(NEAR_ROWS / 2);
-                for ahead in (0..NEAR_ROWS + 8).step_by(8) {
-                    // SAFETY: `end.min(from + ahead) < rows`.
-                    prefetch_read(unsafe { ptr.add(end.min(from + ahead)) });
+            let group_len = ge - g;
+            let mut guesses = [0usize; CUT_GROUP];
+            let mut lows = [0usize; CUT_GROUP];
+            let mut highs = [end; CUT_GROUP];
+
+            for idx in 0..group_len {
+                let j = g + idx;
+                let b_ord = b0_ord.wrapping_add(((j - 1) as u64).wrapping_mul(width_u));
+
+                while b_ord > anchor_ts[a_len - 1] && anchor_rows[a_len - 1] < end {
+                    let base_row = anchor_rows[a_len - 1];
+                    let base_ts = anchor_ts[a_len - 1];
+                    anchor_rows[0] = base_row;
+                    anchor_ts[0] = base_ts;
+                    let mut n = 0usize;
+                    let mut r = base_row;
+                    while n < ANCHOR_BATCH && r < end {
+                        r = (r + anchor_step).min(end);
+                        n += 1;
+                        anchor_rows[n] = r;
+                        // SAFETY: `r <= end < rows`.
+                        prefetch_read(unsafe { ptr.add(r) });
+                    }
+                    let mut prev_t = base_ts;
+                    for slot in 1..=n {
+                        // SAFETY: `anchor_rows[slot] <= end < rows`.
+                        let t = order_u64(
+                            unsafe { ptr.add(anchor_rows[slot]).read_unaligned() } ^ turn,
+                        );
+                        // Running max preserves exact bucket membership under intra-bucket dips.
+                        prev_t = prev_t.max(t);
+                        anchor_ts[slot] = prev_t;
+                    }
+                    a_pos = 0;
+                    a_len = n + 1;
+                }
+
+                while a_pos + 1 < a_len && b_ord > anchor_ts[a_pos + 1] {
+                    a_pos += 1;
+                }
+
+                if b_ord <= anchor_ts[a_pos] {
+                    let a = anchor_rows[a_pos];
+                    guesses[idx] = a;
+                    lows[idx] = 0;
+                    highs[idx] = a;
+                } else if a_pos + 1 < a_len {
+                    let a0 = anchor_rows[a_pos];
+                    let a1 = anchor_rows[a_pos + 1];
+                    let t0 = anchor_ts[a_pos];
+                    let t1 = anchor_ts[a_pos + 1];
+                    let dt = (t1 - t0) as f64;
+                    let guess = a0 + (((b_ord - t0) as f64 / dt) * (a1 - a0) as f64) as usize;
+                    guesses[idx] = guess.clamp(a0 + 1, a1);
+                    lows[idx] = a0 + 1;
+                    highs[idx] = a1;
+                } else {
+                    guesses[idx] = end;
+                    lows[idx] = anchor_rows[a_pos];
+                    highs[idx] = end;
                 }
             }
-            for j in g..ge {
+
+            // Prefetch all <=16 narrow search windows together before scanning them.
+            for idx in 0..group_len {
+                let from = guesses[idx].saturating_sub(NEAR_ROWS / 2).max(lows[idx]);
+                let limit = highs[idx];
+                for ahead in (0..NEAR_ROWS).step_by(8) {
+                    // SAFETY: `limit.min(from + ahead) <= end < rows`.
+                    prefetch_read(unsafe { ptr.add(limit.min(from + ahead)) });
+                }
+                // SAFETY: `limit.min(from + NEAR_ROWS - 1) <= end < rows`.
+                prefetch_read(unsafe { ptr.add(limit.min(from + NEAR_ROWS - 1)) });
+            }
+
+            for idx in 0..group_len {
+                let j = g + idx;
                 let bound = first_bound.wrapping_add(((j - 1) as i64).wrapping_mul(width));
-                // SAFETY: `row <= end < rows`.
-                let next =
-                    unsafe { first_from_contiguous(ptr, row, end, near[j] as usize, turn, bound) };
+                let lo = row.max(lows[idx]).min(end);
+                let hi = highs[idx].max(lo);
+                // SAFETY: `lo <= hi <= end < rows`.
+                let next = unsafe { first_from_contiguous(ptr, lo, hi, guesses[idx], turn, bound) };
                 if next > row {
                     runs.push(KeyRun {
                         first: row as u32,
@@ -972,8 +1003,8 @@ impl CutRuns<'_> {
         Ok(())
     }
 
-    /// Searches a small number of fixed buckets (`count < 4`) over contiguous timestamps using
-    /// SIMD 32-row window scans.
+    /// Searches medium buckets (`64 <= avg < 128`) or few buckets (`count < 4`) over contiguous
+    /// timestamps using single-bucket lookahead prefetching and SIMD 32-row window scans.
     ///
     /// # Safety
     /// `ptr` points to `self.rows` readable `i64` values.
@@ -995,6 +1026,13 @@ impl CutRuns<'_> {
         while key != last {
             let bound = if turn == 0 { key + width } else { !(key - 1) };
             let length = lengths / 8;
+            if length >= FAR_ROWS {
+                let near = row + (1 + BUCKETS_AHEAD) * length - NEAR_ROWS / 2;
+                for ahead in (0..NEAR_ROWS).step_by(8) {
+                    // SAFETY: `end.min(near + ahead) < rows`.
+                    prefetch_read(unsafe { ptr.add(end.min(near + ahead)) });
+                }
+            }
             // SAFETY: `row <= end < rows`.
             let next = unsafe { first_from_contiguous(ptr, row, end, row + length, turn, bound) };
             if next > row {
@@ -1025,7 +1063,7 @@ impl CutRuns<'_> {
     /// `value_of` returns a readable pointer for every `row` in `0..self.rows`.
     #[inline(always)]
     unsafe fn cut_grouped(self, value_of: impl Fn(usize) -> *const i64) -> KernelResult<()> {
-        let Self { rows, first, last, width, count, runs, near, .. } = self;
+        let Self { rows, first, last, width, count, runs, .. } = self;
         let (step_key, turn) = if first < last {
             (width, 0i64)
         } else {
@@ -1039,62 +1077,99 @@ impl CutRuns<'_> {
         };
         let width_u = width as u64;
         let b0_ord = order_u64(first_bound);
+        let anchor_step = (rows / (count + 1)).saturating_mul(2).clamp(256, 4096);
 
-        let anchor_step = ((rows / (count + 1)) * 2).clamp(256, 4096);
-        let na = rows.div_ceil(anchor_step) + 1;
-        near.clear();
-        near.resize(count + 1, 0)?;
-
-        for a in 0..na {
-            prefetch_read(value_of((a * anchor_step).min(end)));
-        }
-        let mut k = 1usize;
-        let mut a0 = 0usize;
+        let mut anchor_rows = [0usize; ANCHOR_BATCH + 1];
+        let mut anchor_ts = [0u64; ANCHOR_BATCH + 1];
         // SAFETY: forwarded to the caller.
-        let mut t0_ord = order_u64(unsafe { value_of(0).read_unaligned() } ^ turn);
-        for a in 1..na {
-            let r = (a * anchor_step).min(end);
-            // SAFETY: forwarded to the caller.
-            let t_ord = order_u64(unsafe { value_of(r).read_unaligned() } ^ turn);
-            let dt = t_ord.saturating_sub(t0_ord).max(1) as f64;
-            let slope = (r - a0) as f64 / dt;
-            while k <= count {
-                let b_ord = b0_ord.wrapping_add(((k - 1) as u64).wrapping_mul(width_u));
-                if b_ord > t_ord {
-                    break;
-                }
-                let guess = if b_ord <= t0_ord {
-                    a0
-                } else {
-                    (a0 as f64 + (b_ord - t0_ord) as f64 * slope) as usize
-                };
-                near[k] = guess.min(end) as u32;
-                k += 1;
-            }
-            a0 = r;
-            t0_ord = t_ord;
-        }
-        while k <= count {
-            near[k] = end as u32;
-            k += 1;
-        }
+        anchor_ts[0] = order_u64(unsafe { value_of(0).read_unaligned() } ^ turn);
+        let mut a_len = 1usize;
+        let mut a_pos = 0usize;
 
         let mut row = 0usize;
         let mut key = first;
         for g in (1..=count).step_by(CUT_GROUP) {
             let ge = (g + CUT_GROUP).min(count + 1);
-            for j in ge..(ge + CUT_GROUP).min(count + 1) {
-                let from = (near[j] as usize).saturating_sub(NEAR_ROWS / 2);
-                for ahead in (0..NEAR_ROWS + 8).step_by(8) {
-                    prefetch_read(value_of(end.min(from + ahead)));
+            let group_len = ge - g;
+            let mut guesses = [0usize; CUT_GROUP];
+            let mut lows = [0usize; CUT_GROUP];
+            let mut highs = [end; CUT_GROUP];
+
+            for idx in 0..group_len {
+                let j = g + idx;
+                let b_ord = b0_ord.wrapping_add(((j - 1) as u64).wrapping_mul(width_u));
+
+                while b_ord > anchor_ts[a_len - 1] && anchor_rows[a_len - 1] < end {
+                    let base_row = anchor_rows[a_len - 1];
+                    let base_ts = anchor_ts[a_len - 1];
+                    anchor_rows[0] = base_row;
+                    anchor_ts[0] = base_ts;
+                    let mut n = 0usize;
+                    let mut r = base_row;
+                    while n < ANCHOR_BATCH && r < end {
+                        r = (r + anchor_step).min(end);
+                        n += 1;
+                        anchor_rows[n] = r;
+                        prefetch_read(value_of(r));
+                    }
+                    let mut prev_t = base_ts;
+                    for slot in 1..=n {
+                        // SAFETY: forwarded to the caller.
+                        let t = order_u64(
+                            unsafe { value_of(anchor_rows[slot]).read_unaligned() } ^ turn,
+                        );
+                        prev_t = prev_t.max(t);
+                        anchor_ts[slot] = prev_t;
+                    }
+                    a_pos = 0;
+                    a_len = n + 1;
+                }
+
+                while a_pos + 1 < a_len && b_ord > anchor_ts[a_pos + 1] {
+                    a_pos += 1;
+                }
+
+                if b_ord <= anchor_ts[a_pos] {
+                    let a = anchor_rows[a_pos];
+                    guesses[idx] = a;
+                    lows[idx] = 0;
+                    highs[idx] = a;
+                } else if a_pos + 1 < a_len {
+                    let a0 = anchor_rows[a_pos];
+                    let a1 = anchor_rows[a_pos + 1];
+                    let t0 = anchor_ts[a_pos];
+                    let t1 = anchor_ts[a_pos + 1];
+                    let dt = (t1 - t0) as f64;
+                    let guess = a0 + (((b_ord - t0) as f64 / dt) * (a1 - a0) as f64) as usize;
+                    guesses[idx] = guess.clamp(a0 + 1, a1);
+                    lows[idx] = a0 + 1;
+                    highs[idx] = a1;
+                } else {
+                    guesses[idx] = end;
+                    lows[idx] = anchor_rows[a_pos];
+                    highs[idx] = end;
                 }
             }
-            for j in g..ge {
+
+            // Prefetch all <=16 narrow search windows together before scanning them.
+            for idx in 0..group_len {
+                let from = guesses[idx].saturating_sub(NEAR_ROWS / 2).max(lows[idx]);
+                let limit = highs[idx];
+                for ahead in (0..NEAR_ROWS).step_by(8) {
+                    prefetch_read(value_of(limit.min(from + ahead)));
+                }
+                prefetch_read(value_of(limit.min(from + NEAR_ROWS - 1)));
+            }
+
+            for idx in 0..group_len {
+                let j = g + idx;
                 let bound = first_bound.wrapping_add(((j - 1) as i64).wrapping_mul(width));
+                let lo = row.max(lows[idx]).min(end);
+                let hi = highs[idx].max(lo);
                 // SAFETY: forwarded to the caller.
                 let is_behind = #[inline(always)]
                 |r| unsafe { value_of(r).read_unaligned() } ^ turn >= bound;
-                let next = first_from(row, end, near[j] as usize, is_behind);
+                let next = first_from(lo, hi, guesses[idx], is_behind);
                 if next > row {
                     runs.push(KeyRun {
                         first: row as u32,
@@ -1213,7 +1288,11 @@ unsafe fn first_from_contiguous(
         }
         count
     } else {
-        (from..to).map(|row| !is_behind(row) as usize).sum()
+        let mut count = 0usize;
+        for row in from..to {
+            count += !is_behind(row) as usize;
+        }
+        count
     };
     let mut reach = NEAR_ROWS;
     if before == to - from {
@@ -1345,22 +1424,16 @@ unsafe fn is_strict_ascending_column(tier: Tier, column: &ColumnDesc, rows: usiz
         if step == 0 {
             return true;
         }
-        let mut buf = [0i64; 256];
         let mut prev = first;
-        let mut row = 0usize;
-        while row < rows {
-            let count = (rows - row).min(buf.len());
-            for (slot, offset) in buf[..count].iter_mut().zip(0..count) {
-                let physical = (start + step * (row + offset) as i64) as usize;
-                // SAFETY: `start` and `last` are within `0..max_rows`, so every intermediate
-                // linear step lies within `0..max_rows`.
-                *slot = unsafe { data.add(physical).read_unaligned() };
-            }
-            if buf[0] < prev || !is_ascending_i64(tier, &buf[..count]) {
+        for row in 1..rows {
+            let physical = (start + step * row as i64) as usize;
+            // SAFETY: `start` and `last` are within `0..max_rows`, so every intermediate
+            // linear step lies within `0..max_rows`.
+            let val = unsafe { data.add(physical).read_unaligned() };
+            if val < prev {
                 return false;
             }
-            prev = buf[count - 1];
-            row += count;
+            prev = val;
         }
         return true;
     }
@@ -1369,20 +1442,17 @@ unsafe fn is_strict_ascending_column(tier: Tier, column: &ColumnDesc, rows: usiz
     }
     // SAFETY: caller guarantees `column.index` has `rows` i32 entries and alignment is checked.
     let indices = unsafe { slice::from_raw_parts(column.index as *const i32, rows) };
-    let mut buf = [0i64; 256];
     let mut prev = nulls::LONG + 1;
-    for chunk in indices.chunks(buf.len()) {
-        for (slot, &idx) in buf[..chunk.len()].iter_mut().zip(chunk) {
-            if idx < 0 || (idx as u64) >= max_rows {
-                return false;
-            }
-            // SAFETY: `idx` is within `0..max_rows`.
-            *slot = unsafe { data.add(idx as usize).read_unaligned() };
-        }
-        if buf[0] < prev || !is_ascending_i64(tier, &buf[..chunk.len()]) {
+    for &idx in indices {
+        if idx < 0 || (idx as u64) >= max_rows {
             return false;
         }
-        prev = buf[chunk.len() - 1];
+        // SAFETY: `idx` is within `0..max_rows`.
+        let val = unsafe { data.add(idx as usize).read_unaligned() };
+        if val < prev {
+            return false;
+        }
+        prev = val;
     }
     true
 }
@@ -1425,4 +1495,415 @@ unsafe fn values<'a, T: Value>(output: &OutputDesc) -> &'a [T] {
     }
     // SAFETY: the output has a value for each of its rows, aligned to its width.
     unsafe { slice::from_raw_parts(output.data as *const T, output.rows as usize) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::allocator::TestAllocatorState;
+    use crate::kernel::expr::ops::time::buckets::{Clock, GridSpec};
+    use crate::kernel::simd::Isa;
+    use crate::kernel::tokens::Tokens;
+    use rand::rngs::StdRng;
+    use rand::{RngExt, SeedableRng};
+
+    fn runs_tuple(runs: &[KeyRun]) -> Vec<(u32, u32, u64)> {
+        runs.iter().map(|r| (r.first, r.last, r.key)).collect()
+    }
+
+    fn run_scalar_cut(
+        column: &ColumnDesc,
+        rows: usize,
+        buckets: FixedBuckets,
+        allocator: &QdbAllocator,
+    ) -> Vec<(u32, u32, u64)> {
+        let mut runs = AcVec::new_in(allocator.clone());
+        let data = column.data as *const i64;
+        let start = column.identity_start as isize;
+        let step = column.identity_step as isize;
+        let cut = CutRuns {
+            column,
+            rows,
+            first: buckets.first,
+            last: buckets.last,
+            width: buckets.width,
+            count: buckets.count() as usize,
+            runs: &mut runs,
+        };
+        // SAFETY: test columns hold `rows` readable values.
+        unsafe {
+            if column.index != 0 {
+                let index = column.index as *const i32;
+                cut.cut(|r| data.offset(*index.add(r) as isize)).unwrap();
+            } else {
+                cut.cut(|r| data.offset(start + step * r as isize)).unwrap();
+            }
+        }
+        runs_tuple(&runs)
+    }
+
+    #[test]
+    fn cut_runs_grouped_and_linear_match_scalar_cut_bit_for_bit() {
+        let tas = TestAllocatorState::new();
+        let allocator = &tas.allocator();
+        let mut rng = StdRng::seed_from_u64(crate::kernel::test_seed());
+        let width = 1_000_000i64; // 1s
+
+        // Sweep tiny (<64), medium-below-128 (64..128), medium-grouped (128..1200), and huge (5000+)
+        // bucket sizes, with irregular gaps, empty buckets, and identical-timestamp clusters.
+        let configs: &[(usize, usize, i64)] = &[
+            (1, 200, 1_704_067_200_000_000),
+            (8, 400, 1_704_067_200_000_000),
+            (32, 1_024, -50_000_000_000),
+            (63, 1_260, -10_000_000),
+            (64, 1_536, 1_704_067_200_000_000),
+            (96, 1_920, -25_000_000),
+            (127, 2_540, 1_704_067_200_000_000),
+            (128, 3_072, 1_704_067_200_000_000),
+            (128, 5_120, -500_000_000),
+            (200, 6_400, -10_000_000), // crosses epoch 0
+            (400, 8_000, 1_704_067_200_000_000),
+            (1_200, 24_000, 1_704_067_200_000_000),
+            (5_000, 30_000, 1_704_067_200_000_000), // hits anchor_step 4096 clamp
+        ];
+
+        for &(avg_target, total_rows, base_ts) in configs {
+            let mut ts = Vec::with_capacity(total_rows);
+            let mut cur = base_ts;
+            let step = (width / avg_target as i64).max(1);
+            for i in 0..total_rows {
+                if i > 0 && i % (avg_target * 4).max(11) == 0 {
+                    // Multi-bucket empty gap.
+                    cur += width * rng.random_range(2..=5);
+                } else if i > 0 && i % (avg_target * 7).max(19) == 0 {
+                    // Identical timestamp plateau (zero increment).
+                } else {
+                    cur += rng.random_range(0..=(step * 2));
+                }
+                ts.push(cur);
+            }
+            // Introduce legal intra-bucket dips (within the same 1s bucket) in the ascending data
+            // to prove anchor running-max and window bounds remain bit-exact under intra-bucket dips.
+            for i in (10..total_rows).step_by(97) {
+                let b_prev = ts[i - 1].div_euclid(width) * width;
+                let b_curr = ts[i].div_euclid(width) * width;
+                if b_prev == b_curr && ts[i] > b_curr {
+                    ts[i] = b_curr;
+                }
+            }
+
+            for desc in [false, true] {
+                let mut ordered = ts.clone();
+                if desc {
+                    ordered.reverse();
+                }
+                let first = ordered[0].div_euclid(width) * width;
+                let last = ordered[ordered.len() - 1].div_euclid(width) * width;
+                let Some(buckets) = FixedBuckets::new(first, last, width) else {
+                    continue;
+                };
+                if buckets.count() == 0 {
+                    continue;
+                }
+
+                // Contiguous, strided (step = 2), and indexed column layouts.
+                let strided_backing: Vec<i64> = ordered.iter().flat_map(|&v| [v, 0]).collect();
+                let indices: Vec<i32> = (0..ordered.len() as i32).map(|i| i * 2).collect();
+                let layouts = [
+                    (
+                        "contiguous",
+                        ColumnDesc {
+                            layout: layout::FIXED,
+                            ty: SqlType::TIMESTAMP_MICRO.code(),
+                            data: ordered.as_ptr() as u64,
+                            data_size: size_of_val(ordered.as_slice()) as u64,
+                            identity_step: 1,
+                            ..ColumnDesc::default()
+                        },
+                    ),
+                    (
+                        "strided",
+                        ColumnDesc {
+                            layout: layout::FIXED,
+                            ty: SqlType::TIMESTAMP_MICRO.code(),
+                            data: strided_backing.as_ptr() as u64,
+                            data_size: size_of_val(strided_backing.as_slice()) as u64,
+                            identity_step: 2,
+                            ..ColumnDesc::default()
+                        },
+                    ),
+                    (
+                        "indexed",
+                        ColumnDesc {
+                            layout: layout::FIXED,
+                            ty: SqlType::TIMESTAMP_MICRO.code(),
+                            data: strided_backing.as_ptr() as u64,
+                            data_size: size_of_val(strided_backing.as_slice()) as u64,
+                            index: indices.as_ptr() as u64,
+                            identity_step: 1,
+                            ..ColumnDesc::default()
+                        },
+                    ),
+                ];
+
+                for (layout_name, col) in &layouts {
+                    let expected = run_scalar_cut(col, ordered.len(), buckets, allocator);
+                    for &isa in Isa::ALL {
+                        if !isa.is_supported() {
+                            continue;
+                        }
+                        let tier = Tier::new(isa).unwrap();
+                        let mut runs = AcVec::new_in(allocator.clone());
+                        let cut = CutRuns {
+                            column: col,
+                            rows: ordered.len(),
+                            first: buckets.first,
+                            last: buckets.last,
+                            width: buckets.width,
+                            count: buckets.count() as usize,
+                            runs: &mut runs,
+                        };
+                        dispatch(tier, cut).unwrap();
+                        assert_eq!(
+                            runs_tuple(&runs),
+                            expected,
+                            "avg={avg_target} rows={total_rows} desc={desc} layout={layout_name} isa={isa:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cut_runs_grouped_handles_massive_plateau_and_group_boundary_counts() {
+        let tas = TestAllocatorState::new();
+        let allocator = &tas.allocator();
+        let width = 1_000_000i64;
+
+        // 1. Massive plateau spanning > 16 * 4096 rows inside one bucket, followed by rapid buckets
+        //    (exercises multiple consecutive 16-anchor refills in a single group).
+        let mut ts = vec![10 * width + 500; 70_000];
+        for b in 11..=35i64 {
+            for r in 0..160i64 {
+                ts.push(b * width + r * 1_000);
+            }
+        }
+        let buckets = FixedBuckets::new(10 * width, 35 * width, width).unwrap();
+        let col = ColumnDesc {
+            layout: layout::FIXED,
+            ty: SqlType::TIMESTAMP_MICRO.code(),
+            data: ts.as_ptr() as u64,
+            data_size: size_of_val(ts.as_slice()) as u64,
+            identity_step: 1,
+            ..ColumnDesc::default()
+        };
+        let expected = run_scalar_cut(&col, ts.len(), buckets, allocator);
+        for &isa in Isa::ALL {
+            if !isa.is_supported() {
+                continue;
+            }
+            let tier = Tier::new(isa).unwrap();
+            let mut runs = AcVec::new_in(allocator.clone());
+            dispatch(
+                tier,
+                CutRuns {
+                    column: &col,
+                    rows: ts.len(),
+                    first: buckets.first,
+                    last: buckets.last,
+                    width: buckets.width,
+                    count: buckets.count() as usize,
+                    runs: &mut runs,
+                },
+            )
+            .unwrap();
+            assert_eq!(runs_tuple(&runs), expected, "plateau isa={isa:?}");
+        }
+
+        // 2. Bucket count edges around CUT_GROUP = 16: count = 3, 4, 15, 16, 17, 32, 33 with avg >= 128.
+        for count in [3usize, 4, 15, 16, 17, 32, 33] {
+            let per_bucket = 150usize;
+            let mut data = Vec::with_capacity((count + 1) * per_bucket);
+            for b in 0..=count as i64 {
+                for r in 0..per_bucket as i64 {
+                    data.push(b * width + r * 5_000);
+                }
+            }
+            let buckets = FixedBuckets::new(0, count as i64 * width, width).unwrap();
+            let col = ColumnDesc {
+                layout: layout::FIXED,
+                ty: SqlType::TIMESTAMP_MICRO.code(),
+                data: data.as_ptr() as u64,
+                data_size: size_of_val(data.as_slice()) as u64,
+                identity_step: 1,
+                ..ColumnDesc::default()
+            };
+            let expected = run_scalar_cut(&col, data.len(), buckets, allocator);
+            for &isa in Isa::ALL {
+                if !isa.is_supported() {
+                    continue;
+                }
+                let tier = Tier::new(isa).unwrap();
+                let mut runs = AcVec::new_in(allocator.clone());
+                dispatch(
+                    tier,
+                    CutRuns {
+                        column: &col,
+                        rows: data.len(),
+                        first: buckets.first,
+                        last: buckets.last,
+                        width: buckets.width,
+                        count: buckets.count() as usize,
+                        runs: &mut runs,
+                    },
+                )
+                .unwrap();
+                assert_eq!(runs_tuple(&runs), expected, "count={count} isa={isa:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn strict_ascending_column_edges_and_find_runs_boundaries() {
+        let tas = TestAllocatorState::new();
+        let allocator = &tas.allocator();
+        let hour = 3_600_000_000i64;
+        let grid = GridSpec {
+            is_nano: false,
+            unit: b'h',
+            stride: 1,
+            clock: Clock::Ahead(0),
+            origin: 0,
+            first: nulls::LONG,
+            end: nulls::LONG,
+        };
+        let key = KeySpec::new(&[(0, SqlType::TIMESTAMP_MICRO)], allocator).unwrap();
+
+        for &isa in Isa::ALL {
+            if !isa.is_supported() {
+                continue;
+            }
+            let tier = Tier::new(isa).unwrap();
+
+            // Empty and single-row inputs: `find_runs` returns 0 (below `INPUT_ROWS`),
+            // while `is_strict_ascending_column` handles 0 -> false and 1 -> non-NULL check.
+            let empty_col = ColumnDesc {
+                layout: layout::FIXED,
+                ty: SqlType::TIMESTAMP_MICRO.code(),
+                data: 0,
+                data_size: 0,
+                identity_step: 1,
+                ..ColumnDesc::default()
+            };
+            assert!(!unsafe { is_strict_ascending_column(tier, &empty_col, 0) });
+
+            for &(single_val, expect_asc) in &[(42i64, true), (nulls::LONG, false)] {
+                let one = [single_val];
+                let col = ColumnDesc {
+                    layout: layout::FIXED,
+                    ty: SqlType::TIMESTAMP_MICRO.code(),
+                    data: one.as_ptr() as u64,
+                    data_size: size_of_val(&one) as u64,
+                    identity_step: 1,
+                    ..ColumnDesc::default()
+                };
+                assert_eq!(
+                    unsafe { is_strict_ascending_column(tier, &col, 1) },
+                    expect_asc,
+                    "single={single_val} isa={isa:?}"
+                );
+                let mut sampler =
+                    Sampler::new(SqlType::TIMESTAMP_MICRO, true, true, allocator).unwrap();
+                sampler.lay(&grid).unwrap();
+                let mut computed = unsafe {
+                    ComputedKey::new(Source::Sampler(&mut sampler), &key, tier, allocator)
+                }
+                .unwrap();
+                let input = GroupInput {
+                    columns: slice::from_ref(&col),
+                    rows: 1,
+                    tokens: Tokens::From(0),
+                    lasting: &[],
+                };
+                assert_eq!(unsafe { computed.find_runs(&input) }.unwrap(), 0);
+            }
+
+            // SIMD chunk boundary lengths (7, 8, 9, 15, 16, 17, 127, 128, 129, 255, 256, 257, 513)
+            // with ascending, equal, dip at every edge, and NULL at start/middle/end.
+            for &len in &[7usize, 8, 9, 15, 16, 17, 127, 128, 129, 255, 256, 257, 513] {
+                let asc: Vec<i64> = (0..len as i64).map(|i| (i / 16) * hour + i * 100).collect();
+                let col_asc = ColumnDesc {
+                    layout: layout::FIXED,
+                    ty: SqlType::TIMESTAMP_MICRO.code(),
+                    data: asc.as_ptr() as u64,
+                    data_size: size_of_val(asc.as_slice()) as u64,
+                    identity_step: 1,
+                    ..ColumnDesc::default()
+                };
+                assert!(
+                    unsafe { is_strict_ascending_column(tier, &col_asc, len) },
+                    "asc len={len} isa={isa:?}"
+                );
+
+                // Dip right at the end and at SIMD chunk boundaries.
+                for dip_pos in [0usize, 7, 8, 15, 16, 127, 128, 255, 256, len - 2] {
+                    if dip_pos + 1 >= len {
+                        continue;
+                    }
+                    let mut dipped = asc.clone();
+                    dipped[dip_pos + 1] = dipped[dip_pos] - 1;
+                    let col_dip = ColumnDesc {
+                        data: dipped.as_ptr() as u64,
+                        data_size: size_of_val(dipped.as_slice()) as u64,
+                        ..col_asc
+                    };
+                    assert!(
+                        !unsafe { is_strict_ascending_column(tier, &col_dip, len) },
+                        "dip len={len} pos={dip_pos} isa={isa:?}"
+                    );
+                }
+
+                // Strided negative step (`identity_step = -1`) over reversed ascending data.
+                let mut rev = asc.clone();
+                rev.reverse();
+                let col_rev = ColumnDesc {
+                    layout: layout::FIXED,
+                    ty: SqlType::TIMESTAMP_MICRO.code(),
+                    data: rev.as_ptr() as u64,
+                    data_size: size_of_val(rev.as_slice()) as u64,
+                    identity_start: (len - 1) as i32,
+                    identity_step: -1,
+                    ..ColumnDesc::default()
+                };
+                assert!(
+                    unsafe { is_strict_ascending_column(tier, &col_rev, len) },
+                    "neg step asc len={len} isa={isa:?}"
+                );
+                // Dip in negative-step strided data.
+                let mut rev_dip = rev.clone();
+                rev_dip[0] = rev_dip[1] - 1; // logical last row dips below logical second-to-last
+                let col_rev_dip = ColumnDesc { data: rev_dip.as_ptr() as u64, ..col_rev };
+                assert!(
+                    !unsafe { is_strict_ascending_column(tier, &col_rev_dip, len) },
+                    "neg step dip len={len} isa={isa:?}"
+                );
+
+                // Indexed column with dip and with NULL at index 0 / end.
+                let indices: Vec<i32> = (0..len as i32).collect();
+                let mut idx_null = asc.clone();
+                idx_null[0] = nulls::LONG;
+                let col_idx_null = ColumnDesc {
+                    index: indices.as_ptr() as u64,
+                    data: idx_null.as_ptr() as u64,
+                    data_size: size_of_val(idx_null.as_slice()) as u64,
+                    ..col_asc
+                };
+                assert!(
+                    !unsafe { is_strict_ascending_column(tier, &col_idx_null, len) },
+                    "indexed null[0] len={len} isa={isa:?}"
+                );
+            }
+        }
+    }
 }
