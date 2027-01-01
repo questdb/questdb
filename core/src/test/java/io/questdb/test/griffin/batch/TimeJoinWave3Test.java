@@ -1169,8 +1169,9 @@ public class TimeJoinWave3Test extends AbstractCairoTest {
                 memory.add(second);
                 Assert.assertNull(memory.end(false, null));
                 Assert.assertEquals(2, renewCount[0]);
-                Assert.assertEquals(2, sequence[0]);
-                Assert.assertEquals(1, sequence[1]);
+                // Phase 3 renews non-operators (others: first) before Phase 4 renews operators (second).
+                Assert.assertEquals(1, sequence[0]);
+                Assert.assertEquals(2, sequence[1]);
                 Assert.assertEquals(0, destroyCount[0]);
 
                 // Exceeding MAX_IDLE_BYTES renews once, sees excess remains, and destroys all kept objects cleanly.

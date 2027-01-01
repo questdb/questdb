@@ -314,13 +314,6 @@ public final class NativeTimeJoins {
     }
 
     /**
-     * Kept for {@code FrameTable} compatibility now that morsel-slice mode is replaced by time-range partitioning.
-     */
-    public static boolean isAsofMorselReady(long table, int ordinal) {
-        return true;
-    }
-
-    /**
      * Takes a left batch. {@code sides} has a {@link #SIDE_SIZE}-byte description of each right side, in the order of
      * the specification.
      */
