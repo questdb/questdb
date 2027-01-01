@@ -25,8 +25,53 @@
 package io.questdb.cutlass.http;
 
 import io.questdb.std.Unsafe;
+import io.questdb.std.str.Utf8Sequence;
+import io.questdb.std.str.Utf8Sink;
+import io.questdb.std.str.Utf8s;
 
 public class HttpSemantics {
+    /**
+     * Counts characters in {@code text} that require a backslash escape inside an RFC 9110
+     * quoted-string ({@code "} and {@code \}), or returns {@code -1} if {@code text} contains
+     * an RFC 5234 control character ({@code 0x00..0x1F} or {@code 0x7F}).
+     */
+    public static int countQuotedStringEscapes(CharSequence text) {
+        int escapes = 0;
+        for (int i = 0, n = text.length(); i < n; i++) {
+            final char c = text.charAt(i);
+            if (isControlChar(c)) {
+                return -1;
+            }
+            if (c == '"' || c == '\\') {
+                escapes++;
+            }
+        }
+        return escapes;
+    }
+
+    /**
+     * Returns true when {@code text} contains an RFC 5234 control character
+     * ({@code 0x00..0x1F} or {@code 0x7F}).
+     */
+    public static boolean hasControlChar(Utf8Sequence text) {
+        for (int i = 0, n = text.size(); i < n; i++) {
+            final byte b = text.byteAt(i);
+            if (b >= 0 && isControlChar((char) b)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Returns true when {@code c} is an RFC 5234 CTL ({@code 0x00..0x1F} or {@code 0x7F}).
+     * HTTP header field values reject all CTLs other than HTAB, and filenames and redirect
+     * targets require none of them.
+     */
+    public static boolean isControlChar(char c) {
+        return c < 0x20 || c == 0x7F;
+    }
+
     /**
      * Check whether c is a <a href="https://www.rfc-editor.org/rfc/rfc9110.html#section-5.6.2-3">delimiter</a>.
      *
@@ -48,6 +93,44 @@ public class HttpSemantics {
      */
     public static boolean isToken(char c) {
         return c > 32 && c < 127 && !isDelimiter(c);
+    }
+
+    /**
+     * Writes {@code text} as the content of an RFC 9110 quoted-string, escaping {@code "}
+     * and {@code \} with a leading backslash. Callers must reject control characters before
+     * calling this method, since CR and LF terminate header lines.
+     */
+    public static void putQuotedStringContent(Utf8Sink sink, CharSequence text) {
+        final int n = text.length();
+        int i = 0;
+        while (i < n) {
+            final char c = text.charAt(i++);
+            assert !isControlChar(c);
+            if (c < 128) {
+                if (c == '"' || c == '\\') {
+                    sink.putAscii('\\');
+                }
+                sink.putAscii(c);
+            } else {
+                i = Utf8s.encodeUtf16Char(sink, text, n, i, c);
+            }
+        }
+    }
+
+    /**
+     * Writes {@code text} as the content of an RFC 9110 quoted-string, escaping {@code "}
+     * and {@code \} with a leading backslash. Callers must reject control characters before
+     * calling this method, since CR and LF terminate header lines.
+     */
+    public static void putQuotedStringContent(Utf8Sink sink, Utf8Sequence text) {
+        for (int i = 0, n = text.size(); i < n; i++) {
+            final byte b = text.byteAt(i);
+            assert b < 0 || !isControlChar((char) b);
+            if (b == '"' || b == '\\') {
+                sink.putAscii('\\');
+            }
+            sink.putAny(b);
+        }
     }
 
     /**

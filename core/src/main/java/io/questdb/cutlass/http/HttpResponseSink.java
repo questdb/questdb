@@ -117,6 +117,7 @@ public class HttpResponseSink implements Closeable, Mutable {
     @Override
     public void clear() {
         headerImpl.clear();
+        chunkedResponse.clearBookmark();
         totalBytesSent = 0;
         headersSent = false;
         chunkedRequestDone = false;
@@ -133,6 +134,7 @@ public class HttpResponseSink implements Closeable, Mutable {
             zStreamPtr = 0;
             compressOutBuffer.close();
         }
+        chunkedResponse.clearBookmark();
         buffer.close();
         socket = null;
     }
@@ -143,6 +145,27 @@ public class HttpResponseSink implements Closeable, Mutable {
 
     public int getCode() {
         return headerImpl.getCode();
+    }
+
+    /**
+     * Returns the remaining space in the response buffer after the fixed headers that
+     * {@code ChunkedResponseImpl.status(200, contentType)} and {@code setKeepAlive()} write.
+     */
+    public long getMaxChunkedHeaderBytes(CharSequence contentType, @Nullable CharSequence keepAliveHeader) {
+        // Status line (httpVersion + "200 OK\r\n" = 8), Server (21), Date ("Date: " + up to 31
+        // chars + "\r\n" = 39), Transfer-Encoding (28), Content-Type ("Content-Type: " +
+        // contentType + "\r\n").
+        long overhead = httpVersion.length() + 8 + 21 + 39 + 28 + 14 + contentType.length() + 2;
+        if (connectionCloseHeader || isConnectionCloseRequested) {
+            overhead += 19; // "Connection: close\r\n"
+        }
+        if (deflateBeforeSend) {
+            overhead += 24; // "Content-Encoding: gzip\r\n"
+        }
+        if (keepAliveHeader != null) {
+            overhead += keepAliveHeader.length();
+        }
+        return Math.max(0, buffer.bufSize - overhead);
     }
 
     public void resumeSend() throws PeerDisconnectedException, PeerIsSlowToReadException {
@@ -535,6 +558,9 @@ public class HttpResponseSink implements Closeable, Mutable {
 
         @Override
         public void sendChunk(boolean done) throws PeerDisconnectedException, PeerIsSlowToReadException {
+            // Once sendChunk() commits the buffer for flushing, any prior bookmark belongs to the
+            // outgoing chunk and must not survive into the next chunk or a subsequent overflow.
+            bookmark = 0L;
             headersSent = true;
             chunkedRequestDone = done;
             if (buffer.getReadNAvailable() > 0 || done) {
@@ -547,6 +573,7 @@ public class HttpResponseSink implements Closeable, Mutable {
 
         @Override
         public void sendHeader() throws PeerDisconnectedException, PeerIsSlowToReadException {
+            bookmark = 0L;
             chunkedRequestDone = false;
             prepareHeaderSink();
             flushSingle();
@@ -560,6 +587,7 @@ public class HttpResponseSink implements Closeable, Mutable {
 
         @Override
         public void status(int status, CharSequence contentType) {
+            bookmark = 0L;
             super.status(status, contentType);
             if (deflateBeforeSend) {
                 headerImpl.putAscii("Content-Encoding: gzip").putEOL();
@@ -576,6 +604,10 @@ public class HttpResponseSink implements Closeable, Mutable {
             len = (int) Math.min(len, buffer.getWriteNAvailable());
             putNonAscii(srcAddr, srcAddr + len);
             return len;
+        }
+
+        void clearBookmark() {
+            bookmark = 0L;
         }
     }
 
