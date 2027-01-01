@@ -356,7 +356,7 @@ public class AdaptivePartitionDdlCrashTest extends AbstractCairoTest {
                     Assert.assertFalse("the restart must finish the ATTACH", e.getTableSequencerAPI().isSuspended(e.verifyTableName("t")));
                     Assert.assertFalse("the source must go once both save points cover the ATTACH", attachableExists(e));
                 }
-                if (!history.cleanRestart() && !history.killed() && !(operation.isNoOpConversionFailure() && path == OperationPath.WAL)) {
+                if (!history.cleanRestart() && !history.killed()) {
                     insertDay(e, "2024-01-05", 40);
                 }
                 if (history.killed()) {
@@ -382,14 +382,10 @@ public class AdaptivePartitionDdlCrashTest extends AbstractCairoTest {
                     corruptNewestGeneration(e);
                 }
                 e = restart(e);
-                if (e.getTableSequencerAPI().isSuspended(e.verifyTableName("t")) && !(operation.isNoOpConversionFailure() && path == OperationPath.WAL)) {
+                if (e.getTableSequencerAPI().isSuspended(e.verifyTableName("t"))) {
                     e.execute("ALTER TABLE t RESUME WAL");
                 }
                 TestUtils.drainWalQueue(e);
-                if (operation.isNoOpConversionFailure() && path == OperationPath.WAL) {
-                    // The deliberately missing second partition still fails apply; recovery must not refuse the table.
-                    Assert.assertTrue("the invalid command must remain suspended", e.getTableSequencerAPI().isSuspended(e.verifyTableName("t")));
-                }
                 if (history.killed()) {
                     // Writer open finishes what the kill interrupted, also when no WAL is left to apply.
                     e.getWriter(e.verifyTableName("t"), "test").close();
@@ -678,6 +674,17 @@ public class AdaptivePartitionDdlCrashTest extends AbstractCairoTest {
             Assert.assertTrue("the first partition must attach", rows.contains("\ts11\t"));
             Assert.assertFalse("the second partition must not attach", rows.contains("\ts1\t"));
         }
+        if (operation.isConversionFailure()) {
+            // Only the first listed partition changes format, the other two keep the one they had.
+            final boolean isToParquet = operation == Operation.CONVERT_LIST_SECOND_FAILS || operation == Operation.CONVERT_PARQUET_NO_OP_SECOND_FAILS;
+            final boolean isParquetBefore = operation == Operation.CONVERT_NATIVE_LIST_SECOND_FAILS || operation == Operation.CONVERT_PARQUET_NO_OP_SECOND_FAILS;
+            final StringSink sink = new StringSink();
+            e.print("SELECT name, isParquet FROM table_partitions('t') WHERE name <= '2024-01-03'", sink);
+            TestUtils.assertEquals(
+                    "name\tisParquet\n2024-01-01\t" + isToParquet + "\n2024-01-02\t" + isParquetBefore + "\n2024-01-03\t" + isParquetBefore + "\n",
+                    sink
+            );
+        }
         return e;
     }
 
@@ -699,13 +706,9 @@ public class AdaptivePartitionDdlCrashTest extends AbstractCairoTest {
                         Assert.assertTrue("failed required publication must suspend apply",
                                 e.getTableSequencerAPI().isSuspended(e.verifyTableName("t")));
                     }
-                } else if (operation.isConversionFailure()) {
-                    // A convert that fails in the apply job suspends the table.
-                    e.execute(sql);
-                    TestUtils.drainWalQueue(e);
-                    Assert.assertTrue("the table must be suspended", e.getTableSequencerAPI().isSuspended(e.verifyTableName("t")));
                 } else {
-                    // A failing attach or detach fails in the apply job, which skips it.
+                    // A failing attach, detach or convert fails in the apply job, which ends the statement there and
+                    // goes on without suspending the table. The partitions listed before the failing one stay changed.
                     alter(e, sql);
                 }
                 assertSavePointsOfOneStatement();
@@ -731,9 +734,6 @@ public class AdaptivePartitionDdlCrashTest extends AbstractCairoTest {
                 }
             } else if (history == History.SAVE_POINT_FAILS_THEN_KILLED) {
                 takeSavePoint(e);
-            }
-            if (operation.isConversionFailure() && !operation.isNoOpConversionFailure()) {
-                alter(e, "ALTER TABLE t RESUME WAL");
             }
             return;
         }
@@ -1101,7 +1101,8 @@ public class AdaptivePartitionDdlCrashTest extends AbstractCairoTest {
         ATTACH_WITHOUT_TXN,
         // cairo.attach.partition.copy=true: the attach copies and leaves .attachable in place.
         ATTACH_WITH_COPY_SETTING,
-        // CONVERT of two partitions whose second does not exist: the statement fails after converting the first.
+        // CONVERT of two partitions whose second does not exist: the statement ends after converting the first. Directly in
+        // the writer it fails; the WAL apply tolerates it, as it does for DETACH_LIST_SECOND_FAILS.
         CONVERT_LIST_SECOND_FAILS,
         CONVERT_NATIVE_LIST_SECOND_FAILS,
         CONVERT_NATIVE_NO_OP,
