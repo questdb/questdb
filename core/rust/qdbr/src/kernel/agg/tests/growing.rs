@@ -3767,8 +3767,11 @@ fn word_of_symbol_hashes_utf16_bytes_not_raw_key() {
 
             // Inserting both into a Set deduplicates to 1 element keeping min(kept) = 3.
             let mut set = Set::<Word<i64>>::EMPTY;
-            set.add::<true>(&w0, w0.hash(), &mut heap).unwrap();
-            set.add::<true>(&w5, w5.hash(), &mut heap).unwrap();
+            let seed = heap.hash_seed();
+            set.add::<true>(&w0, w0.hash_seeded(seed), &mut heap)
+                .unwrap();
+            set.add::<true>(&w5, w5.hash_seeded(seed), &mut heap)
+                .unwrap();
             assert_eq!(set.count, 1);
             let only = set.iter().next().unwrap();
             assert_eq!(only.kept, 3);

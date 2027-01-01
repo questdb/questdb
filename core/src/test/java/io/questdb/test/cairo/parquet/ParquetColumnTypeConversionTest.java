@@ -32,6 +32,7 @@ import io.questdb.cairo.sql.PartitionFormat;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.std.datetime.microtime.MicrosFormatUtils;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8String;
@@ -2529,11 +2530,13 @@ public class ParquetColumnTypeConversionTest extends AbstractCairoTest {
                 assertQuery("SELECT * FROM pt ORDER BY ts").noLeakCheck().inferTimestamp().inferRandomAccess().sizeMayVary().returns(
                         "val\tts\n42\t2024-01-01T00:00:00.000000Z\nhello-from-p2\t2024-01-02T00:00:00.000000Z\n");
 
-                // Now manually drive the cursor so we can interleave Record A iteration with
-                // a Record B recordAt() on a different frame. This exercises the case where
-                // the pool's sourceColumnTypes is rebuilt for a non-converting partition
-                // while Record A is still pointing at the converting one; each record must
-                // retain its own conversion mapping.
+                // Now manually drive the legacy random-access cursor so we can interleave Record A
+                // iteration with a Record B recordAt() on a different frame. This exercises the case
+                // where the pool's sourceColumnTypes is rebuilt for a non-converting partition while
+                // Record A is still pointing at the converting one; each record must retain its own
+                // conversion mapping.
+                final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
+                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
                 try (
                         RecordCursorFactory factory = select("SELECT val FROM pt ORDER BY ts");
                         RecordCursor cursor = factory.getCursor(sqlExecutionContext)
@@ -2580,6 +2583,8 @@ public class ParquetColumnTypeConversionTest extends AbstractCairoTest {
                             "42",
                             afterBStr
                     );
+                } finally {
+                    sqlExecutionContext.setQueryEngine(previousEngine);
                 }
             } finally {
                 tryDrop("pt");

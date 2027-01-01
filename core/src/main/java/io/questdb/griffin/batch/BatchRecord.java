@@ -478,6 +478,7 @@ public final class BatchRecord implements Record, QuietCloseable {
                 }
                 yield TableUtils.NULL_LEN;
             }
+            case ColumnView.LAYOUT_UNREAD -> throw ColumnView.unreadColumnError();
             default -> TableUtils.NULL_LEN;
         };
     }
@@ -530,10 +531,14 @@ public final class BatchRecord implements Record, QuietCloseable {
 
     private long varAddress(int col, int layout) {
         final ColumnView column = batch.getColumn(col);
-        if (column.getLayout() == ColumnView.LAYOUT_ABSENT) {
+        final int colLayout = column.getLayout();
+        if (colLayout == ColumnView.LAYOUT_ABSENT) {
             return 0;
         }
-        if (column.getLayout() != layout) {
+        if (colLayout == ColumnView.LAYOUT_UNREAD) {
+            throw ColumnView.unreadColumnError();
+        }
+        if (colLayout != layout) {
             throw unreadable(col, layout == ColumnView.LAYOUT_STRING ? "STRING" : "BINARY");
         }
         return column.variableAddress(row);
@@ -695,6 +700,9 @@ public final class BatchRecord implements Record, QuietCloseable {
         final int layout = column.getLayout();
         if (layout == ColumnView.LAYOUT_ABSENT) {
             return null;
+        }
+        if (layout == ColumnView.LAYOUT_UNREAD) {
+            throw ColumnView.unreadColumnError();
         }
         if (layout == ColumnView.LAYOUT_STRING) {
             return encodeUtf8(col, readStrColumn(col, strCache), sinks);

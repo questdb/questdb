@@ -292,28 +292,34 @@ impl Case {
     /// The groups in the order of their first rows. An input that is read backward has the reverse
     /// of the output that it has forward.
     fn expected(&self) -> Vec<Row> {
-        let mut groups: Vec<Vec<&Row>> = vec![];
-        let mut numbers: HashMap<&[Cell], usize> = HashMap::new();
+        let canonical_key = |row: &Row| -> Vec<Cell> {
+            self.relation.types[..self.keys]
+                .iter()
+                .zip(&row[..self.keys])
+                .map(|(&ty, cell)| canonical_float_cell(ty, cell))
+                .collect()
+        };
+        let mut groups: Vec<(Vec<Cell>, Vec<&Row>)> = vec![];
+        let mut numbers: HashMap<Vec<Cell>, usize> = HashMap::new();
         if self.keys == 0 {
-            groups.push(vec![]);
-            numbers.insert(&[], 0);
+            groups.push((vec![], vec![]));
+            numbers.insert(vec![], 0);
         }
         let mut table: Vec<&Row> = self.relation.rows.iter().collect();
         if self.is_backward {
             table.reverse();
         }
         for row in table {
-            let number = *numbers.entry(&row[..self.keys]).or_insert(groups.len());
+            let key = canonical_key(row);
+            let number = *numbers.entry(key.clone()).or_insert(groups.len());
             if number == groups.len() {
-                groups.push(vec![]);
+                groups.push((key, vec![]));
             }
-            groups[number].push(row);
+            groups[number].1.push(row);
         }
         let mut result = vec![];
-        for rows in groups {
-            let mut row = rows
-                .first()
-                .map_or(vec![], |first| first[..self.keys].to_vec());
+        for (key, rows) in groups {
+            let mut row = key;
             let filtered: Vec<&Row> = rows.iter().copied().filter(|row| is_kept(row)).collect();
             row.extend(self.calls.iter().map(|&(aggregated, is_filtered)| {
                 aggregated.of(if is_filtered { &filtered } else { &rows })
@@ -324,6 +330,37 @@ impl Case {
             result.reverse();
         }
         result
+    }
+}
+
+fn canonical_float_cell(ty: SqlType, cell: &Cell) -> Cell {
+    let Some(bytes) = cell else {
+        return None;
+    };
+    match ty.tag() {
+        crate::kernel::expr::types::tag::FLOAT => {
+            let v = f32::from_le_bytes(bytes[..].try_into().unwrap());
+            let c = if v.is_nan() {
+                f32::NAN
+            } else if v == 0.0 {
+                0.0f32
+            } else {
+                v
+            };
+            Some(c.to_le_bytes().to_vec())
+        }
+        crate::kernel::expr::types::tag::DOUBLE => {
+            let v = f64::from_le_bytes(bytes[..].try_into().unwrap());
+            let c = if v.is_nan() {
+                f64::NAN
+            } else if v == 0.0 {
+                0.0f64
+            } else {
+                v
+            };
+            Some(c.to_le_bytes().to_vec())
+        }
+        _ => Some(bytes.clone()),
     }
 }
 

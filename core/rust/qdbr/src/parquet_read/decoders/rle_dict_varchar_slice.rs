@@ -15,7 +15,6 @@ use crate::parquet_read::decoders::simd_unpack::{
     NARROW_STEP, WIDE_STEP,
 };
 use crate::parquet_read::decoders::spread::spread;
-use crate::parquet_read::decoders::try_reserve_dict_values;
 use crate::parquet_read::page::{DictPage, ValuePosition};
 use crate::parquet_read::ColumnChunkBuffers;
 use crate::parquet_write::varchar::SLICE_NULL_HEADER;
@@ -25,10 +24,74 @@ const AUX_ENTRY_SIZE: usize = 16;
 
 const _: () = assert!(std::mem::size_of::<[u64; 2]>() == AUX_ENTRY_SIZE);
 
+enum DictAuxTable<'a> {
+    Owned(Vec<[u64; 2]>),
+    Borrowed(&'a [[u64; 2]]),
+}
+
+impl DictAuxTable<'_> {
+    #[inline(always)]
+    fn as_ptr(&self) -> *const [u64; 2] {
+        match self {
+            Self::Owned(v) => v.as_ptr(),
+            Self::Borrowed(s) => s.as_ptr(),
+        }
+    }
+}
+
+/// Parses `dict_page` into 16-byte `VarcharSlice` aux entries `[header_with_len_and_flags, ptr]`
+/// in `out`. When `is_aux_only` is true, skips UTF-8 ASCII scanning and writes `ptr = 0`.
+pub(crate) fn build_varchar_slice_dict_aux(
+    dict_page: &DictPage<'_>,
+    ascii: bool,
+    is_aux_only: bool,
+    tier: crate::kernel::simd::Tier,
+    out: &mut Vec<[u64; 2]>,
+) -> ParquetResult<u32> {
+    let dict_decoder = BaseVarDictDecoder::try_new(dict_page)?;
+    let dict_len = dict_decoder.dict_values.len();
+    if dict_len > u32::MAX as usize {
+        return Err(fmt_err!(
+            Layout,
+            "dictionary length {dict_len} exceeds u32::MAX"
+        ));
+    }
+    out.clear();
+    out.try_reserve_exact(dict_len).map_err(|_| {
+        fmt_err!(
+            OutOfMemory(None),
+            "cannot allocate {dict_len} dictionary aux entries"
+        )
+    })?;
+    for &value in &dict_decoder.dict_values {
+        if value.len() >= (1usize << 28) {
+            return Err(fmt_err!(
+                Layout,
+                "dictionary value length {} exceeds 28-bit header capacity",
+                value.len()
+            ));
+        }
+        let len = value.len() as u32;
+        let is_ascii = if is_aux_only {
+            ascii || len == 0
+        } else {
+            ascii || crate::parquet_read::decoders::ascii::is_ascii_bytes_with_tier(value, tier)
+        };
+        let header: u32 = (len << 4) | if is_ascii { 3 } else { 1 };
+        let ptr = if is_aux_only {
+            0u64
+        } else {
+            value.as_ptr() as u64
+        };
+        out.push([header as u64, ptr]);
+    }
+    Ok(dict_len as u32)
+}
+
 pub struct RleDictVarcharSliceDecoder<'a> {
     buffers: &'a mut ColumnChunkBuffers,
     /// Pre-computed aux entries for each dict value: `[len_and_flags, ptr]`.
-    dict_aux: Vec<[u64; 2]>,
+    dict_aux: DictAuxTable<'a>,
     null_entry: [u64; 2],
     dict_len: u32,
     stream: SimdRleStream<'a>,
@@ -318,6 +381,32 @@ impl<'a> RleDictVarcharSliceDecoder<'a> {
         Self::build(buffer, dict_page, buffers, ascii, true, None)
     }
 
+    /// Builds a decoder reusing a pre-built row-group dictionary aux table.
+    pub fn try_new_with_cached_aux(
+        buffer: &'a [u8],
+        dict_aux: &'a [[u64; 2]],
+        buffers: &'a mut ColumnChunkBuffers,
+    ) -> ParquetResult<Self> {
+        let dict_len = u32::try_from(dict_aux.len()).map_err(|_| {
+            fmt_err!(
+                Layout,
+                "dictionary aux length {} exceeds u32::MAX",
+                dict_aux.len()
+            )
+        })?;
+        let (&num_bits, payload) = buffer
+            .split_first()
+            .ok_or_else(|| fmt_err!(Layout, "empty RLE dictionary buffer"))?;
+        let stream = SimdRleStream::new(payload, num_bits as usize, usize::MAX, dict_len);
+        Ok(Self {
+            buffers,
+            dict_aux: DictAuxTable::Borrowed(dict_aux),
+            null_entry: [SLICE_NULL_HEADER as u64, 0u64],
+            dict_len,
+            stream,
+        })
+    }
+
     #[cfg(test)]
     fn try_new_with_tier(
         buffer: &'a [u8],
@@ -337,41 +426,12 @@ impl<'a> RleDictVarcharSliceDecoder<'a> {
         is_aux_only: bool,
         tier_override: Option<crate::kernel::simd::Tier>,
     ) -> ParquetResult<Self> {
-        let dict_decoder = BaseVarDictDecoder::try_new(dict_page)?;
-
-        // dict_values.len() is bounded by BaseVarDictDecoder's num_values guard
-        // (<= dict buffer.len()/4), but for a multi-GiB decompressed dict page
-        // that is still ~4x the buffer (16 bytes per aux entry); reserve fallibly
-        // so an oversized dict surfaces a recoverable OutOfMemory error instead of
-        // aborting the JVM via an infallible Vec::with_capacity.
-        let mut dict_aux: Vec<[u64; 2]> =
-            try_reserve_dict_values(dict_decoder.dict_values.len(), "dictionary aux entries")?;
         let tier = tier_override.unwrap_or_else(crate::kernel::simd::Tier::detect);
-        for &value in &dict_decoder.dict_values {
-            if value.len() >= (1usize << 28) {
-                return Err(fmt_err!(
-                    Layout,
-                    "dictionary value length {} exceeds 28-bit header capacity",
-                    value.len()
-                ));
-            }
-            let len = value.len() as u32;
-            let is_ascii = if is_aux_only {
-                ascii || len == 0
-            } else {
-                ascii || crate::parquet_read::decoders::ascii::is_ascii_bytes_with_tier(value, tier)
-            };
-            let header: u32 = (len << 4) | if is_ascii { 3 } else { 1 };
-            let ptr = if is_aux_only {
-                0u64
-            } else {
-                value.as_ptr() as u64
-            };
-            dict_aux.push([header as u64, ptr]);
-        }
+        let mut dict_aux: Vec<[u64; 2]> = Vec::new();
+        let dict_len =
+            build_varchar_slice_dict_aux(dict_page, ascii, is_aux_only, tier, &mut dict_aux)?;
 
         let null_entry = [SLICE_NULL_HEADER as u64, 0u64];
-        let dict_len = dict_decoder.dict_values.len() as u32;
 
         let (&num_bits, payload) = buffer
             .split_first()
@@ -384,7 +444,13 @@ impl<'a> RleDictVarcharSliceDecoder<'a> {
             }
             None => SimdRleStream::new(payload, num_bits as usize, usize::MAX, dict_len),
         };
-        Ok(Self { buffers, dict_aux, null_entry, dict_len, stream })
+        Ok(Self {
+            buffers,
+            dict_aux: DictAuxTable::Owned(dict_aux),
+            null_entry,
+            dict_len,
+            stream,
+        })
     }
 
     #[inline(always)]

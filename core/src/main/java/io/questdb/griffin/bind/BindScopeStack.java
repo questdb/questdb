@@ -92,11 +92,16 @@ public final class BindScopeStack implements Mutable {
      */
     public void addCorrelationScopes(int enclosingDepth, OutputSchema correlationScope) {
         final BindScope.OuterScope outer = current.outer();
-        final BindScope.OuterScope enclosing = scopes.getQuick(enclosingDepth).scope.outerOrNull();
+        final BindScope enclosingScope = scopes.getQuick(enclosingDepth).scope;
+        final BindScope.OuterScope enclosing = enclosingScope.outerOrNull();
         if (enclosing != null) {
-            outer.scopes.addAll(enclosing.scopes);
+            for (int i = 0, n = enclosing.scopes.size(); i < n; i++) {
+                if (!enclosing.isHidden(i)) {
+                    outer.push(enclosing.scopes.getQuick(i), enclosing.isLateral(i), enclosing.enclosingWithClauses.getQuick(i));
+                }
+            }
         }
-        outer.scopes.add(correlationScope);
+        outer.push(correlationScope, false, enclosingScope.currentWithClauses);
         outer.correlationScopeCount = outer.scopes.size();
     }
 

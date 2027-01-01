@@ -1191,6 +1191,8 @@ public final class IoParquetScan extends AbstractTableScan implements ChunkScanH
                     }
                     if (e.isOutOfMemory()) {
                         isPageIndexOom = true;
+                        pendingSlices.clear();
+                        pendingSliceCursor = 0;
                         pendingSlices.add(0);
                         pendingSlices.add(rgSize);
                         return true;
@@ -1316,10 +1318,10 @@ public final class IoParquetScan extends AbstractTableScan implements ChunkScanH
             if (!hasFilters && (skipLeft > 0 || rowsLeft < rgSize)) {
                 final long lo = skipLeft;
                 final long hi = Math.min(rgSize, lo + rowsLeft);
-                skipLeft = 0;
                 if (lo < hi) {
                     appendSliceInterval(decoder, rg, lo, hi, isSlicingActive, minSlice);
                 }
+                skipLeft = 0;
             } else {
                 appendSliceInterval(decoder, rg, 0, rgSize, isSlicingActive, minSlice);
             }

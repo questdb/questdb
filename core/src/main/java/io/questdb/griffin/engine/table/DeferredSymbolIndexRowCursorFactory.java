@@ -27,6 +27,7 @@ package io.questdb.griffin.engine.table;
 import io.questdb.cairo.EmptyRowCursor;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.idx.BitmapIndexFwdReader;
+import io.questdb.cairo.idx.IndexFwdNullReader;
 import io.questdb.cairo.idx.IndexReader;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.PageFrame;
@@ -113,7 +114,12 @@ public class DeferredSymbolIndexRowCursorFactory implements FunctionBasedRowCurs
 
     @Override
     public long getRow(PageFrame pageFrame, long rowLo, long rowHi, long rowIndex) {
-        final BitmapIndexFwdReader reader = (BitmapIndexFwdReader) pageFrame.getIndexReader(columnIndex, IndexReader.DIR_FORWARD);
+        final IndexReader rawReader = pageFrame.getIndexReader(columnIndex, IndexReader.DIR_FORWARD);
+        if (rawReader instanceof IndexFwdNullReader) {
+            assert TableUtils.toIndexKey(symbolKey) == 0;
+            return indexDirection == IndexReader.DIR_BACKWARD ? rowHi - rowIndex : rowLo + rowIndex;
+        }
+        final BitmapIndexFwdReader reader = (BitmapIndexFwdReader) rawReader;
         final long indexShift = pageFrame.getIndexRowLo() - pageFrame.getPartitionLo();
         return reader.getRow(TableUtils.toIndexKey(symbolKey), rowLo + indexShift, rowHi + indexShift, indexDirection, rowIndex) - indexShift;
     }
@@ -123,7 +129,11 @@ public class DeferredSymbolIndexRowCursorFactory implements FunctionBasedRowCurs
         if (symbolKey == SymbolTable.VALUE_NOT_FOUND) {
             return 0;
         }
-        if (!(pageFrame.getIndexReader(columnIndex, IndexReader.DIR_FORWARD) instanceof BitmapIndexFwdReader reader)) {
+        final IndexReader rawReader = pageFrame.getIndexReader(columnIndex, IndexReader.DIR_FORWARD);
+        if (rawReader instanceof IndexFwdNullReader) {
+            return TableUtils.toIndexKey(symbolKey) == 0 && rowHi >= rowLo ? rowHi - rowLo + 1 : 0;
+        }
+        if (!(rawReader instanceof BitmapIndexFwdReader reader)) {
             return -1;
         }
         final long indexShift = pageFrame.getIndexRowLo() - pageFrame.getPartitionLo();

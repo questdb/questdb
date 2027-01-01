@@ -176,6 +176,8 @@ public final class IndexScan implements QuietCloseable {
     private int boundKey;
     private @Nullable int[] boundKeys;
     private int countedCursor;
+    // the upper bound of a first-N LIMIT attached to the index scan, or -1
+    private long firstNLimit = -1;
     // the rows of the keys in the claimed frame, or -1 unless the index tells, and the rows of the frame
     private long frameMatches;
     private long frameRows;
@@ -567,6 +569,13 @@ public final class IndexScan implements QuietCloseable {
 
     @Nullable int[] getCoveringMapping() {
         return coveringMapping;
+    }
+
+    /**
+     * The upper row bound of a first-N LIMIT attached to this index scan, or -1 when unlimited or not a first-N LIMIT.
+     */
+    long getFirstNLimit() {
+        return firstNLimit;
     }
 
     /**
@@ -1125,6 +1134,7 @@ public final class IndexScan implements QuietCloseable {
         metrics = PlanAnalysis.metricsOf(executionContext);
         keyRank = 0;
         parquetRows = 0;
+        firstNLimit = -1;
         rowBound = -1;
         sampledMatches = 0;
         sampledRows = 0;
@@ -1383,23 +1393,25 @@ public final class IndexScan implements QuietCloseable {
                 ? Math.max(1, executionContext.getCairoEngine().getConfiguration().getSymbolPatternIndexThreshold())
                 : MAX_ESTIMATE_PROBES;
         lastMaxProbes = maxProbes;
-        if (keyCount > maxProbes) {
-            isIndexRead = isIndexForced;
-            return;
-        }
-        final boolean isAdaptiveCoveringPattern = coveringMapping != null && kind == KEYS_PATTERN && !isCoveringForced;
         final boolean isBriefFirst;
         final boolean isBriefTail;
         if (limit != null) {
             limit.init(cursor, executionContext);
             final LimitBounds.Values bounds = limit.getValues();
+            firstNLimit = bounds.isFirstN() ? bounds.getHi() : -1;
             isBriefFirst = bounds.isFirstN() && BatchRuntime.isSmall(bounds.getHi());
             final long lastRows = bounds.getLastRowCount();
             isBriefTail = !isKeyOrder && lastRows >= 0 && BatchRuntime.isSmall(lastRows);
         } else {
+            firstNLimit = -1;
             isBriefFirst = false;
             isBriefTail = false;
         }
+        if (keyCount > maxProbes) {
+            isIndexRead = isIndexForced;
+            return;
+        }
+        final boolean isAdaptiveCoveringPattern = coveringMapping != null && kind == KEYS_PATTERN && !isCoveringForced;
         final boolean isBrief = isBriefFirst || isBriefTail;
         if ((isBrief && isIndexForced) || isBriefTail || (isBriefFirst && isAdaptiveCoveringPattern)) {
             isIndexRead = true;

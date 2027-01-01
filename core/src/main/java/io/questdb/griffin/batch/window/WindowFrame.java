@@ -344,9 +344,13 @@ final class WindowFrame {
             return hi < lo;
         }
         if (frameMode == NativeWindow.FRAME_MODE_RANGE) {
-            return loKind == NativeWindow.BOUND_CURRENT_ROW
-                    && hiKind == NativeWindow.BOUND_CURRENT_ROW
-                    && exclusion == NativeWindow.EXCLUSION_GROUP;
+            final boolean isZeroLo = loKind == NativeWindow.BOUND_CURRENT_ROW
+                    || (loKind == NativeWindow.BOUND_PRECEDING || loKind == NativeWindow.BOUND_FOLLOWING)
+                    && (loL0 | loL1 | loL2 | loL3) == 0;
+            final boolean isZeroHi = hiKind == NativeWindow.BOUND_CURRENT_ROW
+                    || (hiKind == NativeWindow.BOUND_PRECEDING || hiKind == NativeWindow.BOUND_FOLLOWING)
+                    && (hiL0 | hiL1 | hiL2 | hiL3) == 0;
+            return isZeroLo && isZeroHi && exclusion == NativeWindow.EXCLUSION_GROUP;
         }
         final boolean isInverted = switch (loKind) {
             case NativeWindow.BOUND_PRECEDING ->

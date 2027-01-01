@@ -74,6 +74,7 @@ public class CopyExportRequestTask implements Mutable, QuietCloseable {
     private @Nullable CreateTableOperation createOp;
     private int dataPageSize;
     private boolean descending;
+    private boolean hasExplicitParquetOptions;
     private CopyExportContext.ExportTaskEntry entry;
     private ParquetExportMode exportMode;
     private CharSequence fileName;
@@ -175,6 +176,7 @@ public class CopyExportRequestTask implements Mutable, QuietCloseable {
         bloomFilterColumnsPosition = -1;
         bloomFilterFpp = Double.NaN;
         rowGroupMaxBytes = DEFAULT_ROW_GROUP_MAX_BYTES;
+        hasExplicitParquetOptions = false;
 
         Throwable cleanupFailure = null;
         try {
@@ -324,6 +326,10 @@ public class CopyExportRequestTask implements Mutable, QuietCloseable {
         return writeCallback;
     }
 
+    public boolean hasExplicitParquetOptions() {
+        return hasExplicitParquetOptions;
+    }
+
     public boolean isDescending() {
         return descending;
     }
@@ -385,6 +391,11 @@ public class CopyExportRequestTask implements Mutable, QuietCloseable {
         this.bloomFilterColumnsPosition = bloomFilterColumnsPosition;
         this.bloomFilterFpp = bloomFilterFpp;
         this.rowGroupMaxBytes = DEFAULT_ROW_GROUP_MAX_BYTES;
+        this.hasExplicitParquetOptions = false;
+    }
+
+    public void setHasExplicitParquetOptions(boolean hasExplicitParquetOptions) {
+        this.hasExplicitParquetOptions = hasExplicitParquetOptions;
     }
 
     public void setRowGroupMaxBytes(long rowGroupMaxBytes) {

@@ -120,10 +120,10 @@ public class LiveViewInMemReadTest extends AbstractLiveViewTest {
             final String ascSql = "SELECT x FROM lv WHERE ts >= " + (dataStart + 2) + " AND ts <= " + (leadStart + 4) + " LIMIT -3";
             final String descSql = "SELECT x FROM lv WHERE ts >= " + (dataStart + 2) + " AND ts <= " + (leadStart + 4) + " ORDER BY ts DESC LIMIT -3";
 
-            try (RecordCursorFactory ascFactory = select(ascSql)) {
+            try (RecordCursorFactory ascFactory = selectForCursorInspection(ascSql)) {
                 Assert.assertTrue(unwrapLvFactory(ascFactory).supportsReversePageFrameScan());
             }
-            try (RecordCursorFactory descFactory = select(descSql)) {
+            try (RecordCursorFactory descFactory = selectForCursorInspection(descSql)) {
                 Assert.assertTrue(unwrapLvFactory(descFactory).supportsReversePageFrameScan());
             }
 

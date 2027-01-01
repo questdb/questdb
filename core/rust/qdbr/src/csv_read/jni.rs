@@ -109,14 +109,14 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_csv_CsvNativeDecoder
     };
 
     // Binary wire format for Java:
-    // [u8 delimiter, u8 has_header, u8 has_quotes, u8 pad,
+    // [u8 delimiter, u8 has_header, u8 has_quotes, u8 saw_unquoted_quote,
     //  u32 col_count, u64 data_start_offset, u64 estimated_row_bytes,
     //  for each col: (i32 col_type, u32 name_len, [u8; name_len])]
     let mut out = Vec::with_capacity(24 + sniffed.column_names.len() * 24);
     out.push(sniffed.delimiter);
     out.push(u8::from(sniffed.has_header));
     out.push(u8::from(sniffed.has_quotes));
-    out.push(0);
+    out.push(u8::from(sniffed.saw_unquoted_quote));
     out.extend_from_slice(&(sniffed.column_names.len() as u32).to_le_bytes());
     out.extend_from_slice(&(sniffed.data_start_offset as u64).to_le_bytes());
     out.extend_from_slice(&(sniffed.estimated_row_bytes as u64).to_le_bytes());

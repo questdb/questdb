@@ -1933,8 +1933,10 @@ final class BatchSegmentPlanner {
             }
             at--;
         }
-        // an aggregate and a projection compute their output from their expressions alone
-        if (at < base || !(state.chain.getQuick(at) instanceof AggregatePlan || state.chain.getQuick(at) instanceof ProjectPlan)) {
+        // an aggregate and a projection compute their output from their expressions alone;
+        // a sort payload projection moves above the sort, which consumes every column below it
+        if (at < base || !(state.chain.getQuick(at) instanceof AggregatePlan
+                || state.chain.getQuick(at) instanceof ProjectPlan project && !generator.lowering.isSortPayload(project))) {
             return null;
         }
         state.chain.getQuick(at).visitReads(reads);

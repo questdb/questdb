@@ -1168,7 +1168,10 @@ final class IoMorselSource extends MorselReaderBase implements FileWindow.Listen
         for (int i = 0, n = metadata.getColumnCount(); i < n; i++) {
             final ColumnView view = batch.getColumn(i);
             // the batches of a window read in two phases hold the columns of the late filter alone
-            if (window.isAbsent(i) || !window.isRead(i)) {
+            if (!window.isRead(i)) {
+                view.ofUnread();
+                continue;
+            } else if (window.isAbsent(i)) {
                 view.ofAbsent();
             } else {
                 viewColumn(view, current, i);
@@ -1521,7 +1524,7 @@ final class IoMorselSource extends MorselReaderBase implements FileWindow.Listen
                     mappings += mapBackwardSlots(view, slots, count, isBackward, payload, batch, mappings);
                 }
             } else {
-                clearAbsentView(view);
+                view.ofUnread();
             }
         }
         if (scan.isServingRowIds()) {
@@ -1674,7 +1677,7 @@ final class IoMorselSource extends MorselReaderBase implements FileWindow.Listen
                     view.mapIdentity(payOff, step);
                 }
             } else {
-                clearAbsentView(view);
+                view.ofUnread();
             }
         }
         if (scan.isServingRowIds()) {

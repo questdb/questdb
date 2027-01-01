@@ -240,6 +240,115 @@ public class SubqueryMergeTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testChainedDiamondCtes() throws Exception {
+        run((engine, compiler, context) -> {
+            final StringBuilder joinCtes = new StringBuilder();
+            joinCtes.append("WITH c0 AS (SELECT y FROM d WHERE y = 1)");
+            for (int i = 1; i <= 8; i++) {
+                joinCtes.append(", c").append(i)
+                        .append(" AS (SELECT a.y FROM c").append(i - 1)
+                        .append(" a JOIN c").append(i - 1).append(" b ON a.y = b.y)");
+            }
+            joinCtes.append(" SELECT count() c FROM c8");
+            assertBatchExact(compiler, context, joinCtes.toString(), "c\n1\n");
+
+            final StringBuilder scalarCtes = new StringBuilder();
+            scalarCtes.append("WITH c0 AS (SELECT max(y) m FROM d)");
+            for (int i = 1; i <= 8; i++) {
+                scalarCtes.append(", c").append(i)
+                        .append(" AS (SELECT (SELECT max(m) FROM c").append(i - 1)
+                        .append(") + (SELECT max(m) FROM c").append(i - 1).append(") m FROM long_sequence(1))");
+            }
+            scalarCtes.append(" SELECT m FROM c8");
+            assertBatchExact(compiler, context, scalarCtes.toString(), "m\n2304\n");
+
+            final StringBuilder matDiamondCtes = new StringBuilder();
+            matDiamondCtes.append("WITH c0 AS MATERIALIZED (SELECT max(y) m FROM d)");
+            for (int i = 1; i <= 8; i++) {
+                matDiamondCtes.append(", c").append(i)
+                        .append(" AS MATERIALIZED (SELECT (SELECT max(m) FROM c").append(i - 1)
+                        .append(") + (SELECT max(m) FROM c").append(i - 1).append(") m FROM long_sequence(1))");
+            }
+            matDiamondCtes.append(" SELECT m FROM c8");
+            assertBatchExact(compiler, context, matDiamondCtes.toString(), "m\n2304\n");
+
+            final StringBuilder unionDiamondCtes = new StringBuilder();
+            unionDiamondCtes.append("WITH c0 AS (SELECT y FROM d WHERE y = 1)");
+            for (int i = 1; i <= 8; i++) {
+                unionDiamondCtes.append(", c").append(i)
+                        .append(" AS (SELECT y FROM c").append(i - 1)
+                        .append(" UNION ALL SELECT y FROM c").append(i - 1).append(")");
+            }
+            unionDiamondCtes.append(" SELECT count() c FROM c8");
+            assertBatchExact(compiler, context, unionDiamondCtes.toString(), "c\n256\n");
+
+            final StringBuilder filterCtes = new StringBuilder();
+            filterCtes.append("WITH c0 AS (SELECT y FROM d)");
+            for (int i = 1; i <= 8; i++) {
+                filterCtes.append(", c").append(i)
+                        .append(" AS (SELECT y FROM d WHERE y <= (SELECT max(y) FROM c").append(i - 1)
+                        .append(") AND y >= (SELECT min(y) FROM c").append(i - 1).append("))");
+            }
+            filterCtes.append(" SELECT count() c FROM c8");
+            assertBatchExact(compiler, context, filterCtes.toString(), "c\n9\n");
+        });
+    }
+
+    @Test
+    public void testDeepNestedScalarSubqueries() throws Exception {
+        run((engine, compiler, context) -> {
+            final int depth = 28;
+            final StringBuilder sql = new StringBuilder();
+            for (int i = 0; i < depth; i++) {
+                sql.append("SELECT max(x) m FROM t WHERE x >= 1 AND x < (");
+            }
+            sql.append("SELECT max(x) m FROM t WHERE x >= 1");
+            for (int i = 0; i < depth; i++) {
+                sql.append(')');
+            }
+            assertBatchExact(compiler, context, sql.toString(), "m\n" + (100 - depth) + "\n");
+        });
+    }
+
+    @Test
+    public void testVolatileMaterializedCteEvaluatesOnce() throws Exception {
+        run((engine, compiler, context) -> {
+            final String topSql = """
+                    WITH s AS MATERIALIZED (
+                        SELECT x, rnd_int(1, 1_000_000_000, 0) r FROM t ORDER BY r LIMIT 10
+                    )
+                    SELECT count() c FROM s a JOIN s b ON a.x = b.x
+                    """;
+            assertBatchExact(compiler, context, topSql, "c\n10\n");
+
+            final String distinctSql = """
+                    WITH s AS MATERIALIZED (
+                        SELECT DISTINCT x FROM t WHERE rnd_double() < 0.5
+                    )
+                    SELECT count() c FROM s a FULL JOIN s b ON a.x = b.x WHERE a.x IS NULL OR b.x IS NULL
+                    """;
+            assertBatchExact(compiler, context, distinctSql, "c\n0\n");
+        });
+    }
+
+    private static void assertBatchExact(SqlCompiler compiler, SqlExecutionContext context, String sql, String expected) throws Exception {
+        final StringSink actual = new StringSink();
+        final QueryEngine previousEngine = context.getQueryEngine();
+        context.setQueryEngine(QueryEngine.BATCH);
+        try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory();
+             RecordCursor cursor = factory.getCursor(context)) {
+            for (int pass = 0; pass < 2; pass++) {
+                actual.clear();
+                CursorPrinter.println(cursor, factory.getMetadata(), actual);
+                TestUtils.assertEquals(sql + " (pass " + pass + ")", expected, actual);
+                cursor.toTop();
+            }
+        } finally {
+            context.setQueryEngine(previousEngine);
+        }
+    }
+
     /**
      * Asserts that each execution on BATCH reads {@code reads} rows by {@code test_latched_counter()} and returns
      * {@code expected}.

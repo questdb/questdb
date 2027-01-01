@@ -40,6 +40,9 @@ final class BatchVariableColumnCopy {
         if (hi <= lo) {
             return;
         }
+        if (source.getLayout() == ColumnView.LAYOUT_UNREAD) {
+            throw ColumnView.unreadColumnError();
+        }
         if (source.isAuxOnlyVarchar()) {
             final long sourceAux = source.getAuxAddress();
             if (source.getLayout() == ColumnView.LAYOUT_VARCHAR_SLICE) {

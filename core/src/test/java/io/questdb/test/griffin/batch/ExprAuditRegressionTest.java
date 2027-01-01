@@ -26,6 +26,7 @@ package io.questdb.test.griffin.batch;
 
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlException;
@@ -40,6 +41,7 @@ import io.questdb.std.Numbers;
 import io.questdb.std.Rnd;
 import io.questdb.std.Unsafe;
 import io.questdb.std.str.StringSink;
+import io.questdb.std.str.Utf8String;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
@@ -549,6 +551,353 @@ public class ExprAuditRegressionTest extends AbstractCairoTest {
                 Unsafe.free(bitsAddr, bitsSize, MemoryTag.NATIVE_DEFAULT);
             }
         });
+    }
+
+    @Test
+    public void testCaseTextWhenDateAndTimestamp() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE case_dt (id INT, s STRING, v VARCHAR, sym SYMBOL)");
+            execute("""
+                    INSERT INTO case_dt VALUES
+                        (1, '1970', '1970', '1970'),
+                        (2, '1970-01-01', '1970-01-01', '1970-01-01'),
+                        (3, '1970-01-01T00:00:00.000Z', '1970-01-01T00:00:00.000Z', '1970-01-01T00:00:00.000Z'),
+                        (4, '1970-01-01T00:00:00.000003Z', '1970-01-01T00:00:00.000003Z', '1970-01-01T00:00:00.000003Z'),
+                        (5, '1970-01-02', '1970-01-02', '1970-01-02'),
+                        (6, NULL, NULL, NULL)
+                    """);
+
+            // '1970', '1970-01-01', and '1970-01-01T00:00:00.000Z' match (0L)::DATE (full range of 1970 / day / ms);
+            // '1970-01-01T00:00:00.000003Z' does NOT match (0L)::DATE.
+            final String expectedDate = """
+                    id\tcs\tcv\tcsym
+                    1\t1\t1\t1
+                    2\t1\t1\t1
+                    3\t1\t1\t1
+                    4\t0\t0\t0
+                    5\t2\t2\t2
+                    6\t0\t0\t0
+                    """;
+            assertLegacyAndBatch(
+                    """
+                            SELECT id,
+                                   CASE s WHEN (0L)::DATE THEN 1 WHEN (86400000L)::DATE THEN 2 ELSE 0 END AS cs,
+                                   CASE v WHEN (0L)::DATE THEN 1 WHEN (86400000L)::DATE THEN 2 ELSE 0 END AS cv,
+                                   CASE sym WHEN (0L)::DATE THEN 1 WHEN (86400000L)::DATE THEN 2 ELSE 0 END AS csym
+                            FROM case_dt
+                            ORDER BY id
+                            """,
+                    expectedDate
+            );
+
+            // NULL DATE arm matches NULL text rows in QuestDB (NULL = NULL is true).
+            assertLegacyAndBatch(
+                    """
+                            SELECT id,
+                                   CASE s WHEN (0L)::DATE THEN 1 WHEN NULL::DATE THEN 9 ELSE 0 END AS cs,
+                                   CASE v WHEN (0L)::DATE THEN 1 WHEN NULL::DATE THEN 9 ELSE 0 END AS cv
+                            FROM case_dt
+                            ORDER BY id
+                            """,
+                    """
+                            id\tcs\tcv
+                            1\t1\t1
+                            2\t1\t1
+                            3\t1\t1
+                            4\t0\t0
+                            5\t0\t0
+                            6\t9\t9
+                            """
+            );
+
+            // WHERE filter and constant key.
+            assertLegacyAndBatch(
+                    "SELECT id FROM case_dt WHERE (CASE s WHEN (0L)::DATE THEN 1 ELSE 0 END) = 1 ORDER BY id",
+                    "id\n1\n2\n3\n"
+            );
+            assertLegacyAndBatch(
+                    "SELECT CASE '1970' WHEN (0L)::DATE THEN 1 ELSE 0 END AS c1, CASE '1970-01-01T00:00:00.000003Z' WHEN (0L)::DATE THEN 1 ELSE 0 END AS c2",
+                    "c1\tc2\n1\t0\n"
+            );
+
+            // TIMESTAMP and TIMESTAMP_NS WHEN arms against text keys.
+            assertLegacyAndBatch(
+                    """
+                            SELECT id,
+                                   CASE s WHEN (0L)::TIMESTAMP THEN 1 WHEN (3L)::TIMESTAMP THEN 2 ELSE 0 END AS cts,
+                                   CASE v WHEN (0L)::TIMESTAMP_NS THEN 1 WHEN (3000L)::TIMESTAMP_NS THEN 2 ELSE 0 END AS cns
+                            FROM case_dt
+                            ORDER BY id
+                            """,
+                    """
+                            id\tcts\tcns
+                            1\t1\t1
+                            2\t1\t1
+                            3\t1\t1
+                            4\t2\t2
+                            5\t0\t0
+                            6\t0\t0
+                            """
+            );
+
+            // Searched CASE with bind variable DATE comparison.
+            bindVariableService.clear();
+            try {
+                bindVariableService.setDate(0, 0L);
+                assertLegacyAndBatch(
+                        "SELECT id, CASE WHEN s = $1 THEN 1 ELSE 0 END AS c FROM case_dt ORDER BY id",
+                        """
+                                id\tc
+                                1\t1
+                                2\t1
+                                3\t1
+                                4\t0
+                                5\t0
+                                6\t0
+                                """
+                );
+            } finally {
+                bindVariableService.clear();
+            }
+
+            // Invalid date text throws ImplicitCastException on both LEGACY and BATCH.
+            execute("CREATE TABLE case_dt_bad (s STRING)");
+            execute("INSERT INTO case_dt_bad VALUES ('not-a-date')");
+            final QueryEngine prev = sqlExecutionContext.getQueryEngine();
+            try {
+                for (QueryEngine eng : new QueryEngine[]{QueryEngine.LEGACY, QueryEngine.BATCH}) {
+                    sqlExecutionContext.setQueryEngine(eng);
+                    try {
+                        printSql("SELECT CASE s WHEN (0L)::DATE THEN 1 ELSE 0 END FROM case_dt_bad", new StringSink());
+                        Assert.fail("expected ImplicitCastException on " + eng);
+                    } catch (ImplicitCastException e) {
+                        TestUtils.assertContains(e.getFlyweightMessage(), "inconvertible value: `not-a-date`");
+                    }
+                }
+            } finally {
+                sqlExecutionContext.setQueryEngine(prev);
+            }
+        });
+    }
+
+    @Test
+    public void testNumericBetweenWithTextBindsColumnsAndTimestampNs() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE bt_t (id INT, i INT, l LONG, s1 STRING, s2 VARCHAR, sym1 SYMBOL, sym2 SYMBOL, ns1 TIMESTAMP_NS, ns2 TIMESTAMP_NS, d1 DATE, d2 DATE)");
+            execute("""
+                    INSERT INTO bt_t VALUES
+                        (1, NULL, NULL, 'not-a-ts', 'also-bad', 'not-a-ts', 'also-bad', NULL, NULL, NULL, NULL),
+                        (2, -10, -10L, '1970-01-01T00:00:00.000000003Z', '1970-01-01T00:00:00.000000007Z', '1970-01-01T00:00:00.000000003Z', '1970-01-01T00:00:00.000000007Z', 3L::TIMESTAMP_NS, 7L::TIMESTAMP_NS, 0L::DATE, 1L::DATE),
+                        (3, 0, 0L, '1970-01-01T00:00:00.000000003Z', '1970-01-01T00:00:00.000000007Z', '1970-01-01T00:00:00.000000003Z', '1970-01-01T00:00:00.000000007Z', 3L::TIMESTAMP_NS, 7L::TIMESTAMP_NS, 0L::DATE, 1L::DATE),
+                        (4, 3, 3L, '1970-01-01T00:00:00.000000003Z', '1970-01-01T00:00:00.000000007Z', '1970-01-01T00:00:00.000000003Z', '1970-01-01T00:00:00.000000007Z', 3L::TIMESTAMP_NS, 7L::TIMESTAMP_NS, 0L::DATE, 1L::DATE),
+                        (5, 5, 5L, '1970-01-01T00:00:00.000000007Z', '1970-01-01T00:00:00.000000003Z', '1970-01-01T00:00:00.000000007Z', '1970-01-01T00:00:00.000000003Z', 7L::TIMESTAMP_NS, 3L::TIMESTAMP_NS, 0L::DATE, 1L::DATE),
+                        (6, 7, 7L, '1970-01-01T00:00:00.000000003Z', '1970-01-01T00:00:00.000000007Z', '1970-01-01T00:00:00.000000003Z', '1970-01-01T00:00:00.000000007Z', 3L::TIMESTAMP_NS, 7L::TIMESTAMP_NS, 0L::DATE, 1L::DATE),
+                        (7, 10, 10L, '1970-01-01T00:00:00.000000003Z', '1970-01-01T00:00:00.000000007Z', '1970-01-01T00:00:00.000000003Z', '1970-01-01T00:00:00.000000007Z', 3L::TIMESTAMP_NS, 7L::TIMESTAMP_NS, 0L::DATE, 1L::DATE),
+                        (8, 1000, 1000L, '1970-01-01T00:00:00.000000003Z', '1970-01-01T00:00:00.000000007Z', '1970-01-01T00:00:00.000000003Z', '1970-01-01T00:00:00.000000007Z', 3L::TIMESTAMP_NS, 7L::TIMESTAMP_NS, 0L::DATE, 1L::DATE),
+                        (9, 5000, 5000L, '1970-01-01T00:00:00.000001000Z', '1970-01-01T00:00:00.000009999Z', '1970-01-01T00:00:00.000001000Z', '1970-01-01T00:00:00.000009999Z', 1000L::TIMESTAMP_NS, 9999L::TIMESTAMP_NS, 0L::DATE, 10L::DATE)
+                    """);
+
+            final String expected3to7 = """
+                    id\tib\tinb\tlb\tlnb
+                    1\tfalse\ttrue\tfalse\ttrue
+                    2\tfalse\ttrue\tfalse\ttrue
+                    3\tfalse\ttrue\tfalse\ttrue
+                    4\ttrue\tfalse\ttrue\tfalse
+                    5\ttrue\tfalse\ttrue\tfalse
+                    6\ttrue\tfalse\ttrue\tfalse
+                    7\tfalse\ttrue\tfalse\ttrue
+                    8\tfalse\ttrue\tfalse\ttrue
+                    9\tfalse\ttrue\tfalse\ttrue
+                    """;
+
+            // 1. Constant TIMESTAMP_NS bounds and 9-digit text constants (forward & reversed bounds).
+            assertLegacyAndBatch(
+                    """
+                            SELECT id,
+                                   i BETWEEN 3L::TIMESTAMP_NS AND 7L::TIMESTAMP_NS AS ib,
+                                   i NOT BETWEEN 3L::TIMESTAMP_NS AND 7L::TIMESTAMP_NS AS inb,
+                                   l BETWEEN 7L::TIMESTAMP_NS AND 3L::TIMESTAMP_NS AS lb,
+                                   l NOT BETWEEN 7L::TIMESTAMP_NS AND 3L::TIMESTAMP_NS AS lnb
+                            FROM bt_t ORDER BY id
+                            """,
+                    expected3to7
+            );
+            assertLegacyAndBatch(
+                    """
+                            SELECT id,
+                                   i BETWEEN '1970-01-01T00:00:00.000000003Z' AND '1970-01-01T00:00:00.000000007Z' AS ib,
+                                   i NOT BETWEEN '1970-01-01T00:00:00.000000003Z' AND '1970-01-01T00:00:00.000000007Z' AS inb,
+                                   l BETWEEN '1970-01-01T00:00:00.000000007Z' AND '1970-01-01T00:00:00.000000003Z' AS lb,
+                                   l NOT BETWEEN '1970-01-01T00:00:00.000000007Z' AND '1970-01-01T00:00:00.000000003Z' AS lnb
+                            FROM bt_t ORDER BY id
+                            """,
+                    expected3to7
+            );
+
+            // 2. Column text bounds (including invalid text on NULL-key row 1 and reversed bounds on row 5)
+            //    and column TIMESTAMP_NS bounds.
+            final String expectedCols = """
+                    id\tsb\tsnb\tnsb\tnsnb
+                    1\tfalse\ttrue\tfalse\ttrue
+                    2\tfalse\ttrue\tfalse\ttrue
+                    3\tfalse\ttrue\tfalse\ttrue
+                    4\ttrue\tfalse\ttrue\tfalse
+                    5\ttrue\tfalse\ttrue\tfalse
+                    6\ttrue\tfalse\ttrue\tfalse
+                    7\tfalse\ttrue\tfalse\ttrue
+                    8\tfalse\ttrue\tfalse\ttrue
+                    9\ttrue\tfalse\ttrue\tfalse
+                    """;
+            assertLegacyAndBatch(
+                    """
+                            SELECT id,
+                                   i BETWEEN s1 AND s2 AS sb,
+                                   i NOT BETWEEN s1 AND s2 AS snb,
+                                   l BETWEEN ns1 AND ns2 AS nsb,
+                                   l NOT BETWEEN ns1 AND ns2 AS nsnb
+                            FROM bt_t ORDER BY id
+                            """,
+                    expectedCols
+            );
+            // SYMBOL bounds (column and constant) must match STRING/VARCHAR and LEGACY identically.
+            assertLegacyAndBatch(
+                    """
+                            SELECT id,
+                                   i BETWEEN sym1 AND sym2 AS sb,
+                                   i NOT BETWEEN sym1 AND sym2 AS snb,
+                                   l BETWEEN sym1 AND sym2 AS nsb,
+                                   l NOT BETWEEN sym1 AND sym2 AS nsnb
+                            FROM bt_t ORDER BY id
+                            """,
+                    expectedCols
+            );
+            assertLegacyAndBatch(
+                    """
+                            SELECT id,
+                                   i BETWEEN '1970-01-01T00:00:00.000000003Z'::SYMBOL AND '1970-01-01T00:00:00.000000007Z'::SYMBOL AS ib,
+                                   i NOT BETWEEN '1970-01-01T00:00:00.000000003Z'::SYMBOL AND '1970-01-01T00:00:00.000000007Z'::SYMBOL AS inb,
+                                   l BETWEEN '1970-01-01T00:00:00.000000007Z'::SYMBOL AND '1970-01-01T00:00:00.000000003Z'::SYMBOL AS lb,
+                                   l NOT BETWEEN '1970-01-01T00:00:00.000000007Z'::SYMBOL AND '1970-01-01T00:00:00.000000003Z'::SYMBOL AS lnb
+                            FROM bt_t ORDER BY id
+                            """,
+                    expected3to7
+            );
+
+            // 3. DATE bounds keep exact LEGACY behavior (millis * 1000).
+            assertLegacyAndBatch(
+                    "SELECT id, i BETWEEN d1 AND d2 AS db, l NOT BETWEEN d1 AND d2 AS dnb FROM bt_t ORDER BY id",
+                    """
+                            id\tdb\tdnb
+                            1\tfalse\ttrue
+                            2\tfalse\ttrue
+                            3\ttrue\tfalse
+                            4\ttrue\tfalse
+                            5\ttrue\tfalse
+                            6\ttrue\tfalse
+                            7\ttrue\tfalse
+                            8\ttrue\tfalse
+                            9\ttrue\tfalse
+                            """
+            );
+
+            // 4. STRING, VARCHAR, and TIMESTAMP_NS bind variables (forward, reversed, NULL, mixed).
+            bindVariableService.clear();
+            try {
+                bindVariableService.setStr(0, "1970-01-01T00:00:00.000000003Z");
+                bindVariableService.setVarchar(1, new Utf8String("1970-01-01T00:00:00.000000007Z"));
+                assertLegacyAndBatch(
+                        """
+                                SELECT id,
+                                       i BETWEEN $1 AND $2 AS ib,
+                                       i NOT BETWEEN $1 AND $2 AS inb,
+                                       l BETWEEN $2 AND $1 AS lb,
+                                       l NOT BETWEEN $2 AND $1 AS lnb
+                                FROM bt_t ORDER BY id
+                                """,
+                        expected3to7
+                );
+                assertLegacyAndBatch(
+                        "SELECT id FROM bt_t WHERE i BETWEEN $1 AND $2 ORDER BY id",
+                        "id\n4\n5\n6\n"
+                );
+                assertLegacyAndBatch(
+                        "SELECT id FROM bt_t WHERE i NOT BETWEEN $1 AND $2 ORDER BY id",
+                        "id\n1\n2\n3\n7\n8\n9\n"
+                );
+
+                // NULL bind makes BETWEEN false (so NOT BETWEEN is true in QuestDB 2-valued logic).
+                bindVariableService.setStr(0, null);
+                assertLegacyAndBatch(
+                        "SELECT id FROM bt_t WHERE i BETWEEN $1 AND $2 ORDER BY id",
+                        "id\n"
+                );
+                assertLegacyAndBatch(
+                        "SELECT id FROM bt_t WHERE l NOT BETWEEN $1 AND $2 ORDER BY id",
+                        "id\n1\n2\n3\n4\n5\n6\n7\n8\n9\n"
+                );
+
+                // TIMESTAMP_NS binds.
+                bindVariableService.clear();
+                bindVariableService.setTimestampNano(0, 3L);
+                bindVariableService.setTimestampNano(1, 7L);
+                assertLegacyAndBatch(
+                        """
+                                SELECT id,
+                                       i BETWEEN $1 AND $2 AS ib,
+                                       i NOT BETWEEN $1 AND $2 AS inb,
+                                       l BETWEEN $2 AND $1 AS lb,
+                                       l NOT BETWEEN $2 AND $1 AS lnb
+                                FROM bt_t ORDER BY id
+                                """,
+                        expected3to7
+                );
+            } finally {
+                bindVariableService.clear();
+            }
+
+            // 5. Temporal TIMESTAMP key with TIMESTAMP_NS bounds still scales properly (non-regression).
+            execute("CREATE TABLE bt_ts (id INT, ts TIMESTAMP)");
+            execute("INSERT INTO bt_ts VALUES (1, 2L::TIMESTAMP), (2, 5L::TIMESTAMP), (3, 10L::TIMESTAMP), (4, NULL)");
+            assertLegacyAndBatch(
+                    "SELECT id FROM bt_ts WHERE ts BETWEEN 3_000L::TIMESTAMP_NS AND 7_000L::TIMESTAMP_NS ORDER BY id",
+                    "id\n2\n"
+            );
+
+            // 6. JOIN ON with numeric BETWEEN against TIMESTAMP_NS columns.
+            assertLegacyAndBatch(
+                    """
+                            SELECT a.id, count() c
+                            FROM bt_t a
+                            JOIN bt_t b ON a.i BETWEEN b.ns1 AND b.ns2
+                            WHERE a.id <= 7 AND b.id = 4
+                            GROUP BY a.id
+                            ORDER BY a.id
+                            """,
+                    """
+                            id\tc
+                            4\t1
+                            5\t1
+                            6\t1
+                            """
+            );
+        });
+    }
+
+    private static void assertLegacyAndBatch(String sql, String expected) throws SqlException {
+        final QueryEngine prev = sqlExecutionContext.getQueryEngine();
+        try {
+            sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+            final StringSink legacyOut = new StringSink();
+            printSql(sql, legacyOut);
+            TestUtils.assertEquals("LEGACY: " + sql, expected, legacyOut);
+
+            sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+            final StringSink batchOut = new StringSink();
+            printSql(sql, batchOut);
+            TestUtils.assertEquals("BATCH: " + sql, expected, batchOut);
+        } finally {
+            sqlExecutionContext.setQueryEngine(prev);
+        }
     }
 
     private static void assertBatch(String sql, String expected) throws SqlException {

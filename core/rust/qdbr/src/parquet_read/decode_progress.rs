@@ -71,6 +71,9 @@ pub struct DecodeProgress {
     /// across windows and row groups of this driver.
     pub(crate) spare_pages: SharedPagePool,
     generation: u64,
+    /// Generation bumped only on explicit full [`Self::forget`] resets, not across per-morsel
+    /// [`Self::forget_morsel`] / [`Self::begin`] transitions within the same row group.
+    reset_generation: u64,
     is_descending: bool,
     /// Whether a window keeps no page for the next one, see [`Self::keep_no_pages`].
     is_frugal: bool,
@@ -119,8 +122,18 @@ impl DecodeProgress {
         self.spare_pages.release();
     }
 
+    #[cfg(test)]
     pub(crate) fn generation(&self) -> u64 {
         self.generation
+    }
+
+    pub(crate) fn reset_generation(&self) -> u64 {
+        self.reset_generation
+    }
+
+    #[cfg(test)]
+    pub(crate) fn dict_aux_builds(&self) -> u64 {
+        self.chunks.iter().map(|c| c.dict_aux_builds).sum()
     }
 
     #[cfg(target_os = "linux")]
@@ -171,6 +184,7 @@ impl DecodeProgress {
     /// spare buffers), keeping the counter: the next decode of each chunk starts at its first page.
     pub fn forget(&mut self) {
         self.generation = self.generation.wrapping_add(1);
+        self.reset_generation = self.reset_generation.wrapping_add(1);
         for chunk in self.chunks.iter_mut() {
             chunk.discard();
         }
@@ -206,6 +220,7 @@ impl DecodeProgress {
                 for dict in state.dicts.iter_mut() {
                     dict.shared = None;
                     dict.dict_aux = None;
+                    dict.var_dict = None;
                 }
                 state.release_pages(|_| false);
             }
@@ -217,6 +232,8 @@ impl DecodeProgress {
 pub struct ChunkProgress {
     state: Option<ChunkState>,
     decompressed_pages: u64,
+    #[cfg(test)]
+    dict_aux_builds: u64,
     generation: u64,
     is_descending: bool,
     is_frugal: bool,
@@ -236,6 +253,7 @@ impl ChunkProgress {
                     pool.park_page_same_allocator(page);
                 }
                 dict.dict_aux = None;
+                dict.var_dict = None;
             }
             for at in std::mem::take(&mut state.kept) {
                 if let Some(page) = state.pages[at].shared.take() {
@@ -338,6 +356,7 @@ impl ChunkProgress {
                         bytes: 0,
                         shared: None,
                         dict_aux: None,
+                        var_dict: None,
                         is_header_parsed: false,
                     });
                     ChunkState {
@@ -378,6 +397,8 @@ impl ChunkProgress {
             is_descending: self.is_descending,
             is_frugal: self.is_frugal,
             decompressed_pages: &mut self.decompressed_pages,
+            #[cfg(test)]
+            dict_aux_builds: &mut self.dict_aux_builds,
         })
     }
 }
@@ -388,6 +409,8 @@ pub(crate) struct ProgressParts<'a> {
     pub(crate) is_descending: bool,
     pub(crate) is_frugal: bool,
     pub(crate) decompressed_pages: &'a mut u64,
+    #[cfg(test)]
+    pub(crate) dict_aux_builds: &'a mut u64,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -395,6 +418,7 @@ pub(crate) struct ChunkIdentity {
     addr: usize,
     extents_addr: usize,
     file_offset: u64,
+    source_id: u64,
     len: usize,
     num_values: i64,
     row_group: usize,
@@ -413,11 +437,55 @@ impl ChunkIdentity {
             addr: chunk.bytes.address(),
             extents_addr: chunk.bytes.extents_addr(),
             file_offset: chunk.bytes.file_offset(),
+            source_id: 0,
             len: chunk.bytes.len(),
             num_values: chunk.num_values,
             row_group,
             column_type,
             generation,
+        }
+    }
+
+    /// Identity for dictionary-filter verdicts across morsel slices of the same row group:
+    /// keys by [`DecodeProgress::reset_generation`] instead of per-morsel `generation`, and
+    /// distinguishes distinct open files/partitions via `source_id` so explicit-IO morsels of the
+    /// same file reuse verdicts even when `FileExtents` staging addresses change while different
+    /// files or reopens can never collide.
+    pub(crate) fn for_dictionary_filter(
+        chunk: &ColumnChunk,
+        row_group: usize,
+        column_type: ColumnType,
+        reset_generation: u64,
+        source_id: u64,
+    ) -> Self {
+        if chunk.bytes.is_extents() {
+            ChunkIdentity {
+                addr: 0,
+                extents_addr: if source_id != 0 {
+                    0
+                } else {
+                    chunk.bytes.extents_addr()
+                },
+                file_offset: chunk.bytes.file_offset(),
+                source_id,
+                len: chunk.bytes.len(),
+                num_values: chunk.num_values,
+                row_group,
+                column_type,
+                generation: reset_generation,
+            }
+        } else {
+            ChunkIdentity {
+                addr: chunk.bytes.address(),
+                extents_addr: 0,
+                file_offset: 0,
+                source_id,
+                len: chunk.bytes.len(),
+                num_values: chunk.num_values,
+                row_group,
+                column_type,
+                generation: reset_generation,
+            }
         }
     }
 }
@@ -1083,7 +1151,19 @@ impl ChunkState {
         gap_bytes: usize,
         missing: &mut Vec<ByteRange>,
     ) {
-        self.list_missing_with_mode(chunk, wanted, gap_bytes, false, missing);
+        self.list_missing_inner(chunk, wanted, gap_bytes, false, true, missing);
+    }
+
+    /// Like [`Self::list_missing`], skipping dictionary pages once the caller already holds
+    /// a cached dictionary verdict for this row group.
+    pub(crate) fn list_missing_without_dict(
+        &self,
+        chunk: &ColumnChunk,
+        wanted: &WantedRows,
+        gap_bytes: usize,
+        missing: &mut Vec<ByteRange>,
+    ) {
+        self.list_missing_inner(chunk, wanted, gap_bytes, false, false, missing);
     }
 
     pub(crate) fn list_missing_with_mode(
@@ -1092,6 +1172,18 @@ impl ChunkState {
         wanted: &WantedRows,
         gap_bytes: usize,
         want_aux_only: bool,
+        missing: &mut Vec<ByteRange>,
+    ) {
+        self.list_missing_inner(chunk, wanted, gap_bytes, want_aux_only, true, missing);
+    }
+
+    fn list_missing_inner(
+        &self,
+        chunk: &ColumnChunk,
+        wanted: &WantedRows,
+        gap_bytes: usize,
+        want_aux_only: bool,
+        include_dicts: bool,
         missing: &mut Vec<ByteRange>,
     ) {
         let end_row = wanted.end();
@@ -1118,7 +1210,7 @@ impl ChunkState {
         let mut dicts = self.dicts.iter();
         let mut dicts_passed = 0;
         self.visit_wanted_pages(wanted, |page| {
-            if page.is_dictionary && page.dicts > dicts_passed {
+            if include_dicts && page.is_dictionary && page.dicts > dicts_passed {
                 if let Some(dict) = dicts.nth(page.dicts - dicts_passed - 1) {
                     dict.list_missing(chunk, missing);
                 }
@@ -1128,8 +1220,10 @@ impl ChunkState {
                 chunk.bytes.list_unread(page.range.clone(), missing);
             }
         });
-        if let Some(dict) = dicts.last().filter(|_| needs_last_dictionary) {
-            dict.list_missing(chunk, missing);
+        if include_dicts {
+            if let Some(dict) = dicts.last().filter(|_| needs_last_dictionary) {
+                dict.list_missing(chunk, missing);
+            }
         }
     }
 
@@ -1162,6 +1256,7 @@ impl ChunkState {
                     },
                     shared: None,
                     dict_aux: None,
+                    var_dict: None,
                     is_header_parsed: true,
                 })?,
                 SlicedPage::Data(page) => {
@@ -1410,13 +1505,24 @@ impl WantedRows<'_> {
     }
 }
 
-/// Cached `LAYOUT_DICT` aux table for a row group's dictionary page, shared across all
-/// decoded windows of that row group so every window keeps the same `dict_id`.
+/// Cached `VarcharSlice` / `LAYOUT_DICT` aux table for a row group's dictionary page,
+/// shared across all pages and windows of that row group so ASCII checks and pointer tables
+/// run once per row group and every `LAYOUT_DICT` window keeps the same `dict_id`.
 pub(crate) struct CachedDictAux {
     pub(crate) page: Arc<SharedPage>,
     pub(crate) dict_id: u64,
     pub(crate) dict_len: u32,
     pub(crate) ascii: bool,
+    pub(crate) is_aux_only: bool,
+    source_ptr: usize,
+    source_len: usize,
+}
+
+/// Cached variable-width dictionary `(offset, len)` spans for `VARCHAR`/`STRING`/`BINARY`
+/// dictionary pages so dictionary parsing runs once per row group across all pages and windows.
+pub(crate) struct CachedVarDict {
+    pub(crate) page: Arc<SharedPage>,
+    pub(crate) avg_key_len: f32,
     source_ptr: usize,
     source_len: usize,
 }
@@ -1433,8 +1539,10 @@ pub(crate) struct Dictionary {
     bytes: usize,
     /// The page once a decode decompressed it.
     pub(crate) shared: Option<Arc<SharedPage>>,
-    /// Cached `LAYOUT_DICT` aux table + stable `dict_id` across windows of this row group.
+    /// Cached `VarcharSlice` / `LAYOUT_DICT` aux table + stable `dict_id` across windows of this RG.
     pub(crate) dict_aux: Option<CachedDictAux>,
+    /// Cached variable-width dictionary value spans across pages and windows of this RG.
+    pub(crate) var_dict: Option<CachedVarDict>,
     /// Whether `body`, `num_values`, `is_sorted`, `bytes`, and exact `range` were parsed from its
     /// header.
     pub(crate) is_header_parsed: bool,
@@ -1516,29 +1624,108 @@ impl Dictionary {
         chunk: &ColumnChunk<'_>,
         ascii: bool,
         allocator: &QdbAllocator,
+        #[cfg(test)] builds: &mut u64,
     ) -> ParquetResult<(Arc<SharedPage>, u64, u32)> {
-        let dict_page = self.page(chunk)?;
-        let source_ptr = dict_page.buffer.as_ptr() as usize;
-        let source_len = dict_page.buffer.len();
-        if let Some(cached) = self.dict_aux.as_ref() {
-            if cached.ascii == ascii
+        let (source_ptr, source_len) = {
+            let dict_page = self.page(chunk)?;
+            (dict_page.buffer.as_ptr() as usize, dict_page.buffer.len())
+        };
+        if let Some(cached) = self.dict_aux.as_mut() {
+            if !cached.is_aux_only
+                && cached.ascii == ascii
                 && cached.source_ptr == source_ptr
                 && cached.source_len == source_len
+                && crate::parquet_read::decoders::is_eligible_dict_len(cached.dict_len as usize)
             {
+                if cached.dict_id == 0 {
+                    cached.dict_id = crate::parquet_read::decoders::next_dict_id();
+                }
                 return Ok((cached.page.clone(), cached.dict_id, cached.dict_len));
             }
         }
+        let dict_page = self.page(chunk)?;
         let (page, dict_len) = SharedPage::new_dict_aux(&dict_page, ascii, allocator)?;
+        #[cfg(test)]
+        {
+            *builds += 1;
+        }
         let dict_id = crate::parquet_read::decoders::next_dict_id();
         self.dict_aux = Some(CachedDictAux {
             page: page.clone(),
             dict_id,
             dict_len,
             ascii,
+            is_aux_only: false,
             source_ptr,
             source_len,
         });
         Ok((page, dict_id, dict_len))
+    }
+
+    /// Returns the cached `VarcharSlice` aux table for `RleDictVarcharSliceDecoder` (any valid
+    /// dictionary length, full or aux-only), building and caching it once per row group so
+    /// every data page and window reuses the pre-computed ASCII flags and pointers.
+    pub(crate) fn get_or_build_slice_aux(
+        &mut self,
+        chunk: &ColumnChunk<'_>,
+        ascii: bool,
+        is_aux_only: bool,
+        allocator: &QdbAllocator,
+        #[cfg(test)] builds: &mut u64,
+    ) -> ParquetResult<Arc<SharedPage>> {
+        let dict_page = self.page(chunk)?;
+        let source_ptr = dict_page.buffer.as_ptr() as usize;
+        let source_len = dict_page.buffer.len();
+        if let Some(cached) = self.dict_aux.as_ref() {
+            if cached.is_aux_only == is_aux_only
+                && cached.ascii == ascii
+                && cached.source_ptr == source_ptr
+                && cached.source_len == source_len
+            {
+                return Ok(cached.page.clone());
+            }
+        }
+        let (page, dict_len) =
+            SharedPage::new_slice_dict_aux(&dict_page, ascii, is_aux_only, allocator)?;
+        #[cfg(test)]
+        {
+            *builds += 1;
+        }
+        self.dict_aux = Some(CachedDictAux {
+            page: page.clone(),
+            dict_id: 0,
+            dict_len,
+            ascii,
+            is_aux_only,
+            source_ptr,
+            source_len,
+        });
+        Ok(page)
+    }
+
+    /// Returns the cached `(offset, len)` span table for variable-width (`VARCHAR`/`STRING`/
+    /// `BINARY`) dictionary pages so dictionary scanning runs once per row group.
+    pub(crate) fn get_or_build_var_dict(
+        &mut self,
+        chunk: &ColumnChunk<'_>,
+        allocator: &QdbAllocator,
+    ) -> ParquetResult<(Arc<SharedPage>, f32)> {
+        let dict_page = self.page(chunk)?;
+        let source_ptr = dict_page.buffer.as_ptr() as usize;
+        let source_len = dict_page.buffer.len();
+        if let Some(cached) = self.var_dict.as_ref() {
+            if cached.source_ptr == source_ptr && cached.source_len == source_len {
+                return Ok((cached.page.clone(), cached.avg_key_len));
+            }
+        }
+        let (page, avg_key_len) = SharedPage::new_var_dict_spans(&dict_page, allocator)?;
+        self.var_dict = Some(CachedVarDict {
+            page: page.clone(),
+            avg_key_len,
+            source_ptr,
+            source_len,
+        });
+        Ok((page, avg_key_len))
     }
 
     /// The entries as the chunk stores them, which have to be there.
@@ -1845,7 +2032,7 @@ impl SharedPagePool {
     fn park_unique_shared(&mut self, shared: &mut SharedPage) {
         let cap = match &shared.payload {
             SharedPayload::Bytes(buf) => buf.capacity(),
-            SharedPayload::DictAux(_) => 0,
+            SharedPayload::DictAux(_) | SharedPayload::VarDictSpans(_) => 0,
         };
         if cap == 0 {
             return;
@@ -1941,6 +2128,7 @@ impl Drop for SharedPagePool {
 enum SharedPayload {
     Bytes(Vec<u8>),
     DictAux(Vec<[u64; 2]>),
+    VarDictSpans(Vec<(u32, u32)>),
 }
 
 /// Decompressed page bytes or cached `LAYOUT_DICT` aux entries that a decode progress and the
@@ -2030,7 +2218,8 @@ impl SharedPage {
     }
 
     /// Reserves space for `dict_page.num_values` 16-byte `VarcharSlice` dictionary aux entries
-    /// against `allocator` and builds them in an 8-byte-aligned [`SharedPage`].
+    /// against `allocator` and builds them in an 8-byte-aligned [`SharedPage`], bounded to
+    /// `LAYOUT_DICT` eligibility.
     pub(crate) fn new_dict_aux(
         dict_page: &DictPage<'_>,
         ascii: bool,
@@ -2044,6 +2233,24 @@ impl SharedPage {
                 count
             ));
         }
+        Self::new_slice_dict_aux(dict_page, ascii, false, allocator)
+    }
+
+    /// Reserves space for `dict_page.num_values` 16-byte `VarcharSlice` dictionary aux entries
+    /// (for any valid dictionary length, full or aux-only) against `allocator`.
+    pub(crate) fn new_slice_dict_aux(
+        dict_page: &DictPage<'_>,
+        ascii: bool,
+        is_aux_only: bool,
+        allocator: &QdbAllocator,
+    ) -> ParquetResult<(Arc<SharedPage>, u32)> {
+        let count = dict_page.num_values;
+        if count > dict_page.buffer.len() / std::mem::size_of::<u32>() {
+            return Err(fmt_err!(
+                Layout,
+                "dictionary data page is too short to hold {count} values"
+            ));
+        }
         let est_bytes = count
             .checked_mul(std::mem::size_of::<[u64; 2]>())
             .ok_or_else(|| {
@@ -2051,8 +2258,13 @@ impl SharedPage {
             })?;
         allocator.charge_tracked(est_bytes)?;
         let mut entries: Vec<[u64; 2]> = Vec::new();
-        let built =
-            crate::parquet_read::decoders::build_dict_aux_entries(dict_page, ascii, &mut entries);
+        let built = crate::parquet_read::decoders::build_varchar_slice_dict_aux(
+            dict_page,
+            ascii,
+            is_aux_only,
+            crate::kernel::simd::Tier::detect(),
+            &mut entries,
+        );
         let cap_bytes = entries.capacity() * std::mem::size_of::<[u64; 2]>();
         match built {
             Err(error) => {
@@ -2081,6 +2293,73 @@ impl SharedPage {
         }
     }
 
+    /// Reserves space for `dict_page.num_values` `(offset, len)` dictionary value spans against
+    /// `allocator` and parses `dict_page` once for reuse across data pages and windows.
+    pub(crate) fn new_var_dict_spans(
+        dict_page: &DictPage<'_>,
+        allocator: &QdbAllocator,
+    ) -> ParquetResult<(Arc<SharedPage>, f32)> {
+        let count = dict_page.num_values;
+        if count > dict_page.buffer.len() / std::mem::size_of::<u32>() {
+            return Err(fmt_err!(
+                Layout,
+                "dictionary data page is too short to hold {count} values"
+            ));
+        }
+        let est_bytes = count
+            .checked_mul(std::mem::size_of::<(u32, u32)>())
+            .ok_or_else(|| {
+                fmt_err!(
+                    Layout,
+                    "dictionary span size overflow for {} entries",
+                    count
+                )
+            })?;
+        allocator.charge_tracked(est_bytes)?;
+        let mut spans: Vec<(u32, u32)> = Vec::new();
+        let built = crate::parquet_read::decoders::parse_var_dict_spans(dict_page, &mut spans);
+        let cap_bytes = spans.capacity() * std::mem::size_of::<(u32, u32)>();
+        match built {
+            Err(error) => {
+                drop(spans);
+                allocator.credit_tracked(est_bytes);
+                Err(error)
+            }
+            Ok(avg_key_len) => {
+                if cap_bytes > est_bytes {
+                    if let Err(error) = allocator.charge_tracked(cap_bytes - est_bytes) {
+                        drop(spans);
+                        allocator.credit_tracked(est_bytes);
+                        return Err(error.into());
+                    }
+                } else {
+                    allocator.credit_tracked(est_bytes - cap_bytes);
+                }
+                Ok((
+                    Arc::new(SharedPage {
+                        allocator: allocator.clone(),
+                        payload: SharedPayload::VarDictSpans(spans),
+                    }),
+                    avg_key_len,
+                ))
+            }
+        }
+    }
+
+    pub(crate) fn dict_aux_entries(&self) -> Option<&[[u64; 2]]> {
+        match &self.payload {
+            SharedPayload::DictAux(entries) => Some(entries),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn var_dict_spans(&self) -> Option<&[(u32, u32)]> {
+        match &self.payload {
+            SharedPayload::VarDictSpans(spans) => Some(spans),
+            _ => None,
+        }
+    }
+
     pub(crate) fn bytes(&self) -> &[u8] {
         match &self.payload {
             SharedPayload::Bytes(bytes) => bytes,
@@ -2089,6 +2368,11 @@ impl SharedPage {
                 // SAFETY: `[u64; 2]` has no padding and is valid for byte reads of `len` bytes.
                 unsafe { std::slice::from_raw_parts(entries.as_ptr().cast::<u8>(), len) }
             }
+            SharedPayload::VarDictSpans(spans) => {
+                let len = spans.len() * std::mem::size_of::<(u32, u32)>();
+                // SAFETY: `(u32, u32)` has no padding and is valid for byte reads of `len` bytes.
+                unsafe { std::slice::from_raw_parts(spans.as_ptr().cast::<u8>(), len) }
+            }
         }
     }
 
@@ -2096,6 +2380,9 @@ impl SharedPage {
         match &self.payload {
             SharedPayload::Bytes(bytes) => bytes.capacity(),
             SharedPayload::DictAux(entries) => entries.capacity() * std::mem::size_of::<[u64; 2]>(),
+            SharedPayload::VarDictSpans(spans) => {
+                spans.capacity() * std::mem::size_of::<(u32, u32)>()
+            }
         }
     }
 }
@@ -5412,5 +5699,534 @@ mod tests {
         pool.release();
         assert_eq!(tas.tracker_used(), 0);
         Ok(())
+    }
+
+    #[test]
+    fn dict_aux_cached_across_pages_and_windows_and_released_on_discard() -> ParquetResult<()> {
+        let file = File::write(WriterVersion::PARQUET_2_0, Compression::SNAPPY, None, true);
+        let reader = ParquetMetaReader::from_file_size(&file.parquet_meta, file.parquet_meta_size)?;
+        let rg = reader.row_group(0)?;
+        let col_chunk = rg.column_chunk(1)?;
+        let descriptor = reconstruct_descriptor(
+            6, // PhysicalType::ByteArray
+            0,
+            0,
+            1,
+            parquet2::schema::Repetition::Optional,
+        );
+        let chunk_bytes = &file.parquet[col_chunk.byte_range_start as usize
+            ..(col_chunk.byte_range_start + col_chunk.total_compressed) as usize];
+        let make_chunk = || ColumnChunk {
+            bytes: ChunkBytes::from(chunk_bytes),
+            compression: parquet2::compression::Compression::Snappy,
+            descriptor: descriptor.clone(),
+            num_values: col_chunk.num_values as i64,
+        };
+
+        let tas = TestAllocatorState::new().with_memory_tracker();
+        let alloc = tas.allocator();
+        let mut ctx = DecodeContext::new(file.parquet.as_ptr(), file.parquet.len() as u64);
+
+        // 1. VarcharSlice (materialized, want_dict_codes = false) across 5 windows / 10 pages.
+        {
+            let col_info = QdbMetaCol {
+                column_type: ColumnTypeTag::VarcharSlice.into_type(),
+                column_top: 0,
+                format: None,
+                ascii: None,
+                id: None,
+            };
+            let mut full_bufs = ColumnChunkBuffers::new(alloc.clone());
+            decode_column_chunk_with_options(
+                &mut ctx,
+                &mut full_bufs,
+                make_chunk(),
+                col_info,
+                DecodeColumnOptions {
+                    row_lo: 0,
+                    row_hi: file.rows,
+                    column_name: "v",
+                    row_group_index: 0,
+                    reset_bufs: true,
+                    records_top_rows: false,
+                    window: None,
+                    offset_index: None,
+                    page_index: None,
+                    col_index: 1,
+                    allow_borrowed_data: false,
+                    allow_borrowed_varchar: true,
+                    want_dict_codes: false,
+                    want_aux_only: false,
+                    defer_varchar_slice_fixup: false,
+                    is_returning_chunk_rows: false,
+                },
+            )?;
+            let expected_strings = read_varchar_slices(&full_bufs, file.rows);
+
+            let mut progress = DecodeProgress::default();
+            progress.begin(false);
+            let mut win_bufs = ColumnChunkBuffers::new(alloc.clone());
+            let mut win_pages = WindowPages::default();
+            let mut actual_strings = Vec::with_capacity(file.rows);
+            for start in (0..file.rows).step_by(200) {
+                let end = (start + 200).min(file.rows);
+                win_pages.release();
+                decode_column_chunk_with_options(
+                    &mut ctx,
+                    &mut win_bufs,
+                    make_chunk(),
+                    col_info,
+                    DecodeColumnOptions {
+                        row_lo: start,
+                        row_hi: end,
+                        column_name: "v",
+                        row_group_index: 0,
+                        reset_bufs: true,
+                        records_top_rows: false,
+                        window: Some(WindowDecode::of(&mut progress, 1, &mut win_pages)),
+                        offset_index: None,
+                        page_index: None,
+                        col_index: 1,
+                        allow_borrowed_data: false,
+                        allow_borrowed_varchar: true,
+                        want_dict_codes: false,
+                        want_aux_only: false,
+                        defer_varchar_slice_fixup: false,
+                        is_returning_chunk_rows: false,
+                    },
+                )?;
+                actual_strings.extend(read_varchar_slices(&win_bufs, end - start));
+            }
+            assert_eq!(actual_strings, expected_strings);
+            assert_eq!(
+                progress.dict_aux_builds(),
+                1,
+                "VarcharSlice dict_aux must build once across all 10 pages and 5 windows"
+            );
+
+            // Releasing column pages clears the cached dict_aux and frees its tracked bytes.
+            win_pages.release();
+            let before_discard = tas.tracker_used();
+            progress.discard_pages(1);
+            assert!(
+                tas.tracker_used() < before_discard,
+                "discard_pages must drop cached dict_aux and decompressed dictionary"
+            );
+            progress.forget();
+        }
+        assert_eq!(tas.tracker_used(), 0);
+
+        // 2. VarcharSlice aux-only across 5 windows / 10 pages.
+        {
+            let col_info = QdbMetaCol {
+                column_type: ColumnTypeTag::VarcharSlice.into_type(),
+                column_top: 0,
+                format: None,
+                ascii: None,
+                id: None,
+            };
+            let mut full_bufs = ColumnChunkBuffers::new(alloc.clone());
+            decode_column_chunk_with_options(
+                &mut ctx,
+                &mut full_bufs,
+                make_chunk(),
+                col_info,
+                DecodeColumnOptions {
+                    row_lo: 0,
+                    row_hi: file.rows,
+                    column_name: "v",
+                    row_group_index: 0,
+                    reset_bufs: true,
+                    records_top_rows: false,
+                    window: None,
+                    offset_index: None,
+                    page_index: None,
+                    col_index: 1,
+                    allow_borrowed_data: false,
+                    allow_borrowed_varchar: true,
+                    want_dict_codes: false,
+                    want_aux_only: true,
+                    defer_varchar_slice_fixup: false,
+                    is_returning_chunk_rows: false,
+                },
+            )?;
+            let mut progress = DecodeProgress::default();
+            progress.begin(false);
+            let mut win_bufs = ColumnChunkBuffers::new(alloc.clone());
+            let mut win_pages = WindowPages::default();
+            let mut combined_aux = Vec::new();
+            for start in (0..file.rows).step_by(200) {
+                let end = (start + 200).min(file.rows);
+                win_pages.release();
+                decode_column_chunk_with_options(
+                    &mut ctx,
+                    &mut win_bufs,
+                    make_chunk(),
+                    col_info,
+                    DecodeColumnOptions {
+                        row_lo: start,
+                        row_hi: end,
+                        column_name: "v",
+                        row_group_index: 0,
+                        reset_bufs: true,
+                        records_top_rows: false,
+                        window: Some(WindowDecode::of(&mut progress, 1, &mut win_pages)),
+                        offset_index: None,
+                        page_index: None,
+                        col_index: 1,
+                        allow_borrowed_data: false,
+                        allow_borrowed_varchar: true,
+                        want_dict_codes: false,
+                        want_aux_only: true,
+                        defer_varchar_slice_fixup: false,
+                        is_returning_chunk_rows: false,
+                    },
+                )?;
+                combined_aux.extend_from_slice(&win_bufs.aux_vec);
+            }
+            assert_eq!(combined_aux.as_slice(), full_bufs.aux_vec.as_slice());
+            assert_eq!(
+                progress.dict_aux_builds(),
+                1,
+                "aux-only dict_aux must build once across all 10 pages and 5 windows"
+            );
+            win_pages.release();
+            progress.forget();
+        }
+        assert_eq!(tas.tracker_used(), 0);
+
+        // 3. VARCHAR, STRING, and BINARY reuse cached var-dict spans across windows with identical output.
+        for tag in [
+            ColumnTypeTag::Varchar,
+            ColumnTypeTag::String,
+            ColumnTypeTag::Binary,
+        ] {
+            let col_info = QdbMetaCol {
+                column_type: tag.into_type(),
+                column_top: 0,
+                format: None,
+                ascii: None,
+                id: None,
+            };
+            let mut full_bufs = ColumnChunkBuffers::new(alloc.clone());
+            decode_column_chunk_with_options(
+                &mut ctx,
+                &mut full_bufs,
+                make_chunk(),
+                col_info,
+                DecodeColumnOptions {
+                    row_lo: 0,
+                    row_hi: file.rows,
+                    column_name: "v",
+                    row_group_index: 0,
+                    reset_bufs: true,
+                    records_top_rows: false,
+                    window: None,
+                    offset_index: None,
+                    page_index: None,
+                    col_index: 1,
+                    allow_borrowed_data: false,
+                    allow_borrowed_varchar: false,
+                    want_dict_codes: false,
+                    want_aux_only: false,
+                    defer_varchar_slice_fixup: false,
+                    is_returning_chunk_rows: false,
+                },
+            )?;
+            let mut progress = DecodeProgress::default();
+            progress.begin(false);
+            let mut win_bufs = ColumnChunkBuffers::new(alloc.clone());
+            let mut win_pages = WindowPages::default();
+            let mut total_rows = 0usize;
+            for start in (0..file.rows).step_by(200) {
+                let end = (start + 200).min(file.rows);
+                win_pages.release();
+                let decoded = decode_column_chunk_with_options(
+                    &mut ctx,
+                    &mut win_bufs,
+                    make_chunk(),
+                    col_info,
+                    DecodeColumnOptions {
+                        row_lo: start,
+                        row_hi: end,
+                        column_name: "v",
+                        row_group_index: 0,
+                        reset_bufs: true,
+                        records_top_rows: false,
+                        window: Some(WindowDecode::of(&mut progress, 1, &mut win_pages)),
+                        offset_index: None,
+                        page_index: None,
+                        col_index: 1,
+                        allow_borrowed_data: false,
+                        allow_borrowed_varchar: false,
+                        want_dict_codes: false,
+                        want_aux_only: false,
+                        defer_varchar_slice_fixup: false,
+                        is_returning_chunk_rows: false,
+                    },
+                )?;
+                total_rows += decoded;
+            }
+            assert_eq!(total_rows, file.rows);
+            // Also verify single full-range windowed decode matches unwindowed decode byte-for-byte.
+            decode_column_chunk_with_options(
+                &mut ctx,
+                &mut win_bufs,
+                make_chunk(),
+                col_info,
+                DecodeColumnOptions {
+                    row_lo: 0,
+                    row_hi: file.rows,
+                    column_name: "v",
+                    row_group_index: 0,
+                    reset_bufs: true,
+                    records_top_rows: false,
+                    window: Some(WindowDecode::of(&mut progress, 1, &mut win_pages)),
+                    offset_index: None,
+                    page_index: None,
+                    col_index: 1,
+                    allow_borrowed_data: false,
+                    allow_borrowed_varchar: false,
+                    want_dict_codes: false,
+                    want_aux_only: false,
+                    defer_varchar_slice_fixup: false,
+                    is_returning_chunk_rows: false,
+                },
+            )?;
+            assert_eq!(win_bufs.data_vec.as_slice(), full_bufs.data_vec.as_slice());
+            assert_eq!(win_bufs.aux_vec.as_slice(), full_bufs.aux_vec.as_slice());
+            win_pages.release();
+            progress.forget();
+        }
+        assert_eq!(tas.tracker_used(), 0);
+        assert_eq!(tas.rss_mem_used(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn frugal_and_copies_varchars_do_not_pin_dict_aux_or_flip_layout_dict() -> ParquetResult<()> {
+        let file = File::write(WriterVersion::PARQUET_2_0, Compression::SNAPPY, None, true);
+        let reader = ParquetMetaReader::from_file_size(&file.parquet_meta, file.parquet_meta_size)?;
+        let rg = reader.row_group(0)?;
+        let col_chunk = rg.column_chunk(1)?;
+        let descriptor = reconstruct_descriptor(
+            6, // PhysicalType::ByteArray
+            0,
+            0,
+            1,
+            parquet2::schema::Repetition::Optional,
+        );
+        let chunk_bytes = &file.parquet[col_chunk.byte_range_start as usize
+            ..(col_chunk.byte_range_start + col_chunk.total_compressed) as usize];
+        let make_chunk = || ColumnChunk {
+            bytes: ChunkBytes::from(chunk_bytes),
+            compression: parquet2::compression::Compression::Snappy,
+            descriptor: descriptor.clone(),
+            num_values: col_chunk.num_values as i64,
+        };
+        let tas = TestAllocatorState::new().with_memory_tracker();
+        let alloc = tas.allocator();
+        let col_info = QdbMetaCol {
+            column_type: ColumnType::new(ColumnTypeTag::VarcharSlice, 0),
+            column_top: 0,
+            format: None,
+            ascii: None,
+            id: None,
+        };
+
+        // 1. `is_frugal = true` (via `keep_no_pages()` or `set_last(true)`) must NOT build or pin
+        //    `dict.dict_aux` on `VarcharSlice` decode.
+        for use_set_last in [false, true] {
+            let mut ctx = DecodeContext::new(file.parquet.as_ptr(), file.parquet.len() as u64);
+            let mut progress = DecodeProgress::default();
+            progress.begin(false);
+            if use_set_last {
+                progress.set_last(true);
+            } else {
+                progress.keep_no_pages();
+            }
+            let mut bufs = ColumnChunkBuffers::new(alloc.clone());
+            let mut pages = WindowPages::default();
+            decode_column_chunk_with_options(
+                &mut ctx,
+                &mut bufs,
+                make_chunk(),
+                col_info,
+                DecodeColumnOptions {
+                    row_lo: 0,
+                    row_hi: 80,
+                    column_name: "v",
+                    row_group_index: 0,
+                    reset_bufs: true,
+                    records_top_rows: false,
+                    window: Some(WindowDecode::of(&mut progress, 1, &mut pages)),
+                    offset_index: None,
+                    page_index: None,
+                    col_index: 1,
+                    allow_borrowed_data: false,
+                    allow_borrowed_varchar: false,
+                    want_dict_codes: false,
+                    want_aux_only: false,
+                    defer_varchar_slice_fixup: false,
+                    is_returning_chunk_rows: false,
+                },
+            )?;
+            assert_eq!(
+                progress.dict_aux_builds(),
+                0,
+                "frugal mode (use_set_last={use_set_last}) must not cache dict_aux on the dictionary"
+            );
+            pages.release();
+            progress.forget();
+        }
+
+        // 2. `copies_varchar_slices = true` + `want_dict_codes = true` with filtered `decoded < dict.num_values`
+        //    must NOT pin `dict.dict_aux` in Window 0 and must NOT flip Window 1 into LAYOUT_DICT.
+        {
+            let mut ctx = DecodeContext::new(file.parquet.as_ptr(), file.parquet.len() as u64);
+            ctx.copies_varchar_slices = true;
+            let mut progress = DecodeProgress::default();
+            progress.begin(false);
+            let mut bufs = ColumnChunkBuffers::new(alloc.clone());
+            let mut pages = WindowPages::default();
+            let filter_rows = [0i64, 1, 2, 3];
+            for (win_idx, range) in [(0, 0..16), (1, 16..32)] {
+                pages.release();
+                let decoded = decode_column_chunk_filtered_with_options::<false>(
+                    &mut ctx,
+                    &mut bufs,
+                    make_chunk(),
+                    col_info,
+                    &filter_rows,
+                    DecodeColumnOptions {
+                        row_lo: range.start,
+                        row_hi: range.end,
+                        column_name: "v",
+                        row_group_index: 0,
+                        reset_bufs: true,
+                        records_top_rows: false,
+                        window: Some(WindowDecode::of(&mut progress, 1, &mut pages)),
+                        offset_index: None,
+                        page_index: None,
+                        col_index: 1,
+                        allow_borrowed_data: false,
+                        allow_borrowed_varchar: false,
+                        want_dict_codes: true,
+                        want_aux_only: false,
+                        defer_varchar_slice_fixup: false,
+                        is_returning_chunk_rows: false,
+                    },
+                )?;
+                assert_eq!(decoded, filter_rows.len());
+                assert_eq!(
+                    bufs.dict_id, 0,
+                    "window {win_idx}: copies_varchars with decoded < num_values must stay non-dict"
+                );
+                assert_eq!(
+                    progress.dict_aux_builds(),
+                    0,
+                    "window {win_idx}: copies_varchars must not pin cached dict_aux"
+                );
+            }
+            pages.release();
+            progress.forget();
+        }
+
+        // 3. Window 0 with `want_aux_only = true` populates an `is_aux_only` cache (`dict_id == 0`);
+        //    Window 1 with `copies_varchar_slices = true` + `want_dict_codes = true` + filtered `decoded < num_values`
+        //    must NOT mistake that `is_aux_only` cache for a LAYOUT_DICT cache.
+        {
+            let mut ctx = DecodeContext::new(file.parquet.as_ptr(), file.parquet.len() as u64);
+            let mut progress = DecodeProgress::default();
+            progress.begin(false);
+            let mut bufs = ColumnChunkBuffers::new(alloc.clone());
+            let mut pages = WindowPages::default();
+            decode_column_chunk_with_options(
+                &mut ctx,
+                &mut bufs,
+                make_chunk(),
+                col_info,
+                DecodeColumnOptions {
+                    row_lo: 0,
+                    row_hi: 16,
+                    column_name: "v",
+                    row_group_index: 0,
+                    reset_bufs: true,
+                    records_top_rows: false,
+                    window: Some(WindowDecode::of(&mut progress, 1, &mut pages)),
+                    offset_index: None,
+                    page_index: None,
+                    col_index: 1,
+                    allow_borrowed_data: false,
+                    allow_borrowed_varchar: false,
+                    want_dict_codes: false,
+                    want_aux_only: true,
+                    defer_varchar_slice_fixup: false,
+                    is_returning_chunk_rows: false,
+                },
+            )?;
+            assert_eq!(progress.dict_aux_builds(), 1);
+            pages.release();
+
+            ctx.copies_varchar_slices = true;
+            let filter_rows = [0i64, 1, 2, 3];
+            decode_column_chunk_filtered_with_options::<false>(
+                &mut ctx,
+                &mut bufs,
+                make_chunk(),
+                col_info,
+                &filter_rows,
+                DecodeColumnOptions {
+                    row_lo: 16,
+                    row_hi: 32,
+                    column_name: "v",
+                    row_group_index: 0,
+                    reset_bufs: true,
+                    records_top_rows: false,
+                    window: Some(WindowDecode::of(&mut progress, 1, &mut pages)),
+                    offset_index: None,
+                    page_index: None,
+                    col_index: 1,
+                    allow_borrowed_data: false,
+                    allow_borrowed_varchar: false,
+                    want_dict_codes: true,
+                    want_aux_only: false,
+                    defer_varchar_slice_fixup: false,
+                    is_returning_chunk_rows: false,
+                },
+            )?;
+            assert_eq!(
+                bufs.dict_id, 0,
+                "aux-only dict_aux must not trigger LAYOUT_DICT under copies_varchars"
+            );
+            pages.release();
+            progress.forget();
+        }
+
+        assert_eq!(tas.tracker_used(), 0);
+        assert_eq!(tas.rss_mem_used(), 0);
+        Ok(())
+    }
+
+    fn read_varchar_slices(bufs: &ColumnChunkBuffers, rows: usize) -> Vec<Option<Vec<u8>>> {
+        let mut out = Vec::with_capacity(rows);
+        for row in 0..rows {
+            let off = row * 16;
+            let header = u64::from_le_bytes(bufs.aux_vec[off..off + 8].try_into().unwrap());
+            let ptr = u64::from_le_bytes(bufs.aux_vec[off + 8..off + 16].try_into().unwrap());
+            if header & 0x04 != 0 {
+                out.push(None);
+            } else {
+                let len = (header >> 4) as usize;
+                let bytes = if len == 0 {
+                    Vec::new()
+                } else {
+                    // SAFETY: `bufs` and its retained page buffers are alive for this call.
+                    unsafe { std::slice::from_raw_parts(ptr as *const u8, len).to_vec() }
+                };
+                out.push(Some(bytes));
+            }
+        }
+        out
     }
 }

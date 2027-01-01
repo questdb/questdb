@@ -1440,7 +1440,9 @@ final class OperatorPlanning implements Mutable {
         if (context.isBatch() && PhysicalProperties.keyOrder(aggregate.getChild(), aggregate.getGroupingExpressions().getQuick(keyIndex), OrderProof.NONE)
                 == PhysicalProperties.ScanDirection.BACKWARD) {
             isBackward = true;
-            isInputReversed = false;
+            isInputReversed = requestedColumnId == keyColumnId && aggregate.getRequestedDirection() == SortDirection.DESCENDING
+                    && (aggregate.getAggregates().size() == 0 || LogicalPlans.isAggregateOrderIndependent(aggregate))
+                    && LogicalPlans.skipProjectsAndFilters(aggregate.getChild()) instanceof ScanPlan;
         } else {
             final boolean isRequestedDescending = requestedColumnId == keyColumnId && aggregate.getRequestedDirection() == SortDirection.DESCENDING;
             if (context.isBatch()) {

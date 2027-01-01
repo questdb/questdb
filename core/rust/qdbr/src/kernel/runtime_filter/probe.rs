@@ -885,11 +885,7 @@ impl BloomKey for i64 {
 impl BloomKey for f64 {
     #[inline(always)]
     fn to_u64(self) -> u64 {
-        self.to_bits()
-    }
-    #[inline(always)]
-    fn as_u64_slice(s: &[Self]) -> Option<&[u64]> {
-        Some(unsafe { slice::from_raw_parts(s.as_ptr() as *const u64, s.len()) })
+        (self + 0.0).to_bits()
     }
 }
 impl BloomKey for i32 {
@@ -925,7 +921,7 @@ impl BloomKey for u16 {
 impl BloomKey for f32 {
     #[inline(always)]
     fn to_u64(self) -> u64 {
-        self.to_bits() as u64
+        (self + 0.0).to_bits() as u64
     }
 }
 

@@ -1055,6 +1055,65 @@ public class OptimiserPushdownDecorrFixesTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCorrelatedScalarSelectWithCorrelatedWhereAggregate() throws Exception {
+        final boolean prevParanoia = ParanoiaState.PLAN_PARANOIA_MODE;
+        ParanoiaState.PLAN_PARANOIA_MODE = true;
+        try {
+            assertMemoryLeak(() -> {
+                execute("CREATE TABLE p (id INT, g INT, y INT)");
+                execute("INSERT INTO p VALUES (1, 10, 2), (2, 10, 1), (3, 20, 0), (4, 30, -1), (5, 20, 5)");
+                execute("CREATE TABLE q (g INT, w INT)");
+                execute("INSERT INTO q VALUES (1, 100), (1, 150), (2, 200), (3, 300)");
+                execute("CREATE TABLE r (g INT)");
+                execute("INSERT INTO r VALUES (10), (10)");
+
+                // Correlated scalar in SELECT alongside correlated count(*) in WHERE:
+                // g=10 has count=2 (id=1 passes y=2>=2, id=2 fails y=1>=2);
+                // g=20 has count=0 (id=3 passes y=0>=0 with max=300, id=5 passes y=5>=0 with max=NULL);
+                // g=30 has count=0 (id=4 fails y=-1>=0).
+                assertQuery("""
+                        SELECT id, (SELECT max(w) FROM q WHERE q.g = p.id) m
+                        FROM p
+                        WHERE p.y >= (SELECT count(*) FROM r WHERE r.g = p.g)
+                        ORDER BY id
+                        """)
+                        .withQueryEngine(QueryEngine.BATCH)
+                        .noLeakCheck()
+                        .inferRandomAccess()
+                        .sizeMayVary()
+                        .returns("""
+                                id\tm
+                                1\t150
+                                3\t300
+                                5\tnull
+                                """);
+
+                // Multiple correlated scalars in SELECT beside correlated count(*) in WHERE.
+                assertQuery("""
+                        SELECT id,
+                               (SELECT max(w) FROM q WHERE q.g = p.id) m1,
+                               (SELECT count(*) FROM q WHERE q.g = p.id) m2
+                        FROM p
+                        WHERE p.y >= (SELECT count(*) FROM r WHERE r.g = p.g)
+                        ORDER BY id
+                        """)
+                        .withQueryEngine(QueryEngine.BATCH)
+                        .noLeakCheck()
+                        .inferRandomAccess()
+                        .sizeMayVary()
+                        .returns("""
+                                id\tm1\tm2
+                                1\t150\t2
+                                3\t300\t1
+                                5\tnull\t0
+                                """);
+            });
+        } finally {
+            ParanoiaState.PLAN_PARANOIA_MODE = prevParanoia;
+        }
+    }
+
+    @Test
     public void testNullRowEvaluatorFallibleCallsAndReductionPreservation() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE a (id INT, bad_lat DOUBLE, s STRING, huge_len INT)");

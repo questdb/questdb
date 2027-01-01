@@ -123,6 +123,7 @@ final class NativeTimeLowering {
     private static int between(FunctionExpression call, NativeLoweringScope scope) throws SqlException {
         final BoundExpression key = call.argumentAt(0);
         final int keyType = ColumnType.getImplicitTimestampType(key.getDataType());
+        final boolean isTemporalKey = ColumnType.isTimestamp(ColumnType.getTimestampType(key.getDataType()));
         argument(key, scope);
         for (int i = 1; i < 3; i++) {
             final BoundExpression endpoint = call.argumentAt(i);
@@ -132,6 +133,12 @@ final class NativeTimeLowering {
                 temporalSide(endpoint, keyType, scope);
             } else if (ColumnType.isTimestamp(key.getDataType()) && ColumnType.isVarcharOrString(endpoint.getDataType()) && isFixed(endpoint)) {
                 scope.argument(range(endpoint, keyType, keyType, endpoint.getPosition(), false, scope));
+            } else if (!isTemporalKey && (endpoint.getDataType() == ColumnType.TIMESTAMP_NANO || ColumnType.isSymbolOrStringOrVarchar(endpoint.getDataType()))) {
+                int lowered = scope.lower(endpoint);
+                if (ColumnType.isSymbolOrStringOrVarchar(endpoint.getDataType())) {
+                    lowered = scope.writer().read(lowered, ColumnType.TIMESTAMP_NANO);
+                }
+                scope.argument(scope.writer().read(lowered, ColumnType.LONG));
             } else {
                 argument(endpoint, scope);
             }

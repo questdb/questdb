@@ -466,6 +466,10 @@ public final class DictionaryConjuncts {
         isApplied = false;
         isMorselDroppedCounted = false;
         lastMorselDroppedRows = 0;
+        testedFrame = -1;
+        if (filter != null) {
+            filter.forgetChunks();
+        }
         invalidatePrefetchCache();
         if (rfBindingDictSkipped != null) {
             for (int i = 0; i < rfBindingDictSkipped.length; i++) {
@@ -477,6 +481,7 @@ public final class DictionaryConjuncts {
 
     public void release() {
         isApplied = false;
+        testedFrame = -1;
         invalidatePrefetchCache();
         filter = Misc.free(filter);
         prefetchColumns = Misc.free(prefetchColumns);

@@ -340,17 +340,10 @@ impl GroupColumns {
             if op == DirectSingletonOp::ConstOne && spec.is_sole_count_star {
                 batch.compute(results.ty, 0, |out, _errors| {
                     let dst: &mut [i64] = out.dense(rows)?;
-                    if batch_dup_count == 0 {
-                        dst.fill(1);
-                    } else {
-                        for (d, &addr) in dst.iter_mut().zip(states.iter()) {
-                            // SAFETY: non-zero `addr` holds an `i64` COUNT(*) state at offset 0.
-                            *d = if addr == 0 {
-                                1
-                            } else {
-                                unsafe { (addr as *const i64).read_unaligned() }
-                            };
-                        }
+                    // For sole `COUNT(*)`, `states` carries the direct `u64` count values from
+                    // `InPlaceArgGroups::arg_counts` (zero pointer dereferences, branchless).
+                    for (d, &cnt) in dst.iter_mut().zip(states.iter()) {
+                        *d = cnt as i64;
                     }
                     Ok(())
                 })?;
@@ -706,6 +699,8 @@ pub struct GroupReader {
     arg_work: Option<Box<ArgGatherWork, QdbAllocator>>,
     /// Lazily allocated normalized key scratch for random `fetch_step` over hashless compact pairs.
     fetch_key_scratch: Option<RowArray>,
+    /// Reusable count-state backing buffer for random `fetch_step` over flat-counted sole `COUNT(*)`.
+    fetch_count_scratch: AcVec<i64>,
     /// Empty reusable slot vector for `collect_arg_range_cursor` when no singleton states are computed.
     empty_slots: AcVec<(usize, u64)>,
     /// O(1) sequential cursor for reading [`InPlaceStateGroups`] / [`InPlaceArgGroups`] partitions.
@@ -731,6 +726,7 @@ impl Renew for GroupReader {
                 self.fetch_key_scratch = None;
             }
         }
+        self.fetch_count_scratch.renew(excess);
         self.empty_slots.renew(excess);
         self.inplace_cursor = None;
     }
@@ -754,6 +750,7 @@ impl GroupReader {
             keeps_texts: false,
             arg_work: None,
             fetch_key_scratch: None,
+            fetch_count_scratch: AcVec::new_in(allocator.clone()),
             empty_slots: AcVec::new_in(allocator.clone()),
             inplace_cursor: None,
         })
@@ -1234,6 +1231,7 @@ impl GroupReader {
             keeps_texts,
             arg_work,
             fetch_key_scratch,
+            fetch_count_scratch,
             ..
         } = self;
         let keeps_texts = *keeps_texts;
@@ -1251,6 +1249,7 @@ impl GroupReader {
                 work.singleton_slots.clear();
             }
             let mut has_scratch_keys = false;
+            let mut has_scratch_counts = false;
             let mut has_zero_count_one = false;
             let allocator = keys.allocator().clone();
             for (at, &id) in ids.iter().enumerate() {
@@ -1340,6 +1339,31 @@ impl GroupReader {
                                 if reads_calls {
                                     states[at] = state_addr;
                                     prefetch_read(state_addr as *const u8);
+                                }
+                            }
+                            ArgGroupLocation::CountedArg { arg_addr, count } => {
+                                if reads_keys {
+                                    keys[at] = copy_compact_key(
+                                        arg_addr,
+                                        fetch_key_scratch,
+                                        &mut has_scratch_keys,
+                                    )?;
+                                }
+                                if reads_calls {
+                                    if count == 1 {
+                                        states[at] = 0;
+                                        has_zero_count_one = true;
+                                    } else {
+                                        if !has_scratch_counts {
+                                            fetch_count_scratch.resize(ids.len(), 0)?;
+                                            has_scratch_counts = true;
+                                        }
+                                        fetch_count_scratch[at] = count as i64;
+                                        // SAFETY: `fetch_count_scratch` is sized once to `ids.len()`
+                                        // and stays allocated for the entire fetch call.
+                                        states[at] =
+                                            unsafe { fetch_count_scratch.as_ptr().add(at) } as u64;
+                                    }
                                 }
                             }
                             ArgGroupLocation::SingletonArg { arg_addr } => {

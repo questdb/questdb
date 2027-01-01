@@ -296,7 +296,7 @@ impl GroupsEdges {
         if from.is_empty() {
             return Ok(());
         }
-        if frame.is_statically_empty() {
+        if frame.is_base_statically_empty() {
             from.fill(run.start);
             to.fill(run.start);
             return Ok(());

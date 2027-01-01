@@ -62,6 +62,9 @@ pub struct ParquetDecoder {
     /// Lazily initialized per-file Parquet Page Index cache (`OffsetIndex` + directory).
     /// Placed last so all Java-accessible `#[repr(C)]` field offsets stay unchanged.
     pub page_index: OnceLock<Option<Arc<FilePageIndex>>>,
+    /// Monotonic non-zero source identity allocated once when this decoder is opened so
+    /// dictionary-filter verdicts never collide across different files or reopens.
+    pub source_id: u64,
 }
 
 /// The local positional index as it is stored in parquet.
@@ -2720,6 +2723,7 @@ impl ParquetDecoder {
             )
         };
         Ok(filter_chunk
+            .with_source_id(self.source_id)
             .with_offset_index(offset_index)
             .with_owned_page_index(page_index.cloned())
             .with_no_nulls(has_no_nulls)

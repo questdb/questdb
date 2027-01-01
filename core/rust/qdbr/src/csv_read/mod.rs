@@ -185,7 +185,7 @@ mod tests {
                 input,
                 0,
                 input.len(),
-                ScanConfig { delimiter: delim, has_quotes },
+                ScanConfig::new(delim, has_quotes),
                 false,
                 &mut ref_tokens,
                 scalar_tier,
@@ -196,7 +196,7 @@ mod tests {
                     input,
                     0,
                     input.len(),
-                    ScanConfig { delimiter: delim, has_quotes },
+                    ScanConfig::new(delim, has_quotes),
                     false,
                     &mut tokens,
                     tier,
@@ -848,7 +848,7 @@ mod tests {
         for cap in [0usize, 1, 63] {
             let mut small = vec![0xDEAD_BEEFu32; cap];
             for has_quotes in [false, true] {
-                let cfg = ScanConfig { delimiter: b',', has_quotes };
+                let cfg = ScanConfig::new(b',', has_quotes);
                 let out_w =
                     scan_structural(sample_csv, 0, usize::MAX, cfg, false, &mut small, tier);
                 assert_eq!(out_w.tokens_written, 0);
@@ -876,7 +876,7 @@ mod tests {
             wide_csv.extend_from_slice(row.as_bytes());
         }
         for has_quotes in [false, true] {
-            let cfg = ScanConfig { delimiter: b',', has_quotes };
+            let cfg = ScanConfig::new(b',', has_quotes);
             let mut tok_wide = vec![0u32; 4096];
             let mut tok_narrow = vec![0u32; 4096];
             let ow = scan_structural(
@@ -2780,7 +2780,7 @@ mod tests {
 
         let tier = Tier::detect();
         let scalar_tier = Tier::new(Isa::Scalar).unwrap();
-        let cfg = ScanConfig { delimiter: b',', has_quotes: true };
+        let cfg = ScanConfig::new(b',', true);
 
         // 1. Exact P0-14 reproducer: stray mid-field quotes across two rows must NOT silently
         // swallow the newline and merge/drop rows.
@@ -3020,5 +3020,500 @@ mod tests {
             .unwrap_err();
         assert!(err1.message.contains("malformed quoted field"));
         assert!(err1.message.contains("byteOffset=6"));
+    }
+
+    #[test]
+    fn sniffer_full_buffer_and_unquoted_mode_quote_detection() {
+        let tier = Tier::detect();
+        let tas = TestAllocatorState::new();
+
+        // 1. First quoted field appears at row 300 (> 256 rows, well within 256 KiB sample):
+        //    sniffer must scan the full sample buffer and enable `has_quotes = true`.
+        let mut tsv_late_quote = Vec::new();
+        for i in 0..299 {
+            tsv_late_quote.extend_from_slice(format!("{i}\tplain_{i}\n").as_bytes());
+        }
+        tsv_late_quote.extend_from_slice(b"300\t\"a\n301\tb\"\n302\t\"He said \"\"hi\"\"\"\n");
+        let sniffed = sniff_sample(
+            &tsv_late_quote,
+            SniffOptions { delimiter: Some(b'\t'), has_header: Some(false) },
+        )
+        .unwrap();
+        assert!(
+            sniffed.has_quotes,
+            "sniffer must detect quoted fields appearing past row 256 within sample buffer"
+        );
+        let specs = [
+            CsvColumnSpec {
+                file_col_idx: 0,
+                col_type: ColumnType::new(ColumnTypeTag::Int, 0),
+            },
+            CsvColumnSpec {
+                file_col_idx: 1,
+                col_type: ColumnType::new(ColumnTypeTag::Varchar, 0),
+            },
+        ];
+        let mut bufs = CsvBatchBuffers::new(tas.allocator(), &specs).unwrap();
+        let mut cur = 0usize;
+        let rows = bufs
+            .parse_batch(
+                &tsv_late_quote,
+                &mut cur,
+                tsv_late_quote.len(),
+                true,
+                b'\t',
+                sniffed.has_quotes,
+                2,
+                512,
+                tier,
+            )
+            .unwrap();
+        assert_eq!(rows, 301);
+
+        // 2. When strict unquoted mode (`!has_quotes && !saw_unquoted_quote`) encounters a genuine
+        //    quoted field later in the file (e.g. past the 256 KiB sniff buffer),
+        //    `parse_batch_with_quote_check` must fail cleanly rather than silently keeping literal
+        //    quotes or splitting records.
+        for (label, payload) in [
+            (
+                "single_line_quoted",
+                b"1\tplain\n2\t\"He said \"\"hi\"\"\"\n".as_slice(),
+            ),
+            ("empty_quoted", b"1\tplain\n2\t\"\"\n".as_slice()),
+            ("crlf_quoted", b"1\tplain\r\n2\t\"hello\"\r\n".as_slice()),
+            ("eof_quoted", b"1\tplain\n2\t\"hello\"".as_slice()),
+        ] {
+            let mut cur = 0usize;
+            let err = bufs
+                .parse_batch_with_quote_check(
+                    payload,
+                    &mut cur,
+                    payload.len(),
+                    true,
+                    b'\t',
+                    false,
+                    true,
+                    2,
+                    16,
+                    tier,
+                )
+                .unwrap_err();
+            assert!(
+                err.message.contains("unexpected quoted field"),
+                "{label}: unexpected error {:?}",
+                err.message
+            );
+        }
+        // Quoted multiline / embedded-delimiter field in unquoted mode also fails cleanly.
+        for (label, payload) in [
+            ("multi_line_quoted", b"1\tplain\n2\t\"a\nb\"\n".as_slice()),
+            ("embedded_delim", b"1\tplain\n2\t\"a\tb\"\n".as_slice()),
+        ] {
+            let mut cur = 0usize;
+            assert!(
+                bufs.parse_batch_with_quote_check(
+                    payload,
+                    &mut cur,
+                    payload.len(),
+                    true,
+                    b'\t',
+                    false,
+                    true,
+                    2,
+                    16,
+                    tier,
+                )
+                .is_err(),
+                "{label}: expected clean syntax error"
+            );
+        }
+
+        // Cross-64-byte-boundary escaped `""` in strict unquoted mode still detects closing `"`.
+        let mut cross_boundary = vec![b'1', b'\t', b'"'];
+        cross_boundary.resize(63, b'x');
+        cross_boundary.extend_from_slice(b"\"\"tail\"\n");
+        let mut cur = 0usize;
+        let err = bufs
+            .parse_batch_with_quote_check(
+                &cross_boundary,
+                &mut cur,
+                cross_boundary.len(),
+                true,
+                b'\t',
+                false,
+                true,
+                2,
+                16,
+                tier,
+            )
+            .unwrap_err();
+        assert!(err.message.contains("unexpected quoted field"));
+
+        use crate::csv_read::sniffer::sniff_sample_with_eof;
+        let read_varchar_col = |bufs: &CsvBatchBuffers, col: usize, row: usize| -> Option<String> {
+            let aux = &bufs.column_aux_slice(col)[row * 16..row * 16 + 16];
+            let hdr = u64::from_le_bytes(aux[0..8].try_into().unwrap());
+            let ptr = u64::from_le_bytes(aux[8..16].try_into().unwrap());
+            if (hdr & 4) != 0 {
+                return None;
+            }
+            let len = (hdr >> 4) as usize;
+            let bytes = if len == 0 {
+                &[][..]
+            } else {
+                // SAFETY: slice points into live `bufs` / input buffer for the current batch.
+                unsafe { std::slice::from_raw_parts(ptr as *const u8, len) }
+            };
+            Some(String::from_utf8(bytes.to_vec()).unwrap())
+        };
+
+        // 3. TSV with BOTH literal `12" monitor` AND `"The Godfather"` (ClickBench hits.tsv shape):
+        //    sniffer deliberately chooses literal-quote unquoted mode (`saw_unquoted_quote = true`,
+        //    `detect_unexpected_quotes() == false`), so parsing MUST succeed verbatim.
+        let tsv_mixed = b"1\t12\" monitor\n2\t\"The Godfather\"\n3\t\"Title\" at 10\n";
+        let sniffed_mixed = sniff_sample(
+            tsv_mixed,
+            SniffOptions { delimiter: Some(b'\t'), has_header: Some(false) },
+        )
+        .unwrap();
+        assert!(!sniffed_mixed.has_quotes);
+        assert!(sniffed_mixed.saw_unquoted_quote);
+        assert!(!sniffed_mixed.detect_unexpected_quotes());
+        let mut cur = 0usize;
+        let rows = bufs
+            .parse_batch_with_quote_check(
+                tsv_mixed,
+                &mut cur,
+                tsv_mixed.len(),
+                true,
+                sniffed_mixed.delimiter,
+                sniffed_mixed.has_quotes,
+                sniffed_mixed.detect_unexpected_quotes(),
+                2,
+                16,
+                tier,
+            )
+            .unwrap();
+        assert_eq!(rows, 3);
+        assert_eq!(
+            read_varchar_col(&bufs, 1, 0).as_deref(),
+            Some("12\" monitor")
+        );
+        assert_eq!(
+            read_varchar_col(&bufs, 1, 1).as_deref(),
+            Some("\"The Godfather\"")
+        );
+        assert_eq!(
+            read_varchar_col(&bufs, 1, 2).as_deref(),
+            Some("\"Title\" at 10")
+        );
+
+        // 4. Cross-row isolation in strict unquoted mode: an unclosed literal field-start `"`
+        //    on row 1 (`1\t"Best Movies\tnote\n`) MUST NOT poison row 500 (`500\t12"\tmonitor\n`).
+        let specs3 = [
+            CsvColumnSpec {
+                file_col_idx: 0,
+                col_type: ColumnType::new(ColumnTypeTag::Int, 0),
+            },
+            CsvColumnSpec {
+                file_col_idx: 1,
+                col_type: ColumnType::new(ColumnTypeTag::Varchar, 0),
+            },
+            CsvColumnSpec {
+                file_col_idx: 2,
+                col_type: ColumnType::new(ColumnTypeTag::Varchar, 0),
+            },
+        ];
+        let mut bufs3 = CsvBatchBuffers::new(tas.allocator(), &specs3).unwrap();
+        let mut cross_row = Vec::new();
+        cross_row.extend_from_slice(b"1\t\"Best Movies\tnote\n");
+        for i in 2..500 {
+            cross_row.extend_from_slice(format!("{i}\tplain_{i}\tok\n").as_bytes());
+        }
+        cross_row.extend_from_slice(b"500\t12\"\tmonitor\n");
+        let mut cur = 0usize;
+        let rows3 = bufs3
+            .parse_batch_with_quote_check(
+                &cross_row,
+                &mut cur,
+                cross_row.len(),
+                true,
+                b'\t',
+                false,
+                true,
+                3,
+                1024,
+                tier,
+            )
+            .unwrap();
+        assert_eq!(rows3, 500);
+        assert_eq!(
+            read_varchar_col(&bufs3, 1, 0).as_deref(),
+            Some("\"Best Movies")
+        );
+        assert_eq!(read_varchar_col(&bufs3, 1, 499).as_deref(), Some("12\""));
+        assert_eq!(read_varchar_col(&bufs3, 2, 499).as_deref(), Some("monitor"));
+
+        // 5. Streaming non-EOF window boundary right after closing `"` in `"Title" at 10`:
+        //    must NOT falsely trigger unexpected-quote error before the trailing bytes arrive.
+        let streaming = b"1\tplain\n2\t\"Title\" at 10\n";
+        let split_after_close_quote = b"1\tplain\n2\t\"Title\"".len();
+        let mut cur = 0usize;
+        let r_win1 = bufs
+            .parse_batch_with_quote_check(
+                streaming,
+                &mut cur,
+                split_after_close_quote,
+                false,
+                b'\t',
+                false,
+                true,
+                2,
+                16,
+                tier,
+            )
+            .unwrap();
+        assert_eq!(r_win1, 1);
+        assert_eq!(cur, b"1\tplain\n".len());
+        let r_win2 = bufs
+            .parse_batch_with_quote_check(
+                streaming,
+                &mut cur,
+                streaming.len(),
+                true,
+                b'\t',
+                false,
+                true,
+                2,
+                16,
+                tier,
+            )
+            .unwrap();
+        assert_eq!(r_win2, 1);
+        assert_eq!(
+            read_varchar_col(&bufs, 1, 0).as_deref(),
+            Some("\"Title\" at 10")
+        );
+
+        // 6. Quote-free 256 KiB sniff sample (`detect_unexpected_quotes() == true`) followed by
+        //    a genuine quoted field past 256 KiB must fail cleanly.
+        let mut big_tsv = Vec::with_capacity(280 * 1024);
+        let mut row_id = 0usize;
+        while big_tsv.len() < 260 * 1024 {
+            big_tsv.extend_from_slice(format!("{row_id}\tplain_value_{row_id:08}\n").as_bytes());
+            row_id += 1;
+        }
+        let sample_end = big_tsv.len().min(256 * 1024);
+        big_tsv.extend_from_slice(format!("{row_id}\t\"late_quoted_field\"\n").as_bytes());
+        let sniffed_big = sniff_sample_with_eof(
+            &big_tsv[..sample_end],
+            SniffOptions { delimiter: Some(b'\t'), has_header: Some(false) },
+            false,
+        )
+        .unwrap();
+        assert!(!sniffed_big.has_quotes);
+        assert!(!sniffed_big.saw_unquoted_quote);
+        assert!(sniffed_big.detect_unexpected_quotes());
+        let mut cur = 0usize;
+        let mut saw_err = None;
+        while cur < big_tsv.len() {
+            match bufs.parse_batch_with_quote_check(
+                &big_tsv,
+                &mut cur,
+                big_tsv.len(),
+                true,
+                sniffed_big.delimiter,
+                sniffed_big.has_quotes,
+                sniffed_big.detect_unexpected_quotes(),
+                2,
+                4096,
+                tier,
+            ) {
+                Ok(0) => break,
+                Ok(_) => continue,
+                Err(e) => {
+                    saw_err = Some(e);
+                    break;
+                }
+            }
+        }
+        let err_big = saw_err.expect("expected unexpected-quote error on late quoted field");
+        assert!(
+            err_big.message.contains("unexpected quoted field"),
+            "unexpected error: {:?}",
+            err_big.message
+        );
+    }
+
+    #[test]
+    fn fast_swar_f64_parser_parity_and_boundary_safety() {
+        use super::parsers::parse_f64_copy;
+
+        // 1. Short/exact heap allocations (1..=32 bytes) to verify zero backward or forward OOB reads.
+        let edge_cases: &[&[u8]] = &[
+            b"",
+            b"0",
+            b"-0",
+            b"-0.0",
+            b"0.0",
+            b"5",
+            b"-5",
+            b"-",
+            b".",
+            b"-.",
+            b"+",
+            b"+1.5",
+            b".5",
+            b"-.5",
+            b"123.",
+            b"-123.",
+            b"71821.81",
+            b"178.38314129604004",
+            b"-178.38314129604004",
+            b"0.12345678",
+            b"0.123456789",
+            b"0.1234567890123456",
+            b"0.12345678901234567",
+            b"0.123456789012345678",
+            b"12345678.12345678",
+            b"123456789.123456789",
+            b"9999999999999999999",
+            b"12345678901234567890",
+            b"00000000000000000001.5",
+            b"0.000000000000000000001",
+            b"1.7976931348623157e308",
+            b"5e-324",
+            b"1e400",
+            b"1e-400",
+            b"NaN",
+            b"Infinity",
+            b"-Infinity",
+            b"123.456abc",
+            b"12345678x",
+            b"1.12345678e2",
+        ];
+        for &case in edge_cases {
+            // Allocate exact-sized Box<[u8]> with zero slack bytes before or after.
+            let exact: Box<[u8]> = case.to_vec().into_boxed_slice();
+            let got = parse_f64_copy(&exact);
+            let s = std::str::from_utf8(case).unwrap();
+            match case {
+                b"" | b"NaN" => assert!(got.unwrap().is_nan(), "case={s:?}"),
+                b"-" | b"." | b"-." | b"+" | b"1e400" | b"1e-400" | b"123.456abc"
+                | b"12345678x" => assert!(got.is_err(), "expected err for {s:?}, got {got:?}"),
+                _ => {
+                    let expected: f64 = s.parse().unwrap();
+                    assert_eq!(
+                        got.unwrap().to_bits(),
+                        expected.to_bits(),
+                        "bit mismatch for {s:?}"
+                    );
+                }
+            }
+        }
+
+        // 2. Deterministic pseudo-random sweep across 1..=20 digits, varied dot positions & signs.
+        let mut rng = 0xD1B5_4A32_D192_ED03u64;
+        let mut next = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        let mut buf = String::with_capacity(32);
+        for _ in 0..8_000 {
+            buf.clear();
+            if next() & 1 != 0 {
+                buf.push('-');
+            }
+            let int_len = (next() % 12) as usize + 1;
+            for _ in 0..int_len {
+                buf.push((b'0' + (next() % 10) as u8) as char);
+            }
+            if next() % 4 != 0 {
+                buf.push('.');
+                let frac_len = (next() % 19) as usize;
+                for _ in 0..frac_len {
+                    buf.push((b'0' + (next() % 10) as u8) as char);
+                }
+            }
+            let exact: Box<[u8]> = buf.as_bytes().to_vec().into_boxed_slice();
+            let actual = parse_f64_copy(&exact).unwrap();
+            let expected: f64 = buf.parse().unwrap();
+            assert_eq!(
+                actual.to_bits(),
+                expected.to_bits(),
+                "bit mismatch for {buf:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn copy_wide_delimiter_line_terminates_linearly() {
+        let tas = TestAllocatorState::new();
+        let tier = Tier::detect();
+        let specs = [
+            CsvColumnSpec {
+                file_col_idx: 0,
+                col_type: ColumnType::new(ColumnTypeTag::Varchar, 0),
+            },
+            CsvColumnSpec {
+                file_col_idx: 1,
+                col_type: ColumnType::new(ColumnTypeTag::Varchar, 0),
+            },
+        ];
+        let mut bufs = CsvBatchBuffers::new_for_copy(tas.allocator(), &specs).unwrap();
+
+        // Single row with 200_000 delimiters exceeds MAX_SNIFF_COLUMNS and exits cleanly
+        // via fallback without quadratic token re-scanning.
+        let mut wide = vec![b','; 200_000];
+        wide.push(b'\n');
+        let mut cur = 0usize;
+        let opts = crate::csv_read::batch::CsvCopyOptions {
+            skip_bad_rows: true,
+            designated_ts_proj_idx: None,
+            designated_ts_is_nano: false,
+            col_ts_modes: &[],
+            start_line_num: 1,
+            has_omitted_cols: false,
+        };
+        let err = bufs
+            .parse_batch_copy(
+                &wide,
+                &mut cur,
+                wide.len(),
+                true,
+                b',',
+                true,
+                2,
+                16,
+                opts,
+                tier,
+            )
+            .unwrap_err();
+        assert!(err.is_fallback, "expected fallback error, got {err:?}");
+
+        // Also test a moderately wide irregular row (40_000 delimiters < 65_536) with
+        // has_omitted_cols = true: fails immediately on the first refill.
+        let mut wide_omitted = vec![b','; 40_000];
+        wide_omitted.push(b'\n');
+        let mut cur2 = 0usize;
+        let opts_omitted =
+            crate::csv_read::batch::CsvCopyOptions { has_omitted_cols: true, ..opts };
+        let err2 = bufs
+            .parse_batch_copy(
+                &wide_omitted,
+                &mut cur2,
+                wide_omitted.len(),
+                true,
+                b',',
+                true,
+                2,
+                16,
+                opts_omitted,
+                tier,
+            )
+            .unwrap_err();
+        assert!(err2.is_fallback);
     }
 }

@@ -121,6 +121,7 @@ fn flags_of<'a, S: Slot>(set: Set<S>) -> &'a [u8] {
 pub struct Union<S> {
     sets: Block<Set<S>>,
     len: usize,
+    seed: u64,
     stage: Stage,
     /// The elements that the tasks counted.
     count: AtomicUsize,
@@ -166,9 +167,9 @@ impl Parts {
     /// The places of up to [`AHEAD`] elements in `table`, the one of a part. Their buckets
     /// load meanwhile.
     #[inline(always)]
-    fn places<S: Slot>(&self, elements: &[S], table: &Set<S>) -> [u64; AHEAD] {
+    fn places<S: Slot>(&self, elements: &[S], seed: u64, table: &Set<S>) -> [u64; AHEAD] {
         let mut places = [0; AHEAD];
-        S::hash_all(elements, &mut places);
+        S::hash_all_seeded(elements, seed, &mut places);
         for place in &mut places[..elements.len().min(AHEAD)] {
             *place = self.place(*place);
             prefetch_read(table.bucket(*place));
@@ -247,6 +248,7 @@ impl<S: Slot> Union<S> {
         let empty = Self {
             sets: Block::NONE,
             len: 0,
+            seed: heap.hash_seed(),
             stage: Stage::Collecting,
             count: AtomicUsize::new(0),
         };
@@ -420,6 +422,7 @@ impl<S: Slot> Union<S> {
     ) -> KernelResult<usize> {
         let mut table = empty_table::<S>(parts.initial_elements, memory)?;
         let mut tables = self.tables(parts);
+        let seed = self.seed;
         // The first table is the largest, and every element yielded from it is already distinct,
         // so it inserts directly via `find_free` without any equality comparisons.
         if let Some(first) = tables.next() {
@@ -427,12 +430,13 @@ impl<S: Slot> Union<S> {
                 first,
                 parts,
                 part,
+                seed,
                 #[inline(always)]
                 |batch| {
                     if table.is_full(batch.len()) {
-                        grow_scratch_table(&mut table, parts, batch.len(), memory)?;
+                        grow_scratch_table(&mut table, parts, seed, batch.len(), memory)?;
                     }
-                    let places = parts.places(batch, &table);
+                    let places = parts.places(batch, seed, &table);
                     for (slot, &place) in batch.iter().zip(&places) {
                         // SAFETY: `table` has room for `batch.len()` distinct elements.
                         unsafe { *table.find_free(place) = *slot };
@@ -447,12 +451,13 @@ impl<S: Slot> Union<S> {
                 src,
                 parts,
                 part,
+                seed,
                 #[inline(always)]
                 |batch| {
                     if table.is_full(batch.len()) {
-                        grow_scratch_table(&mut table, parts, batch.len(), memory)?;
+                        grow_scratch_table(&mut table, parts, seed, batch.len(), memory)?;
                     }
-                    let places = parts.places(batch, &table);
+                    let places = parts.places(batch, seed, &table);
                     for (slot, &place) in batch.iter().zip(&places) {
                         if S::BUCKET > 1 {
                             // SAFETY: `table.bucket(place)` points to `S::BUCKET` initialized slots.
@@ -484,6 +489,7 @@ fn each_of_part_in_table<S: Slot, const HAS_BYTES: bool>(
     table: &[S],
     parts: Parts,
     part: usize,
+    seed: u64,
     mut f: impl FnMut(&[S]) -> KernelResult<()>,
 ) -> KernelResult<()> {
     let Parts { bytes, slots, range, .. } = parts;
@@ -492,7 +498,8 @@ fn each_of_part_in_table<S: Slot, const HAS_BYTES: bool>(
     let mut edge = [S::FREE; AHEAD];
     let mut edge_len = 0;
     for from in (part * range..table.len()).step_by(slots) {
-        let is_home = |slot: &S| (slot.hash() as usize).wrapping_sub(from) & mask < range;
+        let is_home =
+            |slot: &S| (slot.hash_seeded(seed) as usize).wrapping_sub(from) & mask < range;
         let own = table.get(from..from + range).unwrap_or_default();
         // up to its first free slot, a range may have elements from the one before it,
         // as the next ones may have some of this one
@@ -534,6 +541,7 @@ fn each_of_part_in_table<S: Slot, const HAS_BYTES: bool>(
 fn grow_scratch_table<S: Slot>(
     table: &mut Set<S>,
     parts: Parts,
+    seed: u64,
     added: usize,
     memory: &mut AcVec<u64>,
 ) -> KernelResult<()> {
@@ -555,7 +563,7 @@ fn grow_scratch_table<S: Slot>(
     };
     for slot in table.iter() {
         // SAFETY: all existing slots in `table` are distinct and `new_table` has room.
-        unsafe { *new_table.find_free(parts.place(slot.hash())) = *slot };
+        unsafe { *new_table.find_free(parts.place(slot.hash_seeded(seed))) = *slot };
     }
     *memory = next;
     *table = new_table;
@@ -668,7 +676,8 @@ mod tests {
             for (list, heap) in lists.iter().zip(&mut heaps) {
                 let mut set = Set::<S>::EMPTY;
                 for element in list.iter().map(|&number| element_of(number)) {
-                    set.add::<false>(&element, element.hash(), heap).unwrap();
+                    set.add::<false>(&element, element.hash_seeded(heap.hash_seed()), heap)
+                        .unwrap();
                 }
                 sets.push(set);
             }
@@ -795,7 +804,7 @@ mod tests {
         for number in 0..20_000i64 {
             let element = number << 30;
             let set = &mut sets[number as usize % 2];
-            set.add::<true>(&element, element.hash(), &mut heap)
+            set.add::<true>(&element, element.hash_seeded(heap.hash_seed()), &mut heap)
                 .unwrap();
         }
         assert!(Union::of(sets[0], sets[1], &mut heap).unwrap().is_none());
@@ -829,7 +838,8 @@ mod tests {
                 for k in 0..10_000i64 {
                     let v = ((idx as i64) * 7_000 + k + 1) << 20;
                     expected.insert(v);
-                    set.add::<true>(&v, v.hash(), heap).unwrap();
+                    set.add::<true>(&v, v.hash_seeded(heap.hash_seed()), heap)
+                        .unwrap();
                 }
                 sets.push(set);
             }
@@ -894,7 +904,8 @@ mod tests {
                 let mut set = Set::<i32>::EMPTY;
                 for &n in &d0 {
                     let v = n as i32;
-                    set.add::<true>(&v, v.hash(), &mut heap).unwrap();
+                    set.add::<true>(&v, v.hash_seeded(heap.hash_seed()), &mut heap)
+                        .unwrap();
                 }
                 assert!(set.has_bytes());
                 assert_eq!(set.elements_with(Tier::detect()), count as usize);
@@ -918,7 +929,8 @@ mod tests {
                 for k in 0..count {
                     let v = ((idx as i64) * 5_000 + k + 1) << 20;
                     expected.insert(v);
-                    set.add::<true>(&v, v.hash(), heap).unwrap();
+                    set.add::<true>(&v, v.hash_seeded(heap.hash_seed()), heap)
+                        .unwrap();
                 }
                 sets.push(set);
             }

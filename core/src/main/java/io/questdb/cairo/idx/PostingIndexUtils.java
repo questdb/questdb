@@ -24,9 +24,12 @@
 
 package io.questdb.cairo.idx;
 
+import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.TableUtils;
+import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryMA;
+import io.questdb.cairo.vm.api.MemoryMARW;
 import io.questdb.std.FiberLocal;
 import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
@@ -1389,6 +1392,76 @@ public final class PostingIndexUtils {
      * current {@code sealTxn} as a metadata field so readers can locate the live
      * .pv and .pc&lt;N&gt; files.
      */
+    /**
+     * Stamps every generation-directory entry's {@code txnAtSeal} in the staging partition's
+     * {@code .pk} chain to {@code targetTxnAtSeal} when it exceeds {@code targetTxnAtSeal},
+     * ensuring readers on the destination table observe the attached posting index at its commit txn.
+     */
+    public static void rebaseTxnAtSeal(
+            FilesFacade ff,
+            Path partitionDir,
+            int dirPlen,
+            CharSequence columnName,
+            long columnNameTxn,
+            long targetTxnAtSeal,
+            boolean isSync
+    ) {
+        partitionDir.trimTo(dirPlen);
+        final LPSZ pkPath = keyFileName(partitionDir, columnName, columnNameTxn);
+        if (!ff.exists(pkPath)) {
+            partitionDir.trimTo(dirPlen);
+            return;
+        }
+        final long keyFileSize = ff.length(pkPath);
+        if (keyFileSize < KEY_FILE_RESERVED) {
+            partitionDir.trimTo(dirPlen);
+            return;
+        }
+        final MemoryMARW keyMem = Vm.getCMARWInstance(
+                ff,
+                pkPath,
+                Math.max(ff.getPageSize(), KEY_FILE_RESERVED),
+                keyFileSize,
+                MemoryTag.MMAP_INDEX_WRITER,
+                CairoConfiguration.O_NONE
+        );
+        try {
+            keyMem.jumpTo(keyFileSize);
+            final PostingIndexChainWriter chain = new PostingIndexChainWriter();
+            final long regionLimit = chain.peekRegionLimit(keyMem);
+            if (regionLimit > keyFileSize) {
+                keyMem.jumpTo(regionLimit);
+            }
+            chain.openExisting(keyMem);
+            long entryOffset = chain.getHeadEntryOffset();
+            final long regionBase = chain.getRegionBase();
+            final long maxSteps = Math.max(1L, chain.getEntryCount());
+            final PostingIndexChainEntry.Snapshot snap = new PostingIndexChainEntry.Snapshot();
+            long steps = 0;
+            while (entryOffset != V2_NO_HEAD
+                    && entryOffset >= regionBase
+                    && entryOffset < regionLimit
+                    && steps < maxSteps) {
+                PostingIndexChainEntry.read(keyMem, entryOffset, 0, snap);
+                for (int g = 0; g < snap.genCount; g++) {
+                    final long slotOff = snap.genDirOffset + (long) g * GEN_DIR_ENTRY_SIZE;
+                    if (keyMem.getLong(slotOff + GEN_DIR_OFFSET_TXN_AT_SEAL) > targetTxnAtSeal) {
+                        keyMem.putLong(slotOff + GEN_DIR_OFFSET_TXN_AT_SEAL, targetTxnAtSeal);
+                    }
+                }
+                entryOffset = snap.prevEntryOffset;
+                steps++;
+            }
+            if (isSync) {
+                keyMem.sync(false);
+            }
+        } finally {
+            // Close without truncation so a read/parse error never shrinks the .pk file.
+            keyMem.close(false, Vm.TRUNCATE_TO_PAGE);
+            partitionDir.trimTo(dirPlen);
+        }
+    }
+
     public static LPSZ keyFileName(Path path, CharSequence name, long postingColumnNameTxn) {
         path.concat(name).put(".pk");
         if (postingColumnNameTxn > COLUMN_NAME_TXN_NONE) {

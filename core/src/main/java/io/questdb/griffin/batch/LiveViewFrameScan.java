@@ -201,10 +201,12 @@ public final class LiveViewFrameScan extends LiveViewScan {
 
     @Override
     void rewind() {
+        isFiltered = false;
         CairoException.rethrowCleanupFailure(read.release(null));
         cursor.toTop();
         try {
             read.open(cursor, batchRows, context);
+            isFiltered = read.isOrdinal;
         } catch (SqlException e) {
             throw CairoException.nonCritical().put(e.getFlyweightMessage());
         }
@@ -218,7 +220,7 @@ public final class LiveViewFrameScan extends LiveViewScan {
     private void open(int batchRows, int projectedTimestampIndex, SqlExecutionContext context) throws SqlException {
         this.batchRows = batchRows;
         this.context = context;
-        begin(read.isOrdinal, projectedTimestampIndex);
         read.open(cursor, batchRows, context);
+        begin(read.isOrdinal, projectedTimestampIndex);
     }
 }

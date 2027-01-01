@@ -118,6 +118,10 @@ public final class ParquetDictionaryFilter implements QuietCloseable {
         consumedBits.clear();
     }
 
+    DirectIntList getColumns() {
+        return columns;
+    }
+
     /**
      * Marks which of the first {@code columnCount} scan columns are read by stages after the filter, or leaves all
      * marked consumed when {@code consumedColumns} is null.

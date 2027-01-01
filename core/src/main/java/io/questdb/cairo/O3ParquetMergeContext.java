@@ -43,6 +43,7 @@ public class O3ParquetMergeContext extends ParquetConversionContext {
     private static final long REBASE_AUX_ARENA_PAGE_SIZE = 16 * 1024;
     private ObjList<O3ParquetMergeStrategy.MergeAction> actionsBuf;
     private DirectIntList bloomFilterColumns;
+    private LongList coalesceActionsBuf;
     // The column ids of the non-timestamp dedup keys, see TableUtils.collectDedupKeyIds()
     private DirectIntList dedupKeyIds;
     // Non-owning descriptor for the O3-only writers (writeFreshParquetFromO3 +
@@ -110,6 +111,7 @@ public class O3ParquetMergeContext extends ParquetConversionContext {
         super(MemoryTag.NATIVE_O3);
         actionsBuf = new ObjList<>();
         bloomFilterColumns = new DirectIntList(16, MemoryTag.NATIVE_O3);
+        coalesceActionsBuf = new LongList();
         dedupKeyIds = new DirectIntList(8, MemoryTag.NATIVE_O3);
         freshPartitionDescriptor = new PartitionDescriptor();
         gapO3Ranges = new LongList();
@@ -135,6 +137,7 @@ public class O3ParquetMergeContext extends ParquetConversionContext {
     public void clear() {
         super.clear();
         bloomFilterColumns.clear();
+        coalesceActionsBuf.clear();
         dedupKeyIds.clear();
         freshPartitionDescriptor.clear();
         gapO3Ranges.clear();
@@ -159,6 +162,7 @@ public class O3ParquetMergeContext extends ParquetConversionContext {
     public void close() {
         actionsBuf = null;
         bloomFilterColumns = Misc.free(bloomFilterColumns);
+        coalesceActionsBuf = null;
         dedupKeyIds = Misc.free(dedupKeyIds);
         freshPartitionDescriptor = Misc.free(freshPartitionDescriptor);
         gapO3Ranges = null;
@@ -214,6 +218,11 @@ public class O3ParquetMergeContext extends ParquetConversionContext {
 
     public DirectIntList getBloomFilterColumns() {
         return bloomFilterColumns;
+    }
+
+    public LongList getCoalesceActionsBuf() {
+        coalesceActionsBuf.clear();
+        return coalesceActionsBuf;
     }
 
     public DirectIntList getDedupKeyIds() {

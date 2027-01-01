@@ -296,8 +296,9 @@ fn read_and_append_one_row<T: DataPageSlicer, const D: usize>(
     }
 
     // Empty prefixes need no rectangular element grid.
-    if D == 0 {
-        match shape[..dims]
+    if D != 1 {
+        let dim_count = if D == 2 { 2 } else { dims };
+        match shape[..dim_count]
             .iter()
             .try_fold(1usize, |n, &d| n.checked_mul(d as usize))
         {

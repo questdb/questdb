@@ -363,7 +363,10 @@ impl Batch {
 /// Whether a column's values are stored in its own memory in type `ty`, without cell errors.
 pub(super) fn is_stored(desc: &ColumnDesc, ty: SqlType) -> bool {
     desc.error_count == 0
-        && !matches!(desc.layout, layout::ABSENT | layout::ROW_ID)
+        && !matches!(
+            desc.layout,
+            layout::ABSENT | layout::ROW_ID | layout::UNREAD
+        )
         && desc.ty == ty.code()
         && (desc.layout != layout::DICT || ty != SqlType::SYMBOL)
 }

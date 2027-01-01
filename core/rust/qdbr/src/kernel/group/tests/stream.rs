@@ -3074,3 +3074,200 @@ fn round2_sample_by_long_bucket_bounded_memory_and_strict_adjacency() {
         assert_eq!(tas.rss_mem_used(), 0);
     }
 }
+
+/// Blocker 5 regression: when an empty middle morsel on a fresh or renewed `StreamDriver` bridges
+/// morsel 0 (inline singleton `left_owned == None`) and morsel 2 (multi-element `Set` containing
+/// that overlapping value), `StreamGrouping::meet` and `StreamDriver` entry points must sync the
+/// driver's `Exchange` hash seed to `grouping.hash_seed` so deduplication never corrupts
+/// `COUNT(DISTINCT)` (both keyless and keyed buckets).
+#[test]
+fn stream_count_distinct_empty_middle_morsel_preserves_hash_seed() {
+    use crate::kernel::agg::create::Function;
+    use crate::kernel::group::AggregateCall;
+
+    let tas = TestAllocatorState::new();
+    let allocator = &tas.allocator();
+
+    for keyed in [false, true] {
+        let calls = [
+            AggregateCall {
+                function: Function::CountDistinct,
+                args: if keyed {
+                    &[(2, SqlType::LONG)]
+                } else {
+                    &[(1, SqlType::LONG)]
+                },
+                params: &[],
+                result: SqlType::LONG,
+                condition: None,
+                position: 0,
+            },
+            AggregateCall {
+                function: Function::Mode,
+                args: if keyed {
+                    &[(2, SqlType::LONG)]
+                } else {
+                    &[(1, SqlType::LONG)]
+                },
+                params: &[f64::to_bits(0.6) as i64],
+                result: SqlType::LONG,
+                condition: None,
+                position: 0,
+            },
+        ];
+        let spec = shared(
+            if keyed {
+                StreamSpec::new(
+                    &[(0, SqlType::TIMESTAMP_MICRO)],
+                    &[(1, SqlType::LONG)],
+                    &calls,
+                    false,
+                    allocator,
+                )
+                .unwrap()
+            } else {
+                StreamSpec::new(
+                    &[(0, SqlType::TIMESTAMP_MICRO)],
+                    &[],
+                    &calls,
+                    false,
+                    allocator,
+                )
+                .unwrap()
+            },
+            allocator,
+        )
+        .unwrap();
+
+        let mut grouping = StreamGrouping::new(Arc::clone(&spec), allocator);
+        let mut d0 = StreamDriver::new(Arc::clone(&spec), allocator).unwrap();
+        // `d1` is fresh (seed == process_seed()) on execution 0, and renewed (seed == prev
+        // execution's seed) on execution 1 — in both cases `d1.exchange.hash_seed != grouping.hash_seed`.
+        let mut d1 = StreamDriver::new(Arc::clone(&spec), allocator).unwrap();
+        let mut d2 = StreamDriver::new(Arc::clone(&spec), allocator).unwrap();
+        let mut out = RowBatch::new(allocator);
+
+        // Execute twice: first on fresh drivers, second after `grouping.renew` + `d*.renew`.
+        for run_idx in 0..2 {
+            if run_idx > 0 {
+                let mut excess = Excess::new(0);
+                grouping.renew(&mut excess);
+                d0.renew(&mut excess);
+                d1.renew(&mut excess);
+                d2.renew(&mut excess);
+            }
+
+            // Morsel 0: single row with value `42` -> inline singleton state (`left_owned == None`).
+            let ts0 = [0i64];
+            let k0 = [7i64];
+            let v0 = [42i64];
+            let cols0_keyless = [
+                fixed(SqlType::TIMESTAMP_MICRO, &ts0),
+                fixed(SqlType::LONG, &v0),
+            ];
+            let cols0_keyed = [
+                fixed(SqlType::TIMESTAMP_MICRO, &ts0),
+                fixed(SqlType::LONG, &k0),
+                fixed(SqlType::LONG, &v0),
+            ];
+            d0.begin(0).unwrap();
+            let input0 = GroupInput {
+                columns: if keyed { &cols0_keyed } else { &cols0_keyless },
+                rows: 1,
+                tokens: Tokens::From(0),
+                lasting: &[],
+            };
+            unsafe { d0.push(&grouping, &input0, &mut out) }.unwrap();
+            d0.end(Some(1)).unwrap();
+            while unsafe { d0.next(&grouping, &mut out) }.unwrap() != Progress::NeedsInput {}
+
+            // Morsel 2 (pushed BEFORE morsel 1): 256 rows in the same bucket with 128 distinct
+            // values `0..128` (overlapping `42` twice so `42` is also the unique mode!).
+            let ts2 = vec![0i64; 257];
+            let k2 = vec![7i64; 257];
+            let mut v2: Vec<i64> = (0..256i64).map(|i| i % 128).collect();
+            v2.push(42);
+            let cols2_keyless = [
+                fixed(SqlType::TIMESTAMP_MICRO, &ts2),
+                fixed(SqlType::LONG, &v2),
+            ];
+            let cols2_keyed = [
+                fixed(SqlType::TIMESTAMP_MICRO, &ts2),
+                fixed(SqlType::LONG, &k2),
+                fixed(SqlType::LONG, &v2),
+            ];
+            d2.begin(2).unwrap();
+            let input2 = GroupInput {
+                columns: if keyed { &cols2_keyed } else { &cols2_keyless },
+                rows: ts2.len(),
+                tokens: Tokens::From(10),
+                lasting: &[],
+            };
+            unsafe { d2.push(&grouping, &input2, &mut out) }.unwrap();
+            d2.end(Some(3)).unwrap();
+            while unsafe { d2.next(&grouping, &mut out) }.unwrap() != Progress::NeedsInput {}
+
+            // Morsel 1 on `d1`: 0 rows pushed, then `end(Some(2))` + `next` triggers
+            // `StreamGrouping::meet` to merge morsel 0 (`left_owned == None`) + morsel 2 (`Set`).
+            d1.begin(1).unwrap();
+            let empty_cols0_keyless = [
+                fixed(SqlType::TIMESTAMP_MICRO, &ts0[..0]),
+                fixed(SqlType::LONG, &v0[..0]),
+            ];
+            let empty_cols0_keyed = [
+                fixed(SqlType::TIMESTAMP_MICRO, &ts0[..0]),
+                fixed(SqlType::LONG, &k0[..0]),
+                fixed(SqlType::LONG, &v0[..0]),
+            ];
+            let empty_input = GroupInput {
+                columns: if keyed {
+                    &empty_cols0_keyed
+                } else {
+                    &empty_cols0_keyless
+                },
+                rows: 0,
+                tokens: Tokens::From(5),
+                lasting: &[],
+            };
+            unsafe { d1.push(&grouping, &empty_input, &mut out) }.unwrap();
+            d1.end(Some(2)).unwrap();
+            while unsafe { d1.next(&grouping, &mut out) }.unwrap() != Progress::NeedsInput {}
+
+            let mut emitted = Vec::new();
+            d1.seal(&grouping, 3).unwrap();
+            loop {
+                let p = unsafe { d1.next(&grouping, &mut out) }.unwrap();
+                if out.rows() > 0 {
+                    emitted.extend(read(out.columns(), out.rows()));
+                }
+                if p == Progress::NeedsInput {
+                    break;
+                }
+            }
+            assert_eq!(emitted.len(), 1, "keyed={keyed} run={run_idx}");
+            let dist_col = if keyed { 2 } else { 1 };
+            let mode_col = dist_col + 1;
+            let distinct_val = i64::from_le_bytes(
+                emitted[0][dist_col].as_ref().unwrap()[..8]
+                    .try_into()
+                    .unwrap(),
+            );
+            let mode_val = i64::from_le_bytes(
+                emitted[0][mode_col].as_ref().unwrap()[..8]
+                    .try_into()
+                    .unwrap(),
+            );
+            assert_eq!(
+                distinct_val, 128,
+                "COUNT(DISTINCT) mismatch across empty bridging morsel (keyed={keyed} run={run_idx})"
+            );
+            assert_eq!(
+                mode_val, 42,
+                "MODE mismatch across empty bridging morsel (keyed={keyed} run={run_idx})"
+            );
+        }
+
+        drop((out, d0, d1, d2, grouping, spec));
+        assert_eq!(tas.rss_mem_used(), 0);
+    }
+}

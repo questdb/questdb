@@ -87,6 +87,7 @@ public class CopyExportFactory extends AbstractRecordCursorFactory {
     private int dataPageSize;
     private @Nullable String explicitSelectText = null;
     private String fileName;
+    private boolean hasExplicitParquetOptions;
     private MessageBus messageBus;
     private int parquetVersion;
     private int partitionBy;
@@ -321,6 +322,7 @@ public class CopyExportFactory extends AbstractRecordCursorFactory {
                 task.setRowGroupMaxBytes(
                         executionContext.getCairoEngine().getConfiguration().getPartitionEncoderParquetRowGroupMaxBytes()
                 );
+                task.setHasExplicitParquetOptions(hasExplicitParquetOptions);
                 task.setSelectFactory(selectFactory);
                 selectFactory = null;
                 createOp = null; // ownership transferred to queue task
@@ -405,6 +407,7 @@ public class CopyExportFactory extends AbstractRecordCursorFactory {
         }
         this.bloomFilterColumnsPosition = model.getBloomFilterColumnsPosition();
         this.bloomFilterFpp = model.getBloomFilterFpp();
+        this.hasExplicitParquetOptions = model.hasExplicitParquetOptions();
         this.sqlText = sqlText;
     }
 

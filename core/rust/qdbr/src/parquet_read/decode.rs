@@ -17,7 +17,7 @@ use crate::parquet_read::decoders::int128::Int128ToUuidConverter;
 use crate::parquet_read::decoders::int96::{Int96Timestamp, Int96ToTimestampConverter};
 use crate::parquet_read::decoders::{
     int32::DayToMillisConverter, int32::Int32ToDoubleConverter, BasePrimitiveDictDecoder,
-    BaseVarDictDecoder, ByteStreamSplitDecoder, ConvertablePrimitiveDictDecoder,
+    BaseVarDictDecoder, ByteStreamSplitDecoder, CachedVarDict, ConvertablePrimitiveDictDecoder,
     DeltaBinaryPackedDecoder, DeltaLAAuxOnlyDecoder, DeltaLAVarcharSliceDecoder, DeltaPacks,
     FixedDictDecoder, FloatToIntRangeCheckConverter, MiniblockIterator, PlainBooleanDecoder,
     PlainPrimitiveDecoder, PrimitiveConverter, RleBooleanDecoder, RleDictCodesDecoder,
@@ -627,12 +627,56 @@ impl<T: Pushable, const FILL_NULLS: bool> Pushable for TopRowRecorder<'_, '_, T,
 }
 
 /// Decode a filtered data page.
+/// Pre-parsed row-group dictionary lookup table reused across data pages of a row group.
+#[derive(Clone, Copy)]
+pub(crate) enum CachedDict<'a> {
+    /// Pre-built 16-byte `VarcharSlice` aux entries (`[header_with_len_and_flags, ptr]`).
+    VarcharSliceAux(&'a [[u64; 2]]),
+    /// Pre-parsed `(offset, len)` byte spans into `dict_page.buffer` for `VARCHAR`/`STRING`/`BINARY`.
+    VarDict {
+        spans: &'a [(u32, u32)],
+        avg_key_len: f32,
+    },
+}
+
 /// - `FILL_NULLS = false`: skip rows not in filter
 /// - `FILL_NULLS = true`: fill nulls for rows not in filter
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn decode_page_filtered<const FILL_NULLS: bool>(
     page: &DataPage,
     dict: Option<&DictPage>,
+    bufs: &mut ColumnChunkBuffers,
+    col_info: QdbMetaCol,
+    page_row_start: usize,
+    page_row_count: usize,
+    row_group_lo: usize,
+    row_lo: usize,
+    row_hi: usize,
+    rows_filter: &[i64],
+    top_rows: TopRowsSink<'_>,
+) -> ParquetResult<()> {
+    decode_page_filtered_with_cache::<FILL_NULLS>(
+        page,
+        dict,
+        None,
+        bufs,
+        col_info,
+        page_row_start,
+        page_row_count,
+        row_group_lo,
+        row_lo,
+        row_hi,
+        rows_filter,
+        top_rows,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn decode_page_filtered_with_cache<const FILL_NULLS: bool>(
+    page: &DataPage,
+    dict: Option<&DictPage>,
+    cached_dict: Option<CachedDict<'_>>,
     bufs: &mut ColumnChunkBuffers,
     col_info: QdbMetaCol,
     page_row_start: usize,
@@ -657,7 +701,15 @@ pub(super) fn decode_page_filtered<const FILL_NULLS: bool>(
             rows_filter,
         },
     );
-    decode_page_dispatch::<true, FILL_NULLS>(page, dict, bufs, col_info, mode, top_rows)
+    decode_page_dispatch::<true, FILL_NULLS>(
+        page,
+        dict,
+        cached_dict,
+        bufs,
+        col_info,
+        mode,
+        top_rows,
+    )
 }
 
 /// Decodes rows `[row_lo, row_hi)` of a data page. `top_rows`, when set, takes the column-top
@@ -672,18 +724,34 @@ pub fn decode_page(
     row_hi: usize,
     top_rows: TopRowsSink<'_>,
 ) -> ParquetResult<()> {
+    decode_page_with_cache(page, dict, None, bufs, col_info, row_lo, row_hi, top_rows)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn decode_page_with_cache(
+    page: &DataPage,
+    dict: Option<&DictPage>,
+    cached_dict: Option<CachedDict<'_>>,
+    bufs: &mut ColumnChunkBuffers,
+    col_info: QdbMetaCol,
+    row_lo: usize,
+    row_hi: usize,
+    top_rows: TopRowsSink<'_>,
+) -> ParquetResult<()> {
     let mode = DecodeModeContext::unfiltered(row_lo, row_hi);
-    decode_page_dispatch::<false, false>(page, dict, bufs, col_info, mode, top_rows)
+    decode_page_dispatch::<false, false>(page, dict, cached_dict, bufs, col_info, mode, top_rows)
 }
 
 /// Decodes `[row_lo, row_hi)` of a `VARCHAR_SLICE` page in aux-only mode: emits
 /// `[header_with_len_and_flags, 0]` into `bufs.aux_vec` without copying or referencing UTF-8
 /// string bytes. `full_uncompressed_size` is the full uncompressed byte length of the page
 /// (which exceeds `page.buffer.len()` when `DELTA_LENGTH_BYTE_ARRAY` used partial decompression).
+#[allow(clippy::too_many_arguments)]
 pub(super) fn decode_aux_only_page(
     page: &DataPage,
     full_uncompressed_size: usize,
     dict: Option<&DictPage>,
+    cached_dict_aux: Option<&[[u64; 2]]>,
     bufs: &mut ColumnChunkBuffers,
     col_info: QdbMetaCol,
     row_lo: usize,
@@ -694,6 +762,7 @@ pub(super) fn decode_aux_only_page(
         page,
         full_uncompressed_size,
         dict,
+        cached_dict_aux,
         bufs,
         col_info,
         mode,
@@ -706,6 +775,7 @@ pub(super) fn decode_aux_only_page_filtered<const FILL_NULLS: bool>(
     page: &DataPage,
     full_uncompressed_size: usize,
     dict: Option<&DictPage>,
+    cached_dict_aux: Option<&[[u64; 2]]>,
     bufs: &mut ColumnChunkBuffers,
     col_info: QdbMetaCol,
     page_row_start: usize,
@@ -729,6 +799,7 @@ pub(super) fn decode_aux_only_page_filtered<const FILL_NULLS: bool>(
         page,
         full_uncompressed_size,
         dict,
+        cached_dict_aux,
         bufs,
         col_info,
         mode,
@@ -739,6 +810,7 @@ fn decode_aux_only_page_mode<const FILTERED: bool, const FILL_NULLS: bool>(
     page: &DataPage,
     full_uncompressed_size: usize,
     dict: Option<&DictPage>,
+    cached_dict_aux: Option<&[[u64; 2]]>,
     bufs: &mut ColumnChunkBuffers,
     col_info: QdbMetaCol,
     mode: DecodeModeContext<'_>,
@@ -772,16 +844,18 @@ fn decode_aux_only_page_mode<const FILTERED: bool, const FILL_NULLS: bool>(
             Ok(())
         }
         (Encoding::RleDictionary | Encoding::PlainDictionary, Some(dict_page)) => {
-            decode_page0_mode::<_, FILTERED, FILL_NULLS>(
-                page,
-                mode,
-                &mut RleDictVarcharSliceDecoder::try_new_aux_only(
+            let mut decoder = match cached_dict_aux {
+                Some(aux) => {
+                    RleDictVarcharSliceDecoder::try_new_with_cached_aux(values_buffer, aux, bufs)?
+                }
+                None => RleDictVarcharSliceDecoder::try_new_aux_only(
                     values_buffer,
                     dict_page,
                     bufs,
                     is_ascii,
                 )?,
-            )?;
+            };
+            decode_page0_mode::<_, FILTERED, FILL_NULLS>(page, mode, &mut decoder)?;
             Ok(())
         }
         (Encoding::Plain, _) => {
@@ -859,6 +933,7 @@ pub(super) fn decode_dict_codes_page_filtered<const FILL_NULLS: bool>(
 fn decode_page_dispatch<const FILTERED: bool, const FILL_NULLS: bool>(
     page: &DataPage,
     dict: Option<&DictPage>,
+    cached_dict: Option<CachedDict<'_>>,
     bufs: &mut ColumnChunkBuffers,
     col_info: QdbMetaCol,
     mode: DecodeModeContext<'_>,
@@ -898,6 +973,7 @@ fn decode_page_dispatch<const FILTERED: bool, const FILL_NULLS: bool>(
         PhysicalType::ByteArray => decode_byte_array_dispatch::<FILTERED, FILL_NULLS>(
             page,
             dict,
+            cached_dict,
             values_buffer,
             bufs,
             col_info,
@@ -2185,9 +2261,11 @@ fn decode_fixed_len_dispatch<const FILTERED: bool, const FILL_NULLS: bool>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn decode_byte_array_dispatch<const FILTERED: bool, const FILL_NULLS: bool>(
     page: &DataPage,
     dict: Option<&DictPage>,
+    cached_dict: Option<CachedDict<'_>>,
     values_buffer: &[u8],
     bufs: &mut ColumnChunkBuffers,
     col_info: QdbMetaCol,
@@ -2262,18 +2340,34 @@ fn decode_byte_array_dispatch<const FILTERED: bool, const FILL_NULLS: bool>(
                     Some(dict_page),
                     ColumnTypeTag::Varchar,
                 ) => {
-                    let dict_decoder = BaseVarDictDecoder::try_new(dict_page)?;
-                    let mut slicer = RleDictionarySlicer::try_new(
-                        values_buffer,
-                        dict_decoder,
-                        row_hi,
-                        row_count,
-                    )?;
-                    decode_page0_mode::<_, FILTERED, FILL_NULLS>(
-                        page,
-                        mode,
-                        &mut VarColumnSink::new(&mut slicer, bufs, Varchar),
-                    )?;
+                    if let Some(CachedDict::VarDict { spans, avg_key_len }) = cached_dict {
+                        let dict_decoder =
+                            CachedVarDict { buffer: dict_page.buffer, spans, avg_key_len };
+                        let mut slicer = RleDictionarySlicer::try_new(
+                            values_buffer,
+                            dict_decoder,
+                            row_hi,
+                            row_count,
+                        )?;
+                        decode_page0_mode::<_, FILTERED, FILL_NULLS>(
+                            page,
+                            mode,
+                            &mut VarColumnSink::new(&mut slicer, bufs, Varchar),
+                        )?;
+                    } else {
+                        let dict_decoder = BaseVarDictDecoder::try_new(dict_page)?;
+                        let mut slicer = RleDictionarySlicer::try_new(
+                            values_buffer,
+                            dict_decoder,
+                            row_hi,
+                            row_count,
+                        )?;
+                        decode_page0_mode::<_, FILTERED, FILL_NULLS>(
+                            page,
+                            mode,
+                            &mut VarColumnSink::new(&mut slicer, bufs, Varchar),
+                        )?;
+                    }
                     Ok(true)
                 }
                 (
@@ -2287,18 +2381,34 @@ fn decode_byte_array_dispatch<const FILTERED: bool, const FILL_NULLS: bool>(
                             "dictionary page required for dictionary encoding"
                         )
                     })?;
-                    let dict_decoder = BaseVarDictDecoder::try_new(dict_page)?;
-                    let mut slicer = RleDictionarySlicer::try_new(
-                        values_buffer,
-                        dict_decoder,
-                        row_hi,
-                        row_count,
-                    )?;
-                    decode_page0_mode::<_, FILTERED, FILL_NULLS>(
-                        page,
-                        mode,
-                        &mut VarColumnSink::new(&mut slicer, bufs, Utf16),
-                    )?;
+                    if let Some(CachedDict::VarDict { spans, avg_key_len }) = cached_dict {
+                        let dict_decoder =
+                            CachedVarDict { buffer: dict_page.buffer, spans, avg_key_len };
+                        let mut slicer = RleDictionarySlicer::try_new(
+                            values_buffer,
+                            dict_decoder,
+                            row_hi,
+                            row_count,
+                        )?;
+                        decode_page0_mode::<_, FILTERED, FILL_NULLS>(
+                            page,
+                            mode,
+                            &mut VarColumnSink::new(&mut slicer, bufs, Utf16),
+                        )?;
+                    } else {
+                        let dict_decoder = BaseVarDictDecoder::try_new(dict_page)?;
+                        let mut slicer = RleDictionarySlicer::try_new(
+                            values_buffer,
+                            dict_decoder,
+                            row_hi,
+                            row_count,
+                        )?;
+                        decode_page0_mode::<_, FILTERED, FILL_NULLS>(
+                            page,
+                            mode,
+                            &mut VarColumnSink::new(&mut slicer, bufs, Utf16),
+                        )?;
+                    }
                     Ok(true)
                 }
                 (Encoding::Plain, _, ColumnTypeTag::String) => {
@@ -2345,16 +2455,22 @@ fn decode_byte_array_dispatch<const FILTERED: bool, const FILL_NULLS: bool>(
                     Some(dict_page),
                     ColumnTypeTag::VarcharSlice,
                 ) => {
-                    decode_page0_mode::<_, FILTERED, FILL_NULLS>(
-                        page,
-                        mode,
-                        &mut RleDictVarcharSliceDecoder::try_new(
+                    let mut decoder = match cached_dict {
+                        Some(CachedDict::VarcharSliceAux(aux)) => {
+                            RleDictVarcharSliceDecoder::try_new_with_cached_aux(
+                                values_buffer,
+                                aux,
+                                bufs,
+                            )?
+                        }
+                        _ => RleDictVarcharSliceDecoder::try_new(
                             values_buffer,
                             dict_page,
                             bufs,
                             is_ascii,
                         )?,
-                    )?;
+                    };
+                    decode_page0_mode::<_, FILTERED, FILL_NULLS>(page, mode, &mut decoder)?;
                     Ok(true)
                 }
                 (Encoding::Plain, _, ColumnTypeTag::VarcharSlice) => {
@@ -2431,18 +2547,34 @@ fn decode_byte_array_dispatch<const FILTERED: bool, const FILL_NULLS: bool>(
                     Some(dict_page),
                     ColumnTypeTag::Binary,
                 ) => {
-                    let dict_decoder = BaseVarDictDecoder::try_new(dict_page)?;
-                    let mut slicer = RleDictionarySlicer::try_new(
-                        values_buffer,
-                        dict_decoder,
-                        row_hi,
-                        row_count,
-                    )?;
-                    decode_page0_mode::<_, FILTERED, FILL_NULLS>(
-                        page,
-                        mode,
-                        &mut VarColumnSink::new(&mut slicer, bufs, Binary),
-                    )?;
+                    if let Some(CachedDict::VarDict { spans, avg_key_len }) = cached_dict {
+                        let dict_decoder =
+                            CachedVarDict { buffer: dict_page.buffer, spans, avg_key_len };
+                        let mut slicer = RleDictionarySlicer::try_new(
+                            values_buffer,
+                            dict_decoder,
+                            row_hi,
+                            row_count,
+                        )?;
+                        decode_page0_mode::<_, FILTERED, FILL_NULLS>(
+                            page,
+                            mode,
+                            &mut VarColumnSink::new(&mut slicer, bufs, Binary),
+                        )?;
+                    } else {
+                        let dict_decoder = BaseVarDictDecoder::try_new(dict_page)?;
+                        let mut slicer = RleDictionarySlicer::try_new(
+                            values_buffer,
+                            dict_decoder,
+                            row_hi,
+                            row_count,
+                        )?;
+                        decode_page0_mode::<_, FILTERED, FILL_NULLS>(
+                            page,
+                            mode,
+                            &mut VarColumnSink::new(&mut slicer, bufs, Binary),
+                        )?;
+                    }
                     Ok(true)
                 }
                 (Encoding::Plain, _, ColumnTypeTag::Array) => {

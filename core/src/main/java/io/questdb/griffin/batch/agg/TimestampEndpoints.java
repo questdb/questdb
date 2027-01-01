@@ -330,6 +330,9 @@ final class TimestampEndpoints implements BatchOperator {
             long batchMin;
             long batchMax;
             long batchNonNull;
+            if (layout == ColumnView.LAYOUT_UNREAD) {
+                throw ColumnView.unreadColumnError();
+            }
             if (layout == ColumnView.LAYOUT_ABSENT) {
                 batchFirstAny = Numbers.LONG_NULL;
                 batchLastAny = Numbers.LONG_NULL;

@@ -166,12 +166,11 @@ fn varchar_aux_start(aux: &[u8], idx: usize) -> (u64, bool) {
     (offset, is_inlined_or_null)
 }
 
-/// Returns `offset + size` for `ARRAY` aux row `idx` (`ArrayAuxEntry` layout:
-/// low 48 bits = offset in `.d`, bits 64..96 = byte size in `.d`).
+/// Returns the `.d` start offset stored in `ARRAY` aux row `idx` (low 48 bits).
 #[inline]
-fn array_aux_end(aux: &[u8], idx: usize) -> u64 {
+fn array_aux_start(aux: &[u8], idx: usize) -> u64 {
     let base = idx * ARRAY_AUX_BYTES;
-    let offset = u64::from_le_bytes([
+    u64::from_le_bytes([
         aux[base],
         aux[base + 1],
         aux[base + 2],
@@ -180,10 +179,52 @@ fn array_aux_end(aux: &[u8], idx: usize) -> u64 {
         aux[base + 5],
         0,
         0,
-    ]);
+    ])
+}
+
+/// Returns `offset + size` for `ARRAY` aux row `idx` (`ArrayAuxEntry` layout:
+/// low 48 bits = offset in `.d`, bits 64..96 = byte size in `.d`).
+#[inline]
+fn array_aux_end(aux: &[u8], idx: usize) -> u64 {
+    let base = idx * ARRAY_AUX_BYTES;
+    let offset = array_aux_start(aux, idx);
     let size =
         u32::from_le_bytes([aux[base + 8], aux[base + 9], aux[base + 10], aux[base + 11]]) as u64;
     offset.saturating_add(size)
+}
+
+/// Computes the exact end byte offset in `.d` of a `STRING` entry starting at `offset`
+/// (`i32` UTF-16 char length prefix; `< 0` means NULL -> 4-byte header only).
+#[inline]
+fn string_record_end(data: &[u8], offset: i64) -> Option<i64> {
+    let off = usize::try_from(offset).ok()?;
+    let hdr_end = off.checked_add(4)?;
+    let hdr: [u8; 4] = data.get(off..hdr_end)?.try_into().ok()?;
+    let char_len = i32::from_le_bytes(hdr);
+    let record_bytes = if char_len < 0 {
+        4usize
+    } else {
+        4usize.checked_add((char_len as usize).checked_mul(2)?)?
+    };
+    let end = off.checked_add(record_bytes)?;
+    (end <= data.len()).then_some(end as i64)
+}
+
+/// Computes the exact end byte offset in `.d` of a `BINARY` entry starting at `offset`
+/// (`i64` byte length prefix; `< 0` means NULL -> 8-byte header only).
+#[inline]
+fn binary_record_end(data: &[u8], offset: i64) -> Option<i64> {
+    let off = usize::try_from(offset).ok()?;
+    let hdr_end = off.checked_add(8)?;
+    let hdr: [u8; 8] = data.get(off..hdr_end)?.try_into().ok()?;
+    let byte_len = i64::from_le_bytes(hdr);
+    let record_bytes = if byte_len < 0 {
+        8usize
+    } else {
+        8usize.checked_add(usize::try_from(byte_len).ok()?)?
+    };
+    let end = off.checked_add(record_bytes)?;
+    (end <= data.len()).then_some(end as i64)
 }
 
 #[inline]
@@ -233,7 +274,7 @@ pub(crate) fn estimate_column_slice_bytes(col: &Column, row_lo: usize, row_hi: u
             let aux_count = col.secondary_data.len() / VARCHAR_AUX_BYTES;
             let data_bytes = if aux_count > 0 && buf_hi <= aux_count {
                 let (mut start_off, start_synthetic) = if buf_lo == 0 {
-                    (0u64, false)
+                    varchar_aux_start(col.secondary_data, 0)
                 } else {
                     varchar_aux_end(col.secondary_data, buf_lo - 1)
                 };
@@ -282,7 +323,7 @@ pub(crate) fn estimate_column_slice_bytes(col: &Column, row_lo: usize, row_hi: u
             let aux_count = col.secondary_data.len() / ARRAY_AUX_BYTES;
             let data_bytes = if aux_count > 0 && buf_hi <= aux_count {
                 let start_off = if buf_lo == 0 {
-                    0u64
+                    array_aux_start(col.secondary_data, 0)
                 } else {
                     array_aux_end(col.secondary_data, buf_lo - 1)
                 };
@@ -307,14 +348,21 @@ pub(crate) fn estimate_column_slice_bytes(col: &Column, row_lo: usize, row_hi: u
                 return aux_bytes;
             }
             let aux_count = col.secondary_data.len() / OFFSET_AUX_BYTES;
-            let data_bytes = if aux_count > 0 && buf_lo < aux_count {
+            let data_bytes = if aux_count > 0 && buf_lo < aux_count && buf_hi <= aux_count {
                 let start_off = read_i64_le(col.secondary_data, buf_lo);
                 let end_off = if buf_hi < aux_count {
-                    read_i64_le(col.secondary_data, buf_hi)
+                    Some(read_i64_le(col.secondary_data, buf_hi))
                 } else {
-                    data_len as i64
+                    let last_off = read_i64_le(col.secondary_data, buf_hi - 1);
+                    if tag == ColumnTypeTag::String {
+                        string_record_end(col.primary_data, last_off)
+                    } else {
+                        binary_record_end(col.primary_data, last_off)
+                    }
                 };
-                if start_off >= 0 && end_off >= start_off && (end_off as usize) <= data_len {
+                if let Some(end_off) = end_off.filter(|&end_off| {
+                    start_off >= 0 && end_off >= start_off && (end_off as usize) <= data_len
+                }) {
                     (end_off - start_off) as u64
                 } else {
                     proportional_bytes(data_len, active_rows, total_active_rows)
@@ -633,19 +681,134 @@ mod tests {
 
     #[test]
     fn test_string_and_binary_exact_offsets() {
-        // 3 rows: len 10, len 50, len 20 (total 80 bytes in .d)
-        let data = vec![0u8; 80];
+        // 3 rows: total byte sizes 10, 50, 20 (total 80 bytes in .d)
         let offsets: [i64; 3] = [0, 10, 60];
         let mut aux = Vec::new();
         for o in offsets {
             aux.extend_from_slice(&o.to_le_bytes());
         }
-        for tag in [ColumnTypeTag::String, ColumnTypeTag::Binary] {
-            let col = attach_buffers(fixed_col(tag, 3, 0), &data, &aux);
+
+        // STRING records: 4-byte i32 char_len + 2*char_len bytes (3 -> 10B, 23 -> 50B, 8 -> 20B).
+        let mut str_data = vec![0u8; 80];
+        str_data[0..4].copy_from_slice(&3i32.to_le_bytes());
+        str_data[10..14].copy_from_slice(&23i32.to_le_bytes());
+        str_data[60..64].copy_from_slice(&8i32.to_le_bytes());
+        let str_col = attach_buffers(fixed_col(ColumnTypeTag::String, 3, 0), &str_data, &aux);
+        assert_eq!(estimate_column_slice_bytes(&str_col, 0, 1), 8 + 10);
+        assert_eq!(estimate_column_slice_bytes(&str_col, 1, 2), 8 + 50);
+        assert_eq!(estimate_column_slice_bytes(&str_col, 2, 3), 8 + 20);
+        assert_eq!(estimate_column_slice_bytes(&str_col, 0, 3), 24 + 80);
+
+        // BINARY records: 8-byte i64 byte_len + byte_len bytes (2 -> 10B, 42 -> 50B, 12 -> 20B).
+        let mut bin_data = vec![0u8; 80];
+        bin_data[0..8].copy_from_slice(&2i64.to_le_bytes());
+        bin_data[10..18].copy_from_slice(&42i64.to_le_bytes());
+        bin_data[60..68].copy_from_slice(&12i64.to_le_bytes());
+        let bin_col = attach_buffers(fixed_col(ColumnTypeTag::Binary, 3, 0), &bin_data, &aux);
+        assert_eq!(estimate_column_slice_bytes(&bin_col, 0, 1), 8 + 10);
+        assert_eq!(estimate_column_slice_bytes(&bin_col, 1, 2), 8 + 50);
+        assert_eq!(estimate_column_slice_bytes(&bin_col, 2, 3), 8 + 20);
+        assert_eq!(estimate_column_slice_bytes(&bin_col, 0, 3), 24 + 80);
+    }
+
+    #[test]
+    fn test_non_zero_cumulative_prefix_and_trailing_data() {
+        // Simulates a sliced frame whose `primary_data` starts at partition .d offset 0
+        // (carrying a 10_000-byte prefix before `buf_lo == 0` and 20_000 trailing bytes
+        // after `buf_hi == aux_count`), while `secondary_data` only holds this frame's 3 rows.
+        const PREFIX: usize = 10_000;
+        const TRAILING: usize = 20_000;
+
+        // 1. VARCHAR: 3 rows of 100B (split), inlined "hi", 250B (split) -> 350B payload.
+        {
+            let mut data = vec![0u8; PREFIX];
+            let mut aux = Vec::new();
+            let push_split = |data: &mut Vec<u8>, aux: &mut Vec<u8>, payload: &[u8]| {
+                let off = data.len() as u64;
+                data.extend_from_slice(payload);
+                let mut e = [0u8; 16];
+                let hdr = (payload.len() as u32) << HEADER_FLAGS_WIDTH;
+                e[0..4].copy_from_slice(&hdr.to_le_bytes());
+                e[4..10].copy_from_slice(&payload[..6]);
+                e[10..16].copy_from_slice(&off.to_le_bytes()[..6]);
+                aux.extend_from_slice(&e);
+            };
+            let push_inlined = |data: &Vec<u8>, aux: &mut Vec<u8>, payload: &[u8]| {
+                let off = data.len() as u64;
+                let mut e = [0u8; 16];
+                e[0] = ((payload.len() as u8) << HEADER_FLAGS_WIDTH) | HEADER_FLAG_INLINED;
+                e[1..1 + payload.len()].copy_from_slice(payload);
+                e[10..16].copy_from_slice(&off.to_le_bytes()[..6]);
+                aux.extend_from_slice(&e);
+            };
+            push_split(&mut data, &mut aux, &[b'a'; 100]);
+            push_inlined(&data, &mut aux, b"hi");
+            push_split(&mut data, &mut aux, &[b'b'; 250]);
+            data.resize(data.len() + TRAILING, 0);
+
+            let col = attach_buffers(fixed_col(ColumnTypeTag::Varchar, 3, 0), &data, &aux);
+            assert_eq!(estimate_column_slice_bytes(&col, 0, 1), 16 + 100);
+            assert_eq!(estimate_column_slice_bytes(&col, 0, 2), 32 + 100);
+            assert_eq!(estimate_column_slice_bytes(&col, 0, 3), 48 + 350);
+            assert_eq!(estimate_column_slice_bytes(&col, 1, 3), 32 + 250);
+        }
+
+        // 2. ARRAY: 3 rows starting at offset PREFIX (sizes 32, 0, 96 -> 128B payload).
+        {
+            let data = vec![0u8; PREFIX + 128 + TRAILING];
+            let mut aux = Vec::new();
+            for (off, sz) in [
+                (PREFIX as u64, 32u32),
+                ((PREFIX + 32) as u64, 0u32),
+                ((PREFIX + 32) as u64, 96u32),
+            ] {
+                let mut e = [0u8; 16];
+                e[0..6].copy_from_slice(&off.to_le_bytes()[..6]);
+                e[8..12].copy_from_slice(&sz.to_le_bytes());
+                aux.extend_from_slice(&e);
+            }
+            let mut col = fixed_col(ColumnTypeTag::Array, 3, 0);
+            col.data_type = encode_array_type(ColumnTypeTag::Double, 1).unwrap();
+            let col = attach_buffers(col, &data, &aux);
+            assert_eq!(estimate_column_slice_bytes(&col, 0, 1), 16 + 32);
+            assert_eq!(estimate_column_slice_bytes(&col, 0, 3), 48 + 128);
+            assert_eq!(estimate_column_slice_bytes(&col, 1, 3), 32 + 96);
+        }
+
+        // 3. STRING: 3 rows starting at offset PREFIX (10B, 4B NULL, 24B -> 38B payload).
+        {
+            let mut data = vec![0u8; PREFIX + 38 + TRAILING];
+            data[PREFIX..PREFIX + 4].copy_from_slice(&3i32.to_le_bytes()); // 4 + 6 = 10B
+            data[PREFIX + 10..PREFIX + 14].copy_from_slice(&(-1i32).to_le_bytes()); // NULL = 4B
+            data[PREFIX + 14..PREFIX + 18].copy_from_slice(&10i32.to_le_bytes()); // 4 + 20 = 24B
+            let offsets: [i64; 3] = [PREFIX as i64, (PREFIX + 10) as i64, (PREFIX + 14) as i64];
+            let mut aux = Vec::new();
+            for o in offsets {
+                aux.extend_from_slice(&o.to_le_bytes());
+            }
+            let col = attach_buffers(fixed_col(ColumnTypeTag::String, 3, 0), &data, &aux);
             assert_eq!(estimate_column_slice_bytes(&col, 0, 1), 8 + 10);
-            assert_eq!(estimate_column_slice_bytes(&col, 1, 2), 8 + 50);
-            assert_eq!(estimate_column_slice_bytes(&col, 2, 3), 8 + 20);
-            assert_eq!(estimate_column_slice_bytes(&col, 0, 3), 24 + 80);
+            assert_eq!(estimate_column_slice_bytes(&col, 1, 2), 8 + 4);
+            assert_eq!(estimate_column_slice_bytes(&col, 2, 3), 8 + 24);
+            assert_eq!(estimate_column_slice_bytes(&col, 0, 3), 24 + 38);
+        }
+
+        // 4. BINARY: 3 rows starting at offset PREFIX (20B, 8B NULL, 40B -> 68B payload).
+        {
+            let mut data = vec![0u8; PREFIX + 68 + TRAILING];
+            data[PREFIX..PREFIX + 8].copy_from_slice(&12i64.to_le_bytes()); // 8 + 12 = 20B
+            data[PREFIX + 20..PREFIX + 28].copy_from_slice(&(-1i64).to_le_bytes()); // NULL = 8B
+            data[PREFIX + 28..PREFIX + 36].copy_from_slice(&32i64.to_le_bytes()); // 8 + 32 = 40B
+            let offsets: [i64; 3] = [PREFIX as i64, (PREFIX + 20) as i64, (PREFIX + 28) as i64];
+            let mut aux = Vec::new();
+            for o in offsets {
+                aux.extend_from_slice(&o.to_le_bytes());
+            }
+            let col = attach_buffers(fixed_col(ColumnTypeTag::Binary, 3, 0), &data, &aux);
+            assert_eq!(estimate_column_slice_bytes(&col, 0, 1), 8 + 20);
+            assert_eq!(estimate_column_slice_bytes(&col, 1, 2), 8 + 8);
+            assert_eq!(estimate_column_slice_bytes(&col, 2, 3), 8 + 40);
+            assert_eq!(estimate_column_slice_bytes(&col, 0, 3), 24 + 68);
         }
     }
 
@@ -767,5 +930,80 @@ mod tests {
             compute_spill_chunk_rows(500_000, 10_000_000_000, 262_144, Some(0)),
             262_144
         );
+    }
+
+    #[test]
+    fn test_parquet2_wide_schema_shares_base_type_arc_and_omits_ordinal_past_i16_max() {
+        use parquet2::error::Error as Pq2Error;
+        use parquet2::metadata::SchemaDescriptor;
+        use parquet2::page::CompressedPage;
+        use parquet2::schema::types::{FieldInfo, ParquetType, PhysicalType};
+        use parquet2::schema::Repetition;
+        use parquet2::write::{write_row_group, DynIter, DynStreamingIterator};
+        use std::sync::Arc;
+
+        // 1. Wide 5,000-column group shares a single `Arc<ParquetType>` across all leaf descriptors.
+        const LEAF_COUNT: usize = 5_000;
+        let leaves: Vec<ParquetType> = (0..LEAF_COUNT)
+            .map(|i| {
+                ParquetType::try_from_primitive(
+                    format!("c{i}"),
+                    PhysicalType::Int64,
+                    Repetition::Optional,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap()
+            })
+            .collect();
+        let wide_group = ParquetType::GroupType {
+            field_info: FieldInfo {
+                name: "wide".to_string(),
+                repetition: Repetition::Optional,
+                id: None,
+            },
+            logical_type: None,
+            converted_type: None,
+            fields: leaves,
+        };
+        let descr = SchemaDescriptor::try_new("root".to_string(), vec![wide_group]).unwrap();
+        assert_eq!(descr.columns().len(), LEAF_COUNT);
+        let first_base = &descr.columns()[0].base_type;
+        for col in descr.columns() {
+            assert!(Arc::ptr_eq(first_base, &col.base_type));
+        }
+
+        // 2. Row group ordinal omits optional Thrift field past `i16::MAX` instead of failing.
+        let mut sink = Vec::new();
+        let (rg_max, _, _, _) = write_row_group(
+            &mut sink,
+            4,
+            &[],
+            DynIter::new(std::iter::empty::<
+                std::result::Result<DynStreamingIterator<'_, CompressedPage, Pq2Error>, Pq2Error>,
+            >()),
+            &None,
+            i16::MAX as usize,
+            0.01,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(rg_max.ordinal, Some(i16::MAX));
+
+        let (rg_over, _, _, _) = write_row_group(
+            &mut sink,
+            4,
+            &[],
+            DynIter::new(std::iter::empty::<
+                std::result::Result<DynStreamingIterator<'_, CompressedPage, Pq2Error>, Pq2Error>,
+            >()),
+            &None,
+            i16::MAX as usize + 1,
+            0.01,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(rg_over.ordinal, None);
     }
 }

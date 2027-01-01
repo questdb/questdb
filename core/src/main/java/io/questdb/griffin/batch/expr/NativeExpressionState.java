@@ -472,7 +472,7 @@ public final class NativeExpressionState implements ExecutionMemory.Kept, QuietC
      * As {@link #release}; with {@code retainScratch} the Rust state keeps the memory of its values for the next
      * execution, unless values of varying sizes take part of it.
      */
-    @Nullable Throwable releaseScratch(@Nullable Throwable failure, boolean retainScratch) {
+    public @Nullable Throwable releaseScratch(@Nullable Throwable failure, boolean retainScratch) {
         isFromTail = false;
         isOpen = false;
         isStateOpen = false;

@@ -193,7 +193,7 @@ pub fn encode_string(
             match string_get_utf16_at_offset(segment.data, offset)? {
                 Some(utf16) => {
                     tmp_utf8.clear();
-                    append_utf8_from_utf16(&mut tmp_utf8, utf16)?;
+                    append_utf8_from_utf16(&mut tmp_utf8, utf16);
                     builder.push_present(&tmp_utf8, &mut bloom)?;
                 }
                 None => builder.push_null()?,
@@ -492,14 +492,16 @@ pub(crate) fn binary_get_slice(values: &[u8], offset: i64) -> ParquetResult<Opti
     Ok(Some(&values[value_offset..value_offset + len as usize]))
 }
 
-pub(crate) fn append_utf8_from_utf16(buffer: &mut Vec<u8>, utf16: &[u16]) -> ParquetResult<usize> {
+pub(crate) fn append_utf8_from_utf16(buffer: &mut Vec<u8>, utf16: &[u16]) -> usize {
     let start = buffer.len();
     for c in char::decode_utf16(utf16.iter().copied()) {
-        let c = c.map_err(|e| fmt_err!(Layout, "invalid UTF-16 data in string column: {e}"))?;
-        let mut tmp = [0; 4];
-        buffer.extend_from_slice(c.encode_utf8(&mut tmp).as_bytes());
+        let c = c.unwrap_or(char::REPLACEMENT_CHARACTER);
+        match c.len_utf8() {
+            1 => buffer.push(c as u8),
+            _ => buffer.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes()),
+        }
     }
-    Ok(buffer.len() - start)
+    buffer.len() - start
 }
 
 pub(crate) fn string_get_utf16_at_offset(

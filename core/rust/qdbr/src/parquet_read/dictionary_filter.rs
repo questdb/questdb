@@ -149,6 +149,8 @@ pub struct ChunkPages<'a> {
     /// Whether column-chunk metadata indicates a dictionary page may exist (`false` skips all
     /// dictionary header/page reads immediately for PLAIN/DELTA-only chunks).
     has_dictionary: bool,
+    /// Monotonic non-zero identity of the open Parquet file or `_pm` metadata reader.
+    source_id: u64,
 }
 
 impl ChunkPages<'_> {
@@ -188,6 +190,7 @@ impl<'a> FilterChunk<'a> {
                 page_index: None,
                 has_no_nulls: false,
                 has_dictionary: true,
+                source_id: 0,
             })
         } else {
             FilterChunk::Unusable
@@ -224,6 +227,7 @@ impl<'a> FilterChunk<'a> {
                 page_index: None,
                 has_no_nulls: false,
                 has_dictionary: true,
+                source_id: 0,
             })
         } else {
             FilterChunk::Unusable
@@ -234,6 +238,14 @@ impl<'a> FilterChunk<'a> {
     pub fn with_consumed(mut self, is_consumed: bool) -> Self {
         if let FilterChunk::Pages(ref mut pages) = self {
             pages.is_consumed = is_consumed;
+        }
+        self
+    }
+
+    /// Attaches a unique non-zero file/reader identity for dictionary-filter caching.
+    pub fn with_source_id(mut self, source_id: u64) -> Self {
+        if let FilterChunk::Pages(ref mut pages) = self {
+            pages.source_id = source_id;
         }
         self
     }
@@ -555,7 +567,7 @@ pub struct DictionaryFilter {
     /// That of the state whose conjuncts `tests` holds.
     execution: Option<Execution>,
     /// Signature of `(column, ty, rf_ptr)` when `tests` holds runtime filters instead of exprs.
-    rf_signature: AcVec<(u32, i32, usize)>,
+    rf_signature: AcVec<(u32, i32, usize, u64)>,
     /// Whether the tests ran out of memory: the filter evaluates by row from then on.
     is_off: bool,
     pause: Option<Pause>,
@@ -942,21 +954,32 @@ impl DictionaryFilter {
         columns: u32,
         mut chunk: impl FnMut(u32) -> ParquetResult<FilterChunk<'c>>,
     ) -> ParquetResult<()> {
+        let rf_gen_of = |rf: *const Shared<RuntimeFilter>| -> u64 {
+            // SAFETY: caller guarantees every non-null `RuntimeFilter` pointer in `rf_filters`
+            // stays live for the duration of `apply_runtime_filters`.
+            unsafe { rf.as_ref() }.map_or(0, |r| r.value.generation())
+        };
         let is_same_sig = self.execution.is_none()
             && self.rf_signature.len() == rf_filters.len()
             && self
                 .rf_signature
                 .iter()
                 .zip(rf_filters.iter())
-                .all(|(&(c, t, p), d)| c == d.column && t == d.ty && p == d.rf as usize);
+                .all(|(&(c, t, p, g), d)| {
+                    c == d.column && t == d.ty && p == d.rf as usize && g == rf_gen_of(d.rf)
+                });
         if !is_same_sig {
             self.execution = None;
             self.pause = None;
             self.rf_signature.clear();
             self.tests.clear();
             for (idx, desc) in rf_filters.iter().enumerate() {
-                self.rf_signature
-                    .push((desc.column, desc.ty, desc.rf as usize))?;
+                self.rf_signature.push((
+                    desc.column,
+                    desc.ty,
+                    desc.rf as usize,
+                    rf_gen_of(desc.rf),
+                ))?;
                 if desc.column >= columns || desc.rf.is_null() {
                     continue;
                 }
@@ -1317,8 +1340,13 @@ impl Test {
         }
         let chunk = &pages.chunk;
         let column_type = pages.col_info.column_type;
-        let identity =
-            ChunkIdentity::of(chunk, row_group, column_type, chunks.progress.generation());
+        let identity = ChunkIdentity::for_dictionary_filter(
+            chunk,
+            row_group,
+            column_type,
+            chunks.progress.reset_generation(),
+            pages.source_id,
+        );
         if self.chunk != Some(identity) {
             self.forget();
             self.chunk = Some(identity);
@@ -1356,6 +1384,7 @@ impl Test {
                 is_only_test,
             );
         }
+        let was_judged = self.is_judged;
         if !self.is_judged {
             if state.has_offset_index {
                 entries.page_buf.clear();
@@ -1438,14 +1467,25 @@ impl Test {
         };
         if state.has_offset_index {
             entries.page_buf.clear();
-            let intact = state.validate_ready_wanted_headers(
-                chunk,
-                column_type,
-                &wanted,
-                &mut entries.page_buf,
-                &mut entries.zstd_dctx,
-                decompressed_pages,
-            )?;
+            let intact = if was_judged {
+                state.ensure_wanted_page_headers(
+                    chunk,
+                    column_type,
+                    &wanted,
+                    &mut entries.page_buf,
+                    &mut entries.zstd_dctx,
+                    decompressed_pages,
+                )?
+            } else {
+                state.validate_ready_wanted_headers(
+                    chunk,
+                    column_type,
+                    &wanted,
+                    &mut entries.page_buf,
+                    &mut entries.zstd_dctx,
+                    decompressed_pages,
+                )?
+            };
             if !intact {
                 pages.mark_offset_index_absent(row_group);
             }
@@ -1454,7 +1494,7 @@ impl Test {
             // the headers tell which pages have the dictionary
             state.list_missing_headers_for(chunk, &wanted, gap_bytes, missing);
         } else {
-            state.list_missing(chunk, &wanted, gap_bytes, missing);
+            state.list_missing_without_dict(chunk, &wanted, gap_bytes, missing);
         }
         if !missing.is_empty() {
             return Ok(Told::Missing);
@@ -1481,7 +1521,7 @@ impl Test {
                 if every.is_some() {
                     state.list_missing_pages(chunk, wanted.end(), 0, gap_bytes, missing);
                 } else {
-                    state.list_missing(chunk, &wanted, gap_bytes, missing);
+                    state.list_missing_without_dict(chunk, &wanted, gap_bytes, missing);
                 }
                 if !missing.is_empty() {
                     return Ok(Told::Missing);
@@ -3292,6 +3332,7 @@ mod tests {
         parquet: Vec<u8>,
         meta: Vec<u8>,
         meta_size: u64,
+        source_id: u64,
     }
 
     impl File {
@@ -3335,6 +3376,7 @@ mod tests {
                 parquet: Vec::new(),
                 meta: Vec::new(),
                 meta_size: 0,
+                source_id: crate::parquet_read::next_parquet_source_id(),
             };
             file.write(version, compression);
             file
@@ -3518,12 +3560,15 @@ mod tests {
                     let source = match bytes {
                         Source::Footer => {
                             let end = rows.end as u32;
-                            return decoder.filter_chunk(&file.parquet, column, ty, 0, end);
+                            return decoder
+                                .filter_chunk(&file.parquet, column, ty, 0, end)
+                                .map(|chunk| chunk.with_source_id(file.source_id));
                         }
                         Source::Mapped => ColumnChunkSource::File(&file.parquet),
                         Source::Read(read) => ColumnChunkSource::Extents(read.extents()),
                     };
                     filter_chunk(source, &reader, column, ty, 0)
+                        .map(|chunk| chunk.with_source_id(file.source_id))
                 })?;
                 match source {
                     Source::Read(read) => {
@@ -5878,6 +5923,7 @@ mod tests {
         parquet: Vec<u8>,
         meta: Vec<u8>,
         meta_size: u64,
+        source_id: u64,
     }
 
     impl TextPageFixture {
@@ -6049,6 +6095,7 @@ mod tests {
                 parquet,
                 meta,
                 meta_size,
+                source_id: crate::parquet_read::next_parquet_source_id(),
             }
         }
 
@@ -6185,7 +6232,7 @@ mod tests {
                                 0,
                             )?,
                         };
-                        fc = fc.with_consumed(is_consumed);
+                        fc = fc.with_source_id(self.source_id).with_consumed(is_consumed);
                         if let Some((ref pi, ref ois)) = page_index {
                             let oi = ois[column as usize].clone();
                             fc = fc
@@ -8057,6 +8104,438 @@ mod tests {
         ));
 
         drop((present, pred, s, allocator));
+        assert_eq!(tas.rss_mem_used(), 0);
+    }
+
+    #[test]
+    fn morsel_slices_of_same_row_group_reuse_dictionary_verdict() {
+        let tas = TestAllocatorState::new();
+        // 400 rows across 5 data pages (80 rows/page) referencing one compressed dictionary.
+        let rows: Vec<Option<Vec<u8>>> = (0..400usize)
+            .map(|i| {
+                if i % 19 == 0 {
+                    None
+                } else {
+                    Some(format!("entry-bucket-{:02}-payload", i % 12).into_bytes())
+                }
+            })
+            .collect();
+        let fx = TextPageFixture::new(
+            rows,
+            None,
+            ColumnTypeTag::VarcharSlice,
+            TextEncodingMode::MixedDictPlain { dict_bytes: 1024 * 1024 },
+            WriterVersion::PARQUET_2_0,
+            Compression::SNAPPY,
+            80,
+            true,
+            None,
+        );
+        let reader = ParquetMetaReader::from_file_size(&fx.meta, fx.meta_size).unwrap();
+        let col1 = reader.row_group(0).unwrap().column_chunk(1).unwrap();
+        let pq_meta = parquet2::read::read_metadata_with_size(
+            &mut std::io::Cursor::new(&fx.parquet),
+            fx.parquet.len() as u64,
+        )
+        .unwrap();
+        let col1_chunk = pq_meta.row_groups[0].columns()[1].column_chunk();
+        let oi_off = col1_chunk.offset_index_offset.unwrap() as usize;
+        let oi_len = col1_chunk.offset_index_length.unwrap() as usize;
+        let oi = crate::parquet_read::page_index::parse_and_validate_offset_index(
+            &fx.parquet[oi_off..oi_off + oi_len],
+            col1.byte_range_start,
+            col1.total_compressed,
+            400,
+            &tas.allocator(),
+        )
+        .expect("fixture writes OffsetIndex");
+        let dict_range_in_file = {
+            let dr = oi.dict_range.clone().expect("fixture has dictionary page");
+            (col1.byte_range_start + dr.start as u64)..(col1.byte_range_start + dr.end as u64)
+        };
+        let w = writer_like(SqlType::VARCHAR, "LIKE", "%bucket-03%");
+
+        // 1. Mapped mode (with and without OffsetIndex): 4 morsels with forget_morsel() + begin(false).
+        for use_oi in [false, true] {
+            let mut s = state(&w, &tas);
+            let mut filter = DictionaryFilter::new(&tas.allocator());
+            let mut progress = DecodeProgress::default();
+            let mut source = Source::Mapped;
+
+            let morsels = [0..80, 80..160, 160..320, 320..400];
+            let mut prev_decomp = 0u64;
+            for (idx, range) in morsels.iter().enumerate() {
+                if idx > 0 {
+                    progress.forget_morsel();
+                }
+                progress.begin(false);
+                fx.run_filter(
+                    &mut filter,
+                    &mut progress,
+                    &mut s,
+                    range.clone(),
+                    &mut source,
+                    false,
+                    use_oi,
+                    None,
+                )
+                .unwrap();
+                let expected: Vec<usize> = fx
+                    .oracle_rows(&w, range.clone(), &tas)
+                    .into_iter()
+                    .map(|r| r - range.start)
+                    .collect();
+                assert_eq!(
+                    kept(&filter, range.len()),
+                    expected,
+                    "mapped oi={use_oi} morsel {idx}"
+                );
+                let delta = progress.decompressed_pages() - prev_decomp;
+                prev_decomp = progress.decompressed_pages();
+                let expected_data_pages = (range.len() / 80) as u64;
+                if idx == 0 {
+                    // First morsel decompresses 1 dictionary page + its data page.
+                    assert_eq!(
+                        delta,
+                        expected_data_pages + 1,
+                        "mapped oi={use_oi} morsel 0 should decompress dict + data page"
+                    );
+                } else {
+                    // Subsequent morsels must NOT re-decompress the dictionary page.
+                    assert_eq!(
+                        delta, expected_data_pages,
+                        "mapped oi={use_oi} morsel {idx} must not re-decompress dictionary"
+                    );
+                }
+            }
+
+            // Explicit `progress.forget()` invalidates cached verdicts so a subsequent call re-judges.
+            progress.forget();
+            progress.begin(false);
+            let before_reset = progress.decompressed_pages();
+            fx.run_filter(
+                &mut filter,
+                &mut progress,
+                &mut s,
+                0..80,
+                &mut source,
+                false,
+                use_oi,
+                None,
+            )
+            .unwrap();
+            assert_eq!(
+                progress.decompressed_pages() - before_reset,
+                2,
+                "progress.forget() must invalidate dictionary verdict cache (oi={use_oi})"
+            );
+        }
+
+        // 2. Explicit-IO (`Source::Read`) with OffsetIndex and a fresh `ReadFile` per morsel:
+        //    morsels 1..3 must perform zero reads overlapping the dictionary page and zero dict decompressions.
+        {
+            let mut s = state(&w, &tas);
+            let mut filter = DictionaryFilter::new(&tas.allocator());
+            let mut progress = DecodeProgress::default();
+            let morsels = [0..80, 80..160, 160..320, 320..400];
+            let mut prev_decomp = 0u64;
+            for (idx, range) in morsels.iter().enumerate() {
+                if idx > 0 {
+                    progress.forget_morsel();
+                }
+                progress.begin(false);
+                let mut source = Source::Read(Box::new(ReadFile::new(&fx.parquet, 0)));
+                fx.run_filter(
+                    &mut filter,
+                    &mut progress,
+                    &mut s,
+                    range.clone(),
+                    &mut source,
+                    false,
+                    true,
+                    None,
+                )
+                .unwrap();
+                let expected: Vec<usize> = fx
+                    .oracle_rows(&w, range.clone(), &tas)
+                    .into_iter()
+                    .map(|r| r - range.start)
+                    .collect();
+                assert_eq!(kept(&filter, range.len()), expected, "read morsel {idx}");
+                let delta = progress.decompressed_pages() - prev_decomp;
+                prev_decomp = progress.decompressed_pages();
+                let expected_data_pages = (range.len() / 80) as u64;
+                if idx == 0 {
+                    assert_eq!(delta, expected_data_pages + 1);
+                } else {
+                    assert_eq!(
+                        delta, expected_data_pages,
+                        "explicit-IO morsel {idx} must not re-decompress dictionary"
+                    );
+                    if let Source::Read(ref rf) = source {
+                        let read_dict = rf.reads().iter().any(|&(lo, hi)| {
+                            lo < dict_range_in_file.end && hi > dict_range_in_file.start
+                        });
+                        assert!(
+                            !read_dict,
+                            "explicit-IO morsel {idx} must not re-read dictionary range {:?}, reads={:?}",
+                            dict_range_in_file,
+                            rf.reads()
+                        );
+                    }
+                }
+            }
+            // `filter.forget_chunks()` invalidates cached verdicts cleanly.
+            filter.forget_chunks();
+            progress.forget_morsel();
+            progress.begin(false);
+            let before = progress.decompressed_pages();
+            let mut source = Source::Read(Box::new(ReadFile::new(&fx.parquet, 0)));
+            fx.run_filter(
+                &mut filter,
+                &mut progress,
+                &mut s,
+                0..80,
+                &mut source,
+                false,
+                true,
+                None,
+            )
+            .unwrap();
+            assert_eq!(
+                progress.decompressed_pages() - before,
+                2,
+                "filter.forget_chunks() must invalidate dictionary verdict cache"
+            );
+        }
+
+        drop(oi);
+        assert_eq!(tas.rss_mem_used(), 0);
+    }
+
+    #[test]
+    fn explicit_io_distinct_files_and_rebuilt_rf_never_collide_on_cached_verdicts() {
+        use crate::kernel::held::{shared, Held};
+        use crate::kernel::lists::Excess;
+        use crate::kernel::runtime_filter::{RuntimeFilterKeySpec, RuntimeFilterSpec};
+        use crate::parquet_read::parquet_meta_decode::filter_chunk_for_rf;
+
+        let tas = TestAllocatorState::new();
+        let alloc = tas.allocator();
+
+        // 1. Two distinct explicit-IO Parquet files with IDENTICAL `(file_offset, len, num_values,
+        //    row_group=0, col_type)` (same exact fixed-length uncompressed strings -> byte-for-byte
+        //    identical chunk offset & length!) but disjoint dictionaries ("aaaa_XX" vs "zzzz_XX").
+        let make_texts = |prefix: &str| -> Vec<Option<Vec<u8>>> {
+            (0..240)
+                .map(|r| Some(format!("{prefix}_{:02}", r % 8).into_bytes()))
+                .collect()
+        };
+        let fx_a = TextPageFixture::new(
+            make_texts("aaaa"),
+            None,
+            ColumnTypeTag::Varchar,
+            TextEncodingMode::MixedDictPlain { dict_bytes: 1024 * 1024 },
+            WriterVersion::PARQUET_1_0,
+            Compression::UNCOMPRESSED,
+            80,
+            true,
+            Some(true),
+        );
+        let fx_b = TextPageFixture::new(
+            make_texts("zzzz"),
+            None,
+            ColumnTypeTag::Varchar,
+            TextEncodingMode::MixedDictPlain { dict_bytes: 1024 * 1024 },
+            WriterVersion::PARQUET_1_0,
+            Compression::UNCOMPRESSED,
+            80,
+            true,
+            Some(true),
+        );
+        // Confirm both files have the EXACT same chunk byte_range_start and compressed length!
+        let reader_a = ParquetMetaReader::from_file_size(&fx_a.meta, fx_a.meta_size).unwrap();
+        let reader_b = ParquetMetaReader::from_file_size(&fx_b.meta, fx_b.meta_size).unwrap();
+        let chunk_a = reader_a.row_group(0).unwrap().column_chunk(1).unwrap();
+        let chunk_b = reader_b.row_group(0).unwrap().column_chunk(1).unwrap();
+        assert_eq!(chunk_a.byte_range_start, chunk_b.byte_range_start);
+        assert_eq!(chunk_a.total_compressed, chunk_b.total_compressed);
+        assert_ne!(fx_a.source_id, fx_b.source_id);
+
+        let w = writer_like(SqlType::VARCHAR, "LIKE", "aaaa_00");
+        let mut s = state(&w, &tas);
+        let mut filter = DictionaryFilter::new(&alloc);
+        let mut progress = DecodeProgress::default();
+
+        // Filter File A in explicit-IO mode: rows r % 8 == 0 match "aaaa_00".
+        progress.begin(false);
+        let mut src_a = Source::Read(Box::new(ReadFile::new(&fx_a.parquet, 0)));
+        fx_a.run_filter(
+            &mut filter,
+            &mut progress,
+            &mut s,
+            0..80,
+            &mut src_a,
+            false,
+            true,
+            None,
+        )
+        .unwrap();
+        let expected_a: Vec<usize> = (0..80).filter(|r| r % 8 == 0).collect();
+        assert_eq!(kept(&filter, 80), expected_a);
+
+        // Now filter File B using the SAME `filter` + `progress` (only `forget_morsel()`, NO
+        // `forget()`!): must NOT reuse File A's cached verdict — 0 rows match "aaaa_00" in File B!
+        progress.forget_morsel();
+        progress.begin(false);
+        let mut src_b = Source::Read(Box::new(ReadFile::new(&fx_b.parquet, 0)));
+        fx_b.run_filter(
+            &mut filter,
+            &mut progress,
+            &mut s,
+            0..80,
+            &mut src_b,
+            false,
+            true,
+            None,
+        )
+        .unwrap();
+        assert!(
+            kept(&filter, 80).is_empty(),
+            "distinct explicit-IO file collided with stale cached verdict!"
+        );
+
+        // 2. Rebuilding a RuntimeFilter in-place at the EXACT SAME pointer address (`renew_in_place`
+        //    + rebuild with a different key set) must invalidate cached RF dictionary verdicts.
+        let mut qdb_meta = QdbMeta::new(1);
+        qdb_meta.schema.push(QdbMetaCol {
+            column_type: ColumnTypeTag::Long.into_type(),
+            column_top: 0,
+            format: None,
+            ascii: None,
+            id: None,
+        });
+        let field = Type::primitive_type_builder("k", PhysicalType::INT64)
+            .with_id(Some(0))
+            .with_repetition(Repetition::OPTIONAL)
+            .build()
+            .unwrap();
+        let schema = Type::group_type_builder("schema")
+            .with_fields(vec![Arc::new(field)])
+            .build()
+            .unwrap();
+        let props = WriterProperties::builder()
+            .set_writer_version(WriterVersion::PARQUET_1_0)
+            .set_compression(Compression::UNCOMPRESSED)
+            .set_dictionary_enabled(true)
+            .set_key_value_metadata(Some(vec![KeyValue::new(
+                QDB_META_KEY.to_string(),
+                qdb_meta.serialize().unwrap(),
+            )]))
+            .build();
+        let mut cursor = Cursor::new(Vec::new());
+        let mut writer =
+            SerializedFileWriter::new(&mut cursor, Arc::new(schema), Arc::new(props)).unwrap();
+        let mut rg = writer.next_row_group().unwrap();
+        {
+            let mut col = rg.next_column().unwrap().unwrap();
+            let levels = vec![1i16; 160];
+            let vals: Vec<i64> = (0..160).map(|i| (i % 4) as i64 + 10).collect();
+            col.typed::<Int64Type>()
+                .write_batch(&vals, Some(&levels), None)
+                .unwrap();
+            col.close().unwrap();
+        }
+        rg.close().unwrap();
+        writer.close().unwrap();
+        let pq_bytes = cursor.into_inner();
+        let pq_meta =
+            read_metadata_with_size(&mut Cursor::new(&pq_bytes), pq_bytes.len() as u64).unwrap();
+        let (pm_bytes, pm_size) =
+            convert_from_parquet(&pq_meta, Some(&qdb_meta), 0, 0, &NoBloomFilterSource, None)
+                .unwrap();
+        let pm_reader = ParquetMetaReader::from_file_size(&pm_bytes, pm_size).unwrap();
+
+        let rf_spec = RuntimeFilterSpec::new(
+            &[RuntimeFilterKeySpec { ty: SqlType::LONG, is_null_equal: false }],
+            &alloc,
+        )
+        .unwrap();
+        let rf = Held::new_for_test(
+            shared(RuntimeFilter::new(rf_spec, &alloc), &alloc).unwrap(),
+            alloc.clone(),
+        );
+
+        let mut rf_filter = DictionaryFilter::new(&alloc);
+        let mut rf_progress = DecodeProgress::default();
+        let rf_desc = RfDictFilterDesc {
+            column: 0,
+            ty: SqlType::LONG.code(),
+            rf: &rf as *const Shared<RuntimeFilter>,
+        };
+
+        // Pass 1: RF contains {10} -> keeps rows where i % 4 == 0.
+        rf.value.build_from_i64_values(&[10]).unwrap();
+        let gen1 = rf.value.generation();
+        let mut missing = Vec::new();
+        let mut chunks = Chunks {
+            progress: &mut rf_progress,
+            gap_bytes: 0,
+            missing: &mut missing,
+        };
+        rf_filter
+            .apply_runtime_filters(&[rf_desc], 0, 0..160, &mut chunks, 1, |_| {
+                Ok(filter_chunk_for_rf(
+                    ColumnChunkSource::File(&pq_bytes),
+                    &pm_reader,
+                    0,
+                    ColumnTypeTag::Long.into_type(),
+                    0,
+                )?
+                .with_source_id(101))
+            })
+            .unwrap();
+        let exp1: Vec<usize> = (0..160).filter(|i| i % 4 == 0).collect();
+        assert_eq!(kept(&rf_filter, 160), exp1);
+
+        // Pass 2: Renew & rebuild the EXACT SAME `rf` at the EXACT SAME address with {12}!
+        rf.value.renew_in_place(&mut Excess::new(0));
+        rf.value.build_from_i64_values(&[12]).unwrap();
+        assert_ne!(rf.value.generation(), gen1);
+        let mut chunks2 = Chunks {
+            progress: &mut rf_progress,
+            gap_bytes: 0,
+            missing: &mut missing,
+        };
+        rf_filter
+            .apply_runtime_filters(&[rf_desc], 0, 0..160, &mut chunks2, 1, |_| {
+                Ok(filter_chunk_for_rf(
+                    ColumnChunkSource::File(&pq_bytes),
+                    &pm_reader,
+                    0,
+                    ColumnTypeTag::Long.into_type(),
+                    0,
+                )?
+                .with_source_id(101))
+            })
+            .unwrap();
+        let exp2: Vec<usize> = (0..160).filter(|i| i % 4 == 2).collect();
+        assert_eq!(
+            kept(&rf_filter, 160),
+            exp2,
+            "rebuilt RF at same address returned stale cached dictionary verdict!"
+        );
+
+        drop((
+            rf_filter,
+            rf_progress,
+            rf,
+            filter,
+            progress,
+            s,
+            src_a,
+            src_b,
+        ));
         assert_eq!(tas.rss_mem_used(), 0);
     }
 }

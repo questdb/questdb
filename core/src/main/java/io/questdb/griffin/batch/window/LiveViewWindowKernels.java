@@ -62,6 +62,7 @@ import io.questdb.std.DirectLongList;
 import io.questdb.std.IntList;
 import io.questdb.std.LongList;
 import io.questdb.std.MemoryTag;
+import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.QuietCloseable;
@@ -96,6 +97,7 @@ public final class LiveViewWindowKernels implements QuietCloseable {
     private @Nullable ObjList<WindowAccumulatorGroup> groups;
     // the designated timestamp of the batch's first row, a long each, or 0 when no call reads timestamps
     private long timestampsAddress;
+    private @Nullable MemoryTracker timestampTracker;
     // the input column of the designated timestamp, when a call reads timestamps, else -1
     private int timestampIndex = -1;
 
@@ -266,7 +268,12 @@ public final class LiveViewWindowKernels implements QuietCloseable {
             arguments.open(symbols, executionContext);
         }
         if (timestampIndex >= 0) {
-            timestamps.setMemoryTracker(executionContext.getMemoryTracker());
+            final MemoryTracker nextTracker = executionContext.getMemoryTracker();
+            if (timestampTracker != nextTracker) {
+                timestamps.close();
+                timestampTracker = nextTracker;
+            }
+            timestamps.setMemoryTracker(nextTracker);
             timestamps.reopen();
         }
         for (int i = 0, n = kernels.size(); i < n; i++) {
@@ -291,6 +298,9 @@ public final class LiveViewWindowKernels implements QuietCloseable {
         final int stop = arguments != null ? arguments.prepareRows(input, rowCount) : rowCount;
         if (timestampIndex >= 0) {
             final ColumnView column = input.getColumn(timestampIndex);
+            if (column.getLayout() == ColumnView.LAYOUT_UNREAD) {
+                throw ColumnView.unreadColumnError();
+            }
             timestampsAddress = column.contiguousAddress(3);
             if (timestampsAddress == 0) {
                 timestamps.clear();
@@ -353,6 +363,10 @@ public final class LiveViewWindowKernels implements QuietCloseable {
      * {@link WindowKernel#release}; the state of the partitions is the stage's, which keeps it.
      */
     public Throwable release(Throwable failure) {
+        return release(failure, false);
+    }
+
+    public Throwable release(Throwable failure, boolean retainScratch) {
         for (int i = 0, n = kernels.size(); i < n; i++) {
             kernels.getQuick(i).release();
             final WindowRowValue rowValue = rowValues.getQuick(i);
@@ -361,12 +375,17 @@ public final class LiveViewWindowKernels implements QuietCloseable {
             }
         }
         if (arguments != null) {
-            failure = arguments.release(failure);
+            failure = arguments.release(failure, retainScratch);
         }
         batch.input = null;
         batch.heap = null;
         batch.rowValue = null;
-        return Misc.freeBestEffort(inputSlice.release(failure), timestamps);
+        failure = inputSlice.release(retainScratch, failure);
+        if (!retainScratch) {
+            failure = Misc.freeBestEffort(failure, timestamps);
+            timestampTracker = null;
+        }
+        return failure;
     }
 
     /**

@@ -696,10 +696,13 @@ public final class IoPartition implements ChunkSource {
                 CairoException.rethrowCleanupFailure(closeFailure);
                 return;
             }
-            if (snap != null) {
-                snap.close();
+            try {
+                if (snap != null) {
+                    snap.close();
+                }
+            } finally {
+                owner.onTaskComplete();
             }
-            owner.onTaskComplete();
         }
 
         @Override

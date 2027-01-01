@@ -189,7 +189,7 @@ final class ReadCsvRecordCursor implements NoRandomAccessRecordCursor {
         final MemoryTracker execTracker = executionContext.getMemoryTracker();
         openPath.of(path);
 
-        final long openedFd = TableUtils.openRO(ff, path, LOG);
+        final long openedFd = TableUtils.openRONoCache(ff, path, LOG);
         long buf = 0;
         long bufCap = 0;
         long size = 0;

@@ -1193,6 +1193,7 @@ impl ParquetDecoder {
             unused_bytes,
             unverified_column_tops,
             page_index,
+            source_id: crate::parquet_read::next_parquet_source_id(),
         })
     }
 

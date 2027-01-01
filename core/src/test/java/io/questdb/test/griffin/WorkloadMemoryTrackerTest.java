@@ -91,6 +91,10 @@ public class WorkloadMemoryTrackerTest extends AbstractCairoTest {
         // a refresh that breaches the limit fails the view instead of retrying with smaller steps
         node1.setProperty(PropertyKey.CAIRO_MAT_VIEW_MAX_REFRESH_RETRIES, 0);
         node1.setProperty(PropertyKey.CAIRO_MAT_VIEW_PARALLEL_SQL_ENABLED, false);
+        // Size the target table's symbol map for 100,000 distinct values so WAL apply does not
+        // spend tens of seconds probing a 128-slot test-default symbol table; refresh memory
+        // tracking is unaffected.
+        node1.setProperty(PropertyKey.CAIRO_DEFAULT_SYMBOL_CAPACITY, 131_072);
         assertMemoryLeak(() -> {
             final QueryEngine previousEngine = configuration.getSqlQueryEngine();
             execute("CREATE TABLE base (k LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");

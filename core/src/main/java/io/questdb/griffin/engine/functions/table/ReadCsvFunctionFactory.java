@@ -158,9 +158,9 @@ public class ReadCsvFunctionFactory implements FunctionFactory {
         long rawBufSize = 0;
         long statBuf = 0;
         try {
-            fd = readMode.isExplicit()
-                    ? (isDirect ? ff.openRODirect(path.$()) : ff.openRONoCache(path.$()))
-                    : TableUtils.openRO(ff, path.$(), LOG);
+            fd = readMode.isExplicit() && isDirect
+                    ? ff.openRODirect(path.$())
+                    : TableUtils.openRONoCache(ff, path.$(), LOG);
             if (fd < 0) {
                 throw CairoException.critical(ff.errno())
                         .put("could not open csv file [path=").put(path).put(']');
@@ -196,7 +196,7 @@ public class ReadCsvFunctionFactory implements FunctionFactory {
             }
             final long sampleLen = Math.min(bytesRead, wantBytes);
             final ReadCsvRecordCursorFactory.FileIdentity fileIdentity =
-                    ReadCsvRecordCursorFactory.FileIdentity.capture(ff, fd, path.$(), fileSize, statBuf, bufAddr, sampleLen);
+                    ReadCsvRecordCursorFactory.FileIdentity.capture(ff, fd, path.$(), fileSize, statBuf, bufAddr, sampleLen, readMode.isExplicit() && isDirect);
             final boolean isFullFile = sampleLen == fileSize;
 
             final byte finalDelim;

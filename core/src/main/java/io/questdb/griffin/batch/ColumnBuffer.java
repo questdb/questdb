@@ -241,6 +241,9 @@ public final class ColumnBuffer implements QuietCloseable {
         if (hi == lo || layout == ColumnView.LAYOUT_ABSENT) {
             return;
         }
+        if (source.getLayout() == ColumnView.LAYOUT_UNREAD) {
+            throw ColumnView.unreadColumnError();
+        }
         if (tag == ColumnType.RECORD) {
             appendRecordFields(source, lo, hi, ownSymbols);
         } else if (ownSymbols && tag == ColumnType.SYMBOL && source.getLayout() != ColumnView.LAYOUT_ABSENT
@@ -292,12 +295,16 @@ public final class ColumnBuffer implements QuietCloseable {
     }
 
     private void appendFixed(ColumnView source, int lo, int hi) {
+        final int sourceLayout = source.getLayout();
+        if (sourceLayout == ColumnView.LAYOUT_UNREAD) {
+            throw ColumnView.unreadColumnError();
+        }
         final int count = hi - lo;
         final int shift = ColumnType.pow2SizeOf(type);
         final long dst = appendFixedRows(count);
-        if (source.getLayout() == ColumnView.LAYOUT_ABSENT) {
+        if (sourceLayout == ColumnView.LAYOUT_ABSENT) {
             TableUtils.setNull(type, dst, count);
-        } else if (source.getLayout() == ColumnView.LAYOUT_COMPACT) {
+        } else if (sourceLayout == ColumnView.LAYOUT_COMPACT) {
             appendCompactFixed(source, lo, hi, dst, count, shift);
         } else if (source.isConstant()) {
             final long value = source.getDataAddress() + (source.physicalRow(lo) << shift);

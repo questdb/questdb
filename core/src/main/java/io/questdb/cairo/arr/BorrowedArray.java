@@ -24,6 +24,7 @@
 
 package io.questdb.cairo.arr;
 
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.std.DirectIntSlice;
 import io.questdb.std.Mutable;
@@ -54,60 +55,179 @@ public class BorrowedArray extends MutableArray implements Mutable {
     }
 
     public BorrowedArray of(int columnType, long auxAddr, long auxLim, long dataAddr, long dataLim, long rowNum) {
-        assert ColumnType.isArray(columnType) : "type class is not Array";
+        final int dims = ColumnType.decodeKnownArrayDimensionality(columnType);
+        if (dims < 1 || dims > ColumnType.ARRAY_NDIMS_LIMIT) {
+            throw CairoException.nonCritical()
+                    .put("invalid array column type [columnType=").put(columnType).put(']');
+        }
+        if (auxAddr == 0 || rowNum < 0 || rowNum > (Long.MAX_VALUE >>> 4)) {
+            throw CairoException.nonCritical()
+                    .put("array aux pointer or row out of bounds [auxAddr=").put(auxAddr)
+                    .put(", rowNum=").put(rowNum)
+                    .put(']');
+        }
         final long rowOffset = ArrayTypeDriver.getAuxVectorOffsetStatic(rowNum);
-        assert auxAddr + ArrayTypeDriver.ARRAY_AUX_WIDTH_BYTES <= auxLim;
+        final long auxAvailable = auxLim - auxAddr;
+        if (auxLim < auxAddr || auxAvailable < ArrayTypeDriver.ARRAY_AUX_WIDTH_BYTES
+                || rowOffset > auxAvailable - ArrayTypeDriver.ARRAY_AUX_WIDTH_BYTES) {
+            throw CairoException.nonCritical()
+                    .put("array aux entry out of bounds [rowOffset=").put(rowOffset)
+                    .put(", auxSize=").put(auxAvailable)
+                    .put(']');
+        }
         final long crcAndOffset = Unsafe.getLong(auxAddr + rowOffset);
         final long sizeBytes = Unsafe.getInt(auxAddr + rowOffset + Long.BYTES);
+        if (sizeBytes < 0) {
+            throw CairoException.nonCritical()
+                    .put("invalid array byte size [sizeBytes=").put(sizeBytes)
+                    .put(']');
+        }
         if (sizeBytes == 0) {
             ofNull();
             return this;
         }
 
-        setType(columnType);
-        short elemType = ColumnType.decodeArrayElementType(columnType);
+        final short elemType = ColumnType.decodeArrayElementType(columnType);
         final int elemSize = ColumnType.sizeOf(elemType);
-        final int dims = ColumnType.decodeArrayDimensionality(columnType);
+        if (elemType != ColumnType.UNDEFINED && elemType != ColumnType.VARCHAR && elemSize <= 0) {
+            throw CairoException.nonCritical()
+                    .put("unsupported array element type [elemType=").put(elemType)
+                    .put(']');
+        }
 
-        assert dataAddr + sizeBytes <= dataLim : "dataAddr + sizeBytes > dataLim";
         final long offset = crcAndOffset & ArrayTypeDriver.OFFSET_MAX;
+        final long dataAvailable = dataLim - dataAddr;
+        if (dataAddr == 0 || dataLim < dataAddr || offset > dataAvailable || sizeBytes > dataAvailable - offset) {
+            throw CairoException.nonCritical()
+                    .put("array data entry out of bounds [offset=").put(offset)
+                    .put(", sizeBytes=").put(sizeBytes)
+                    .put(", dataSize=").put(dataAvailable)
+                    .put(']');
+        }
+        final long shapeBytes = (long) dims * Integer.BYTES;
+        if (shapeBytes > sizeBytes) {
+            throw CairoException.nonCritical()
+                    .put("array shape exceeds entry size [shapeBytes=").put(shapeBytes)
+                    .put(", sizeBytes=").put(sizeBytes)
+                    .put(']');
+        }
         final long dataEntryPtr = dataAddr + offset;
+        final int expectedFlatLen = validateShapeAndFlatLen(dataEntryPtr, dims);
 
-        loadShape(dataEntryPtr, dims);
-        assert (dataEntryPtr + (long) dims * Integer.BYTES) <= dataLim : "dataEntryPtr + shapeSize > dataLim";
-        resetToDefaultStrides();
-
+        final long unalignedValuesOffset = offset + shapeBytes;
+        final long valuesPtr;
         if (elemType == ColumnType.UNDEFINED) {
-            assert flatViewLength == 0;
-            borrowedFlatView().of(0, elemType, 0);
-            return this;
+            if (expectedFlatLen != 0) {
+                throw CairoException.nonCritical()
+                        .put("undefined array element type has non-zero length [flatViewLength=").put(expectedFlatLen)
+                        .put(']');
+            }
+            valuesPtr = 0;
+        } else if (elemType == ColumnType.VARCHAR) {
+            final long offsetTableBytes = (long) expectedFlatLen * Integer.BYTES;
+            if (offsetTableBytes > sizeBytes - shapeBytes) {
+                throw CairoException.nonCritical()
+                        .put("varchar array offset table exceeds entry size [offsetTableBytes=").put(offsetTableBytes)
+                        .put(", sizeBytes=").put(sizeBytes)
+                        .put(']');
+            }
+            valuesPtr = dataAddr + unalignedValuesOffset;
+        } else {
+            final long bytesToSkipForAlignment = bytesToSkipForAlignment(unalignedValuesOffset, elemSize);
+            final long valuesRelOffset = shapeBytes + bytesToSkipForAlignment;
+            final long valuesBytes = (long) expectedFlatLen * elemSize;
+            if (valuesRelOffset > sizeBytes || valuesBytes > sizeBytes - valuesRelOffset) {
+                throw CairoException.nonCritical()
+                        .put("array values exceed entry size [valuesRelOffset=").put(valuesRelOffset)
+                        .put(", valuesBytes=").put(valuesBytes)
+                        .put(", sizeBytes=").put(sizeBytes)
+                        .put(']');
+            }
+            valuesPtr = dataAddr + unalignedValuesOffset + bytesToSkipForAlignment;
         }
-        // Get the values ptr / len from the data.
-        final long unalignedValuesOffset = offset + ((long) dims * Integer.BYTES);
-        if (elemType == ColumnType.VARCHAR) {
-            assert dataAddr + unalignedValuesOffset + (long) flatViewLength * Integer.BYTES <= dataLim;
-            borrowedFlatView().of(dataAddr + unalignedValuesOffset, elemType, flatViewLength);
-            return this;
-        }
-        final long bytesToSkipForAlignment = bytesToSkipForAlignment(unalignedValuesOffset, elemSize);
-        final long valuesPtr = dataAddr + unalignedValuesOffset + bytesToSkipForAlignment;
-        assert valuesPtr + (long) flatViewLength * elemSize <= dataLim;
+
+        setType(columnType);
+        loadShape(dataEntryPtr, dims);
+        resetToDefaultStrides();
+        flatViewOffset = 0;
         borrowedFlatView().of(valuesPtr, elemType, flatViewLength);
         return this;
     }
 
     public BorrowedArray of(int columnType, long shapeAddr, long valuePtr, int valueSize) {
-        assert shapeAddr != 0 : "shapeAddr == 0";
-        assert ColumnType.isArray(columnType) : "columnType is not Array";
-        short elemType = ColumnType.decodeArrayElementType(columnType);
+        if (shapeAddr == 0) {
+            throw CairoException.nonCritical().put("array shape address is null");
+        }
+        final int dims = ColumnType.decodeKnownArrayDimensionality(columnType);
+        if (dims < 1 || dims > ColumnType.ARRAY_NDIMS_LIMIT) {
+            throw CairoException.nonCritical()
+                    .put("invalid array column type [columnType=").put(columnType).put(']');
+        }
+        if (valueSize < 0) {
+            throw CairoException.nonCritical().put("invalid array value size [valueSize=").put(valueSize).put(']');
+        }
+        final short elemType = ColumnType.decodeArrayElementType(columnType);
+        final int elemSize = ColumnType.sizeOf(elemType);
+        if (elemSize <= 0) {
+            throw CairoException.nonCritical()
+                    .put("unsupported array element type [elemType=").put(elemType)
+                    .put(']');
+        }
+        final int expectedFlatLen = validateShapeAndFlatLen(shapeAddr, dims);
+        final long expectedValueSize = (long) elemSize * expectedFlatLen;
+        if (expectedValueSize != valueSize) {
+            throw CairoException.nonCritical()
+                    .put("array value size mismatch [expected=").put(expectedValueSize)
+                    .put(", actual=").put(valueSize)
+                    .put(']');
+        }
+        if (expectedFlatLen > 0 && valuePtr == 0) {
+            throw CairoException.nonCritical().put("array value address is null");
+        }
+
         setType(columnType);
-        loadShape(shapeAddr, ColumnType.decodeArrayDimensionality(columnType));
+        loadShape(shapeAddr, dims);
         resetToDefaultStrides();
-        assert ColumnType.sizeOf(elemType) * flatViewLength == valueSize;
-        if (!isEmpty()) {
+        flatViewOffset = 0;
+        if (isEmpty()) {
+            borrowedFlatView().reset();
+        } else {
             borrowedFlatView().of(valuePtr, elemType, flatViewLength);
         }
         return this;
+    }
+
+    private static int validateShapeAndFlatLen(long shapeAddr, int nDims) {
+        final int maxElemCount = Integer.MAX_VALUE >> 3;
+        boolean hasZero = false;
+        long total = 1L;
+        for (int i = 0; i < nDims; i++) {
+            final int dimLen = Unsafe.getInt(shapeAddr + (long) i * Integer.BYTES);
+            if (dimLen < 0) {
+                throw CairoException.nonCritical()
+                        .put("dimension length must not be negative [dim=").put(i)
+                        .put(", dimLen=").put(dimLen)
+                        .put(']');
+            }
+            if (dimLen > DIM_MAX_LEN) {
+                throw CairoException.nonCritical()
+                        .put("dimension length out of range [dim=").put(i)
+                        .put(", dimLen=").put(dimLen)
+                        .put(", maxLen=").put(DIM_MAX_LEN)
+                        .put(']');
+            }
+            if (dimLen == 0) {
+                hasZero = true;
+            } else if (!hasZero) {
+                total *= dimLen;
+                if (total > maxElemCount) {
+                    throw CairoException.nonCritical()
+                            .put("array is too large [maxElemCount=").put(maxElemCount)
+                            .put(']');
+                }
+            }
+        }
+        return hasZero ? 0 : (int) total;
     }
 
     public BorrowedArray of(BorrowedArray other) {

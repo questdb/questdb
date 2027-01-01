@@ -50,14 +50,17 @@ use crate::parquet_read::column_sink::rows::{push_nulls, Varchar, VarcharSlice};
 use crate::parquet_read::column_sink::var::fixup_varchar_slice_spill_pointers;
 use crate::parquet_read::decode::{
     copy_page, decode_aux_only_page, decode_aux_only_page_filtered, decode_dict_codes_page,
-    decode_dict_codes_page_filtered, decode_page, decode_page_filtered, decompress_sliced_data,
-    decompress_sliced_data_aux_only, decompress_sliced_dict, make_room, page_row_count,
-    sliced_data_requires_decompression, sliced_page_row_count, TopRowsSink,
+    decode_dict_codes_page_filtered, decode_page_filtered_with_cache, decode_page_with_cache,
+    decompress_sliced_data, decompress_sliced_data_aux_only, decompress_sliced_dict, make_room,
+    page_row_count, sliced_data_requires_decompression, sliced_page_row_count, CachedDict,
+    TopRowsSink,
 };
 use crate::parquet_read::decode_progress::{
     keep_page, ChunkState, ProgressParts, SharedPage, WantedRows, WindowDecode, WindowPages,
 };
-use crate::parquet_read::decoders::{is_eligible_dict_len, next_dict_id};
+use crate::parquet_read::decoders::{
+    build_varchar_slice_dict_aux, is_eligible_dict_len, next_dict_id, parse_var_dict_spans,
+};
 use crate::parquet_read::page::{split_buffer_v1, split_buffer_v2, DataPage, DictPage, StoredPage};
 use crate::parquet_read::page_index::{FilePageIndex, ValidatedOffsetIndex};
 use crate::parquet_read::row_groups::varchar_slices_point_into;
@@ -67,6 +70,108 @@ use crate::parquet_read::row_groups::{
 use crate::parquet_read::PageBufferPool;
 use crate::parquet_read::{ColumnChunkBuffers, DecodeContext};
 use crate::parquet_write::decimal::{DECIMAL128_NULL, DECIMAL16_NULL, DECIMAL256_NULL};
+
+/// Per-chunk cached dictionary lookup table for non-windowed multi-page decodes so
+/// `VarcharSlice` ASCII/aux tables and `VARCHAR`/`STRING`/`BINARY` dictionary spans
+/// are built once per dictionary page rather than rebuilt on every data page.
+enum LocalDictCache {
+    Empty,
+    VarcharSliceAux(Vec<[u64; 2]>),
+    VarDict {
+        spans: Vec<(u32, u32)>,
+        avg_key_len: f32,
+    },
+}
+
+impl LocalDictCache {
+    fn clear(&mut self) {
+        *self = Self::Empty;
+    }
+
+    fn get_or_build_for_page(
+        &mut self,
+        page: &DataPage,
+        dict: Option<&DictPage>,
+        col_info: QdbMetaCol,
+    ) -> ParquetResult<Option<CachedDict<'_>>> {
+        if !is_dict_encoding(page.encoding())
+            || page.descriptor.primitive_type.physical_type != PhysicalType::ByteArray
+        {
+            return Ok(None);
+        }
+        let Some(dict_page) = dict else {
+            return Ok(None);
+        };
+        match col_info.column_type.tag() {
+            ColumnTypeTag::VarcharSlice => {
+                if matches!(self, Self::Empty) {
+                    let mut entries = Vec::new();
+                    build_varchar_slice_dict_aux(
+                        dict_page,
+                        col_info.ascii.unwrap_or(false),
+                        false,
+                        crate::kernel::simd::Tier::detect(),
+                        &mut entries,
+                    )?;
+                    *self = Self::VarcharSliceAux(entries);
+                }
+                match self {
+                    Self::VarcharSliceAux(entries) => {
+                        Ok(Some(CachedDict::VarcharSliceAux(entries)))
+                    }
+                    _ => Ok(None),
+                }
+            }
+            ColumnTypeTag::Varchar | ColumnTypeTag::String | ColumnTypeTag::Binary => {
+                if matches!(self, Self::Empty) {
+                    let mut spans = Vec::new();
+                    let avg_key_len = parse_var_dict_spans(dict_page, &mut spans)?;
+                    *self = Self::VarDict { spans, avg_key_len };
+                }
+                match self {
+                    Self::VarDict { spans, avg_key_len } => Ok(Some(CachedDict::VarDict {
+                        spans,
+                        avg_key_len: *avg_key_len,
+                    })),
+                    _ => Ok(None),
+                }
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn get_or_build_for_aux_only(
+        &mut self,
+        page: &DataPage,
+        dict: Option<&DictPage>,
+        col_info: QdbMetaCol,
+    ) -> ParquetResult<Option<&[[u64; 2]]>> {
+        if !is_dict_encoding(page.encoding())
+            || page.descriptor.primitive_type.physical_type != PhysicalType::ByteArray
+            || col_info.column_type.tag() != ColumnTypeTag::VarcharSlice
+        {
+            return Ok(None);
+        }
+        let Some(dict_page) = dict else {
+            return Ok(None);
+        };
+        if matches!(self, Self::Empty) {
+            let mut entries = Vec::new();
+            build_varchar_slice_dict_aux(
+                dict_page,
+                col_info.ascii.unwrap_or(false),
+                true,
+                crate::kernel::simd::Tier::detect(),
+                &mut entries,
+            )?;
+            *self = Self::VarcharSliceAux(entries);
+        }
+        match self {
+            Self::VarcharSliceAux(entries) => Ok(Some(entries.as_slice())),
+            _ => Ok(None),
+        }
+    }
+}
 
 /// A window points into a decompressed page of a query with a memory limit when this many such pages
 /// fit the limit, and copies its rows out of the page otherwise: they may wait for their consumer
@@ -1022,6 +1127,7 @@ pub(crate) fn decode_column_chunk_with_options(
                     )?;
                 let mut has_room = false;
                 let mut dict = None;
+                let mut local_dict_cache = LocalDictCache::Empty;
                 let mut dict_len = 0u32;
                 let mut row_count = 0usize;
                 // Skip preceding data pages without parsing their full headers.
@@ -1031,6 +1137,7 @@ pub(crate) fn decode_column_chunk_with_options(
                 while let Some(page) = next_page(&mut ahead, &mut page_reader)? {
                     match page {
                         SlicedPage::Dict(dict_page) => {
+                            local_dict_cache.clear();
                             // the headers read ahead showed one dictionary
                             debug_assert!(!use_dict_codes || bufs.dict_id == 0);
                             if allow_aux_only {
@@ -1152,10 +1259,17 @@ pub(crate) fn decode_column_chunk_with_options(
                                                     decompress_buffer,
                                                     zstd_dctx,
                                                 )?;
+                                            let cached_dict_aux = local_dict_cache
+                                                .get_or_build_for_aux_only(
+                                                    &data_page,
+                                                    dict.as_ref(),
+                                                    col_info,
+                                                )?;
                                             decode_aux_only_page_rows(
                                                 &data_page,
                                                 full_uncompressed_size,
                                                 dict.as_ref(),
+                                                cached_dict_aux,
                                                 bufs,
                                                 col_info,
                                                 page_row,
@@ -1200,9 +1314,16 @@ pub(crate) fn decode_column_chunk_with_options(
                                                 bufs,
                                                 zstd_dctx,
                                             )?;
+                                            let cached_dict = local_dict_cache
+                                                .get_or_build_for_page(
+                                                    &page,
+                                                    dict.as_ref(),
+                                                    col_info,
+                                                )?;
                                             decode_page_rows(
                                                 &page,
                                                 dict.as_ref(),
+                                                cached_dict,
                                                 bufs,
                                                 col_info,
                                                 page_row,
@@ -1231,10 +1352,17 @@ pub(crate) fn decode_column_chunk_with_options(
                                         if row_lo < checked_row_end(page_row, page_row_count)?
                                             && row_hi > page_row
                                         {
+                                            let cached_dict_aux = local_dict_cache
+                                                .get_or_build_for_aux_only(
+                                                    &data_page,
+                                                    dict.as_ref(),
+                                                    col_info,
+                                                )?;
                                             decode_aux_only_page_rows(
                                                 &data_page,
                                                 full_uncompressed_size,
                                                 dict.as_ref(),
+                                                cached_dict_aux,
                                                 bufs,
                                                 col_info,
                                                 page_row,
@@ -1269,9 +1397,16 @@ pub(crate) fn decode_column_chunk_with_options(
                                                 chunk.bytes.refer();
                                                 bufs.borrowed_varchar_bytes = true;
                                             }
+                                            let cached_dict = local_dict_cache
+                                                .get_or_build_for_page(
+                                                    &page,
+                                                    dict.as_ref(),
+                                                    col_info,
+                                                )?;
                                             decode_page_rows(
                                                 &page,
                                                 dict.as_ref(),
+                                                cached_dict,
                                                 bufs,
                                                 col_info,
                                                 page_row,
@@ -1469,6 +1604,7 @@ fn try_direct_seek_range<'a>(
             )?;
         }
     }
+    let mut local_dict_cache = LocalDictCache::Empty;
     for (page, loc) in parsed_pages {
         let hdr_row_count = sliced_page_row_count(&page, col_info.column_type);
         if allow_aux_only {
@@ -1479,10 +1615,13 @@ fn try_direct_seek_range<'a>(
             {
                 return Ok(None);
             }
+            let cached_dict_aux =
+                local_dict_cache.get_or_build_for_aux_only(&data_page, dict.as_ref(), col_info)?;
             decode_aux_only_page_rows(
                 &data_page,
                 full_uncompressed_size,
                 dict.as_ref(),
+                cached_dict_aux,
                 bufs,
                 col_info,
                 loc.first_row_index,
@@ -1551,9 +1690,12 @@ fn try_direct_seek_range<'a>(
         {
             return Ok(None);
         }
+        let cached_dict =
+            local_dict_cache.get_or_build_for_page(&data_page, dict.as_ref(), col_info)?;
         decode_page_rows(
             &data_page,
             dict.as_ref(),
+            cached_dict,
             bufs,
             col_info,
             loc.first_row_index,
@@ -1797,6 +1939,7 @@ fn try_direct_seek_filtered<'a, const FILL_NULLS: bool>(
         }
     }
 
+    let mut local_dict_cache = LocalDictCache::Empty;
     for (page, loc, pf_range) in parsed_pages {
         let hdr_row_count = sliced_page_row_count(&page, col_info.column_type);
         let page_filter = &rows_filter[pf_range];
@@ -1829,10 +1972,13 @@ fn try_direct_seek_filtered<'a, const FILL_NULLS: bool>(
             {
                 return Ok(None);
             }
+            let cached_dict_aux =
+                local_dict_cache.get_or_build_for_aux_only(&data_page, dict.as_ref(), col_info)?;
             decode_aux_only_filtered_page_rows::<FILL_NULLS>(
                 &data_page,
                 full_uncompressed_size,
                 dict.as_ref(),
+                cached_dict_aux,
                 bufs,
                 col_info,
                 loc.first_row_index,
@@ -1891,9 +2037,12 @@ fn try_direct_seek_filtered<'a, const FILL_NULLS: bool>(
             {
                 return Ok(None);
             }
+            let cached_dict =
+                local_dict_cache.get_or_build_for_page(&data_page, dict.as_ref(), col_info)?;
             decode_filtered_page_rows::<FILL_NULLS>(
                 &data_page,
                 dict.as_ref(),
+                cached_dict,
                 bufs,
                 col_info,
                 loc.first_row_index,
@@ -2004,6 +2153,8 @@ fn decode_window(
         is_descending,
         is_frugal,
         decompressed_pages,
+        #[cfg(test)]
+        dict_aux_builds,
     } = progress.begin_with_offset_index(
         chunk,
         row_group_index,
@@ -2121,7 +2272,11 @@ fn decode_window(
         if let Some(dict_entry) = one_dict.and_then(|at| dicts.before(at)).filter(|d| {
             d.is_header_parsed
                 && is_eligible_dict_len(d.num_values)
-                && (!copies_varchars || d.num_values <= decoded || d.dict_aux.is_some())
+                && (!copies_varchars
+                    || d.num_values <= decoded
+                    || d.dict_aux
+                        .as_ref()
+                        .is_some_and(|c| !c.is_aux_only && c.dict_id != 0))
         }) {
             dict_entry.decompress_for_dict_codes(
                 chunk,
@@ -2135,6 +2290,8 @@ fn decode_window(
                 chunk,
                 col_info.ascii.unwrap_or(false),
                 &allocator,
+                #[cfg(test)]
+                dict_aux_builds,
             )?;
             match dict_entry.shared.as_ref() {
                 Some(shared) => chunk_pages.share(shared),
@@ -2229,7 +2386,10 @@ fn decode_window(
         }
     }
     let single_page = window_pages.len() == 1;
+    let is_byte_array = chunk.descriptor.primitive_type.physical_type == PhysicalType::ByteArray;
     let mut dict = None;
+    let mut cached_slice_aux: Option<Arc<SharedPage>> = None;
+    let mut cached_var_dict: Option<(Arc<SharedPage>, f32)> = None;
     let mut dicts_before = 0;
     let mut filter_idx = 0;
     for (entry, at) in window_pages.iter_mut().zip(from..) {
@@ -2248,6 +2408,8 @@ fn decode_window(
         }
         if entry.is_dictionary && entry.dicts != dicts_before {
             dicts_before = entry.dicts;
+            cached_slice_aux = None;
+            cached_var_dict = None;
             dict = match dicts.before(dicts_before) {
                 Some(dict) if is_varchar_slice && !allow_aux_only => {
                     dict.decompress_for_dict_codes(
@@ -2266,6 +2428,16 @@ fn decode_window(
                             bufs.borrowed_varchar_bytes = true;
                         }
                     }
+                    if is_byte_array && !is_frugal && !copies_varchars {
+                        cached_slice_aux = Some(dict.get_or_build_slice_aux(
+                            chunk,
+                            col_info.ascii.unwrap_or(false),
+                            false,
+                            &allocator,
+                            #[cfg(test)]
+                            dict_aux_builds,
+                        )?);
+                    }
                     Some(dict.page(chunk)?)
                 }
                 Some(dict) => {
@@ -2276,6 +2448,23 @@ fn decode_window(
                         zstd_dctx,
                         Some(&mut *pool),
                     )?;
+                    if is_byte_array && !is_frugal && !copies_varchars {
+                        if is_varchar_slice && allow_aux_only {
+                            cached_slice_aux = Some(dict.get_or_build_slice_aux(
+                                chunk,
+                                col_info.ascii.unwrap_or(false),
+                                true,
+                                &allocator,
+                                #[cfg(test)]
+                                dict_aux_builds,
+                            )?);
+                        } else if matches!(
+                            tag,
+                            ColumnTypeTag::Varchar | ColumnTypeTag::String | ColumnTypeTag::Binary
+                        ) {
+                            cached_var_dict = Some(dict.get_or_build_var_dict(chunk, &allocator)?);
+                        }
+                    }
                     Some(dict.page(chunk)?)
                 }
                 None => None,
@@ -2297,11 +2486,15 @@ fn decode_window(
             }
             let (data_page, full_uncompressed_size) =
                 entry.data_aux_only(chunk, decompress_buffer, zstd_dctx)?;
+            let cached_dict_aux = cached_slice_aux
+                .as_deref()
+                .and_then(SharedPage::dict_aux_entries);
             match page_filter {
                 None => decode_aux_only_page_rows(
                     &data_page,
                     full_uncompressed_size,
                     dict.as_ref(),
+                    cached_dict_aux,
                     bufs,
                     col_info,
                     entry.row,
@@ -2315,6 +2508,7 @@ fn decode_window(
                     &data_page,
                     full_uncompressed_size,
                     dict.as_ref(),
+                    cached_dict_aux,
                     bufs,
                     col_info,
                     entry.row,
@@ -2420,10 +2614,19 @@ fn decode_window(
             Some(owned) => entry.with_bytes(chunk, owned.bytes())?,
             None => entry.data(chunk, decompress_buffer, zstd_dctx)?,
         };
+        let cached_dict = if let Some(page) = cached_slice_aux.as_deref() {
+            page.dict_aux_entries().map(CachedDict::VarcharSliceAux)
+        } else if let Some((page, avg_key_len)) = cached_var_dict.as_ref() {
+            page.var_dict_spans()
+                .map(|spans| CachedDict::VarDict { spans, avg_key_len: *avg_key_len })
+        } else {
+            None
+        };
         match page_filter {
             None => decode_page_rows(
                 &data_page,
                 dict.as_ref(),
+                cached_dict,
                 bufs,
                 col_info,
                 entry.row,
@@ -2438,6 +2641,7 @@ fn decode_window(
             Some(page_filter) => decode_filtered_page_rows::<false>(
                 &data_page,
                 dict.as_ref(),
+                cached_dict,
                 bufs,
                 col_info,
                 entry.row,
@@ -2474,6 +2678,7 @@ fn is_ahead(rows: Range<usize>, first_row: usize, end_row: usize, is_descending:
 fn decode_page_rows(
     page: &DataPage,
     dict: Option<&DictPage>,
+    cached_dict: Option<CachedDict<'_>>,
     bufs: &mut ColumnChunkBuffers,
     col_info: QdbMetaCol,
     page_row: usize,
@@ -2496,12 +2701,13 @@ fn decode_page_rows(
     {
         bufs.record_slice_page(page.buffer);
     }
-    decode_page(page, dict, bufs, col_info, lo, hi, top_rows).with_context(|_| {
-        format!(
-            "could not decode page for column {:?} in row group {}",
-            column_name, row_group_index,
-        )
-    })?;
+    decode_page_with_cache(page, dict, cached_dict, bufs, col_info, lo, hi, top_rows)
+        .with_context(|_| {
+            format!(
+                "could not decode page for column {:?} in row group {}",
+                column_name, row_group_index,
+            )
+        })?;
     if let Some(pages) = referenced {
         pages.count_rows(page.buffer.len(), hi.saturating_sub(lo), page_row_count);
     }
@@ -2513,6 +2719,7 @@ fn decode_aux_only_page_rows(
     page: &DataPage,
     full_uncompressed_size: usize,
     dict: Option<&DictPage>,
+    cached_dict_aux: Option<&[[u64; 2]]>,
     bufs: &mut ColumnChunkBuffers,
     col_info: QdbMetaCol,
     page_row: usize,
@@ -2524,14 +2731,22 @@ fn decode_aux_only_page_rows(
 ) -> ParquetResult<()> {
     let lo = row_lo.saturating_sub(page_row);
     let hi = cmp::min(page_row_count, row_hi - page_row);
-    decode_aux_only_page(page, full_uncompressed_size, dict, bufs, col_info, lo, hi).with_context(
-        |_| {
-            format!(
-                "could not decode aux-only page for column {:?} in row group {}",
-                column_name, row_group_index,
-            )
-        },
+    decode_aux_only_page(
+        page,
+        full_uncompressed_size,
+        dict,
+        cached_dict_aux,
+        bufs,
+        col_info,
+        lo,
+        hi,
     )
+    .with_context(|_| {
+        format!(
+            "could not decode aux-only page for column {:?} in row group {}",
+            column_name, row_group_index,
+        )
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2539,6 +2754,7 @@ fn decode_aux_only_filtered_page_rows<const FILL_NULLS: bool>(
     page: &DataPage,
     full_uncompressed_size: usize,
     dict: Option<&DictPage>,
+    cached_dict_aux: Option<&[[u64; 2]]>,
     bufs: &mut ColumnChunkBuffers,
     col_info: QdbMetaCol,
     page_row_start: usize,
@@ -2554,6 +2770,7 @@ fn decode_aux_only_filtered_page_rows<const FILL_NULLS: bool>(
         page,
         full_uncompressed_size,
         dict,
+        cached_dict_aux,
         bufs,
         col_info,
         page_row_start,
@@ -2577,6 +2794,7 @@ fn decode_aux_only_filtered_page_rows<const FILL_NULLS: bool>(
 fn decode_filtered_page_rows<const FILL_NULLS: bool>(
     page: &DataPage,
     dict: Option<&DictPage>,
+    cached_dict: Option<CachedDict<'_>>,
     bufs: &mut ColumnChunkBuffers,
     col_info: QdbMetaCol,
     page_row_start: usize,
@@ -2599,9 +2817,10 @@ fn decode_filtered_page_rows<const FILL_NULLS: bool>(
     {
         bufs.record_slice_page(page.buffer);
     }
-    decode_page_filtered::<FILL_NULLS>(
+    decode_page_filtered_with_cache::<FILL_NULLS>(
         page,
         dict,
+        cached_dict,
         bufs,
         col_info,
         page_row_start,
@@ -2888,6 +3107,7 @@ pub(crate) fn decode_column_chunk_filtered_with_options<const FILL_NULLS: bool>(
     let mut has_room = false;
 
     let mut dict = None;
+    let mut local_dict_cache = LocalDictCache::Empty;
     let mut dict_len = 0u32;
     let mut page_row_start = 0usize;
     let mut filter_idx = 0usize;
@@ -2899,6 +3119,7 @@ pub(crate) fn decode_column_chunk_filtered_with_options<const FILL_NULLS: bool>(
     while let Some(page) = next_page(&mut ahead, &mut page_reader)? {
         match page {
             SlicedPage::Dict(dict_page) => {
+                local_dict_cache.clear();
                 // the headers read ahead showed one dictionary
                 debug_assert!(!use_dict_codes || bufs.dict_id == 0);
                 if allow_aux_only {
@@ -3055,10 +3276,16 @@ pub(crate) fn decode_column_chunk_filtered_with_options<const FILL_NULLS: bool>(
                                     decompress_buffer,
                                     zstd_dctx,
                                 )?;
+                            let cached_dict_aux = local_dict_cache.get_or_build_for_aux_only(
+                                &data_page,
+                                dict.as_ref(),
+                                col_info,
+                            )?;
                             decode_aux_only_filtered_page_rows::<true>(
                                 &data_page,
                                 full_uncompressed_size,
                                 dict.as_ref(),
+                                cached_dict_aux,
                                 bufs,
                                 col_info,
                                 page_row_start,
@@ -3107,9 +3334,15 @@ pub(crate) fn decode_column_chunk_filtered_with_options<const FILL_NULLS: bool>(
                                     bufs,
                                     zstd_dctx,
                                 )?;
+                                let cached_dict = local_dict_cache.get_or_build_for_page(
+                                    &page,
+                                    dict.as_ref(),
+                                    col_info,
+                                )?;
                                 decode_filtered_page_rows::<true>(
                                     &page,
                                     dict.as_ref(),
+                                    cached_dict,
                                     bufs,
                                     col_info,
                                     page_row_start,
@@ -3133,10 +3366,16 @@ pub(crate) fn decode_column_chunk_filtered_with_options<const FILL_NULLS: bool>(
                                     decompress_buffer,
                                     zstd_dctx,
                                 )?;
+                            let cached_dict_aux = local_dict_cache.get_or_build_for_aux_only(
+                                &data_page,
+                                dict.as_ref(),
+                                col_info,
+                            )?;
                             decode_aux_only_filtered_page_rows::<false>(
                                 &data_page,
                                 full_uncompressed_size,
                                 dict.as_ref(),
+                                cached_dict_aux,
                                 bufs,
                                 col_info,
                                 page_row_start,
@@ -3184,9 +3423,15 @@ pub(crate) fn decode_column_chunk_filtered_with_options<const FILL_NULLS: bool>(
                                     bufs,
                                     zstd_dctx,
                                 )?;
+                                let cached_dict = local_dict_cache.get_or_build_for_page(
+                                    &page,
+                                    dict.as_ref(),
+                                    col_info,
+                                )?;
                                 decode_filtered_page_rows::<false>(
                                     &page,
                                     dict.as_ref(),
+                                    cached_dict,
                                     bufs,
                                     col_info,
                                     page_row_start,
@@ -3263,10 +3508,16 @@ pub(crate) fn decode_column_chunk_filtered_with_options<const FILL_NULLS: bool>(
                         let lo = row_lo.saturating_sub(page_row_start);
                         let hi = (row_hi - page_row_start).min(page_row_count);
                         if allow_aux_only {
+                            let cached_dict_aux = local_dict_cache.get_or_build_for_aux_only(
+                                &page,
+                                dict.as_ref(),
+                                col_info,
+                            )?;
                             decode_aux_only_filtered_page_rows::<true>(
                                 &page,
                                 full_uncompressed_size,
                                 dict.as_ref(),
+                                cached_dict_aux,
                                 bufs,
                                 col_info,
                                 page_row_start,
@@ -3286,9 +3537,15 @@ pub(crate) fn decode_column_chunk_filtered_with_options<const FILL_NULLS: bool>(
                                 chunk.bytes.refer();
                                 bufs.borrowed_varchar_bytes = true;
                             }
+                            let cached_dict = local_dict_cache.get_or_build_for_page(
+                                &page,
+                                dict.as_ref(),
+                                col_info,
+                            )?;
                             decode_filtered_page_rows::<true>(
                                 &page,
                                 dict.as_ref(),
+                                cached_dict,
                                 bufs,
                                 col_info,
                                 page_row_start,
@@ -3305,10 +3562,16 @@ pub(crate) fn decode_column_chunk_filtered_with_options<const FILL_NULLS: bool>(
                         }
                     } else if page_filter_start < filter_idx {
                         if allow_aux_only {
+                            let cached_dict_aux = local_dict_cache.get_or_build_for_aux_only(
+                                &page,
+                                dict.as_ref(),
+                                col_info,
+                            )?;
                             decode_aux_only_filtered_page_rows::<false>(
                                 &page,
                                 full_uncompressed_size,
                                 dict.as_ref(),
+                                cached_dict_aux,
                                 bufs,
                                 col_info,
                                 page_row_start,
@@ -3325,9 +3588,15 @@ pub(crate) fn decode_column_chunk_filtered_with_options<const FILL_NULLS: bool>(
                                 chunk.bytes.refer();
                                 bufs.borrowed_varchar_bytes = true;
                             }
+                            let cached_dict = local_dict_cache.get_or_build_for_page(
+                                &page,
+                                dict.as_ref(),
+                                col_info,
+                            )?;
                             decode_filtered_page_rows::<false>(
                                 &page,
                                 dict.as_ref(),
+                                cached_dict,
                                 bufs,
                                 col_info,
                                 page_row_start,

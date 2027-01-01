@@ -373,7 +373,7 @@ public final class MorselSource extends MorselReaderBase {
             }
             final int count = Math.min(remaining, batchRowCount);
             for (int i = 0, n = batch.getColumnCount(); i < n; i++) {
-                batch.getColumn(i).ofAbsent();
+                batch.getColumn(i).ofUnread();
             }
             final ColumnView ids = batch.setRowIds(0, -1);
             ids.of(ColumnView.LAYOUT_FIXED, rowIds.getAddress(), (long) total * Long.BYTES, 0, 0, null);
@@ -854,6 +854,7 @@ public final class MorselSource extends MorselReaderBase {
         claimedRowLo = 0;
         claimedRowHi = coalTotalRows;
         selection = range;
+        range.claim();
         windows.claim();
         morselFrame.forget();
     }
@@ -1106,7 +1107,8 @@ public final class MorselSource extends MorselReaderBase {
         for (int i = 0, n = batch.getColumnCount(); i < n; i++) {
             final ColumnView view = batch.getColumn(i);
             if (columns != null && !columns.contains(i)) {
-                view.ofAbsent();
+                view.ofUnread();
+                continue;
             } else if (copiedColumns != null && copiedColumns.contains(i)) {
                 publishCopy(i, view, storage);
             } else {
@@ -1134,7 +1136,8 @@ public final class MorselSource extends MorselReaderBase {
         for (int i = 0, n = batch.getColumnCount(); i < n; i++) {
             final ColumnView view = batch.getColumn(i);
             if (columns != null && !columns.contains(i)) {
-                view.ofAbsent();
+                view.ofUnread();
+                continue;
             } else if (hasNativeAuxOnly && lateFilter.isAuxOnly(i)) {
                 publishNativeAuxOnly(i, view, memory);
             } else {
@@ -1171,7 +1174,7 @@ public final class MorselSource extends MorselReaderBase {
      */
     void publishAbsent(int rowCount) {
         for (int i = 0, n = batch.getColumnCount(); i < n; i++) {
-            batch.getColumn(i).ofAbsent();
+            batch.getColumn(i).ofUnread();
         }
         batch.clearRowIds();
         batch.setRowCount(rowCount);
@@ -1183,7 +1186,7 @@ public final class MorselSource extends MorselReaderBase {
      */
     void publishRowIds(long rowsAddress, int rowCount) {
         for (int i = 0, n = batch.getColumnCount(); i < n; i++) {
-            batch.getColumn(i).ofAbsent();
+            batch.getColumn(i).ofUnread();
         }
         mapRowIds(rowsAddress, morselFrame.getRowIdOffset());
         batch.setRowCount(rowCount);
@@ -1202,10 +1205,10 @@ public final class MorselSource extends MorselReaderBase {
         for (int i = 0, n = batch.getColumnCount(); i < n; i++) {
             final ColumnView view = batch.getColumn(i);
             if (earlyColumns != null && !earlyColumns.contains(i)) {
-                view.ofAbsent();
-            } else {
-                publish(i, decodedRowHi, view, memory, storage, owner);
+                view.ofUnread();
+                continue;
             }
+            publish(i, decodedRowHi, view, memory, storage, owner);
             view.mapIndexed(rowsAddress, owner);
         }
         mapRowIds(rowsAddress, memory.getRowIdOffset());

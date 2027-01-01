@@ -3,7 +3,16 @@ use crate::parquet_read::column_chunk::{ByteRange, FileExtents};
 use crate::parquet_read::decode_progress::{DecodeProgress, SharedPage};
 use crate::parquet_read::page_index::FilePageIndex;
 use qdb_core::col_type::ColumnType;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+
+static NEXT_PARQUET_SOURCE_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Allocates a globally unique non-zero identity for a Parquet file or partition metadata reader.
+#[inline]
+pub(crate) fn next_parquet_source_id() -> u64 {
+    NEXT_PARQUET_SOURCE_ID.fetch_add(1, Ordering::Relaxed)
+}
 
 pub(crate) mod array_levels;
 pub mod column_chunk;

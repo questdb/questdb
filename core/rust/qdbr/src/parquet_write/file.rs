@@ -68,14 +68,16 @@ pub enum WriterCompression {
     /// Explicit concrete Parquet codec — always honored verbatim (never overridden).
     Explicit(CompressionOptions),
     /// Per-ColumnChunk adaptive compression:
-    /// - Variable-width non-symbol `ByteArray` chunks (`VARCHAR`, `STRING`, `BINARY`)
-    ///   with at least [`AUTO_ZSTD_MIN_CHUNK_BYTES`] (32 KiB) of encoded page data
-    ///   compress with `Zstd(level)` (default level 1).
-    /// - `RLE_DICTIONARY`-encoded chunks (`>= 32 KiB`) whose bit-packed index stream
-    ///   cannot be compressed by `Lz4Raw` (Zipf-skewed codes where LZ77 fails) upgrade
-    ///   to `Zstd(level)` only when `Zstd` achieves `>= 1.25x` savings (and meets
+    /// - `RLE_DICTIONARY`-encoded chunks (`>= 32 KiB`, checked first) whose bit-packed
+    ///   index stream cannot be compressed by `Lz4Raw` (Zipf-skewed codes where LZ77 fails)
+    ///   upgrade to `Zstd(level)` only when `Zstd` achieves `>= 1.25x` savings (and meets
     ///   `min_compression_ratio`); well-compressible dictionary chunks stay on `Lz4Raw`
     ///   and high-entropy chunks fall back to `Uncompressed`.
+    /// - Non-dictionary variable-width non-symbol `ByteArray` chunks (`VARCHAR`, `STRING`,
+    ///   `BINARY`) with at least [`AUTO_ZSTD_MIN_CHUNK_BYTES`] (32 KiB) of encoded page
+    ///   data probe Page-0 (up to 64 KiB) with both `Lz4Raw` and `Zstd(level)` and upgrade
+    ///   to `Zstd(level)` only when `Zstd` is at least 40% smaller than `Lz4Raw`
+    ///   (`zstd_len * 10 <= lz4_len * 6`); otherwise they stay on `Lz4Raw`.
     /// - All other fixed-width, `ARRAY`, and small chunks (`< 32 KiB`) use `Lz4Raw`.
     Auto(ZstdLevel),
 }
@@ -183,6 +185,69 @@ fn should_upgrade_dict_chunk_to_zstd(
     })
 }
 
+/// Probes whether a non-dictionary variable-width text/binary column chunk (`>= 32 KiB`)
+/// gains substantially (`>= 40%` smaller compressed output than `Lz4Raw`) from `Zstd`
+/// entropy coding on its Page-0 sample (up to 64 KiB). High-compressibility text (URLs,
+/// JSON, logs) upgrades to `Zstd`; incompressible or already-LZ4-compact data stays on
+/// `Lz4Raw` (with normal ratio fallback to `Uncompressed` if incompressible).
+fn should_upgrade_text_chunk_to_zstd(pages: &[Page], zstd_level: ZstdLevel) -> bool {
+    let sample_page = pages
+        .iter()
+        .find_map(|p| match p {
+            Page::Data(dp) => {
+                let slice = data_page_compressible_slice(dp);
+                (slice.len() >= AUTO_DICT_ZSTD_MIN_PAGE_BYTES).then_some(slice)
+            }
+            Page::Dict(_) => None,
+        })
+        .or_else(|| {
+            pages.iter().find_map(|p| match p {
+                Page::Data(dp) => {
+                    let slice = data_page_compressible_slice(dp);
+                    (!slice.is_empty()).then_some(slice)
+                }
+                Page::Dict(_) => None,
+            })
+        });
+    let Some(full_sample) = sample_page else {
+        return false;
+    };
+    let sample = &full_sample[..full_sample.len().min(AUTO_DICT_PROBE_MAX_BYTES)];
+
+    AUTO_PROBE_SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        scratch.clear();
+        let upgrade = (|| {
+            if compress_page_bytes(CompressionOptions::Lz4Raw, sample, &mut scratch).is_err() {
+                return false;
+            }
+            let lz4_len = scratch.len();
+            if lz4_len == 0 {
+                return false;
+            }
+
+            scratch.clear();
+            if compress_page_bytes(
+                CompressionOptions::Zstd(Some(zstd_level)),
+                sample,
+                &mut scratch,
+            )
+            .is_err()
+            {
+                return false;
+            }
+            let zstd_len = scratch.len();
+            // Upgrade to ZSTD only when ZSTD saves >= 40% over LZ4_RAW.
+            zstd_len > 0 && zstd_len.saturating_mul(10) <= lz4_len.saturating_mul(6)
+        })();
+        if scratch.capacity() > AUTO_PROBE_SCRATCH_MAX_CAP {
+            scratch.clear();
+            scratch.shrink_to(AUTO_PROBE_SCRATCH_MAX_CAP);
+        }
+        upgrade
+    })
+}
+
 /// Resolves the concrete pre-encoding [`CompressionOptions`] passed into column encoders
 /// (used for `BYTE_STREAM_SPLIT` probing on `Float`/`Double` and V2 `DataPageHeaderV2.is_compressed`).
 #[inline]
@@ -216,10 +281,22 @@ pub(crate) fn resolve_column_chunk_compression(
             if total_bytes < AUTO_ZSTD_MIN_CHUNK_BYTES {
                 return CompressionOptions::Lz4Raw;
             }
-            if is_auto_zstd_eligible_column(column_type, column_tag) {
-                return CompressionOptions::Zstd(Some(zstd_level));
+            // Dictionary-encoded chunks (including VARCHAR/STRING/BINARY) only upgrade to
+            // ZSTD when LZ4_RAW fails to compress the bit-packed index stream.
+            if matches!(pages.first(), Some(Page::Dict(_))) {
+                return if should_upgrade_dict_chunk_to_zstd(
+                    pages,
+                    zstd_level,
+                    min_compression_ratio,
+                ) {
+                    CompressionOptions::Zstd(Some(zstd_level))
+                } else {
+                    CompressionOptions::Lz4Raw
+                };
             }
-            if should_upgrade_dict_chunk_to_zstd(pages, zstd_level, min_compression_ratio) {
+            if is_auto_zstd_eligible_column(column_type, column_tag)
+                && should_upgrade_text_chunk_to_zstd(pages, zstd_level)
+            {
                 return CompressionOptions::Zstd(Some(zstd_level));
             }
             CompressionOptions::Lz4Raw
@@ -1895,5 +1972,171 @@ mod tests {
         assert!(encode_single_column_chunk(&part, 1, 0, 4, &cfg).is_err());
         // Valid slice succeeds.
         assert!(encode_single_column_chunk(&part, 0, 0, 4, &cfg).is_ok());
+    }
+
+    #[test]
+    fn test_auto_compression_text_probes_zstd_vs_lz4_and_respects_dict_first() {
+        let n = 40_000usize;
+        let mut rng = 0x517c_c1b7_2722_0a95u64;
+        let mut next_u64 = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+
+        // 1. High-compressibility URL/JSON text (non-dict, >= 32 KiB): ZSTD crushes LZ4 (>=40% smaller).
+        let url_owned: Vec<String> = (0..n)
+            .map(|i| {
+                format!(
+                    "https://analytics.example.org/v2/events/click?site=shop&page={i:06}&ref=direct&ok=1"
+                )
+            })
+            .collect();
+        let url_vals: Vec<Option<&[u8]>> = url_owned.iter().map(|s| Some(s.as_bytes())).collect();
+
+        // 2. High-entropy random printable ASCII tokens (64-char alphabet -> ~6 bits/byte,
+        //    non-dict, >= 32 KiB): ZSTD cannot beat LZ4 by >= 40%, so it stays on LZ4_RAW
+        //    (or falls back to UNCOMPRESSED under min_compression_ratio > 1.0).
+        const ALPH64: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        let rand_owned: Vec<Vec<u8>> = (0..n)
+            .map(|_| {
+                let mut s = Vec::with_capacity(24);
+                for _ in 0..3 {
+                    let mut x = next_u64();
+                    for _ in 0..8 {
+                        s.push(ALPH64[(x & 0x3f) as usize]);
+                        x >>= 6;
+                    }
+                }
+                s
+            })
+            .collect();
+        let rand_vals: Vec<Option<&[u8]>> = rand_owned.iter().map(|s| Some(s.as_slice())).collect();
+
+        // 3. Dictionary-encoded VARCHAR >= 32 KiB whose index stream is well-compressed by LZ4
+        //    (must stay on LZ4_RAW, NOT unconditionally upgrade to ZSTD!).
+        let dict_pool: Vec<String> = (0..4)
+            .map(|k| format!("https://cdn.example.com/static/category_{k:02}/banner_payload_data"))
+            .collect();
+        let dict_vals: Vec<Option<&[u8]>> = (0..n)
+            .map(|i| Some(dict_pool[(i / 64) % 4].as_bytes()))
+            .collect();
+
+        // 4. Low-gain already-LZ4-compact repetitive non-dict text (long identical blocks with a
+        //    unique short suffix so it avoids dict encoding while LZ4 already compresses >10x):
+        let lz4_compact_owned: Vec<Vec<u8>> = (0..n)
+            .map(|i| {
+                let mut s = vec![b'A'; 60];
+                s.extend_from_slice(format!("{i:05}").as_bytes());
+                s
+            })
+            .collect();
+        let lz4_compact_vals: Vec<Option<&[u8]>> = lz4_compact_owned
+            .iter()
+            .map(|s| Some(s.as_slice()))
+            .collect();
+
+        let (url_d, url_a, url_col) = make_varchar_col("url", 0, &url_vals);
+        let (rand_d, rand_a, rand_col) = make_varchar_col("rand_hex", 1, &rand_vals);
+        let (dict_d, dict_a, dict_col) = make_varchar_col("dict_url", 2, &dict_vals);
+        let (lz4_d, lz4_a, lz4_col) = make_varchar_col("lz4_compact", 3, &lz4_compact_vals);
+        let _keep = (
+            &url_d, &url_a, &rand_d, &rand_a, &dict_d, &dict_a, &lz4_d, &lz4_a,
+        );
+
+        // With min_compression_ratio = 0.0 (no Uncompressed fallback):
+        // - url -> Zstd
+        // - rand_hex -> Lz4Raw (NOT Zstd!)
+        // - dict_url -> Lz4Raw (dict check runs BEFORE text check!)
+        let part_ratio0 = Partition {
+            table: "auto_text_probe".to_string(),
+            columns: vec![url_col, rand_col, dict_col, lz4_col],
+        };
+        let mut buf0 = Vec::new();
+        ParquetWriter::new(&mut buf0)
+            .with_compression(WriterCompression::Auto(ZstdLevel::try_new(1).unwrap()))
+            .with_row_group_size(Some(n))
+            .with_row_group_max_bytes(None)
+            .with_min_compression_ratio(0.0)
+            .finish(part_ratio0)
+            .unwrap();
+        let meta0 = read_metadata(&mut Cursor::new(&buf0)).unwrap();
+        let cols0 = meta0.row_groups[0].columns();
+        assert_eq!(
+            cols0[0].compression(),
+            Compression::Zstd,
+            "high-compressibility URL text must upgrade to ZSTD under AUTO"
+        );
+        assert_eq!(
+            cols0[1].compression(),
+            Compression::Lz4Raw,
+            "random high-entropy text must stay on LZ4_RAW when ratio fallback is off"
+        );
+        assert_eq!(
+            cols0[2].compression(),
+            Compression::Lz4Raw,
+            "LZ4-compressible RLE_DICTIONARY VARCHAR must stay on LZ4_RAW"
+        );
+
+        // With min_compression_ratio = 1.2: random text falls back to Uncompressed, URL stays Zstd.
+        let part_ratio12 = Partition {
+            table: "auto_text_probe_ratio".to_string(),
+            columns: vec![url_col, rand_col, dict_col],
+        };
+        let mut buf12 = Vec::new();
+        ParquetWriter::new(&mut buf12)
+            .with_compression(WriterCompression::Auto(ZstdLevel::try_new(1).unwrap()))
+            .with_row_group_size(Some(n))
+            .with_row_group_max_bytes(None)
+            .with_min_compression_ratio(1.2)
+            .finish(part_ratio12)
+            .unwrap();
+        let meta12 = read_metadata(&mut Cursor::new(&buf12)).unwrap();
+        let cols12 = meta12.row_groups[0].columns();
+        assert_eq!(cols12[0].compression(), Compression::Zstd);
+        assert_eq!(cols12[1].compression(), Compression::Uncompressed);
+        assert_eq!(cols12[2].compression(), Compression::Lz4Raw);
+
+        use parquet2::metadata::Descriptor;
+        use parquet2::page::DataPageHeaderV1;
+        use parquet2::schema::types::PrimitiveType;
+        // Verify direct `resolve_column_chunk_compression` stays Lz4Raw on a 48 KiB high-entropy
+        // page where ZSTD does not save >= 40% over LZ4.
+        let vc_pt = ParquetType::PrimitiveType(PrimitiveType::from_physical(
+            "s".into(),
+            PhysicalType::ByteArray,
+        ));
+        let mut low_gain_buf = Vec::with_capacity(48 * 1024);
+        for _ in 0..(48 * 1024 / 8) {
+            low_gain_buf.extend_from_slice(&next_u64().to_le_bytes());
+        }
+        let low_gain_page = Page::Data(DataPage::new(
+            DataPageHeader::V1(DataPageHeaderV1 {
+                num_values: 4096,
+                encoding: Encoding::Plain.into(),
+                definition_level_encoding: Encoding::Rle.into(),
+                repetition_level_encoding: Encoding::Rle.into(),
+                statistics: None,
+            }),
+            low_gain_buf,
+            Descriptor {
+                primitive_type: PrimitiveType::from_physical("s".into(), PhysicalType::ByteArray),
+                max_def_level: 0,
+                max_rep_level: 0,
+            },
+            None,
+        ));
+        assert_eq!(
+            resolve_column_chunk_compression(
+                WriterCompression::Auto(ZstdLevel::try_new(1).unwrap()),
+                &vc_pt,
+                ColumnTypeTag::Varchar,
+                &[low_gain_page],
+                1.2,
+            ),
+            CompressionOptions::Lz4Raw
+        );
     }
 }

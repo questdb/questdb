@@ -138,9 +138,30 @@ public final class ScanPlan extends LeafPlan {
      * replaces.
      */
     public void addReferencedColumns(ScanPlan other) {
-        referencedColumnIndexes.addAll(other.referencedColumnIndexes);
-        referencedColumnNames.addAll(other.referencedColumnNames);
-        referencedColumnPositions.addAll(other.referencedColumnPositions);
+        if (this == other) {
+            return;
+        }
+        for (int i = 0, n = other.referencedColumnIndexes.size(); i < n; i++) {
+            final int colIdx = other.referencedColumnIndexes.getQuick(i);
+            final CharSequence colName = other.referencedColumnNames.getQuick(i);
+            final int colPos = other.referencedColumnPositions.getQuick(i);
+            if (!hasReferencedColumn(colIdx, colName, colPos)) {
+                referencedColumnIndexes.add(colIdx);
+                referencedColumnNames.add(colName);
+                referencedColumnPositions.add(colPos);
+            }
+        }
+    }
+
+    private boolean hasReferencedColumn(int colIdx, CharSequence colName, int colPos) {
+        for (int i = 0, n = referencedColumnIndexes.size(); i < n; i++) {
+            if (referencedColumnIndexes.getQuick(i) == colIdx
+                    && referencedColumnPositions.getQuick(i) == colPos
+                    && Chars.equals(referencedColumnNames.getQuick(i), colName)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     @Override

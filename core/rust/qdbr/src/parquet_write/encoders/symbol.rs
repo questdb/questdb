@@ -40,7 +40,7 @@ use rapidhash::RapidHashMap;
 
 use qdb_core::col_type::{ColumnType, ColumnTypeTag};
 
-use crate::parquet::error::{fmt_err, ParquetErrorReason, ParquetResult};
+use crate::parquet::error::{fmt_err, ParquetResult};
 use crate::parquet_write::encoders::helpers::{
     column_chunk_row_count, lock_bloom_set, page_row_windows, partition_chunk_slice,
     rows_per_primitive_page, write_utf8_from_utf16_iter, FlatValidity,
@@ -363,8 +363,7 @@ fn read_symbol_to_utf8(
         .iter()
         .map(|b| u16::from_le_bytes([b[0], b[1]]));
 
-    let utf8_len = write_utf8_from_utf16_iter(dest, utf16_iter)
-        .map_err(|e| ParquetErrorReason::Utf16Decode(e).into_err())?;
+    let utf8_len = write_utf8_from_utf16_iter(dest, utf16_iter);
     Ok(utf8_len)
 }
 

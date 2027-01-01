@@ -58,6 +58,7 @@ import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ColumnExpression;
 import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.griffin.plan.logical.FunctionExpression;
+import io.questdb.griffin.plan.logical.TypeExpression;
 import io.questdb.std.CharSequenceHashSet;
 import io.questdb.std.Decimal128;
 import io.questdb.std.Decimal256;
@@ -392,6 +393,28 @@ final class NativeSetLowering {
         final ObjList<BoundExpression> args = new ObjList<>(2);
         args.add(key);
         args.add(when);
+        FunctionResolver.convertTemporalText(overload, new FunctionResolver.TemporalTextArguments<RuntimeException>() {
+            @Override
+            public void convertArgument(int index, FunctionFactoryDescriptor conversion, int type) {
+                final int position = positions.getQuick(index);
+                args.setQuick(index, new FunctionExpression().ofConversion(conversion, args.getQuick(index), new TypeExpression().of(type, position), position));
+            }
+
+            @Override
+            public int getArgumentCount() {
+                return args.size();
+            }
+
+            @Override
+            public int getArgumentFlags(int index) {
+                return args.getQuick(index).getFunctionFlags();
+            }
+
+            @Override
+            public int getArgumentType(int index) {
+                return args.getQuick(index).getDataType();
+            }
+        }, false);
         return new FunctionExpression().of(overload, args, positions, ColumnType.BOOLEAN, 0, when.getPosition());
     }
 

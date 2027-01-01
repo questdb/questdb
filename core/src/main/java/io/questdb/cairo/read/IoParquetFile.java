@@ -1607,6 +1607,9 @@ public final class IoParquetFile implements ChunkSource {
             int rangeCount = 0;
             for (long i = 0; i < colPairs; i++) {
                 final int colIdx = columns.get(2L * i);
+                if (colIdx < 0) {
+                    continue;
+                }
                 final long lo = file.getChunkOffset(rowGroup, colIdx);
                 final long size = file.getChunkSize(rowGroup, colIdx);
                 if (lo < 0 || size < 0 || lo > fileSize - size) {
@@ -1635,59 +1638,66 @@ public final class IoParquetFile implements ChunkSource {
             final long alignment = file.getReadAlignment();
             plan.of(plannedRangesView, alignment, gapBytes);
             memory.allocate(plan.getReadBytes(), alignment);
+            boolean readOk = false;
+            try {
+                long extentAddr = memory.getAddress();
+                for (int i = 0, n = plan.getExtentCount(); i < n; i++) {
+                    final long alignedLo = plan.getAlignedLo(i);
+                    final long alignedHi = plan.getAlignedHi(i);
+                    final long targetHi = Math.min(alignedHi, fileSize);
+                    long pos = alignedLo;
+                    long dst = extentAddr;
+                    while (pos < targetHi) {
+                        final long toRead = Math.min(MAX_READ_BYTES, alignedHi - pos);
+                        final long bytesRead = file.ff.read(fd, dst, toRead, pos);
+                        if (bytesRead < 0) {
+                            throw CairoException.critical(file.ff.errno())
+                                    .put("could not read parquet file [path=").put(file.path)
+                                    .put(", rowGroup=").put(rowGroup)
+                                    .put(", offset=").put(pos)
+                                    .put(", size=").put(toRead)
+                                    .put(']');
+                        }
+                        if (bytesRead == 0) {
+                            throw CairoException.nonCritical()
+                                    .put("parquet file changed while it was read [path=").put(file.path)
+                                    .put(", rowGroup=").put(rowGroup)
+                                    .put(", offset=").put(pos)
+                                    .put(", expectedHi=").put(targetHi)
+                                    .put(']');
+                        }
+                        pos += bytesRead;
+                        dst += bytesRead;
+                    }
+                    extents.add(alignedLo);
+                    extents.add(alignedHi);
+                    extents.add(extentAddr);
+                    final long prevLast = readRanges.size() - 1;
+                    if (prevLast > 0 && readRanges.get(prevLast) >= alignedLo) {
+                        readRanges.set(prevLast, Math.max(readRanges.get(prevLast), targetHi));
+                    } else {
+                        readRanges.add(alignedLo);
+                        readRanges.add(targetHi);
+                    }
+                    extentAddr += alignedHi - alignedLo;
+                }
+                file.verifyUnchanged();
 
-            long extentAddr = memory.getAddress();
-            for (int i = 0, n = plan.getExtentCount(); i < n; i++) {
-                final long alignedLo = plan.getAlignedLo(i);
-                final long alignedHi = plan.getAlignedHi(i);
-                final long targetHi = Math.min(alignedHi, fileSize);
-                long pos = alignedLo;
-                long dst = extentAddr;
-                while (pos < targetHi) {
-                    final long toRead = Math.min(MAX_READ_BYTES, alignedHi - pos);
-                    final long bytesRead = file.ff.read(fd, dst, toRead, pos);
-                    if (bytesRead < 0) {
-                        throw CairoException.critical(file.ff.errno())
-                                .put("could not read parquet file [path=").put(file.path)
-                                .put(", rowGroup=").put(rowGroup)
-                                .put(", offset=").put(pos)
-                                .put(", size=").put(toRead)
-                                .put(']');
-                    }
-                    if (bytesRead == 0) {
-                        throw CairoException.nonCritical()
-                                .put("parquet file changed while it was read [path=").put(file.path)
-                                .put(", rowGroup=").put(rowGroup)
-                                .put(", offset=").put(pos)
-                                .put(", expectedHi=").put(targetHi)
-                                .put(']');
-                    }
-                    pos += bytesRead;
-                    dst += bytesRead;
+                header.set(0, extents.getAddress());
+                header.set(1, extents.size() / 3);
+                header.set(2, readRanges.getAddress());
+                header.set(3, readRanges.size() / 2);
+                header.set(4, gapBytes);
+                header.set(5, 0);
+                header.set(6, 0);
+                header.set(7, 0);
+                readOk = true;
+                return header.getAddress();
+            } finally {
+                if (!readOk) {
+                    memory.free();
                 }
-                extents.add(alignedLo);
-                extents.add(alignedHi);
-                extents.add(extentAddr);
-                final long prevLast = readRanges.size() - 1;
-                if (prevLast > 0 && readRanges.get(prevLast) >= alignedLo) {
-                    readRanges.set(prevLast, Math.max(readRanges.get(prevLast), targetHi));
-                } else {
-                    readRanges.add(alignedLo);
-                    readRanges.add(targetHi);
-                }
-                extentAddr += alignedHi - alignedLo;
             }
-            file.verifyUnchanged();
-
-            header.set(0, extents.getAddress());
-            header.set(1, extents.size() / 3);
-            header.set(2, readRanges.getAddress());
-            header.set(3, readRanges.size() / 2);
-            header.set(4, gapBytes);
-            header.set(5, 0);
-            header.set(6, 0);
-            header.set(7, 0);
-            return header.getAddress();
         }
 
         public void releaseMemory() {

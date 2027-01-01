@@ -238,10 +238,12 @@ public class ReadCsvRecordCursorFactory extends ProjectableRecordCursorFactory i
      */
     public static final class FileIdentity {
         public static final int PREFIX_HASH_BYTES = 4096;
+        public static final int SUFFIX_HASH_BYTES = 4096;
 
         private final long ctimeNsec;
         private final long ctimeSec;
         private final long dev;
+        private final boolean endsWithNewline;
         private final boolean hasStat;
         private final long ino;
         private final long lastModifiedMillis;
@@ -249,6 +251,7 @@ public class ReadCsvRecordCursorFactory extends ProjectableRecordCursorFactory i
         private final long mtimeSec;
         private final long prefixHash;
         private final long size;
+        private final long suffixHash;
 
         public static FileIdentity capture(
                 FilesFacade ff,
@@ -259,9 +262,77 @@ public class ReadCsvRecordCursorFactory extends ProjectableRecordCursorFactory i
                 long prefixAddr,
                 long prefixLen
         ) {
-            final long hash = prefixLen > 0 && prefixAddr != 0
-                    ? Hash.hashMem64(prefixAddr, Math.min(prefixLen, PREFIX_HASH_BYTES))
-                    : 0L;
+            return capture(ff, fd, path, fileSize, statBuf, prefixAddr, prefixLen, false);
+        }
+
+        public static FileIdentity captureFromFd(
+                FilesFacade ff,
+                long fd,
+                LPSZ path,
+                long fileSize,
+                long statBuf,
+                boolean isDirectIo
+        ) {
+            return capture(ff, fd, path, fileSize, statBuf, 0, 0, isDirectIo);
+        }
+
+        public static FileIdentity capture(
+                FilesFacade ff,
+                long fd,
+                LPSZ path,
+                long fileSize,
+                long statBuf,
+                long prefixAddr,
+                long prefixLen,
+                boolean isDirectIo
+        ) {
+            final long prefixWant = Math.min(fileSize, PREFIX_HASH_BYTES);
+            final long suffixWant = Math.min(fileSize, SUFFIX_HASH_BYTES);
+            long hash = 0L;
+            long tailHash = 0L;
+            boolean hasTrailingNewline = false;
+            boolean needPrefixRead = prefixWant > 0 && (prefixAddr == 0 || prefixLen < prefixWant);
+            boolean needSuffixRead = suffixWant > 0 && (prefixAddr == 0 || prefixLen < fileSize);
+
+            if (prefixWant > 0 && !needPrefixRead) {
+                hash = Hash.hashMem64(prefixAddr, prefixWant);
+            }
+            if (suffixWant > 0 && !needSuffixRead) {
+                final long suffixStart = fileSize - suffixWant;
+                tailHash = Hash.hashMem64(prefixAddr + suffixStart, suffixWant);
+                hasTrailingNewline = Unsafe.getByte(prefixAddr + fileSize - 1) == (byte) '\n';
+            }
+
+            if (needPrefixRead || needSuffixRead) {
+                final long alignment = isDirectIo ? Files.DIRECT_IO_ALIGNMENT : 1L;
+                final long maxSpan = Math.max(prefixWant, suffixWant) + alignment;
+                final long allocSize = alignUp(maxSpan, alignment) + alignment;
+                final long rawBuf = Unsafe.malloc(allocSize, MemoryTag.NATIVE_TEXT_PARSER_RSS);
+                try {
+                    final long alignedBuf = alignment > 1 ? ((rawBuf + alignment - 1) & -alignment) : rawBuf;
+                    if (needPrefixRead) {
+                        final long readLen = alignUp(prefixWant, alignment);
+                        final long n = ff.read(fd, alignedBuf, readLen, 0);
+                        if (n >= prefixWant) {
+                            hash = Hash.hashMem64(alignedBuf, prefixWant);
+                        }
+                    }
+                    if (needSuffixRead) {
+                        final long suffixOff = fileSize - suffixWant;
+                        final long alignedOff = alignment > 1 ? (suffixOff & -alignment) : suffixOff;
+                        final long delta = suffixOff - alignedOff;
+                        final long readLen = alignUp(delta + suffixWant, alignment);
+                        final long n = ff.read(fd, alignedBuf, readLen, alignedOff);
+                        if (n >= delta + suffixWant) {
+                            tailHash = Hash.hashMem64(alignedBuf + delta, suffixWant);
+                            hasTrailingNewline = Unsafe.getByte(alignedBuf + delta + suffixWant - 1) == (byte) '\n';
+                        }
+                    }
+                } finally {
+                    Unsafe.free(rawBuf, allocSize, MemoryTag.NATIVE_TEXT_PARSER_RSS);
+                }
+            }
+
             if (!Os.isWindows() && ff.isCachingSafe() && statBuf != 0
                     && ParquetFooterCache.fstatFileIdentity(Files.toOsFd(fd), statBuf) == 0) {
                 final long statSize = Unsafe.getLong(statBuf + 2L * Long.BYTES);
@@ -276,11 +347,13 @@ public class ReadCsvRecordCursorFactory extends ProjectableRecordCursorFactory i
                             Unsafe.getLong(statBuf + 6L * Long.BYTES),
                             -1L,
                             hash,
+                            tailHash,
+                            hasTrailingNewline,
                             true
                     );
                 }
             }
-            return new FileIdentity(0, 0, fileSize, 0, 0, 0, 0, ff.getLastModified(path), hash, false);
+            return new FileIdentity(0, 0, fileSize, 0, 0, 0, 0, ff.getLastModified(path), hash, tailHash, hasTrailingNewline, false);
         }
 
         private FileIdentity(
@@ -293,6 +366,8 @@ public class ReadCsvRecordCursorFactory extends ProjectableRecordCursorFactory i
                 long ctimeNsec,
                 long lastModifiedMillis,
                 long prefixHash,
+                long suffixHash,
+                boolean endsWithNewline,
                 boolean hasStat
         ) {
             this.dev = dev;
@@ -304,6 +379,8 @@ public class ReadCsvRecordCursorFactory extends ProjectableRecordCursorFactory i
             this.ctimeNsec = ctimeNsec;
             this.lastModifiedMillis = lastModifiedMillis;
             this.prefixHash = prefixHash;
+            this.suffixHash = suffixHash;
+            this.endsWithNewline = endsWithNewline;
             this.hasStat = hasStat;
         }
 
@@ -319,17 +396,106 @@ public class ReadCsvRecordCursorFactory extends ProjectableRecordCursorFactory i
         }
 
         /**
-         * Verifies that an already-open descriptor still has the same inode, size, and
-         * data modification time captured at compile time. Omits {@code ctime} so an
-         * atomic rename/unlink of the directory entry does not spuriously fail an
-         * in-flight read while in-place writes and truncations are detected.
+         * Verifies that {@code path} still resolves to the same POSIX device and inode as this
+         * identity. Used before and after native path-based readers to detect concurrent replacement.
+         */
+        public boolean matchesPathInode(FilesFacade ff, LPSZ path, long statBuf) {
+            if (!hasStat) {
+                return true;
+            }
+            if (Os.isWindows() || !ff.isCachingSafe() || statBuf == 0) {
+                return false;
+            }
+            final long probeFd = ff.openRONoCache(path);
+            if (probeFd < 0) {
+                return false;
+            }
+            try {
+                if (ParquetFooterCache.fstatFileIdentity(Files.toOsFd(probeFd), statBuf) != 0) {
+                    return false;
+                }
+                return Unsafe.getLong(statBuf) == dev && Unsafe.getLong(statBuf + Long.BYTES) == ino;
+            } finally {
+                ff.close(probeFd);
+            }
+        }
+
+        /**
+         * Verifies that an already-open descriptor still matches its captured snapshot.
+         * Shrinks and in-place overwrites fail; append-only growth past a newline boundary is
+         * allowed when the inode is unchanged and the first/last 4 KiB checksums of {@code [0, size)}
+         * still match.
          */
         public boolean matchesOpenFdData(FilesFacade ff, long fd, LPSZ path, long currentSize, long statBuf) {
-            return matchesStatInternal(ff, fd, path, currentSize, statBuf, false);
+            return matchesOpenFdData(ff, fd, path, currentSize, statBuf, false);
+        }
+
+        public boolean matchesOpenFdData(FilesFacade ff, long fd, LPSZ path, long currentSize, long statBuf, boolean isDirectIo) {
+            if (currentSize < size) {
+                return false;
+            }
+            if (currentSize == size) {
+                return matchesStatInternal(ff, fd, path, currentSize, statBuf, false);
+            }
+            // File grew during read: allow append-only completion only when the snapshot ended at a
+            // newline boundary, the inode is unchanged, and the prefix/suffix checksums still match.
+            if (size <= 0 || !endsWithNewline) {
+                return false;
+            }
+            if (hasStat) {
+                if (Os.isWindows() || !ff.isCachingSafe() || statBuf == 0
+                        || ParquetFooterCache.fstatFileIdentity(Files.toOsFd(fd), statBuf) != 0) {
+                    return false;
+                }
+                if (Unsafe.getLong(statBuf) != dev || Unsafe.getLong(statBuf + Long.BYTES) != ino) {
+                    return false;
+                }
+            }
+            return verifyPrefixAndSuffix(ff, fd, isDirectIo);
         }
 
         public boolean matchesStat(FilesFacade ff, long fd, LPSZ path, long currentSize, long statBuf) {
             return matchesStatInternal(ff, fd, path, currentSize, statBuf, true);
+        }
+
+        private static long alignUp(long value, long alignment) {
+            if (alignment <= 1) {
+                return value;
+            }
+            return (value + alignment - 1) & -alignment;
+        }
+
+        private boolean verifyPrefixAndSuffix(FilesFacade ff, long fd, boolean isDirectIo) {
+            final long prefixWant = Math.min(size, PREFIX_HASH_BYTES);
+            final long suffixWant = Math.min(size, SUFFIX_HASH_BYTES);
+            final long alignment = isDirectIo ? Files.DIRECT_IO_ALIGNMENT : 1L;
+            final long maxSpan = Math.max(prefixWant, suffixWant) + alignment;
+            final long allocSize = alignUp(maxSpan, alignment) + alignment;
+            final long rawBuf = Unsafe.malloc(allocSize, MemoryTag.NATIVE_TEXT_PARSER_RSS);
+            try {
+                final long alignedBuf = alignment > 1 ? ((rawBuf + alignment - 1) & -alignment) : rawBuf;
+                final long prefixReadLen = alignUp(prefixWant, alignment);
+                final long nPrefix = ff.read(fd, alignedBuf, prefixReadLen, 0);
+                if (nPrefix < prefixWant || Hash.hashMem64(alignedBuf, prefixWant) != prefixHash) {
+                    return false;
+                }
+                if (size <= PREFIX_HASH_BYTES) {
+                    return Unsafe.getByte(alignedBuf + size - 1) == (byte) '\n'
+                            && Hash.hashMem64(alignedBuf, suffixWant) == suffixHash;
+                }
+                final long suffixOff = size - suffixWant;
+                final long alignedOff = alignment > 1 ? (suffixOff & -alignment) : suffixOff;
+                final long delta = suffixOff - alignedOff;
+                final long suffixReadLen = alignUp(delta + suffixWant, alignment);
+                final long nSuffix = ff.read(fd, alignedBuf, suffixReadLen, alignedOff);
+                if (nSuffix < delta + suffixWant) {
+                    return false;
+                }
+                return Unsafe.getByte(alignedBuf + delta + suffixWant - 1) == (byte) '\n'
+                        && Hash.hashMem64(alignedBuf + delta, suffixWant) == suffixHash;
+            } finally {
+                Unsafe.free(rawBuf, allocSize, MemoryTag.NATIVE_TEXT_PARSER_RSS);
+            }
         }
 
         private boolean matchesStatInternal(

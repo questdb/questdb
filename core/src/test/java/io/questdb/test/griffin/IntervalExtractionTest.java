@@ -777,6 +777,52 @@ public class IntervalExtractionTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testInTimestampsPreferredOverOpenRangeDisjunction() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE ts_union (ts TIMESTAMP, id INT) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO ts_union VALUES
+                        ('2024-01-01T00:00:00.000000Z', 1),
+                        ('2024-01-01T01:00:00.000000Z', 2),
+                        ('2024-01-02T00:00:00.000000Z', 3),
+                        ('2024-01-03T00:00:00.000000Z', 4)
+                    """);
+
+            final String expected = """
+                    id\tts
+                    2\t2024-01-01T01:00:00.000000Z
+                    3\t2024-01-02T00:00:00.000000Z
+                    """;
+            final String[] queries = {
+                    "SELECT id, ts FROM ts_union WHERE ts IN ('2024-01-01T01:00:00.000000Z', '2024-01-02T00:00:00.000000Z') AND (ts < '2030-01-01' OR ts > '2040-01-01')",
+                    "SELECT id, ts FROM ts_union WHERE (ts < '2030-01-01' OR ts > '2040-01-01') AND ts IN ('2024-01-01T01:00:00.000000Z', '2024-01-02T00:00:00.000000Z')"
+            };
+            final QueryEngine prev = sqlExecutionContext.getQueryEngine();
+            try {
+                for (QueryEngine eng : new QueryEngine[]{QueryEngine.LEGACY, QueryEngine.BATCH}) {
+                    sqlExecutionContext.setQueryEngine(eng);
+                    for (String sql : queries) {
+                        try (RecordCursorFactory factory = select(sql)) {
+                            final TextPlanSink plan = new TextPlanSink();
+                            plan.of(factory, sqlExecutionContext);
+                            final String text = plan.getSink().toString();
+                            TestUtils.assertContains(text, eng == QueryEngine.BATCH ? "Interval Scan" : "Interval forward scan");
+                            // Bounded point intervals from IN must be chosen over the open range (-inf, 2030) U (2040, +inf).
+                            TestUtils.assertContains(text, "2024-01-01T01:00:00");
+                            TestUtils.assertContains(text, "2024-01-02T00:00:00");
+                            Assert.assertFalse("open range must not dominate bounded IN intervals:\n" + text,
+                                    text.contains("intervals: [(\"MIN\",\"2030"));
+                            assertRowsOnly(factory, expected);
+                        }
+                    }
+                }
+            } finally {
+                sqlExecutionContext.setQueryEngine(prev);
+            }
+        });
+    }
+
+    @Test
     public void testTimestampEqualityDisjunctionUsesIntervalUnion() throws Exception {
         for (boolean isNanos : new boolean[]{false, true}) {
             assertMemoryLeak(() -> {

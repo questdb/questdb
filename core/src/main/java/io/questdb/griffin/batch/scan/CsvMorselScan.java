@@ -1032,7 +1032,7 @@ public final class CsvMorselScan implements MorselScan {
                 throw CairoException.critical(ff.errno())
                         .put("could not read CSV file size [path=").put(path).put(']');
             }
-            if (!fileIdentity.matchesOpenFdData(ff, fd, path.$(), currentSize, statBuf)) {
+            if (!fileIdentity.matchesOpenFdData(ff, fd, path.$(), currentSize, statBuf, openMode == OPEN_DIRECT)) {
                 throw CairoException.nonCritical()
                         .put("CSV file changed while it was read [path=").put(path).put(']');
             }
@@ -1098,8 +1098,7 @@ public final class CsvMorselScan implements MorselScan {
                     final LPSZ lpsz = path.$();
                     openedFd = switch (openMode) {
                         case OPEN_DIRECT -> ff.openRODirect(lpsz);
-                        case OPEN_NO_CACHE -> ff.openRONoCache(lpsz);
-                        default -> ff.openRO(lpsz);
+                        default -> ff.openRONoCache(lpsz);
                     };
                     if (openedFd < 0) {
                         throw CairoException.critical(ff.errno())

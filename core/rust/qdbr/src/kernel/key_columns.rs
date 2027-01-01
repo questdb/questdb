@@ -35,9 +35,9 @@
 //!   agree.
 //!
 //! Every input of a kernel brings a key column in one type; the planner converts. Values
-//! are equal when their bytes are, as they are to the record sinks of LEGACY: -0.0
-//! differs from 0.0, and NULL equals NULL. A key column may ask instead that NULL
-//! equals nothing.
+//! are equal when their bytes are, with `FLOAT` and `DOUBLE` keys canonicalized on read so
+//! `-0.0` equals `+0.0` and all `NaN` bit patterns share the canonical quiet `NaN` bits;
+//! NULL equals NULL unless a key column asks that NULL equals nothing.
 //!
 //! A key of microseconds also reads a column of nanoseconds. A time between two
 //! microseconds has no value in that key: its row equals nothing, whatever NULL equals.
@@ -91,7 +91,7 @@ use std::hint::select_unpredictable;
 use std::ops::{Deref, DerefMut};
 use std::simd::cmp::SimdPartialEq;
 use std::simd::num::{SimdFloat, SimdUint};
-use std::simd::{f64x8, u64x8, u8x16};
+use std::simd::{f32x16, f64x8, u32x16, u64x8, u8x16, Select};
 use std::slice;
 pub use symbols::{
     has_place_for_each, BuildSymbols, Name, SymbolIndex, SymbolKeys, Translation, Translator,
@@ -1104,6 +1104,11 @@ impl KeyReader {
             } else {
                 // SAFETY: forwarded to the caller.
                 unsafe { reader.read(&desc, column, rows, tier) }?;
+                match reader.ty() {
+                    SqlType::FLOAT => canonicalize_f32_reader(reader, tier)?,
+                    SqlType::DOUBLE => canonicalize_f64_reader(reader, tier)?,
+                    _ => {}
+                }
             }
             if is_finer {
                 self.is_unequal.resize(rows, false)?;
@@ -1173,6 +1178,11 @@ impl KeyReader {
         self.has_unequal = false;
         // SAFETY: forwarded to the caller.
         unsafe { self.readers[0].read(desc, column, rows, tier) }?;
+        match self.readers[0].ty() {
+            SqlType::FLOAT => canonicalize_f32_reader(&mut self.readers[0], tier)?,
+            SqlType::DOUBLE => canonicalize_f64_reader(&mut self.readers[0], tier)?,
+            _ => {}
+        }
         self.fill_words(rows, SymbolKeys::Own, tier)
     }
 
@@ -1251,6 +1261,11 @@ impl KeyReader {
             } else {
                 // SAFETY: as above.
                 unsafe { self.readers[0].read(&pending.desc, pending.column, pending.rows, tier) }?;
+                match ty {
+                    SqlType::FLOAT => canonicalize_f32_reader(&mut self.readers[0], tier)?,
+                    SqlType::DOUBLE => canonicalize_f64_reader(&mut self.readers[0], tier)?,
+                    _ => {}
+                }
             }
         }
         let Self {
@@ -2674,6 +2689,142 @@ unsafe fn has_same_bytes(a: u64, b: u64, size: usize) -> bool {
     }
 }
 
+/// Returns the first index holding `-0.0` or a non-canonical `NaN` in an `f32` slice, or `None`
+/// when all values are already canonical (allowing zero-copy borrowing).
+struct FindNonCanonicalF32<'a>(&'a [f32]);
+
+impl SimdTask for FindNonCanonicalF32<'_> {
+    type Output = Option<usize>;
+
+    #[inline(always)]
+    fn run<S: Simd>(self, _simd: S) -> Option<usize> {
+        const NEG_ZERO: u32 = (-0.0f32).to_bits();
+        const CANON_NAN: u32 = f32::NAN.to_bits();
+        let neg_zero = u32x16::splat(NEG_ZERO);
+        let canon_nan = u32x16::splat(CANON_NAN);
+        let (chunks, tail) = self.0.as_chunks::<16>();
+        for (i, ch) in chunks.iter().enumerate() {
+            let v = f32x16::from_array(*ch);
+            let bits = v.to_bits();
+            let bad = bits.simd_eq(neg_zero) | (v.is_nan() & bits.simd_ne(canon_nan));
+            if bad.any() {
+                return Some(i * 16);
+            }
+        }
+        let base = chunks.len() * 16;
+        for (i, &x) in tail.iter().enumerate() {
+            let bits = x.to_bits();
+            if bits == NEG_ZERO || (x.is_nan() && bits != CANON_NAN) {
+                return Some(base + i);
+            }
+        }
+        None
+    }
+}
+
+/// Branchlessly canonicalizes `-0.0 -> +0.0` and all `NaN` bit patterns to `f32::NAN`.
+struct CanonicalizeF32<'a>(&'a mut [f32]);
+
+impl SimdTask for CanonicalizeF32<'_> {
+    type Output = ();
+
+    #[inline(always)]
+    fn run<S: Simd>(self, _simd: S) {
+        let zero = f32x16::splat(0.0);
+        let canon_nan = f32x16::splat(f32::NAN);
+        let (chunks, tail) = self.0.as_chunks_mut::<16>();
+        for ch in chunks {
+            let v = f32x16::from_array(*ch) + zero;
+            let out = v.is_nan().select(canon_nan, v);
+            *ch = out.to_array();
+        }
+        for slot in tail {
+            let x = *slot + 0.0;
+            *slot = if x.is_nan() { f32::NAN } else { x };
+        }
+    }
+}
+
+/// Returns the first index holding `-0.0` or a non-canonical `NaN` in an `f64` slice, or `None`
+/// when all values are already canonical (allowing zero-copy borrowing).
+struct FindNonCanonicalF64<'a>(&'a [f64]);
+
+impl SimdTask for FindNonCanonicalF64<'_> {
+    type Output = Option<usize>;
+
+    #[inline(always)]
+    fn run<S: Simd>(self, _simd: S) -> Option<usize> {
+        const NEG_ZERO: u64 = (-0.0f64).to_bits();
+        const CANON_NAN: u64 = f64::NAN.to_bits();
+        let neg_zero = u64x8::splat(NEG_ZERO);
+        let canon_nan = u64x8::splat(CANON_NAN);
+        let (chunks, tail) = self.0.as_chunks::<8>();
+        for (i, ch) in chunks.iter().enumerate() {
+            let v = f64x8::from_array(*ch);
+            let bits = v.to_bits();
+            let bad = bits.simd_eq(neg_zero) | (v.is_nan() & bits.simd_ne(canon_nan));
+            if bad.any() {
+                return Some(i * 8);
+            }
+        }
+        let base = chunks.len() * 8;
+        for (i, &x) in tail.iter().enumerate() {
+            let bits = x.to_bits();
+            if bits == NEG_ZERO || (x.is_nan() && bits != CANON_NAN) {
+                return Some(base + i);
+            }
+        }
+        None
+    }
+}
+
+/// Branchlessly canonicalizes `-0.0 -> +0.0` and all `NaN` bit patterns to `f64::NAN`.
+struct CanonicalizeF64<'a>(&'a mut [f64]);
+
+impl SimdTask for CanonicalizeF64<'_> {
+    type Output = ();
+
+    #[inline(always)]
+    fn run<S: Simd>(self, _simd: S) {
+        let zero = f64x8::splat(0.0);
+        let canon_nan = f64x8::splat(f64::NAN);
+        let (chunks, tail) = self.0.as_chunks_mut::<8>();
+        for ch in chunks {
+            let v = f64x8::from_array(*ch) + zero;
+            let out = v.is_nan().select(canon_nan, v);
+            *ch = out.to_array();
+        }
+        for slot in tail {
+            let x = *slot + 0.0;
+            *slot = if x.is_nan() { f64::NAN } else { x };
+        }
+    }
+}
+
+/// Canonicalizes `-0.0` and non-canonical `NaN` bit patterns in a `FLOAT` [`ColumnReader`],
+/// staying zero-copy when every value in the batch is already canonical.
+#[inline]
+fn canonicalize_f32_reader(reader: &mut ColumnReader, tier: Tier) -> KernelResult<()> {
+    let values = reader.vector().values::<f32>()?;
+    if let Some(first) = dispatch(tier, FindNonCanonicalF32(values)) {
+        let owned = reader.values_mut::<f32>()?;
+        dispatch(tier, CanonicalizeF32(&mut owned[first..]));
+    }
+    Ok(())
+}
+
+/// Canonicalizes `-0.0` and non-canonical `NaN` bit patterns in a `DOUBLE` [`ColumnReader`],
+/// staying zero-copy when every value in the batch is already canonical.
+#[inline]
+fn canonicalize_f64_reader(reader: &mut ColumnReader, tier: Tier) -> KernelResult<()> {
+    let values = reader.vector().values::<f64>()?;
+    if let Some(first) = dispatch(tier, FindNonCanonicalF64(values)) {
+        let owned = reader.values_mut::<f64>()?;
+        dispatch(tier, CanonicalizeF64(&mut owned[first..]));
+    }
+    Ok(())
+}
+
 /// Turns nanoseconds into the microseconds they equal, or into NULL, and marks each time
 /// that equals none.
 struct ToMicros<'a> {
@@ -3334,6 +3485,303 @@ mod tests {
                         isa.name()
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn key_reader_canonicalizes_float_and_double_nans_and_signed_zero() {
+        use crate::allocator::TestAllocatorState;
+        use crate::kernel::expr::tests::fixed;
+
+        let tas = TestAllocatorState::new();
+        let alloc = tas.allocator();
+
+        // Mix +NaN, -NaN, quiet/signaling payload NaNs, -0.0, +0.0, +/-Inf, and finite values
+        // across >= 32 rows so both SIMD chunks and scalar tails run.
+        let f64_vals: Vec<f64> = vec![
+            f64::NAN,
+            f64::from_bits(0xFFF8_0000_0000_0000), // -qNaN (e.g. -d)
+            f64::from_bits(0x7FF0_0000_0000_0001), // +sNaN
+            f64::from_bits(0xFFF8_0000_0000_0042), // -payload NaN
+            -0.0,
+            0.0,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            1.5,
+            -2.25,
+            f64::NAN,
+            -0.0,
+            0.0,
+            f64::from_bits(0x7FF8_0000_0000_1234),
+            42.0,
+            -42.0,
+            -0.0,
+            f64::from_bits(0xFFF0_0000_0000_0001),
+            0.0,
+        ];
+        let f32_vals: Vec<f32> = vec![
+            f32::NAN,
+            f32::from_bits(0xFFC0_0000), // -qNaN
+            f32::from_bits(0x7F80_0001), // +sNaN
+            f32::from_bits(0xFFC0_0042), // -payload NaN
+            -0.0,
+            0.0,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            1.5,
+            -2.25,
+            f32::NAN,
+            -0.0,
+            0.0,
+            f32::from_bits(0x7FC0_1234),
+            42.0,
+            -42.0,
+            -0.0,
+            f32::from_bits(0xFF80_0001),
+            0.0,
+        ];
+        let ints: Vec<i32> = vec![7; f64_vals.len()];
+        let rows = f64_vals.len();
+
+        let make_shape = |parts: &[(SqlType, bool)]| {
+            let mut v = AcVec::with_capacity_in(parts.len(), alloc.clone()).unwrap();
+            for &(ty, is_null_equal) in parts {
+                v.push(KeyPart { ty, is_null_equal }).unwrap();
+            }
+            KeyShape::of(v).unwrap()
+        };
+        let is_unequal = |reader: &KeyReader, i: usize| reader.unequal().is_some_and(|u| u[i]);
+
+        for &isa in Isa::ALL {
+            let Ok(tier) = Tier::new(isa) else { continue };
+
+            // 1. Single DOUBLE key (`Word64`), both `is_null_equal = true` and `false`.
+            for is_null_equal in [true, false] {
+                let shape = make_shape(&[(SqlType::DOUBLE, is_null_equal)]);
+                let mut reader = KeyReader::new(&shape, &alloc).unwrap();
+                let cols = [fixed(SqlType::DOUBLE, &f64_vals)];
+                // SAFETY: `cols` stays live across `read`.
+                unsafe {
+                    reader
+                        .read(&shape, &cols, &[0], rows, SymbolKeys::Own, tier)
+                        .unwrap();
+                }
+                let words = reader.words();
+                // All 4 NaN variants produce identical canonical quiet NaN bits.
+                for (i, &w) in words.iter().enumerate().take(4) {
+                    assert_eq!(
+                        w,
+                        f64::NAN.to_bits(),
+                        "f64 NaN row {i} isa={} ne={is_null_equal}",
+                        isa.name()
+                    );
+                    assert_eq!(is_unequal(&reader, i), !is_null_equal);
+                }
+                // -0.0 and +0.0 produce identical canonical +0.0 bits.
+                assert_eq!(words[4], 0.0f64.to_bits(), "f64 -0.0 isa={}", isa.name());
+                assert_eq!(words[5], 0.0f64.to_bits(), "f64 +0.0 isa={}", isa.name());
+                assert!(!is_unequal(&reader, 4) && !is_unequal(&reader, 5));
+                // Tail -0.0 and tail payload NaN also canonicalized.
+                assert_eq!(words[16], 0.0f64.to_bits());
+                assert_eq!(words[17], f64::NAN.to_bits());
+                assert_eq!(words[18], 0.0f64.to_bits());
+                // Input buffer was NOT mutated in place.
+                assert_eq!(f64_vals[4].to_bits(), (-0.0f64).to_bits());
+                assert_eq!(f64_vals[1].to_bits(), 0xFFF8_0000_0000_0000);
+            }
+
+            // 2. Single FLOAT key (`Word32`), both `is_null_equal = true` and `false`.
+            for is_null_equal in [true, false] {
+                let shape = make_shape(&[(SqlType::FLOAT, is_null_equal)]);
+                let mut reader = KeyReader::new(&shape, &alloc).unwrap();
+                let cols = [fixed(SqlType::FLOAT, &f32_vals)];
+                // SAFETY: `cols` stays live across `read`.
+                unsafe {
+                    reader
+                        .read(&shape, &cols, &[0], rows, SymbolKeys::Own, tier)
+                        .unwrap();
+                }
+                let canon_nan_w = f32::NAN.to_bits() as i32 as u64;
+                let words = reader.words();
+                for (i, &w) in words.iter().enumerate().take(4) {
+                    assert_eq!(
+                        w,
+                        canon_nan_w,
+                        "f32 NaN row {i} isa={} ne={is_null_equal}",
+                        isa.name()
+                    );
+                    assert_eq!(is_unequal(&reader, i), !is_null_equal);
+                }
+                assert_eq!(words[4], 0, "f32 -0.0 isa={}", isa.name());
+                assert_eq!(words[5], 0, "f32 +0.0 isa={}", isa.name());
+                assert_eq!(words[16], 0);
+                assert_eq!(words[17], canon_nan_w);
+                assert_eq!(f32_vals[4].to_bits(), (-0.0f32).to_bits());
+                assert_eq!(f32_vals[1].to_bits(), 0xFFC0_0000);
+            }
+
+            // 3. Composite `(DOUBLE, FLOAT, INT)` key (`KeyForm::Hash`): hashes match across
+            //    all NaN bit patterns and across -0.0/+0.0.
+            let shape = make_shape(&[
+                (SqlType::DOUBLE, true),
+                (SqlType::FLOAT, true),
+                (SqlType::INT, true),
+            ]);
+            let mut reader = KeyReader::new(&shape, &alloc).unwrap();
+            let cols = [
+                fixed(SqlType::DOUBLE, &f64_vals),
+                fixed(SqlType::FLOAT, &f32_vals),
+                fixed(SqlType::INT, &ints),
+            ];
+            // SAFETY: `cols` stays live across `read`.
+            unsafe {
+                reader
+                    .read(&shape, &cols, &[0, 1, 2], rows, SymbolKeys::Own, tier)
+                    .unwrap();
+            }
+            let hashes = reader.words();
+            for i in 1..4 {
+                assert_eq!(
+                    hashes[i],
+                    hashes[0],
+                    "composite NaN hash mismatch row {i} isa={}",
+                    isa.name()
+                );
+            }
+            assert_eq!(
+                hashes[4],
+                hashes[5],
+                "composite -0.0 vs +0.0 hash mismatch isa={}",
+                isa.name()
+            );
+            assert_eq!(hashes[16], hashes[5]);
+            assert_eq!(hashes[17], hashes[0]);
+        }
+    }
+
+    #[test]
+    fn key_reader_fill_words_canonicalizes_deferred_dict_float_and_double() {
+        use crate::allocator::TestAllocatorState;
+        use crate::kernel::expr::input::layout;
+
+        let tas = TestAllocatorState::new();
+        let alloc = tas.allocator();
+
+        let f64_dict: [f64; 6] = [
+            f64::NAN,
+            f64::from_bits(0xFFF8_0000_0000_0000), // -qNaN
+            f64::from_bits(0x7FF0_0000_0000_0001), // +sNaN
+            f64::from_bits(0xFFF8_0000_0000_0042), // -payload NaN
+            -0.0,
+            0.0,
+        ];
+        let f32_dict: [f32; 6] = [
+            f32::NAN,
+            f32::from_bits(0xFFC0_0000), // -qNaN
+            f32::from_bits(0x7F80_0001), // +sNaN
+            f32::from_bits(0xFFC0_0042), // -payload NaN
+            -0.0,
+            0.0,
+        ];
+        let codes: [i32; 19] = [0, 1, 2, 3, 4, 5, -1, 4, 5, 1, 2, 3, 0, 4, 5, -1, 4, 3, 5];
+        let rows = codes.len();
+
+        let make_shape = |ty: SqlType| {
+            let mut v = AcVec::with_capacity_in(1, alloc.clone()).unwrap();
+            v.push(KeyPart { ty, is_null_equal: true }).unwrap();
+            KeyShape::of(v).unwrap()
+        };
+
+        let f64_desc = ColumnDesc {
+            layout: layout::DICT,
+            ty: SqlType::DOUBLE.code(),
+            data: codes.as_ptr() as u64,
+            data_size: size_of_val(&codes) as u64,
+            aux: f64_dict.as_ptr() as u64,
+            aux_size: size_of_val(&f64_dict) as u64,
+            symbols: 1,
+            identity_step: 1,
+            ..Default::default()
+        };
+        let f32_desc = ColumnDesc {
+            layout: layout::DICT,
+            ty: SqlType::FLOAT.code(),
+            data: codes.as_ptr() as u64,
+            data_size: size_of_val(&codes) as u64,
+            aux: f32_dict.as_ptr() as u64,
+            aux_size: size_of_val(&f32_dict) as u64,
+            symbols: 2,
+            identity_step: 1,
+            ..Default::default()
+        };
+
+        for &isa in Isa::ALL {
+            let Ok(tier) = Tier::new(isa) else { continue };
+
+            // Deferred single-key `layout::DICT` DOUBLE via `read_columns` + `fill_words`.
+            let shape = make_shape(SqlType::DOUBLE);
+            let mut reader = KeyReader::new(&shape, &alloc).unwrap();
+            // SAFETY: `f64_desc` references live stack arrays across `read_columns` + `fill_words`.
+            unsafe {
+                reader
+                    .read_columns(&shape, &[f64_desc], &[0], rows, tier)
+                    .unwrap();
+            }
+            assert!(
+                reader.has_pending_dict(),
+                "single-key DICT DOUBLE must defer into pending_dict"
+            );
+            reader.fill_words(rows, SymbolKeys::Own, tier).unwrap();
+            let words = reader.words();
+            for &i in &[0usize, 1, 2, 3, 6, 9, 10, 11, 12, 15, 17] {
+                assert_eq!(
+                    words[i],
+                    f64::NAN.to_bits(),
+                    "deferred DICT DOUBLE NaN/NULL row {i} isa={}",
+                    isa.name()
+                );
+            }
+            for &i in &[4usize, 5, 7, 8, 13, 14, 16, 18] {
+                assert_eq!(
+                    words[i],
+                    0.0f64.to_bits(),
+                    "deferred DICT DOUBLE +/-0.0 row {i} isa={}",
+                    isa.name()
+                );
+            }
+
+            // Deferred single-key `layout::DICT` FLOAT via `read_columns` + `fill_words`.
+            let shape = make_shape(SqlType::FLOAT);
+            let mut reader = KeyReader::new(&shape, &alloc).unwrap();
+            // SAFETY: `f32_desc` references live stack arrays across `read_columns` + `fill_words`.
+            unsafe {
+                reader
+                    .read_columns(&shape, &[f32_desc], &[0], rows, tier)
+                    .unwrap();
+            }
+            assert!(
+                reader.has_pending_dict(),
+                "single-key DICT FLOAT must defer into pending_dict"
+            );
+            reader.fill_words(rows, SymbolKeys::Own, tier).unwrap();
+            let canon_f32_nan = f32::NAN.to_bits() as i32 as u64;
+            let words = reader.words();
+            for &i in &[0usize, 1, 2, 3, 6, 9, 10, 11, 12, 15, 17] {
+                assert_eq!(
+                    words[i],
+                    canon_f32_nan,
+                    "deferred DICT FLOAT NaN/NULL row {i} isa={}",
+                    isa.name()
+                );
+            }
+            for &i in &[4usize, 5, 7, 8, 13, 14, 16, 18] {
+                assert_eq!(
+                    words[i],
+                    0,
+                    "deferred DICT FLOAT +/-0.0 row {i} isa={}",
+                    isa.name()
+                );
             }
         }
     }

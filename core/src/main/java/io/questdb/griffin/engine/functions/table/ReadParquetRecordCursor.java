@@ -27,6 +27,7 @@ package io.questdb.griffin.engine.functions.table;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.GeoHashes;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.VarcharTypeDriver;
 import io.questdb.cairo.arr.ArrayView;
@@ -53,6 +54,7 @@ import io.questdb.log.LogFactory;
 import io.questdb.std.BinarySequence;
 import io.questdb.std.Decimal128;
 import io.questdb.std.Decimal256;
+import io.questdb.std.Decimals;
 import io.questdb.std.DirectBinarySequence;
 import io.questdb.std.DirectIntList;
 import io.questdb.std.DirectLongList;
@@ -76,14 +78,10 @@ import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
 /**
- * Page frame cursor for single-threaded read_parquet() SQL function.
+ * Record cursor for single-threaded read_parquet() SQL function.
  * <p>
- * This cursor currently reads external parquet files via {@link ParquetFileDecoder},
- * which materializes all requested chunks. It does not currently understand the
- * `_pm` zero-pointer all-null convention used by {@code ParquetPartitionDecoder}.
- * If {@code read_parquet()} ever starts using `_pm`, the getters in this class
- * must first be taught to treat {@code dataPtr == 0 && auxPtr == 0} as a logical
- * all-null chunk instead of dereferencing the pointers directly.
+ * Guards null column chunk pointers (e.g. row groups inside a column top) in
+ * every {@link ParquetRecord} getter, returning each type's SQL NULL sentinel.
  */
 public class ReadParquetRecordCursor implements NoRandomAccessRecordCursor {
     private static final long DEFAULT_GAP_BYTES = 64L << 10;
@@ -91,8 +89,10 @@ public class ReadParquetRecordCursor implements NoRandomAccessRecordCursor {
     private static final Runnable NOOP_LISTENER = () -> {
     };
     private final LongList auxPtrs = new LongList();
+    private final LongList auxSizes = new LongList();
     private final DirectIntList columns;
     private final LongList dataPtrs = new LongList();
+    private final LongList dataSizes = new LongList();
     private final ParquetFileDecoder decoder;
     private final ParquetFileDecoder extentsDecoder;
     private final FilesFacade ff;
@@ -487,6 +487,9 @@ public class ReadParquetRecordCursor implements NoRandomAccessRecordCursor {
     private long getStrAddr(int col) {
         long auxPtr = auxPtrs.get(col);
         long dataPtr = dataPtrs.get(col);
+        if (auxPtr == 0 || dataPtr == 0) {
+            return 0;
+        }
         long dataOffset = Unsafe.getLong(auxPtr + currentRowInRowGroup * 8L);
         return dataPtr + dataOffset;
     }
@@ -496,7 +499,9 @@ public class ReadParquetRecordCursor implements NoRandomAccessRecordCursor {
         // so a long sequential parquet scan stays cancellable.
         circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
         dataPtrs.clear();
+        dataSizes.clear();
         auxPtrs.clear();
+        auxSizes.clear();
         while (++rowGroupIndex < decoder.metadata().getRowGroupCount()) {
             if (isFilterListPrepared && ParquetRowGroupFilter.canSkipRowGroup(
                     rowGroupIndex,
@@ -508,6 +513,12 @@ public class ReadParquetRecordCursor implements NoRandomAccessRecordCursor {
             }
 
             final int rowGroupSize = decoder.metadata().getRowGroupSize(rowGroupIndex);
+            if (rowGroupSize < 0) {
+                throw CairoException.nonCritical()
+                        .put("invalid row group size [rowGroup=").put(rowGroupIndex)
+                        .put(", rowGroupSize=").put(rowGroupSize)
+                        .put(']');
+            }
             if (rowGroupSize == 0) {
                 continue;
             }
@@ -521,23 +532,40 @@ public class ReadParquetRecordCursor implements NoRandomAccessRecordCursor {
                 }
                 decodeHi = (int) Math.min(rowGroupSize, remaining);
             }
+            final int decodedRows;
             if (ioFile != null) {
                 if (columns.size() > 0) {
                     assert rowGroupExtents != null;
                     final long extentsAddr = rowGroupExtents.readRowGroup(ioFile, rowGroupIndex, columns, gapBytes);
                     extentsDecoder.ofExtents(ioFile.getDecoder(), extentsAddr, ioFile.getOpenId());
-                    rowGroupRowCount = extentsDecoder.decodeRowGroup(rowGroupBuffers, columns, rowGroupIndex, 0, decodeHi);
+                    decodedRows = extentsDecoder.decodeRowGroup(rowGroupBuffers, columns, rowGroupIndex, 0, decodeHi);
                 } else {
                     ioFile.verifyUnchanged();
-                    rowGroupRowCount = decodeHi;
+                    decodedRows = decodeHi;
                 }
+            } else if (columns.size() > 0) {
+                decodedRows = decoder.decodeRowGroup(rowGroupBuffers, columns, rowGroupIndex, 0, decodeHi);
             } else {
-                rowGroupRowCount = decoder.decodeRowGroup(rowGroupBuffers, columns, rowGroupIndex, 0, decodeHi);
+                decodedRows = decodeHi;
+            }
+            // Validate decoded row count against the row group bound before indexing decoded buffers.
+            if (decodedRows < 0 || decodedRows > rowGroupSize) {
+                throw CairoException.nonCritical()
+                        .put("decoded row count out of bounds [rowGroup=").put(rowGroupIndex)
+                        .put(", decodedRows=").put(decodedRows)
+                        .put(", rowGroupSize=").put(rowGroupSize)
+                        .put(']');
+            }
+            rowGroupRowCount = Math.min(decodedRows, decodeHi);
+            if (rowGroupRowCount == 0) {
+                continue;
             }
 
             for (int i = 0, n = metadata.getColumnCount(); i < n; i++) {
                 dataPtrs.add(rowGroupBuffers.getChunkDataPtr(i));
+                dataSizes.add(rowGroupBuffers.getChunkDataSize(i));
                 auxPtrs.add(rowGroupBuffers.getChunkAuxPtr(i));
+                auxSizes.add(rowGroupBuffers.getChunkAuxSize(i));
             }
             currentRowInRowGroup = 0;
             return true;
@@ -576,13 +604,15 @@ public class ReadParquetRecordCursor implements NoRandomAccessRecordCursor {
             final BorrowedArray array = borrowedArray(col);
             final long auxPageAddress = auxPtrs.getQuick(col);
             if (auxPageAddress != 0) {
+                final long auxPageLim = auxPageAddress + auxSizes.getQuick(col);
                 final long dataPageAddress = dataPtrs.getQuick(col);
+                final long dataPageLim = dataPageAddress + dataSizes.getQuick(col);
                 array.of(
                         colType,
                         auxPageAddress,
-                        Long.MAX_VALUE,
+                        auxPageLim,
                         dataPageAddress,
-                        Long.MAX_VALUE,
+                        dataPageLim,
                         currentRowInRowGroup
                 );
             } else {
@@ -595,6 +625,9 @@ public class ReadParquetRecordCursor implements NoRandomAccessRecordCursor {
         public BinarySequence getBin(int col) {
             long auxPtr = auxPtrs.get(col);
             long dataPtr = dataPtrs.get(col);
+            if (auxPtr == 0 || dataPtr == 0) {
+                return null;
+            }
             long dataOffset = Unsafe.getLong(auxPtr + currentRowInRowGroup * 8L);
             long len = Unsafe.getLong(dataPtr + dataOffset);
             if (len != TableUtils.NULL_LEN) {
@@ -607,151 +640,185 @@ public class ReadParquetRecordCursor implements NoRandomAccessRecordCursor {
         public long getBinLen(int col) {
             long auxPtr = auxPtrs.get(col);
             long dataPtr = dataPtrs.get(col);
+            if (auxPtr == 0 || dataPtr == 0) {
+                return TableUtils.NULL_LEN;
+            }
             long dataOffset = Unsafe.getLong(auxPtr + currentRowInRowGroup * 8L);
             return Unsafe.getLong(dataPtr + dataOffset);
         }
 
         @Override
         public boolean getBool(int col) {
-            return getByte(col) == 1;
+            long dataPtr = dataPtrs.get(col);
+            return dataPtr != 0 && Unsafe.getByte(dataPtr + currentRowInRowGroup) == 1;
         }
 
         @Override
         public byte getByte(int col) {
             long dataPtr = dataPtrs.get(col);
-            return Unsafe.getByte(dataPtr + currentRowInRowGroup);
+            return dataPtr != 0 ? Unsafe.getByte(dataPtr + currentRowInRowGroup) : (byte) 0;
         }
 
         @Override
         public char getChar(int col) {
             long dataPtr = dataPtrs.get(col);
-            return Unsafe.getChar(dataPtr + currentRowInRowGroup * 2L);
+            return dataPtr != 0 ? Unsafe.getChar(dataPtr + currentRowInRowGroup * 2L) : (char) 0;
         }
 
         @Override
         public void getDecimal128(int col, Decimal128 sink) {
-            long dataPtr = dataPtrs.get(col) + currentRowInRowGroup * 16L;
-            sink.ofRaw(
-                    Unsafe.getLong(dataPtr),
-                    Unsafe.getLong(dataPtr + 8L)
-            );
+            long dataPtr = dataPtrs.get(col);
+            if (dataPtr != 0) {
+                dataPtr += currentRowInRowGroup * 16L;
+                sink.ofRaw(
+                        Unsafe.getLong(dataPtr),
+                        Unsafe.getLong(dataPtr + 8L)
+                );
+            } else {
+                sink.ofRawNull();
+            }
         }
 
         @Override
         public short getDecimal16(int col) {
-            return getShort(col);
+            long dataPtr = dataPtrs.get(col);
+            return dataPtr != 0 ? Unsafe.getShort(dataPtr + currentRowInRowGroup * 2L) : Decimals.DECIMAL16_NULL;
         }
 
         @Override
         public void getDecimal256(int col, Decimal256 sink) {
-            long dataPtr = dataPtrs.get(col) + currentRowInRowGroup * 32L;
-            sink.ofRaw(
-                    Unsafe.getLong(dataPtr),
-                    Unsafe.getLong(dataPtr + 8L),
-                    Unsafe.getLong(dataPtr + 16L),
-                    Unsafe.getLong(dataPtr + 24L)
-            );
+            long dataPtr = dataPtrs.get(col);
+            if (dataPtr != 0) {
+                dataPtr += currentRowInRowGroup * 32L;
+                sink.ofRaw(
+                        Unsafe.getLong(dataPtr),
+                        Unsafe.getLong(dataPtr + 8L),
+                        Unsafe.getLong(dataPtr + 16L),
+                        Unsafe.getLong(dataPtr + 24L)
+                );
+            } else {
+                sink.ofRawNull();
+            }
         }
 
         @Override
         public int getDecimal32(int col) {
-            return getInt(col);
+            long dataPtr = dataPtrs.get(col);
+            return dataPtr != 0 ? Unsafe.getInt(dataPtr + currentRowInRowGroup * 4L) : Decimals.DECIMAL32_NULL;
         }
 
         @Override
         public long getDecimal64(int col) {
-            return getLong(col);
+            long dataPtr = dataPtrs.get(col);
+            return dataPtr != 0 ? Unsafe.getLong(dataPtr + currentRowInRowGroup * 8L) : Decimals.DECIMAL64_NULL;
         }
 
         @Override
         public byte getDecimal8(int col) {
-            return getByte(col);
+            long dataPtr = dataPtrs.get(col);
+            return dataPtr != 0 ? Unsafe.getByte(dataPtr + currentRowInRowGroup) : Decimals.DECIMAL8_NULL;
         }
 
         @Override
         public double getDouble(int col) {
             long dataPtr = dataPtrs.get(col);
-            return Unsafe.getDouble(dataPtr + currentRowInRowGroup * 8L);
+            return dataPtr != 0 ? Unsafe.getDouble(dataPtr + currentRowInRowGroup * 8L) : Double.NaN;
         }
 
         @Override
         public float getFloat(int col) {
             long dataPtr = dataPtrs.get(col);
-            return Unsafe.getFloat(dataPtr + currentRowInRowGroup * 4L);
+            return dataPtr != 0 ? Unsafe.getFloat(dataPtr + currentRowInRowGroup * 4L) : Float.NaN;
         }
 
         @Override
         public byte getGeoByte(int col) {
-            return getByte(col);
+            long dataPtr = dataPtrs.get(col);
+            return dataPtr != 0 ? Unsafe.getByte(dataPtr + currentRowInRowGroup) : GeoHashes.BYTE_NULL;
         }
 
         @Override
         public int getGeoInt(int col) {
-            return getInt(col);
+            long dataPtr = dataPtrs.get(col);
+            return dataPtr != 0 ? Unsafe.getInt(dataPtr + currentRowInRowGroup * 4L) : GeoHashes.INT_NULL;
         }
 
         @Override
         public long getGeoLong(int col) {
-            return getLong(col);
+            long dataPtr = dataPtrs.get(col);
+            return dataPtr != 0 ? Unsafe.getLong(dataPtr + currentRowInRowGroup * 8L) : GeoHashes.NULL;
         }
 
         @Override
         public short getGeoShort(int col) {
-            return getShort(col);
+            long dataPtr = dataPtrs.get(col);
+            return dataPtr != 0 ? Unsafe.getShort(dataPtr + currentRowInRowGroup * 2L) : GeoHashes.SHORT_NULL;
         }
 
         @Override
         public int getIPv4(int col) {
-            return getInt(col);
+            long dataPtr = dataPtrs.get(col);
+            return dataPtr != 0 ? Unsafe.getInt(dataPtr + currentRowInRowGroup * 4L) : Numbers.IPv4_NULL;
         }
 
         @Override
         public int getInt(int col) {
             long dataPtr = dataPtrs.get(col);
-            return Unsafe.getInt(dataPtr + currentRowInRowGroup * 4L);
+            return dataPtr != 0 ? Unsafe.getInt(dataPtr + currentRowInRowGroup * 4L) : Numbers.INT_NULL;
         }
 
         @Override
         public long getLong(int col) {
             long dataPtr = dataPtrs.get(col);
-            return Unsafe.getLong(dataPtr + currentRowInRowGroup * 8L);
+            return dataPtr != 0 ? Unsafe.getLong(dataPtr + currentRowInRowGroup * 8L) : Numbers.LONG_NULL;
         }
 
         @Override
         public long getLong128Hi(int col) {
             long dataPtr = dataPtrs.get(col);
-            return Unsafe.getLong(dataPtr + currentRowInRowGroup * 16L + 8);
+            return dataPtr != 0 ? Unsafe.getLong(dataPtr + currentRowInRowGroup * 16L + 8) : Numbers.LONG_NULL;
         }
 
         @Override
         public long getLong128Lo(int col) {
             long dataPtr = dataPtrs.get(col);
-            return Unsafe.getLong(dataPtr + currentRowInRowGroup * 16L);
+            return dataPtr != 0 ? Unsafe.getLong(dataPtr + currentRowInRowGroup * 16L) : Numbers.LONG_NULL;
         }
 
         @Override
         public void getLong256(int col, CharSink<?> sink) {
-            Numbers.appendLong256FromUnsafe(getLong256Addr(col), sink);
+            final long addr = getLong256Addr(col);
+            if (addr != 0) {
+                Numbers.appendLong256FromUnsafe(addr, sink);
+            }
         }
 
         @Override
         public Long256 getLong256A(int col) {
+            final long addr = getLong256Addr(col);
+            if (addr == 0) {
+                return Long256Impl.NULL_LONG256;
+            }
             final Long256Impl long256 = long256A(col);
-            long256.fromAddress(getLong256Addr(col));
+            long256.fromAddress(addr);
             return long256;
         }
 
         @Override
         public Long256 getLong256B(int col) {
+            final long addr = getLong256Addr(col);
+            if (addr == 0) {
+                return Long256Impl.NULL_LONG256;
+            }
             final Long256Impl long256 = long256B(col);
-            long256.fromAddress(getLong256Addr(col));
+            long256.fromAddress(addr);
             return long256;
         }
 
         @Override
         public short getShort(int col) {
             long dataPtr = dataPtrs.get(col);
-            return Unsafe.getShort(dataPtr + currentRowInRowGroup * 2L);
+            return dataPtr != 0 ? Unsafe.getShort(dataPtr + currentRowInRowGroup * 2L) : (short) 0;
         }
 
         @Override
@@ -766,27 +833,28 @@ public class ReadParquetRecordCursor implements NoRandomAccessRecordCursor {
 
         @Override
         public int getStrLen(int col) {
-            return Unsafe.getInt(getStrAddr(col));
+            final long addr = getStrAddr(col);
+            return addr != 0 ? Unsafe.getInt(addr) : TableUtils.NULL_LEN;
         }
 
         @Nullable
         @Override
         public Utf8Sequence getVarcharA(int col) {
             long auxPtr = auxPtrs.get(col);
-            return VarcharTypeDriver.getSliceValue(auxPtr, currentRowInRowGroup, utf8ViewA(col));
+            return auxPtr != 0 ? VarcharTypeDriver.getSliceValue(auxPtr, currentRowInRowGroup, utf8ViewA(col)) : null;
         }
 
         @Nullable
         @Override
         public Utf8Sequence getVarcharB(int col) {
             long auxPtr = auxPtrs.get(col);
-            return VarcharTypeDriver.getSliceValue(auxPtr, currentRowInRowGroup, utf8ViewB(col));
+            return auxPtr != 0 ? VarcharTypeDriver.getSliceValue(auxPtr, currentRowInRowGroup, utf8ViewB(col)) : null;
         }
 
         @Override
         public int getVarcharSize(int col) {
             long auxPtr = auxPtrs.get(col);
-            return VarcharTypeDriver.getSliceValueSize(auxPtr, currentRowInRowGroup);
+            return auxPtr != 0 ? VarcharTypeDriver.getSliceValueSize(auxPtr, currentRowInRowGroup) : TableUtils.NULL_LEN;
         }
 
         private @NotNull BorrowedArray borrowedArray(int col) {
@@ -820,11 +888,14 @@ public class ReadParquetRecordCursor implements NoRandomAccessRecordCursor {
         }
 
         private long getLong256Addr(int col) {
-            return dataPtrs.get(col) + (long) currentRowInRowGroup * Long256.BYTES;
+            final long dataPtr = dataPtrs.get(col);
+            return dataPtr != 0 ? dataPtr + (long) currentRowInRowGroup * Long256.BYTES : 0;
         }
 
         private DirectString getStr(long addr, DirectString view) {
-            assert addr > 0;
+            if (addr == 0) {
+                return null;
+            }
             final int len = Unsafe.getInt(addr);
             if (len != TableUtils.NULL_LEN) {
                 return view.of(addr + Vm.STRING_LENGTH_BYTES, len);

@@ -510,6 +510,7 @@ public final class BatchView implements QuietCloseable {
         hasRowIds = true;
         rowIdBase = base;
         rowIdTxn = txn;
+        rowIds.ofAbsent();
         return rowIds;
     }
 
@@ -815,7 +816,10 @@ public final class BatchView implements QuietCloseable {
     private static void selectColumn(ColumnView source, BatchMapping selection, BatchView output, int column, LongList mappingKeys) {
         final ColumnView target = output.getColumn(column);
         target.copyFrom(source);
-        if (source.getLayout() == ColumnView.LAYOUT_ABSENT) {
+        final int layout = source.getLayout();
+        if (layout == ColumnView.LAYOUT_UNREAD) {
+            target.mapConstant();
+        } else if (layout == ColumnView.LAYOUT_ABSENT) {
             target.mapIdentity(0);
         } else {
             target.selectMapping(selection, output, mappingKeys, 1);

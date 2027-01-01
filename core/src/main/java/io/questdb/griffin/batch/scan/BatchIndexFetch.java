@@ -28,6 +28,7 @@ import io.questdb.cairo.CairoException;
 import io.questdb.griffin.batch.BatchCopier;
 import io.questdb.griffin.batch.BatchOpen;
 import io.questdb.griffin.batch.BatchOperator;
+import io.questdb.griffin.batch.BatchRuntime;
 import io.questdb.griffin.batch.BatchTraits;
 import io.questdb.griffin.batch.BatchView;
 import io.questdb.griffin.batch.ColumnView;
@@ -64,9 +65,13 @@ final class BatchIndexFetch implements BatchOperator {
     private final TableScan scan;
     // the rows of the input that the fetch has
     private int inputRow;
+    private boolean isRevisitDisabled;
     private boolean isRevisiting;
+    private long maxCachedBytes;
     private int pendingPos;
+    private long publishedRows;
     private SymbolTableSource symbols;
+    private int targetBatchRows = BatchRuntime.BATCH_ROW_COUNT;
 
     /**
      * A fetch of the rows that the index read of {@code scan}, a scan of its own, defers. {@code memory}: that of the native
@@ -83,6 +88,10 @@ final class BatchIndexFetch implements BatchOperator {
         symbols = input;
         inputRow = pendingPos = 0;
         isRevisiting = false;
+        isRevisitDisabled = false;
+        maxCachedBytes = 0;
+        publishedRows = 0;
+        targetBatchRows = BatchRuntime.BATCH_ROW_COUNT;
         pendingIds.clear();
         if (rows.isIndexRowsDeferred()) {
             final SqlExecutionContext context = open.getExecutionContext();
@@ -90,8 +99,17 @@ final class BatchIndexFetch implements BatchOperator {
             final MemoryTracker tracker = context.getMemoryTracker();
             final long configuredCache = context.getCairoEngine().getConfiguration().getSqlParquetCacheMemorySize();
             final long available = tracker != null ? tracker.getBudget().availableAheadBytes() : Long.MAX_VALUE;
-            final long maxCachedBytes = Math.min(configuredCache, available == Long.MAX_VALUE ? Long.MAX_VALUE : Math.max(available, 0L) / 2);
-            if (maxCachedBytes > 0) {
+            maxCachedBytes = Math.min(configuredCache, available == Long.MAX_VALUE ? Long.MAX_VALUE : Math.max(available, 0L) / 2);
+            final long rowBound = scan.getIndexRowBound();
+            final long firstNLimit = scan.getIndexFirstNLimit();
+            if (firstNLimit > 0 && firstNLimit < BatchRuntime.BATCH_ROW_COUNT) {
+                targetBatchRows = (int) firstNLimit;
+            }
+            // Cache whole decoded row groups upfront only when more than one batch of rows is expected
+            // and no small first-N LIMIT can terminate early; smaller fetches use sparse row decode.
+            if (maxCachedBytes > 0
+                    && rowBound > BatchRuntime.BATCH_ROW_COUNT
+                    && (firstNLimit < 0 || firstNLimit > BatchRuntime.BATCH_ROW_COUNT)) {
                 rows.revisit(maxCachedBytes);
                 isRevisiting = true;
             }
@@ -125,7 +143,7 @@ final class BatchIndexFetch implements BatchOperator {
             output.passRows(input);
             return Progress.NEED_INPUT;
         }
-        final int target = emission.getRows();
+        final int target = Math.min(emission.getRows(), targetBatchRows);
         if (buffered >= target) {
             publish(output);
             return Progress.HAVE_MORE_OUTPUT;
@@ -141,7 +159,8 @@ final class BatchIndexFetch implements BatchOperator {
         if ((int) (pendingIds.size() - pendingPos) >= target) {
             publish(output);
         }
-        if (pendingPos < pendingIds.size() && (int) (pendingIds.size() - pendingPos) >= emission.getRows()) {
+        final int nextTarget = Math.min(emission.getRows(), targetBatchRows);
+        if (pendingPos < pendingIds.size() && (int) (pendingIds.size() - pendingPos) >= nextTarget) {
             return Progress.HAVE_MORE_OUTPUT;
         }
         if (inputRow < rowCount) {
@@ -184,6 +203,10 @@ final class BatchIndexFetch implements BatchOperator {
     public @Nullable Throwable release(@Nullable Throwable failure) {
         symbols = null;
         isRevisiting = false;
+        isRevisitDisabled = false;
+        maxCachedBytes = 0;
+        publishedRows = 0;
+        targetBatchRows = BatchRuntime.BATCH_ROW_COUNT;
         pendingPos = 0;
         pendingView.ofAbsent();
         failure = Misc.freeBestEffort(failure, pendingIds);
@@ -213,7 +236,11 @@ final class BatchIndexFetch implements BatchOperator {
     }
 
     private void publish(BatchView output) {
-        int count = Math.min((int) (pendingIds.size() - pendingPos), emission.getRows());
+        if (!isRevisiting && !isRevisitDisabled && maxCachedBytes > 0 && publishedRows >= BatchRuntime.BATCH_ROW_COUNT) {
+            rows.revisit(maxCachedBytes);
+            isRevisiting = true;
+        }
+        int count = Math.min((int) (pendingIds.size() - pendingPos), Math.min(emission.getRows(), targetBatchRows));
         while (true) {
             pendingView.of(ColumnView.LAYOUT_FIXED, pendingIds.getAddress(), pendingIds.size() * Long.BYTES, 0, 0, null);
             pendingView.mapIdentity(0);
@@ -232,6 +259,7 @@ final class BatchIndexFetch implements BatchOperator {
                 if (cleanup == null && e.isOutOfMemory()) {
                     if (isRevisiting) {
                         isRevisiting = false;
+                        isRevisitDisabled = true;
                         rows.revisit(0);
                         continue;
                     }
@@ -248,6 +276,10 @@ final class BatchIndexFetch implements BatchOperator {
             fetch.publish(i, output.getColumn(i));
         }
         emission.measure(count, output.getWrittenBytes(), fetch);
+        publishedRows += count;
+        if (targetBatchRows < BatchRuntime.BATCH_ROW_COUNT) {
+            targetBatchRows = Math.min(BatchRuntime.BATCH_ROW_COUNT, targetBatchRows << 1);
+        }
         pendingPos += count;
         final int remaining = (int) (pendingIds.size() - pendingPos);
         if (remaining <= 0) {

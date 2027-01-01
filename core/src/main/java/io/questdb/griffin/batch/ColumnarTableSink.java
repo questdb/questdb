@@ -489,7 +489,11 @@ public final class ColumnarTableSink {
                 final int dstCol = planDstCols.getQuick(i);
                 final int colType = planColTypes.getQuick(i);
                 final ColumnView col = view.getColumn(srcCol);
-                if (col.getLayout() == ColumnView.LAYOUT_ABSENT) {
+                final int colLayout = col.getLayout();
+                if (colLayout == ColumnView.LAYOUT_UNREAD) {
+                    throw ColumnView.unreadColumnError();
+                }
+                if (colLayout == ColumnView.LAYOUT_ABSENT) {
                     writer.appendColumnarNulls(dstCol, runLen);
                 } else if (ColumnType.isSymbol(colType)) {
                     writeSymbolColumn(
@@ -613,7 +617,11 @@ public final class ColumnarTableSink {
                 final int dstCol = planDstCols.getQuick(i);
                 final int colType = planColTypes.getQuick(i);
                 final ColumnView col = view.getColumn(srcCol);
-                if (col.getLayout() == ColumnView.LAYOUT_ABSENT) {
+                final int colLayout = col.getLayout();
+                if (colLayout == ColumnView.LAYOUT_UNREAD) {
+                    throw ColumnView.unreadColumnError();
+                }
+                if (colLayout == ColumnView.LAYOUT_ABSENT) {
                     // WalWriter.finishBatchColumnarWrite NULL-fills unwritten columns automatically.
                     continue;
                 }
@@ -686,13 +694,20 @@ public final class ColumnarTableSink {
     ) {
         if (sourceTsIndex >= 0) {
             final ColumnView tsCol = view.getColumn(sourceTsIndex);
-            if (tsCol.getLayout() != ColumnView.LAYOUT_FIXED || tsCol.getDataAddress() == 0) {
+            final int tsLayout = tsCol.getLayout();
+            if (tsLayout == ColumnView.LAYOUT_UNREAD) {
+                throw ColumnView.unreadColumnError();
+            }
+            if (tsLayout != ColumnView.LAYOUT_FIXED || tsCol.getDataAddress() == 0) {
                 return false;
             }
         }
         for (int i = 0, n = planSrcCols.size(); i < n; i++) {
             final ColumnView col = view.getColumn(planSrcCols.getQuick(i));
             final int layout = col.getLayout();
+            if (layout == ColumnView.LAYOUT_UNREAD) {
+                throw ColumnView.unreadColumnError();
+            }
             if (layout == ColumnView.LAYOUT_ABSENT) {
                 continue;
             }

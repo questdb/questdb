@@ -43,11 +43,12 @@ use crate::kernel::agg::sum::{
     SumLong256, SumNarrow,
 };
 use crate::kernel::agg::types::*;
-use crate::kernel::agg::{Aggregate, States};
+use crate::kernel::agg::{Aggregate, SharedStates, States};
+use crate::kernel::expr::errors::CellErrors;
 use crate::kernel::expr::ops::fdlibm;
 use crate::kernel::expr::tests::decimal::Paper;
 use crate::kernel::expr::types::SqlType;
-use crate::kernel::expr::vector::{Sel, Value};
+use crate::kernel::expr::vector::{OwnedVector, Sel, Value};
 use crate::kernel::simd::Tier;
 use rand::rngs::StdRng;
 use rand::RngExt;
@@ -671,6 +672,68 @@ fn a_compensated_sum_keeps_what_a_plain_one_loses() {
         };
         bench.check(&checks, &expected, &is_equal);
     }
+
+    // Opposite-sign large lanes merging with small residuals must not round compensation away.
+    for &(big, delta, count) in &[
+        (1e10_f64, 0.123_f64, 100_000usize),
+        (1e16_f64, 2.0_f64, 100_000),
+    ] {
+        let alt: Vec<f64> = (0..count)
+            .map(|i| if i % 2 == 0 { -big } else { big + delta })
+            .collect();
+        let exact = (count / 2) as f64 * ((big + delta) - big);
+        let col = [Column::of(&alt)];
+        let args = bench.vectors(&col);
+        for tier in tiers() {
+            let ksum = FoldKernel::new(SumCompensated(Kahan), tier);
+            let nsum = FoldKernel::new(SumCompensated(Neumaier), tier);
+            let mut heap = Heap::new(bench.tas.allocator());
+            for (name, agg) in [
+                ("ksum", &ksum as &dyn Aggregate),
+                ("nsum", &nsum as &dyn Aggregate),
+            ] {
+                // Single run (merges 8 SIMD lanes)
+                let mut g = super::Groups::new(agg, 1, 0);
+                agg.update_all(&args, Sel::All(count), g.state(0), &mut heap)
+                    .unwrap();
+                let mut out = OwnedVector::new(8, bench.tas.allocator());
+                let mut errs = CellErrors::new(bench.tas.allocator());
+                let bases = g.bases(&[0]);
+                agg.finish(g.states(&bases), &mut out, &mut heap, &mut errs)
+                    .unwrap();
+                let got = out.values::<f64>().unwrap()[0];
+                assert!(
+                    (got - exact).abs() <= 1e-6,
+                    "{name} single-run big={big} tier={tier:?}: got={got} exact={exact}"
+                );
+
+                // Two morsels merged via `merge` (even indices in morsel 0, odd in morsel 1)
+                let even_rows: Vec<u32> = (0..count as u32).step_by(2).collect();
+                let odd_rows: Vec<u32> = (1..count as u32).step_by(2).collect();
+                let mut g_split = super::Groups::new(agg, 2, 0);
+                agg.update_all(&args, Sel::Rows(&even_rows), g_split.state(0), &mut heap)
+                    .unwrap();
+                agg.update_all(&args, Sel::Rows(&odd_rows), g_split.state(1), &mut heap)
+                    .unwrap();
+                let b0 = g_split.bases(&[0]);
+                let b1 = g_split.bases(&[1]);
+                agg.merge(
+                    g_split.states(&b0),
+                    SharedStates(g_split.states(&b1)),
+                    &mut heap,
+                )
+                .unwrap();
+                let mut out2 = OwnedVector::new(8, bench.tas.allocator());
+                agg.finish(g_split.states(&b0), &mut out2, &mut heap, &mut errs)
+                    .unwrap();
+                let got2 = out2.values::<f64>().unwrap()[0];
+                assert!(
+                    (got2 - exact).abs() <= 1e-6,
+                    "{name} merged-morsels big={big} tier={tier:?}: got={got2} exact={exact}"
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -1290,25 +1353,24 @@ fn bits_of_integers() {
     );
 }
 
-/// AND and XOR of INT values in the order of the rows, whose state starts again once
-/// it becomes NULL.
+/// AND and XOR of INT and LONG values whose intermediate running value equals `i32::MIN` /
+/// `i64::MIN` (`T::NULL`): must NOT reset the accumulator and must stay associative across merges.
 #[test]
-fn bits_that_become_null_start_again() {
+fn bits_crossing_null_sentinel_never_reset() {
     let mut bench = Bench::new();
-    let specials = [i32::MIN, i32::MIN + 1, i32::MIN + 2, -1, i32::MAX, 0, 5];
+    let specials_i32 = [i32::MIN, i32::MIN + 1, i32::MIN + 2, -1, i32::MAX, 0, 5];
+    let specials_i64 = [i64::MIN, i64::MIN + 1, i64::MIN + 2, -1, i64::MAX, 0, 5];
     for tier in tiers() {
         for rows in ROWS {
-            let values = mixed(&mut bench.rng, rows, &specials, |rng| {
-                specials[rng.random_range(0..5)]
+            let values = mixed(&mut bench.rng, rows, &specials_i32, |rng| {
+                specials_i32[rng.random_range(0..5)]
             });
-            let apply = |op: fn(i32, i32) -> i32, rows: &[usize]| {
+            let apply_i32 = |op: fn(i32, i32) -> i32, rows: &[usize]| {
                 rows.iter()
                     .map(|&row| values[row])
-                    .fold(i32::MIN, |state, value| match (state, value) {
-                        (_, i32::MIN) => state,
-                        (i32::MIN, _) => value,
-                        _ => op(state, value),
-                    })
+                    .filter(|&v| v != i32::MIN)
+                    .reduce(op)
+                    .unwrap_or(i32::MIN)
             };
             let and = FoldKernel::new(NullableBits::<i32, And>::default(), tier);
             let xor = FoldKernel::new(NullableBits::<i32, Xor>::default(), tier);
@@ -1316,14 +1378,142 @@ fn bits_that_become_null_start_again() {
             let cases: [Case; 2] = [(&and, |a, b| a & b), (&xor, |a, b| a ^ b)];
             for (aggregate, op) in cases {
                 let checks = Checks {
-                    name: format!("bits over {rows} rows"),
+                    name: format!("bits i32 over {rows} rows"),
                     aggregate,
                     columns: vec![Column::of(&values)],
                     result: SqlType::INT,
-                    is_ordered: true,
-                    merges: false,
+                    is_ordered: false,
+                    merges: true,
                 };
-                bench.check(&checks, &|rows| Outcome::of(apply(op, rows)), &is_equal);
+                bench.check(&checks, &|rows| Outcome::of(apply_i32(op, rows)), &is_equal);
+            }
+
+            let values64 = mixed(&mut bench.rng, rows, &specials_i64, |rng| {
+                specials_i64[rng.random_range(0..5)]
+            });
+            let apply_i64 = |op: fn(i64, i64) -> i64, rows: &[usize]| {
+                rows.iter()
+                    .map(|&row| values64[row])
+                    .filter(|&v| v != i64::MIN)
+                    .reduce(op)
+                    .unwrap_or(i64::MIN)
+            };
+            let and64 = FoldKernel::new(NullableBits::<i64, And>::default(), tier);
+            let xor64 = FoldKernel::new(NullableBits::<i64, Xor>::default(), tier);
+            type Case64<'a> = (&'a dyn Aggregate, fn(i64, i64) -> i64);
+            let cases64: [Case64; 2] = [(&and64, |a, b| a & b), (&xor64, |a, b| a ^ b)];
+            for (aggregate, op) in cases64 {
+                let checks = Checks {
+                    name: format!("bits i64 over {rows} rows"),
+                    aggregate,
+                    columns: vec![Column::of(&values64)],
+                    result: SqlType::LONG,
+                    is_ordered: false,
+                    merges: true,
+                };
+                bench.check(&checks, &|rows| Outcome::of(apply_i64(op, rows)), &is_equal);
+            }
+        }
+
+        // Targeted deterministic crossing cases for both `i32::MIN` and `i64::MIN`:
+        // - `bit_xor`: `i32::MAX ^ -1 == i32::MIN`, followed by `1` -> `i32::MIN ^ 1 == i32::MIN + 1`
+        //   (old buggy code reset on `i32::MIN` and returned `1`).
+        // - `bit_and`: `(i32::MIN | 1) & (i32::MIN | 2) == i32::MIN`, followed by `4` -> `0`
+        //   (old buggy code reset on `i32::MIN` and returned `4`).
+        let mut heap = Heap::new(bench.tas.allocator());
+        let mut errs = CellErrors::new(bench.tas.allocator());
+        {
+            let xor_vals = [i32::MAX, -1, 1];
+            let and_vals = [i32::MIN | 1, i32::MIN | 2, 4];
+            let xor_agg = FoldKernel::new(NullableBits::<i32, Xor>::default(), tier);
+            let and_agg = FoldKernel::new(NullableBits::<i32, And>::default(), tier);
+            let xc = [Column::of(&xor_vals)];
+            let ac = [Column::of(&and_vals)];
+            let xa = bench.vectors(&xc);
+            let aa = bench.vectors(&ac);
+            // Single-run AND split-merge across morsels
+            for (agg, args, exp, label) in [
+                (
+                    &xor_agg as &dyn Aggregate,
+                    &xa,
+                    i32::MIN ^ 1,
+                    "bit_xor(i32)",
+                ),
+                (&and_agg as &dyn Aggregate, &aa, 0i32, "bit_and(i32)"),
+            ] {
+                let mut g = super::Groups::new(agg, 1, 0);
+                agg.update_all(args, Sel::All(3), g.state(0), &mut heap)
+                    .unwrap();
+                let mut out = OwnedVector::new(4, bench.tas.allocator());
+                let b0 = g.bases(&[0]);
+                agg.finish(g.states(&b0), &mut out, &mut heap, &mut errs)
+                    .unwrap();
+                assert_eq!(out.values::<i32>().unwrap()[0], exp, "{label} {tier:?}");
+
+                // Split: first 2 rows produce `i32::MIN`, 3rd row in another morsel, then merge
+                let mut gs = super::Groups::new(agg, 2, 0);
+                agg.update_all(args, Sel::Rows(&[0, 1]), gs.state(0), &mut heap)
+                    .unwrap();
+                agg.update_all(args, Sel::Rows(&[2]), gs.state(1), &mut heap)
+                    .unwrap();
+                let sb0 = gs.bases(&[0]);
+                let sb1 = gs.bases(&[1]);
+                agg.merge(gs.states(&sb0), SharedStates(gs.states(&sb1)), &mut heap)
+                    .unwrap();
+                let mut out2 = OwnedVector::new(4, bench.tas.allocator());
+                agg.finish(gs.states(&sb0), &mut out2, &mut heap, &mut errs)
+                    .unwrap();
+                assert_eq!(
+                    out2.values::<i32>().unwrap()[0],
+                    exp,
+                    "{label} merged {tier:?}"
+                );
+            }
+        }
+        {
+            let xor_vals = [i64::MAX, -1, 1];
+            let and_vals = [i64::MIN | 1, i64::MIN | 2, 4];
+            let xor_agg = FoldKernel::new(NullableBits::<i64, Xor>::default(), tier);
+            let and_agg = FoldKernel::new(NullableBits::<i64, And>::default(), tier);
+            let xc = [Column::of(&xor_vals)];
+            let ac = [Column::of(&and_vals)];
+            let xa = bench.vectors(&xc);
+            let aa = bench.vectors(&ac);
+            for (agg, args, exp, label) in [
+                (
+                    &xor_agg as &dyn Aggregate,
+                    &xa,
+                    i64::MIN ^ 1,
+                    "bit_xor(i64)",
+                ),
+                (&and_agg as &dyn Aggregate, &aa, 0i64, "bit_and(i64)"),
+            ] {
+                let mut g = super::Groups::new(agg, 1, 0);
+                agg.update_all(args, Sel::All(3), g.state(0), &mut heap)
+                    .unwrap();
+                let mut out = OwnedVector::new(8, bench.tas.allocator());
+                let b0 = g.bases(&[0]);
+                agg.finish(g.states(&b0), &mut out, &mut heap, &mut errs)
+                    .unwrap();
+                assert_eq!(out.values::<i64>().unwrap()[0], exp, "{label} {tier:?}");
+
+                let mut gs = super::Groups::new(agg, 2, 0);
+                agg.update_all(args, Sel::Rows(&[0, 1]), gs.state(0), &mut heap)
+                    .unwrap();
+                agg.update_all(args, Sel::Rows(&[2]), gs.state(1), &mut heap)
+                    .unwrap();
+                let sb0 = gs.bases(&[0]);
+                let sb1 = gs.bases(&[1]);
+                agg.merge(gs.states(&sb0), SharedStates(gs.states(&sb1)), &mut heap)
+                    .unwrap();
+                let mut out2 = OwnedVector::new(8, bench.tas.allocator());
+                agg.finish(gs.states(&sb0), &mut out2, &mut heap, &mut errs)
+                    .unwrap();
+                assert_eq!(
+                    out2.values::<i64>().unwrap()[0],
+                    exp,
+                    "{label} merged {tier:?}"
+                );
             }
         }
     }
@@ -2331,18 +2521,20 @@ fn simd_bits_short_extreme_and_geomean_match_scalar_across_all_lengths() {
     use crate::kernel::agg::extreme::Extremal;
 
     fn scalar_nullable<T: Bits + Nullable, O: BitOp>(values: &[T]) -> T {
-        let mut state = T::NULL;
+        let mut acc = O::identity();
+        let mut has_value = false;
         for &value in values {
             if value == T::NULL {
                 continue;
             }
-            state = if state == T::NULL {
-                value
-            } else {
-                O::apply(state, value)
-            };
+            acc = O::apply(acc, value);
+            has_value = true;
         }
-        state
+        if has_value {
+            acc
+        } else {
+            T::NULL
+        }
     }
 
     let lengths = [

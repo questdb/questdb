@@ -24,6 +24,7 @@
 
 package io.questdb.test.griffin;
 
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlException;
 import io.questdb.test.AbstractCairoTest;
 import org.junit.Test;
@@ -143,6 +144,191 @@ public class BindScopeNestingTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testOuterScopeDoesNotLeakIntoViewsCtesOrHavingAlias() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE orders (id INT, sym SYMBOL, volume LONG)");
+            execute("INSERT INTO orders VALUES (1, 'A', 100), (2, 'A', 2), (3, 'B', 1)");
+            execute("CREATE TABLE trades (id INT, sym SYMBOL, price LONG)");
+            execute("INSERT INTO trades VALUES (1, 'A', 3), (2, 'A', 4), (3, 'B', 2)");
+            execute("CREATE VIEW active AS (SELECT sym, sum(price) volume FROM trades GROUP BY sym HAVING volume > 5)");
+
+            // 1. View with HAVING alias shadowed by outer column `orders.volume`:
+            // active produces only ('A', 7); orders.volume must NOT leak into active's HAVING.
+            final String viewInSql = "SELECT id, sym, volume FROM orders WHERE sym IN (SELECT sym FROM active) ORDER BY id";
+            final String expectedActiveOrders = """
+                    id\tsym\tvolume
+                    1\tA\t100
+                    2\tA\t2
+                    """;
+            assertBothEngines(viewInSql, expectedActiveOrders);
+
+            final String viewScalarSql = "SELECT id, sym, volume FROM orders WHERE id <= (SELECT count() FROM active) ORDER BY id";
+            assertBothEngines(viewScalarSql, """
+                    id\tsym\tvolume
+                    1\tA\t100
+                    """);
+
+            // Correlated EXISTS referencing view: outer orders is visible in EXISTS WHERE,
+            // but must NOT leak into the view's own HAVING clause.
+            assertBatchOnly(
+                    "SELECT id, sym, volume FROM orders WHERE EXISTS (SELECT 1 FROM active WHERE active.sym = orders.sym) ORDER BY id",
+                    expectedActiveOrders
+            );
+
+            // 2. Outer WITH CTE with HAVING alias shadowed by outer column `orders.volume`.
+            final String outerCteSql = """
+                    WITH active_cte AS (SELECT sym, sum(price) volume FROM trades GROUP BY sym HAVING volume > 5)
+                    SELECT id, sym, volume FROM orders WHERE id < (SELECT max(volume) FROM active_cte) ORDER BY id
+                    """;
+            assertBothEngines(outerCteSql, """
+                    id\tsym\tvolume
+                    1\tA\t100
+                    2\tA\t2
+                    3\tB\t1
+                    """);
+
+            // 3. Direct WHERE scalar subquery and derived table with HAVING alias shadowed by outer column.
+            final String directHavingSql = """
+                    SELECT id, volume FROM orders
+                    WHERE id < (SELECT sum(price) volume FROM trades GROUP BY sym HAVING volume > 5 ORDER BY volume LIMIT 1)
+                    ORDER BY id
+                    """;
+            assertBothEngines(directHavingSql, """
+                    id\tvolume
+                    1\t100
+                    2\t2
+                    3\t1
+                    """);
+
+            final String derivedHavingSql = """
+                    SELECT id, volume FROM orders
+                    WHERE id < (SELECT max(volume) FROM (SELECT sym, sum(price) volume FROM trades GROUP BY sym HAVING volume > 5))
+                    ORDER BY id
+                    """;
+            assertBothEngines(derivedHavingSql, """
+                    id\tvolume
+                    1\t100
+                    2\t2
+                    3\t1
+                    """);
+
+            assertBatchOnly(
+                    "SELECT id, volume FROM orders WHERE EXISTS (SELECT sym, sum(price) volume FROM trades GROUP BY sym HAVING volume > 5) ORDER BY id",
+                    """
+                            id\tvolume
+                            1\t100
+                            2\t2
+                            3\t1
+                            """
+            );
+
+            // 4. Outer WITH CTE referencing a column that exists only on the outer table MUST fail.
+            final String badOuterCteScalar = """
+                    WITH bad_cte AS (SELECT price FROM trades WHERE volume > 1)
+                    SELECT id FROM orders WHERE id < (SELECT max(price) FROM bad_cte)
+                    """;
+            final int badScalarPos = badOuterCteScalar.indexOf("volume");
+            assertQuery(badOuterCteScalar).withQueryEngine(QueryEngine.LEGACY).noLeakCheck().fails(badScalarPos, "Invalid column: volume");
+            assertQuery(badOuterCteScalar).withQueryEngine(QueryEngine.BATCH).noLeakCheck().fails(badScalarPos, "Invalid column: volume");
+
+            final String badOuterCteExists = """
+                    WITH bad_cte AS (SELECT price FROM trades WHERE volume > 1)
+                    SELECT id FROM orders WHERE EXISTS (SELECT 1 FROM bad_cte)
+                    """;
+            assertQuery(badOuterCteExists).withQueryEngine(QueryEngine.BATCH).noLeakCheck().fails(badOuterCteExists.indexOf("volume"), "Invalid column: volume");
+
+            // 5. View whose column was dropped from its base table MUST fail instead of reading an outer column of the same name.
+            execute("CREATE TABLE base_v (id INT, secret INT)");
+            execute("INSERT INTO base_v VALUES (1, 10)");
+            execute("CREATE VIEW v_drop AS (SELECT id, secret FROM base_v)");
+            execute("ALTER TABLE base_v DROP COLUMN secret");
+            execute("CREATE TABLE outer_s (id INT, secret INT)");
+            execute("INSERT INTO outer_s VALUES (1, 999)");
+            final String invalidViewSql = "SELECT id FROM outer_s WHERE id < (SELECT max(secret) FROM v_drop)";
+            assertQuery(invalidViewSql).withQueryEngine(QueryEngine.LEGACY).noLeakCheck().failsWith("Invalid column: secret");
+            assertQuery(invalidViewSql).withQueryEngine(QueryEngine.BATCH).noLeakCheck().failsWith("Invalid column: secret");
+
+            // 6. Inner WITH CTE declared INSIDE a correlated subquery MUST still see the enclosing outer table.
+            assertBatchOnly("""
+                    SELECT o.id FROM orders o
+                    WHERE o.volume > (
+                        WITH c AS (SELECT t.price FROM trades t WHERE t.sym = o.sym)
+                        SELECT sum(price) FROM c
+                    )
+                    ORDER BY o.id
+                    """, """
+                    id
+                    1
+                    """);
+
+            // Same-name inner CTE shadowing an outer CTE still correlates with the outer table.
+            assertBatchOnly("""
+                    WITH c AS (SELECT price FROM trades WHERE price > 100)
+                    SELECT o.id FROM orders o
+                    WHERE o.volume > (
+                        WITH c AS (SELECT t.price FROM trades t WHERE t.sym = o.sym)
+                        SELECT sum(price) FROM c
+                    )
+                    ORDER BY o.id
+                    """, """
+                    id
+                    1
+                    """);
+
+            // 7. Genuine LATERAL join still sees outer columns (including inside HAVING) and isolates outer CTE bodies.
+            assertBothEngines("""
+                    SELECT o.id, l.total
+                    FROM orders o
+                    CROSS JOIN LATERAL (
+                        SELECT sum(t.price) total FROM trades t WHERE t.sym = o.sym HAVING sum(t.price) > o.volume - 95
+                    ) l
+                    ORDER BY o.id
+                    """, """
+                    id\ttotal
+                    1\t7
+                    2\t7
+                    3\t2
+                    """);
+
+            assertBothEngines("""
+                    WITH active_cte AS (SELECT sym, sum(price) volume FROM trades GROUP BY sym HAVING volume > 5)
+                    SELECT o.id, l.volume
+                    FROM orders o
+                    CROSS JOIN LATERAL (SELECT c.volume FROM active_cte c WHERE c.sym = o.sym) l
+                    ORDER BY o.id
+                    """, """
+                    id\tvolume
+                    1\t7
+                    2\t7
+                    """);
+
+            // Inner CTE declared inside a LATERAL body still correlates with the LATERAL's outer table.
+            assertBothEngines("""
+                    SELECT o.id, l.total
+                    FROM orders o
+                    CROSS JOIN LATERAL (
+                        WITH inner_c AS (SELECT t.price FROM trades t WHERE t.sym = o.sym)
+                        SELECT sum(price) total FROM inner_c
+                    ) l
+                    ORDER BY o.id
+                    """, """
+                    id\ttotal
+                    1\t7
+                    2\t7
+                    3\t2
+                    """);
+
+            // Deeply nested subquery referencing an outer CTE still hides all intermediate outer scopes.
+            final String deepOuterCteSql = """
+                    WITH bad_cte AS (SELECT price FROM trades WHERE volume > 1)
+                    SELECT o.id FROM orders o
+                    WHERE EXISTS (SELECT 1 FROM trades t WHERE EXISTS (SELECT 1 FROM bad_cte))
+                    """;
+            assertQuery(deepOuterCteSql).withQueryEngine(QueryEngine.BATCH).noLeakCheck().fails(deepOuterCteSql.indexOf("volume"), "Invalid column: volume");
+        });
+    }
+
+    @Test
     public void testPivotOverJoinFilteredBySubquery() throws Exception {
         assertMemoryLeak(() -> {
             createTables();
@@ -258,6 +444,15 @@ public class BindScopeNestingTest extends AbstractCairoTest {
                 """);
         execute("CREATE TABLE u (k SYMBOL, w INT)");
         execute("INSERT INTO u VALUES ('a', 10), ('b', 20)");
+    }
+
+    private void assertBatchOnly(String query, String expected) throws Exception {
+        assertQuery(query).withQueryEngine(QueryEngine.BATCH).noLeakCheck().inferRandomAccess().sizeMayVary().returns(expected);
+    }
+
+    private void assertBothEngines(String query, String expected) throws Exception {
+        assertQuery(query).withQueryEngine(QueryEngine.LEGACY).noLeakCheck().inferRandomAccess().sizeMayVary().returns(expected);
+        assertQuery(query).withQueryEngine(QueryEngine.BATCH).noLeakCheck().inferRandomAccess().sizeMayVary().returns(expected);
     }
 
     private void assertDerivedEquality(String query) throws Exception {

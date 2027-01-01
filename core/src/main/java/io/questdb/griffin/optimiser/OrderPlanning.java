@@ -429,7 +429,7 @@ final class OrderPlanning implements OptimiserPass {
                 if (reordering.isReordered() && !sort.isMarkoutHorizon() && (reordering == Reordering.SET_BRANCH && !(source instanceof FillPlan)
                         || sort.getOutput().getTimestampIndex() < 0
                         || sort.getOutput().getTimestampIndex() == input.getOutput().getTimestampIndex()
-                                && TimeOrder.isInTimestampOrder(input, sort.getDirections().getQuick(0))
+                        && TimeOrder.isInTimestampOrder(input, sort.getDirections().getQuick(0))
                         || reordering == Reordering.RESORTED && !isTimestampRead)) {
                     return input;
                 }

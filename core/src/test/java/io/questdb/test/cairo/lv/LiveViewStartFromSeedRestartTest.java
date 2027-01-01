@@ -51,6 +51,7 @@ import org.junit.Before;
 import org.junit.Test;
 
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Restart and failure recovery of the initial seed sweep, under a START FROM boundary that
@@ -167,11 +168,17 @@ public class LiveViewStartFromSeedRestartTest extends AbstractLiveViewTest {
     public void testFailureAfterAnchorResetBeforeFirstWindowFunctionAdvances() throws Exception {
         assertMemoryLeak(() -> {
             final AtomicBoolean fail = new AtomicBoolean();
+            final AtomicBoolean failNonCritical = new AtomicBoolean();
+            final AtomicInteger secondRowHits = new AtomicInteger();
             TestLatchedCounterFunctionFactory.reset(new TestLatchedCounterFunctionFactory.Callback() {
                 @Override
                 public boolean onGet(Record rec, int count) {
                     if (fail.compareAndSet(true, false)) {
                         throw CairoException.critical(0).put("injected first function failure after anchor reset");
+                    }
+                    if (failNonCritical.get() && secondRowHits.incrementAndGet() == 2) {
+                        failNonCritical.set(false);
+                        throw CairoException.nonCritical().put("injected mid-batch failure after anchor reset");
                     }
                     return true;
                 }
@@ -192,9 +199,32 @@ public class LiveViewStartFromSeedRestartTest extends AbstractLiveViewTest {
                     job.processNotificationsForTest();
                     Assert.assertFalse(fail.get());
                     Assert.assertEquals(1, view.getRefreshFaultCount());
-                    Assert.assertEquals("the failed turn must restore the state it reset from the checkpoint timeline", 1, view.getCheckpointRuntimeRestores());
+                    if (view.getCompiledPlan().isBatch()) {
+                        // Batch evaluates kernel arguments before advancing anchor state on row 0,
+                        // so a critical failure at row 0 aborts cleanly without dirtying state.
+                        Assert.assertEquals(0, view.getCheckpointRuntimeRestores());
+                        Assert.assertFalse(view.isWindowStateDirty());
+                    } else {
+                        Assert.assertEquals("the failed turn must restore the state it reset from the checkpoint timeline", 1, view.getCheckpointRuntimeRestores());
+                    }
                     driveRefreshToQuiescence(job);
                     assertQuery("select s from lv order by ts").noLeakCheck().expectSize().returns("s\n3.0\n7.0\n9.0\n");
+
+                    if (view.getCompiledPlan().isBatch()) {
+                        // On batch, a deferred row error after row 0 resets the anchor and advances state
+                        // must restore the checkpoint timeline on the failed turn.
+                        execute("insert into base values (2000001,1,5),(2000002,1,6)");
+                        drainWalQueue();
+                        setCurrentMicros(currentMicros + 200_000);
+                        secondRowHits.set(0);
+                        failNonCritical.set(true);
+                        job.processNotificationsForTest();
+                        Assert.assertFalse(failNonCritical.get());
+                        Assert.assertEquals(2, view.getRefreshFaultCount());
+                        Assert.assertEquals("the failed mid-batch turn must restore the state it reset from the checkpoint timeline", 1, view.getCheckpointRuntimeRestores());
+                        driveRefreshToQuiescence(job);
+                        assertQuery("select s from lv order by ts").noLeakCheck().expectSize().returns("s\n3.0\n7.0\n9.0\n5.0\n11.0\n");
+                    }
                 }
             } finally {
                 TestLatchedCounterFunctionFactory.reset(null);
@@ -204,23 +234,29 @@ public class LiveViewStartFromSeedRestartTest extends AbstractLiveViewTest {
 
     @Test
     public void testFirstOutputProjectionFailureRecoversForwardAppliedAndSeedBatches() throws Exception {
-        assertFirstWindowFailure("case when count(*) over w > 0 then test_latched_counter() else false end seen");
+        assertFirstWindowFailure("case when count(*) over w > 0 then test_latched_counter() else false end seen", true);
     }
 
     @Test
     public void testSecondWindowFunctionFailsBeforeFirstRowIsReturned() throws Exception {
-        assertFirstWindowFailure("sum(case when test_latched_counter() then x else 0 end) over w second_sum");
+        assertFirstWindowFailure("sum(case when test_latched_counter() then x else 0 end) over w second_sum", false);
     }
 
-    private void assertFirstWindowFailure(String expression) throws Exception {
+    private void assertFirstWindowFailure(String expression, boolean isOutputProjection) throws Exception {
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 100_000);
         assertMemoryLeak(() -> {
             final AtomicBoolean fail = new AtomicBoolean();
+            final AtomicBoolean failSecondRow = new AtomicBoolean();
+            final AtomicInteger secondRowHits = new AtomicInteger();
             TestLatchedCounterFunctionFactory.reset(new TestLatchedCounterFunctionFactory.Callback() {
                 @Override
                 public boolean onGet(Record rec, int count) {
                     if (fail.compareAndSet(true, false)) {
                         throw CairoException.critical(0).put("injected first window row failure");
+                    }
+                    if (failSecondRow.get() && secondRowHits.incrementAndGet() == 2) {
+                        failSecondRow.set(false);
+                        throw CairoException.nonCritical().put("injected mid-batch second window function failure");
                     }
                     return true;
                 }
@@ -255,7 +291,29 @@ public class LiveViewStartFromSeedRestartTest extends AbstractLiveViewTest {
                         }
                         Assert.assertFalse("the first window row must throw", fail.get());
                         Assert.assertEquals(1, view.getRefreshFaultCount());
-                        if (seed) {
+                        if (!isOutputProjection && view.getCompiledPlan().isBatch()) {
+                            // Batch prepares kernel arguments before folding call 0 on row 0, so a row-0
+                            // critical failure aborts cleanly without mutating any window function state.
+                            Assert.assertFalse(view.isWindowStateDirty());
+                            if (seed) {
+                                // Because row 0 failed before advancing window state, seed resume does not
+                                // need re-arming. Verify that a mid-batch failure after row 0 folds DOES
+                                // re-arm the seed sweep.
+                                Assert.assertTrue(view.isSeedResumeAttempted());
+                                setCurrentMicros(currentMicros + 200_000);
+                                secondRowHits.set(0);
+                                failSecondRow.set(true);
+                                for (int i = 0; failSecondRow.get() && i < 8; i++) {
+                                    setCurrentMicros(currentMicros + 200_000);
+                                    job.processNotificationsForTest();
+                                }
+                                Assert.assertFalse("the second seed row must throw", failSecondRow.get());
+                                Assert.assertEquals(2, view.getRefreshFaultCount());
+                                Assert.assertFalse("the failed mid-batch turn must rearm the seed", view.isSeedResumeAttempted());
+                            } else {
+                                Assert.assertEquals(0, view.getCheckpointRuntimeRestores());
+                            }
+                        } else if (seed) {
                             Assert.assertFalse("the failed turn must rearm the seed", view.isSeedResumeAttempted());
                         } else {
                             Assert.assertEquals("the failed turn must restore the window state from the checkpoint timeline", 1, view.getCheckpointRuntimeRestores());
@@ -264,6 +322,33 @@ public class LiveViewStartFromSeedRestartTest extends AbstractLiveViewTest {
                         Assert.assertFalse(view.isInvalid());
                         Assert.assertFalse(view.isWindowStateDirty());
                         assertSqlCursors(reference, "select * from lv");
+
+                        if (!seed && !isOutputProjection && view.getCompiledPlan().isBatch()) {
+                            // Verify batch also restores from checkpoint timeline when the second window
+                            // function fails mid-batch after call 0 already folded earlier rows.
+                            final String insert2 = "insert into base select (2000000+" + (dedup ? "x/2" : "x")
+                                    + ")::timestamp,1,x from long_sequence(4)";
+                            execute(insert2);
+                            drainWalQueue();
+                            setCurrentMicros(currentMicros + 200_000);
+                            secondRowHits.set(0);
+                            failSecondRow.set(true);
+                            for (int i = 0; failSecondRow.get() && i < 8; i++) {
+                                job.processNotificationsForTest();
+                            }
+                            Assert.assertFalse("the second window row must throw", failSecondRow.get());
+                            Assert.assertEquals(2, view.getRefreshFaultCount());
+                            if (!dedup) {
+                                // On a non-dedup base, timeline restore replays raw WAL rows cleanly to durable state.
+                                // On a dedup base with uncheckpointed collapsed rows, restoreFromTimeline intentionally
+                                // detects the raw-WAL vs deduped-base count mismatch and falls back to applied-base rebuild.
+                                Assert.assertEquals("the failed mid-batch turn must restore the window state from the checkpoint timeline", 1, view.getCheckpointRuntimeRestores());
+                            }
+                            driveRefreshToQuiescence(job);
+                            Assert.assertFalse(view.isInvalid());
+                            Assert.assertFalse(view.isWindowStateDirty());
+                            assertSqlCursors(reference, "select * from lv");
+                        }
                     }
                     execute("drop live view lv");
                     execute("drop table base");

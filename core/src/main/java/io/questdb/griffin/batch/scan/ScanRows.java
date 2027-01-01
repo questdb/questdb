@@ -192,10 +192,13 @@ final class ScanRows implements RetainedRows {
      */
     @Override
     public @Nullable IntHashSet getEarlyColumns() {
-        return isNarrowCopied ? readColumns : earlyColumns;
+        return !isRecording ? null : isNarrowCopied ? readColumns : earlyColumns;
     }
 
     @Nullable IntHashSet getDecidedEarlyColumns() {
+        if (!isRecording) {
+            return null;
+        }
         if (decidedEarlyColumns == null) {
             return getEarlyColumns();
         }

@@ -703,6 +703,9 @@ pub struct ParquetFile<W: Write> {
     metadata: Option<ThriftFileMetaData>,
     mode: Mode,
     is_insert: Vec<bool>,
+    /// Logical ordinals parallel to `row_groups`, preserved as `usize` even when
+    /// the optional Thrift `RowGroup.ordinal` (`i16`) is omitted past `i16::MAX`.
+    row_group_ordinals: Vec<Option<usize>>,
     /// Pre-rebased page indexes for raw-copied columns, parallel to
     /// `row_groups` and each row group's columns. A per-column `None` means
     /// that column was freshly encoded and is indexed from `page_specs`.
@@ -744,6 +747,7 @@ impl<W: Write> ParquetFile<W> {
             mode: Mode::Write,
             bloom_bitsets: vec![],
             is_insert: vec![],
+            row_group_ordinals: vec![],
             copied_page_index: vec![],
             parquet_footer_offset: 0,
             row_group_origins: vec![],
@@ -772,6 +776,7 @@ impl<W: Write> ParquetFile<W> {
             mode: Mode::Write,
             bloom_bitsets: vec![],
             is_insert: vec![],
+            row_group_ordinals: vec![],
             copied_page_index: vec![],
             parquet_footer_offset: 0,
             row_group_origins: vec![],
@@ -803,6 +808,7 @@ impl<W: Write> ParquetFile<W> {
             mode: Mode::Update(metadata, footer_cache),
             bloom_bitsets: vec![],
             is_insert: vec![],
+            row_group_ordinals: vec![],
             copied_page_index: vec![],
             parquet_footer_offset: 0,
             row_group_origins: vec![],
@@ -903,6 +909,7 @@ impl<W: Write> ParquetFile<W> {
 
         self.offset += size;
         self.row_groups.push(group);
+        self.row_group_ordinals.push(Some(ordinal));
         self.page_specs.push(specs);
         self.bloom_bitsets.push(bf_bitsets);
         // Freshly encoded: end() derives the page index from page_specs.
@@ -1035,15 +1042,10 @@ impl<W: Write> ParquetFile<W> {
 
     /// Whether original row group `index` was replaced in this session.
     fn is_replaced(&self, index: usize) -> bool {
-        let Ok(ordinal) = i16::try_from(index) else {
-            // write_row_group rejects ordinals past i16::MAX, so no replacement
-            // can carry one.
-            return false;
-        };
-        self.row_groups
+        self.row_group_ordinals
             .iter()
             .zip(&self.is_insert)
-            .any(|(group, is_insert)| !is_insert && group.ordinal == Some(ordinal))
+            .any(|(ordinal, is_insert)| !is_insert && *ordinal == Some(index))
     }
 
     pub fn append<E>(
@@ -1128,6 +1130,8 @@ impl<W: Write> ParquetFile<W> {
         }
         self.writer.write_all(raw_bytes)?;
         self.offset += raw_bytes.len() as u64;
+        self.row_group_ordinals
+            .push(row_group.ordinal.and_then(|o| usize::try_from(o).ok()));
         self.row_groups.push(row_group);
         self.page_specs.push(vec![]);
         self.bloom_bitsets.push(bloom_bitsets);
@@ -1155,6 +1159,8 @@ impl<W: Write> ParquetFile<W> {
         copied_page_index: Vec<Option<CopiedColumnIndex>>,
     ) {
         self.offset += bytes_written;
+        self.row_group_ordinals
+            .push(row_group.ordinal.and_then(|o| usize::try_from(o).ok()));
         self.row_groups.push(row_group);
         self.page_specs.push(page_specs);
         self.bloom_bitsets.push(bloom_bitsets);
@@ -1253,6 +1259,7 @@ impl<W: Write> ParquetFile<W> {
                 // Drain row_groups and is_insert so we can move instead of clone.
                 let mut groups = std::mem::take(&mut self.row_groups);
                 let is_insert_flags = std::mem::take(&mut self.is_insert);
+                let row_group_ordinals = std::mem::take(&mut self.row_group_ordinals);
                 let page_specs = std::mem::take(&mut self.page_specs);
                 let copied_page_index = std::mem::take(&mut self.copied_page_index);
 
@@ -1302,21 +1309,20 @@ impl<W: Write> ParquetFile<W> {
                         insertion_groups.push((k, group));
                         continue;
                     }
-                    let ordinal = group
-                        .ordinal
+                    let ordinal = row_group_ordinals[k]
                         .ok_or_else(|| Error::oos("Row group ordinal is missing"))?;
                     let new_rows = group.num_rows;
-                    if removed.get(ordinal as usize).copied().unwrap_or(false) {
+                    if removed.get(ordinal).copied().unwrap_or(false) {
                         return Err(Error::oos(format!(
                             "Row group {} is both removed and replaced",
                             ordinal
                         )));
                     }
-                    if (ordinal as usize) < original_rg_count {
-                        num_rows -= metadata.row_groups[ordinal as usize].num_rows;
-                        metadata.row_groups[ordinal as usize] = group;
-                        modified[ordinal as usize] = true;
-                        origins[ordinal as usize] = RowGroupOrigin::Written(k);
+                    if ordinal < original_rg_count {
+                        num_rows -= metadata.row_groups[ordinal].num_rows;
+                        metadata.row_groups[ordinal] = group;
+                        modified[ordinal] = true;
+                        origins[ordinal] = RowGroupOrigin::Written(k);
                     } else {
                         metadata.row_groups.push(group);
                         origins.push(RowGroupOrigin::Written(k));
@@ -1389,7 +1395,7 @@ impl<W: Write> ParquetFile<W> {
                 let mut insertions: Vec<_> = insertion_groups
                     .into_iter()
                     .map(|(k, g)| {
-                        let pos = g.ordinal.unwrap_or(0) as usize;
+                        let pos = row_group_ordinals[k].unwrap_or(0);
                         (pos, k, g)
                     })
                     .collect();

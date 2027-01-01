@@ -8112,10 +8112,14 @@ public class LiveViewRefreshCompatibilityTest extends AbstractLiveViewTest {
                 assertSameCheckpointState(legacy, batch);
                 assertSamePartitionStates(legacy, batchFromLegacy);
                 assertSamePartitionStates(legacy, legacyFromBatch);
+                final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
+                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
                 try (RecordCursorFactory factory = engine.select(sql, sqlExecutionContext); RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                     final StringSink expected = new StringSink();
                     CursorPrinter.println(cursor, factory.getMetadata(), expected, false, false);
                     TestUtils.assertEquals(expected, folded);
+                } finally {
+                    sqlExecutionContext.setQueryEngine(previousEngine);
                 }
             }
         });
@@ -8886,6 +8890,70 @@ public class LiveViewRefreshCompatibilityTest extends AbstractLiveViewTest {
         });
     }
 
+    @Test
+    public void testBatchLiveViewWindowReleasesRetainedScratchWhenMemoryLimitApplied() throws Exception {
+        assertMemoryLeak(() -> {
+            setCurrentMicros(0);
+            execute("CREATE TABLE base (ts TIMESTAMP, x LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO base VALUES (0, 3)");
+            drainWalQueue();
+            execute("CREATE LIVE VIEW lv FLUSH EVERY 100ms START FROM BEGINNING AS SELECT ts, "
+                    + "sum(x) over (partition by x order by ts rows between 1 preceding and current row) + 1 v FROM base");
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1);
+                 LiveViewRefreshSqlExecutionContext unlimited = new LiveViewRefreshSqlExecutionContext(engine, 1);
+                 LiveViewRefreshSqlExecutionContext limited = new LiveViewRefreshSqlExecutionContext(engine, 1);
+                 LimitedTracker firstTracker = new LimitedTracker();
+                 LimitedTracker secondTracker = new LimitedTracker()) {
+                driveSeedToCompletion(job, "lv");
+                final var instance = engine.getLiveViewRegistry().getViewInstance("lv");
+                final var plan = instance.getCompiledPlan();
+                unlimited.ofRefreshingInstance(instance);
+                unlimited.setMemoryTracker(firstTracker);
+                limited.ofRefreshingInstance(instance);
+                secondTracker.setLimit(4L * 1024 * 1024);
+                limited.setMemoryTracker(secondTracker);
+
+                // First refresh with unlimited tracker retains window and projection scratch buffers.
+                try (RecordCursor base = openRange(plan, unlimited, 0, 0);
+                     RecordCursor window = plan.getWindowFactory().getIncrementalCursor(plan.wrapWindowInput(base, unlimited), unlimited)) {
+                    final RecordCursor out = plan.wrapWindowOutput(window, unlimited);
+                    Assert.assertTrue(out.hasNext());
+                    Assert.assertEquals(7.0, out.getRecord().getDouble(1), 0);
+                    Assert.assertFalse(out.hasNext());
+                }
+
+                // Switching to a different limited tracker must release previously retained projection/window
+                // scratch before opening on the new tracker and release all scratch again on close().
+                try (RecordCursor base = openRange(plan, limited, 0, 0);
+                     RecordCursor window = plan.getWindowFactory().getIncrementalCursor(plan.wrapWindowInput(base, limited), limited)) {
+                    final RecordCursor out = plan.wrapWindowOutput(window, limited);
+                    Assert.assertTrue(out.hasNext());
+                    Assert.assertEquals(7.0, out.getRecord().getDouble(1), 0);
+                    Assert.assertFalse(out.hasNext());
+                }
+                Assert.assertEquals(0L, firstTracker.getUsed());
+                Assert.assertEquals(0L, secondTracker.getUsed());
+
+                // Retaining scratch on firstTracker, then enabling a limit on the SAME tracker (or via config),
+                // must release retained projection/window scratch even when the next refresh reads 0 rows
+                // (never enters project()).
+                try (RecordCursor base = openRange(plan, unlimited, 0, 0);
+                     RecordCursor window = plan.getWindowFactory().getIncrementalCursor(plan.wrapWindowInput(base, unlimited), unlimited)) {
+                    final RecordCursor out = plan.wrapWindowOutput(window, unlimited);
+                    Assert.assertTrue(out.hasNext());
+                    Assert.assertFalse(out.hasNext());
+                }
+                firstTracker.setLimit(4L * 1024 * 1024);
+                try (RecordCursor base = openRange(plan, unlimited, 100, 100);
+                     RecordCursor window = plan.getWindowFactory().getIncrementalCursor(plan.wrapWindowInput(base, unlimited), unlimited)) {
+                    final RecordCursor out = plan.wrapWindowOutput(window, unlimited);
+                    Assert.assertFalse(out.hasNext());
+                }
+                Assert.assertEquals(0L, firstTracker.getUsed());
+            }
+        });
+    }
+
     private static RecordCursor openRange(LiveViewCompiledPlan plan, SqlExecutionContext context, long lo, long hi) throws SqlException {
         return plan.getWindowFactory() instanceof BatchLiveViewWindowFactory batch
                 ? batch.openAppliedInput(plan, context, lo, hi)
@@ -9084,12 +9152,18 @@ public class LiveViewRefreshCompatibilityTest extends AbstractLiveViewTest {
                     assertSamePartitionStates(legacy, legacyFromBatch);
                 }
             }
-            // the openings together hold the rows of the window over the whole table
+            // the openings together hold the rows of the window over the whole table; evaluate the
+            // full-table reference on LEGACY because kernelSql has multiple PARTITION BY clauses
+            // without an outer ORDER BY ts and EMA kernels match Java Math.exp (LEGACY).
+            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
+            sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
             try (RecordCursorFactory reference = engine.select(sql, sqlExecutionContext);
                  RecordCursor cursor = reference.getCursor(sqlExecutionContext)) {
                 final StringSink expected = new StringSink();
                 CursorPrinter.println(cursor, reference.getMetadata(), expected, false, false);
                 TestUtils.assertEquals(expected, folded);
+            } finally {
+                sqlExecutionContext.setQueryEngine(previousEngine);
             }
         });
     }

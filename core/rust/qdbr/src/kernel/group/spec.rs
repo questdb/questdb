@@ -826,7 +826,9 @@ impl GroupSpec {
             && spec.aggregations.len() == 1
             && spec.conditions.is_empty()
             && spec.inputs.is_empty()
-            && calls.iter().all(|c| c.function == Function::CountStar);
+            && calls
+                .iter()
+                .all(|c| c.function == Function::CountStar && c.result.tag() == tag::LONG);
         for (index, input) in spec.inputs.iter_mut().enumerate() {
             if input.is_null_only || !matches!(input.ty.tag(), tag::DECIMAL128 | tag::DECIMAL256) {
                 continue;

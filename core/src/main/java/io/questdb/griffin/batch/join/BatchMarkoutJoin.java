@@ -190,6 +190,15 @@ final class BatchMarkoutJoin implements BatchOperator {
 
     @Override
     public boolean prepareInput() {
+        if (!isSlaveRead) {
+            final long reportedSize = slave.reportedSize();
+            if (reportedSize > Integer.MAX_VALUE) {
+                throw CairoException.critical(-1)
+                        .put("markout horizon offset count too large [offsetCount=").put(reportedSize)
+                        .put(", maxCount=").put(Integer.MAX_VALUE)
+                        .put(']');
+            }
+        }
         while (!isSlaveRead) {
             circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
             final BatchView input = slave.next();

@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use parquet_format_safe::SchemaElement;
 
 use crate::{
@@ -36,8 +38,9 @@ impl SchemaDescriptor {
     pub fn try_new(name: String, fields: Vec<ParquetType>) -> Result<Self> {
         let mut leaves = vec![];
         for f in &fields {
+            let base_tp = Arc::new(f.clone());
             let mut path = vec![];
-            build_tree(f, f, 0, 0, 1, &mut leaves, &mut path)?;
+            build_tree(f, &base_tp, 0, 0, 1, &mut leaves, &mut path)?;
         }
 
         Ok(Self {
@@ -102,7 +105,7 @@ impl SchemaDescriptor {
 
 fn build_tree<'a>(
     tp: &'a ParquetType,
-    base_tp: &ParquetType,
+    base_tp: &Arc<ParquetType>,
     mut max_rep_level: i16,
     mut max_def_level: i16,
     depth: usize,
@@ -137,7 +140,7 @@ fn build_tree<'a>(
                     max_rep_level,
                 },
                 path_in_schema,
-                base_tp.clone(),
+                Arc::clone(base_tp),
             ));
         }
         ParquetType::GroupType { ref fields, .. } => {
@@ -192,5 +195,71 @@ mod tests {
             err.to_string().contains("nesting depth exceeds maximum"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn test_wide_group_shares_base_type_arc() {
+        const LEAF_COUNT: usize = 5_000;
+        let leaves: Vec<ParquetType> = (0..LEAF_COUNT)
+            .map(|i| {
+                ParquetType::try_from_primitive(
+                    format!("c{i}"),
+                    PhysicalType::Int64,
+                    Repetition::Optional,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap()
+            })
+            .collect();
+        let wide_group = ParquetType::GroupType {
+            field_info: FieldInfo {
+                name: "wide".to_string(),
+                repetition: Repetition::Optional,
+                id: None,
+            },
+            logical_type: None,
+            converted_type: None,
+            fields: leaves,
+        };
+        let descr = SchemaDescriptor::try_new("root".to_string(), vec![wide_group]).unwrap();
+        assert_eq!(descr.columns().len(), LEAF_COUNT);
+        let first_base = &descr.columns()[0].base_type;
+        for col in descr.columns() {
+            assert!(Arc::ptr_eq(first_base, &col.base_type));
+        }
+        assert_eq!(Arc::strong_count(first_base), LEAF_COUNT);
+
+        // Round-trip through Thrift metadata deserialization (both lazy and eager).
+        let thrift_schema = descr.into_thrift();
+        let thrift_meta = parquet_format_safe::FileMetaData {
+            version: 2,
+            schema: thrift_schema,
+            num_rows: 0,
+            row_groups: vec![],
+            key_value_metadata: None,
+            created_by: None,
+            column_orders: None,
+            encryption_algorithm: None,
+            footer_signing_key_metadata: None,
+        };
+        let mut buf = Vec::new();
+        {
+            use parquet_format_safe::thrift::protocol::TCompactOutputProtocol;
+            use parquet_format_safe::thrift::protocol::TSerializable;
+            let mut prot = TCompactOutputProtocol::new(&mut buf);
+            thrift_meta.write_to_out_protocol(&mut prot).unwrap();
+        }
+        let parsed = crate::read::deserialize_metadata_lazy(
+            Arc::from(buf.into_boxed_slice()),
+            64 * 1024 * 1024,
+        )
+        .unwrap();
+        assert_eq!(parsed.schema_descr.columns().len(), LEAF_COUNT);
+        let parsed_base = &parsed.schema_descr.columns()[0].base_type;
+        for col in parsed.schema_descr.columns() {
+            assert!(Arc::ptr_eq(parsed_base, &col.base_type));
+        }
     }
 }

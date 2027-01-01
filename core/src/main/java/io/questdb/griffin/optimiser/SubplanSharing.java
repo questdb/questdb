@@ -28,12 +28,10 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionRequirements;
 import io.questdb.griffin.plan.logical.AggregatePlan;
-import io.questdb.griffin.plan.logical.BindVariableExpression;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.BoundExpressionRewriter;
 import io.questdb.griffin.plan.logical.BuildSide;
 import io.questdb.griffin.plan.logical.ColumnExpression;
-import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.griffin.plan.logical.CursorExpression;
 import io.questdb.griffin.plan.logical.DistinctPlan;
 import io.questdb.griffin.plan.logical.ExpressionVisitor;
@@ -51,7 +49,6 @@ import io.questdb.griffin.plan.logical.LatestByPlan;
 import io.questdb.griffin.plan.logical.LimitPlan;
 import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.LogicalPlans;
-import io.questdb.griffin.plan.logical.OuterColumnExpression;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.PlanExpressionVisitor;
 import io.questdb.griffin.plan.logical.PlanNodePools;
@@ -67,12 +64,10 @@ import io.questdb.griffin.plan.logical.SharedReadPlan;
 import io.questdb.griffin.plan.logical.SortPlan;
 import io.questdb.griffin.plan.logical.Subquery;
 import io.questdb.griffin.plan.logical.TreeWalk;
-import io.questdb.griffin.plan.logical.TypeExpression;
 import io.questdb.griffin.plan.logical.WindowJoinPlan;
 import io.questdb.griffin.plan.logical.WindowPlan;
 import io.questdb.griffin.plan.logical.WindowSpec;
 import io.questdb.std.BoolList;
-import io.questdb.std.Chars;
 import io.questdb.std.IntIntHashMap;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjHashSet;
@@ -119,50 +114,10 @@ final class SubplanSharing implements OptimiserPass {
      */
     private final BoolList canReplace = new BoolList();
     /**
-     * Index of each registered candidate plan in {@link #candidates} for O(1) lookup, -1 when absent.
-     */
-    private final ObjIntHashMap<LogicalPlan> candidateIndexes = new ObjIntHashMap<>(16, 0.5, -1);
-    /**
      * The plans to share, of the statement first and then of each of its scalar sub-queries, each before those in it.
      */
     private final ObjList<LogicalPlan> candidates = new ObjList<>();
     private final OptimiserContext context;
-    /**
-     * Scratch lists for factoring shared predicates between a statement scan filter and a scalar sub-query scan filter.
-     */
-    private final ObjList<BoundExpression> factorInnerCommon = new ObjList<>();
-    private final ObjList<BoundExpression> factorInnerConjuncts = new ObjList<>();
-    private final ObjList<BoundExpression> factorInnerRemainder = new ObjList<>();
-    private final ObjList<BoundExpression> factorOuterCommon = new ObjList<>();
-    private final ObjList<BoundExpression> factorOuterConjuncts = new ObjList<>();
-    private final ObjList<BoundExpression> factorOuterRemainder = new ObjList<>();
-    private final IntIntHashMap factorScanColMap = new IntIntHashMap(16, 0.5, -1);
-    private final ObjHashSet<Subquery> factoredScalars = new ObjHashSet<>();
-    /**
-     * Scalar sub-queries already referenced earlier in post-order rewrite sequence, used to guarantee producer dominance.
-     */
-    private final ObjHashSet<Subquery> seenScalars = new ObjHashSet<>();
-    private final ExpressionVisitor seenScalarExprVisitor = expression -> {
-        if (expression instanceof CursorExpression cursor) {
-            seenScalars.add(cursor.getSubquery());
-        }
-        return TreeWalk.CONTINUE;
-    };
-    private final PlanExpressionVisitor seenScalarCollector = new PlanExpressionVisitor() {
-        @Override
-        public int visitColumnId(int columnId, int position) {
-            return columnId;
-        }
-
-        @Override
-        public BoundExpression visitExpression(BoundExpression expression) {
-            expression.walk(seenScalarExprVisitor);
-            return expression;
-        }
-    };
-    private Subquery searchedSubquery;
-    private final ExpressionVisitor subqueryFinder = expression ->
-            expression instanceof CursorExpression cursor && cursor.getSubquery() == searchedSubquery ? TreeWalk.STOP : TreeWalk.CONTINUE;
     /**
      * Per candidate, the end of the range of the candidates in it.
      */
@@ -286,20 +241,17 @@ final class SubplanSharing implements OptimiserPass {
             collect(plan, 0, false, false, context.isTimestampRequired());
             shareCandidates(0);
             collectSurvivingScalars(plan);
-            if (scalars.size() > 0) {
-                factorSharedScalarFilters(plan);
-            }
-            final int updatedStatementCandidates = candidates.size();
-            if (updatedStatementCandidates > 0 || scalars.size() >= 2) {
+            final int statementCandidates = candidates.size();
+            if (statementCandidates > 0 || scalars.size() >= 2) {
                 for (int i = 0, n = scalars.size(); i < n; i++) {
                     final Subquery sub = scalars.getQuick(i);
                     // the plan can take over a sub-query that nothing else reads
-                    if (otherReadCounts.get(sub) == 0 && !factoredScalars.contains(sub)) {
+                    if (otherReadCounts.get(sub) == 0) {
                         collect(sub.getRoot(), i + 1, false, false, false);
                     }
                 }
-                if (candidates.size() > updatedStatementCandidates) {
-                    shareCandidates(updatedStatementCandidates);
+                if (candidates.size() > statementCandidates) {
+                    shareCandidates(statementCandidates);
                 }
             }
             return reads.size() > 0 ? rewrite(plan, false) : plan;
@@ -312,20 +264,9 @@ final class SubplanSharing implements OptimiserPass {
     public void clear() {
         absorbed.clear();
         canReplace.clear();
-        candidateIndexes.clear();
         candidates.clear();
         comparedPlans = 0;
         ends.clear();
-        factorInnerCommon.clear();
-        factorInnerConjuncts.clear();
-        factorInnerRemainder.clear();
-        factorOuterCommon.clear();
-        factorOuterConjuncts.clear();
-        factorOuterRemainder.clear();
-        factorScanColMap.clear();
-        factoredScalars.clear();
-        seenScalars.clear();
-        searchedSubquery = null;
         joinedRows.clear();
         latest.clear();
         matcher.clear();
@@ -458,7 +399,6 @@ final class SubplanSharing implements OptimiserPass {
         );
         if (isCandidate) {
             candidates.add(plan);
-            candidateIndexes.put(plan, index);
             canReplace.add(!isTimestampRequired || plan.getOutput().getTimestampIndex() < 0);
             ends.add(0);
             owners.add(owner);
@@ -715,345 +655,6 @@ final class SubplanSharing implements OptimiserPass {
         for (int i = 0, n = read.getTargetColumnIds().size(); i < n; i++) {
             read.getTargetColumnIds().setQuick(i, matcher.twinOf(read.getTargetColumnIds().getQuick(i)));
         }
-    }
-
-    private static boolean isSameRemappedExpression(BoundExpression outer, BoundExpression inner, IntIntHashMap colMap) {
-        if (outer.getClass() != inner.getClass() || outer.getDataType() != inner.getDataType()) {
-            return false;
-        }
-        return switch (outer) {
-            case ColumnExpression column -> {
-                final ColumnExpression other = (ColumnExpression) inner;
-                final int mappedId = colMap.get(column.getColumnId());
-                yield mappedId >= 0 && mappedId == other.getColumnId() && column.isCast() == other.isCast();
-            }
-            case ConstantExpression constant -> constant.isSameValue((ConstantExpression) inner);
-            case BindVariableExpression variable ->
-                    Chars.equals(variable.getName(), ((BindVariableExpression) inner).getName());
-            case TypeExpression _ -> true;
-            case FunctionExpression call -> {
-                final FunctionExpression other = (FunctionExpression) inner;
-                if (!LogicalPlans.isSameFunction(call, other) || call.isProjectedOffset() != other.isProjectedOffset()) {
-                    yield false;
-                }
-                for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
-                    if (!isSameRemappedExpression(call.argumentAt(i), other.argumentAt(i), colMap)) {
-                        yield false;
-                    }
-                }
-                yield true;
-            }
-            case CursorExpression _, OuterColumnExpression _ -> false;
-        };
-    }
-
-    private boolean factorSharedScalarFilters(LogicalPlan plan) throws SqlException {
-        if (reads.get(plan) != null) {
-            return false;
-        }
-        // Visit children in left-to-right post-order (matching rewrite()) so seenScalars records every
-        // earlier scalar reference and guarantees producer dominance before factoring any scalar.
-        boolean isChanged = false;
-        for (int i = 0, n = plan.inputCount(); i < n; i++) {
-            isChanged |= factorSharedScalarFilters(plan.inputAt(i));
-        }
-        if (plan instanceof FilterPlan outerFilter && outerFilter.getLimitCount() == null
-                && !outerFilter.isMaterialized() && !outerFilter.isNotMaterialized() && !outerFilter.isSharedProducer()
-                && LogicalPlans.hasSubquery(outerFilter.getPredicate())) {
-            isChanged |= tryFactorFilterAgainstScalars(outerFilter, outerFilter.getPredicate());
-            outerFilter.visitReads(seenScalarCollector);
-        } else if (plan instanceof JoinPlan join && !join.isNarrowed() && isExtensible(join)) {
-            final ObjList<JoinInput> steps = join.getOrderedInputs();
-            // Match collectScalars(): start after the last master-null-extension-read step.
-            int first = 0;
-            for (int i = 1, n = steps.size(); i < n; i++) {
-                first = steps.getQuick(i).getJoinType().isMasterNullExtensionRead() ? i : first;
-            }
-            for (int i = 0; i < first; i++) {
-                steps.getQuick(i).visitReads(seenScalarCollector);
-            }
-            for (int i = first, n = steps.size(); i < n; i++) {
-                final JoinInput step = steps.getQuick(i);
-                final BoundExpression postFilter = step.getPostJoinFilter();
-                if (postFilter != null && LogicalPlans.hasSubquery(postFilter)) {
-                    for (int s = 0; s <= i; s++) {
-                        final JoinInput src = steps.getQuick(s);
-                        if ((s == 0 || src.getJoinType() == JoinKind.INNER)
-                                && src.getInput() instanceof FilterPlan srcFilter
-                                && srcFilter.getLimitCount() == null
-                                && !srcFilter.isMaterialized() && !srcFilter.isNotMaterialized() && !srcFilter.isSharedProducer()
-                                && reads.get(srcFilter) == null
-                                && !LogicalPlans.hasSubquery(srcFilter.getPredicate())) {
-                            isChanged |= tryFactorFilterAgainstScalars(srcFilter, postFilter);
-                        }
-                    }
-                }
-                step.visitReads(seenScalarCollector);
-            }
-            join.visitReads(seenScalarCollector);
-        } else {
-            plan.visitReads(seenScalarCollector);
-        }
-        return isChanged;
-    }
-
-    private boolean tryFactorFilterAgainstScalars(FilterPlan outerFilter, BoundExpression scalarHolder) throws SqlException {
-        if (comparedPlans >= MAX_COMPARED_PLANS
-                || outerFilter.getStage() != null && outerFilter.getStage().isRewritten()
-                || outerFilter.isNotMaterialized()
-                || sharedPlans.contains(outerFilter)
-                || reads.get(outerFilter) != null
-                || !(outerFilter.getChild() instanceof ScanPlan outerScan)
-                || sharedPlans.contains(outerScan)
-                || reads.get(outerScan) != null
-                || outerScan.getTableToken().isLiveView()
-                || outerScan.isUpdate()
-                || outerScan.isMaterialized()
-                || outerScan.isNotMaterialized()
-                || outerScan.isSharedProducer()
-                || SqlExecutionRequirements.isObserved(outerFilter.getPredicate())
-                || Fallibility.mayFailOnColumnValue(outerFilter.getPredicate())) {
-            return false;
-        }
-        for (int i = 0, n = scalars.size(); i < n; i++) {
-            final Subquery sub = scalars.getQuick(i);
-            if (otherReadCounts.get(sub) != 0 || factoredScalars.contains(sub) || seenScalars.contains(sub)) {
-                continue;
-            }
-            if (!hasSubqueryReference(scalarHolder, sub)) {
-                continue;
-            }
-            final LogicalPlan subRoot = LogicalPlans.skipProjects(sub.getRoot());
-            if (!(subRoot instanceof AggregatePlan subAgg)
-                    || !subAgg.isSingleGroup()
-                    || LogicalPlans.isChildTimestampRequired(subAgg, subAgg.getChild(), false)) {
-                continue;
-            }
-            LogicalPlan innerCur = subAgg.getChild();
-            while (innerCur instanceof ProjectPlan project) {
-                if (project.hasTimestampDeclaration() || project.isMaterialized() || project.isSharedProducer()) {
-                    innerCur = null;
-                    break;
-                }
-                innerCur = project.getChild();
-            }
-            if (!(innerCur instanceof FilterPlan innerFilter)
-                    || innerFilter.getLimitCount() != null
-                    || innerFilter.isMaterialized()
-                    || innerFilter.isNotMaterialized()
-                    || innerFilter.isSharedProducer()
-                    || sharedPlans.contains(innerFilter)
-                    || reads.get(innerFilter) != null
-                    || LogicalPlans.hasSubquery(innerFilter.getPredicate())
-                    || SqlExecutionRequirements.isObserved(innerFilter.getPredicate())
-                    || Fallibility.mayFailOnColumnValue(innerFilter.getPredicate())
-                    || !(innerFilter.getChild() instanceof ScanPlan innerScan)
-                    || sharedPlans.contains(innerScan)
-                    || reads.get(innerScan) != null
-                    || innerScan.isMaterialized()
-                    || innerScan.isNotMaterialized()
-                    || innerScan.isSharedProducer()
-                    || innerScan.getTableToken().getTableId() != outerScan.getTableToken().getTableId()
-                    || innerScan.getTableToken().isLiveView()
-                    || innerScan.isUpdate()) {
-                continue;
-            }
-            if (factorCommonScanConjuncts(outerFilter, outerScan, innerFilter, innerScan, sub, i)) {
-                factoredScalars.add(sub);
-                seenScalars.add(sub);
-                return true;
-            }
-        }
-        return false;
-    }
-
-    private int collectSignature(LogicalPlan plan) {
-        int signature = plan instanceof ScanPlan scan ? scan.getTableToken().getTableId() : 0;
-        for (int i = 0, n = plan.inputCount(); i < n; i++) {
-            signature = 31 * signature + collectSignature(plan.inputAt(i));
-        }
-        if (!(plan instanceof ProjectPlan)) {
-            signature = 31 * signature + plan.getClass().getName().hashCode();
-        }
-        return signature;
-    }
-
-    private boolean hasSubqueryReference(BoundExpression expr, Subquery target) {
-        searchedSubquery = target;
-        try {
-            return !expr.walk(subqueryFinder);
-        } finally {
-            searchedSubquery = null;
-        }
-    }
-
-    private boolean factorCommonScanConjuncts(
-            FilterPlan outerFilter,
-            ScanPlan outerScan,
-            FilterPlan innerFilter,
-            ScanPlan innerScan,
-            Subquery sub,
-            int scalarIndex
-    ) throws SqlException {
-        factorScanColMap.clear();
-        final OutputSchema outerOut = outerScan.getOutput();
-        final OutputSchema innerOut = innerScan.getOutput();
-        for (int i = 0, n = outerOut.getColumnCount(); i < n; i++) {
-            final int innerIdx = innerOut.getColumnIndexQuiet(outerOut.getColumnName(i));
-            if (innerIdx >= 0 && innerOut.getColumnType(innerIdx) == outerOut.getColumnType(i)) {
-                factorScanColMap.put(outerOut.getColumnId(i), innerOut.getColumnId(innerIdx));
-            }
-        }
-        factorOuterConjuncts.clear();
-        factorInnerConjuncts.clear();
-        factorOuterCommon.clear();
-        factorOuterRemainder.clear();
-        factorInnerCommon.clear();
-        factorInnerRemainder.clear();
-        LogicalPlans.collectConjuncts(outerFilter.getPredicate(), factorOuterConjuncts);
-        LogicalPlans.collectConjuncts(innerFilter.getPredicate(), factorInnerConjuncts);
-        final int innerCount = factorInnerConjuncts.size();
-        for (int i = 0; i < innerCount; i++) {
-            factorInnerRemainder.add(factorInnerConjuncts.getQuick(i));
-        }
-        for (int i = 0, n = factorOuterConjuncts.size(); i < n; i++) {
-            final BoundExpression outerConj = factorOuterConjuncts.getQuick(i);
-            if (LogicalPlans.hasSubquery(outerConj) || LogicalPlans.isUnstableWithinExecution(outerConj)
-                    || SqlExecutionRequirements.isObserved(outerConj) || Fallibility.mayFailOnColumnValue(outerConj)) {
-                factorOuterRemainder.add(outerConj);
-                continue;
-            }
-            int matchedIdx = -1;
-            for (int k = 0, m = factorInnerRemainder.size(); k < m; k++) {
-                final BoundExpression innerConj = factorInnerRemainder.getQuick(k);
-                if (innerConj != null && isSameRemappedExpression(outerConj, innerConj, factorScanColMap)) {
-                    matchedIdx = k;
-                    break;
-                }
-            }
-            if (matchedIdx >= 0) {
-                factorOuterCommon.add(outerConj);
-                factorInnerCommon.add(factorInnerRemainder.getQuick(matchedIdx));
-                factorInnerRemainder.setQuick(matchedIdx, null);
-            } else {
-                factorOuterRemainder.add(outerConj);
-            }
-        }
-        if (factorOuterCommon.size() == 0) {
-            return false;
-        }
-        // Only split when at least one side has extra conjuncts beyond the shared filter
-        // (if both filters are already completely identical, PlanMatcher shares them directly).
-        int innerRemCount = 0;
-        for (int k = 0, m = factorInnerRemainder.size(); k < m; k++) {
-            if (factorInnerRemainder.getQuick(k) != null) {
-                innerRemCount++;
-            }
-        }
-        if (factorOuterRemainder.size() == 0 && innerRemCount == 0) {
-            return false;
-        }
-        // If outerFilter would be split in-place while already registered in candidates, skip to keep candidate metadata consistent.
-        final int existingOuterIdx = candidateIndexes.get(outerFilter);
-        if (factorOuterRemainder.size() > 0 && existingOuterIdx >= 0) {
-            return false;
-        }
-        // Build candidate shared filters first without mutating outerFilter or sub.getRoot().
-        final int outerPos = outerFilter.getPosition();
-        final FilterPlan sharedOuter;
-        if (factorOuterRemainder.size() > 0) {
-            final BoundExpression commonOuterPred = combineConjunctList(factorOuterCommon, outerPos);
-            sharedOuter = planNodes.filters.next().of(outerScan, commonOuterPred, outerPos);
-            sharedOuter.deriveOutput();
-        } else {
-            sharedOuter = outerFilter;
-        }
-        final int innerPos = innerFilter.getPosition();
-        final FilterPlan sharedInner;
-        if (innerRemCount > 0) {
-            final BoundExpression commonInnerPred = combineConjunctList(factorInnerCommon, innerPos);
-            sharedInner = planNodes.filters.next().of(innerScan, commonInnerPred, innerPos);
-            sharedInner.deriveOutput();
-        } else {
-            sharedInner = innerFilter;
-        }
-        // Verify every share() precondition BEFORE mutating outerFilter or sub.getRoot().
-        matcher.clear();
-        if (!matcher.isSame(sharedOuter, sharedInner, false)) {
-            return false;
-        }
-        final OutputSchema sharedOuterOut = sharedOuter.getOutput();
-        final OutputSchema sharedInnerOut = sharedInner.getOutput();
-        for (int i = 0, n = sharedInnerOut.getColumnCount(); i < n; i++) {
-            final int targetId = matcher.twinOf(sharedInnerOut.getColumnId(i));
-            final int idx = targetId < 0 ? -1 : sharedOuterOut.getColumnIndexById(targetId);
-            if (idx < 0 || sharedOuterOut.getColumnType(idx) != sharedInnerOut.getColumnType(i)) {
-                return false;
-            }
-        }
-        if (sharedReads.size() > 0) {
-            searchedPlan = sharedInner;
-            if (!sharedInner.walkTopDown(sharedPlanSearch)) {
-                return false;
-            }
-            if (sharedPlans.contains(sharedInner)) {
-                return false;
-            }
-        }
-        // All share() preconditions passed: mutate outerFilter and sub.getRoot(), then share immediately.
-        if (factorOuterRemainder.size() > 0) {
-            final BoundExpression remOuterPred = combineConjunctList(factorOuterRemainder, outerPos);
-            if (outerFilter.getStage() != null) {
-                sharedOuter.setStage(outerFilter.getStage());
-            }
-            outerFilter.of(sharedOuter, remOuterPred, outerPos);
-        }
-        if (innerRemCount > 0) {
-            sub.getRoot().walkTopDown(rewritable);
-            BoundExpression remInnerPred = null;
-            for (int k = 0, m = factorInnerRemainder.size(); k < m; k++) {
-                final BoundExpression rem = factorInnerRemainder.getQuick(k);
-                if (rem != null) {
-                    remInnerPred = context.getRewriter().combineConjunction(remInnerPred, rem, innerPos);
-                }
-            }
-            if (innerFilter.getStage() != null) {
-                sharedInner.setStage(innerFilter.getStage());
-            }
-            innerFilter.of(sharedInner, remInnerPred, innerPos);
-        }
-        int outerCandIdx = sharedOuter == outerFilter ? existingOuterIdx : candidateIndexes.get(sharedOuter);
-        if (outerCandIdx < 0) {
-            outerCandIdx = candidates.size();
-            final int sig = collectSignature(sharedOuter);
-            candidates.add(sharedOuter);
-            candidateIndexes.put(sharedOuter, outerCandIdx);
-            canReplace.add(false);
-            ends.add(outerCandIdx + 1);
-            owners.add(0);
-            previous.add(latest.get(sig));
-            signatures.add(sig);
-            latest.put(sig, outerCandIdx);
-        }
-        final int innerCandIdx = candidates.size();
-        final int innerSig = collectSignature(sharedInner);
-        candidates.add(sharedInner);
-        candidateIndexes.put(sharedInner, innerCandIdx);
-        canReplace.add(true);
-        ends.add(innerCandIdx + 1);
-        owners.add(scalarIndex + 1);
-        previous.add(-1);
-        signatures.add(innerSig);
-        comparedPlans++;
-        return share(outerCandIdx, innerCandIdx);
-    }
-
-    private BoundExpression combineConjunctList(ObjList<BoundExpression> list, int position) throws SqlException {
-        BoundExpression result = null;
-        for (int i = 0, n = list.size(); i < n; i++) {
-            result = context.getRewriter().combineConjunction(result, list.getQuick(i), position);
-        }
-        return result;
     }
 
     /**

@@ -708,7 +708,7 @@ public class CsvFileIndexer implements Closeable, Mutable {
         }
 
         path.of(inputRoot).slash().concat(inputFileName);
-        this.fd = TableUtils.openRO(ff, path.$(), LOG);
+        this.fd = TableUtils.openRONoCache(ff, path.$(), LOG);
 
         long len = ff.length(fd);
         if (len == -1) {

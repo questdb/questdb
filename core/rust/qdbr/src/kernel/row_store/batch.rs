@@ -824,7 +824,7 @@ impl RowBatch {
     /// # Safety
     /// The list holds rows of the batch of `column`.
     pub unsafe fn select(&mut self, column: &ColumnDesc) -> KernelResult<()> {
-        if column.layout == layout::ABSENT {
+        if matches!(column.layout, layout::ABSENT | layout::UNREAD) {
             return self.add(ColumnDesc {
                 index: 0,
                 identity_start: 0,
@@ -2045,7 +2045,8 @@ mod tests {
             assert_eq!(&caller_rows[..], &[10, 11]);
         }
 
-        // Prior selection must still work intact, and `layout::ABSENT` must zero index/identity fields.
+        // Prior selection must still work intact, and `layout::ABSENT` / `layout::UNREAD` must
+        // zero index/identity fields without attaching a sparse index.
         let absent_with_stale = ColumnDesc {
             layout: layout::ABSENT,
             ty: SqlType::LONG.code(),
@@ -2054,10 +2055,19 @@ mod tests {
             identity_step: 3,
             ..ColumnDesc::default()
         };
+        let unread_with_stale = ColumnDesc {
+            layout: layout::UNREAD,
+            ty: SqlType::LONG.code(),
+            index: 0x2000,
+            identity_start: 99,
+            identity_step: 1,
+            ..ColumnDesc::default()
+        };
         // SAFETY: `batch` holds `[2, 5, 7]`, all within `0..16`.
         unsafe {
             batch.select(&desc).unwrap();
             batch.select(&absent_with_stale).unwrap();
+            batch.select(&unread_with_stale).unwrap();
         }
         batch.end(3, None).unwrap();
         assert_eq!(
@@ -2069,6 +2079,20 @@ mod tests {
         assert_eq!(absent_out.index, 0);
         assert_eq!(absent_out.identity_start, 0);
         assert_eq!(absent_out.identity_step, 0);
+        let unread_out = batch.columns()[2];
+        assert_eq!(unread_out.layout, layout::UNREAD);
+        assert_eq!(unread_out.index, 0);
+        assert_eq!(unread_out.identity_start, 0);
+        assert_eq!(unread_out.identity_step, 0);
+        // Any real attempt to read values from a `layout::UNREAD` column must fail fast.
+        {
+            let mut reader =
+                crate::kernel::row_store::ColumnReader::new(SqlType::LONG, &alloc).unwrap();
+            assert!(
+                unsafe { reader.read(&unread_out, 2, 3, Tier::detect()) }.is_err(),
+                "value reader must reject layout::UNREAD"
+            );
+        }
 
         // OOM during `take_rows_from` (both `add_list` and `list.rows.resize`) must roll back
         // without mutating `caller_rows` or leaving a dangling list slot.

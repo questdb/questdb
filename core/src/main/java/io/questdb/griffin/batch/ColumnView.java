@@ -51,6 +51,9 @@ public final class ColumnView {
     public static final int LAYOUT_VARCHAR_SLICE = 6;
     public static final int LAYOUT_COMPACT = 8;
     public static final int LAYOUT_DICT = 9;
+    // Column intentionally omitted by the scan (e.g. fetched later by locator or dropped after a dictionary-decided filter).
+    // Any consumer that attempts to read its values fails fast instead of silently observing NULLs.
+    public static final int LAYOUT_UNREAD = 10;
     // the key of a descending identity mapping among the mappings a selection composes, see #selectMapping
     private static final long DESCENDING_KEY = 1L << 32;
     // the reserved word of an array aux entry, after its offset and size
@@ -523,6 +526,10 @@ public final class ColumnView {
      */
     public void ofPicked(ColumnView input, int inputRows, long address, @Nullable BufferOwner owner) {
         copyFrom(input);
+        if (layout == LAYOUT_UNREAD) {
+            mapConstant();
+            return;
+        }
         final long index = Unsafe.getLong(address + NativeExpressions.COLUMN_DESC_INDEX_OFFSET);
         if (indexAddress != 0 && index >= indexAddress && index < indexAddress + ((long) inputRows << 2)) {
             indexAddress = index;
@@ -559,14 +566,39 @@ public final class ColumnView {
     }
 
     /**
+     * Marks a column intentionally omitted by the scan; any consumer reading it fails fast rather than seeing NULLs.
+     */
+    public void ofUnread() {
+        of(LAYOUT_UNREAD, 0, 0, 0, 0, null);
+        mapConstant();
+    }
+
+    public boolean isUnread() {
+        return layout == LAYOUT_UNREAD;
+    }
+
+    public static CairoException unreadColumnError() {
+        return CairoException.critical(0).put("cannot read unread column");
+    }
+
+    /**
      * The address of the value of {@code row} in a column of values of {@code 1 << shift} bytes, or 0 for an absent
      * column, whose values are NULL.
      */
     public long fixedAddress(int row, int shift) {
-        return layout == LAYOUT_ABSENT ? 0 : dataAddress + (physicalRow(row) << shift);
+        if (layout == LAYOUT_ABSENT) {
+            return 0;
+        }
+        if (layout == LAYOUT_UNREAD) {
+            throw unreadColumnError();
+        }
+        return dataAddress + (physicalRow(row) << shift);
     }
 
     public int recordIndex(int row) {
+        if (layout == LAYOUT_UNREAD) {
+            throw unreadColumnError();
+        }
         final long physical = physicalRow(row);
         if (recordFields == null) {
             return -1;
@@ -644,6 +676,9 @@ public final class ColumnView {
             array.ofNull();
             return array;
         }
+        if (layout == LAYOUT_UNREAD) {
+            throw unreadColumnError();
+        }
         final long physicalRow = physicalRow(row);
         final int rowType = hasRowArrayTypes
                 ? Unsafe.getInt(auxAddress + ArrayTypeDriver.getAuxVectorOffsetStatic(physicalRow) + ROW_ARRAY_TYPE_OFFSET)
@@ -659,10 +694,16 @@ public final class ColumnView {
     }
 
     public long variableAddress(int row) {
+        if (layout == LAYOUT_UNREAD) {
+            throw unreadColumnError();
+        }
         return dataAddress + Unsafe.getLong(auxAddress + (physicalRow(row) << 3));
     }
 
     public Utf8Sequence varchar(int row, Utf8SplitString view) {
+        if (layout == LAYOUT_UNREAD) {
+            throw unreadColumnError();
+        }
         if (layout == LAYOUT_DICT) {
             final int code = Unsafe.getInt(dataAddress + (physicalRow(row) << 2));
             return code < 0 ? null : VarcharTypeDriver.getSliceValue(auxAddress, code, view);

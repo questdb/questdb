@@ -892,27 +892,33 @@ final class NativeExpressionComparison {
      * groups by the projection.
      */
     private String readRows(String projection, boolean isGrouped, boolean isSplittable, ObjList<ObjList<String>> result) throws Exception {
-        final String select = "SELECT " + projection + (isGrouped ? ", " + rowKey : "") + " FROM " + source;
-        String failure = readRows(isGrouped ? select + " ORDER BY " + rowKey : select, isGrouped, result);
-        if (failure == null || isSplittable || rowKey == null || result.size() == 0) {
-            return failure;
-        }
-        // a row failed the statement: each row in its own statement
-        final int columnCount = result.size();
-        for (int i = 0; i < columnCount; i++) {
-            result.getQuick(i).clear();
-        }
-        final ObjList<ObjList<String>> counted = new ObjList<>();
-        Assert.assertNull(readRows("SELECT count() FROM " + source, false, counted));
-        final ObjList<ObjList<String>> single = new ObjList<>();
-        for (int row = 0, n = Integer.parseInt(counted.getQuick(0).getQuick(0)); row < n; row++) {
-            single.clear();
-            failure = readRows(select + " WHERE " + rowKey + " = " + row, isGrouped, single);
-            for (int i = 0; i < columnCount; i++) {
-                result.getQuick(i).add(failure != null ? failure : single.getQuick(i).getQuick(0));
+        final QueryEngine previousEngine = context.getQueryEngine();
+        context.setQueryEngine(QueryEngine.LEGACY);
+        try {
+            final String select = "SELECT " + projection + (isGrouped ? ", " + rowKey : "") + " FROM " + source;
+            String failure = readRows(isGrouped ? select + " ORDER BY " + rowKey : select, isGrouped, result);
+            if (failure == null || isSplittable || rowKey == null || result.size() == 0) {
+                return failure;
             }
+            // a row failed the statement: each row in its own statement
+            final int columnCount = result.size();
+            for (int i = 0; i < columnCount; i++) {
+                result.getQuick(i).clear();
+            }
+            final ObjList<ObjList<String>> counted = new ObjList<>();
+            Assert.assertNull(readRows("SELECT count() FROM " + source, false, counted));
+            final ObjList<ObjList<String>> single = new ObjList<>();
+            for (int row = 0, n = Integer.parseInt(counted.getQuick(0).getQuick(0)); row < n; row++) {
+                single.clear();
+                failure = readRows(select + " WHERE " + rowKey + " = " + row, isGrouped, single);
+                for (int i = 0; i < columnCount; i++) {
+                    result.getQuick(i).add(failure != null ? failure : single.getQuick(i).getQuick(0));
+                }
+            }
+            return null;
+        } finally {
+            context.setQueryEngine(previousEngine);
         }
-        return null;
     }
 
     /**

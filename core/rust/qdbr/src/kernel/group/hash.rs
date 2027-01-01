@@ -574,18 +574,29 @@ impl Renew for Source {
 }
 
 impl Source {
-    fn boxed(spec: &GroupSpec, tier: Tier, allocator: &QdbAllocator) -> KernelResult<Found> {
+    fn boxed(
+        spec: &GroupSpec,
+        tier: Tier,
+        hash_seed: u64,
+        allocator: &QdbAllocator,
+    ) -> KernelResult<Found> {
         let new_groups = |_| Groups::new(spec, tier, allocator);
         let source = Self {
             groups: spec.keys.as_ref().map(new_groups).transpose()?,
             collected: Collected {
                 spilled: None,
                 merged: AcVec::new_in(allocator.clone()),
-                heaps: new_heaps(spec.aggregations.len(), allocator)?,
+                heaps: new_heaps_seeded(spec.aggregations.len(), hash_seed, allocator)?,
             },
             morsels: Morsels::new(spec, allocator)?,
         };
         Ok(Box::try_new_in(source, allocator.clone())?)
+    }
+
+    fn set_hash_seed(&mut self, seed: u64) {
+        for heap in self.collected.heaps.iter_mut() {
+            heap.set_hash_seed(seed);
+        }
     }
 
     fn part_distinct(&self) -> Option<&PartDistinctSource> {
@@ -737,6 +748,11 @@ pub struct GroupDriver {
     compact_at: usize,
     /// Next `part_distinct` row watermark at which partition-by-partition deduplication triggers.
     part_distinct_compact_at: usize,
+    /// Unique pairs retained in partition 0 after the previous `part_distinct` compaction probe,
+    /// so subsequent probes measure duplicate ratio strictly on newly added rows.
+    part_distinct_p0_unique: usize,
+    /// Per-execution hash seed synced from [`Grouping::distinct_seed`] for this driver's heaps.
+    hash_seed: u64,
     /// Next `COUNT(DISTINCT)` heap byte watermark at which pair repetition is re-evaluated before
     /// switching from per-group `Set<S>` states to `part_distinct`.
     distinct_check_bytes: usize,
@@ -1135,9 +1151,20 @@ fn expected_groups(rows: usize, found: usize) -> usize {
     rows * rows / (2 * (rows - found).max(1))
 }
 
+#[cfg(test)]
 pub(super) fn new_heaps(count: usize, allocator: &QdbAllocator) -> KernelResult<AcVec<Heap>> {
     let mut heaps = AcVec::with_capacity_in(count, allocator.clone())?;
     heaps.resize_with(count, || Heap::new(allocator.clone()))?;
+    Ok(heaps)
+}
+
+pub(super) fn new_heaps_seeded(
+    count: usize,
+    seed: u64,
+    allocator: &QdbAllocator,
+) -> KernelResult<AcVec<Heap>> {
+    let mut heaps = AcVec::with_capacity_in(count, allocator.clone())?;
+    heaps.resize_with(count, || Heap::with_seed(allocator.clone(), seed))?;
     Ok(heaps)
 }
 
@@ -1213,6 +1240,8 @@ impl GroupDriver {
             apart: Apart::new(tier, allocator),
             compact_at: 0,
             part_distinct_compact_at: 0,
+            part_distinct_p0_unique: 0,
+            hash_seed: crate::kernel::hash::process_seed(),
             distinct_check_bytes: part_distinct::SWITCH_HEAP_BYTES,
             seen_rows: 0,
             bypassed_rows: 0,
@@ -1255,6 +1284,11 @@ impl GroupDriver {
         self.apart.renew(excess);
         self.compact_at = 0;
         self.part_distinct_compact_at = 0;
+        self.part_distinct_p0_unique = 0;
+        self.hash_seed = grouping.distinct_seed;
+        if let Some(source) = &mut self.source {
+            source.set_hash_seed(self.hash_seed);
+        }
         self.distinct_check_bytes = part_distinct::SWITCH_HEAP_BYTES;
         self.seen_rows = 0;
         self.bypassed_rows = 0;
@@ -1314,6 +1348,7 @@ impl GroupDriver {
             none => none.insert(Source::boxed(
                 &self.spec,
                 self.tier,
+                self.hash_seed,
                 self.counted.allocator(),
             )?),
         };
@@ -1511,7 +1546,7 @@ impl GroupDriver {
         let allocator = self.counted.allocator();
         let source = match &mut self.source {
             Some(source) => source,
-            none => none.insert(Source::boxed(spec, self.tier, allocator)?),
+            none => none.insert(Source::boxed(spec, self.tier, self.hash_seed, allocator)?),
         };
         let Some(groups) = source.groups.as_mut() else {
             return Err(KernelError::invalid("missing groups for capped probe"));
@@ -1699,6 +1734,17 @@ impl GroupDriver {
         }
     }
 
+    fn sync_hash_seed(&mut self, seed: u64) {
+        self.hash_seed = seed;
+        if let Some(source) = &mut self.source {
+            for heap in source.collected.heaps.iter_mut() {
+                if heap.allocated() == 0 {
+                    heap.set_hash_seed(seed);
+                }
+            }
+        }
+    }
+
     /// Bounded cooperative version of [`GroupDriver::push`]. May return [`Progress::NotDone`]
     /// while compacting spilled partitions so the caller can check cancellation and call again
     /// with the same `grouping` and `input` (the input is already ingested before compaction
@@ -1711,6 +1757,9 @@ impl GroupDriver {
         grouping: &Grouping,
         input: &GroupInput,
     ) -> KernelResult<Progress> {
+        if self.hash_seed != grouping.distinct_seed {
+            self.sync_hash_seed(grouping.distinct_seed);
+        }
         if self.compact_state.is_some() {
             return self.resume_compact(grouping);
         }
@@ -1921,6 +1970,7 @@ impl GroupDriver {
         }
         source.activate_part_distinct(spec, pd, dist_part, grouping.distinct_seed, &allocator)?;
         self.part_distinct_compact_at = 0;
+        self.part_distinct_p0_unique = 0;
         let free_val = pd.value_kind.free_val();
         match &mut self.distinct_filter {
             Some(filter) => filter.reset(free_val),
@@ -1955,7 +2005,9 @@ impl GroupDriver {
             .iter()
             .copied()
             .filter_map(|col| input.columns.get(col as usize))
-            .find(|desc| desc.layout != layout::ABSENT && desc.index != 0);
+            .find(|desc| {
+                !matches!(desc.layout, layout::ABSENT | layout::UNREAD) && desc.index != 0
+            });
         if let Some(desc) = read_col {
             if rows >= 2 && desc.index.is_multiple_of(align_of::<u32>() as u64) {
                 // SAFETY: `self.add` already validated `rows` u32 indices at `desc.index` for
@@ -2645,13 +2697,22 @@ impl GroupDriver {
                 processed_rows = processed_rows.saturating_add(input_rows);
                 if !state.checked_probe && input_rows > 0 {
                     state.checked_probe = true;
+                    let prev_unique = if state.partition == 0 {
+                        let prev = self.part_distinct_p0_unique;
+                        self.part_distinct_p0_unique = unique_rows;
+                        prev
+                    } else {
+                        0
+                    };
+                    let new_input_rows = input_rows.saturating_sub(prev_unique);
+                    let unique_new = unique_rows.saturating_sub(prev_unique);
                     let skip_rest = if has_query_limit {
-                        unique_rows.saturating_mul(2) > input_rows
+                        new_input_rows > 0 && unique_new.saturating_mul(2) > new_input_rows
                     } else {
                         // Without a memory limit, only pay for mid-scan compaction when it sheds
                         // at least 75% duplicate pairs (avoids wasted extra pass on moderate
                         // repetition queries such as ClickBench Q09/Q10).
-                        unique_rows.saturating_mul(4) > input_rows
+                        new_input_rows > 0 && unique_new.saturating_mul(4) > new_input_rows
                     };
                     if skip_rest {
                         self.part_distinct_compact_at = if has_query_limit {
@@ -3083,6 +3144,7 @@ struct ResplitMerge {
     is_streaming: bool,
     sub_part: usize,
     total_count: usize,
+    distinct_seed: u64,
     out: AcVec<Merged>,
     phase: ResplitPhase,
 }
@@ -3823,9 +3885,15 @@ impl Grouping {
     pub fn finish(&self, driver: &mut GroupDriver) -> KernelResult<usize> {
         let bypassed = driver.bypassed_rows as u64;
         let seen = driver.seen_rows as u64;
-        let Some(source) = driver.finish(self.effective_partitioning())? else {
+        driver.sync_hash_seed(self.distinct_seed);
+        let Some(mut source) = driver.finish(self.effective_partitioning())? else {
             return Ok(0);
         };
+        for heap in source.collected.heaps.iter_mut() {
+            if heap.allocated() == 0 {
+                heap.set_hash_seed(self.distinct_seed);
+            }
+        }
         if bypassed > 0 {
             self.bypassed_rows.fetch_add(bypassed, Ordering::Relaxed);
         }
@@ -3965,6 +4033,13 @@ impl Grouping {
             .read()
             .map_err(|_| KernelError::invalid("fused consumer poisoned"))?
             .topn_rows()
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_direct_count_topn(&self) -> bool {
+        self.consumer
+            .read()
+            .is_ok_and(|c| c.has_direct_count_topn())
     }
 
     /// Writes `rows` sorted Top-N rows starting at `from` into `batch`, once every round ended.
@@ -4249,6 +4324,7 @@ impl Merge {
             step,
             round,
             distinct_part,
+            distinct_seed,
             distinct_target,
             drivers,
             consumer_kind,
@@ -4298,7 +4374,9 @@ impl Merge {
                     Step::MergeStates
                 }
                 Step::MergeTables => {
-                    if let Some(whole) = result.merge_tables_step(spec, tables_merge)? {
+                    if let Some(whole) =
+                        result.merge_tables_step(spec, *distinct_seed, tables_merge)?
+                    {
                         result.group_count = whole.rows;
                         if kind.is_count_only() {
                             result.whole = GroupRun::EMPTY;
@@ -4369,7 +4447,9 @@ impl Merge {
                     Step::Spread
                 }
                 Step::MergeMorsels => {
-                    if let Some(whole) = result.merge_morsels_step(spec, morsels_merge)? {
+                    if let Some(whole) =
+                        result.merge_morsels_step(spec, *distinct_seed, morsels_merge)?
+                    {
                         result.group_count = whole.rows;
                         if kind.is_count_only() {
                             result.whole = GroupRun::EMPTY;
@@ -4881,6 +4961,7 @@ impl Merge {
                                 is_streaming,
                                 sub_part: 0,
                                 total_count: 0,
+                                distinct_seed: self.distinct_seed,
                                 out,
                                 phase: ResplitPhase::NextPart,
                             }),
@@ -4955,7 +5036,11 @@ impl Merge {
                                 out.push(merged)?;
                                 continue;
                             }
-                            let mut sub_heaps = new_heaps(spec.aggregations.len(), allocator)?;
+                            let mut sub_heaps = new_heaps_seeded(
+                                spec.aggregations.len(),
+                                self.distinct_seed,
+                                allocator,
+                            )?;
                             sub_heaps.iter_mut().for_each(Heap::defer_large_merges);
                             new.clear();
                             input.merge_into(new, spec, has_table_texts, &mut sub_heaps)?;
@@ -5095,7 +5180,8 @@ impl Merge {
                         driver.merger = Some(merger);
                         return Ok(StepOutcome::Done(Done::Consumed(0)));
                     }
-                    let mut heaps = new_heaps(spec.aggregations.len(), allocator)?;
+                    let mut heaps =
+                        new_heaps_seeded(spec.aggregations.len(), self.distinct_seed, allocator)?;
                     if !is_streaming {
                         heaps.iter_mut().for_each(Heap::defer_large_merges);
                     }
@@ -5167,7 +5253,8 @@ impl Merge {
                     input.reset_partition();
                     input.buffers = buffers;
                     input.arg_buffers = arg_buffers;
-                    let mut heaps = new_heaps(spec.aggregations.len(), allocator)?;
+                    let mut heaps =
+                        new_heaps_seeded(spec.aggregations.len(), self.distinct_seed, allocator)?;
                     heaps.iter_mut().for_each(Heap::defer_large_merges);
                     // the most groups stay where they are
                     tables.sort_unstable_by_key(Groups::len);
@@ -5387,7 +5474,11 @@ fn step_active_merge(
                             state.sub_part += 1;
                             continue;
                         }
-                        let mut sub_heaps = new_heaps(spec.aggregations.len(), allocator)?;
+                        let mut sub_heaps = new_heaps_seeded(
+                            spec.aggregations.len(),
+                            state.distinct_seed,
+                            allocator,
+                        )?;
                         if !state.is_streaming {
                             sub_heaps.iter_mut().for_each(Heap::defer_large_merges);
                         }
@@ -5678,6 +5769,7 @@ impl Grouped {
     fn merge_tables_step(
         &mut self,
         spec: &GroupSpec,
+        hash_seed: u64,
         state: &mut Option<TablesMerge>,
     ) -> KernelResult<Option<GroupRun>> {
         const TABLE_STEP_GROUPS: usize = 65_536;
@@ -5694,11 +5786,13 @@ impl Grouped {
                 };
                 return Ok(Some(groups.run()));
             }
-            sources[0]
-                .collected
-                .heaps
-                .iter_mut()
-                .for_each(Heap::defer_large_merges);
+            for heap in sources[0].collected.heaps.iter_mut() {
+                if heap.allocated() == 0 {
+                    heap.set_hash_seed(hash_seed);
+                }
+                debug_assert_eq!(heap.hash_seed(), hash_seed);
+                heap.defer_large_merges();
+            }
             let first_known = sources[0].table_groups();
             let rest: usize = sources[1..]
                 .iter()
@@ -5773,6 +5867,7 @@ impl Grouped {
     fn merge_morsels_step(
         &mut self,
         spec: &GroupSpec,
+        hash_seed: u64,
         state: &mut Option<MorselsMerge>,
     ) -> KernelResult<Option<GroupRun>> {
         const LARGE_STATE_BYTES: usize = 65_536;
@@ -5785,7 +5880,7 @@ impl Grouped {
         if state.is_none() {
             let allocator = self.partitions.allocator();
             if self.sources.is_empty() {
-                let mut source = Source::boxed(spec, Tier::detect(), allocator)?;
+                let mut source = Source::boxed(spec, Tier::detect(), hash_seed, allocator)?;
                 source.morsels.begin(spec, 0, &mut [])?;
                 self.sources.push(source)?;
             }
@@ -5833,7 +5928,13 @@ impl Grouped {
                     return Err(KernelError::invalid("a driver without its morsels"));
                 };
                 let heaps = &mut self.sources[owner].collected.heaps;
-                heaps.iter_mut().for_each(Heap::defer_large_merges);
+                for heap in heaps.iter_mut() {
+                    if heap.allocated() == 0 {
+                        heap.set_hash_seed(hash_seed);
+                    }
+                    debug_assert_eq!(heap.hash_seed(), hash_seed);
+                    heap.defer_large_merges();
+                }
                 let (into, mut from) = ([first; CHUNK], [0; CHUNK]);
                 for others in others.chunks(CHUNK) {
                     for (from, &(_, states, _)) in from.iter_mut().zip(others) {
@@ -5858,11 +5959,13 @@ impl Grouped {
             let Some(&(_, first, owner)) = morsels.first() else {
                 return Err(KernelError::invalid("a driver without its morsels"));
             };
-            self.sources[owner]
-                .collected
-                .heaps
-                .iter_mut()
-                .for_each(Heap::defer_large_merges);
+            for heap in self.sources[owner].collected.heaps.iter_mut() {
+                if heap.allocated() == 0 {
+                    heap.set_hash_seed(hash_seed);
+                }
+                debug_assert_eq!(heap.hash_seed(), hash_seed);
+                heap.defer_large_merges();
+            }
             *state = Some(MorselsMerge {
                 morsels,
                 first,

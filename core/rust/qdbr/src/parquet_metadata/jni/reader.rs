@@ -55,6 +55,7 @@ use std::sync::Arc;
 /// `clear()` first, then `munmap`.
 pub struct JniParquetMetaReader {
     inner: ParquetMetaReader<'static>,
+    source_id: u64,
 }
 
 impl JniParquetMetaReader {
@@ -79,11 +80,19 @@ impl JniParquetMetaReader {
         // Java side guarantees the mmap outlives this reader.
         let data: &'static [u8] = std::mem::transmute::<&[u8], &'static [u8]>(data);
         let inner = ParquetMetaReader::from_file_size(data, data_size)?;
-        Ok(Self { inner })
+        Ok(Self {
+            inner,
+            source_id: crate::parquet_read::next_parquet_source_id(),
+        })
     }
 
     pub fn reader(&self) -> &ParquetMetaReader<'static> {
         &self.inner
+    }
+
+    #[inline]
+    pub fn source_id(&self) -> u64 {
+        self.source_id
     }
 }
 

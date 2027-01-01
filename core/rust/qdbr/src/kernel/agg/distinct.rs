@@ -46,7 +46,7 @@ use crate::kernel::expr::types::{tag, SqlType};
 use crate::kernel::expr::vector::{OwnedVector, Sel, Vector};
 use crate::kernel::expr::view::{units_of, Encoding, Utf16, Utf8, View};
 use crate::kernel::group::dict_cache::DictWordCache;
-use crate::kernel::hash::{hash_array, hash_lanes, hash_word};
+use crate::kernel::hash::{hash_array, hash_lanes, hash_lanes_seeded, hash_word, hash_word_seeded};
 use crate::kernel::simd::{dispatch, Simd as IsaSimd, SimdTask, Tier};
 use std::marker::PhantomData;
 use std::simd::cmp::SimdPartialEq;
@@ -239,6 +239,12 @@ macro_rules! slot_of_bits {
                 const IS_NUMBERED: bool = true;
 
                 #[inline(always)]
+                fn hash_seeded(&self, seed: u64) -> u64 {
+                    let $value = *self;
+                    hash_word_seeded($bits as u64, seed)
+                }
+
+                #[inline(always)]
                 fn hash_all(elements: &[Self], hashes: &mut [u64; AHEAD]) {
                     let (lanes, _) = hashes.as_chunks_mut();
                     let (eights, rest) = elements.as_chunks();
@@ -256,6 +262,30 @@ macro_rules! slot_of_bits {
                             *word = element.word();
                         }
                         *hashes = hash_lanes(&words);
+                    }
+                }
+
+                #[inline(always)]
+                fn hash_all_seeded(elements: &[Self], seed: u64, hashes: &mut [u64; AHEAD]) {
+                    let (lanes, _) = hashes.as_chunks_mut();
+                    let (eights, rest) = elements.as_chunks();
+                    for (elements, hashes) in eights.iter().zip(&mut *lanes) {
+                        *hashes = match size_of::<Self>() {
+                            // SAFETY: a value of 64 bits is its word. A copy would take 8
+                            // instructions more.
+                            8 => hash_lanes_seeded(
+                                unsafe { &*elements.as_ptr().cast::<[u64; 8]>() },
+                                seed,
+                            ),
+                            _ => hash_lanes_seeded(&elements.map(Self::word), seed),
+                        };
+                    }
+                    if let (Some(hashes), false) = (lanes.get_mut(eights.len()), rest.is_empty()) {
+                        let mut words = [0; 8];
+                        for (word, element) in words.iter_mut().zip(rest) {
+                            *word = element.word();
+                        }
+                        *hashes = hash_lanes_seeded(&words, seed);
                     }
                 }
 

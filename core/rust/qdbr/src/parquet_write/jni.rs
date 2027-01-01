@@ -12,7 +12,7 @@ use crate::parquet_write::update::ParquetUpdater;
 use qdb_core::col_type::ColumnType;
 use std::collections::HashSet;
 use std::fs::File;
-use std::io::Write;
+use std::io::{BufWriter, Write};
 use std::path::Path;
 use std::slice;
 
@@ -851,9 +851,10 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_PartitionEnc
         )?;
 
         let file: ParquetResult<_> = File::create(dest_path).map_err(|e| e.into());
-        let mut file = file.with_context(|_| {
+        let file = file.with_context(|_| {
             format!("Could not create parquet file for {}", dest_path.display())
         })?;
+        let mut file = BufWriter::with_capacity(64 * 1024, file);
 
         let local_timestamp_index = partition.columns.iter().enumerate().find_map(|(i, c)| {
             if c.designated_timestamp {
@@ -1708,6 +1709,7 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_PartitionFra
         })?;
         let sync_handle: ParquetResult<_> = file.try_clone().map_err(|e| e.into());
         let sync_handle = sync_handle.context("could not duplicate parquet file handle")?;
+        let file = BufWriter::with_capacity(64 * 1024, file);
 
         let (schema, additional_meta) = crate::parquet_write::schema::to_parquet_schema(
             &template,

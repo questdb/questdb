@@ -384,7 +384,8 @@ impl RuntimeFilter {
     }
     #[inline(always)]
     pub(crate) fn generation(&self) -> u64 {
-        self.generation.load(Ordering::Relaxed)
+        let _ = self.state.load(Ordering::Acquire);
+        self.generation.load(Ordering::Acquire)
     }
     #[inline(always)]
     pub fn allocator(&self) -> &QdbAllocator {
@@ -1305,11 +1306,12 @@ impl SimdTask for IngestSingleTask<'_> {
                         if f.is_nan() {
                             *has_null = true;
                         } else {
+                            let canon = (f + 0.0).to_bits();
                             minmax.update_float64(f as f64);
-                            words.0[n] = b as u64;
+                            words.0[n] = canon as u64;
                             n += 1;
                             if track {
-                                exact.insert_fixed(&b.to_le_bytes());
+                                exact.insert_fixed(&canon.to_le_bytes());
                                 track = exact.is_valid();
                             }
                         }
@@ -1510,12 +1512,13 @@ pub(crate) unsafe fn fold_row_field(
                     tag::IPV4 => (v as u64, v == 0),
                     tag::GEOINT => (v as u64, v == (-1i32) as u32),
                     tag::FLOAT => {
-                        let is_n = f32::from_bits(v).is_nan();
+                        let f = f32::from_bits(v);
+                        let is_n = f.is_nan();
                         (
                             if is_n {
                                 f32::NAN.to_bits() as u64
                             } else {
-                                v as u64
+                                (f + 0.0).to_bits() as u64
                             },
                             is_n,
                         )
@@ -1534,8 +1537,16 @@ pub(crate) unsafe fn fold_row_field(
                 let (w, n) = match ty.tag() {
                     tag::GEOLONG => (v, v == (-1i64) as u64),
                     tag::DOUBLE => {
-                        let is_n = f64::from_bits(v).is_nan();
-                        (if is_n { f64::NAN.to_bits() } else { v }, is_n)
+                        let f = f64::from_bits(v);
+                        let is_n = f.is_nan();
+                        (
+                            if is_n {
+                                f64::NAN.to_bits()
+                            } else {
+                                (f + 0.0).to_bits()
+                            },
+                            is_n,
+                        )
                     }
                     _ => (v, v == nulls::LONG as u64),
                 };

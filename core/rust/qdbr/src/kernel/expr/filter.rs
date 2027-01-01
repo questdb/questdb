@@ -502,16 +502,16 @@ pub fn conjuncts(program: &Program, allocator: &QdbAllocator) -> KernelResult<Ac
     };
     // several calls that draw keep the order of the rows over the whole tree
     let is_drawing = program.order().calls().len() > 1;
-    let is_site = |at: u16| {
+    let is_site_or_held = |at: u16| {
         let instr = program.instrs().get(at as usize);
-        instr.is_some_and(|instr| instr.site.is_some())
+        instr.is_some_and(|instr| instr.site.is_some() || instr.is_held)
     };
     let mut index = 0;
     for_each_conjunct(
         program,
         root,
         allocator,
-        |at| is_drawing || is_site(at),
+        |at| is_drawing || is_site_or_held(at),
         |at| {
             let instr = program.instr(at as usize)?;
             let Reads {

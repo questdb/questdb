@@ -35,7 +35,7 @@ use std::alloc::AllocError;
 use std::cell::UnsafeCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{File, OpenOptions};
-use std::io::Write;
+use std::io::{BufWriter, Write};
 use std::mem::ManuallyDrop;
 use std::path::{Path, PathBuf};
 use std::ptr;
@@ -1881,10 +1881,11 @@ fn advise_async_writeback(file: &File, offset: u64, len: u64) {
     }
 }
 
-/// Thin `Write` wrapper around `File` that triggers non-blocking Linux background writeback
+/// Buffered `Write` wrapper around `File` that coalesces small page/header writes
+/// via a 64 KiB `BufWriter` and triggers non-blocking Linux background writeback
 /// every `32 MiB` so multi-GB partition writes overlap disk flushing with CPU encoding.
 struct SyncRangeWriter {
-    file: File,
+    writer: BufWriter<File>,
     #[cfg(target_os = "linux")]
     written_bytes: u64,
     #[cfg(target_os = "linux")]
@@ -1895,7 +1896,7 @@ impl SyncRangeWriter {
     #[inline]
     fn new(file: File) -> Self {
         Self {
-            file,
+            writer: BufWriter::with_capacity(64 * 1024, file),
             #[cfg(target_os = "linux")]
             written_bytes: 0,
             #[cfg(target_os = "linux")]
@@ -1907,15 +1908,16 @@ impl SyncRangeWriter {
 impl Write for SyncRangeWriter {
     #[inline]
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        let n = self.file.write(buf)?;
+        let n = self.writer.write(buf)?;
         #[cfg(target_os = "linux")]
         {
             self.written_bytes = self.written_bytes.saturating_add(n as u64);
             if self.written_bytes.saturating_sub(self.synced_bytes) >= SYNC_FILE_RANGE_CHUNK_BYTES {
+                self.writer.flush()?;
                 let flush_end = self.written_bytes & !4095u64;
                 let len = flush_end.saturating_sub(self.synced_bytes);
                 if len > 0 {
-                    advise_async_writeback(&self.file, self.synced_bytes, len);
+                    advise_async_writeback(self.writer.get_ref(), self.synced_bytes, len);
                     self.synced_bytes = flush_end;
                 }
             }
@@ -1925,13 +1927,13 @@ impl Write for SyncRangeWriter {
 
     #[inline]
     fn flush(&mut self) -> std::io::Result<()> {
-        self.file.flush()?;
+        self.writer.flush()?;
         #[cfg(target_os = "linux")]
         {
             if self.synced_bytes > 0 {
                 let tail = self.written_bytes.saturating_sub(self.synced_bytes);
                 if tail > 0 {
-                    advise_async_writeback(&self.file, self.synced_bytes, tail);
+                    advise_async_writeback(self.writer.get_ref(), self.synced_bytes, tail);
                     self.synced_bytes = self.written_bytes;
                 }
             }

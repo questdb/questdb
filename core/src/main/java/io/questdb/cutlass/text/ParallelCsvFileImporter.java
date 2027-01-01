@@ -48,6 +48,7 @@ import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.TxReader;
+import io.questdb.cairo.idx.PostingIndexUtils;
 import io.questdb.cairo.sql.ExecutionCircuitBreaker;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.TableRecordMetadata;
@@ -684,7 +685,7 @@ public class ParallelCsvFileImporter implements Closeable, Mutable {
 
                 try {
                     try {
-                        fd = TableUtils.openRO(ff, inputFilePath.$(), LOG);
+                        fd = TableUtils.openRONoCache(ff, inputFilePath.$(), LOG);
                     } catch (CairoException e) {
                         throw TextImportException.instance(CopyImportTask.PHASE_SETUP, e.getFlyweightMessage(), e.getErrno());
                     }
@@ -784,6 +785,8 @@ public class ParallelCsvFileImporter implements Closeable, Mutable {
             final CharSequence partitionDirName = partition.name;
             try {
                 final long timestamp = PartitionBy.parsePartitionDirName(partitionDirName, metadata.getTimestampType(), partitionBy);
+                final long targetCommitTxn = writer.getTxn() + 1;
+                rebasePartitionPostingIndexTxns(partitionDirName, targetCommitTxn);
                 final AttachDetachStatus status = writer.attachPartition(timestamp, partition.importedRows);
                 if (status != AttachDetachStatus.OK) {
                     throw TextImportException.instance(CopyImportTask.PHASE_ATTACH_PARTITIONS, "could not attach [partition='")
@@ -844,6 +847,28 @@ public class ParallelCsvFileImporter implements Closeable, Mutable {
         }
 
         phaseEpilogue(CopyImportTask.PHASE_ATTACH_PARTITIONS);
+    }
+
+    private void rebasePartitionPostingIndexTxns(CharSequence partitionDirName, long targetCommitTxn) {
+        tmpPath.of(configuration.getDbRoot())
+                .concat(tableToken)
+                .concat(partitionDirName)
+                .put(configuration.getAttachPartitionSuffix());
+        final int attachDirPlen = tmpPath.size();
+        final boolean isSync = isImportFlushed();
+        for (int c = 0, n = metadata.getColumnCount(); c < n; c++) {
+            if (metadata.isColumnIndexed(c) && IndexType.isPosting(metadata.getColumnMetadata(c).getIndexType())) {
+                PostingIndexUtils.rebaseTxnAtSeal(
+                        ff,
+                        tmpPath,
+                        attachDirPlen,
+                        metadata.getColumnName(c),
+                        TableUtils.COLUMN_NAME_TXN_NONE,
+                        targetCommitTxn,
+                        isSync
+                );
+            }
+        }
     }
 
     private void cleanUp() {
@@ -1654,7 +1679,6 @@ public class ParallelCsvFileImporter implements Closeable, Mutable {
                 for (int p = 0; p < partitionCount; p++) {
                     final long partitionSize = txFile.getPartitionSize(p);
                     final long partitionTimestamp = txFile.getPartitionTimestampByIndex(p);
-                    int symbolColumnIndex = 0;
 
                     if (partitionSize == 0) {
                         continue;
@@ -1663,7 +1687,11 @@ public class ParallelCsvFileImporter implements Closeable, Mutable {
                     for (int c = 0, size = metadata.getColumnCount(); c < size; c++) {
                         if (ColumnType.isSymbol(metadata.getColumnType(c))) {
                             final CharSequence symbolColumnName = metadata.getColumnName(c);
-                            final int symbolCount = txFile.getSymbolValueCount(symbolColumnIndex++);
+                            final int denseSymbolIndex = targetTableStructure.getDenseSymbolIndex(symbolColumnName);
+                            if (denseSymbolIndex < 0) {
+                                continue;
+                            }
+                            final int symbolCount = txFile.getSymbolValueCount(denseSymbolIndex);
 
                             while (true) {
                                 final long seq = pubSeq.next();

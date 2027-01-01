@@ -1391,7 +1391,9 @@ unsafe fn remap_input_rows(
             return Ok(());
         }
         let desc = &orig_cols[col_idx];
-        if desc.layout == layout::ABSENT || (desc.index == 0 && desc.identity_step == 0) {
+        if matches!(desc.layout, layout::ABSENT | layout::UNREAD)
+            || (desc.index == 0 && desc.identity_step == 0)
+        {
             return Ok(());
         }
         let map_key = (desc.index, desc.identity_start, desc.identity_step);

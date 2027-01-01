@@ -49,7 +49,7 @@ use crate::kernel::agg::heap::Heap;
 use crate::kernel::agg::{SharedStates, States};
 use crate::kernel::error::{KernelError, KernelResult};
 use crate::kernel::expr::arena::Arena;
-use crate::kernel::group::hash::new_heaps;
+use crate::kernel::group::hash::new_heaps_seeded;
 use crate::kernel::group::spec::GroupSpec;
 use crate::kernel::group::stream::StreamSpec;
 use crate::kernel::group::table::{merge_states, GroupRun, Groups, Merging, StoredGroups};
@@ -275,6 +275,8 @@ impl Run {
 /// A stream GROUP BY in one execution: the runs that wait for their neighbours.
 pub struct StreamGrouping {
     pub(super) spec: Arc<StreamSpec, QdbAllocator>,
+    /// Per-execution hash seed shared by all drivers and boundary merges of this grouping.
+    pub(super) hash_seed: u64,
     /// A slot without a run is free.
     waiting: Mutex<AcVec<Option<Run>>>,
 }
@@ -286,6 +288,7 @@ unsafe impl Sync for StreamGrouping {}
 
 impl Renew for StreamGrouping {
     fn renew(&mut self, excess: &mut Excess) {
+        self.hash_seed = crate::kernel::hash::next_execution_seed();
         // the runs of an execution that a panic ended go like all others
         let waiting = self.waiting.get_mut();
         waiting
@@ -299,6 +302,7 @@ impl StreamGrouping {
     pub fn new(spec: Arc<StreamSpec, QdbAllocator>, allocator: &QdbAllocator) -> Self {
         Self {
             spec,
+            hash_seed: crate::kernel::hash::next_execution_seed(),
             waiting: Mutex::new(AcVec::new_in(allocator.clone())),
         }
     }
@@ -316,6 +320,7 @@ impl StreamGrouping {
         exchange: &mut Exchange,
         is_strict: bool,
     ) -> KernelResult<([Option<Piece>; 3], Option<KernelError>)> {
+        exchange.set_hash_seed(self.hash_seed);
         let mut complete = [None, None, None];
         let mut query_error = None;
         loop {
@@ -419,7 +424,9 @@ impl StreamGrouping {
                     (Some(left), right_edge)
                 }
                 (Some(left), Some(right)) => {
-                    match unsafe { exchange.merge_pieces(&spec.groups, left, right) } {
+                    match unsafe {
+                        exchange.merge_pieces(&spec.groups, left, right, self.hash_seed)
+                    } {
                         Ok(merged) => (Some(merged), right_edge),
                         Err((error, bucket, left_memory)) if error.is_query() => {
                             if query_error.is_none() {
@@ -507,8 +514,12 @@ fn lock<T>(shared: &Mutex<T>) -> KernelResult<MutexGuard<'_, T>> {
 }
 
 /// Heaps for the aggregates of groups that go out one after another.
-fn heaps_of_groups(spec: &GroupSpec, allocator: &QdbAllocator) -> KernelResult<AcVec<Heap>> {
-    let mut heaps = new_heaps(spec.aggregations.len(), allocator)?;
+fn heaps_of_groups(
+    spec: &GroupSpec,
+    hash_seed: u64,
+    allocator: &QdbAllocator,
+) -> KernelResult<AcVec<Heap>> {
+    let mut heaps = new_heaps_seeded(spec.aggregations.len(), hash_seed, allocator)?;
     heaps.iter_mut().for_each(|heap| heap.limits_groups = true);
     Ok(heaps)
 }
@@ -551,6 +562,7 @@ pub(super) struct Exchange {
     /// Recycled key and state arrays from completed or merged boundary pieces.
     spare_keys: AcVec<RowArray>,
     spare_states: AcVec<RowArray>,
+    hash_seed: u64,
     tier: Tier,
 }
 
@@ -593,16 +605,28 @@ impl Renew for Exchange {
 
 impl Exchange {
     pub fn new(spec: &GroupSpec, tier: Tier, allocator: &QdbAllocator) -> KernelResult<Self> {
+        let hash_seed = crate::kernel::hash::process_seed();
         Ok(Self {
-            heaps: heaps_of_groups(spec, allocator)?,
+            heaps: heaps_of_groups(spec, hash_seed, allocator)?,
             first: 0,
             former: AcVec::new_in(allocator.clone()),
             merging: None,
             table: None,
             spare_keys: AcVec::new_in(allocator.clone()),
             spare_states: AcVec::new_in(allocator.clone()),
+            hash_seed,
             tier,
         })
+    }
+
+    /// Syncs the per-execution hash seed onto this driver's heaps when idle/empty.
+    pub fn set_hash_seed(&mut self, seed: u64) {
+        if self.hash_seed != seed && self.allocated() == 0 && self.former.is_empty() {
+            self.hash_seed = seed;
+            for heap in self.heaps.iter_mut() {
+                heap.set_hash_seed(seed);
+            }
+        }
     }
 
     /// Takes a recycled key array of `stride`, or makes an empty one.
@@ -700,7 +724,7 @@ impl Exchange {
     ) -> KernelResult<Piece> {
         let allocator = self.former.allocator().clone();
         let owned = if self.allocated() > 0 {
-            let fresh = heaps_of_groups(spec, &allocator)?;
+            let fresh = heaps_of_groups(spec, self.hash_seed, &allocator)?;
             Some(std::mem::replace(&mut self.heaps, fresh))
         } else {
             None
@@ -764,7 +788,9 @@ impl Exchange {
         spec: &GroupSpec,
         left: Piece,
         right: Piece,
+        hash_seed: u64,
     ) -> Result<Piece, (KernelError, BucketKey, PieceMemory)> {
+        self.set_hash_seed(hash_seed);
         let Piece { bucket, mut groups, memory: mut left_memory } = left;
         let Piece {
             bucket: right_bucket,
@@ -785,6 +811,7 @@ impl Exchange {
                     &mut right_groups,
                     &mut left_memory.owned,
                     right_memory.owned.take(),
+                    hash_seed,
                 )
             };
             self.recycle_held(right_groups);
@@ -799,8 +826,15 @@ impl Exchange {
 
         if both_exclusive && spec.keys.is_some() {
             let mut dst_heaps = match left_memory.owned.take() {
-                Some(lh) => lh,
-                None => match heaps_of_groups(spec, &allocator) {
+                Some(mut lh) => {
+                    for heap in lh.iter_mut() {
+                        if heap.allocated() == 0 {
+                            heap.set_hash_seed(hash_seed);
+                        }
+                    }
+                    lh
+                }
+                None => match heaps_of_groups(spec, hash_seed, &allocator) {
                     Ok(h) => h,
                     Err(err) => {
                         self.recycle_held(right_groups);
@@ -865,6 +899,12 @@ impl Exchange {
         }
 
         // Fallback when at least one side still shares heaps with a live driver window.
+        for heap in self.heaps.iter_mut() {
+            if heap.allocated() == 0 {
+                heap.set_hash_seed(hash_seed);
+            }
+            debug_assert_eq!(heap.hash_seed(), hash_seed);
+        }
         let merged = unsafe { self.merge_groups(spec, groups, right_groups) };
         match merged {
             Ok(groups) => match self.merge_memory(spec, left_memory, right_memory) {
@@ -887,6 +927,7 @@ impl Exchange {
         right: &mut Held,
         left_owned: &mut Option<AcVec<Heap>>,
         right_owned: Option<AcVec<Heap>>,
+        hash_seed: u64,
     ) -> KernelResult<()> {
         let allocator = self.former.allocator().clone();
         let left_addr = left.states_mut();
@@ -900,8 +941,15 @@ impl Exchange {
         }
         let can_swap = !spec.merges_in_order;
         let mut left_heaps = match left_owned.take() {
-            Some(heaps) => heaps,
-            None => heaps_of_groups(spec, &allocator)?,
+            Some(mut heaps) => {
+                for heap in heaps.iter_mut() {
+                    if heap.allocated() == 0 {
+                        heap.set_hash_seed(hash_seed);
+                    }
+                }
+                heaps
+            }
+            None => heaps_of_groups(spec, hash_seed, &allocator)?,
         };
         let mut right_heaps = right_owned;
         for (idx, aggregation) in spec.aggregations.iter().enumerate() {
@@ -1110,7 +1158,7 @@ impl Exchange {
             return Ok(None);
         }
         let allocator = self.former.allocator().clone();
-        let heaps = heaps_of_groups(spec, &allocator)?;
+        let heaps = heaps_of_groups(spec, self.hash_seed, &allocator)?;
         let memory = Memory {
             heaps: std::mem::replace(&mut self.heaps, heaps),
             texts: Arena::new(allocator.clone()),

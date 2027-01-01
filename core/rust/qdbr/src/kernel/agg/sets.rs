@@ -137,6 +137,7 @@ use crate::kernel::agg::union::Union;
 use crate::kernel::agg::{Groups, SharedStates, State, States};
 use crate::kernel::error::{KernelError, KernelResult};
 use crate::kernel::expr::vector::Sel;
+use crate::kernel::hash::hash_word;
 use crate::kernel::prefetch::prefetch_read;
 use crate::kernel::simd::{dispatch, Simd as IsaSimd, SimdTask, Tier};
 use std::hint::select_unpredictable;
@@ -182,11 +183,26 @@ pub trait Slot: Copy + Send + Sync + 'static {
 
     fn hash(&self) -> u64;
 
+    /// Seeded hash of this element for open-addressed set table placement.
+    #[inline(always)]
+    fn hash_seeded(&self, seed: u64) -> u64 {
+        hash_word(self.hash() ^ seed)
+    }
+
     /// The hashes of up to [`AHEAD`] `elements`. Those after them may hold anything.
     #[inline(always)]
     fn hash_all(elements: &[Self], hashes: &mut [u64; AHEAD]) {
         for (hash, element) in hashes.iter_mut().zip(elements) {
             *hash = element.hash();
+        }
+    }
+
+    /// Seeded hashes of up to [`AHEAD`] `elements` for open-addressed set table placement.
+    #[inline(always)]
+    fn hash_all_seeded(elements: &[Self], seed: u64, hashes: &mut [u64; AHEAD]) {
+        Self::hash_all(elements, hashes);
+        for hash in &mut hashes[..elements.len().min(AHEAD)] {
+            *hash = hash_word(*hash ^ seed);
         }
     }
 
@@ -698,13 +714,14 @@ impl<S: Slot> Set<S> {
             return Ok(true);
         }
         let numbers = self.numbers();
+        let seed = heap.hash_seed();
         let mut set = Self::EMPTY.with_room(count + 1, heap)?;
         for number in numbers {
             // SAFETY: the set has a table with room for all distinct numbers.
-            unsafe { *set.find_free(number.hash()) = number };
+            unsafe { *set.find_free(number.hash_seeded(seed)) = number };
         }
         // SAFETY: `element` lies outside `self.bytes()`, so it is distinct from `numbers`.
-        unsafe { *set.find_free(element.hash()) = *element };
+        unsafe { *set.find_free(element.hash_seeded(seed)) = *element };
         set.count = count + 1;
         *self = set;
         bytes.free(heap);
@@ -736,14 +753,18 @@ impl<S: Slot> Set<S> {
     }
 
     /// Calls `f` with the elements that the table has, up to [`AHEAD`] at a time in the order
-    /// of the slots, and their hashes.
+    /// of the slots, and their seeded hashes.
     #[inline(always)]
-    fn each_batch(self, mut f: impl FnMut(&[S], &[u64]) -> KernelResult<()>) -> KernelResult<()> {
+    fn each_batch(
+        self,
+        seed: u64,
+        mut f: impl FnMut(&[S], &[u64]) -> KernelResult<()>,
+    ) -> KernelResult<()> {
         let mut elements = [S::FREE; AHEAD];
         let mut hashes = [0; AHEAD];
         for slots in self.slots().chunks(AHEAD) {
             let count = pack(slots, &mut elements, |slot| !slot.is_free());
-            S::hash_all(&elements[..count], &mut hashes);
+            S::hash_all_seeded(&elements[..count], seed, &mut hashes);
             f(&elements[..count], &hashes[..count])?;
         }
         Ok(())
@@ -826,7 +847,8 @@ impl<S: Slot> Set<S> {
             unsafe { table.values().add(index).write(S::FREE) };
         }
         let new = Self { count: self.count, table };
-        self.each_batch(|elements, hashes| {
+        let seed = heap.hash_seed();
+        self.each_batch(seed, |elements, hashes| {
             for (element, &hash) in elements.iter().zip(hashes) {
                 // SAFETY: the set has room for its distinct elements, and `find_free` returns a
                 // slot of it.
@@ -955,8 +977,9 @@ impl<S: Slot> Set<S> {
                 return Ok(true);
             }
         }
+        let seed = heap.hash_seed();
         let mut set = Self::EMPTY.with_room(2, heap)?;
-        for (element, hash) in [(&first, first.hash()), (element, hash)] {
+        for (element, hash) in [(&first, first.hash_seeded(seed)), (element, hash)] {
             // SAFETY: the set has a table with room for both.
             unsafe { *set.find(element, hash) = *element };
         }
@@ -994,7 +1017,7 @@ impl<S: Slot> Set<S> {
         }
         if let Some(element) = less.single() {
             if into.single().is_some() || !into.is_full(1) {
-                into.add::<true>(&element, element.hash(), heap)?;
+                into.add::<true>(&element, element.hash_seeded(heap.hash_seed()), heap)?;
                 return Ok(Ok(into));
             }
         }
@@ -1019,11 +1042,12 @@ impl<S: Slot> Set<S> {
     ) -> KernelResult<usize> {
         let slots = self.slots();
         let end = from.saturating_add(max_slots).min(slots.len());
+        let seed = heap.hash_seed();
         let mut elements = [S::FREE; AHEAD];
         let mut hashes = [0; AHEAD];
         for chunk in slots[from..end].chunks(AHEAD) {
             let count = pack(chunk, &mut elements, |slot| !slot.is_free());
-            S::hash_all(&elements[..count], &mut hashes);
+            S::hash_all_seeded(&elements[..count], seed, &mut hashes);
             for &hash in &hashes[..count] {
                 prefetch_read(into.bucket(hash));
             }
@@ -1064,8 +1088,9 @@ impl<S: Slot> Set<S> {
             true => (other, self),
             false => (self, other),
         };
+        let seed = heap.hash_seed();
         if let Some(element) = less.single() {
-            into.add::<true>(&element, element.hash(), heap)?;
+            into.add::<true>(&element, element.hash_seeded(seed), heap)?;
             return Ok(into);
         }
         // the slots of `less` come in the order of their hashes, which would pile up in
@@ -1073,7 +1098,7 @@ impl<S: Slot> Set<S> {
         if less.count > 0 {
             into = into.with_room(less.count, heap)?;
         }
-        less.each_batch(|elements, hashes| {
+        less.each_batch(seed, |elements, hashes| {
             for &hash in hashes {
                 prefetch_read(into.bucket(hash));
             }
@@ -1113,15 +1138,16 @@ impl<S: Slot> Set<S> {
         if other.count == 0 {
             return Ok(self);
         }
+        let seed = heap.hash_seed();
         let mut into = self;
         if let Some(element) = other.single() {
-            into.add::<false>(&element, element.hash(), heap)?;
+            into.add::<false>(&element, element.hash_seeded(seed), heap)?;
             return Ok(into);
         }
         if let Some(first) = into.single() {
             let mut set = Self::EMPTY.with_room(1 + other.count, heap)?;
             // SAFETY: `set` is a brand-new empty table with room for `1 + other.count` elements.
-            unsafe { *set.find_free(first.hash()) = first };
+            unsafe { *set.find_free(first.hash_seeded(seed)) = first };
             set.count = 1;
             into = set;
         } else {
@@ -1130,7 +1156,7 @@ impl<S: Slot> Set<S> {
                 return into.merge_numbers_reowning(other, tier, heap);
             }
         }
-        other.each_batch(|elements, hashes| {
+        other.each_batch(seed, |elements, hashes| {
             for &hash in hashes {
                 prefetch_read(into.bucket(hash));
             }
@@ -1161,9 +1187,10 @@ impl<S: Slot> Set<S> {
             from.bytes().free(heap);
             return Ok(into);
         }
+        let seed = heap.hash_seed();
         if from.count < 2 {
             if let Some(element) = from.single() {
-                into.add::<true>(&element, element.hash(), heap)?;
+                into.add::<true>(&element, element.hash_seeded(seed), heap)?;
             }
             return Ok(into);
         }
@@ -1174,7 +1201,7 @@ impl<S: Slot> Set<S> {
         // the table has a larger number, so whatever it becomes has a place for the others
         let mut result = from.with_room(into.elements(), heap)?;
         for number in into.numbers() {
-            result.add::<true>(&number, number.hash(), heap)?;
+            result.add::<true>(&number, number.hash_seeded(seed), heap)?;
         }
         into.bytes().free(heap);
         Ok(result)
@@ -1218,10 +1245,11 @@ impl<S: Slot> Set<S> {
                 Ok(into)
             }
             (true, false) => {
+                let seed = heap.hash_seed();
                 let mut into = self;
                 if other.count < 2 {
                     if let Some(element) = other.single() {
-                        into.add::<false>(&element, element.hash(), heap)?;
+                        into.add::<false>(&element, element.hash_seeded(seed), heap)?;
                     }
                     return Ok(into);
                 }
@@ -1231,16 +1259,17 @@ impl<S: Slot> Set<S> {
                 }
                 let mut result = Self::EMPTY.with_room(into.elements() + other.count, heap)?;
                 for number in into.numbers() {
-                    result.insert_in_table::<true>(&number, number.hash(), heap)?;
+                    result.insert_in_table::<true>(&number, number.hash_seeded(seed), heap)?;
                 }
                 for element in other.iter() {
-                    result.insert_in_table::<false>(element, element.hash(), heap)?;
+                    result.insert_in_table::<false>(element, element.hash_seeded(seed), heap)?;
                 }
                 into.bytes().free(heap);
                 other.table.free(heap);
                 Ok(result)
             }
             (false, true) => {
+                let seed = heap.hash_seed();
                 let size = other.bytes().size();
                 let copied = Block::<u8>::allocate(size, heap)?;
                 // SAFETY: `copied` has `size` bytes matching `other.bytes()`.
@@ -1254,7 +1283,7 @@ impl<S: Slot> Set<S> {
                 other.bytes().free(heap);
                 if self.count < 2 {
                     if let Some(element) = self.single() {
-                        into.add::<true>(&element, element.hash(), heap)?;
+                        into.add::<true>(&element, element.hash_seeded(seed), heap)?;
                     }
                     return Ok(into);
                 }
@@ -1264,10 +1293,10 @@ impl<S: Slot> Set<S> {
                 }
                 let mut result = Self::EMPTY.with_room(self.count + into.elements(), heap)?;
                 for element in self.iter() {
-                    result.insert_in_table::<true>(element, element.hash(), heap)?;
+                    result.insert_in_table::<true>(element, element.hash_seeded(seed), heap)?;
                 }
                 for number in into.numbers() {
-                    result.insert_in_table::<true>(&number, number.hash(), heap)?;
+                    result.insert_in_table::<true>(&number, number.hash_seeded(seed), heap)?;
                 }
                 self.table.free(heap);
                 into.bytes().free(heap);
@@ -1328,11 +1357,12 @@ impl<S: Slot> SetMergeStep<S> {
                 debug_assert!(old_into.single().is_none());
                 let slots = old_into.slots();
                 let end = rehash_idx.saturating_add(max_slots).min(slots.len());
+                let seed = heap.hash_seed();
                 let mut elements = [S::FREE; AHEAD];
                 let mut hashes = [0; AHEAD];
                 for chunk in slots[*rehash_idx..end].chunks(AHEAD) {
                     let count = pack(chunk, &mut elements, |slot| !slot.is_free());
-                    S::hash_all(&elements[..count], &mut hashes);
+                    S::hash_all_seeded(&elements[..count], seed, &mut hashes);
                     for &hash in &hashes[..count] {
                         prefetch_read(new_into.bucket(hash));
                     }
@@ -1352,7 +1382,7 @@ impl<S: Slot> SetMergeStep<S> {
             }
             SetMergePhase::MergeLess { into, slot_offset } => {
                 if let Some(element) = self.less.single() {
-                    into.add::<true>(&element, element.hash(), heap)?;
+                    into.add::<true>(&element, element.hash_seeded(heap.hash_seed()), heap)?;
                     return Ok(Some(*into));
                 }
                 *slot_offset = self
@@ -1474,10 +1504,16 @@ pub fn add_elements_with<const IS_OWN: bool, const IS_SYMBOL: bool, S: Slot>(
     // SAFETY: the rows of the selection are those of the check.
     let state_of = |index: usize| unsafe { groups.state(index) };
     let is_far = groups.is_far();
+    let seed = heap.hash_seed();
     if S::ONE_BY_ONE && !is_far && heap.allocated() <= NEAR_BYTES {
         for index in 0..len {
             let element = element_of(sel.row(index))?;
-            add_to::<IS_OWN, IS_SYMBOL, S>(state_of(index), &element, element.hash(), heap)?;
+            add_to::<IS_OWN, IS_SYMBOL, S>(
+                state_of(index),
+                &element,
+                element.hash_seeded(seed),
+                heap,
+            )?;
         }
         return Ok(());
     }
@@ -1516,14 +1552,14 @@ pub fn add_elements_with<const IS_OWN: bool, const IS_SYMBOL: bool, S: Slot>(
                 add_to::<IS_OWN, IS_SYMBOL, S>(
                     state_of(from + index),
                     element,
-                    element.hash(),
+                    element.hash_seeded(seed),
                     heap,
                 )?;
             }
             have_bytes = misses <= count / 2;
             continue;
         }
-        S::hash_all(batch, &mut hashes);
+        S::hash_all_seeded(batch, seed, &mut hashes);
         let Found { misses, marks } =
             homes.look_up(groups, from, batch, &hashes, &mut missed, heap);
         for &index in &missed[..misses.min(AHEAD)] {
@@ -2158,10 +2194,13 @@ mod tests {
             // bogus capacity if treated as a Block): must merge immediately without RehashOld.
             let mut a = Set::<InlineU64>::EMPTY;
             let mut b = Set::<InlineU64>::EMPTY;
+            let seed = heap.hash_seed();
             let elem_a = InlineU64(0x1234_5678_9ABC_DEF0);
             let elem_b = InlineU64(0x0FED_CBA9_8765_4321);
-            a.add::<true>(&elem_a, elem_a.hash(), &mut heap).unwrap();
-            b.add::<true>(&elem_b, elem_b.hash(), &mut heap).unwrap();
+            a.add::<true>(&elem_a, elem_a.hash_seeded(seed), &mut heap)
+                .unwrap();
+            b.add::<true>(&elem_b, elem_b.hash_seeded(seed), &mut heap)
+                .unwrap();
             assert!(a.single().is_some());
             assert!(b.single().is_some());
 
@@ -2175,8 +2214,10 @@ mod tests {
             // 2. Single + single with identical element must deduplicate cleanly.
             let mut c = Set::<InlineU64>::EMPTY;
             let mut d = Set::<InlineU64>::EMPTY;
-            c.add::<true>(&elem_a, elem_a.hash(), &mut heap).unwrap();
-            d.add::<true>(&elem_a, elem_a.hash(), &mut heap).unwrap();
+            c.add::<true>(&elem_a, elem_a.hash_seeded(seed), &mut heap)
+                .unwrap();
+            d.add::<true>(&elem_a, elem_a.hash_seeded(seed), &mut heap)
+                .unwrap();
             let dup_merged = match c.prepare_merge_step(d, &mut heap).unwrap() {
                 Ok(set) => set,
                 Err(_) => {
@@ -2193,7 +2234,8 @@ mod tests {
             let mut next_val = 1u64;
             while full.table.capacity() == 0 || !full.is_full(1) {
                 let elem = InlineU64(next_val);
-                full.add::<true>(&elem, elem.hash(), &mut heap).unwrap();
+                full.add::<true>(&elem, elem.hash_seeded(seed), &mut heap)
+                    .unwrap();
                 expected.insert(next_val);
                 next_val += 1;
             }
@@ -2202,7 +2244,9 @@ mod tests {
 
             let mut single = Set::<InlineU64>::EMPTY;
             let extra = InlineU64(0x55AA_55AA_0000_7777);
-            single.add::<true>(&extra, extra.hash(), &mut heap).unwrap();
+            single
+                .add::<true>(&extra, extra.hash_seeded(seed), &mut heap)
+                .unwrap();
             expected.insert(extra.0);
             assert!(single.single().is_some());
 
@@ -2240,7 +2284,7 @@ mod tests {
             let empty = Set::<i64>::EMPTY;
             let mut non_empty = Set::<i64>::EMPTY;
             non_empty
-                .add::<true>(&42i64, 42i64.hash(), &mut heap)
+                .add::<true>(&42i64, 42i64.hash_seeded(heap.hash_seed()), &mut heap)
                 .unwrap();
 
             assert_eq!(

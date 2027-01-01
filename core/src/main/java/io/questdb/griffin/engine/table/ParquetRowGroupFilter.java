@@ -26,7 +26,9 @@ package io.questdb.griffin.engine.table;
 
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.MicrosTimestampDriver;
 import io.questdb.cairo.MillisTimestampDriver;
+import io.questdb.cairo.NanosTimestampDriver;
 import io.questdb.cairo.ParquetMetaFileReader;
 import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.sql.Function;
@@ -46,6 +48,8 @@ import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
 import io.questdb.std.Uuid;
+import io.questdb.std.datetime.microtime.Micros;
+import io.questdb.std.datetime.nanotime.Nanos;
 import io.questdb.std.str.Utf8Sequence;
 import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
@@ -62,6 +66,10 @@ public final class ParquetRowGroupFilter {
     public static final int FILTER_BUFFER_MAX_PAGES = 1_048_576; // 128MB with 128-byte pages
     public static final long FILTER_BUFFER_PAGE_SIZE = 128;
     public static final int LONGS_PER_FILTER = 3;
+    private static final long MAX_MICRO_DATE = Long.MAX_VALUE / Micros.MILLI_MICROS;
+    private static final long MAX_NANO_DATE = Long.MAX_VALUE / Nanos.MILLI_NANOS;
+    private static final long MIN_MICRO_DATE = (Long.MIN_VALUE + 1) / Micros.MILLI_MICROS;
+    private static final long MIN_NANO_DATE = -MAX_NANO_DATE;
     // Set in a filter's op when NULL rows satisfy the filter as well, as they do a negated range comparison. The
     // native pruner then lets the filter prune only a row group whose statistics prove it holds no SQL NULL.
     public static final int NULL_MATCHING_OP_FLAG = 0x80;
@@ -555,7 +563,10 @@ public final class ParquetRowGroupFilter {
                                 Function f = valueFunctions.getQuick(j);
                                 int vType = f.getType();
                                 if (ColumnType.isTimestamp(vType) || vType == ColumnType.DATE) {
-                                    filterValues.putLong(temporalBound(f, driver, condition.getTemporalReading()));
+                                    if (!tryPutTemporalBound(filterValues, f, driver, condition.getTemporalReading())) {
+                                        supported = false;
+                                        break;
+                                    }
                                 } else if (vType == ColumnType.FLOAT || vType == ColumnType.DOUBLE) {
                                     // getLong() throws on a FLOAT/DOUBLE function, and the row-level filter
                                     // compares this column at double width, so the bound takes the same
@@ -598,7 +609,10 @@ public final class ParquetRowGroupFilter {
                                 Function f = valueFunctions.getQuick(j);
                                 int vType = f.getType();
                                 if (ColumnType.isTimestamp(vType) || vType == ColumnType.DATE) {
-                                    filterValues.putLong(temporalBound(f, MillisTimestampDriver.INSTANCE, condition.getTemporalReading()));
+                                    if (!tryPutTemporalBound(filterValues, f, MillisTimestampDriver.INSTANCE, condition.getTemporalReading())) {
+                                        supported = false;
+                                        break;
+                                    }
                                 } else if (vType == ColumnType.FLOAT || vType == ColumnType.DOUBLE) {
                                     // Same as the TIMESTAMP arm: getLong() throws on a FLOAT/DOUBLE
                                     // function, and the row-level filter compares at double width.
@@ -839,6 +853,39 @@ public final class ParquetRowGroupFilter {
             if (!ColumnType.isTimestamp(vType) && vType != ColumnType.DATE) {
                 return false;
             }
+            if (vType == ColumnType.DATE) {
+                final long date = f.getDate(null);
+                if (date == Numbers.LONG_NULL) {
+                    return false;
+                }
+                final long ceilDate = f.getDateCeil(date);
+                final long boundLo;
+                final long boundHi;
+                if (driver == MillisTimestampDriver.INSTANCE) {
+                    boundLo = ceilDate;
+                    boundHi = date;
+                } else if (driver == MicrosTimestampDriver.INSTANCE) {
+                    if (ceilDate < MIN_MICRO_DATE || ceilDate > MAX_MICRO_DATE
+                            || date < MIN_MICRO_DATE || date > MAX_MICRO_DATE) {
+                        return false;
+                    }
+                    boundLo = ceilDate * Micros.MILLI_MICROS;
+                    boundHi = date * Micros.MILLI_MICROS;
+                } else if (driver == NanosTimestampDriver.INSTANCE) {
+                    if (ceilDate < MIN_NANO_DATE || ceilDate > MAX_NANO_DATE
+                            || date < MIN_NANO_DATE || date > MAX_NANO_DATE) {
+                        return false;
+                    }
+                    boundLo = ceilDate * Nanos.MILLI_NANOS;
+                    boundHi = date * Nanos.MILLI_NANOS;
+                } else {
+                    boundLo = driver.fromDate(ceilDate);
+                    boundHi = driver.fromDate(date);
+                }
+                lo = Math.min(lo, boundLo);
+                hi = Math.max(hi, boundHi);
+                continue;
+            }
             final int valueType = ColumnType.getTimestampType(vType);
             final long value = f.getTimestamp(null);
             if (value == Numbers.LONG_NULL) {
@@ -853,14 +900,53 @@ public final class ParquetRowGroupFilter {
     }
 
     /**
-     * The bound a TIMESTAMP or DATE value is at {@code driver}'s precision, the column's, as the comparison reads it, see
-     * {@link TemporalReading}: the first value not before it for a {@link TemporalReading#CEIL} reading, otherwise the
-     * last one not after it. A value finer than the column rounds to the side that keeps every row the comparison keeps.
+     * Writes the bound a TIMESTAMP or DATE value represents at {@code driver}'s precision, the column's, as the
+     * comparison reads it, see {@link TemporalReading}: the first value not before it for a
+     * {@link TemporalReading#CEIL} reading, otherwise the last one not after it. Reads DATE values directly in
+     * milliseconds so extreme dates do not overflow when widened to microseconds; returns false if widening a DATE
+     * bound to a finer TIMESTAMP column would overflow.
      */
-    private static long temporalBound(Function value, TimestampDriver driver, TemporalReading reading) {
-        final int valueType = ColumnType.getTimestampType(value.getType());
+    private static boolean tryPutTemporalBound(
+            MemoryCARWImpl filterValues,
+            Function value,
+            TimestampDriver driver,
+            TemporalReading reading
+    ) {
+        final int rawType = value.getType();
+        if (rawType == ColumnType.DATE) {
+            final long date = value.getDate(null);
+            if (date == Numbers.LONG_NULL) {
+                filterValues.putLong(Numbers.LONG_NULL);
+                return true;
+            }
+            final long boundDate = reading == TemporalReading.CEIL ? value.getDateCeil(date) : date;
+            if (driver == MillisTimestampDriver.INSTANCE) {
+                filterValues.putLong(boundDate);
+                return true;
+            }
+            if (driver == MicrosTimestampDriver.INSTANCE) {
+                if (boundDate < MIN_MICRO_DATE || boundDate > MAX_MICRO_DATE) {
+                    return false;
+                }
+                filterValues.putLong(boundDate * Micros.MILLI_MICROS);
+                return true;
+            }
+            if (driver == NanosTimestampDriver.INSTANCE) {
+                if (boundDate < MIN_NANO_DATE || boundDate > MAX_NANO_DATE) {
+                    return false;
+                }
+                filterValues.putLong(boundDate * Nanos.MILLI_NANOS);
+                return true;
+            }
+            filterValues.putLong(driver.fromDate(boundDate));
+            return true;
+        }
+        final int valueType = ColumnType.getTimestampType(rawType);
         final long timestamp = value.getTimestamp(null);
-        return reading == TemporalReading.CEIL ? driver.ceilOf(value, timestamp, valueType) : driver.floorFrom(timestamp, valueType);
+        filterValues.putLong(reading == TemporalReading.CEIL
+                ? driver.ceilOf(value, timestamp, valueType)
+                : driver.floorFrom(timestamp, valueType));
+        return true;
     }
 
     public static long encodeColumnCountAndOp(int columnIndex, int count, int op) {

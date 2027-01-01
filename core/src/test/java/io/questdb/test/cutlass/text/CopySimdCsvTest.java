@@ -1793,8 +1793,8 @@ public class CopySimdCsvTest extends AbstractCairoTest {
                 }
 
                 @Override
-                public long openRO(LPSZ name) {
-                    final long fd = super.openRO(name);
+                public long openRONoCache(LPSZ name) {
+                    final long fd = super.openRONoCache(name);
                     if (Utf8s.endsWithAscii(name, "big_part.csv")) {
                         inputFdTracker.set(fd);
                     }
@@ -1813,8 +1813,8 @@ public class CopySimdCsvTest extends AbstractCairoTest {
             final AtomicLong truncFd = new AtomicLong(-1L);
             final FilesFacade truncMidReadFf = new TestFilesFacadeImpl() {
                 @Override
-                public long openRO(LPSZ name) {
-                    final long fd = super.openRO(name);
+                public long openRONoCache(LPSZ name) {
+                    final long fd = super.openRONoCache(name);
                     if (Utf8s.endsWithAscii(name, "big_part.csv")) {
                         truncFd.set(fd);
                         readCalls.set(0);
@@ -1863,8 +1863,8 @@ public class CopySimdCsvTest extends AbstractCairoTest {
                 }
 
                 @Override
-                public long openRO(LPSZ name) {
-                    final long fd = super.openRO(name);
+                public long openRONoCache(LPSZ name) {
+                    final long fd = super.openRONoCache(name);
                     if (Utf8s.endsWithAscii(name, "big_serial.csv")) {
                         serialFd.set(fd);
                         serialReads.set(0);
@@ -2276,7 +2276,7 @@ public class CopySimdCsvTest extends AbstractCairoTest {
             final AtomicInteger faultMode = new AtomicInteger(0);
             final FilesFacade errorFf = new TestFilesFacadeImpl() {
                 @Override
-                public long openRO(LPSZ name) {
+                public long openRONoCache(LPSZ name) {
                     if (Utf8s.endsWithAscii(name, "sample.csv")) {
                         final int mode = faultMode.getAndSet(0);
                         if (mode == 1) {
@@ -2286,7 +2286,7 @@ public class CopySimdCsvTest extends AbstractCairoTest {
                             throw new AssertionError("injected fatal error during COPY");
                         }
                     }
-                    return super.openRO(name);
+                    return super.openRONoCache(name);
                 }
             };
             assertMemoryLeak(errorFf, () -> {

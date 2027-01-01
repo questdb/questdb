@@ -378,6 +378,11 @@ public class ParquetReplaceCommitTest extends AbstractCairoTest {
         final AtomicInteger faults = new AtomicInteger();
         assertMemoryLeak(failGrownParquetMapOnce(failMapAbove, faults), () -> {
             createTwins(false);
+            // updateParquetIndexes skips mapping data.parquet when no column is indexed;
+            // index sym so the in-place update maps the grown file and hits the fault.
+            execute("ALTER TABLE nat ALTER COLUMN sym ADD INDEX");
+            execute("ALTER TABLE pq ALTER COLUMN sym ADD INDEX");
+            drainWalQueue();
             final long txnBefore = partitionNameTxn(engine, "pq", 0);
             final long sizeBefore = parquetFileSize(engine, "pq", 0);
             final long pmLengthBefore = partitionFileLength("pq", 0, TableUtils.PARQUET_METADATA_FILE_NAME);
@@ -938,6 +943,54 @@ public class ParquetReplaceCommitTest extends AbstractCairoTest {
             assertTwinsEqual(engine, sqlExecutionContext);
             Assert.assertNotEquals(txnBefore, partitionNameTxn(engine, "pq", 0));
             Assert.assertEquals(0, parquetUnusedBytes(engine, "pq", 0));
+            assertCleanAgainstFreshConversion();
+        });
+    }
+
+    @Test
+    public void testPartialBoundaryOverlapReplaceRewritesWithIndexAndColumnTop() throws Exception {
+        assertMemoryLeak(() -> {
+            // 10 row groups of 1_000 rows in day 1: replace [rg0 mid .. rg9 mid] so RG 0 and RG 9
+            // stay partial MERGEs while RGs 1..8 are fully covered and coalesced into DROP + COPY_O3,
+            // with both a covering posting index on sym and a column top on extra.
+            useDefaultRewriteThresholds();
+            createLargeTwins();
+            execute("ALTER TABLE nat ALTER COLUMN sym ADD INDEX TYPE POSTING INCLUDE (d)");
+            execute("ALTER TABLE pq ALTER COLUMN sym ADD INDEX TYPE POSTING INCLUDE (d)");
+            execute("ALTER TABLE nat ADD COLUMN extra INT");
+            execute("ALTER TABLE pq ADD COLUMN extra INT");
+            drainWalQueue();
+
+            Assert.assertEquals(LARGE_ROWS_PER_DAY / LARGE_ROW_GROUP_SIZE, parquetRowGroupCount(engine, "pq", 0));
+            final long txnBefore = partitionNameTxn(engine, "pq", 0);
+            final long rangeLo = DAY1 + 500L * LARGE_STEP;
+            final long rangeHi = DAY1 + 9_500L * LARGE_STEP - 1;
+            final int replaceCount = 8_500;
+            final long[] timestamps = new long[replaceCount];
+            for (int i = 0; i < replaceCount; i++) {
+                timestamps[i] = rangeLo + i * LARGE_STEP + LARGE_STEP / 2;
+            }
+            appendRows(engine.verifyTableName("nat"), true, rangeLo, rangeHi, timestamps);
+            appendRows(engine.verifyTableName("pq"), true, rangeLo, rangeHi, timestamps);
+            drainWalQueue();
+
+            Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(engine.verifyTableName("pq")));
+            assertTwinsEqual(engine, sqlExecutionContext);
+            assertCoveringLookupsEqualTwin();
+            Assert.assertNotEquals(txnBefore, partitionNameTxn(engine, "pq", 0));
+            Assert.assertEquals(0, parquetUnusedBytes(engine, "pq", 0));
+            final int rgCount = parquetRowGroupCount(engine, "pq", 0);
+            Assert.assertTrue("coalesced rewrite must not fragment row groups [rgCount=" + rgCount + "]", rgCount <= 12);
+            assertQuery("SELECT count() FROM pq WHERE ts IN '2024-01-01' AND extra IS NULL")
+                    .noLeakCheck()
+                    .expectSize()
+                    .noRandomAccess()
+                    .returns("count\n1000\n");
+            assertQuery("SELECT count() FROM pq WHERE ts IN '2024-01-01' AND extra IS NOT NULL")
+                    .noLeakCheck()
+                    .expectSize()
+                    .noRandomAccess()
+                    .returns("count\n8500\n");
             assertCleanAgainstFreshConversion();
         });
     }

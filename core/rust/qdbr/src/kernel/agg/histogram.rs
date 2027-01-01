@@ -270,7 +270,7 @@ impl Histogram {
         if let Counts::Some(mut set) = self.counts {
             if self.stays_map(set, 1) {
                 let row = Count { key: slot + 1, count };
-                let is_added = set.add::<true>(&row, row.hash(), heap);
+                let is_added = set.add::<true>(&row, row.hash_seeded(heap.hash_seed()), heap);
                 self.counts = Counts::Some(set);
                 return is_added.map(|_| ());
             }
@@ -300,7 +300,7 @@ impl Histogram {
                 if set.count > 0 {
                     copy = copy.with_room(set.count, heap)?;
                     for held in set.iter() {
-                        copy.add::<true>(held, held.hash(), heap)?;
+                        copy.add::<true>(held, held.hash_seeded(heap.hash_seed()), heap)?;
                     }
                 }
                 Counts::Some(copy)
@@ -778,7 +778,7 @@ impl Histogram {
                 for held in set.iter() {
                     let key = if held.key == 1 { 1 } else { held.key + shift };
                     let count = Count { key, ..*held };
-                    moved.add::<true>(&count, count.hash(), heap)?;
+                    moved.add::<true>(&count, count.hash_seeded(heap.hash_seed()), heap)?;
                 }
                 set.table.free(heap);
                 *set = moved;

@@ -39,6 +39,9 @@ import io.questdb.cairo.sql.PartitionFrameCursorFactory;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.QueryEngine;
+import io.questdb.griffin.SqlException;
+import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.table.PageFrameRecordCursorFactory;
 import io.questdb.std.IntList;
@@ -922,7 +925,7 @@ public class LiveViewCheckpointKeyedScanTest extends AbstractLiveViewTest {
             final long highTs = ts("2026-01-02T09:00:00.000000Z");
 
             final StringSink actual = new StringSink();
-            try (RecordCursorFactory factory = select("tx")) {
+            try (RecordCursorFactory factory = selectLegacyPageFrameScan("tx", sqlExecutionContext)) {
                 // SqlCompiler wraps every compiled query in a QueryProgress factory for
                 // registry tracking; the scan underneath is what carries the substitution.
                 RecordCursorFactory scan = factory;
@@ -1328,6 +1331,16 @@ public class LiveViewCheckpointKeyedScanTest extends AbstractLiveViewTest {
         return (PageFrameRecordCursorFactory) scan;
     }
 
+    private RecordCursorFactory selectLegacyPageFrameScan(String sql, SqlExecutionContext context) throws SqlException {
+        final QueryEngine prev = context.getQueryEngine();
+        context.setQueryEngine(QueryEngine.LEGACY);
+        try {
+            return select(sql, context);
+        } finally {
+            context.setQueryEngine(prev);
+        }
+    }
+
     private static int countLines(StringSink sink) {
         int lines = 0;
         for (int i = 0, n = sink.length(); i < n; i++) {
@@ -1392,7 +1405,7 @@ public class LiveViewCheckpointKeyedScanTest extends AbstractLiveViewTest {
      */
     private int drainKeyedScan(SqlExecutionContextImpl executionContext, long lowTs, long highTs, IntList keys) throws Exception {
         int rows = 0;
-        try (RecordCursorFactory factory = select("tx", executionContext)) {
+        try (RecordCursorFactory factory = selectLegacyPageFrameScan("tx", executionContext)) {
             try (RecordCursor cursor = pageFrameScanOf(factory).getCursorInTimestampRangeForwardIndexed(
                     executionContext, lowTs, highTs, 1, keys)) {
                 while (cursor.hasNext()) {
@@ -1420,7 +1433,7 @@ public class LiveViewCheckpointKeyedScanTest extends AbstractLiveViewTest {
             // A fresh factory per point. Reusing one would let a later successful open free,
             // through getCursor()'s own leading drain, whatever an earlier faulted one
             // stranded - which is exactly what would mask the leak.
-            try (RecordCursorFactory factory = select("tx", executionContext)) {
+            try (RecordCursorFactory factory = selectLegacyPageFrameScan("tx", executionContext)) {
                 final PageFrameRecordCursorFactory scan = pageFrameScanOf(factory);
                 RecordCursor cursor = null;
                 // Arm immediately before the operation under test.
@@ -1469,7 +1482,7 @@ public class LiveViewCheckpointKeyedScanTest extends AbstractLiveViewTest {
         long frames = 0;
         try (
                 SqlExecutionContextImpl executionContext = TestUtils.createSqlExecutionCtx(engine, sharedQueryWorkerCount);
-                RecordCursorFactory factory = select(tableName, executionContext);
+                RecordCursorFactory factory = selectLegacyPageFrameScan(tableName, executionContext);
                 PageFrameCursor cursor = pageFrameScanOf(factory).getPageFrameCursor(
                         executionContext,
                         PartitionFrameCursorFactory.ORDER_ASC
@@ -1638,7 +1651,7 @@ public class LiveViewCheckpointKeyedScanTest extends AbstractLiveViewTest {
         final long highTs = ts("2026-01-03T23:59:59.999999Z");
 
         long realFrames = 0;
-        try (RecordCursorFactory factory = select("tx")) {
+        try (RecordCursorFactory factory = selectLegacyPageFrameScan("tx", sqlExecutionContext)) {
             RecordCursorFactory scan = factory;
             while (scan != null && !(scan instanceof PageFrameRecordCursorFactory)) {
                 scan = scan.getBaseFactory();

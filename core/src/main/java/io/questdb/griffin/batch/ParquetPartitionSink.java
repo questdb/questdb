@@ -2016,6 +2016,9 @@ public final class ParquetPartitionSink {
                     }
                     final ColumnView col = view.getColumn(srcCol);
                     final int layout = col.getLayout();
+                    if (layout == ColumnView.LAYOUT_UNREAD) {
+                        throw ColumnView.unreadColumnError();
+                    }
                     if (layout == ColumnView.LAYOUT_ABSENT) {
                         writeAbsentDesc(descAddr, dstType);
                         if (ColumnType.isSymbol(dstType)) {

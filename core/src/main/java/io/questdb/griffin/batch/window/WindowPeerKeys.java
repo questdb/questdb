@@ -78,6 +78,9 @@ final class WindowPeerKeys {
     boolean isPeer(BatchView input, int row, long stored) {
         for (int i = 0, n = columns.size(); i < n; i++) {
             final ColumnView view = input.getColumn(columns.getQuick(i));
+            if (view.getLayout() == ColumnView.LAYOUT_UNREAD) {
+                throw ColumnView.unreadColumnError();
+            }
             final int type = types.getQuick(i);
             final int size = ColumnType.sizeOf(type);
             if (ColumnType.isSymbol(type)
@@ -96,6 +99,9 @@ final class WindowPeerKeys {
     void store(BatchView input, int row, long target) {
         for (int i = 0, n = columns.size(); i < n; i++) {
             final ColumnView view = input.getColumn(columns.getQuick(i));
+            if (view.getLayout() == ColumnView.LAYOUT_UNREAD) {
+                throw ColumnView.unreadColumnError();
+            }
             final int type = types.getQuick(i);
             final int size = ColumnType.sizeOf(type);
             if (ColumnType.isSymbol(type)) {
@@ -108,7 +114,11 @@ final class WindowPeerKeys {
     }
 
     private static int symbolKey(ColumnView view, int row) {
-        return view.getLayout() == ColumnView.LAYOUT_ABSENT ? SymbolTable.VALUE_IS_NULL
+        final int layout = view.getLayout();
+        if (layout == ColumnView.LAYOUT_UNREAD) {
+            throw ColumnView.unreadColumnError();
+        }
+        return layout == ColumnView.LAYOUT_ABSENT ? SymbolTable.VALUE_IS_NULL
                 : Unsafe.getInt(view.getDataAddress() + (view.physicalRow(row) << 2));
     }
 

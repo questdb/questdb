@@ -57,6 +57,7 @@ import io.questdb.griffin.model.OrderDirection;
 import io.questdb.griffin.model.QueryColumn;
 import io.questdb.griffin.model.QueryModel;
 import io.questdb.griffin.model.WindowExpression;
+import io.questdb.griffin.model.WithClauseModel;
 import io.questdb.griffin.plan.logical.AggregatePlan;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.BoundExpressionRewriter;
@@ -130,7 +131,6 @@ public final class SqlBinder implements Mutable {
     private final IntList filterAndTags = new IntList();
     private final ObjList<ExpressionNode> selectScalarNodes = new ObjList<>();
     private final IntList selectScalarLogicalParents = new IntList();
-    private final ObjList<Subquery> implicitGroupingSubqueries = new ObjList<>();
     private final ObjList<QueryModel> liftedGroupingModels = new ObjList<>();
     private final TemporalJoinBinder temporalJoinBinder;
     private final IntHashSet tmpIds = new IntHashSet();
@@ -332,7 +332,6 @@ public final class SqlBinder implements Mutable {
         filterAndTags.clear();
         selectScalarNodes.clear();
         selectScalarLogicalParents.clear();
-        implicitGroupingSubqueries.clear();
         liftedGroupingModels.clear();
     }
 
@@ -781,9 +780,12 @@ public final class SqlBinder implements Mutable {
         enterModel(model);
         final BindScope scope = ctx.scope();
         final LowerCaseCharSequenceObjHashMap<CharSequence> previousHints = scope.currentHints;
+        final LowerCaseCharSequenceObjHashMap<WithClauseModel> previousWithClauses = scope.currentWithClauses;
         final ExpressionNode originatingView = model.getOriginatingViewNameExpr();
         final ExpressionNode previousActiveView = ctx.activeViewExpr;
         final SqlExecutionContext.TableFunctionView previousView = executionContext.getTableFunctionView();
+        final BindScope.OuterScope outer = scope.outerOrNull();
+        int hiddenOuterMark = -1;
         int previousRequirementPosition = -1;
         boolean hasRequirementPosition = false;
         boolean hasExpandedView = false;
@@ -791,12 +793,23 @@ public final class SqlBinder implements Mutable {
             if (originatingView != null) {
                 // SqlParser.compileViewQuery() stamps the name of every view it expands with the definition it expanded
                 assert originatingView.tableFunctionView != null;
+                if (outer != null) {
+                    hiddenOuterMark = outer.hideAll();
+                }
+                scope.currentWithClauses = model.getWithClauses();
                 previousRequirementPosition = functionParser.getFunctionResolver()
                         .enterExecutionRequirementPosition(originatingView.position);
                 hasRequirementPosition = true;
                 ctx.addNamedObject(GenericLexer.unquote(originatingView.token));
                 ctx.expandedViews.add(originatingView.tableFunctionView);
                 hasExpandedView = true;
+            } else {
+                if (outer != null && model.isCteModel() && model.getCteId() > 0) {
+                    hiddenOuterMark = outer.hideCorrelationScopesForCte(model.getCteName(), model.getCteId());
+                }
+                if (model.getWithClauses().size() > 0) {
+                    scope.currentWithClauses = model.getWithClauses();
+                }
             }
             scope.currentHints = mergeHints(model, scope.currentHints);
             if (ctx.activeViewExpr == null && model.getViewNameExpr() != null) {
@@ -829,7 +842,11 @@ public final class SqlBinder implements Mutable {
             return bound;
         } finally {
             modelDepth--;
+            if (hiddenOuterMark >= 0) {
+                outer.restoreHidden(hiddenOuterMark);
+            }
             scope.currentHints = previousHints;
+            scope.currentWithClauses = previousWithClauses;
             ctx.activeViewExpr = previousActiveView;
             executionContext.setTableFunctionView(previousView);
             if (hasExpandedView) {
@@ -845,8 +862,12 @@ public final class SqlBinder implements Mutable {
         enterModel(model);
         final BindScope scope = ctx.scope();
         final LowerCaseCharSequenceObjHashMap<CharSequence> previousHints = scope.currentHints;
+        final LowerCaseCharSequenceObjHashMap<WithClauseModel> previousWithClauses = scope.currentWithClauses;
         final CharSequence previousQbName = scope.currentQbName;
         try {
+            if (model.getWithClauses().size() > 0) {
+                scope.currentWithClauses = model.getWithClauses();
+            }
             scope.currentHints = mergeHints(model, scope.currentHints);
             if (model.getNestedModel() != null) {
                 scope.currentHints = mergeHints(model.getNestedModel(), scope.currentHints);
@@ -860,6 +881,7 @@ public final class SqlBinder implements Mutable {
         } finally {
             modelDepth--;
             scope.currentHints = previousHints;
+            scope.currentWithClauses = previousWithClauses;
             scope.currentQbName = previousQbName;
         }
     }
@@ -1115,21 +1137,22 @@ public final class SqlBinder implements Mutable {
             }
 
             final IntList windowOrderColumnIds = isWindowOverAggregate ? bindScope.aggregate().orderColumnIds : null;
+            final ObjList<ExpressionNode> windowOrderExpressions = window != null ? window.orderExpressions : null;
             final LogicalPlan result;
             if (source.getSubsample() != null) {
                 orderBinder.designateTimestamp(project);
                 if (model.isDistinct()) {
-                    final LogicalPlan distinct = aggregateBinder.bindDistinct(model, source, sourcePlan, project, windowOrderColumnIds, executionContext);
+                    final LogicalPlan distinct = aggregateBinder.bindDistinct(model, source, sourcePlan, project, windowOrderExpressions, windowOrderColumnIds, executionContext);
                     result = bindSubsampleOutput(model, source, sourcePlan, distinct, executionContext);
                 } else {
                     final LogicalPlan sampled = isOrderBound && source.getOrderBy().size() > 0
                             ? orderBinder.bindOutputOrder(model, sourcePlan, project, source, sourceAlias(source),
-                            window != null ? window.orderExpressions : null, windowOrderColumnIds, executionContext)
+                            windowOrderExpressions, windowOrderColumnIds, executionContext)
                             : sampleByBinder.bindSubsample(project, sourcePlan, source, executionContext);
                     result = orderBinder.bindLimit(sampled, model, isOrderBound, executionContext);
                 }
             } else if (model.isDistinct()) {
-                result = orderBinder.bindLimit(aggregateBinder.bindDistinct(model, source, sourcePlan, project, windowOrderColumnIds, executionContext), model, isOrderBound, executionContext);
+                result = orderBinder.bindLimit(aggregateBinder.bindDistinct(model, source, sourcePlan, project, windowOrderExpressions, windowOrderColumnIds, executionContext), model, isOrderBound, executionContext);
             } else {
                 final boolean isOutputOrdered = isWindowOverAggregate && source.getOrderBy().size() > 0
                         || hasComputedOrder(project, source)
@@ -1137,7 +1160,7 @@ public final class SqlBinder implements Mutable {
                         || sourcePlan instanceof SetOperationPlan && isSelectedOrder(project, source, sourcePlan.getOutput(), sourceAlias(source)))
                         || source.getOrderBy().size() > 0 && LogicalPlans.hasRepeatedColumn(project, tmpIds) && hasProjectedOrder(project, source);
                 result = orderBinder.finishProjection(model, sourcePlan, project, source, sourceAlias(source),
-                        window != null ? window.orderExpressions : null, windowOrderColumnIds, isOrderBound, isOutputOrdered, true, executionContext);
+                        windowOrderExpressions, windowOrderColumnIds, isOrderBound, isOutputOrdered, true, executionContext);
             }
             if (windowAggregate != null && windowAggregate.hasGroupingSets()) {
                 aggregateBinder.rejectCorrelatedGroupingSets(result, model, source, groupingBlock(model, source).getGroupBy());
@@ -1214,7 +1237,6 @@ public final class SqlBinder implements Mutable {
             LogicalPlan input,
             ObjList<ExpressionNode> selectExpressions,
             @Nullable CharSequence inputAlias,
-            ObjList<ExpressionNode> deferredExpressions,
             SqlExecutionContext executionContext
     ) throws SqlException {
         if (executionContext.getQueryEngine() != QueryEngine.BATCH) {
@@ -1230,7 +1252,6 @@ public final class SqlBinder implements Mutable {
         JoinPlan join = null;
         int liftedIndex = 0;
         final int base = selectScalarNodes.size();
-        final int subBase = implicitGroupingSubqueries.size();
         final int liftedBase = liftedGroupingModels.size();
         try {
             for (int e = 0, en = selectExpressions.size(); e < en; e++) {
@@ -1245,42 +1266,9 @@ public final class SqlBinder implements Mutable {
                 if (selectScalarNodes.size() == base) {
                     continue;
                 }
-                boolean isCorrelated = false;
-                boolean isAllSingleScalar = true;
                 try {
                     for (int i = base, n = selectScalarNodes.size(); i < n; i++) {
                         final ExpressionNode queryNode = selectScalarNodes.getQuick(i);
-                        final Subquery sub = ctx.functionBinder.bindValueSubquery(queryNode, correlationScope, executionContext);
-                        implicitGroupingSubqueries.add(sub);
-                        if (sub.isCorrelated()) {
-                            isCorrelated = true;
-                        } else {
-                            final LogicalPlan query = sub.getRoot();
-                            final OutputSchema queryOutput = query.getOutput();
-                            final int valueIndex = JoinBinder.visibleColumnIndex(queryOutput);
-                            if (valueIndex < 0 || !JoinBinder.isAtMostOneRowSubquery(query, queryNode.queryModel)) {
-                                isAllSingleScalar = false;
-                            }
-                        }
-                    }
-                    final boolean isPreGroupLifted = !isCorrelated && isAllSingleScalar && !isSkipUncorrelatedLift;
-                    if (isCorrelated) {
-                        deferredExpressions.add(expression);
-                    }
-                    for (int i = base, n = selectScalarNodes.size(), s = subBase; i < n; i++, s++) {
-                        final ExpressionNode queryNode = selectScalarNodes.getQuick(i);
-                        final Subquery sub = implicitGroupingSubqueries.getQuick(s);
-                        if (!isPreGroupLifted) {
-                            if (!isCorrelated) {
-                                // Keep the already-bound uncorrelated subquery attached so bindSubquery()
-                                // reuses it instead of re-binding and opening duplicate table-function factories.
-                                ctx.functionBinder.addValueSubquery(queryNode.queryModel, sub, -1);
-                            } else {
-                                ctx.functionBinder.detachValueSubquery(sub);
-                            }
-                            continue;
-                        }
-                        ctx.functionBinder.detachValueSubquery(sub);
                         boolean isAlreadyLifted = false;
                         for (int l = liftedBase, ln = liftedGroupingModels.size(); l < ln; l++) {
                             if (liftedGroupingModels.getQuick(l) == queryNode.queryModel) {
@@ -1291,11 +1279,31 @@ public final class SqlBinder implements Mutable {
                         if (isAlreadyLifted) {
                             continue;
                         }
+                        final Subquery sub = ctx.functionBinder.bindValueSubquery(queryNode, correlationScope, executionContext);
                         final LogicalPlan query = sub.getRoot();
                         final OutputSchema queryOutput = query.getOutput();
                         final int valueIndex = JoinBinder.visibleColumnIndex(queryOutput);
-                        if (isNativeBooleanCursorOperand(selectScalarLogicalParents.getQuick(i) != 0, queryOutput, valueIndex)) {
-                            continue;
+                        if (sub.isCorrelated()) {
+                            if (valueIndex < 0) {
+                                throw SqlException.$(queryNode.position, "select must provide exactly one column");
+                            }
+                            if (!LogicalPlans.isAtMostOneRow(query)) {
+                                throw SqlException.$(queryNode.position, "correlated scalar sub-query must return at most one row: aggregate without GROUP BY or LIMIT 1");
+                            }
+                            if (joinBinder.hasCorrelatedWindow(query)) {
+                                throw SqlException.$(queryNode.position, "window functions are not supported in a correlated scalar sub-query");
+                            }
+                        } else {
+                            if (isSkipUncorrelatedLift
+                                    || valueIndex < 0
+                                    || !JoinBinder.isAtMostOneRowSubquery(query, queryNode.queryModel)
+                                    || isNativeBooleanCursorOperand(selectScalarLogicalParents.getQuick(i) != 0, queryOutput, valueIndex)) {
+                                // Keep the already-bound uncorrelated subquery attached so bindSubquery()
+                                // reuses it instead of re-binding and opening duplicate table-function factories.
+                                ctx.functionBinder.addValueSubquery(queryNode.queryModel, sub, -1);
+                                continue;
+                            }
+                            ctx.functionBinder.detachValueSubquery(sub);
                         }
                         liftedGroupingModels.add(queryNode.queryModel);
                         if (join == null) {
@@ -1309,10 +1317,14 @@ public final class SqlBinder implements Mutable {
                         final CharacterStoreEntry aliasEntry = ctx.characterStore.newEntry();
                         aliasEntry.put(QueryModel.SUB_QUERY_ALIAS_PREFIX).put("g").put(liftedIndex++);
                         final CharSequence alias = aliasEntry.toImmutable();
-                        final JoinKind kind = JoinBinder.isGuaranteedSingleRow(query) ? JoinKind.CROSS : JoinKind.LEFT_OUTER;
+                        final JoinKind kind = !sub.isCorrelated() && JoinBinder.isGuaranteedSingleRow(query)
+                                ? JoinKind.CROSS : JoinKind.LEFT_OUTER;
                         final JoinInput step = ctx.planNodes.joinInputs.next().of(query, kind, alias, queryNode.position);
                         step.setSubquery(true);
                         step.setExpressionSubquery(sub);
+                        if (sub.isCorrelated()) {
+                            step.setDependent(true);
+                        }
                         join.addInput(step);
                         final OutputSchema joinOutput = join.getOutput();
                         for (int k = 0, m = queryOutput.getColumnCount(); k < m; k++) {
@@ -1321,10 +1333,6 @@ public final class SqlBinder implements Mutable {
                         ctx.functionBinder.addValueSubquery(queryNode.queryModel, sub, queryOutput.getColumnId(valueIndex));
                     }
                 } finally {
-                    for (int s = implicitGroupingSubqueries.size() - 1; s >= subBase; s--) {
-                        implicitGroupingSubqueries.setQuick(s, null);
-                    }
-                    implicitGroupingSubqueries.setPos(subBase);
                     for (int i = selectScalarNodes.size() - 1; i >= base; i--) {
                         selectScalarNodes.setQuick(i, null);
                     }
@@ -1338,10 +1346,6 @@ public final class SqlBinder implements Mutable {
                 liftedGroupingModels.setQuick(l, null);
             }
             liftedGroupingModels.setPos(liftedBase);
-            for (int s = implicitGroupingSubqueries.size() - 1; s >= subBase; s--) {
-                implicitGroupingSubqueries.setQuick(s, null);
-            }
-            implicitGroupingSubqueries.setPos(subBase);
             for (int i = selectScalarNodes.size() - 1; i >= base; i--) {
                 selectScalarNodes.setQuick(i, null);
             }

@@ -420,6 +420,14 @@ final class LiveViewKernelCall extends BasePartitionedWindowFunction {
     }
 
     @Override
+    public void onCheckpointPersisted(long logicalStateBytes, long generation) {
+        if (!isDirtyTracked) {
+            return;
+        }
+        super.onCheckpointPersisted(logicalStateBytes, generation);
+    }
+
+    @Override
     public void onCheckpointRestoreBegin() {
         super.onCheckpointRestoreBegin();
         if (isWindowStateOwned() && (stateOwner.map == null || !stateOwner.map.isOpen())) {

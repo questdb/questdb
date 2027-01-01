@@ -861,6 +861,16 @@ final class IoRetainedRows implements RetainedRows {
                         decidedReadColumns.add(i);
                     }
                 }
+                // A published column that is not located is copied from the scan, so the scan must read it
+                // even when a dictionary filter decides the filter predicate on it.
+                for (int i = 0, n = columns.size(); i < n; i++) {
+                    final int scanCol = columns.getQuick(i);
+                    if (scanCol >= 0 && locatedColumns.getQuick(i) < 0
+                            && !(toldColumns != null && toldColumns.contains(i))
+                            && readColumns.contains(scanCol)) {
+                        decidedReadColumns.add(scanCol);
+                    }
+                }
             }
             isBound = true;
         }

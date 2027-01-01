@@ -62,11 +62,13 @@ static NEXT_OWNER: AtomicU64 = AtomicU64::new(1);
 
 pub struct Heap {
     owner: u64,
+    /// Hash seed for open-addressed aggregate sets allocated in this heap.
+    hash_seed: u64,
     /// Monotonically incremented by [`Heap::clear`] so caches pointing into this heap detect clears.
     generation: u64,
     chunks: AcVec<AcVec<u64>>,
     /// How many chunks have blocks, the first ones. The others have none yet.
-    used: usize,
+    used: u32,
     /// The next free bytes of the last chunk in use, and its end.
     from: *mut u8,
     end: *mut u8,
@@ -102,8 +104,15 @@ impl Renew for Heap {
 
 impl Heap {
     pub fn new(allocator: QdbAllocator) -> Self {
+        Self::with_seed(allocator, crate::kernel::hash::process_seed())
+    }
+
+    /// Creates a heap bound to an explicit per-execution hash seed so all workers and merge
+    /// stages in one execution share the same open-addressed set hash function.
+    pub fn with_seed(allocator: QdbAllocator, hash_seed: u64) -> Self {
         Self {
             owner: NEXT_OWNER.fetch_add(1, Ordering::Relaxed),
+            hash_seed,
             generation: 0,
             chunks: AcVec::new_in(allocator.clone()),
             used: 0,
@@ -118,6 +127,18 @@ impl Heap {
             dictionary: None,
             waiting: None,
         }
+    }
+
+    /// Hash seed used by open-addressed aggregate sets allocated in this heap.
+    #[inline(always)]
+    pub fn hash_seed(&self) -> u64 {
+        self.hash_seed
+    }
+
+    /// Updates the hash seed of an empty/renewed heap before starting a new execution.
+    #[inline(always)]
+    pub fn set_hash_seed(&mut self, seed: u64) {
+        self.hash_seed = seed;
     }
 
     /// Lets merges that are too large for one thread wait. The caller runs the tasks of all of
@@ -151,7 +172,7 @@ impl Heap {
 
     /// The bytes that the heap holds, those of the chunks that wait for blocks included.
     pub(crate) fn held(&self) -> usize {
-        let spare = self.chunks.iter().skip(self.used);
+        let spare = self.chunks.iter().skip(self.used as usize);
         self.allocated + spare.map(|chunk| chunk.capacity() * 8).sum::<usize>()
     }
 
@@ -173,9 +194,10 @@ impl Heap {
     /// Goes on with a chunk that has room for `size` bytes.
     #[cold]
     fn add_chunk(&mut self, size: usize) -> KernelResult<()> {
-        let mut spare = self.chunks.iter().skip(self.used);
+        let used = self.used as usize;
+        let mut spare = self.chunks.iter().skip(used);
         let next = match spare.position(|chunk| chunk.capacity() * 8 >= size) {
-            Some(place) => self.used + place,
+            Some(place) => used + place,
             None => {
                 let bytes = (self.allocated / 4)
                     .next_multiple_of(MIN_CHUNK)
@@ -188,12 +210,15 @@ impl Heap {
             }
         };
         // smaller ones wait for smaller blocks
-        self.chunks.swap(self.used, next);
-        let chunk = &mut self.chunks[self.used];
+        self.chunks.swap(used, next);
+        let chunk = &mut self.chunks[used];
         let bytes = chunk.capacity() * 8;
         self.from = chunk.as_mut_ptr() as *mut u8;
         self.end = self.from.wrapping_add(bytes);
-        self.used += 1;
+        self.used = self
+            .used
+            .checked_add(1)
+            .ok_or_else(|| KernelError::invalid("heap chunk count overflow"))?;
         self.allocated += bytes;
         Ok(())
     }
@@ -317,7 +342,7 @@ impl Heap {
     /// Transfers all in-use small chunks from `other` into `self`, dropping `other`'s unused
     /// spare chunks while preserving `self`'s active bump-allocation cursor.
     pub fn adopt_chunks(&mut self, other: &mut Heap) -> KernelResult<()> {
-        let count = other.used;
+        let count = other.used as usize;
         if count == 0 {
             other.chunks.clear();
             other.from = std::ptr::null_mut();
@@ -331,8 +356,12 @@ impl Heap {
             let bytes = chunk.capacity() * 8;
             let pushed = self.chunks.len();
             self.chunks.push(chunk)?;
-            self.chunks.swap(self.used, pushed);
-            self.used += 1;
+            let used = self.used as usize;
+            self.chunks.swap(used, pushed);
+            self.used = self
+                .used
+                .checked_add(1)
+                .ok_or_else(|| KernelError::invalid("heap chunk count overflow"))?;
             moved_bytes += bytes;
         }
         self.allocated += moved_bytes;

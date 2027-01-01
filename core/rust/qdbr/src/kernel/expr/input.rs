@@ -245,6 +245,9 @@ pub mod layout {
     /// `VARCHAR`, or `width * dict_len` bytes for fixed-width types), and `symbols` carries a
     /// non-zero 64-bit `dict_id` identifying the dictionary instance.
     pub const DICT: i32 = 9;
+    /// A projected-out column whose values must never be read: pass-through batch plumbing skips
+    /// it like [`ABSENT`], while actual value readers reject it with [`KernelError::invalid`].
+    pub const UNREAD: i32 = 10;
 
     /// The layout in which the files of a table have the values of a type.
     pub fn of(ty: super::SqlType) -> i32 {

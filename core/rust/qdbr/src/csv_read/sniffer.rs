@@ -39,7 +39,7 @@ use super::{CsvError, CsvResult};
 /// Default sample window for schema sniffing (256 KiB).
 pub const DEFAULT_SNIFF_BYTES: usize = 256 * 1024;
 const MAX_SAMPLE_ROWS: usize = 256;
-const MAX_SNIFF_COLUMNS: usize = 65_536;
+pub(super) const MAX_SNIFF_COLUMNS: usize = 65_536;
 const CANDIDATE_DELIMITERS: [u8; 4] = *b",\t;|";
 
 /// Explicit overrides passed by the user to `read_csv(...)`.
@@ -55,10 +55,24 @@ pub struct SniffedSchema {
     pub delimiter: u8,
     pub has_header: bool,
     pub has_quotes: bool,
+    /// True when the sample contained literal unquoted `"` bytes (e.g. `12" monitor` in a TSV),
+    /// meaning unquoted mode was deliberately chosen rather than defaulted on a quote-free sample.
+    pub saw_unquoted_quote: bool,
     pub data_start_offset: usize,
     pub estimated_row_bytes: usize,
     pub column_names: Vec<String>,
     pub column_types: Vec<ColumnType>,
+}
+
+impl SniffedSchema {
+    /// True when unquoted mode (`!has_quotes`) was chosen only because the sniff sample contained
+    /// no quote bytes at all, so later genuine RFC-4180 quoted fields should trigger an error
+    /// instead of silently corrupting parsing. Returns `false` when unquoted mode was deliberately
+    /// chosen for literal-quote data (`saw_unquoted_quote == true`).
+    #[inline]
+    pub fn detect_unexpected_quotes(&self) -> bool {
+        !self.has_quotes && !self.saw_unquoted_quote
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -182,6 +196,7 @@ struct SampleParseResult {
     rows: Vec<SampleRow>,
     saw_quoted_field: bool,
     saw_unquoted_quote: bool,
+    end_offset: usize,
 }
 
 /// Parses up to `max_rows` complete RFC-4180 rows from `sample[start..]`.
@@ -257,7 +272,12 @@ fn parse_sample_rows(
                     && (pos == len || (pos + 1 == len && sample[pos] == b'\r'))
                 {
                     // Sample boundary landed right after a closing `"` or between `"\r` and `\n`.
-                    return Ok(SampleParseResult { rows, saw_quoted_field, saw_unquoted_quote });
+                    return Ok(SampleParseResult {
+                        rows,
+                        saw_quoted_field,
+                        saw_unquoted_quote,
+                        end_offset: pos,
+                    });
                 }
                 if !closed {
                     // For TSV that has not yet seen valid RFC-4180 quotes, an unclosed leading `"`
@@ -271,6 +291,7 @@ fn parse_sample_rows(
                             rows,
                             saw_quoted_field,
                             saw_unquoted_quote,
+                            end_offset: pos,
                         });
                     }
                 }
@@ -319,7 +340,101 @@ fn parse_sample_rows(
         }
         rows.push(SampleRow { fields, end_offset: pos });
     }
-    Ok(SampleParseResult { rows, saw_quoted_field, saw_unquoted_quote })
+    Ok(SampleParseResult {
+        rows,
+        saw_quoted_field,
+        saw_unquoted_quote,
+        end_offset: pos,
+    })
+}
+
+/// Zero-allocation quote scan over the remainder of the sample buffer past `MAX_SAMPLE_ROWS`
+/// so files whose first quoted field appears after row 256 (within the 256 KiB sniff buffer)
+/// are detected accurately.
+fn scan_sample_quotes(
+    rest: &[u8],
+    delimiter: u8,
+    is_full_file: bool,
+    saw_quoted_field: &mut bool,
+    saw_unquoted_quote: &mut bool,
+) {
+    let is_decided = |quoted: bool, unquoted: bool| {
+        if delimiter == b'\t' {
+            unquoted
+        } else {
+            quoted
+        }
+    };
+    if rest.is_empty() || is_decided(*saw_quoted_field, *saw_unquoted_quote) {
+        return;
+    }
+    if memchr::memchr(b'"', rest).is_none() {
+        return;
+    }
+    let len = rest.len();
+    let mut pos = 0usize;
+    while pos < len && !is_decided(*saw_quoted_field, *saw_unquoted_quote) {
+        if rest[pos] == b'"' {
+            let field_start = pos;
+            pos += 1;
+            let mut closed = false;
+            while pos < len {
+                let b = rest[pos];
+                pos += 1;
+                if b == b'"' {
+                    if pos < len && rest[pos] == b'"' {
+                        pos += 1;
+                    } else {
+                        closed = true;
+                        break;
+                    }
+                }
+            }
+            let valid_after_close = closed
+                && ((pos < len && rest[pos] == delimiter)
+                    || (pos < len && rest[pos] == b'\n')
+                    || (pos + 1 < len && rest[pos] == b'\r' && rest[pos + 1] == b'\n')
+                    || (pos == len && is_full_file));
+            if valid_after_close {
+                *saw_quoted_field = true;
+                if pos < len && rest[pos] == delimiter {
+                    pos += 1;
+                } else {
+                    if pos < len && rest[pos] == b'\r' {
+                        pos += 1;
+                    }
+                    if pos < len && rest[pos] == b'\n' {
+                        pos += 1;
+                    }
+                }
+                continue;
+            }
+            if closed && !is_full_file && (pos == len || (pos + 1 == len && rest[pos] == b'\r')) {
+                return;
+            }
+            if !closed {
+                let tsv_literal = delimiter == b'\t'
+                    && !*saw_quoted_field
+                    && (is_full_file || rest[field_start..].contains(&b'\n'));
+                if !tsv_literal {
+                    return;
+                }
+            }
+            pos = field_start;
+            *saw_unquoted_quote = true;
+        }
+        while pos < len {
+            let b = rest[pos];
+            if b == delimiter || b == b'\n' {
+                pos += 1;
+                break;
+            }
+            if b == b'"' {
+                *saw_unquoted_quote = true;
+            }
+            pos += 1;
+        }
+    }
 }
 
 /// Picks the best delimiter among `,`, `\t`, `;`, `|` based on consistent
@@ -422,8 +537,21 @@ pub fn sniff_sample_with_eof(
         None => detect_delimiter(sample, bom_offset, is_full_file),
     };
 
-    let SampleParseResult { rows, saw_quoted_field, saw_unquoted_quote } =
-        parse_sample_rows(sample, bom_offset, delimiter, MAX_SAMPLE_ROWS, is_full_file)?;
+    let SampleParseResult {
+        rows,
+        mut saw_quoted_field,
+        mut saw_unquoted_quote,
+        end_offset,
+    } = parse_sample_rows(sample, bom_offset, delimiter, MAX_SAMPLE_ROWS, is_full_file)?;
+    if end_offset < sample.len() {
+        scan_sample_quotes(
+            &sample[end_offset..],
+            delimiter,
+            is_full_file,
+            &mut saw_quoted_field,
+            &mut saw_unquoted_quote,
+        );
+    }
     if rows.is_empty() {
         return Err(CsvError::syntax(
             "could not parse any complete row from CSV sample",
@@ -553,6 +681,7 @@ pub fn sniff_sample_with_eof(
         delimiter,
         has_header,
         has_quotes,
+        saw_unquoted_quote,
         data_start_offset,
         estimated_row_bytes,
         column_names,

@@ -32,6 +32,7 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionRequirements;
 import io.questdb.griffin.plan.logical.AggregatePlan;
 import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.BoundExpressionRewriter;
 import io.questdb.griffin.plan.logical.BoundExpressionRewriter.ConjunctTest;
 import io.questdb.griffin.plan.logical.ColumnExpression;
 import io.questdb.griffin.plan.logical.ComparisonOperator;
@@ -760,7 +761,14 @@ final class Decorrelation implements OptimiserPass {
                 }
             }
         }
-        compensation.remapConsumer(plan);
+        final BoundExpressionRewriter exprRewriter = context.getRewriter();
+        final boolean wasPreservingOuterColumns = exprRewriter.isPreservingOuterColumns();
+        exprRewriter.setPreservingOuterColumns(true);
+        try {
+            compensation.remapConsumer(plan);
+        } finally {
+            exprRewriter.setPreservingOuterColumns(wasPreservingOuterColumns);
+        }
         if (domains.hasDecorrelatedSteps()) {
             ctx.realign(plan);
         }

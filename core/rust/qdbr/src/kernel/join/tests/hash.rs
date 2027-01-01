@@ -205,6 +205,33 @@ impl HashCase {
             if !key.is_null_equal && is_null(key.ty, cell) {
                 return None;
             }
+            if let Some(bytes) = cell.as_mut() {
+                match key.ty.tag() {
+                    tag::FLOAT => {
+                        let v = f32::from_le_bytes(bytes[..].try_into().unwrap());
+                        let c = if v.is_nan() {
+                            f32::NAN
+                        } else if v == 0.0 {
+                            0.0f32
+                        } else {
+                            v
+                        };
+                        bytes.copy_from_slice(&c.to_le_bytes());
+                    }
+                    tag::DOUBLE => {
+                        let v = f64::from_le_bytes(bytes[..].try_into().unwrap());
+                        let c = if v.is_nan() {
+                            f64::NAN
+                        } else if v == 0.0 {
+                            0.0f64
+                        } else {
+                            v
+                        };
+                        bytes.copy_from_slice(&c.to_le_bytes());
+                    }
+                    _ => {}
+                }
+            }
         }
         Some(cells)
     }
@@ -689,6 +716,58 @@ impl HashCase {
             fails: &fails,
         }
         .run(&candidates, &test);
+        // Stored build columns that are also join keys are read from the canonicalized key row.
+        if matches!(
+            self.kind,
+            JoinKind::Pairs { .. } | JoinKind::BuildSemi | JoinKind::BuildAnti
+        ) {
+            let build_offset = self.probe.types.len();
+            let canonical_cols: Vec<(usize, SqlType)> = self
+                .output
+                .iter()
+                .enumerate()
+                .filter_map(|(out_idx, &at)| {
+                    let col = self.stored[at as usize];
+                    let ty = self.build.types[col as usize];
+                    (matches!(ty.tag(), tag::FLOAT | tag::DOUBLE)
+                        && self.keys.iter().any(|k| k.build == col && k.ty == ty))
+                    .then_some((build_offset + out_idx, ty))
+                })
+                .collect();
+            if !canonical_cols.is_empty() {
+                for row in &mut expected.rows {
+                    for &(idx, ty) in &canonical_cols {
+                        if let Some(bytes) = row[idx].as_mut() {
+                            match ty.tag() {
+                                tag::FLOAT => {
+                                    let v = f32::from_le_bytes(bytes[..].try_into().unwrap());
+                                    let c = if v.is_nan() {
+                                        f32::NAN
+                                    } else if v == 0.0 {
+                                        0.0f32
+                                    } else {
+                                        v
+                                    };
+                                    bytes.copy_from_slice(&c.to_le_bytes());
+                                }
+                                tag::DOUBLE => {
+                                    let v = f64::from_le_bytes(bytes[..].try_into().unwrap());
+                                    let c = if v.is_nan() {
+                                        f64::NAN
+                                    } else if v == 0.0 {
+                                        0.0f64
+                                    } else {
+                                        v
+                                    };
+                                    bytes.copy_from_slice(&c.to_le_bytes());
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if is_by_residual {
             // a row with a NULL key that the join keeps meets each row of the other side,
             // until one passes

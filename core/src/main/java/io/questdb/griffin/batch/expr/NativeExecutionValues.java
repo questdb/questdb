@@ -96,6 +96,14 @@ public final class NativeExecutionValues implements QuietCloseable {
      * server columns.
      */
     public void describeField(int index, ColumnView records, int rowCount, long descriptor) {
+        if (rowCount > 0 && records.getLayout() == ColumnView.LAYOUT_UNREAD) {
+            throw ColumnView.unreadColumnError();
+        }
+        final BatchView recordFields = records.getRecordFields();
+        final ColumnView source = recordFields != null ? recordFields.getColumn(bindings.getFieldIndex(index)) : null;
+        if (rowCount > 0 && source != null && source.getLayout() == ColumnView.LAYOUT_UNREAD) {
+            throw ColumnView.unreadColumnError();
+        }
         ColumnBuffer values = fields.getQuiet(index);
         if (values == null) {
             assert context != null;
@@ -104,8 +112,6 @@ public final class NativeExecutionValues implements QuietCloseable {
         }
         values.clear();
         final long target = values.appendFixedRows(rowCount);
-        final BatchView recordFields = records.getRecordFields();
-        final ColumnView source = recordFields != null ? recordFields.getColumn(bindings.getFieldIndex(index)) : null;
         for (int row = 0; row < rowCount; row++) {
             final int record = source != null ? records.recordIndex(row) : -1;
             Unsafe.putInt(target + (long) row * Integer.BYTES, record < 0 || source.getLayout() == ColumnView.LAYOUT_ABSENT

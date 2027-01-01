@@ -84,12 +84,12 @@ final class LateralBinder implements Mutable {
             final JoinInput input = join.getInputs().getQuick(i);
             scope.addColumnsFrom(input.getSourceOutput(), input.getBindingAlias());
         }
-        final ObjList<OutputSchema> outerScopes = ctx.scope().outer().scopes;
-        outerScopes.add(scope);
+        final BindScope.OuterScope outer = ctx.scope().outer();
+        outer.push(scope, true, ctx.scope().currentWithClauses);
         try {
             return binder.bindSource(occurrence, executionContext);
         } finally {
-            outerScopes.remove(outerScopes.size() - 1);
+            outer.pop();
         }
     }
 
@@ -115,12 +115,12 @@ final class LateralBinder implements Mutable {
      * registering it in the statement's uncorrelated sub-query list.
      */
     LogicalPlan bindSubqueryPredicate(QueryModel query, OutputSchema scope, SqlExecutionContext executionContext) throws SqlException {
-        final ObjList<OutputSchema> outerScopes = ctx.scope().outer().scopes;
-        outerScopes.add(scope);
+        final BindScope.OuterScope outer = ctx.scope().outer();
+        outer.push(scope, false, ctx.scope().currentWithClauses);
         try {
             return ctx.functionBinder.bindJoinedSubquery(query, binder, executionContext);
         } finally {
-            outerScopes.remove(outerScopes.size() - 1);
+            outer.pop();
         }
     }
 

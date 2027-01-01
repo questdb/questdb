@@ -825,6 +825,7 @@ pub(super) struct PmCall<'a> {
     /// The mapping of the file, or for a null address what the owner of `ctx` read of it.
     pub source: ColumnChunkSource<'a>,
     pub parquet_meta_reader: &'a ParquetMetaReader<'a>,
+    pub meta_source_id: u64,
     pub col_pairs: &'a [(ParquetColumnIndex, ColumnType)],
 }
 
@@ -869,10 +870,12 @@ impl<'a> PmCall<'a> {
                 ))
             }
         };
+        let meta = unsafe { &*parquet_meta_reader_ptr };
         Ok(PmCall {
             ctx,
             source,
-            parquet_meta_reader: unsafe { &*parquet_meta_reader_ptr }.reader(),
+            parquet_meta_reader: meta.reader(),
+            meta_source_id: meta.source_id(),
             col_pairs: if columns.is_null() {
                 &[]
             } else {

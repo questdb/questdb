@@ -26,7 +26,7 @@
 //! `row_group_size` rows across frames, each a run of rows in contiguous column buffers.
 
 use std::fs::File;
-use std::io::Write;
+use std::io::{BufWriter, Write};
 
 use parquet2::metadata::{KeyValue, SortingColumn};
 
@@ -341,7 +341,7 @@ impl<P> FrameAccumulator<P> {
 /// column converted to a type without a NULL sentinel keeps it as the native column top.
 pub(crate) struct PartitionFrameWriter {
     template: Partition,
-    chunked_writer: ChunkedWriter<File>,
+    chunked_writer: ChunkedWriter<BufWriter<File>>,
     file: File,
     additional_meta: Vec<KeyValue>,
     // Per template column: the rows from the first that hold no value so far, and whether
@@ -361,7 +361,7 @@ impl PartitionFrameWriter {
     pub(crate) fn new(
         template: Partition,
         file: File,
-        mut chunked_writer: ChunkedWriter<File>,
+        mut chunked_writer: ChunkedWriter<BufWriter<File>>,
         additional_meta: Vec<KeyValue>,
         row_group_size: usize,
         row_group_max_bytes: Option<usize>,
@@ -890,10 +890,15 @@ mod tests {
         };
         let (schema, meta) = to_parquet_schema(&template, false, -1, SeqTxn::UNSET).unwrap();
         let tmp = tempfile::NamedTempFile::new().unwrap();
-        let chunked = ParquetWriter::new(tmp.reopen().unwrap())
-            .with_row_group_size(Some(4))
-            .chunked_with_compressions(schema, to_encodings(&template), to_compressions(&template))
-            .unwrap();
+        let chunked =
+            ParquetWriter::new(BufWriter::with_capacity(64 * 1024, tmp.reopen().unwrap()))
+                .with_row_group_size(Some(4))
+                .chunked_with_compressions(
+                    schema,
+                    to_encodings(&template),
+                    to_compressions(&template),
+                )
+                .unwrap();
         let mut writer = PartitionFrameWriter::new(
             template,
             tmp.reopen().unwrap(),

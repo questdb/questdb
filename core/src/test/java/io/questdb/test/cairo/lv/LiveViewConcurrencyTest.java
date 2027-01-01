@@ -62,6 +62,7 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.batch.BatchRecordCursorFactory;
+import io.questdb.griffin.batch.LiveViewFrameScan;
 import io.questdb.griffin.engine.lv.LiveViewPageFrameCursor;
 import io.questdb.griffin.engine.lv.LiveViewRecordCursor;
 import io.questdb.griffin.engine.lv.LiveViewRecordCursorFactory;
@@ -5863,7 +5864,9 @@ public class LiveViewConcurrencyTest extends AbstractLiveViewTest {
             final List<StackWalker.StackFrame> stack = StackWalker.getInstance().walk(frames -> frames.toList());
             for (int i = 0, n = stack.size(); i < n; i++) {
                 final StackWalker.StackFrame frame = stack.get(i);
-                if (isFrameOf(frame, PageFrameRecordCursorImpl.class, "hasNext")) {
+                if (isFrameOf(frame, PageFrameRecordCursorImpl.class, "hasNext")
+                        || isFrameOf(frame, LiveViewFrameScan.class, "readBatch")
+                        || isFrameOf(frame, LiveViewFrameScan.class, "open")) {
                     return true;
                 }
                 if (isFrameOf(frame, WalSegmentPageFrameCursor.class, "of")) {

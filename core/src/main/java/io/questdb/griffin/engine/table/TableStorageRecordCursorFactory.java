@@ -24,13 +24,13 @@
 
 package io.questdb.griffin.engine.table;
 
-import io.questdb.cairo.AbstractRecordCursorFactory;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.GenericRecordMetadata;
 import io.questdb.cairo.PartitionBy;
+import io.questdb.cairo.ProjectableRecordCursorFactory;
 import io.questdb.cairo.SecurityContext;
 import io.questdb.cairo.TableColumnMetadata;
 import io.questdb.cairo.TableDiskSizeCache;
@@ -66,7 +66,7 @@ import org.jetbrains.annotations.Nullable;
  * its projection and filter need. A table dropped or renamed after the cursor listed it keeps its row, with NULL in
  * the values it had not loaded yet.
  */
-public class TableStorageRecordCursorFactory extends AbstractRecordCursorFactory implements BatchSourceProvider {
+public class TableStorageRecordCursorFactory extends ProjectableRecordCursorFactory implements BatchSourceProvider {
     private static final int DISK_SIZE = 5;
     private static final int LOADED_COUNTS = 8;
     private static final int LOADED_DISK_SIZE = 4;
@@ -81,6 +81,7 @@ public class TableStorageRecordCursorFactory extends AbstractRecordCursorFactory
     private static final int WAL_ENABLED = 1;
     private final CairoConfiguration configuration;
     private final CairoEngine engine;
+    private @Nullable int[] columnMap;
     private TableStorageRecordCursor cursor = new TableStorageRecordCursor();
     private TableDiskSizeCache.DiskSizeScratch diskSizeScratch;
     private Path path;
@@ -134,6 +135,21 @@ public class TableStorageRecordCursorFactory extends AbstractRecordCursorFactory
     @Override
     public boolean recordCursorSupportsRandomAccess() {
         return false;
+    }
+
+    @Override
+    public void setQueryProjectedMetadata(RecordMetadata metadata) {
+        super.setQueryProjectedMetadata(metadata);
+        if (metadata == null) {
+            columnMap = null;
+            return;
+        }
+        final int count = metadata.getColumnCount();
+        final int[] map = new int[count];
+        for (int i = 0; i < count; i++) {
+            map[i] = METADATA.getColumnIndex(metadata.getColumnName(i));
+        }
+        columnMap = map;
     }
 
     @Override
@@ -228,7 +244,7 @@ public class TableStorageRecordCursorFactory extends AbstractRecordCursorFactory
 
             @Override
             public boolean getBool(int col) {
-                if (col == WAL_ENABLED) {
+                if (sourceCol(col) == WAL_ENABLED) {
                     return token.isWal();
                 }
                 throw new UnsupportedOperationException();
@@ -236,7 +252,7 @@ public class TableStorageRecordCursorFactory extends AbstractRecordCursorFactory
 
             @Override
             public long getLong(int col) {
-                return switch (col) {
+                return switch (sourceCol(col)) {
                     case PARTITION_COUNT -> {
                         loadCounts();
                         yield partitionCount;
@@ -255,7 +271,7 @@ public class TableStorageRecordCursorFactory extends AbstractRecordCursorFactory
 
             @Override
             public @Nullable CharSequence getStrA(int col) {
-                return switch (col) {
+                return switch (sourceCol(col)) {
                     case TABLE_NAME -> token.getTableName();
                     case PARTITION_BY -> {
                         loadMetadata();
@@ -263,6 +279,10 @@ public class TableStorageRecordCursorFactory extends AbstractRecordCursorFactory
                     }
                     default -> throw new UnsupportedOperationException();
                 };
+            }
+
+            private int sourceCol(int col) {
+                return columnMap != null ? columnMap[col] : col;
             }
 
             @Override

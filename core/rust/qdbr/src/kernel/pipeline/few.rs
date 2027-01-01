@@ -322,7 +322,8 @@ impl FewRows {
         }
         for desc in columns {
             // SAFETY: forwarded to the caller.
-            if desc.layout == layout::ABSENT || !unsafe { can_move(desc) }? {
+            if matches!(desc.layout, layout::ABSENT | layout::UNREAD) || !unsafe { can_move(desc) }?
+            {
                 batch.clear();
                 batch.end(0, None)?;
                 return Ok(CopyOutcome::Skipped);
@@ -518,7 +519,7 @@ impl FewRows {
         // Validate every non-input column before touching `self.batch`.
         for desc in batch {
             let is_input = input.iter().any(|own| is_same_column(own, desc));
-            if desc.layout != layout::ABSENT && !is_input {
+            if !matches!(desc.layout, layout::ABSENT | layout::UNREAD) && !is_input {
                 // SAFETY: forwarded to the caller.
                 if !unsafe { can_move(desc) }? {
                     return Ok(false);
@@ -538,7 +539,9 @@ impl FewRows {
         for (at, &desc) in batch.iter().enumerate() {
             let is_input = input.iter().any(|own| is_same_column(own, &desc));
             let is_constant = desc.index == 0 && desc.identity_step == 0;
-            let source = if desc.layout == layout::ABSENT || is_input && is_constant {
+            let source = if matches!(desc.layout, layout::ABSENT | layout::UNREAD)
+                || is_input && is_constant
+            {
                 if let Some(dst) = self.batch.as_mut().and_then(Arc::get_mut) {
                     dst.add(desc)?;
                 }
@@ -634,7 +637,9 @@ impl FewRows {
                     };
                     let is_same = (own.ty, own_sym) == (desc.ty, desc_sym);
                     // SAFETY: forwarded to the caller.
-                    is_same && desc.layout != layout::ABSENT && unsafe { can_move(desc) }?
+                    is_same
+                        && !matches!(desc.layout, layout::ABSENT | layout::UNREAD)
+                        && unsafe { can_move(desc) }?
                 }
             };
             if !is_alike {

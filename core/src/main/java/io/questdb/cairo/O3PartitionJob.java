@@ -78,6 +78,7 @@ import io.questdb.tasks.O3OpenColumnTask;
 import io.questdb.tasks.O3PartitionTask;
 
 import org.jetbrains.annotations.Nullable;
+import org.jetbrains.annotations.TestOnly;
 
 import java.io.Closeable;
 import java.util.Arrays;
@@ -88,6 +89,8 @@ import static io.questdb.cairo.TableUtils.*;
 import static io.questdb.cairo.TableWriter.*;
 
 public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
+    // Default maximum rows per Parquet row group when configuration returns 0 (matching Rust sizing::DEFAULT_ROW_GROUP_SIZE).
+    private static final int DEFAULT_PARQUET_ROW_GROUP_SIZE = 262_144;
     /**
      * Stride of the executor's result piece list: a piece's four longs, then the txn and time it last moved.
      */
@@ -2535,8 +2538,8 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                 assert ColumnType.isTimestamp(timestampColumnType);
 
                 // The row group size of the initial partition encoder, the merge strategy sizes row groups by it
-                final int rowGroupSize = cairoConfiguration.getPartitionEncoderParquetRowGroupSize();
-                assert rowGroupSize >= 4;
+                final int rowGroupSize = normalizeParquetRowGroupSize(cairoConfiguration.getPartitionEncoderParquetRowGroupSize());
+                final long rowGroupMaxBytes = cairoConfiguration.getPartitionEncoderParquetRowGroupMaxBytes();
 
                 // When a timestamp value straddles a row-group boundary that the O3 batch
                 // also lands on, computeMergeActions coalesces the tied row groups into a
@@ -2599,7 +2602,7 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
 
                 // Compute merge actions (scratch lists are reused across calls within the same partition)
                 final ObjList<O3ParquetMergeStrategy.MergeAction> actionsBuf = ctx.getActionsBuf();
-                final int actionCount = O3ParquetMergeStrategy.computeMergeActions(
+                int actionCount = O3ParquetMergeStrategy.computeMergeActions(
                         rowGroupBounds,
                         sortedTimestampsAddr,
                         srcOooLo,
@@ -2811,6 +2814,28 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                         // count it even when the merge loop merges it below: a lower bound
                         projectedUnusedBytes = unusedBytes + getProjectedDeadBytes(actionsBuf, 0, actionCount, parquetMeta, ctx);
                         isRewrite = isRewriteForced || isDeadBytesOverLimit(projectedUnusedBytes, parquetSize, cairoConfiguration);
+                        if (isReplace && isRewrite) {
+                            // In rewrite mode, convert MERGE actions whose existing row groups are
+                            // completely covered by [replaceLo, replaceHi] into DROP + clean
+                            // rowGroupSize-chunked COPY_O3 actions, coalescing adjacent O3 ranges
+                            // across dropped row groups so wide/full replaces neither decode doomed
+                            // rows nor fragment into tiny gap row groups.
+                            actionCount = coalesceFullyReplacedActions(
+                                    actionsBuf,
+                                    actionCount,
+                                    rowGroupBounds,
+                                    replaceLo,
+                                    replaceHi,
+                                    rowGroupSize,
+                                    ctx.getCoalesceActionsBuf()
+                            );
+                            for (int i = 0; i < actionCount; i++) {
+                                if (actionsBuf.getQuick(i).type == O3ParquetMergeStrategy.ActionType.DROP) {
+                                    hasDrop = true;
+                                    break;
+                                }
+                            }
+                        }
                         // set before the call, so that the cleanup covers an output that opened partially
                         isOutputOpen = true;
                         openParquetOutput(
@@ -3006,6 +3031,7 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                                                 action.o3Hi,
                                                 tableWriterMetadata,
                                                 rowGroupSize,
+                                                rowGroupMaxBytes,
                                                 metadataPosition,
                                                 outputRowOffset,
                                                 mergeDstBufs,
@@ -3095,29 +3121,40 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                                     if (resultMinTimestamp == Long.MAX_VALUE) {
                                         resultMinTimestamp = getTimestampIndexValue(sortedTimestampsAddr, action.o3Lo);
                                     }
-                                    LOG.info()
-                                            .$("parquet add row group from o3 [table=").$(tableWriter.getTableToken())
-                                            .$(", partition=").$ts(timestampDriver, partitionTimestamp)
-                                            .$(", rows=").$(action.o3Hi - action.o3Lo + 1)
-                                            .$(", o3Min=").$ts(timestampDriver, Unsafe.getLong(sortedTimestampsAddr + action.o3Lo * TIMESTAMP_MERGE_ENTRY_BYTES))
-                                            .$(", o3Max=").$ts(timestampDriver, Unsafe.getLong(sortedTimestampsAddr + action.o3Hi * TIMESTAMP_MERGE_ENTRY_BYTES))
-                                            .I$();
-                                    copyO3ToRowGroup(
-                                            ctx,
-                                            partitionUpdater,
-                                            oooColumns,
-                                            sortedTimestampsAddr,
-                                            tableWriter,
-                                            timestampIndex,
-                                            action.o3Lo,
-                                            action.o3Hi,
-                                            tableWriterMetadata,
-                                            metadataPosition,
-                                            outputRowOffset
-                                    );
-                                    tableWriter.addPhysicallyWrittenRows(action.o3Hi - action.o3Lo + 1);
-                                    metadataPosition++;
-                                    outputRowOffset += action.o3Hi - action.o3Lo + 1;
+                                    final long o3RowCount = action.o3Hi - action.o3Lo + 1;
+                                    final long estimatedBytes = estimateO3RangeBytes(oooColumns, tableWriterMetadata, action.o3Lo, action.o3Hi);
+                                    final int o3Chunks = getByteChunkCount(o3RowCount, estimatedBytes, rowGroupMaxBytes);
+                                    final long baseChunkSize = o3RowCount / o3Chunks;
+                                    final long extraRows = o3RowCount % o3Chunks;
+                                    long chunkLo = action.o3Lo;
+                                    for (int chunk = 0; chunk < o3Chunks; chunk++) {
+                                        final long chunkRows = baseChunkSize + (chunk < extraRows ? 1 : 0);
+                                        final long chunkHi = chunkLo + chunkRows - 1;
+                                        LOG.info()
+                                                .$("parquet add row group from o3 [table=").$(tableWriter.getTableToken())
+                                                .$(", partition=").$ts(timestampDriver, partitionTimestamp)
+                                                .$(", rows=").$(chunkRows)
+                                                .$(", o3Min=").$ts(timestampDriver, Unsafe.getLong(sortedTimestampsAddr + chunkLo * TIMESTAMP_MERGE_ENTRY_BYTES))
+                                                .$(", o3Max=").$ts(timestampDriver, Unsafe.getLong(sortedTimestampsAddr + chunkHi * TIMESTAMP_MERGE_ENTRY_BYTES))
+                                                .I$();
+                                        copyO3ToRowGroup(
+                                                ctx,
+                                                partitionUpdater,
+                                                oooColumns,
+                                                sortedTimestampsAddr,
+                                                tableWriter,
+                                                timestampIndex,
+                                                chunkLo,
+                                                chunkHi,
+                                                tableWriterMetadata,
+                                                metadataPosition,
+                                                outputRowOffset
+                                        );
+                                        tableWriter.addPhysicallyWrittenRows(chunkRows);
+                                        metadataPosition++;
+                                        outputRowOffset += chunkRows;
+                                        chunkLo = chunkHi + 1;
+                                    }
                                 }
                                 case DROP -> {
                                     // replace commits only, which open the output upfront
@@ -5083,13 +5120,234 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
         return dedupRowCount;
     }
 
+    private static int coalesceFullyReplacedActions(
+            ObjList<O3ParquetMergeStrategy.MergeAction> actionsBuf,
+            int actionCount,
+            LongList rowGroupBounds,
+            long replaceLo,
+            long replaceHi,
+            int maxRowGroupSize,
+            LongList encoded
+    ) {
+        boolean hasFullyCoveredMerge = false;
+        for (int i = 0; i < actionCount; i++) {
+            final O3ParquetMergeStrategy.MergeAction action = actionsBuf.getQuick(i);
+            if (action.type == O3ParquetMergeStrategy.ActionType.MERGE
+                    && O3ParquetMergeStrategy.getRowGroupMin(rowGroupBounds, action.rowGroupIndex) >= replaceLo
+                    && O3ParquetMergeStrategy.getRowGroupMax(rowGroupBounds, action.rowGroupIndexHi) <= replaceHi) {
+                hasFullyCoveredMerge = true;
+                break;
+            }
+        }
+        if (!hasFullyCoveredMerge) {
+            return actionCount;
+        }
+
+        // Encode transformed actions into a reusable primitive LongList
+        // (stride 7: typeOrdinal, rgLoIdx, rgHiIdx, rgLo, rgHi, o3Lo, o3Hi)
+        // so we can overwrite actionsBuf cleanly without aliasing live MergeAction instances.
+        encoded.clear();
+        long pendingO3Lo = -1;
+        long pendingO3Hi = -1;
+        for (int i = 0; i < actionCount; i++) {
+            final O3ParquetMergeStrategy.MergeAction action = actionsBuf.getQuick(i);
+            switch (action.type) {
+                case COPY_O3 -> {
+                    if (pendingO3Lo < 0) {
+                        pendingO3Lo = action.o3Lo;
+                        pendingO3Hi = action.o3Hi;
+                    } else if (action.o3Lo == pendingO3Hi + 1) {
+                        pendingO3Hi = action.o3Hi;
+                    } else {
+                        flushPendingCopyO3(encoded, pendingO3Lo, pendingO3Hi, maxRowGroupSize);
+                        pendingO3Lo = action.o3Lo;
+                        pendingO3Hi = action.o3Hi;
+                    }
+                }
+                case DROP -> {
+                    encodeAction(encoded, O3ParquetMergeStrategy.ActionType.DROP, action.rowGroupIndex, action.rowGroupIndex, -1, -1, -1, -1);
+                }
+                case MERGE -> {
+                    if (O3ParquetMergeStrategy.getRowGroupMin(rowGroupBounds, action.rowGroupIndex) >= replaceLo
+                            && O3ParquetMergeStrategy.getRowGroupMax(rowGroupBounds, action.rowGroupIndexHi) <= replaceHi) {
+                        for (int rg = action.rowGroupIndex; rg <= action.rowGroupIndexHi; rg++) {
+                            encodeAction(encoded, O3ParquetMergeStrategy.ActionType.DROP, rg, rg, -1, -1, -1, -1);
+                        }
+                        if (action.getO3RowCount() > 0) {
+                            if (pendingO3Lo < 0) {
+                                pendingO3Lo = action.o3Lo;
+                                pendingO3Hi = action.o3Hi;
+                            } else if (action.o3Lo == pendingO3Hi + 1) {
+                                pendingO3Hi = action.o3Hi;
+                            } else {
+                                flushPendingCopyO3(encoded, pendingO3Lo, pendingO3Hi, maxRowGroupSize);
+                                pendingO3Lo = action.o3Lo;
+                                pendingO3Hi = action.o3Hi;
+                            }
+                        }
+                    } else {
+                        if (pendingO3Lo >= 0) {
+                            flushPendingCopyO3(encoded, pendingO3Lo, pendingO3Hi, maxRowGroupSize);
+                            pendingO3Lo = -1;
+                            pendingO3Hi = -1;
+                        }
+                        encodeAction(
+                                encoded,
+                                O3ParquetMergeStrategy.ActionType.MERGE,
+                                action.rowGroupIndex,
+                                action.rowGroupIndexHi,
+                                action.rgLo,
+                                action.rgHi,
+                                action.o3Lo,
+                                action.o3Hi
+                        );
+                    }
+                }
+                case COPY_ROW_GROUP_SLICE -> {
+                    if (pendingO3Lo >= 0) {
+                        flushPendingCopyO3(encoded, pendingO3Lo, pendingO3Hi, maxRowGroupSize);
+                        pendingO3Lo = -1;
+                        pendingO3Hi = -1;
+                    }
+                    encodeAction(
+                            encoded,
+                            O3ParquetMergeStrategy.ActionType.COPY_ROW_GROUP_SLICE,
+                            action.rowGroupIndex,
+                            action.rowGroupIndexHi,
+                            action.rgLo,
+                            action.rgHi,
+                            -1,
+                            -1
+                    );
+                }
+            }
+        }
+        if (pendingO3Lo >= 0) {
+            flushPendingCopyO3(encoded, pendingO3Lo, pendingO3Hi, maxRowGroupSize);
+        }
+
+        final int newCount = encoded.size() / 7;
+        for (int i = 0; i < newCount; i++) {
+            final int base = i * 7;
+            O3ParquetMergeStrategy.MergeAction dst;
+            if (i < actionsBuf.size()) {
+                dst = actionsBuf.getQuick(i);
+            } else {
+                dst = new O3ParquetMergeStrategy.MergeAction();
+                actionsBuf.add(dst);
+            }
+            final int typeOrd = (int) encoded.getQuick(base);
+            if (typeOrd == O3ParquetMergeStrategy.ActionType.COPY_O3.ordinal()) {
+                dst.setCopyO3(encoded.getQuick(base + 5), encoded.getQuick(base + 6));
+            } else if (typeOrd == O3ParquetMergeStrategy.ActionType.DROP.ordinal()) {
+                dst.setDrop((int) encoded.getQuick(base + 1));
+            } else if (typeOrd == O3ParquetMergeStrategy.ActionType.COPY_ROW_GROUP_SLICE.ordinal()) {
+                dst.setCopyRowGroupSlice((int) encoded.getQuick(base + 1), encoded.getQuick(base + 3), encoded.getQuick(base + 4));
+            } else {
+                dst.setMergeRange(
+                        (int) encoded.getQuick(base + 1),
+                        (int) encoded.getQuick(base + 2),
+                        encoded.getQuick(base + 3),
+                        encoded.getQuick(base + 4),
+                        encoded.getQuick(base + 5),
+                        encoded.getQuick(base + 6)
+                );
+            }
+        }
+        return newCount;
+    }
+
+    private static void encodeAction(
+            LongList encoded,
+            O3ParquetMergeStrategy.ActionType type,
+            int rgLoIdx,
+            int rgHiIdx,
+            long rgLo,
+            long rgHi,
+            long o3Lo,
+            long o3Hi
+    ) {
+        encoded.add(type.ordinal());
+        encoded.add(rgLoIdx);
+        encoded.add(rgHiIdx);
+        encoded.add(rgLo);
+        encoded.add(rgHi);
+        encoded.add(o3Lo);
+        encoded.add(o3Hi);
+    }
+
+    private static void flushPendingCopyO3(LongList encoded, long o3Lo, long o3Hi, int maxRowGroupSize) {
+        final int step = normalizeParquetRowGroupSize(maxRowGroupSize);
+        long pos = o3Lo;
+        while (pos <= o3Hi) {
+            final long end = Math.min(pos + step - 1, o3Hi);
+            encodeAction(encoded, O3ParquetMergeStrategy.ActionType.COPY_O3, -1, -1, -1, -1, pos, end);
+            pos = end + 1;
+        }
+    }
+
+    private static long addSaturated(long a, long b) {
+        final long sum = a + b;
+        return sum < a ? Long.MAX_VALUE : sum;
+    }
+
+    private static long estimateO3RangeBytes(
+            ReadOnlyObjList<? extends MemoryCR> oooColumns,
+            TableRecordMetadata metadata,
+            long o3Lo,
+            long o3Hi
+    ) {
+        final long rowCount = o3Hi - o3Lo + 1;
+        long totalBytes = 0;
+        final int colCount = metadata.getColumnCount();
+        for (int col = 0; col < colCount; col++) {
+            final int columnType = metadata.getColumnType(col);
+            if (columnType <= 0) {
+                continue;
+            }
+            if (ColumnType.isVarSize(columnType)) {
+                final MemoryCR oooAuxMem = oooColumns.getQuick(getSecondaryColumnIndex(col));
+                final long srcOooAuxAddr = oooAuxMem.addressOf(0);
+                final ColumnTypeDriver ctd = ColumnType.getDriver(columnType);
+                final long dataBytes = ctd.getDataVectorSize(srcOooAuxAddr, o3Lo, o3Hi);
+                final long auxBytes = ctd.auxRowsToBytes(rowCount);
+                totalBytes = addSaturated(totalBytes, addSaturated(dataBytes, auxBytes));
+            } else {
+                final int typeSize = ColumnType.sizeOf(columnType);
+                if (typeSize > 0) {
+                    totalBytes = addSaturated(totalBytes, rowCount * typeSize);
+                }
+            }
+        }
+        return totalBytes;
+    }
+
+    @TestOnly
+    public static int getByteChunkCountForTest(long rowCount, long estimatedBytes, long rowGroupMaxBytes) {
+        return getByteChunkCount(rowCount, estimatedBytes, rowGroupMaxBytes);
+    }
+
+    private static int getByteChunkCount(long rowCount, long estimatedBytes, long rowGroupMaxBytes) {
+        if (rowGroupMaxBytes <= 0 || rowCount <= 1 || estimatedBytes <= rowGroupMaxBytes) {
+            return 1;
+        }
+        // Overflow-safe ceil(estimatedBytes / rowGroupMaxBytes); guarded above so estimatedBytes > rowGroupMaxBytes >= 1.
+        final long chunks = ((estimatedBytes - 1) / rowGroupMaxBytes) + 1;
+        return (int) Math.min(rowCount, Math.min(chunks, Integer.MAX_VALUE));
+    }
+
+    private static int normalizeParquetRowGroupSize(int rawRowGroupSize) {
+        return rawRowGroupSize <= 0 ? DEFAULT_PARQUET_ROW_GROUP_SIZE : Math.max(4, rawRowGroupSize);
+    }
+
     // The number of row groups that a merge of the given number of rows writes, see mergeRowGroupWrite(). Even-split:
     // when the rows exceed 1.5x maxRowGroupSize, ceil(rows / maxChunkTarget) row groups so that none exceeds
     // maxChunkTarget = maxRowGroupSize + maxRowGroupSize / 2. Integer division of maxRowGroupSize / 2 is intentional:
     // the target must be representable exactly in integer arithmetic to avoid off-by-one overflows when distributing
     // remainder rows across chunks.
     private static int getMergeChunkCount(long mergeRowCount, int maxRowGroupSize) {
-        final long maxChunkTarget = (long) maxRowGroupSize + maxRowGroupSize / 2;
+        final int effectiveMaxRowGroupSize = normalizeParquetRowGroupSize(maxRowGroupSize);
+        final long maxChunkTarget = (long) effectiveMaxRowGroupSize + effectiveMaxRowGroupSize / 2;
         return mergeRowCount > maxChunkTarget ? (int) ((mergeRowCount + maxChunkTarget - 1) / maxChunkTarget) : 1;
     }
 
@@ -6399,6 +6657,7 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
             long mergeRangeHi,
             TableRecordMetadata tableWriterMetadata,
             int maxRowGroupSize,
+            long rowGroupMaxBytes,
             int metadataPosition,
             long outputRowOffset,
             LongList mergeDstBufs,
@@ -6431,12 +6690,11 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
         final long timestampMergeIndexAddr = ctx.getMergeIndexAddr();
         assert timestampMergeIndexAddr != 0;
         final long mergeDedupSortVersion = ctx.getMergeDedupSortVersion();
-        final int numChunks = getMergeChunkCount(mergeRowCount, maxRowGroupSize);
-        final long maxChunkSize = (mergeRowCount + numChunks - 1) / numChunks;
 
-        // Phase 1b: ensure destination buffers in mergeDstBufs are large enough
-        // for this merge. Grow if needed; reuse if already sufficient. Reads the
-        // Phase-1a prepared source aux pointer from srcPtrs to size var data.
+        // Phase 1b (part 1): compute uncompressed byte estimate for rowGroupMaxBytes splitting and
+        // size var-column data buffers in a single pass.
+        long estimatedMergeBytes = 0;
+        final long o3RowCount = mergeRangeHi >= mergeRangeLo ? mergeRangeHi - mergeRangeLo + 1 : 0;
         for (int ai = 0; ai < activeColCount; ai++) {
             int columnIndex = activeColIndices.getQuick(ai);
             int columnType = tableWriterMetadata.getColumnType(columnIndex);
@@ -6446,25 +6704,11 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
             if (ColumnType.isVarSize(columnType)) {
                 final ColumnTypeDriver ctd = ColumnType.getDriver(columnType);
                 final long columnAuxPtr = srcPtrs.getQuick(bi2 + 1);
-
                 final int columnOffset = getPrimaryColumnIndex(columnIndex);
                 final long srcOooFixAddr = oooColumns.getQuick(columnOffset + 1).addressOf(0);
 
-                // Aux buffer: bounded by maxChunkSize across all merges.
-                long neededAuxSize = ctd.getAuxVectorSize(maxChunkSize);
-                if (neededAuxSize > mergeDstBufs.getQuick(bi4 + 3)) {
-                    if (mergeDstBufs.getQuick(bi4 + 2) != 0) {
-                        Unsafe.free(mergeDstBufs.getQuick(bi4 + 2), mergeDstBufs.getQuick(bi4 + 3), MemoryTag.NATIVE_O3);
-                        mergeDstBufs.setQuick(bi4 + 2, 0);
-                        mergeDstBufs.setQuick(bi4 + 3, 0);
-                    }
-                    mergeDstBufs.setQuick(bi4 + 2, Unsafe.malloc(neededAuxSize, MemoryTag.NATIVE_O3));
-                    mergeDstBufs.setQuick(bi4 + 3, neededAuxSize);
-                }
-
                 // Data buffer: overestimate varies per merge, grow if needed.
                 // a replace merge without O3 rows, a filter, has an empty O3 slice
-                final long o3RowCount = mergeRangeHi >= mergeRangeLo ? mergeRangeHi - mergeRangeLo + 1 : 0;
                 final long neededDataSize;
                 if (mergeRowCount < rowGroupSize + o3RowCount) {
                     // DEDUP repeats an incoming row once per stored duplicate: only the index bounds the size
@@ -6481,6 +6725,43 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                     }
                     mergeDstBufs.setQuick(bi4, Unsafe.malloc(neededDataSize, MemoryTag.NATIVE_O3));
                     mergeDstBufs.setQuick(bi4 + 1, neededDataSize);
+                }
+                estimatedMergeBytes = addSaturated(
+                        estimatedMergeBytes,
+                        addSaturated(neededDataSize, ctd.auxRowsToBytes(mergeRowCount))
+                );
+            } else {
+                final int typeSize = ColumnType.sizeOf(columnType);
+                if (typeSize > 0) {
+                    estimatedMergeBytes = addSaturated(estimatedMergeBytes, mergeRowCount * typeSize);
+                }
+            }
+        }
+
+        final int numChunks = Math.max(
+                getMergeChunkCount(mergeRowCount, maxRowGroupSize),
+                getByteChunkCount(mergeRowCount, estimatedMergeBytes, rowGroupMaxBytes)
+        );
+        final long maxChunkSize = (mergeRowCount + numChunks - 1) / numChunks;
+
+        // Phase 1b (part 2): ensure aux and fixed-size destination buffers are large enough for maxChunkSize.
+        for (int ai = 0; ai < activeColCount; ai++) {
+            int columnIndex = activeColIndices.getQuick(ai);
+            int columnType = tableWriterMetadata.getColumnType(columnIndex);
+            int bi4 = ai * 4;
+
+            if (ColumnType.isVarSize(columnType)) {
+                final ColumnTypeDriver ctd = ColumnType.getDriver(columnType);
+                // Aux buffer: bounded by maxChunkSize across all merges.
+                long neededAuxSize = ctd.getAuxVectorSize(maxChunkSize);
+                if (neededAuxSize > mergeDstBufs.getQuick(bi4 + 3)) {
+                    if (mergeDstBufs.getQuick(bi4 + 2) != 0) {
+                        Unsafe.free(mergeDstBufs.getQuick(bi4 + 2), mergeDstBufs.getQuick(bi4 + 3), MemoryTag.NATIVE_O3);
+                        mergeDstBufs.setQuick(bi4 + 2, 0);
+                        mergeDstBufs.setQuick(bi4 + 3, 0);
+                    }
+                    mergeDstBufs.setQuick(bi4 + 2, Unsafe.malloc(neededAuxSize, MemoryTag.NATIVE_O3));
+                    mergeDstBufs.setQuick(bi4 + 3, neededAuxSize);
                 }
             } else {
                 // Fixed-size buffer: bounded by maxChunkSize across all merges.
@@ -6773,7 +7054,7 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                 ),
                 cairoConfiguration.isPartitionEncoderParquetStatisticsEnabled(),
                 cairoConfiguration.isPartitionEncoderParquetRawArrayEncoding(),
-                cairoConfiguration.getPartitionEncoderParquetRowGroupSize(),
+                normalizeParquetRowGroupSize(cairoConfiguration.getPartitionEncoderParquetRowGroupSize()),
                 cairoConfiguration.getPartitionEncoderParquetDataPageSize(),
                 cairoConfiguration.getPartitionEncoderParquetBloomFilterFpp(),
                 cairoConfiguration.getPartitionEncoderParquetMinCompressionRatio(),

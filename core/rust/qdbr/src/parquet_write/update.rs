@@ -57,7 +57,7 @@ use qdb_parquet_meta::convert::{is_written_by_questdb, resolve_column_id};
 use rapidhash::RapidHashMap;
 use std::collections::HashSet;
 use std::fs::File;
-use std::io::{Read as _, Seek, SeekFrom, Write as _};
+use std::io::{BufWriter, Read as _, Seek, SeekFrom, Write as _};
 
 /// Computes the contiguous byte range [start, end) of a row group's column
 /// data, including the last column's bloom filter when present.  Non-last
@@ -113,7 +113,7 @@ pub struct ParquetUpdater {
     allocator: QdbAllocator,
     reader: File,
     read_file_size: u64,
-    parquet_file: ParquetFile<File>,
+    parquet_file: ParquetFile<BufWriter<File>>,
     compression_options: WriterCompression,
     row_group_size: Option<usize>,
     data_page_size: Option<usize>,
@@ -404,6 +404,7 @@ impl ParquetUpdater {
 
         let (parquet_file, accumulated_unused_bytes) = if is_rewrite {
             // Rewrite mode: write to a fresh file
+            let writer = BufWriter::with_capacity(64 * 1024, writer);
             let pf = ParquetFile::with_sorting_columns(
                 writer,
                 schema,
@@ -416,10 +417,12 @@ impl ParquetUpdater {
             // Update mode: append to existing file.
             let accumulated_unused_bytes = source_qdb_meta.unused_bytes;
 
-            // Seek writer to end of file so new data is appended after existing content.
-            // The reader and writer are separate fds; reading metadata only moves the reader cursor.
+            // Seek writer to end of file before wrapping in BufWriter so new data is appended
+            // after existing content. The reader and writer are separate fds; reading metadata
+            // only moves the reader cursor.
             let mut writer = writer;
             writer.seek(SeekFrom::Start(write_file_size))?;
+            let writer = BufWriter::with_capacity(64 * 1024, writer);
 
             let pf = ParquetFile::new_updater(
                 writer,

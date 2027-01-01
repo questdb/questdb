@@ -133,7 +133,8 @@ final class WindowCopier implements QuietCloseable {
                 }
             } else if (isDensifyEligible && !hasIndexedNonWindow && rowCount >= SPARSE_MIN_ROWS
                     && col.getIndexAddress() != 0 && !col.isConstant()
-                    && col.getLayout() != ColumnView.LAYOUT_ABSENT) {
+                    && col.getLayout() != ColumnView.LAYOUT_ABSENT
+                    && col.getLayout() != ColumnView.LAYOUT_UNREAD) {
                 hasIndexedNonWindow = true;
             }
             final BufferOwner mappingOwner = col.getMappingOwner();
@@ -286,7 +287,7 @@ final class WindowCopier implements QuietCloseable {
         for (int c = 0; c < columnCount; c++) {
             final ColumnView col = view.getColumn(c);
             if (col.getDataOwner() == w) {
-                if (col.getLayout() == ColumnView.LAYOUT_ABSENT) {
+                if (col.getLayout() == ColumnView.LAYOUT_ABSENT || col.getLayout() == ColumnView.LAYOUT_UNREAD) {
                     continue;
                 }
                 if (col.getRecordFields() != null || col.hasRowErrors() || col.isAuxOnlyVarchar()) {
@@ -305,7 +306,7 @@ final class WindowCopier implements QuietCloseable {
                     sampleCol = col;
                 }
             } else if (col.getMappingOwner() == w) {
-                if (col.getLayout() == ColumnView.LAYOUT_ABSENT) {
+                if (col.getLayout() == ColumnView.LAYOUT_ABSENT || col.getLayout() == ColumnView.LAYOUT_UNREAD) {
                     continue;
                 }
                 mappingColumns.add(c);
@@ -493,8 +494,14 @@ final class WindowCopier implements QuietCloseable {
         }
         for (int c = 0; c < columnCount; c++) {
             final ColumnView col = view.getColumn(c);
-            if (col.getLayout() == ColumnView.LAYOUT_ABSENT && (col.getDataOwner() == w || col.getMappingOwner() == w)) {
-                col.ofAbsent();
+            final int layout = col.getLayout();
+            if ((layout == ColumnView.LAYOUT_ABSENT || layout == ColumnView.LAYOUT_UNREAD)
+                    && (col.getDataOwner() == w || col.getMappingOwner() == w)) {
+                if (layout == ColumnView.LAYOUT_UNREAD) {
+                    col.ofUnread();
+                } else {
+                    col.ofAbsent();
+                }
                 col.setDataOwner(null);
             }
         }
@@ -516,7 +523,7 @@ final class WindowCopier implements QuietCloseable {
                 continue;
             }
             final int layout = col.getLayout();
-            if (layout == ColumnView.LAYOUT_ABSENT || layout == ColumnView.LAYOUT_DICT
+            if (layout == ColumnView.LAYOUT_ABSENT || layout == ColumnView.LAYOUT_UNREAD || layout == ColumnView.LAYOUT_DICT
                     || col.isConstant() || col.getRecordFields() != null || col.hasRowErrors()
                     || col.isAuxOnlyVarchar()) {
                 continue;

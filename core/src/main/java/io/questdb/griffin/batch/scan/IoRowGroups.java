@@ -350,6 +350,7 @@ final class IoRowGroups implements FileWindow.Listener, QuietCloseable {
                     }
                     if (e.isOutOfMemory()) {
                         isPageIndexOom = true;
+                        filterState.clearPendingSlices();
                         filterState.addPendingSlice(rgLocalLo, rgLocalHi);
                         return true;
                     }

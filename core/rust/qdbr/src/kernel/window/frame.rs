@@ -562,15 +562,11 @@ impl Frame {
         matches!(self.mode, FrameMode::Range) && (self.lo.is_bounded() || self.hi.is_bounded())
     }
 
-    /// Whether the frame is guaranteed empty for every row regardless of data.
+    /// Whether the base frame `(mode, lo, hi)` is guaranteed empty for every row regardless of
+    /// data or `exclusion`. Shared `Bounds` entries must only short-circuit on this check so
+    /// sibling functions with a different `exclusion` never inherit an empty base frame.
     #[inline(always)]
-    pub const fn is_statically_empty(&self) -> bool {
-        if self.lo.is_current_row()
-            && self.hi.is_current_row()
-            && matches!(self.exclusion, Exclusion::Group)
-        {
-            return true;
-        }
+    pub const fn is_base_statically_empty(&self) -> bool {
         match self.mode {
             FrameMode::Rows | FrameMode::Groups | FrameMode::LegacyTimeRange => {
                 match (self.lo.kind, self.hi.kind) {
@@ -589,6 +585,19 @@ impl Frame {
             // In SQL:2011 `RANGE`, inverted numeric bounds can still match NULL peers.
             FrameMode::Range => false,
         }
+    }
+
+    /// Whether the frame (including its exclusion clause) is guaranteed empty for every row
+    /// regardless of data.
+    #[inline(always)]
+    pub const fn is_statically_empty(&self) -> bool {
+        if self.lo.is_current_row()
+            && self.hi.is_current_row()
+            && matches!(self.exclusion, Exclusion::Group)
+        {
+            return true;
+        }
+        self.is_base_statically_empty()
     }
 
     /// Whether computing this frame or its exclusion hole requires `Rows::peers`.
@@ -1181,7 +1190,7 @@ impl SimdTask for Fill<'_> {
         let Bounds { frame, piece, from, to, edges } = self.bounds;
         from.resize(piece.len(), 0)?;
         to.resize(piece.len(), 0)?;
-        if frame.is_statically_empty() {
+        if frame.is_base_statically_empty() {
             for run in self.rows.partitions.runs(piece.clone()) {
                 let at = run.lo - piece.start..run.hi - piece.start;
                 from[at.clone()].fill(run.start);
@@ -1223,7 +1232,7 @@ impl SimdTask for Fill<'_> {
 /// guaranteeing `run.start <= from[i] <= to[i] <= run.end`.
 #[inline(always)]
 pub(super) fn count_rows(frame: Frame, run: Run, from: &mut [usize], to: &mut [usize]) {
-    if frame.is_statically_empty() {
+    if frame.is_base_statically_empty() {
         from.fill(run.start);
         to.fill(run.start);
         return;

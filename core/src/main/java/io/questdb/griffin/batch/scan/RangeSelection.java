@@ -1386,7 +1386,7 @@ final class RangeSelection extends RowSelection {
                     view.mapIdentity(first, step);
                 }
             } else {
-                view.ofAbsent();
+                view.ofUnread();
             }
         }
         final ColumnView ids = source.setRowIds(output, source.morselFrame.getRowIdOffset());
@@ -1438,7 +1438,7 @@ final class RangeSelection extends RowSelection {
                 source.publish(i, payloadDecodedHi, view, payloadMemory, payloadStorage, payloadStorage);
                 view.mapIdentity(first, step);
             } else {
-                view.ofAbsent();
+                view.ofUnread();
             }
         }
         final ColumnView ids = source.setRowIds(output, source.morselFrame.getRowIdOffset());
@@ -1626,7 +1626,7 @@ final class RangeSelection extends RowSelection {
         final LateFilterRows filter = source.lateFilter;
         assert filter != null && !source.isDecoded;
         final IntHashSet filterColumns = filter.columns;
-        final @Nullable IntHashSet early = source.scan.earlyColumns();
+        final @Nullable IntHashSet early = source.decodedColumns();
         final boolean isBackward = source.scan.isBackward();
         final int size = (int) keptRows.size();
         final int count = Math.min(size - offset, source.batchRows);
@@ -1644,7 +1644,7 @@ final class RangeSelection extends RowSelection {
             }
             final ColumnView view = output.getColumn(i);
             if ((early != null && !early.contains(i)) || !filter.isConsumed(i)) {
-                MorselReaderBase.clearAbsentView(view);
+                view.ofUnread();
                 continue;
             }
             if (sparse != null && sparse.publish(i, view)) {
@@ -1669,7 +1669,7 @@ final class RangeSelection extends RowSelection {
     private boolean hasNativeVarSizePayload(LateFilterRows filter) {
         final MorselSource source = this.source;
         final IntHashSet filterCols = filter.columns;
-        final @Nullable IntHashSet early = source.scan.earlyColumns();
+        final @Nullable IntHashSet early = source.decodedColumns();
         final @Nullable IntHashSet scanAuxOnly = source.scan.auxOnlyColumns();
         final MorselFrame frame = source.morselFrame;
         for (int i = 0, n = source.metadata.getColumnCount(); i < n; i++) {

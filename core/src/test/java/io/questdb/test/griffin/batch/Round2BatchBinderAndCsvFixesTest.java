@@ -335,6 +335,240 @@ public class Round2BatchBinderAndCsvFixesTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testImplicitGroupingKeyWithCorrelatedScalarSubquery() throws Exception {
+        final boolean prevParanoia = ParanoiaState.PLAN_PARANOIA_MODE;
+        ParanoiaState.PLAN_PARANOIA_MODE = true;
+        try {
+            assertMemoryLeak(() -> {
+                execute("CREATE TABLE trades (sym SYMBOL, price INT)");
+                execute("""
+                        INSERT INTO trades VALUES
+                            ('A', 10),
+                            ('A', 20),
+                            ('B', 30),
+                            ('B', 40),
+                            ('B', 50),
+                            ('B', 60)
+                        """);
+
+                // avg('A') = 15.0 (10 false, 20 true); avg('B') = 45.0 (30, 40 false; 50, 60 true).
+                // Grouping key `price > (SELECT avg(...))` must group by the computed boolean (4 groups, not 6 raw rows).
+                assertBatchExact(
+                        """
+                                SELECT sym,
+                                       price > (SELECT avg(t2.price) FROM trades t2 WHERE t2.sym = t.sym) above,
+                                       count() c
+                                FROM trades t
+                                ORDER BY sym, above
+                                """,
+                        """
+                                sym\tabove\tc
+                                A\tfalse\t1
+                                A\ttrue\t1
+                                B\tfalse\t2
+                                B\ttrue\t2
+                                """
+                );
+
+                // Correlated grouping key without selecting the correlation column `sym`.
+                assertBatchExact(
+                        """
+                                SELECT price > (SELECT avg(t2.price) FROM trades t2 WHERE t2.sym = t.sym) above,
+                                       count() c
+                                FROM trades t
+                                ORDER BY above
+                                """,
+                        """
+                                above\tc
+                                false\t3
+                                true\t3
+                                """
+                );
+
+                // With HAVING and additional aggregate.
+                assertBatchExact(
+                        """
+                                SELECT sym,
+                                       price > (SELECT avg(t2.price) FROM trades t2 WHERE t2.sym = t.sym) above,
+                                       count() c,
+                                       sum(price) s
+                                FROM trades t
+                                HAVING count() > 1
+                                ORDER BY sym, above
+                                """,
+                        """
+                                sym\tabove\tc\ts
+                                B\tfalse\t2\t70
+                                B\ttrue\t2\t110
+                                """
+                );
+
+                // Mixed correlated + uncorrelated scalar subqueries in the same implicit grouping key.
+                assertBatchExact(
+                        """
+                                SELECT sym,
+                                       price > (SELECT avg(t2.price) FROM trades t2 WHERE t2.sym = t.sym)
+                                           AND price < (SELECT max(price) FROM trades) mid_high,
+                                       count() c
+                                FROM trades t
+                                ORDER BY sym, mid_high
+                                """,
+                        """
+                                sym\tmid_high\tc
+                                A\tfalse\t1
+                                A\ttrue\t1
+                                B\tfalse\t3
+                                B\ttrue\t1
+                                """
+                );
+
+                // Mixed correlated scalar + uncorrelated multi-row IN subquery (uncorrelated IN stays unlifted while correlated lifts).
+                assertBatchExact(
+                        """
+                                SELECT sym,
+                                       price > (SELECT avg(t2.price) FROM trades t2 WHERE t2.sym = t.sym)
+                                           AND sym IN (SELECT sym FROM trades WHERE price >= 30) flag,
+                                       count() c
+                                FROM trades t
+                                ORDER BY sym, flag
+                                """,
+                        """
+                                sym\tflag\tc
+                                A\tfalse\t2
+                                B\tfalse\t2
+                                B\ttrue\t2
+                                """
+                );
+
+                // Mixed correlated scalar + uncorrelated native boolean cursor operand.
+                assertBatchExact(
+                        """
+                                SELECT sym,
+                                       price > (SELECT avg(t2.price) FROM trades t2 WHERE t2.sym = t.sym)
+                                           AND (SELECT count() > 0 FROM trades) flag,
+                                       count() c
+                                FROM trades t
+                                ORDER BY sym, flag
+                                """,
+                        """
+                                sym\tflag\tc
+                                A\tfalse\t1
+                                A\ttrue\t1
+                                B\tfalse\t2
+                                B\ttrue\t2
+                                """
+                );
+
+                // NULL correlation key produces NULL subquery result -> `price > NULL` is false.
+                execute("INSERT INTO trades VALUES (NULL, 100)");
+                assertBatchExact(
+                        """
+                                SELECT sym,
+                                       price > (SELECT avg(t2.price) FROM trades t2 WHERE t2.sym = t.sym) above,
+                                       count() c
+                                FROM trades t
+                                ORDER BY sym, above
+                                """,
+                        """
+                                sym\tabove\tc
+                                \tfalse\t1
+                                A\tfalse\t1
+                                A\ttrue\t1
+                                B\tfalse\t2
+                                B\ttrue\t2
+                                """
+                );
+            });
+        } finally {
+            ParanoiaState.PLAN_PARANOIA_MODE = prevParanoia;
+        }
+    }
+
+    @Test
+    public void testWindowOverAggregateChainedAliasesHavingAndDistinctOrder() throws Exception {
+        final boolean prevParanoia = ParanoiaState.PLAN_PARANOIA_MODE;
+        ParanoiaState.PLAN_PARANOIA_MODE = true;
+        try {
+            assertMemoryLeak(() -> {
+                execute("CREATE TABLE t (k SYMBOL, v LONG)");
+                execute("INSERT INTO t VALUES ('a', 4), ('a', 6), ('b', 10), ('b', 20), ('c', 20)");
+
+                // 25 chained aliases beside window-over-aggregate: each alias binds once and produces exact values.
+                final StringBuilder chained = new StringBuilder();
+                chained.append("SELECT k, sum(v) a0");
+                for (int i = 1; i <= 25; i++) {
+                    chained.append(", a").append(i - 1).append(" + a").append(i - 1).append(" a").append(i);
+                }
+                chained.append(", rank() OVER (ORDER BY sum(v)) r, rank() OVER (ORDER BY a24) r2 FROM t GROUP BY k ORDER BY a24");
+                final StringBuilder expectedHeader = new StringBuilder("k");
+                for (int i = 0; i <= 25; i++) {
+                    expectedHeader.append("\ta").append(i);
+                }
+                expectedHeader.append("\tr\tr2\n");
+                final String[][] groups = {{"a", "10", "1"}, {"c", "20", "2"}, {"b", "30", "3"}};
+                for (String[] g : groups) {
+                    expectedHeader.append(g[0]);
+                    long val = Long.parseLong(g[1]);
+                    for (int i = 0; i <= 25; i++) {
+                        expectedHeader.append('\t').append(val);
+                        val <<= 1;
+                    }
+                    expectedHeader.append('\t').append(g[2]).append('\t').append(g[2]).append('\n');
+                }
+                assertLegacyAndBatchExact(chained.toString(), expectedHeader.toString());
+
+                // ORDER BY -sum must negate alias `-sum(v) AS sum` (giving +sum(v)), not match SELECT `-sum(v)`.
+                assertLegacyAndBatchExact(
+                        "SELECT k, -sum(v) AS sum, rank() OVER (ORDER BY sum(v)) r FROM t GROUP BY k ORDER BY -sum LIMIT 1",
+                        "k\tsum\tr\na\t-10\t1\n"
+                );
+                assertLegacyAndBatchExact(
+                        "SELECT k, -sum(v) AS sum, sum + 1 AS s2, rank() OVER (ORDER BY sum(v)) r FROM t GROUP BY k ORDER BY sum + 1 LIMIT 1",
+                        "k\tsum\ts2\tr\nb\t-30\t-29\t3\n"
+                );
+
+                // HAVING referencing a SELECT alias beside window-over-aggregate.
+                assertLegacyAndBatchExact(
+                        "SELECT k, sum(v) + 1 AS s, rank() OVER (ORDER BY sum(v)) r FROM t GROUP BY k HAVING s > 15 ORDER BY k",
+                        "k\ts\tr\nb\t31\t2\nc\t21\t1\n"
+                );
+                assertLegacyAndBatchExact(
+                        "SELECT k, sum(v) AS s, rank() OVER (ORDER BY sum(v)) r FROM t GROUP BY k HAVING s > 15 ORDER BY k",
+                        "k\ts\tr\nb\t30\t2\nc\t20\t1\n"
+                );
+
+                // SELECT DISTINCT with ORDER BY matching or computing over selected window/aggregate/alias expressions.
+                assertLegacyAndBatchExact(
+                        "SELECT DISTINCT k, rank() OVER (ORDER BY sum(v)) r FROM t GROUP BY k ORDER BY rank() OVER (ORDER BY sum(v))",
+                        "k\tr\na\t1\nc\t2\nb\t3\n"
+                );
+                assertLegacyAndBatchExact(
+                        "SELECT DISTINCT k, sum(v) + 1 AS p, rank() OVER (ORDER BY sum(v)) r FROM t GROUP BY k ORDER BY sum(v) + 1",
+                        "k\tp\tr\na\t11\t1\nc\t21\t2\nb\t31\t3\n"
+                );
+                assertLegacyAndBatchExact(
+                        "SELECT DISTINCT k, -sum(v) AS sum, rank() OVER (ORDER BY sum(v)) r FROM t GROUP BY k ORDER BY -sum",
+                        "k\tsum\tr\na\t-10\t1\nc\t-20\t2\nb\t-30\t3\n"
+                );
+                assertLegacyAndBatchExact(
+                        "SELECT DISTINCT k, sum(v) AS s, rank() OVER (ORDER BY sum(v)) r FROM t GROUP BY k ORDER BY sum(v) + 1",
+                        "k\ts\tr\na\t10\t1\nc\t20\t2\nb\t30\t3\n"
+                );
+                assertLegacyAndBatchExact(
+                        "SELECT DISTINCT k, -sum(v) AS sum, rank() OVER (ORDER BY sum(v)) r FROM t GROUP BY k ORDER BY sum(v) + 1",
+                        "k\tsum\tr\na\t-10\t1\nc\t-20\t2\nb\t-30\t3\n"
+                );
+                assertLegacyAndBatchExact(
+                        "SELECT DISTINCT k, rank() OVER (ORDER BY sum(v)) r FROM t GROUP BY k ORDER BY rank() OVER (ORDER BY sum(v)) + 1",
+                        "k\tr\na\t1\nc\t2\nb\t3\n"
+                );
+            });
+        } finally {
+            ParanoiaState.PLAN_PARANOIA_MODE = prevParanoia;
+        }
+    }
+
+    @Test
     public void testOrderByAggregateBesideSameNameAliasWindowOverAggregate() throws Exception {
         final boolean prevParanoia = ParanoiaState.PLAN_PARANOIA_MODE;
         ParanoiaState.PLAN_PARANOIA_MODE = true;

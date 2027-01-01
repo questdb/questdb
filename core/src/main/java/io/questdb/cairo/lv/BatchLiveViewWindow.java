@@ -40,6 +40,7 @@ import io.questdb.griffin.batch.BatchOperator;
 import io.questdb.griffin.batch.BatchRecord;
 import io.questdb.griffin.batch.BatchRuntime;
 import io.questdb.griffin.batch.BatchView;
+import io.questdb.griffin.batch.LiveViewWalInput;
 import io.questdb.griffin.batch.window.LiveViewWindowKernels;
 import io.questdb.griffin.batch.window.WindowAccumulatorGroup;
 import io.questdb.griffin.engine.functions.SymbolFunction;
@@ -133,15 +134,19 @@ public final class BatchLiveViewWindow implements NoRandomAccessRecordCursor {
         source = null;
         clearPending();
         Throwable failure = Misc.freeBestEffort(null, previous);
+        final boolean retainScratch = retainFixedColumns && owner == null;
         if (kernels != null) {
-            failure = kernels.release(failure);
-            if (!retainFixedColumns) {
+            failure = kernels.release(failure, retainScratch);
+            if (!retainScratch) {
                 failure = Misc.freeBestEffort(failure, foldStates);
             }
         }
-        if (projecting) {
+        if (projecting || (!retainScratch && projection != null)) {
             try {
-                CairoException.rethrowCleanupFailure(projection.release(null));
+                final Throwable projectionFailure = projecting && retainScratch && projection instanceof LiveViewWalInput.ScratchRetaining retaining
+                        ? retaining.releaseScratch(null, true)
+                        : projection.release(null);
+                CairoException.rethrowCleanupFailure(projectionFailure);
             } catch (Throwable th) {
                 failure = Misc.foldCleanupFailure(failure, th);
             }
@@ -149,10 +154,10 @@ public final class BatchLiveViewWindow implements NoRandomAccessRecordCursor {
         }
         failure = Misc.freeBestEffort(failure, record);
         try {
-            windowBatch.release(retainFixedColumns && owner == null);
+            windowBatch.release(retainScratch);
             if (projectedBatch != null) {
-                projectedBatch.release(retainFixedColumns && owner == null);
-                visibleInput.release(retainFixedColumns && owner == null);
+                projectedBatch.release(retainScratch);
+                visibleInput.release(retainScratch);
             }
         } catch (Throwable th) {
             failure = Misc.foldCleanupFailure(failure, th);
@@ -480,18 +485,32 @@ public final class BatchLiveViewWindow implements NoRandomAccessRecordCursor {
         this.advancedWindowState = false;
         this.source = source;
         final MemoryTracker nextTracker = context.getMemoryTracker();
-        if (tracker != nextTracker) {
+        final boolean nextRetain = context.isLiveViewRefresh()
+                && context.getCairoEngine().getConfiguration().getLiveViewRefreshMemoryLimitBytes() == 0
+                && (nextTracker == null || !nextTracker.hasLimit());
+        if (tracker != nextTracker || (retainFixedColumns && !nextRetain)) {
+            Throwable cleanupFailure = null;
             windowBatch.release();
             if (projectedBatch != null) {
                 projectedBatch.release();
+                visibleInput.release();
             }
-            foldStates.close();
-            foldStates.setMemoryTracker(nextTracker);
-            tracker = nextTracker;
+            if (projection != null) {
+                cleanupFailure = projection.release(cleanupFailure);
+            }
+            if (kernels != null) {
+                cleanupFailure = kernels.release(cleanupFailure, false);
+            }
+            cleanupFailure = Misc.freeBestEffort(cleanupFailure, foldStates);
+            if (tracker != nextTracker) {
+                foldStates.setMemoryTracker(nextTracker);
+                tracker = nextTracker;
+            }
+            retainFixedColumns = nextRetain;
+            CairoException.rethrowCleanupFailure(cleanupFailure);
+        } else {
+            retainFixedColumns = nextRetain;
         }
-        retainFixedColumns = context.isLiveViewRefresh()
-                && context.getCairoEngine().getConfiguration().getLiveViewRefreshMemoryLimitBytes() == 0
-                && (tracker == null || tracker.getLimit() == 0);
         this.batchRows = source.hasRowDrainBoundary()
                 ? 1
                 : (rowBudget > 0 ? (int) Math.min(rowBudget, BatchRuntime.BATCH_ROW_COUNT) : BatchRuntime.BATCH_ROW_COUNT);

@@ -174,7 +174,7 @@ abstract class MorselReaderBase implements MorselReader, LateFilterSource {
         }
         for (int i = 0, n = metadata.getColumnCount(); i < n; i++) {
             if (!earlyColumns.contains(i)) {
-                clearAbsentView(output.getColumn(i));
+                output.getColumn(i).ofUnread();
             }
         }
     }

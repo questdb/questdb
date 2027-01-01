@@ -86,6 +86,7 @@ final class WindowBinder implements Mutable {
     private final long[] rangeLoLimbs = new long[4];
     private final StringSink signatureExpressionSink = new StringSink();
     private final StringSink signatureSink = new StringSink();
+    private final IntList selectAggregateStates = new IntList();
     // the windows of the block no call reads, each at the index of its name, and null for one a call reads
     private final ObjList<WindowSpec> unreadWindowSpecs = new ObjList<>();
     private final ObjList<WindowExpression> unreadWindowSyntaxes = new ObjList<>();
@@ -104,6 +105,7 @@ final class WindowBinder implements Mutable {
         nonDeterministicCalls.clear();
         signatureExpressionSink.clear();
         signatureSink.clear();
+        selectAggregateStates.clear();
         unreadWindowSpecs.clear();
         unreadWindowSyntaxes.clear();
         windowInheritancePositions.clear();
@@ -612,7 +614,13 @@ final class WindowBinder implements Mutable {
             for (int i = 0; i < selectLimit; i++) {
                 final CharSequence alias = ctx.selectAlias(model, i);
                 if (alias != null && Chars.equalsIgnoreCase(alias, name)) {
-                    return hasAggregateOrGrouping(ctx.selectAst(model, i), model, i);
+                    final int state = selectAggregateStates.getQuick(i);
+                    if (state != 0) {
+                        return state == 2;
+                    }
+                    final boolean result = hasAggregateOrGrouping(ctx.selectAst(model, i), model, i);
+                    selectAggregateStates.setQuick(i, result ? 2 : 1);
+                    return result;
                 }
             }
         }
@@ -696,8 +704,9 @@ final class WindowBinder implements Mutable {
 
     boolean hasAggregateInsideWindow(QueryModel model, QueryModel source) {
         windowInheritancePositions.clear();
+        final int colCount = model.getColumns().size();
+        selectAggregateStates.setAll(colCount, 0);
         try {
-            final int colCount = model.getColumns().size();
             for (int i = 0; i < colCount; i++) {
                 if (hasAggregateInsideWindowNode(ctx.selectAst(model, i), model, i)) {
                     return true;
@@ -711,6 +720,7 @@ final class WindowBinder implements Mutable {
             return false;
         } finally {
             windowInheritancePositions.clear();
+            selectAggregateStates.clear();
         }
     }
 

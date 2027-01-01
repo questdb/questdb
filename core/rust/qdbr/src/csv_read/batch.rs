@@ -225,7 +225,8 @@ impl WindowScanner {
 
         // Ensure enough headroom in `tokens` beyond leftover tokens.
         if tokens.len() - self.tok_len < 64 {
-            let new_len = tokens.len() + DEFAULT_TOKEN_CAP;
+            let grow = tokens.len().max(DEFAULT_TOKEN_CAP);
+            let new_len = tokens.len().saturating_add(grow);
             tokens.resize(new_len, 0)?;
         }
 
@@ -474,17 +475,24 @@ impl CsvBatchBuffers {
         }
         let mut has_irregular_cols = false;
 
+        let mut scan_c = scanner.tok_cur;
         loop {
             while self.row_starts.len() < row_limit && scanner.tok_cur < scanner.tok_len {
                 let row_tok_start = scanner.tok_cur;
-                if num_file_cols == 1 {
+                if scan_c < row_tok_start {
+                    scan_c = row_tok_start;
+                }
+                if num_file_cols == 1 && scan_c == row_tok_start {
                     let t = self.tokens[scanner.tok_cur];
                     if (t & NL_BIT) != 0 {
                         let line_end = (t & POS_MASK) as usize;
                         if !IS_COPY {
                             if let Some(bad_off) = scanner.first_malformed_quote {
                                 if bad_off <= line_end {
-                                    return Err(malformed_quote_error(window_base + bad_off));
+                                    return Err(quote_mode_error(
+                                        config.has_quotes,
+                                        window_base + bad_off,
+                                    ));
                                 }
                             }
                         } else if line_end == scanner.row_start
@@ -494,6 +502,7 @@ impl CsvBatchBuffers {
                             // Blank line: skip matching AbstractTextLexer.onLineEnd.
                             scanner.row_start = line_end + 1;
                             scanner.tok_cur += 1;
+                            scan_c = scanner.tok_cur;
                             continue;
                         }
                         self.row_starts.push(scanner.row_start as u32)?;
@@ -503,11 +512,12 @@ impl CsvBatchBuffers {
                         }
                         scanner.row_start = line_end + 1;
                         scanner.tok_cur += 1;
+                        scan_c = scanner.tok_cur;
                         continue;
                     }
                 }
 
-                let mut c = scanner.tok_cur;
+                let mut c = scan_c;
                 let mut found_nl = false;
                 while c < scanner.tok_len {
                     let t = self.tokens[c];
@@ -523,6 +533,7 @@ impl CsvBatchBuffers {
                                 // Blank line: skip matching AbstractTextLexer.onLineEnd.
                                 scanner.row_start = line_end + 1;
                                 scanner.tok_cur = c + 1;
+                                scan_c = scanner.tok_cur;
                                 found_nl = true;
                                 break;
                             }
@@ -538,7 +549,10 @@ impl CsvBatchBuffers {
                         } else {
                             if let Some(bad_off) = scanner.first_malformed_quote {
                                 if bad_off <= line_end {
-                                    return Err(malformed_quote_error(window_base + bad_off));
+                                    return Err(quote_mode_error(
+                                        config.has_quotes,
+                                        window_base + bad_off,
+                                    ));
                                 }
                             }
                             if col_count != num_file_cols {
@@ -552,24 +566,40 @@ impl CsvBatchBuffers {
                         self.row_tok_starts.push(row_tok_start as u32)?;
                         scanner.row_start = line_end + 1;
                         scanner.tok_cur = c + 1;
+                        scan_c = scanner.tok_cur;
                         found_nl = true;
                         break;
                     }
                     c += 1;
                 }
                 if !found_nl {
+                    scan_c = c;
+                    let seen = scanner.tok_len - row_tok_start;
                     if !IS_COPY {
                         if let Some(bad_off) = scanner.first_malformed_quote {
                             if bad_off >= scanner.row_start && self.row_starts.is_empty() {
-                                return Err(malformed_quote_error(window_base + bad_off));
+                                return Err(quote_mode_error(
+                                    config.has_quotes,
+                                    window_base + bad_off,
+                                ));
                             }
                         }
-                        let seen = scanner.tok_len - row_tok_start;
                         if seen >= num_file_cols {
                             return Err(CsvError::syntax(format!(
                                 "CSV row has more than {num_file_cols} columns [byteOffset={}]",
                                 window_base + scanner.row_start
                             )));
+                        }
+                    } else {
+                        if seen >= num_file_cols && has_omitted_cols {
+                            return Err(CsvError::fallback(
+                                "extra trailing CSV fields with omitted target columns",
+                            ));
+                        }
+                        if seen >= num_file_cols.max(super::sniffer::MAX_SNIFF_COLUMNS) {
+                            return Err(CsvError::fallback(
+                                "CSV row exceeds maximum inline column count",
+                            ));
                         }
                     }
                     break;
@@ -586,10 +616,13 @@ impl CsvBatchBuffers {
                 if !self.row_starts.is_empty() {
                     return Ok(TileFrameOutcome::Ready { has_irregular_cols });
                 }
+                let shifted = scanner.tok_cur;
                 let want_tokens = rows_remaining
                     .saturating_mul(num_file_cols)
-                    .saturating_add(64);
+                    .saturating_add(64)
+                    .max(scanner.tok_len - scanner.tok_cur);
                 scanner.refill_tokens(&mut self.tokens, window, config, want_tokens, tier)?;
+                scan_c = scan_c.saturating_sub(shifted);
                 continue;
             }
 
@@ -601,13 +634,13 @@ impl CsvBatchBuffers {
             if !IS_COPY {
                 if let Some(bad_off) = scanner.first_malformed_quote {
                     if bad_off >= scanner.row_start {
-                        return Err(malformed_quote_error(window_base + bad_off));
+                        return Err(quote_mode_error(config.has_quotes, window_base + bad_off));
                     }
                 }
             }
 
             if window_is_eof {
-                if scanner.in_quote {
+                if config.has_quotes && scanner.in_quote {
                     return Ok(TileFrameOutcome::EofUnterminatedQuote);
                 }
                 if scanner.row_start < window_len {
@@ -697,13 +730,45 @@ impl CsvBatchBuffers {
         max_rows: usize,
         tier: Tier,
     ) -> CsvResult<usize> {
-        self.parse_batch_with_window_limit(
+        self.parse_batch_with_quote_check(
             input,
             cursor,
             end,
             is_eof,
             delimiter,
             has_quotes,
+            false,
+            num_file_cols,
+            max_rows,
+            tier,
+        )
+    }
+
+    /// Like [`Self::parse_batch`], with explicit control over whether unquoted mode
+    /// (`!has_quotes`) flags unexpected RFC-4180 quoted fields (pass
+    /// [`SniffedSchema::detect_unexpected_quotes`](super::sniffer::SniffedSchema::detect_unexpected_quotes)).
+    #[allow(clippy::too_many_arguments)]
+    pub fn parse_batch_with_quote_check(
+        &mut self,
+        input: &[u8],
+        cursor: &mut usize,
+        end: usize,
+        is_eof: bool,
+        delimiter: u8,
+        has_quotes: bool,
+        detect_unexpected_quotes: bool,
+        num_file_cols: usize,
+        max_rows: usize,
+        tier: Tier,
+    ) -> CsvResult<usize> {
+        self.parse_batch_with_window_limit_and_quote_check(
+            input,
+            cursor,
+            end,
+            is_eof,
+            delimiter,
+            has_quotes,
+            detect_unexpected_quotes,
             num_file_cols,
             max_rows,
             tier,
@@ -711,6 +776,7 @@ impl CsvBatchBuffers {
         )
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn parse_batch_with_window_limit(
         &mut self,
@@ -720,6 +786,36 @@ impl CsvBatchBuffers {
         is_eof: bool,
         delimiter: u8,
         has_quotes: bool,
+        num_file_cols: usize,
+        max_rows: usize,
+        tier: Tier,
+        max_window_bytes: usize,
+    ) -> CsvResult<usize> {
+        self.parse_batch_with_window_limit_and_quote_check(
+            input,
+            cursor,
+            end,
+            is_eof,
+            delimiter,
+            has_quotes,
+            false,
+            num_file_cols,
+            max_rows,
+            tier,
+            max_window_bytes,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn parse_batch_with_window_limit_and_quote_check(
+        &mut self,
+        input: &[u8],
+        cursor: &mut usize,
+        end: usize,
+        is_eof: bool,
+        delimiter: u8,
+        has_quotes: bool,
+        detect_unexpected_quotes: bool,
         num_file_cols: usize,
         max_rows: usize,
         tier: Tier,
@@ -737,11 +833,16 @@ impl CsvBatchBuffers {
         }
         self.validate_and_prepare(num_file_cols, max_rows)?;
 
-        let config = ScanConfig { delimiter, has_quotes };
         let window_base = *cursor;
         let window_end =
             end.min(window_base.saturating_add(max_window_bytes.min(MAX_WINDOW_BYTES)));
         let window_is_eof = is_eof && window_end == end;
+        let config = ScanConfig {
+            delimiter,
+            has_quotes,
+            detect_unexpected_quotes: !has_quotes && detect_unexpected_quotes,
+            is_window_eof: window_is_eof,
+        };
         let window = &input[window_base..window_end];
         let window_len = window.len();
 
@@ -846,13 +947,17 @@ impl CsvBatchBuffers {
         }
         self.validate_and_prepare(num_file_cols, max_rows)?;
 
-        let config = ScanConfig { delimiter, has_quotes };
-        let mut outcome = CopyBatchOutcome::default();
-        let max_seen_rows = max_rows.saturating_mul(16).max(4096);
-
         let window_base = *cursor;
         let window_end = end.min(window_base.saturating_add(MAX_WINDOW_BYTES));
         let window_is_eof = is_eof && window_end == end;
+        let config = ScanConfig {
+            delimiter,
+            has_quotes,
+            detect_unexpected_quotes: false,
+            is_window_eof: window_is_eof,
+        };
+        let mut outcome = CopyBatchOutcome::default();
+        let max_seen_rows = max_rows.saturating_mul(16).max(4096);
         let window = &input[window_base..window_end];
         let window_len = window.len();
         let num_proj = self.specs.len();
@@ -2054,10 +2159,16 @@ fn write_string_cell(
 
 #[cold]
 #[inline(never)]
-fn malformed_quote_error(byte_offset: usize) -> CsvError {
-    CsvError::syntax(format!(
-        "malformed quoted field: unexpected double quote [byteOffset={byte_offset}]"
-    ))
+fn quote_mode_error(has_quotes: bool, byte_offset: usize) -> CsvError {
+    if has_quotes {
+        CsvError::syntax(format!(
+            "malformed quoted field: unexpected double quote [byteOffset={byte_offset}]"
+        ))
+    } else {
+        CsvError::syntax(format!(
+            "unexpected quoted field in unquoted CSV input [byteOffset={byte_offset}]"
+        ))
+    }
 }
 
 /// Computes `(start, end)` byte offsets for column `file_col` of a framed row,

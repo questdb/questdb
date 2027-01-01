@@ -29,6 +29,7 @@ import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.ParquetMetaFileReader;
 import io.questdb.cairo.idx.IndexReader;
+import io.questdb.cairo.read.IoParquetFile;
 import io.questdb.cairo.sql.ColumnMapping;
 import io.questdb.cairo.sql.PageFrame;
 import io.questdb.cairo.sql.PageFrameCursor;
@@ -63,6 +64,7 @@ import io.questdb.std.Misc;
 import io.questdb.std.Mutable;
 import io.questdb.std.ObjList;
 import io.questdb.std.str.LPSZ;
+import io.questdb.std.str.Path;
 import org.jetbrains.annotations.Nullable;
 
 import static io.questdb.griffin.engine.functions.table.ReadParquetRecordCursor.canProjectMetadata;
@@ -71,13 +73,17 @@ import static io.questdb.griffin.engine.functions.table.ReadParquetRecordCursor.
  * Page frame cursor for parallel read_parquet() SQL function.
  */
 public class ReadParquetPageFrameCursor implements PageFrameCursor {
+    private static final long DEFAULT_GAP_BYTES = 64L << 10;
     private static final Log LOG = LogFactory.getLog(ReadParquetPageFrameCursor.class);
+    private static final Runnable NOOP_LISTENER = () -> {
+    };
     private final ColumnMapping columnMapping = new ColumnMapping();
     private final ParquetFileDecoder decoder;
     private final FilesFacade ff;
     private final DirectLongList filterList;
     private final MemoryCARWImpl filterValues;
     private final ReadParquetPageFrame frame = new ReadParquetPageFrame();
+    private final Path ioPath = new Path();
     private final boolean isBinaryAsString;
     private final RecordMetadata metadata;
     private final DirectLongList pendingSlices = new DirectLongList(16, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER, true);
@@ -98,6 +104,8 @@ public class ReadParquetPageFrameCursor implements PageFrameCursor {
     private int dynamicStaticConditionCount;
     private int dynamicStaticEntryCount;
     private long filterBufEnd;
+    private long gapBytes = DEFAULT_GAP_BYTES;
+    private @Nullable IoParquetFile ioFile;
     private boolean isBatchEngine;
     private boolean isDynamicFilterListPrepared;
     private boolean isFilterListPrepared;
@@ -195,11 +203,38 @@ public class ReadParquetPageFrameCursor implements PageFrameCursor {
             circuitBreaker.clear();
         }
         circuitBreaker = Misc.free(circuitBreaker);
-        closeMappedPages();
+        Throwable failure = closeIoFile(null);
+        failure = Misc.freeBestEffort(failure, ioPath);
+        try {
+            closeMappedPages();
+        } catch (Throwable th) {
+            failure = Misc.foldCleanupFailure(failure, th);
+        }
+        CairoException.rethrowCleanupFailure(failure);
     }
 
     public @Nullable BufferOwner getMappedPages() {
         return mappedPages;
+    }
+
+    private @Nullable Throwable closeIoFile(@Nullable Throwable failure) {
+        if (ioFile != null) {
+            final IoParquetFile file = ioFile;
+            ioFile = null;
+            if (file.isOpen()) {
+                try {
+                    file.release();
+                } catch (Throwable th) {
+                    failure = Misc.foldCleanupFailure(failure, th);
+                }
+            }
+            try {
+                file.closePath();
+            } catch (Throwable th) {
+                failure = Misc.foldCleanupFailure(failure, th);
+            }
+        }
+        return failure;
     }
 
     private void closeMappedPages() {
@@ -556,7 +591,7 @@ public class ReadParquetPageFrameCursor implements PageFrameCursor {
             return false;
         }
         int pruneCount = -1;
-        if (hasRfPageFilters()) {
+        if (mappedPages != null && hasRfPageFilters()) {
             final DirectLongList staticList = isFilterListPrepared ? filterList : null;
             final long staticEnd = isFilterListPrepared ? filterBufEnd : 0;
             pruneCount = decoder.pruneRowGroupPagesWithRf(
@@ -571,7 +606,7 @@ public class ReadParquetPageFrameCursor implements PageFrameCursor {
             if (pruneCount == 0) {
                 return false;
             }
-        } else {
+        } else if (mappedPages != null) {
             final DirectLongList activeFilters = isDynamicFilterListPrepared
                     ? combinedFilterList
                     : (isFilterListPrepared ? filterList : null);
@@ -584,7 +619,7 @@ public class ReadParquetPageFrameCursor implements PageFrameCursor {
             }
         }
         final int minSlice = parquetPageIndexMinSliceRows;
-        final boolean canSlice = activeWorkers > 1 && rowGroupCount < activeWorkers * 2;
+        final boolean canSlice = mappedPages != null && activeWorkers > 1 && rowGroupCount < activeWorkers * 2;
         if (pruneCount < 0) {
             appendBatchInterval(rowGroupIndex, 0, rgSize, canSlice, minSlice);
         } else {
@@ -650,6 +685,7 @@ public class ReadParquetPageFrameCursor implements PageFrameCursor {
     ) throws SqlException {
         // Reopen the file, it could have changed
         Misc.free(decoder);
+        CairoException.rethrowCleanupFailure(closeIoFile(null));
         closeMappedPages();
         final CairoEngine engine = executionContext.getCairoEngine();
         final SqlExecutionCircuitBreaker sourceBreaker = executionContext.getCircuitBreaker();
@@ -663,17 +699,28 @@ public class ReadParquetPageFrameCursor implements PageFrameCursor {
         final ParquetFooterCache footerCache = engine != null ? engine.getParquetFooterCache() : null;
         try {
             mappedPages = ParquetFooterCache.openSmallSnapshot(footerCache, ff, path, LOG);
-            if (mappedPages == null) {
-                if (isRecompileOnOversizedAllowed) {
-                    // File exceeds the bounded snapshot cap; recompile onto the streaming cursor.
-                    throw TableReferenceOutOfDateException.of(path);
+            if (mappedPages != null) {
+                decoder.of(mappedPages.getDecoder());
+            } else {
+                if (!isRecompileOnOversizedAllowed) {
+                    throw CairoException.nonCritical()
+                            .put("parquet file exceeds page-frame snapshot size limit [path=").put(path)
+                            .put(", maxBytes=").put(ParquetFooterCache.getMaxSnapshotFileBytes())
+                            .put(']');
                 }
-                throw CairoException.nonCritical()
-                        .put("parquet file exceeds page-frame snapshot size limit [path=").put(path)
-                        .put(", maxBytes=").put(ParquetFooterCache.getMaxSnapshotFileBytes())
-                        .put(']');
+                // File exceeds the bounded snapshot cap: stream row groups via pread extents
+                // so parallel page-frame execution stays bounded without mapping external files.
+                ioPath.of(path);
+                final IoParquetFile file = new IoParquetFile(ff, NOOP_LISTENER);
+                ioFile = file;
+                if (!file.open(ioPath, false, null, footerCache)) {
+                    throw CairoException.critical(0)
+                            .put("could not open parquet file for explicit IO [path=").put(path).put(']');
+                }
+                file.checkOpen();
+                gapBytes = engine != null ? engine.getConfiguration().getBatchReadLateGapBytes() : DEFAULT_GAP_BYTES;
+                decoder.ofIoFile(file, gapBytes);
             }
-            decoder.of(mappedPages.getDecoder());
             columnMapping.clear();
             if (!canProjectMetadata(metadata, decoder, null, columnMapping, isBinaryAsString)) {
                 // We need to recompile the factory as the Parquet metadata has changed.
@@ -681,6 +728,7 @@ public class ReadParquetPageFrameCursor implements PageFrameCursor {
             }
         } catch (Throwable th) {
             Misc.freeBestEffort(th, decoder);
+            closeIoFile(th);
             if (mappedPages != null) {
                 assert unreleasedPages == null;
                 final CachedParquetFile pages = mappedPages;

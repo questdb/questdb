@@ -609,6 +609,7 @@ pub(super) struct InPlaceScratch {
     recycle_dup_states: Option<RowArray>,
     recycle_dup_arg_rows: AcVec<u32>,
     recycle_dup_by_arg: AcVec<(u32, u32)>,
+    recycle_arg_counts: AcVec<u32>,
     /// `(total_rows, live_groups)` from the previous in-place partition merged by this worker,
     /// used to size subsequent partitions' hash tables without resizes.
     pub(super) last_ratio: Option<(usize, usize)>,
@@ -653,6 +654,7 @@ impl Renew for InPlaceScratch {
         }
         self.recycle_dup_arg_rows.renew(excess);
         self.recycle_dup_by_arg.renew(excess);
+        self.recycle_arg_counts.renew(excess);
         self.last_ratio = None;
     }
 }
@@ -698,6 +700,7 @@ impl InPlaceScratch {
             recycle_dup_states: None,
             recycle_dup_arg_rows: AcVec::new_in(allocator.clone()),
             recycle_dup_by_arg: AcVec::new_in(allocator.clone()),
+            recycle_arg_counts: AcVec::new_in(allocator.clone()),
             last_ratio: None,
         })
     }
@@ -731,6 +734,7 @@ impl InPlaceScratch {
         self.recycle_dup_states = Some(groups.dup_states);
         recycle_vec(&mut self.recycle_dup_arg_rows, groups.dup_arg_rows);
         recycle_vec(&mut self.recycle_dup_by_arg, groups.dup_by_arg);
+        recycle_vec(&mut self.recycle_arg_counts, groups.arg_counts);
     }
 
     /// Estimates distinct groups in a partition of `total_rows` rows from `self.last_ratio`.
@@ -765,16 +769,24 @@ impl InPlaceScratch {
     /// Returns whether a non-streaming `arg_buffers` partition should use lazy-state
     /// [`InPlaceArgGroups`] rather than contiguous [`StoredGroups`].
     ///
-    /// Sole `COUNT(*)` and 0-aggregate partitions always win with in-place lazy arg merge (zero
-    /// singleton materialization and minimal duplicate state). For non-trivial aggregates, partition
-    /// 0 probes the live ratio and subsequent partitions stay in-place while singletons dominate
-    /// (`live >= 75%` of rows), falling back to SIMD `StoredGroups` merge over the G-3 compact arg
-    /// rows when high duplication would otherwise retain dead rows plus duplicate states and pay
-    /// singleton materialization on read.
+    /// Sole `COUNT(*)` accumulates branchlessly into a flat `u32` count array and 0-aggregate
+    /// partitions allocate no states at all; both stay in-place on streaming partitions and on
+    /// retained partitions whenever at least `25%` of rows survive (avoiding an extra
+    /// `compact_to_stored` copy on extreme duplication). For non-trivial aggregates, partition 0
+    /// probes the live ratio and subsequent partitions stay in-place while singletons dominate
+    /// (`live >= 75%` of rows).
     #[inline(always)]
     pub(super) fn prefers_inplace_arg(&self, spec: &GroupSpec, is_streaming: bool) -> bool {
-        if is_streaming || spec.is_sole_count_star || spec.aggregations.is_empty() {
+        if is_streaming {
             return true;
+        }
+        if spec.is_sole_count_star || spec.aggregations.is_empty() {
+            return match self.last_ratio {
+                Some((prev_rows, prev_live)) if prev_rows > 0 => {
+                    prev_live.saturating_mul(4) >= prev_rows
+                }
+                _ => true,
+            };
         }
         match self.last_ratio {
             Some((prev_rows, prev_live)) if prev_rows > 0 => {
@@ -2314,21 +2326,28 @@ pub(super) enum ArgGroupLocation {
     DupArg { arg_addr: u64, state_addr: u64 },
     /// Lives in `arg` buffers as a singleton (zero state allocated during merge).
     SingletonArg { arg_addr: u64 },
+    /// Lives in `arg` buffers for sole `COUNT(*)` with its flat per-row `u32` occurrence count.
+    CountedArg { arg_addr: u64, count: u32 },
 }
 
 /// G-1B + G-3: In-place merged compact argument-row partition (plus optional early state rows)
 /// with **lazy aggregate state creation**: singleton keys never allocate aggregate states during
-/// merge; only keys appearing `>= 2` times materialize states in `dup_states`.
+/// merge; only keys appearing `>= 2` times materialize states in `dup_states` (or, for sole
+/// `COUNT(*)`, accumulate branchlessly into a flat `arg_counts` array).
 pub(super) struct InPlaceArgGroups {
     state: LiveRuns,
     arg: LiveRuns,
-    /// Materialized aggregate states ONLY for arg-buffer keys that had `>= 2` occurrences.
+    /// Materialized aggregate states ONLY for arg-buffer keys that had `>= 2` occurrences
+    /// (unused when `arg_counts` is active for sole `COUNT(*)`).
     dup_states: RowArray,
     /// `dup_arg_rows[dup_idx]` = flat `arg_row_id` of the first occurrence in `arg.runs`.
     dup_arg_rows: AcVec<u32>,
     /// Sorted ascending by `arg_row_id`: `(arg_row_id, dup_idx)` for O(1) sequential merge and
     /// O(log D) random lookup.
     dup_by_arg: AcVec<(u32, u32)>,
+    /// Flat per-arg-row counts for sole `COUNT(*)` (`0` for duplicate rows, `>= 1` for live
+    /// first-occurrence rows); empty for all other specs.
+    arg_counts: AcVec<u32>,
     key_size: usize,
     is_hashless_pair: bool,
 }
@@ -2369,6 +2388,21 @@ impl InPlaceArgGroups {
         self.is_hashless_pair
     }
 
+    #[inline(always)]
+    pub(super) fn has_arg_counts(&self) -> bool {
+        !self.arg_counts.is_empty()
+    }
+
+    #[inline(always)]
+    pub(super) fn arg_counts(&self) -> &[u32] {
+        &self.arg_counts
+    }
+
+    #[inline(always)]
+    pub(super) fn arg_count(&self, arg_row_id: usize) -> u32 {
+        self.arg_counts[arg_row_id]
+    }
+
     /// Returns `(arg_key_addr, state_addr)` for duplicate group `dup_idx` (`0..self.dup_count()`).
     #[inline(always)]
     pub(super) fn dup_key_and_state(&self, dup_idx: usize) -> (u64, u64) {
@@ -2405,6 +2439,9 @@ impl InPlaceArgGroups {
         let arg_rank = group_idx - self.state.live_count;
         let flat = self.arg.locate_flat(arg_rank)?;
         let arg_addr = self.arg.flat_addr(flat);
+        if !self.arg_counts.is_empty() {
+            return Some(ArgGroupLocation::CountedArg { arg_addr, count: self.arg_counts[flat] });
+        }
         if let Ok(pos) = self
             .dup_by_arg
             .binary_search_by_key(&(flat as u32), |&(id, _)| id)
@@ -2481,6 +2518,135 @@ impl InPlaceArgGroups {
         if reads_states {
             states.clear();
             states.reserve(count)?;
+        }
+        if !self.arg_counts.is_empty() {
+            let (mut word_idx, mut bit_offset, mut run_idx) = match *cursor {
+                Some(c) if c.section == 1 && c.next_rank == arg_from => {
+                    (c.word_idx, c.bit_offset, c.run_idx)
+                }
+                _ => {
+                    let first_flat =
+                        select_live_row(&self.arg.live_bits, &self.arg.word_prefix, arg_from)
+                            .ok_or_else(|| {
+                                KernelError::invalid("in-place arg group rank out of bounds")
+                            })?;
+                    let r_idx = self
+                        .arg
+                        .run_starts
+                        .partition_point(|&start| (start as usize) <= first_flat)
+                        .saturating_sub(1);
+                    (first_flat / 64, first_flat % 64, r_idx)
+                }
+            };
+            let mut run_start = self.arg.run_starts[run_idx] as usize;
+            let mut run_end = run_start + self.arg.runs[run_idx].rows;
+            let stride = self.arg.row_size as u64;
+            let mut run_base =
+                (self.arg.runs[run_idx].start as u64).wrapping_sub(run_start as u64 * stride);
+            let mut collected = 0usize;
+            let counts_ptr = self.arg_counts.as_ptr();
+            let k_dst = keys.as_mut_ptr();
+            let s_dst = states.as_mut_ptr();
+            while collected < count && word_idx < self.arg.live_bits.len() {
+                let mut word = self.arg.live_bits[word_idx];
+                if bit_offset > 0 {
+                    word &= !((1u64 << bit_offset) - 1);
+                }
+                let base_row = word_idx * 64;
+                if word == u64::MAX && collected + 64 <= count {
+                    while base_row >= run_end {
+                        run_idx += 1;
+                        run_start = self.arg.run_starts[run_idx] as usize;
+                        run_end = run_start + self.arg.runs[run_idx].rows;
+                        run_base = (self.arg.runs[run_idx].start as u64)
+                            .wrapping_sub(run_start as u64 * stride);
+                    }
+                    if base_row + 64 <= run_end {
+                        // SAFETY: `keys` and `states` reserved `count >= collected + 64` and
+                        // `base_row + 64 <= self.arg_counts.len()`.
+                        unsafe {
+                            if reads_keys {
+                                let mut a = run_base.wrapping_add(base_row as u64 * stride);
+                                for k in 0..64 {
+                                    *k_dst.add(collected + k) = a;
+                                    a += stride;
+                                }
+                            }
+                            if reads_states {
+                                for k in 0..64 {
+                                    *s_dst.add(collected + k) =
+                                        *counts_ptr.add(base_row + k) as u64;
+                                }
+                            }
+                        }
+                        collected += 64;
+                        word_idx += 1;
+                        bit_offset = 0;
+                        continue;
+                    }
+                }
+                let mut is_stopped_mid_word = false;
+                while word != 0 {
+                    let bit = word.trailing_zeros() as usize;
+                    word &= word - 1;
+                    let flat = base_row + bit;
+                    if flat >= run_end {
+                        loop {
+                            run_idx += 1;
+                            run_start = self.arg.run_starts[run_idx] as usize;
+                            run_end = run_start + self.arg.runs[run_idx].rows;
+                            if flat < run_end {
+                                break;
+                            }
+                        }
+                        run_base = (self.arg.runs[run_idx].start as u64)
+                            .wrapping_sub(run_start as u64 * stride);
+                    }
+                    // SAFETY: reserved `count > collected` and `flat < self.arg_counts.len()`.
+                    unsafe {
+                        if reads_keys {
+                            *k_dst.add(collected) = run_base.wrapping_add(flat as u64 * stride);
+                        }
+                        if reads_states {
+                            *s_dst.add(collected) = *counts_ptr.add(flat) as u64;
+                        }
+                    }
+                    collected += 1;
+                    if collected == count {
+                        if bit + 1 < 64 {
+                            bit_offset = bit + 1;
+                        } else {
+                            word_idx += 1;
+                            bit_offset = 0;
+                        }
+                        is_stopped_mid_word = true;
+                        break;
+                    }
+                }
+                if is_stopped_mid_word {
+                    break;
+                }
+                word_idx += 1;
+                bit_offset = 0;
+            }
+            // SAFETY: initialized `collected` entries in `keys` and `states`.
+            unsafe {
+                if reads_keys {
+                    keys.set_len(collected);
+                }
+                if reads_states {
+                    states.set_len(collected);
+                }
+            }
+            *cursor = Some(LiveReadCursor {
+                next_rank: arg_from + collected,
+                word_idx,
+                bit_offset,
+                run_idx,
+                dup_pos: 0,
+                section: 1,
+            });
+            return Ok((collected, 0));
         }
         let dup_len = self.dup_by_arg.len();
         let dup_ptr = self.dup_by_arg.as_ptr();
@@ -2732,7 +2898,22 @@ impl InPlaceArgGroups {
         out: &mut AcVec<u32>,
     ) -> KernelResult<()> {
         out.clear();
-        if need == 0 || self.arg.live_count <= self.dup_by_arg.len() {
+        if need == 0 {
+            return Ok(());
+        }
+        if !self.arg_counts.is_empty() {
+            out.reserve(need)?;
+            for (arg_id, &cnt) in self.arg_counts.iter().enumerate() {
+                if cnt == 1 {
+                    out.push(arg_id as u32)?;
+                    if out.len() >= need {
+                        return Ok(());
+                    }
+                }
+            }
+            return Ok(());
+        }
+        if self.arg.live_count <= self.dup_by_arg.len() {
             return Ok(());
         }
         out.reserve(need)?;
@@ -2777,6 +2958,7 @@ impl InPlaceArgGroups {
             )
             .saturating_add(self.dup_arg_rows.capacity() * size_of::<u32>())
             .saturating_add(self.dup_by_arg.capacity() * size_of::<(u32, u32)>())
+            .saturating_add(self.arg_counts.capacity() * size_of::<u32>())
     }
 
     pub(super) fn free(&mut self) {
@@ -2786,6 +2968,7 @@ impl InPlaceArgGroups {
         self.dup_states.renew(&mut all);
         self.dup_arg_rows.renew(&mut all);
         self.dup_by_arg.renew(&mut all);
+        self.arg_counts.renew(&mut all);
     }
 
     /// Compacts all live groups into a contiguous [`StoredGroups`] (used for mostly-dead retained
@@ -2883,49 +3066,61 @@ impl InPlaceArgGroups {
                             copy_row(src, dst_key, self.key_size);
                         }
                     }
-                    while dup_pos < self.dup_by_arg.len()
-                        && (self.dup_by_arg[dup_pos].0 as usize) < flat
-                    {
-                        dup_pos += 1;
-                    }
-                    if dup_pos < self.dup_by_arg.len()
-                        && (self.dup_by_arg[dup_pos].0 as usize) == flat
-                    {
-                        let dup_idx = self.dup_by_arg[dup_pos].1 as usize;
-                        dup_pos += 1;
-                        // SAFETY: `dup_states[dup_idx]` and `states[out_idx]` are valid state rows.
+                    if !self.arg_counts.is_empty() {
+                        // SAFETY: sole `COUNT(*)` stores `i64`.
                         unsafe {
-                            copy_row(
-                                self.dup_states.row(dup_idx),
-                                states.row(out_idx),
-                                spec.state_size,
-                            );
+                            (states.row(out_idx) as *mut i64)
+                                .write_unaligned(self.arg_counts[flat] as i64);
                         }
-                    } else if spec.state_size > 0 {
-                        let dst_state = states.row(out_idx);
-                        if spec.is_sole_count_star {
-                            // SAFETY: sole `COUNT(*)` stores `i64`.
-                            unsafe { (dst_state as *mut i64).write_unaligned(1) };
-                        } else {
-                            // SAFETY: `spec.empty` holds `spec.state_size` bytes.
+                    } else {
+                        while dup_pos < self.dup_by_arg.len()
+                            && (self.dup_by_arg[dup_pos].0 as usize) < flat
+                        {
+                            dup_pos += 1;
+                        }
+                        if dup_pos < self.dup_by_arg.len()
+                            && (self.dup_by_arg[dup_pos].0 as usize) == flat
+                        {
+                            let dup_idx = self.dup_by_arg[dup_pos].1 as usize;
+                            dup_pos += 1;
+                            // SAFETY: `dup_states[dup_idx]` and `states[out_idx]` are valid state rows.
                             unsafe {
-                                copy_row(spec.empty.as_ptr() as u64, dst_state, spec.state_size);
+                                copy_row(
+                                    self.dup_states.row(dup_idx),
+                                    states.row(out_idx),
+                                    spec.state_size,
+                                );
                             }
-                            sing_args.push(src)?;
-                            sing_targets.push(dst_state)?;
-                            if sing_args.len() >= BATCH_ROWS {
-                                // SAFETY: `sing_args` and `sing_targets` hold valid rows.
+                        } else if spec.state_size > 0 {
+                            let dst_state = states.row(out_idx);
+                            if spec.is_sole_count_star {
+                                // SAFETY: sole `COUNT(*)` stores `i64`.
+                                unsafe { (dst_state as *mut i64).write_unaligned(1) };
+                            } else {
+                                // SAFETY: `spec.empty` holds `spec.state_size` bytes.
                                 unsafe {
-                                    work.update_arg_rows(
-                                        spec,
-                                        arg_row,
-                                        tier,
-                                        &sing_args,
-                                        &sing_targets,
-                                    )?;
+                                    copy_row(
+                                        spec.empty.as_ptr() as u64,
+                                        dst_state,
+                                        spec.state_size,
+                                    );
                                 }
-                                sing_args.clear();
-                                sing_targets.clear();
+                                sing_args.push(src)?;
+                                sing_targets.push(dst_state)?;
+                                if sing_args.len() >= BATCH_ROWS {
+                                    // SAFETY: `sing_args` and `sing_targets` hold valid rows.
+                                    unsafe {
+                                        work.update_arg_rows(
+                                            spec,
+                                            arg_row,
+                                            tier,
+                                            &sing_args,
+                                            &sing_targets,
+                                        )?;
+                                    }
+                                    sing_args.clear();
+                                    sing_targets.clear();
+                                }
                             }
                         }
                     }
@@ -3029,6 +3224,12 @@ pub(super) unsafe fn merge_arg_buffers_inplace(
     );
     dup_arg_rows.clear();
 
+    let mut arg_counts = std::mem::replace(
+        &mut scratch.recycle_arg_counts,
+        AcVec::new_in(allocator.clone()),
+    );
+    arg_counts.clear();
+
     if total_rows == 0 {
         return Ok(InPlaceArgGroups {
             state: LiveRuns::empty(
@@ -3048,6 +3249,7 @@ pub(super) unsafe fn merge_arg_buffers_inplace(
             dup_states,
             dup_arg_rows,
             dup_by_arg: AcVec::new_in(allocator.clone()),
+            arg_counts,
             key_size,
             is_hashless_pair,
         });
@@ -3066,7 +3268,9 @@ pub(super) unsafe fn merge_arg_buffers_inplace(
     arg_live_bits.clear();
     arg_live_bits.resize(arg_total.div_ceil(64), 0u64)?;
 
-    if !spec.aggregations.is_empty() {
+    if is_sole_count_star {
+        arg_counts.resize(arg_total, 0u32)?;
+    } else if !spec.aggregations.is_empty() {
         scratch.arg_to_dup.clear();
         scratch.arg_to_dup.resize(arg_total, u32::MAX)?;
         if estimated_groups < total_rows {
@@ -3211,31 +3415,82 @@ pub(super) unsafe fn merge_arg_buffers_inplace(
                 }
             }
         }
-        for (i, &hit) in found[..len].iter().enumerate() {
-            let arg_idx = arg_first + i;
-            if hit == u32::MAX {
-                // Brand new singleton key: keep alive in `arg_live_bits`, allocate ZERO state!
-                // SAFETY: `arg_idx < arg_total`.
-                unsafe { *arg_live_ptr.add(arg_idx >> 6) |= 1u64 << (arg_idx & 63) };
-                arg_live_count += 1;
-                total_live += 1;
-                continue;
-            }
-            if spec.aggregations.is_empty() {
-                continue;
-            }
-            let addr = unsafe { *all_addrs.add(base_id + i) };
-            let first = hit as usize;
-            if first < state_total {
-                // Hit an existing early state row in `state_buffers`.
-                let target_state = unsafe { *all_addrs.add(first) } + key_size as u64;
-                if is_sole_count_star {
-                    // SAFETY: sole `COUNT(*)` stores `i64` at `key_size`.
+        if is_sole_count_star && state_total == 0 {
+            let counts_ptr = arg_counts.as_mut_ptr();
+            // `arg_first` is a multiple of `CHUNK` (multiple of 64), so each 64-row sub-chunk
+            // maps to a single `arg_live_bits` word with zero unpredictable branches per row.
+            debug_assert_eq!(arg_first & 63, 0);
+            let mut sub = 0usize;
+            while sub < len {
+                let sub_len = (len - sub).min(64);
+                let base_arg = arg_first + sub;
+                let mut word = 0u64;
+                for k in 0..sub_len {
+                    // SAFETY: `sub + k < len <= found.len()`.
+                    let hit = unsafe { *found.get_unchecked(sub + k) };
+                    let arg_idx = base_arg + k;
+                    let is_new = hit == u32::MAX;
+                    let target = std::hint::select_unpredictable(is_new, arg_idx, hit as usize);
+                    // SAFETY: `arg_idx < arg_total` and when `!is_new`, `hit < arg_idx < arg_total`.
                     unsafe {
-                        let dst = target_state as *mut i64;
-                        dst.write_unaligned(dst.read_unaligned() + 1);
+                        let c = counts_ptr.add(target);
+                        *c += 1;
                     }
+                    word |= (is_new as u64) << k;
+                }
+                // SAFETY: `(base_arg >> 6) < arg_live_bits.len()`.
+                unsafe { *arg_live_ptr.add(base_arg >> 6) = word };
+                let new_cnt = word.count_ones() as usize;
+                arg_live_count += new_cnt;
+                total_live += new_cnt;
+                sub += sub_len;
+            }
+        } else if is_sole_count_star {
+            let counts_ptr = arg_counts.as_mut_ptr();
+            for (i, &hit) in found[..len].iter().enumerate() {
+                let arg_idx = arg_first + i;
+                if hit == u32::MAX {
+                    // SAFETY: `arg_idx < arg_total`.
+                    unsafe {
+                        *arg_live_ptr.add(arg_idx >> 6) |= 1u64 << (arg_idx & 63);
+                        *counts_ptr.add(arg_idx) = 1;
+                    }
+                    arg_live_count += 1;
+                    total_live += 1;
                 } else {
+                    let first = hit as usize;
+                    if first < state_total {
+                        let target_state = unsafe { *all_addrs.add(first) } + key_size as u64;
+                        // SAFETY: sole `COUNT(*)` stores `i64` at `key_size`.
+                        unsafe {
+                            let dst = target_state as *mut i64;
+                            dst.write_unaligned(dst.read_unaligned() + 1);
+                        }
+                    } else {
+                        // SAFETY: `first - state_total < arg_idx < arg_total`.
+                        unsafe { *counts_ptr.add(first - state_total) += 1 };
+                    }
+                }
+            }
+        } else {
+            for (i, &hit) in found[..len].iter().enumerate() {
+                let arg_idx = arg_first + i;
+                if hit == u32::MAX {
+                    // Brand new singleton key: keep alive in `arg_live_bits`, allocate ZERO state!
+                    // SAFETY: `arg_idx < arg_total`.
+                    unsafe { *arg_live_ptr.add(arg_idx >> 6) |= 1u64 << (arg_idx & 63) };
+                    arg_live_count += 1;
+                    total_live += 1;
+                    continue;
+                }
+                if spec.aggregations.is_empty() {
+                    continue;
+                }
+                let addr = unsafe { *all_addrs.add(base_id + i) };
+                let first = hit as usize;
+                if first < state_total {
+                    // Hit an existing early state row in `state_buffers`.
+                    let target_state = unsafe { *all_addrs.add(first) } + key_size as u64;
                     scratch.state_arg_ptrs.push(addr)?;
                     scratch.state_arg_targets.push(target_state)?;
                     if scratch.state_arg_ptrs.len() >= chunk_rows {
@@ -3256,29 +3511,10 @@ pub(super) unsafe fn merge_arg_buffers_inplace(
                         scratch.state_arg_ptrs.clear();
                         scratch.state_arg_targets.clear();
                     }
-                }
-            } else {
-                // Hit an earlier arg row: lazily allocate a `dup_states` slot on 1st duplicate.
-                let first_arg = first - state_total;
-                let existing_dup = scratch.arg_to_dup[first_arg];
-                if is_sole_count_star {
-                    if existing_dup == u32::MAX {
-                        let dup_idx = dup_states.len() as u32;
-                        dup_states.extend(1)?;
-                        dup_arg_rows.push(first_arg as u32)?;
-                        scratch.arg_to_dup[first_arg] = dup_idx;
-                        // SAFETY: newly extended `i64` slot for first + duplicate = 2.
-                        unsafe {
-                            (dup_states.row(dup_idx as usize) as *mut i64).write_unaligned(2);
-                        }
-                    } else {
-                        // SAFETY: `existing_dup < dup_states.len()`.
-                        unsafe {
-                            let dst = dup_states.row(existing_dup as usize) as *mut i64;
-                            dst.write_unaligned(dst.read_unaligned() + 1);
-                        }
-                    }
                 } else {
+                    // Hit an earlier arg row: lazily allocate a `dup_states` slot on 1st duplicate.
+                    let first_arg = first - state_total;
+                    let existing_dup = scratch.arg_to_dup[first_arg];
                     let dup_idx = if existing_dup == u32::MAX {
                         let dup_idx = dup_states.len() as u32;
                         dup_states.extend(1)?;
@@ -3401,6 +3637,7 @@ pub(super) unsafe fn merge_arg_buffers_inplace(
         dup_states,
         dup_arg_rows,
         dup_by_arg,
+        arg_counts,
         key_size,
         is_hashless_pair,
     })

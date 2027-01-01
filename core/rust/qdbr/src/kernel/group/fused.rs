@@ -360,6 +360,11 @@ impl FusedConsumer {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn has_direct_count_topn(&self) -> bool {
+        matches!(self, Self::TopN(topn) if topn.direct_count.is_some())
+    }
+
     pub(super) fn topn_read(
         &self,
         from: usize,
@@ -826,6 +831,104 @@ impl DirectI64Heap {
             }
         } else if val < cutoff {
             replace_root::<false>(&mut self.entries, HeapEntry { val, seq, group });
+        }
+        Ok(())
+    }
+
+    /// Scans flat `u32` `arg_counts` (`0` = empty/evicted, `1` = singleton, `>= 2` = duplicate)
+    /// into this persistent Top-K heap, safely handling any pre-existing `i64` cutoffs `>= 2^32`.
+    fn scan_arg_counts(
+        &mut self,
+        counts: &[u32],
+        tag_dup: u64,
+        tag_singleton: u64,
+    ) -> KernelResult<()> {
+        let limit = self.limit;
+        if limit == 0 {
+            return Ok(());
+        }
+        if self.is_desc {
+            // DESC: linear branch-light scan of flat `arg_counts` for duplicates (`>= 2`).
+            let mut skip_scan = false;
+            let mut min_needed: u32 = if self.entries.len() >= limit {
+                let cutoff = self.entries[0].val;
+                if cutoff >= u32::MAX as i64 {
+                    skip_scan = true;
+                    u32::MAX
+                } else if cutoff >= 1 {
+                    (cutoff as u32).saturating_add(1).max(2)
+                } else {
+                    2
+                }
+            } else {
+                2
+            };
+            if !skip_scan {
+                for (arg_id, &cnt) in counts.iter().enumerate() {
+                    if cnt >= min_needed {
+                        self.push_candidate(cnt as i64, tag_dup | (arg_id as u64))?;
+                        if self.entries.len() >= limit {
+                            let cutoff = self.entries[0].val;
+                            if cutoff >= u32::MAX as i64 {
+                                break;
+                            }
+                            if cutoff >= 1 {
+                                min_needed = (cutoff as u32).saturating_add(1).max(2);
+                            }
+                        }
+                    }
+                }
+            }
+            // DESC: only touch at most `limit - self.entries.len()` singletons (`== 1`).
+            let mut need = limit.saturating_sub(self.entries.len());
+            if need > 0 {
+                for (arg_id, &cnt) in counts.iter().enumerate() {
+                    if cnt == 1 {
+                        self.push_candidate(1, tag_singleton | (arg_id as u64))?;
+                        need -= 1;
+                        if need == 0 {
+                            break;
+                        }
+                    }
+                }
+            }
+        } else {
+            // ASC: singletons have minimum possible count == 1; probe up to `limit` first.
+            if self.entries.len() < limit || self.entries[0].val > 1 {
+                let mut taken = 0usize;
+                for (arg_id, &cnt) in counts.iter().enumerate() {
+                    if cnt == 1 {
+                        self.push_candidate(1, tag_singleton | (arg_id as u64))?;
+                        taken += 1;
+                        if taken >= limit
+                            || (self.entries.len() >= limit && self.entries[0].val <= 1)
+                        {
+                            break;
+                        }
+                    }
+                }
+            }
+            // ASC: scan duplicates (`>= 2`) only if heap isn't already full of `1`s.
+            if self.entries.len() < limit || self.entries[0].val > 2 {
+                let mut max_allowed: u32 = if self.entries.len() >= limit {
+                    u32::try_from(self.entries[0].val).map_or(u32::MAX, |c| c.saturating_sub(1))
+                } else {
+                    u32::MAX
+                };
+                for (arg_id, &cnt) in counts.iter().enumerate() {
+                    if cnt >= 2 && cnt <= max_allowed {
+                        self.push_candidate(cnt as i64, tag_dup | (arg_id as u64))?;
+                        if self.entries.len() >= limit {
+                            let cutoff = self.entries[0].val;
+                            if cutoff <= 2 {
+                                break;
+                            }
+                            max_allowed =
+                                u32::try_from(cutoff).map_or(u32::MAX, |c| c.saturating_sub(1));
+                        }
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -2457,7 +2560,9 @@ impl FusedTopN {
                     }
                     soff += count;
                 }
-                if direct.is_desc {
+                if in_place.has_arg_counts() {
+                    heap.scan_arg_counts(in_place.arg_counts(), TAG_DUP, TAG_SINGLETON)?;
+                } else if direct.is_desc {
                     // 2) DESC: scan all duplicate groups (`count >= 2`) first.
                     for dup_idx in 0..in_place.dup_count() {
                         let state_addr = in_place.dup_state_addr(dup_idx);
@@ -2574,7 +2679,15 @@ impl FusedTopN {
                     {
                         let tag = id >> TAG_SHIFT;
                         let payload = (id & PAYLOAD_MASK) as usize;
-                        if tag == 1 {
+                        if in_place.has_arg_counts() {
+                            let arg_addr = in_place.arg_row_addr(payload);
+                            if need_arg_addrs {
+                                full.keys.push(arg_addr)?;
+                            }
+                            if reads_calls {
+                                full.states.push(in_place.arg_count(payload) as u64)?;
+                            }
+                        } else if tag == 1 {
                             let (k, s) = in_place.dup_key_and_state(payload);
                             if need_arg_addrs {
                                 full.keys.push(k)?;
@@ -2980,6 +3093,14 @@ impl FusedTopN {
                                 if reads_calls {
                                     full.states.push(state_addr)?;
                                     batch_dups += 1;
+                                }
+                            }
+                            ArgGroupLocation::CountedArg { arg_addr, count } => {
+                                if need_arg_addrs {
+                                    full.keys.push(arg_addr)?;
+                                }
+                                if reads_calls {
+                                    full.states.push(count as u64)?;
                                 }
                             }
                             ArgGroupLocation::SingletonArg { arg_addr } => {
@@ -6257,5 +6378,82 @@ mod tests {
         }
         .unwrap();
         assert_eq!(loc_asc.as_slice(), &[0, 1, 3, 4]);
+    }
+
+    #[test]
+    fn direct_i64_heap_scan_arg_counts_handles_large_i64_cutoffs_and_ties() {
+        const TAG_STATE: u64 = 0;
+        const TAG_DUP: u64 = 1u64 << 62;
+        const TAG_SINGLETON: u64 = 2u64 << 62;
+
+        let tas = TestAllocatorState::new();
+        let alloc = tas.allocator();
+        let mut loc = AcVec::new_in(alloc.clone());
+
+        // 1. ASC with pre-existing `i64` counts `>= 1i64 << 32` (exact power of 2 would truncate
+        //    `(cutoff as u32)` to `0` and silently drop all `arg_counts` duplicates!).
+        {
+            let mut heap = DirectI64Heap::new(3, false, &alloc).unwrap();
+            heap.push_candidate(1i64 << 32, TAG_STATE).unwrap();
+            heap.push_candidate((1i64 << 32) + 5, TAG_STATE | 1)
+                .unwrap();
+            heap.push_candidate((1i64 << 32) + 10, TAG_STATE | 2)
+                .unwrap();
+
+            // `counts` has no singletons, only duplicates: 7, 3, 3, 9, 2.
+            let counts = [0u32, 7, 3, 3, 9, 2];
+            heap.scan_arg_counts(&counts, TAG_DUP, TAG_SINGLETON)
+                .unwrap();
+            heap.drain_new(&mut loc).unwrap();
+            // Bottom-3 must replace all 3 huge state rows with `(2, 3, 3)` (arg_ids 5, 2, 3).
+            assert_eq!(loc.as_slice(), &[TAG_DUP | 2, TAG_DUP | 3, TAG_DUP | 5]);
+        }
+
+        // 2. ASC with `u32::MAX as i64` and `1i64 << 32` mix: `u32::MAX` stays behind `u32::MAX - 1`,
+        //    while `(1i64 << 32)` is displaced by `u32::MAX`.
+        {
+            let mut heap = DirectI64Heap::new(2, false, &alloc).unwrap();
+            heap.push_candidate(u32::MAX as i64, TAG_STATE).unwrap();
+            heap.push_candidate(1i64 << 32, TAG_STATE | 1).unwrap();
+            let counts = [u32::MAX, u32::MAX - 1, u32::MAX];
+            heap.scan_arg_counts(&counts, TAG_DUP, TAG_SINGLETON)
+                .unwrap();
+            heap.drain_new(&mut loc).unwrap();
+            // Winners: existing `TAG_STATE | 0` (`u32::MAX`) + `TAG_DUP | 1` (`u32::MAX - 1`),
+            // while `TAG_DUP | 0` (`u32::MAX`) displaces `1i64 << 32` first and then gets displaced by `u32::MAX - 1`.
+            assert_eq!(loc.as_slice(), &[TAG_STATE, TAG_DUP | 1]);
+        }
+
+        // 3. DESC with pre-existing `i64` counts `>= u32::MAX as i64` must skip the `u32` scan
+        //    without overflowing `min_needed` or evicting any `>= u32::MAX` state winner.
+        {
+            let mut heap = DirectI64Heap::new(2, true, &alloc).unwrap();
+            heap.push_candidate(1i64 << 32, TAG_STATE).unwrap();
+            heap.push_candidate(u32::MAX as i64, TAG_STATE | 1).unwrap();
+            let counts = [u32::MAX, 100, 1, u32::MAX];
+            heap.scan_arg_counts(&counts, TAG_DUP, TAG_SINGLETON)
+                .unwrap();
+            heap.drain_new(&mut loc).unwrap();
+            assert_eq!(loc.as_slice(), &[TAG_STATE, TAG_STATE | 1]);
+        }
+
+        // 4. DESC with pre-existing moderate cutoff (`val = 5`): initializes `min_needed = 6`
+        //    so `cnt <= 5` is ignored while `cnt >= 6` replaces the root, and breaks once cutoff
+        //    reaches `u32::MAX`.
+        {
+            let mut heap = DirectI64Heap::new(3, true, &alloc).unwrap();
+            heap.push_candidate(5, TAG_STATE).unwrap();
+            heap.push_candidate(10, TAG_STATE | 1).unwrap();
+            heap.push_candidate(1i64 << 32, TAG_STATE | 2).unwrap();
+            let counts = [5u32, 4, 6, u32::MAX, 12, u32::MAX, 1];
+            heap.scan_arg_counts(&counts, TAG_DUP, TAG_SINGLETON)
+                .unwrap();
+            heap.drain_new(&mut loc).unwrap();
+            // Top-3: `1 << 32` (`TAG_STATE | 2`), `u32::MAX` (`TAG_DUP | 3`), `u32::MAX` (`TAG_DUP | 5`).
+            assert_eq!(loc.as_slice(), &[TAG_STATE | 2, TAG_DUP | 3, TAG_DUP | 5]);
+        }
+
+        drop((loc, alloc));
+        assert_eq!(tas.rss_mem_used(), 0);
     }
 }

@@ -155,13 +155,7 @@ where
             sorting_columns: sorting_columns.clone(),
             file_offset,
             total_compressed_size: Some(total_compressed_size),
-            ordinal: Some(ordinal.try_into().map_err(|_| {
-                Error::InvalidParameter(format!(
-                    "Row group ordinal {} exceeds i16::MAX ({})",
-                    ordinal,
-                    i16::MAX
-                ))
-            })?),
+            ordinal: i16::try_from(ordinal).ok(),
         },
         specs,
         bytes_written,
@@ -239,15 +233,48 @@ where
             sorting_columns: sorting_columns.clone(),
             file_offset,
             total_compressed_size: Some(total_compressed_size),
-            ordinal: Some(ordinal.try_into().map_err(|_| {
-                Error::InvalidParameter(format!(
-                    "Row group ordinal {} exceeds i16::MAX ({})",
-                    ordinal,
-                    i16::MAX
-                ))
-            })?),
+            ordinal: i16::try_from(ordinal).ok(),
         },
         specs,
         bytes_written,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_write_row_group_omits_ordinal_past_i16_max() {
+        let mut sink = Vec::new();
+        let (rg_max, _, _, _) = write_row_group(
+            &mut sink,
+            4,
+            &[],
+            DynIter::new(std::iter::empty::<
+                std::result::Result<DynStreamingIterator<'_, CompressedPage, Error>, Error>,
+            >()),
+            &None,
+            i16::MAX as usize,
+            0.01,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(rg_max.ordinal, Some(i16::MAX));
+
+        let (rg_over, _, _, _) = write_row_group(
+            &mut sink,
+            4,
+            &[],
+            DynIter::new(std::iter::empty::<
+                std::result::Result<DynStreamingIterator<'_, CompressedPage, Error>, Error>,
+            >()),
+            &None,
+            i16::MAX as usize + 1,
+            0.01,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(rg_over.ordinal, None);
+    }
 }

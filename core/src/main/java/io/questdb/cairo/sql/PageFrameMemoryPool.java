@@ -32,6 +32,7 @@ import io.questdb.cairo.VarcharTypeDriver;
 import io.questdb.cairo.arr.ArrayTypeDriver;
 import io.questdb.cairo.idx.CoveringRowCursor;
 import io.questdb.cairo.idx.IndexReader;
+import io.questdb.cairo.read.IoParquetFile;
 import io.questdb.griffin.engine.table.parquet.ParquetDecodeProgress;
 import io.questdb.griffin.engine.table.parquet.ParquetDecoder;
 import io.questdb.griffin.engine.table.parquet.ParquetFileDecoder;
@@ -1769,9 +1770,12 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
             ParquetFileDecoder legacyFrame = (ParquetFileDecoder) frameDecoder;
             if (activeDecoder != legacyDecoder
                     || legacyDecoder.getFileAddr() != legacyFrame.getFileAddr()
-                    || legacyDecoder.getFileSize() != legacyFrame.getFileSize()) {
+                    || legacyDecoder.getFileSize() != legacyFrame.getFileSize()
+                    || legacyDecoder.getPageFrameFileId() != legacyFrame.getPageFrameFileId()
+                    || legacyDecoder.getIoFile() != legacyFrame.getIoFile()) {
                 activeDecoder = null;
                 legacyDecoder.of(legacyFrame);
+                legacyDecoder.setIoMemoryTracker(memoryTracker);
                 buildColumnIdMap(legacyDecoder);
                 activeDecoder = legacyDecoder;
             }
@@ -3317,6 +3321,8 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
         private int decodedRowLo = -1;
         private int frameIndex = -1;
         private boolean hasTypeCasts;
+        private @Nullable IoParquetFile.SyncRowGroupExtents ioExtents;
+        private @Nullable IoParquetFile.SyncRowGroupExtents ioRemainingExtents;
         private boolean isFullProjection;
         private boolean isFullRowGroupWindow;
         private boolean isRowFiltered;
@@ -3399,6 +3405,14 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
         @Override
         public void close() {
             releaseDecodeResources();
+            if (ioExtents != null) {
+                ioExtents.setMemoryTracker(null);
+                ioExtents = Misc.free(ioExtents);
+            }
+            if (ioRemainingExtents != null) {
+                ioRemainingExtents.setMemoryTracker(null);
+                ioRemainingExtents = Misc.free(ioRemainingExtents);
+            }
             Misc.free(decodeResources);
             Misc.free(pageAddresses);
             Misc.free(pageSizes);
@@ -3450,12 +3464,35 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
             releaseDecodeResources();
             clearAddresses();
             rowCount = exactRowCount();
+            final ParquetFileDecoder ioBacked = decoder instanceof ParquetFileDecoder fd && fd.getIoFile() != null ? fd : null;
             if (decodeColumns.size() > 0) {
-                decoder.decodeRowGroup(rowGroupBuffers, decodeColumns, rowGroup, rowLo, rowHi, null, decoder instanceof ParquetPartitionDecoder);
+                if (ioBacked != null) {
+                    if (ioExtents == null) {
+                        ioExtents = new IoParquetFile.SyncRowGroupExtents();
+                    }
+                    ioExtents.setMemoryTracker(memoryTracker);
+                    final long extAddr = ioExtents.readRowGroup(ioBacked.getIoFile(), rowGroup, decodeColumns, ioBacked.getIoGapBytes());
+                    ioBacked.bindIoExtents(extAddr);
+                    boolean decodedOk = false;
+                    try {
+                        decoder.decodeRowGroup(rowGroupBuffers, decodeColumns, rowGroup, rowLo, rowHi, null, false);
+                        decodedOk = true;
+                    } finally {
+                        ioBacked.unbindIoExtents();
+                        if (!decodedOk || !rowGroupBuffers.isMmapReferenced()) {
+                            ioExtents.releaseMemory();
+                        }
+                    }
+                } else {
+                    decoder.decodeRowGroup(rowGroupBuffers, decodeColumns, rowGroup, rowLo, rowHi, null, decoder instanceof ParquetPartitionDecoder);
+                }
                 retainDecodeResource(decoder, decoder.takeDecodeResource());
                 slotCount = (int) (decodeColumns.size() / 2);
                 decodedBytes = isAccountingEnabled() ? rowGroupBuffers.sumChunkBytes(0, slotCount) : 0;
             } else {
+                if (ioBacked != null) {
+                    ioBacked.getIoFile().verifyUnchanged();
+                }
                 slotCount = 0;
                 decodedBytes = 0;
             }
@@ -3755,7 +3792,31 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
             }
             final int columnOffset = slotCount;
             final boolean allowBorrowed = decoder instanceof ParquetPartitionDecoder;
-            if (fillWithNulls) {
+            final ParquetFileDecoder ioBacked = decoder instanceof ParquetFileDecoder fd && fd.getIoFile() != null ? fd : null;
+            if (ioBacked != null) {
+                if (ioRemainingExtents == null) {
+                    ioRemainingExtents = new IoParquetFile.SyncRowGroupExtents();
+                }
+                ioRemainingExtents.setMemoryTracker(memoryTracker);
+                final long extAddr = ioRemainingExtents.readRowGroup(ioBacked.getIoFile(), rowGroup, decodeColumns, ioBacked.getIoGapBytes());
+                ioBacked.bindIoExtents(extAddr);
+                boolean decodedOk = false;
+                try {
+                    if (fillWithNulls) {
+                        decoder.decodeRowGroupWithRowFilterFillNulls(rowGroupBuffers, columnOffset, decodeColumns, rowGroup, rowLo, rowHi,
+                                filteredRows.getAddress(), filteredRows.size(), false);
+                    } else {
+                        decoder.decodeRowGroupWithRowFilter(rowGroupBuffers, columnOffset, decodeColumns, rowGroup, rowLo, rowHi,
+                                filteredRows.getAddress(), filteredRows.size(), false);
+                    }
+                    decodedOk = true;
+                } finally {
+                    ioBacked.unbindIoExtents();
+                    if (!decodedOk || !rowGroupBuffers.isMmapReferenced()) {
+                        ioRemainingExtents.releaseMemory();
+                    }
+                }
+            } else if (fillWithNulls) {
                 decoder.decodeRowGroupWithRowFilterFillNulls(rowGroupBuffers, columnOffset, decodeColumns, rowGroup, rowLo, rowHi,
                         filteredRows.getAddress(), filteredRows.size(), allowBorrowed);
             } else {
@@ -3822,13 +3883,37 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
             releaseDecodeResources();
             clearAddresses();
             rowCount = exactRowCount();
+            final ParquetFileDecoder ioBacked = decoder instanceof ParquetFileDecoder fd && fd.getIoFile() != null ? fd : null;
             if (decodeColumns.size() > 0) {
-                decoder.decodeRowGroupWithRowFilterFillNulls(rowGroupBuffers, 0, decodeColumns, rowGroup, rowLo, rowHi,
-                        localRowsAddr, localRowCount, decoder instanceof ParquetPartitionDecoder);
+                if (ioBacked != null) {
+                    if (ioExtents == null) {
+                        ioExtents = new IoParquetFile.SyncRowGroupExtents();
+                    }
+                    ioExtents.setMemoryTracker(memoryTracker);
+                    final long extAddr = ioExtents.readRowGroup(ioBacked.getIoFile(), rowGroup, decodeColumns, ioBacked.getIoGapBytes());
+                    ioBacked.bindIoExtents(extAddr);
+                    boolean decodedOk = false;
+                    try {
+                        decoder.decodeRowGroupWithRowFilterFillNulls(rowGroupBuffers, 0, decodeColumns, rowGroup, rowLo, rowHi,
+                                localRowsAddr, localRowCount, false);
+                        decodedOk = true;
+                    } finally {
+                        ioBacked.unbindIoExtents();
+                        if (!decodedOk || !rowGroupBuffers.isMmapReferenced()) {
+                            ioExtents.releaseMemory();
+                        }
+                    }
+                } else {
+                    decoder.decodeRowGroupWithRowFilterFillNulls(rowGroupBuffers, 0, decodeColumns, rowGroup, rowLo, rowHi,
+                            localRowsAddr, localRowCount, decoder instanceof ParquetPartitionDecoder);
+                }
                 retainDecodeResource(decoder, decoder.takeDecodeResource());
                 slotCount = (int) (decodeColumns.size() / 2);
                 decodedBytes = isAccountingEnabled() ? rowGroupBuffers.sumChunkBytes(0, slotCount) : 0;
             } else {
+                if (ioBacked != null) {
+                    ioBacked.getIoFile().verifyUnchanged();
+                }
                 slotCount = 0;
                 decodedBytes = 0;
             }
@@ -4079,6 +4164,12 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
         // parquet decoder for a parquet frame, the partition frame decoder for a custom frame
         // (a no-op for the legacy/OSS decoders, which hold no per-decode resource).
         private void releaseDecodeResources() {
+            if (ioExtents != null) {
+                ioExtents.releaseMemory();
+            }
+            if (ioRemainingExtents != null) {
+                ioRemainingExtents.releaseMemory();
+            }
             for (long i = 0, n = decodeResources.size(); i < n; i++) {
                 if (resourceReleaser != null) {
                     resourceReleaser.releaseDecodeResource(decodeResources.get(i));

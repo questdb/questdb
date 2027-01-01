@@ -200,6 +200,13 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
     private final ObjectPool<PGNonNullVarcharArrayView> varcharArrayViewPool = new ObjectPool<>(PGNonNullVarcharArrayView::new, 1);
     private final SqlExecutionOwner sqlExecutionOwner = new SqlExecutionOwner();
     boolean isCopy;
+    private boolean isReleasedToPool;
+    private int borrowCount = 0;
+    private @Nullable PGPipelineEntry borrowedFrom = null;
+    private boolean pendingRelease = false;
+    private @Nullable PGPipelineEntry resumePortalTarget = null;
+    private boolean exhaustedPortalNoop = false;
+    private boolean portalErroredInPipeline = false;
     private BatchProtocolEncoder batchEncoder;
     private boolean cacheHit = false;    // extended protocol cursor resume callback
     private CompiledQueryImpl compiledQuery;
@@ -352,6 +359,7 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
     @Override
     public void clear() {
         // this is expected to be called from a pool only
+        isReleasedToPool = false;
 
         // Paranoia mode: Safety check before returning this entry from the object pool.
         // While entries should already be clean when returned to the pool,
@@ -385,8 +393,18 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
             // so we just null them out and let the original entry close them
             tai = null;
             operation = null;
+            compiledQuery = null;
         }
 
+        if (borrowedFrom != null) {
+            borrowedFrom.borrowCount--;
+            borrowedFrom = null;
+        }
+        resumePortalTarget = null;
+        exhaustedPortalNoop = false;
+        portalErroredInPipeline = false;
+        pendingRelease = false;
+        borrowCount = 0;
         errorMessageSink.clear();
         msgBindParameterFormatCodes.clear();
         msgBindSelectFormatCodes.clear();
@@ -596,13 +614,145 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
     }
 
     public @NotNull PGPipelineEntry copyIfExecuted(ObjectStackPool<PGPipelineEntry> entryPool) {
-        if (!stateExec) {
+        return copyIfExecutedOrQueued(entryPool, false);
+    }
+
+    public @NotNull PGPipelineEntry copyIfExecutedOrQueued(ObjectStackPool<PGPipelineEntry> entryPool, boolean isQueued) {
+        if (!stateExec && !isQueued) {
             return this;
         }
 
         PGPipelineEntry newEntry = entryPool.next();
         newEntry.copyOf(this);
         return newEntry;
+    }
+
+    public @NotNull PGPipelineEntry copyForDescribe(ObjectStackPool<PGPipelineEntry> entryPool) {
+        if (pgResultSetColumnTypes.size() == 0 && factory != null) {
+            copyPgResultSetColumnTypesAndNames();
+        }
+        final PGPipelineEntry desc = entryPool.next();
+        desc.isCopy = true;
+        desc.empty = this.empty;
+        desc.sqlType = this.sqlType;
+        desc.sqlTag = this.sqlTag;
+        desc.sqlText = this.sqlText;
+        desc.namedStatement = this.namedStatement;
+        desc.namedPortal = this.namedPortal;
+        desc.outParameterTypeDescriptionTypes.clear();
+        desc.outParameterTypeDescriptionTypes.addAll(this.outParameterTypeDescriptionTypes);
+        desc.pgResultSetColumnTypes.clear();
+        desc.pgResultSetColumnTypes.addAll(this.pgResultSetColumnTypes);
+        desc.pgResultSetColumnNames.clear();
+        desc.pgResultSetColumnNames.addAll(this.pgResultSetColumnNames);
+        return desc;
+    }
+
+    /**
+     * Moves pre-Execute protocol response state ({@code Parse}/{@code Bind}/{@code Describe}) onto a
+     * standalone non-owning copy so a queued portal entry can execute directly and retain ownership
+     * of its live cursor.
+     */
+    public @NotNull PGPipelineEntry copyPreExecStateOnly(ObjectStackPool<PGPipelineEntry> entryPool) {
+        if (stateDesc != SYNC_DESC_NONE && pgResultSetColumnTypes.size() == 0 && factory != null) {
+            copyPgResultSetColumnTypesAndNames();
+        }
+        final PGPipelineEntry stub = entryPool.next();
+        stub.isCopy = true;
+        stub.empty = this.empty;
+        stub.sqlType = this.sqlType;
+        stub.sqlTag = this.sqlTag;
+        stub.sqlText = this.sqlText;
+        stub.namedStatement = this.namedStatement;
+        stub.namedPortal = this.namedPortal;
+        stub.stateParse = this.stateParse;
+        stub.stateBind = this.stateBind;
+        stub.stateDesc = this.stateDesc;
+        stub.stateClosed = this.stateClosed;
+        stub.stateSync = this.stateSync;
+        if (this.stateDesc != SYNC_DESC_NONE) {
+            stub.outParameterTypeDescriptionTypes.clear();
+            stub.outParameterTypeDescriptionTypes.addAll(this.outParameterTypeDescriptionTypes);
+            stub.pgResultSetColumnTypes.clear();
+            stub.pgResultSetColumnTypes.addAll(this.pgResultSetColumnTypes);
+            stub.pgResultSetColumnNames.clear();
+            stub.pgResultSetColumnNames.addAll(this.pgResultSetColumnNames);
+        }
+        this.stateParse = false;
+        this.stateBind = false;
+        this.stateDesc = SYNC_DESC_NONE;
+        this.stateClosed = false;
+        this.stateSync = SYNC_PARSE;
+        return stub;
+    }
+
+    /**
+     * Creates a lightweight pipeline delegate that resumes this portal's live cursor during
+     * {@code syncPipeline()} when a second {@code Execute} for the same portal is pipelined
+     * before an earlier {@code Execute} on that portal has synced.
+     */
+    public @NotNull PGPipelineEntry createPortalResumeDelegate(ObjectStackPool<PGPipelineEntry> entryPool) {
+        final PGPipelineEntry delegate = entryPool.next();
+        delegate.isCopy = true;
+        delegate.resumePortalTarget = this;
+        delegate.borrowedFrom = this;
+        this.borrowCount++;
+        delegate.sqlType = this.sqlType;
+        delegate.sqlText = this.sqlText;
+        delegate.namedPortal = this.namedPortal;
+        delegate.selectCacheKey.copyOf(this.selectCacheKey);
+        return delegate;
+    }
+
+    public boolean isCopy() {
+        return isCopy;
+    }
+
+    boolean isBorrowed() {
+        return borrowCount > 0;
+    }
+
+    @Nullable PGPipelineEntry getBorrowedFrom() {
+        return borrowedFrom;
+    }
+
+    boolean isPendingRelease() {
+        return pendingRelease;
+    }
+
+    void markPendingRelease() {
+        pendingRelease = true;
+    }
+
+    void clearPendingRelease() {
+        pendingRelease = false;
+    }
+
+    @Nullable PGPipelineEntry getResumePortalTarget() {
+        return resumePortalTarget;
+    }
+
+    void clearResumePortalTarget() {
+        resumePortalTarget = null;
+    }
+
+    boolean isPortalErroredInPipeline() {
+        return portalErroredInPipeline;
+    }
+
+    void markExhaustedPortalNoop(PGPipelineEntry target) {
+        this.resumePortalTarget = null;
+        this.exhaustedPortalNoop = true;
+        this.empty = target.empty;
+        this.sqlType = target.sqlType;
+        this.sqlTag = target.sqlTag;
+        this.sqlAffectedRowCount = 0;
+        this.sqlReturnRowCount = 0;
+        this.stateExec = true;
+    }
+
+    int getReturnRowCountLimit() {
+        return (int) sqlReturnRowCountLimit;
     }
 
     public int getErrorMessagePosition() {
@@ -733,6 +883,7 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
             boolean isDeferRecompile
     ) throws PGMessageProcessingException {
         // do not execute anything, that has been parse-executed
+        portalErroredInPipeline = false;
         if (stateParseExecuted) {
             stateParseExecuted = false;
             return transactionState;
@@ -1082,7 +1233,7 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
                             // fall through
                         case SYNC_DESC_ROW_DESCRIPTION:
                             // portal
-                            if (factory != null) {
+                            if (factory != null || pgResultSetColumnTypes.size() > 0) {
                                 outRowDescription(utf8Sink);
                             } else {
                                 outNoData(utf8Sink);
@@ -1100,41 +1251,75 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
                         stateSync = SYNC_DONE;
                     } else {
                         if (stateExec) {
-                            // the flow when the pipeline entry was executed
-                            switch (sqlType) {
-                                case CompiledQuery.EXPLAIN:
-                                case CompiledQuery.SELECT:
-                                case CompiledQuery.PSEUDO_SELECT:
-                                    // This is a long response (data set) and because of
-                                    // this we are entering the interruptible state machine here. In that,
-                                    // this call may end up in an exception and the code will have to be re-entered
-                                    // at some point. Our own completion callback will invoke the pipeline callback
-                                    outCursor(sqlExecutionContext, utf8Sink);
-                                    // the above method changes state
-                                    break;
-                                case CompiledQuery.INSERT_AS_SELECT:
-                                case CompiledQuery.INSERT: {
-                                    utf8Sink.bookmark();
-                                    utf8Sink.put(MESSAGE_TYPE_COMMAND_COMPLETE);
-                                    long addr = utf8Sink.skipInt();
-                                    utf8Sink.put(sqlTag).putAscii(" 0 ").put(sqlAffectedRowCount).put((byte) 0);
-                                    utf8Sink.putLen(addr);
-                                    stateSync = SYNC_DONE;
-                                    break;
+                            if (exhaustedPortalNoop) {
+                                if (empty || sqlTag == null) {
+                                    outEmptyQuery(utf8Sink);
+                                } else {
+                                    switch (sqlType) {
+                                        case CompiledQuery.EXPLAIN:
+                                        case CompiledQuery.SELECT:
+                                        case CompiledQuery.PSEUDO_SELECT:
+                                        case CompiledQuery.UPDATE:
+                                        case CompiledQuery.CREATE_TABLE_AS_SELECT:
+                                            outCommandComplete(utf8Sink, 0);
+                                            break;
+                                        case CompiledQuery.INSERT_AS_SELECT:
+                                        case CompiledQuery.INSERT: {
+                                            utf8Sink.bookmark();
+                                            utf8Sink.put(MESSAGE_TYPE_COMMAND_COMPLETE);
+                                            long addr = utf8Sink.skipInt();
+                                            utf8Sink.put(sqlTag).putAscii(" 0 0").put((byte) 0);
+                                            utf8Sink.putLen(addr);
+                                            break;
+                                        }
+                                        default: {
+                                            utf8Sink.bookmark();
+                                            utf8Sink.put(MESSAGE_TYPE_COMMAND_COMPLETE);
+                                            long addr = utf8Sink.skipInt();
+                                            utf8Sink.put(sqlTag).put((byte) 0);
+                                            utf8Sink.putLen(addr);
+                                            break;
+                                        }
+                                    }
                                 }
-                                case CompiledQuery.UPDATE:
-                                case CompiledQuery.CREATE_TABLE_AS_SELECT:
-                                    outCommandComplete(utf8Sink, sqlAffectedRowCount);
-                                    stateSync = SYNC_DONE;
-                                    break;
-                                default:
-                                    // create table is just "OK"
-                                    utf8Sink.put(MESSAGE_TYPE_COMMAND_COMPLETE);
-                                    long addr = utf8Sink.skipInt();
-                                    utf8Sink.put(sqlTag).put((byte) 0);
-                                    utf8Sink.putLen(addr);
-                                    stateSync = SYNC_DONE;
-                                    break;
+                                stateSync = SYNC_DONE;
+                            } else {
+                                // the flow when the pipeline entry was executed
+                                switch (sqlType) {
+                                    case CompiledQuery.EXPLAIN:
+                                    case CompiledQuery.SELECT:
+                                    case CompiledQuery.PSEUDO_SELECT:
+                                        // This is a long response (data set) and because of
+                                        // this we are entering the interruptible state machine here. In that,
+                                        // this call may end up in an exception and the code will have to be re-entered
+                                        // at some point. Our own completion callback will invoke the pipeline callback
+                                        outCursor(sqlExecutionContext, utf8Sink);
+                                        // the above method changes state
+                                        break;
+                                    case CompiledQuery.INSERT_AS_SELECT:
+                                    case CompiledQuery.INSERT: {
+                                        utf8Sink.bookmark();
+                                        utf8Sink.put(MESSAGE_TYPE_COMMAND_COMPLETE);
+                                        long addr = utf8Sink.skipInt();
+                                        utf8Sink.put(sqlTag).putAscii(" 0 ").put(sqlAffectedRowCount).put((byte) 0);
+                                        utf8Sink.putLen(addr);
+                                        stateSync = SYNC_DONE;
+                                        break;
+                                    }
+                                    case CompiledQuery.UPDATE:
+                                    case CompiledQuery.CREATE_TABLE_AS_SELECT:
+                                        outCommandComplete(utf8Sink, sqlAffectedRowCount);
+                                        stateSync = SYNC_DONE;
+                                        break;
+                                    default:
+                                        // create table is just "OK"
+                                        utf8Sink.put(MESSAGE_TYPE_COMMAND_COMPLETE);
+                                        long addr = utf8Sink.skipInt();
+                                        utf8Sink.put(sqlTag).put((byte) 0);
+                                        utf8Sink.putLen(addr);
+                                        stateSync = SYNC_DONE;
+                                        break;
+                                }
                             }
                         }
                     }
@@ -1180,6 +1365,12 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
             if (isError()) {
                 outError(utf8Sink, pendingWriters);
             }
+        }
+
+        if (isError()) {
+            portalErroredInPipeline = true;
+        } else if (stateExec) {
+            portalErroredInPipeline = false;
         }
 
         // after the pipeline entry is synchronized we should prepare it for the next
@@ -1318,9 +1509,21 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
         this.errorMessagePosition = errorMessagePosition;
     }
 
+    void detachNamedStatement() {
+        namedStatement = null;
+    }
+
     void detachPortal() {
         namedPortal = null;
         portal = false;
+    }
+
+    boolean markReleasedToPool() {
+        if (isReleasedToPool) {
+            return false;
+        }
+        isReleasedToPool = true;
+        return true;
     }
 
     public void setNamedPortal(boolean portal, Utf8String namedPortal) {
@@ -1348,6 +1551,9 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
 
     public void setStateBind(boolean stateBind) {
         this.stateBind = stateBind;
+        if (stateBind) {
+            this.portalErroredInPipeline = false;
+        }
     }
 
     public void setStateClosed(boolean stateClosed, boolean isStatementClose) {
@@ -1528,6 +1734,9 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
     }
 
     private void copyOf(PGPipelineEntry blueprint) {
+        if (blueprint.pgResultSetColumnTypes.size() == 0 && blueprint.factory != null) {
+            blueprint.copyPgResultSetColumnTypesAndNames();
+        }
         this.msgParseParameterTypeOIDs.clear();
         this.msgParseParameterTypeOIDs.addAll(blueprint.msgParseParameterTypeOIDs);
 
@@ -1554,6 +1763,13 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
         this.sqlType = blueprint.sqlType;
         this.sqlTextHasSecret = blueprint.sqlTextHasSecret;
         this.tai = blueprint.tai;
+        if (blueprint.tai != null
+                || blueprint.operation != null
+                || (blueprint.compiledQuery != null && blueprint.compiledQuery.getUpdateOperation() != null)) {
+            final PGPipelineEntry root = blueprint.borrowedFrom != null ? blueprint.borrowedFrom : blueprint;
+            this.borrowedFrom = root;
+            root.borrowCount++;
+        }
         this.selectIsCacheable = blueprint.selectIsCacheable;
         this.tas = selectIsCacheable && blueprint.tas != null ? blueprint.tas.acquireShared() : null;
         this.factory = tas != null ? tas.getFactory() : null;
@@ -3962,6 +4178,7 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
     void clearState() {
         error = false;
         stalePlanError = false;
+        exhaustedPortalNoop = false;
         stateSync = SYNC_PARSE;
         stateParse = false;
         stateBind = false;
@@ -4415,7 +4632,7 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
         //    See: https://github.com/questdb/questdb/issues/6123 and CheckBindVarsInBatchedQueriesAreConsistent C# test in the Compat module
 
         // INSERTs, UPDATE, ALTER, etc. use binding variables at the EXEC time only -> we don't have to populate it before SYNC
-        if (!hasResultSet() || isError()) {
+        if (!hasResultSet() || isError() || exhaustedPortalNoop) {
             return false;
         }
         copyParameterValuesToBindVariableService(

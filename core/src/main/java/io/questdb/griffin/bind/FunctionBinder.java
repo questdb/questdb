@@ -1853,6 +1853,9 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
         }
         final ObjList<OutputSchema> outerScopes = outer.scopes;
         for (int i = outerScopes.size() - 1; i > -1; i--) {
+            if (outer.isHidden(i)) {
+                continue;
+            }
             final int index = findColumn(node, outerScopes.getQuick(i), null);
             if (index > -1) {
                 return Numbers.encodeLowHighInts(index, i);

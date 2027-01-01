@@ -459,12 +459,12 @@ final class WindowTopN implements OptimiserPass {
             return plan;
         }
         if (isAllRowNumber && bestRowNumberBound == 1 && isBestExactOne) {
-            return rewritePartitionedLatestBy(filter, window, firstSpec);
+            return rewritePartitionedLatestBy(filter, window, firstSpec, isTimestampRequired, isOrderObserved);
         }
         return plan;
     }
 
-    private LogicalPlan rewritePartitionedLatestBy(FilterPlan filter, WindowPlan window, WindowSpec spec) {
+    private LogicalPlan rewritePartitionedLatestBy(FilterPlan filter, WindowPlan window, WindowSpec spec, boolean isTimestampRequired, boolean isOrderObserved) {
         if (spec.getOrderByColumnIds().size() != 1
                 || spec.getOrderByDirections().getQuick(0) != SortDirection.DESCENDING
                 || spec.getNullsDescPos() != 0
@@ -474,6 +474,9 @@ final class WindowTopN implements OptimiserPass {
         final int tsColId = spec.getOrderByColumnIds().getQuick(0);
         final LogicalPlan input = window.getChild();
         if (tsColId < 0 || !hasNonNullNativeTimestampScan(input, tsColId)) {
+            return filter;
+        }
+        if ((isTimestampRequired || isOrderObserved) && LogicalPlans.scanThroughFilter(input) == null) {
             return filter;
         }
         final OutputSchema inputSchema = input.getOutput();

@@ -480,7 +480,7 @@ public class CopyImportTask {
             long ptr;
             long hi;
 
-            long fd = TableUtils.openRO(ff, path.$(), LOG);
+            long fd = TableUtils.openRONoCache(ff, path.$(), LOG);
             ff.fadvise(fd, chunkStart, chunkEnd - chunkStart, Files.POSIX_FADV_SEQUENTIAL);
             try {
                 do {

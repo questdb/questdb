@@ -202,8 +202,12 @@ public final class AggregateArguments implements QuietCloseable {
     }
 
     public Throwable release(Throwable failure) {
+        return release(failure, false);
+    }
+
+    public Throwable release(Throwable failure, boolean retainScratch) {
         for (int i = 0, n = arguments.size(); i < n; i++) {
-            failure = arguments.getQuick(i).release(failure);
+            failure = arguments.getQuick(i).release(failure, retainScratch);
         }
         return failure;
     }
@@ -293,7 +297,7 @@ public final class AggregateArguments implements QuietCloseable {
         private boolean isOpen;
         // the rows the argument computed, past which a failure that is no error of a value stopped it
         private int limit;
-        private MemoryTracker tracker;
+        MemoryTracker tracker;
         private long values;
         private ColumnView view;
 
@@ -311,12 +315,21 @@ public final class AggregateArguments implements QuietCloseable {
         }
 
         public void open(SymbolTableSource symbols, SqlExecutionContext context) throws SqlException {
-            tracker = context.getMemoryTracker();
+            final MemoryTracker nextTracker = context.getMemoryTracker();
+            if (tracker != nextTracker && gathered != 0) {
+                gathered = Unsafe.free(gathered, (long) gatheredRows << shift, MemoryTag.NATIVE_GROUP_BY_FUNCTION, tracker);
+                gatheredRows = 0;
+            }
+            tracker = nextTracker;
             isOpen = true;
         }
 
         public @Nullable Throwable release(@Nullable Throwable failure) {
-            if (gathered != 0) {
+            return release(failure, false);
+        }
+
+        public @Nullable Throwable release(@Nullable Throwable failure, boolean retainScratch) {
+            if (gathered != 0 && (!retainScratch || isText || array != null)) {
                 gathered = Unsafe.free(gathered, (long) gatheredRows << shift, MemoryTag.NATIVE_GROUP_BY_FUNCTION, tracker);
                 gatheredRows = 0;
             }
@@ -343,6 +356,9 @@ public final class AggregateArguments implements QuietCloseable {
         void read(ColumnView view, int stop) {
             this.view = view;
             this.limit = stop;
+            if (view.getLayout() == ColumnView.LAYOUT_UNREAD) {
+                throw ColumnView.unreadColumnError();
+            }
             if (view.getLayout() == ColumnView.LAYOUT_ABSENT) {
                 values = gatherBuffer(stop);
                 fillNull(values, stop);
@@ -454,13 +470,21 @@ public final class AggregateArguments implements QuietCloseable {
 
         @Override
         public void open(SymbolTableSource symbols, SqlExecutionContext context) throws SqlException {
+            final MemoryTracker nextTracker = context.getMemoryTracker();
+            if (tracker != nextTracker) {
+                buffer.close();
+            }
             super.open(symbols, context);
-            buffer.reopen(context.getMemoryTracker(), BatchRuntime.BATCH_ROW_COUNT);
+            buffer.reopen(nextTracker, BatchRuntime.BATCH_ROW_COUNT);
         }
 
         @Override
-        public @Nullable Throwable release(@Nullable Throwable failure) {
-            return super.release(Misc.freeBestEffort(failure, buffer));
+        public @Nullable Throwable release(@Nullable Throwable failure, boolean retainScratch) {
+            if (retainScratch && (ColumnType.isFixedSize(type) || ColumnType.isSymbol(type) || ColumnType.isGeoHash(type))) {
+                buffer.clear();
+                return super.release(failure, true);
+            }
+            return super.release(Misc.freeBestEffort(failure, buffer), false);
         }
 
         ColumnBuffer buffer() {
@@ -506,7 +530,7 @@ public final class AggregateArguments implements QuietCloseable {
         }
 
         @Override
-        public @Nullable Throwable release(@Nullable Throwable failure) {
+        public @Nullable Throwable release(@Nullable Throwable failure, boolean retainScratch) {
             if (isOpen()) {
                 failure = Function.cursorClosed(failure, function);
             }
@@ -514,7 +538,7 @@ public final class AggregateArguments implements QuietCloseable {
             if (memoizers != null) {
                 clearMemoizers();
             }
-            return super.release(failure);
+            return super.release(failure, retainScratch);
         }
 
         @Override
@@ -578,9 +602,13 @@ public final class AggregateArguments implements QuietCloseable {
         }
 
         public @Nullable Throwable release(@Nullable Throwable failure) {
+            return release(failure, false);
+        }
+
+        public @Nullable Throwable release(@Nullable Throwable failure, boolean retainScratch) {
             error.clear();
             isOpen = false;
-            return state.release(failure);
+            return state.releaseScratch(failure, retainScratch);
         }
 
         void evaluate(BatchView input, int count) {
@@ -614,8 +642,8 @@ public final class AggregateArguments implements QuietCloseable {
         }
 
         @Override
-        public @Nullable Throwable release(@Nullable Throwable failure) {
-            return super.release(values.release(failure));
+        public @Nullable Throwable release(@Nullable Throwable failure, boolean retainScratch) {
+            return super.release(values.release(failure, retainScratch), retainScratch);
         }
 
         @Override

@@ -152,7 +152,8 @@ final class OrderBinder implements Mutable {
             } else {
                 index = orderProjectionIndex(order, project.getOutput(), visibleCount);
                 if (index < 0) {
-                    index = resolveOrderIndex(originalOrder, model != null && originalOrder.type != ExpressionNode.LITERAL ? selectExpressions(model) : null,
+                    index = resolveOrderIndex(originalOrder, model != null && originalOrder.type != ExpressionNode.LITERAL
+                            ? (orderColumnIds != null ? originalSelectExpressions(model) : selectExpressions(model)) : null,
                             sourcePlan.getOutput(), source, null, source.getOrderBy(), i);
                 }
                 if (index < 0 && isOuterOrderKey(order, sourceScope, scopeAlias, executionContext)) {
@@ -900,6 +901,14 @@ final class OrderBinder implements Mutable {
         selectExpressions.clear();
         for (int i = 0, n = model.getColumns().size(); i < n; i++) {
             selectExpressions.add(ctx.selectAst(model, i));
+        }
+        return selectExpressions;
+    }
+
+    ObjList<ExpressionNode> originalSelectExpressions(QueryModel model) {
+        selectExpressions.clear();
+        for (int i = 0, n = model.getColumns().size(); i < n; i++) {
+            selectExpressions.add(model.getColumns().getQuick(i).getAst());
         }
         return selectExpressions;
     }

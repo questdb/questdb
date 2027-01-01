@@ -28,6 +28,7 @@ import io.questdb.PropertyKey;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.std.LongList;
 import io.questdb.test.AbstractCairoTest;
 import org.junit.Assert;
@@ -43,6 +44,17 @@ public class ParquetIndexScanRecordAtTest extends AbstractCairoTest {
         node1.setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 4);
         assertMemoryLeak(() -> {
             createParquetPartition();
+            // Verify the SQL query on the active engine first, then exercise legacy's
+            // random-access recordAt() contract directly.
+            assertQuery("SELECT s, v, ts FROM pt WHERE s = 'z' AND ts IN '2024-01-01'")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .returns("""
+                            s\tv\tts
+                            z\t2\t2024-01-01T00:02:00.000000Z
+                            """);
+            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
+            sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
             try (
                     RecordCursorFactory factory = select("SELECT s, v, ts FROM pt WHERE s = 'z' AND ts IN '2024-01-01'");
                     RecordCursor cursor = factory.getCursor(sqlExecutionContext)
@@ -57,6 +69,8 @@ public class ParquetIndexScanRecordAtTest extends AbstractCairoTest {
                 cursor.recordAt(record, rowIds.getQuick(0));
                 Assert.assertEquals(2, record.getInt(1));
                 Assert.assertEquals("z", record.getSymA(0).toString());
+            } finally {
+                sqlExecutionContext.setQueryEngine(previousEngine);
             }
         });
     }

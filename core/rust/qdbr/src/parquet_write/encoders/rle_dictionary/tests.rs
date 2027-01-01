@@ -583,12 +583,27 @@ fn dict_all_nulls_partition() {
 }
 
 #[test]
-fn dict_string_invalid_utf16_errors() {
+fn string_and_symbol_lone_utf16_surrogates_replaced_with_fffd() {
+    use crate::parquet_write::encoders::{delta_length_array, plain, symbol};
+
+    let samples: [&[u16]; 4] = [
+        &[0xD800],                           // lone high surrogate
+        &[0xDC00],                           // lone low surrogate
+        &[0xDC00, 0xD800],                   // reversed surrogate pair
+        &[b'a' as u16, 0xD800, b'b' as u16], // surrogate embedded in ASCII
+    ];
+    let expected: [&str; 4] = ["\u{FFFD}", "\u{FFFD}", "\u{FFFD}\u{FFFD}", "a\u{FFFD}b"];
+
     let mut data = Vec::new();
-    data.extend_from_slice(&1i32.to_le_bytes());
-    data.extend_from_slice(&0xD800u16.to_le_bytes());
-    let offsets: Vec<i64> = vec![0];
-    let col = Column::from_raw_data(
+    let mut offsets: Vec<i64> = Vec::new();
+    for s in samples {
+        offsets.push(data.len() as i64);
+        data.extend_from_slice(&(s.len() as i32).to_le_bytes());
+        for &u in s {
+            data.extend_from_slice(&u.to_le_bytes());
+        }
+    }
+    let str_col = Column::from_raw_data(
         0,
         "col",
         ColumnTypeTag::String.into_type().code(),
@@ -606,8 +621,103 @@ fn dict_string_invalid_utf16_errors() {
     )
     .unwrap();
     let pt = primitive_type_for(ColumnTypeTag::String);
-    let result = encode_string(&[col], 0, offsets.len(), &pt, write_options(), None);
-    assert!(result.is_err());
+
+    // 1. STRING with RLE_DICTIONARY
+    let dict_pages_out = encode_string(&[str_col], 0, offsets.len(), &pt, write_options(), None)
+        .expect("RLE_DICTIONARY must replace lone UTF-16 surrogates with U+FFFD");
+    let dicts = dict_pages(&dict_pages_out);
+    assert_eq!(dicts.len(), 1);
+    // Note: samples[0] (0xD800) and samples[1] (0xDC00) have distinct raw UTF-16 slices so
+    // each gets its own dictionary entry containing U+FFFD.
+    let mut pos = 0usize;
+    let mut dict_entries = Vec::new();
+    while pos < dicts[0].buffer.len() {
+        let len = u32::from_le_bytes(dicts[0].buffer[pos..pos + 4].try_into().unwrap()) as usize;
+        pos += 4;
+        dict_entries.push(std::str::from_utf8(&dicts[0].buffer[pos..pos + len]).unwrap());
+        pos += len;
+    }
+    assert_eq!(dict_entries, expected);
+
+    // 2. STRING with PLAIN
+    let plain_pages =
+        plain::encode_string(&[str_col], 0, offsets.len(), &pt, write_options(), None)
+            .expect("PLAIN must replace lone UTF-16 surrogates with U+FFFD");
+    assert_eq!(plain_pages.len(), 1);
+    let plain_dp = data_pages(&plain_pages)[0];
+    let plain_hdr = page_v2_header(plain_dp);
+    let vals_buf = &plain_dp.buffer[plain_hdr.definition_levels_byte_length as usize..];
+    let mut p = 0usize;
+    let mut plain_entries = Vec::new();
+    while p < vals_buf.len() {
+        let len = u32::from_le_bytes(vals_buf[p..p + 4].try_into().unwrap()) as usize;
+        p += 4;
+        plain_entries.push(std::str::from_utf8(&vals_buf[p..p + len]).unwrap());
+        p += len;
+    }
+    assert_eq!(plain_entries, expected);
+
+    // 3. STRING with DELTA_LENGTH_BYTE_ARRAY
+    let dlba_pages =
+        delta_length_array::encode_string(&[str_col], 0, offsets.len(), &pt, write_options(), None)
+            .expect("DELTA_LENGTH_BYTE_ARRAY must replace lone UTF-16 surrogates with U+FFFD");
+    assert_eq!(dlba_pages.len(), 1);
+    let dlba_dp = data_pages(&dlba_pages)[0];
+    let expected_concat: String = expected.concat();
+    assert!(dlba_dp
+        .buffer
+        .windows(expected_concat.len())
+        .any(|w| w == expected_concat.as_bytes()));
+
+    // 4. SYMBOL with RLE_DICTIONARY
+    let mut sym_chars = Vec::new();
+    let mut sym_offsets: Vec<u64> = Vec::new();
+    for s in samples {
+        sym_offsets.push(sym_chars.len() as u64);
+        sym_chars.extend_from_slice(&(s.len() as i32).to_le_bytes());
+        for &u in s {
+            sym_chars.extend_from_slice(&u.to_le_bytes());
+        }
+    }
+    let sym_keys: Vec<i32> = (0..samples.len() as i32).collect();
+    let sym_col = Column::from_raw_data(
+        1,
+        "sym",
+        ColumnTypeTag::Symbol.into_type().code(),
+        0,
+        sym_keys.len(),
+        sym_keys.as_ptr() as *const u8,
+        sym_keys.len() * std::mem::size_of::<i32>(),
+        sym_chars.as_ptr(),
+        sym_chars.len(),
+        sym_offsets.as_ptr(),
+        sym_offsets.len(),
+        false,
+        false,
+        0,
+    )
+    .unwrap();
+    let sym_pt = primitive_type_for(ColumnTypeTag::Symbol);
+    let sym_pages = symbol::encode(
+        &[sym_col],
+        0,
+        sym_keys.len(),
+        &sym_pt,
+        write_options(),
+        None,
+    )
+    .expect("SYMBOL must replace lone UTF-16 surrogates with U+FFFD");
+    let sym_dicts = dict_pages(&sym_pages);
+    assert_eq!(sym_dicts.len(), 1);
+    let mut sp = 0usize;
+    let mut sym_entries = Vec::new();
+    while sp < sym_dicts[0].buffer.len() {
+        let len = u32::from_le_bytes(sym_dicts[0].buffer[sp..sp + 4].try_into().unwrap()) as usize;
+        sp += 4;
+        sym_entries.push(std::str::from_utf8(&sym_dicts[0].buffer[sp..sp + len]).unwrap());
+        sp += len;
+    }
+    assert_eq!(sym_entries, expected);
 }
 
 #[test]

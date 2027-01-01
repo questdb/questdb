@@ -220,11 +220,11 @@ impl<T: Hashed> ApproxCountDistinct<T> {
 
     /// Hints the CPU to load what a hash changes of `sketch`.
     #[inline(always)]
-    fn prefetch(&self, sketch: Sketch, hash: u64) {
+    fn prefetch(&self, sketch: Sketch, hash: u64, seed: u64) {
         if sketch.is_dense() {
             prefetch_read(sketch.registers().wrapping_add(self.register(hash).0));
         } else {
-            prefetch_read(sketch.set().bucket(self.entry(hash).hash()));
+            prefetch_read(sketch.set().bucket(self.entry(hash).hash_seeded(seed)));
         }
     }
 
@@ -280,7 +280,7 @@ impl<T: Hashed> ApproxCountDistinct<T> {
         }
         let entry = self.entry(hash);
         let mut set = sketch.set();
-        set.add::<true>(&entry, entry.hash(), heap)?;
+        set.add::<true>(&entry, entry.hash_seeded(heap.hash_seed()), heap)?;
         self.settle(set, heap)
     }
 
@@ -495,8 +495,9 @@ impl<T: Hashed, G: Groups> SimdTask for AddValues<'_, T, G> {
                 *hash = value.hash();
             }
             if is_far || heap.allocated() > NEAR_BYTES {
+                let seed = heap.hash_seed();
                 for (index, &hash) in hashes.iter().enumerate() {
-                    kernel.prefetch(state_of(from + index).read(), hash);
+                    kernel.prefetch(state_of(from + index).read(), hash, seed);
                 }
             }
             for (index, (value, &hash)) in batch.iter().zip(&*hashes).enumerate() {

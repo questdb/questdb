@@ -90,7 +90,11 @@
 //! share an entry of the index, whose rows a probe scans: they slow a join down
 //! and change no result.
 
+use std::collections::hash_map::RandomState;
+use std::hash::BuildHasher;
 use std::simd::Simd;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
 
 /// Seeds and multipliers of the word hash. The seeds are hexadecimal digits
 /// of pi (nothing-up-my-sleeve); the multipliers are the four 32-bit primes
@@ -107,6 +111,39 @@ pub const WORD_M3: u32 = 0x27D4_EB2F;
 #[inline(always)]
 pub const fn hash_word(w: u64) -> u64 {
     finish_columns(fold_word(COLUMNS_SEED, w))
+}
+
+/// Seeded variant of [`hash_word`] mixing a per-execution `seed` into the word before hashing.
+#[inline(always)]
+pub const fn hash_word_seeded(w: u64, seed: u64) -> u64 {
+    hash_word(w ^ seed)
+}
+
+/// Returns a stable per-process random seed derived from the OS entropy source.
+pub fn process_seed() -> u64 {
+    static PROCESS_SEED: OnceLock<u64> = OnceLock::new();
+    *PROCESS_SEED.get_or_init(|| {
+        let s0 = RandomState::new().hash_one(SEED0);
+        let s1 = RandomState::new().hash_one(SEED1);
+        let mixed = fold_mul(s0 ^ SEED0, K0) ^ fold_mul(s1 ^ SEED1, K1);
+        if mixed == 0 {
+            SEED0
+        } else {
+            mixed
+        }
+    })
+}
+
+/// Generates a fresh 64-bit hash seed for a new execution.
+pub fn next_execution_seed() -> u64 {
+    static NEXT_SEQ: AtomicU64 = AtomicU64::new(1);
+    let seq = NEXT_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mixed = fold_mul(process_seed() ^ seq.wrapping_mul(K0), K1);
+    if mixed == 0 {
+        SEED1
+    } else {
+        mixed
+    }
 }
 
 /// Multiplier of the word-folding rounds of [`hash_fixed`]: 2^64 / phi,
@@ -233,6 +270,14 @@ pub fn hash_lanes(words: &[u64; 8]) -> [u64; 8] {
         Simd::from_array(*words),
     ))
     .to_array()
+}
+
+/// Seeded variant of [`hash_lanes`] mixing a per-execution `seed` into all 8 words in one vector
+/// XOR before hashing.
+#[inline(always)]
+pub fn hash_lanes_seeded(words: &[u64; 8], seed: u64) -> [u64; 8] {
+    let seeded = (Simd::from_array(*words) ^ Simd::splat(seed)).to_array();
+    hash_lanes(&seeded)
 }
 
 /// The index of the bloom tag of `hash` in [`TAGS`]: bits 21..=31.
@@ -520,5 +565,37 @@ pub(crate) mod tests {
         assert!((chi_square_z(&[16u32; 4096]) + 45.25).abs() < 0.01);
         let half: Vec<u32> = (0..4096).map(|b| if b % 2 == 0 { 32 } else { 0 }).collect();
         assert!(chi_square_z(&half) > 60.0);
+    }
+
+    #[test]
+    fn execution_seeds_vary_and_seeded_lanes_match_scalar() {
+        let seeds: Vec<u64> = (0..32).map(|_| next_execution_seed()).collect();
+        assert!(seeds.iter().all(|&s| s != 0));
+        let unique: HashSet<u64> = seeds.iter().copied().collect();
+        assert_eq!(
+            unique.len(),
+            seeds.len(),
+            "execution seeds must be distinct"
+        );
+
+        let words = [
+            0u64,
+            1,
+            u64::MAX,
+            0x0123_4567_89AB_CDEF,
+            0xFEDC_BA98_7654_3210,
+            1 << 40,
+            (-42i64) as u64,
+            0x5555_AAAA_3333_CCCC,
+        ];
+        for &seed in &seeds[..4] {
+            let lanes = hash_lanes_seeded(&words, seed);
+            for (i, &w) in words.iter().enumerate() {
+                assert_eq!(lanes[i], hash_word_seeded(w, seed));
+            }
+            // Different seeds produce different hashes for the same input.
+            let other = hash_lanes_seeded(&words, seeds[5]);
+            assert_ne!(lanes, other);
+        }
     }
 }

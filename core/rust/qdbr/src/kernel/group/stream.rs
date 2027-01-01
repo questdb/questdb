@@ -828,6 +828,7 @@ impl StreamDriver {
         if self.stage != Stage::Fails {
             self.expect(Stage::Reads)?;
         }
+        self.exchange.set_hash_seed(grouping.hash_seed);
         if input.rows == 0 {
             batch.clear();
             return Ok(Progress::NeedsInput);
@@ -1204,6 +1205,7 @@ impl StreamDriver {
             return Err(KernelError::invalid("a driver of a GROUP BY leaves groups"));
         }
         let spec = self.spec_of(grouping)?;
+        self.exchange.set_hash_seed(grouping.hash_seed);
         self.end(Some(next))?;
         self.is_broken = true;
         self.close_last(spec, grouping)?;
@@ -1222,6 +1224,7 @@ impl StreamDriver {
     /// and [`StreamDriver::next`] returns the last bucket.
     pub fn seal(&mut self, grouping: &StreamGrouping, morsels: usize) -> KernelResult<()> {
         self.start()?;
+        self.exchange.set_hash_seed(grouping.hash_seed);
         self.add_ready(grouping.last(morsels)?)?;
         self.stage = Stage::Leaves;
         Ok(())
@@ -1258,6 +1261,7 @@ impl StreamDriver {
     ) -> KernelResult<Progress> {
         self.expect(self.stage)?;
         let spec = self.spec_of(grouping)?;
+        self.exchange.set_hash_seed(grouping.hash_seed);
         if self.is_open && !self.window.buckets.is_empty() {
             self.is_broken = true;
             let piece = self.failed_piece(spec, 0)?;
@@ -1284,6 +1288,7 @@ impl StreamDriver {
         self.output.clear();
         self.drop_written();
         let spec = self.spec_of(grouping)?;
+        self.exchange.set_hash_seed(grouping.hash_seed);
         self.is_broken = true;
         let is_due = takes_few || self.stage != Stage::Reads || self.is_full();
         let mut ready_split = None;

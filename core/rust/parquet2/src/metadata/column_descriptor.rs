@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use crate::schema::types::{ParquetType, PrimitiveType};
 #[cfg(feature = "serde_types")]
 use serde::{Deserialize, Serialize};
@@ -29,8 +31,9 @@ pub struct ColumnDescriptor {
     /// The path of this column. For instance, "a.b.c.d".
     pub path_in_schema: Vec<String>,
 
-    /// The [`ParquetType`] this descriptor is a leaf of
-    pub base_type: ParquetType,
+    /// The [`ParquetType`] this descriptor is a leaf of, shared across all leaves of the same
+    /// top-level field.
+    pub base_type: Arc<ParquetType>,
 }
 
 impl ColumnDescriptor {
@@ -38,12 +41,12 @@ impl ColumnDescriptor {
     pub fn new(
         descriptor: Descriptor,
         path_in_schema: Vec<String>,
-        base_type: ParquetType,
+        base_type: impl Into<Arc<ParquetType>>,
     ) -> Self {
         Self {
             descriptor,
             path_in_schema,
-            base_type,
+            base_type: base_type.into(),
         }
     }
 }

@@ -339,16 +339,15 @@ fn array_empty_page_and_filters() {
 }
 
 #[test]
-fn array_jagged_inner_lists_and_filtered_page_offsets() {
-    // Rows: NULL, [[-0, 2], [], [3]], empty outer list, [[4]], NULL.
-    // The jagged row has leaves, so its empty inner list occupies a NaN slot.
-    let rep = encoded(&[0, 0, 2, 1, 1, 0, 0, 0], 2);
-    let def = encoded(&[0, 4, 4, 2, 4, 1, 4, 0], 4);
+fn array_2d_rectangular_and_filtered_page_offsets() {
+    // Rows: NULL, [[-0.0, 2.0], [NaN, 3.0]], empty outer list, [[4.0]], NULL.
+    let rep = encoded(&[0, 0, 2, 1, 2, 0, 0, 0], 2);
+    let def = encoded(&[0, 4, 4, 3, 4, 1, 4, 0], 4);
     let values = [-0.0, 2.0, 3.0, 4.0].map(f64::to_le_bytes).concat();
     let tas = TestAllocatorState::new();
     let mut buffers = ColumnChunkBuffers::new(tas.allocator());
-    let jagged = [
-        3u64 | (2 << 32),
+    let rect = [
+        2u64 | (2 << 32),
         (-0.0f64).to_bits(),
         2.0f64.to_bits(),
         f64::NAN.to_bits(),
@@ -379,10 +378,10 @@ fn array_jagged_inner_lists_and_filtered_page_offsets() {
             .unwrap();
         });
         let rows: &[&[u64]] = match mode {
-            0 => &[&[], &jagged, &empty, &single, &[]],
-            1 => &[&jagged, &empty, &single],
-            2 => &[&jagged, &single],
-            _ => &[&jagged, &[], &single, &[]],
+            0 => &[&[], &rect, &empty, &single, &[]],
+            1 => &[&rect, &empty, &single],
+            2 => &[&rect, &single],
+            _ => &[&rect, &[], &single, &[]],
         };
         for row in rows {
             aux.extend_from_slice(&expected.len().to_le_bytes());
@@ -393,6 +392,126 @@ fn array_jagged_inner_lists_and_filtered_page_offsets() {
         assert_eq!(buffers.data_vec.as_slice(), expected);
     }
     drop(buffers);
+    assert_eq!(tas.rss_mem_used(), 0);
+}
+
+#[test]
+fn array_rejects_ragged_2d_and_3d_rows() {
+    let tas = TestAllocatorState::new();
+    // 2D ragged: [[1.0, 2.0], [3.0]] -> shape [2, 2] expects 4 elements, present 3.
+    let rep_2d_uneven = encoded(&[0, 2, 1], 2);
+    let def_2d_uneven = encoded(&[4, 4, 4], 4);
+    let vals_3 = [1.0f64, 2.0, 3.0].map(f64::to_le_bytes).concat();
+    with_page(
+        2,
+        3,
+        &rep_2d_uneven,
+        &def_2d_uneven,
+        &vals_3,
+        |page, slicer| {
+            let mut buffers = ColumnChunkBuffers::new(tas.allocator());
+            let err = decode_unfiltered(page, 0..1, slicer, &mut buffers).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "incomplete array structure: expected 4 elements, present 3"
+            );
+        },
+    );
+
+    // 2D ragged with empty inner list: [[-0.0, 2.0], [], [3.0]] -> shape [3, 2] expects 6, present 4.
+    let rep_2d_empty_mid = encoded(&[0, 2, 1, 1], 2);
+    let def_2d_empty_mid = encoded(&[4, 4, 2, 4], 4);
+    with_page(
+        2,
+        4,
+        &rep_2d_empty_mid,
+        &def_2d_empty_mid,
+        &vals_3,
+        |page, slicer| {
+            let mut buffers = ColumnChunkBuffers::new(tas.allocator());
+            let err = decode_unfiltered(page, 0..1, slicer, &mut buffers).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "incomplete array structure: expected 6 elements, present 4"
+            );
+        },
+    );
+
+    // 2D ragged with leading empty inner list: [[], [1.0, 2.0]] -> shape [2, 2] expects 4, present 3.
+    let rep_2d_empty_lead = encoded(&[0, 1, 2], 2);
+    let def_2d_empty_lead = encoded(&[2, 4, 4], 4);
+    let vals_2 = [1.0f64, 2.0].map(f64::to_le_bytes).concat();
+    with_page(
+        2,
+        3,
+        &rep_2d_empty_lead,
+        &def_2d_empty_lead,
+        &vals_2,
+        |page, slicer| {
+            let mut buffers = ColumnChunkBuffers::new(tas.allocator());
+            let err = decode_unfiltered(page, 0..1, slicer, &mut buffers).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "incomplete array structure: expected 4 elements, present 3"
+            );
+        },
+    );
+
+    // 2D ragged in filtered mode must also fail cleanly.
+    with_page(
+        2,
+        3,
+        &rep_2d_uneven,
+        &def_2d_uneven,
+        &vals_3,
+        |page, slicer| {
+            let mut buffers = ColumnChunkBuffers::new(tas.allocator());
+            let err = decode_array_page::<_, false>(
+                page,
+                filtered(0..1, 0, 0..0, &[0]),
+                slicer,
+                &mut buffers,
+            )
+            .unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "incomplete array structure: expected 4 elements, present 3"
+            );
+        },
+    );
+
+    // 3D rectangular: [[[1.0, 2.0], [3.0, 4.0]]] -> shape [1, 2, 2], 4 elements.
+    let rep_3d_rect = encoded(&[0, 3, 2, 3], 3);
+    let def_3d_rect = encoded(&[5, 5, 5, 5], 5);
+    let vals_4 = [1.0f64, 2.0, 3.0, 4.0].map(f64::to_le_bytes).concat();
+    with_page(3, 4, &rep_3d_rect, &def_3d_rect, &vals_4, |page, slicer| {
+        let mut buffers = ColumnChunkBuffers::new(tas.allocator());
+        decode_unfiltered(page, 0..1, slicer, &mut buffers).unwrap();
+        assert_eq!(
+            buffers.aux_vec.as_slice(),
+            [0u64, 48].map(u64::to_le_bytes).concat()
+        );
+    });
+
+    // 3D ragged: [[[1.0, 2.0], [3.0]]] -> shape [1, 2, 2] expects 4 elements, present 3.
+    let rep_3d_ragged = encoded(&[0, 3, 2], 3);
+    let def_3d_ragged = encoded(&[5, 5, 5], 5);
+    with_page(
+        3,
+        3,
+        &rep_3d_ragged,
+        &def_3d_ragged,
+        &vals_3,
+        |page, slicer| {
+            let mut buffers = ColumnChunkBuffers::new(tas.allocator());
+            let err = decode_unfiltered(page, 0..1, slicer, &mut buffers).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "incomplete array structure: expected 4 elements, present 3"
+            );
+        },
+    );
+
     assert_eq!(tas.rss_mem_used(), 0);
 }
 

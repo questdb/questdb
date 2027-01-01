@@ -29,12 +29,15 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.GenericRecordMetadata;
 import io.questdb.cairo.IndexType;
 import io.questdb.cairo.TableColumnMetadata;
+import io.questdb.cairo.read.IoParquetFile;
 import io.questdb.griffin.engine.table.ParquetRowGroupFilter;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.std.Chars;
 import io.questdb.std.DirectIntList;
 import io.questdb.std.DirectLongList;
+import io.questdb.std.MemoryTracker;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.ObjectPool;
 import io.questdb.std.Os;
@@ -72,11 +75,15 @@ public class ParquetFileDecoder implements ParquetDecoder, ParquetRowGroupSkippe
     private long fileAddr; // mmapped parquet file's address
     private long fileId;
     private long fileSize; // parquet file's size
+    private @Nullable IoParquetFile ioFile;
+    private long ioGapBytes;
+    private @Nullable MemoryTracker ioMemoryTracker;
     private boolean isDecodeContextStale;
     private boolean owned;
     private int prefetchLookaheadRgs = ParquetPartitionDecoder.DEFAULT_PREFETCH_LOOKAHEAD_RGS;
     private long ptr;
     private long rowGroupSizesPtr;
+    private @Nullable IoParquetFile.SyncRowGroupExtents syncExtents;
 
     public static native long createDecodeContext(long addr, long fileSize);
 
@@ -544,6 +551,44 @@ public class ParquetFileDecoder implements ParquetDecoder, ParquetRowGroupSkippe
         fileSize = 0;
     }
 
+    public void bindIoExtents(long extentsAddr) {
+        if (this.extentsAddr != extentsAddr) {
+            this.extentsAddr = extentsAddr;
+            // Update extents in place without rebinding so decode flags, progress, and
+            // aux-only / dictionary column bitmasks on decodeContextPtr remain intact.
+            if (decodeContextPtr != 0 && !isDecodeContextStale) {
+                ParquetPartitionDecoder.setExtents(decodeContextPtr, extentsAddr);
+            }
+        }
+    }
+
+    public @Nullable IoParquetFile getIoFile() {
+        return ioFile;
+    }
+
+    public long getIoGapBytes() {
+        return ioGapBytes;
+    }
+
+    public void setIoMemoryTracker(@Nullable MemoryTracker tracker) {
+        this.ioMemoryTracker = tracker;
+        if (syncExtents != null) {
+            syncExtents.setMemoryTracker(tracker);
+        }
+    }
+
+    public void unbindIoExtents() {
+        bindIoExtents(0);
+    }
+
+    private IoParquetFile.SyncRowGroupExtents ensureSyncExtents() {
+        if (syncExtents == null) {
+            syncExtents = new IoParquetFile.SyncRowGroupExtents();
+            syncExtents.setMemoryTracker(ioMemoryTracker);
+        }
+        return syncExtents;
+    }
+
     public int decodeRowGroup(
             RowGroupBuffers rowGroupBuffers,
             DirectIntList columns, // contains [parquet_column_index, column_type] pairs
@@ -552,6 +597,36 @@ public class ParquetFileDecoder implements ParquetDecoder, ParquetRowGroupSkippe
             int rowHi // high row index within the row group, exclusive
     ) {
         assert ptr != 0;
+        if (ioFile != null && extentsAddr == 0) {
+            if (columns.size() == 0) {
+                ioFile.verifyUnchanged();
+                return rowHi - rowLo;
+            }
+            final IoParquetFile.SyncRowGroupExtents se = ensureSyncExtents();
+            final long ext = se.readRowGroup(ioFile, rowGroupIndex, columns, ioGapBytes);
+            bindIoExtents(ext);
+            boolean decodedOk = false;
+            try {
+                final long context = ensureDecodeContext();
+                final int decoded = decodeRowGroup( // throws CairoException on error
+                        ptr,
+                        context,
+                        rowGroupBuffers.ptr(),
+                        columns.getAddress(),
+                        (int) (columns.size() >>> 1),
+                        rowGroupIndex,
+                        rowLo,
+                        rowHi
+                );
+                decodedOk = true;
+                return decoded;
+            } finally {
+                unbindIoExtents();
+                if (!decodedOk || !rowGroupBuffers.isMmapReferenced()) {
+                    se.releaseMemory();
+                }
+            }
+        }
         final long context = ensureDecodeContext();
         return decodeRowGroup( // throws CairoException on error
                 ptr,
@@ -683,6 +758,28 @@ public class ParquetFileDecoder implements ParquetDecoder, ParquetRowGroupSkippe
             ParquetDecodeProgress progress
     ) {
         assert ptr != 0;
+        if (ioFile != null && extentsAddr == 0) {
+            if (columns.size() == 0) {
+                ioFile.verifyUnchanged();
+                return 0L;
+            }
+            final IoParquetFile.SyncRowGroupExtents se = ensureSyncExtents();
+            final long ext = se.readRowGroup(ioFile, rowGroupIndex, columns, ioGapBytes);
+            bindIoExtents(ext);
+            try {
+                final long context = ensureDecodeContext();
+                progress.bind(context);
+                try {
+                    return windowPageBytes(ptr, context, allocator, columns.getAddress(), (int) (columns.size() >>> 1), rowGroupIndex,
+                            rowLo, rowHi);
+                } finally {
+                    ParquetDecodeProgress.unbind(context);
+                }
+            } finally {
+                unbindIoExtents();
+                se.releaseMemory();
+            }
+        }
         final long context = ensureDecodeContext();
         progress.bind(context);
         try {
@@ -704,6 +801,39 @@ public class ParquetFileDecoder implements ParquetDecoder, ParquetRowGroupSkippe
             long filteredRowsCount
     ) {
         assert ptr != 0;
+        if (ioFile != null && extentsAddr == 0) {
+            if (columns.size() == 0) {
+                ioFile.verifyUnchanged();
+                return;
+            }
+            final IoParquetFile.SyncRowGroupExtents se = ensureSyncExtents();
+            final long ext = se.readRowGroup(ioFile, rowGroupIndex, columns, ioGapBytes);
+            bindIoExtents(ext);
+            boolean decodedOk = false;
+            try {
+                final long context = ensureDecodeContext();
+                decodeRowGroupWithRowFilter(
+                        ptr,
+                        context,
+                        rowGroupBuffers.ptr(),
+                        columnOffset,
+                        columns.getAddress(),
+                        (int) (columns.size() >>> 1),
+                        rowGroupIndex,
+                        rowLo,
+                        rowHi,
+                        filteredRowsAddr,
+                        filteredRowsCount
+                );
+                decodedOk = true;
+                return;
+            } finally {
+                unbindIoExtents();
+                if (!decodedOk || !rowGroupBuffers.isMmapReferenced()) {
+                    se.releaseMemory();
+                }
+            }
+        }
         final long context = ensureDecodeContext();
         decodeRowGroupWithRowFilter(
                 ptr,
@@ -772,6 +902,39 @@ public class ParquetFileDecoder implements ParquetDecoder, ParquetRowGroupSkippe
             long filteredRowsCount
     ) {
         assert ptr != 0;
+        if (ioFile != null && extentsAddr == 0) {
+            if (columns.size() == 0) {
+                ioFile.verifyUnchanged();
+                return;
+            }
+            final IoParquetFile.SyncRowGroupExtents se = ensureSyncExtents();
+            final long ext = se.readRowGroup(ioFile, rowGroupIndex, columns, ioGapBytes);
+            bindIoExtents(ext);
+            boolean decodedOk = false;
+            try {
+                final long context = ensureDecodeContext();
+                decodeRowGroupWithRowFilterFillNulls(
+                        ptr,
+                        context,
+                        rowGroupBuffers.ptr(),
+                        columnOffset,
+                        columns.getAddress(),
+                        (int) (columns.size() >>> 1),
+                        rowGroupIndex,
+                        rowLo,
+                        rowHi,
+                        filteredRowsAddr,
+                        filteredRowsCount
+                );
+                decodedOk = true;
+                return;
+            } finally {
+                unbindIoExtents();
+                if (!decodedOk || !rowGroupBuffers.isMmapReferenced()) {
+                    se.releaseMemory();
+                }
+            }
+        }
         final long context = ensureDecodeContext();
         decodeRowGroupWithRowFilterFillNulls(
                 ptr,
@@ -818,6 +981,24 @@ public class ParquetFileDecoder implements ParquetDecoder, ParquetRowGroupSkippe
     public boolean filterByDictionaries(ParquetDictionaryFilter filter, long state, long share, int rowGroup, int rowLo, int rowHi,
                                         ParquetDecodeProgress progress, long initialKeptAddr, int initialKeptCount) {
         assert ptr != 0;
+        if (ioFile != null && extentsAddr == 0) {
+            final IoParquetFile.SyncRowGroupExtents se = ensureSyncExtents();
+            final long ext = se.readRowGroup(ioFile, rowGroup, filter.getColumns(), ioGapBytes);
+            bindIoExtents(ext);
+            try {
+                final long context = ensureDecodeContext();
+                progress.bind(context);
+                try {
+                    filter.applyFile(ptr, context, state, share, rowGroup, rowLo, rowHi, initialKeptAddr, initialKeptCount);
+                } finally {
+                    ParquetDecodeProgress.unbind(context);
+                }
+            } finally {
+                unbindIoExtents();
+                se.releaseMemory();
+            }
+            return true;
+        }
         final long context = ensureDecodeContext();
         progress.bind(context);
         try {
@@ -832,6 +1013,24 @@ public class ParquetFileDecoder implements ParquetDecoder, ParquetRowGroupSkippe
     public boolean filterByDictionariesRf(ParquetDictionaryFilter filter, int rowGroup, int rowLo, int rowHi,
                                           ParquetDecodeProgress progress) {
         assert ptr != 0;
+        if (ioFile != null && extentsAddr == 0) {
+            final IoParquetFile.SyncRowGroupExtents se = ensureSyncExtents();
+            final long ext = se.readRowGroup(ioFile, rowGroup, filter.getColumns(), ioGapBytes);
+            bindIoExtents(ext);
+            try {
+                final long context = ensureDecodeContext();
+                progress.bind(context);
+                try {
+                    filter.applyFileRf(ptr, context, rowGroup, rowLo, rowHi);
+                } finally {
+                    ParquetDecodeProgress.unbind(context);
+                }
+            } finally {
+                unbindIoExtents();
+                se.releaseMemory();
+            }
+            return true;
+        }
         final long context = ensureDecodeContext();
         progress.bind(context);
         try {
@@ -985,7 +1184,8 @@ public class ParquetFileDecoder implements ParquetDecoder, ParquetRowGroupSkippe
                 && fileAddr == other.fileAddr
                 && fileSize == other.fileSize
                 && extentsAddr == other.extentsAddr
-                && fileId == other.fileId;
+                && fileId == other.fileId
+                && ioFile == other.ioFile;
     }
 
     @Override
@@ -1138,12 +1338,46 @@ public class ParquetFileDecoder implements ParquetDecoder, ParquetRowGroupSkippe
      *
      * @param other the source decoder whose metadata will be shared (must remain valid)
      */
+    /**
+     * Binds this decoder to an explicit-IO {@link IoParquetFile} so each row group can be read into
+     * bounded per-row-group buffers without mapping the whole file or retaining an unbounded snapshot.
+     */
+    public void ofIoFile(IoParquetFile ioFile, long gapBytes) {
+        resetForRebind();
+        try {
+            if (ioFile == null) {
+                throw CairoException.critical(0).put("source IoParquetFile is null");
+            }
+            final ParquetFileDecoder source = ioFile.getDecoder();
+            if (source == null || source.ptr == 0) {
+                throw CairoException.critical(0).put("source parquet decoder is closed");
+            }
+            this.owned = false;
+            this.ioFile = ioFile;
+            this.ioGapBytes = gapBytes;
+            this.fileAddr = 0;
+            this.extentsAddr = 0;
+            this.fileSize = ioFile.getFileSize();
+            this.fileId = ioFile.getOpenId();
+            this.prefetchLookaheadRgs = 0;
+            this.ptr = source.ptr;
+            this.columnsPtr = source.columnsPtr;
+            this.rowGroupSizesPtr = source.rowGroupSizesPtr;
+            this.metadata.of(source.metadata);
+        } catch (Throwable t) {
+            destroy();
+            throw t;
+        }
+    }
+
     public void of(ParquetFileDecoder other) {
         resetForRebind();
         try {
             if (other == null || other.ptr == 0) {
                 throw CairoException.critical(0).put("source parquet decoder is closed");
             }
+            this.ioFile = other.ioFile;
+            this.ioGapBytes = other.ioGapBytes;
             this.extentsAddr = other.extentsAddr;
             this.fileAddr = other.fileAddr;
             this.fileId = other.fileId;
@@ -1152,7 +1386,9 @@ public class ParquetFileDecoder implements ParquetDecoder, ParquetRowGroupSkippe
             this.columnsPtr = other.columnsPtr;
             this.rowGroupSizesPtr = other.rowGroupSizesPtr;
             this.metadata.of(other.metadata);
-            this.prefetchLookaheadRgs = other.extentsAddr != 0 ? 0 : ParquetPartitionDecoder.DEFAULT_PREFETCH_LOOKAHEAD_RGS;
+            this.prefetchLookaheadRgs = (other.extentsAddr != 0 || other.ioFile != null)
+                    ? 0
+                    : ParquetPartitionDecoder.DEFAULT_PREFETCH_LOOKAHEAD_RGS;
             owned = false;
         } catch (Throwable t) {
             destroy();
@@ -1474,6 +1710,8 @@ public class ParquetFileDecoder implements ParquetDecoder, ParquetRowGroupSkippe
         fileSize = 0;
         extentsAddr = 0;
         fileId = 0;
+        ioFile = null;
+        ioGapBytes = 0;
         owned = false;
         metadata.clear();
         isDecodeContextStale = decodeContextPtr != 0;
@@ -1481,6 +1719,10 @@ public class ParquetFileDecoder implements ParquetDecoder, ParquetRowGroupSkippe
 
     private void destroy() {
         resetForRebind();
+        if (syncExtents != null) {
+            syncExtents.setMemoryTracker(null);
+            syncExtents = Misc.free(syncExtents);
+        }
         if (decodeContextPtr != 0) {
             destroyDecodeContext(decodeContextPtr);
             decodeContextPtr = 0;

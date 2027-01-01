@@ -696,7 +696,7 @@ final class JoinBinder implements Mutable {
         for (int i = base, n = columnIds.size(); i < n; i++) {
             final int columnId = columnIds.getQuick(i);
             for (int s = 0, m = outer.scopes.size(); s < m; s++) {
-                if (outer.scopes.getQuick(s).getColumnIndexById(columnId) > -1) {
+                if (!outer.isHidden(s) && outer.scopes.getQuick(s).getColumnIndexById(columnId) > -1) {
                     columnIds.setQuick(kept++, columnId);
                     break;
                 }
@@ -1315,12 +1315,12 @@ final class JoinBinder implements Mutable {
         if (outerPrefix == null) {
             bindUnnestColumns(model, spec, prefix, prefix, outputCount, executionContext);
         } else {
-            final ObjList<OutputSchema> outerScopes = scope.outer().scopes;
-            outerScopes.add(outerPrefix);
+            final BindScope.OuterScope outer = scope.outer();
+            outer.push(outerPrefix, true, scope.currentWithClauses);
             try {
                 bindUnnestColumns(model, spec, prefix, outerPrefix, outputCount, executionContext);
             } finally {
-                outerScopes.remove(outerScopes.size() - 1);
+                outer.pop();
             }
         }
         if (spec.hasOrdinality()) {

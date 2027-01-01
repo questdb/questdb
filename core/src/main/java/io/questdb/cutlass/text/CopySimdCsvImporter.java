@@ -58,6 +58,9 @@ import io.questdb.cutlass.text.types.TimestampAdapter;
 import io.questdb.cutlass.text.types.TimestampCompatibleAdapter;
 import io.questdb.cutlass.text.types.TypeAdapter;
 import io.questdb.griffin.batch.ParquetPartitionSink;
+import io.questdb.griffin.engine.functions.table.ParquetFooterCache;
+import io.questdb.griffin.engine.functions.table.ReadCsvFunctionFactory;
+import io.questdb.griffin.engine.functions.table.ReadCsvRecordCursorFactory;
 import io.questdb.griffin.engine.table.csv.CsvNativeDecoder;
 import io.questdb.griffin.engine.table.parquet.ParquetCompression;
 import io.questdb.log.Log;
@@ -76,6 +79,7 @@ import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.Os;
 import io.questdb.std.Unsafe;
+import io.questdb.std.Vect;
 import io.questdb.std.datetime.CommonUtils;
 import io.questdb.std.datetime.DateFormat;
 import io.questdb.std.datetime.DateLocale;
@@ -308,7 +312,19 @@ public final class CopySimdCsvImporter {
 
         final FilesFacade ff = importer.getFilesFacade();
         final Path inputFilePath = importer.getInputFilePath();
-        final long initialMtime = ff.getLastModified(inputFilePath.$());
+        long statBuf = 0;
+        final ReadCsvRecordCursorFactory.FileIdentity fileIdentity;
+        try {
+            statBuf = Unsafe.malloc(ParquetFooterCache.FILE_IDENTITY_BYTES, MemoryTag.NATIVE_PARALLEL_IMPORT);
+            fileIdentity = ReadCsvRecordCursorFactory.FileIdentity.captureFromFd(
+                    ff, fd, inputFilePath.$(), fileLength, statBuf, false
+            );
+        } catch (Throwable t) {
+            if (statBuf != 0) {
+                Unsafe.free(statBuf, ParquetFooterCache.FILE_IDENTITY_BYTES, MemoryTag.NATIVE_PARALLEL_IMPORT);
+            }
+            throw t;
+        }
         // Always stream via Rust bounded 8 MiB/worker pread on standard FilesFacadeImpl (and on
         // any file > 16 MiB) so external CSVs are never mmapped and never buffered whole in RAM.
         // Only small files under custom TestFilesFacadeImpl overrides read through ff.read into RAM.
@@ -321,6 +337,7 @@ public final class CopySimdCsvImporter {
             try {
                 inputAddr = Unsafe.malloc(fileLength, MemoryTag.NATIVE_PARALLEL_IMPORT);
             } catch (CairoException e) {
+                Unsafe.free(statBuf, ParquetFooterCache.FILE_IDENTITY_BYTES, MemoryTag.NATIVE_PARALLEL_IMPORT);
                 if (e.isOutOfMemory()) {
                     return false;
                 }
@@ -376,18 +393,23 @@ public final class CopySimdCsvImporter {
                     readOffset += bytesRead;
                 }
                 final long endLen = ff.length(fd);
-                final long endMtime = ff.getLastModified(inputFilePath.$());
-                if (endLen != fileLength || (initialMtime >= 0 && endMtime >= 0 && endMtime != initialMtime)) {
+                if (endLen < 0 || !fileIdentity.matchesOpenFdData(ff, fd, inputFilePath.$(), endLen, statBuf, false)) {
                     throw TextImportException.instance(
                             CopyImportTask.PHASE_BOUNDARY_CHECK,
                             "import file was modified concurrently during COPY [expectedLen="
                     ).put(fileLength).put(", actualLen=").put(endLen).put(']');
                 }
                 checkCancelled(circuitBreaker, CopyImportTask.PHASE_BOUNDARY_CHECK);
-                dataStart = computeDataStart(inputAddr, fileLength, importer.isForceHeader());
+                dataStart = computeDataStart(inputAddr, fileLength, importer.isForceHeader(), delimiter);
             } else {
                 checkCancelled(circuitBreaker, CopyImportTask.PHASE_BOUNDARY_CHECK);
-                dataStart = computeDataStartFromFd(ff, fd, fileLength, importer.isForceHeader());
+                if (!fileIdentity.matchesPathInode(ff, inputFilePath.$(), statBuf)) {
+                    throw TextImportException.instance(
+                            CopyImportTask.PHASE_BOUNDARY_CHECK,
+                            "import file was modified concurrently during COPY [expectedLen="
+                    ).put(fileLength).put(", actualLen=").put(ff.length(fd)).put(']');
+                }
+                dataStart = computeDataStartFromFd(ff, fd, fileLength, importer.isForceHeader(), delimiter);
             }
             if (dataStart < 0) {
                 LOG.info().$("SIMD partitioned COPY falling back to legacy importer [table=").$(tableToken)
@@ -539,8 +561,9 @@ public final class CopySimdCsvImporter {
 
             if (isUseRustFileStream && sessionPtr != 0) {
                 final long endLen = ff.length(fd);
-                final long endMtime = ff.getLastModified(inputFilePath.$());
-                if (endLen != fileLength || (initialMtime >= 0 && endMtime >= 0 && endMtime != initialMtime)) {
+                if (endLen < 0
+                        || !fileIdentity.matchesPathInode(ff, inputFilePath.$(), statBuf)
+                        || !fileIdentity.matchesOpenFdData(ff, fd, inputFilePath.$(), endLen, statBuf, false)) {
                     throw TextImportException.instance(
                             CopyImportTask.PHASE_BOUNDARY_CHECK,
                             "import file was modified concurrently during COPY [expectedLen="
@@ -1255,6 +1278,12 @@ public final class CopySimdCsvImporter {
             if (symDescsAddr != 0) {
                 Unsafe.free(symDescsAddr, symDescsBytes, MemoryTag.NATIVE_PARALLEL_IMPORT);
             }
+            if (inputAddr != 0) {
+                Unsafe.free(inputAddr, fileLength, MemoryTag.NATIVE_PARALLEL_IMPORT);
+            }
+            if (statBuf != 0) {
+                Unsafe.free(statBuf, ParquetFooterCache.FILE_IDENTITY_BYTES, MemoryTag.NATIVE_PARALLEL_IMPORT);
+            }
             if (isStagingCreated) {
                 ff.rmdir(stagingRoot);
             }
@@ -1269,9 +1298,6 @@ public final class CopySimdCsvImporter {
                 TableUtils.unregisterDirectParquetStagingDir(spillRegisteredDirName);
             }
             spillRoot.close();
-            if (inputAddr != 0) {
-                Unsafe.free(inputAddr, fileLength, MemoryTag.NATIVE_PARALLEL_IMPORT);
-            }
         }
     }
 
@@ -1291,6 +1317,7 @@ public final class CopySimdCsvImporter {
             long fd,
             LPSZ inputFilePath,
             long fileLength,
+            @Nullable ReadCsvRecordCursorFactory.FileIdentity initialIdentity,
             TextLoader textLoader,
             ExecutionCircuitBreaker circuitBreaker,
             long[] outStats
@@ -1392,12 +1419,12 @@ public final class CopySimdCsvImporter {
 
         final int numProj = projFileCols.size();
         final boolean isNanoTs = targetTsIdx >= 0 && ColumnType.isTimestampNano(writerMeta.getColumnType(targetTsIdx));
-        final long initialMtime = ff.getLastModified(inputFilePath);
 
         long bufCap = Math.min(
                 fileLength,
                 Math.max(engine.getConfiguration().getSqlCopyBufferSize(), MIN_SERIAL_SLIDING_BUF_BYTES)
         );
+        long statBuf = 0;
         long bufAddr = 0;
         long projFileColsAddr = 0;
         long projColTypesAddr = 0;
@@ -1409,6 +1436,12 @@ public final class CopySimdCsvImporter {
         final long outDescBytes = (10L + 4L * numProj) * Long.BYTES;
 
         try {
+            statBuf = Unsafe.malloc(ParquetFooterCache.FILE_IDENTITY_BYTES, MemoryTag.NATIVE_IMPORT);
+            final ReadCsvRecordCursorFactory.FileIdentity fileIdentity = initialIdentity != null
+                    ? initialIdentity
+                    : ReadCsvRecordCursorFactory.FileIdentity.captureFromFd(
+                    ff, fd, inputFilePath, fileLength, statBuf, false
+            );
             bufAddr = Unsafe.malloc(bufCap, MemoryTag.NATIVE_IMPORT);
             projFileColsAddr = Unsafe.malloc(intArrBytes, MemoryTag.NATIVE_IMPORT);
             projColTypesAddr = Unsafe.malloc(intArrBytes, MemoryTag.NATIVE_IMPORT);
@@ -1464,9 +1497,13 @@ public final class CopySimdCsvImporter {
                     }
 
                     final boolean isAtEof = fileOffset >= fileLength;
-                    long chunkStart = 0;
                     if (!isHeaderDone) {
                         final long headerStart = skipUtf8Bom(bufAddr, bufLen);
+                        if (headerStart < bufLen
+                                && ReadCsvFunctionFactory.hasMalformedHeaderQuote(bufAddr, headerStart, bufLen, delimiter)) {
+                            safeRollback(tableWriter);
+                            return false;
+                        }
                         final long nlOff = CsvNativeDecoder.findFirstUnquotedNewline(
                                 bufAddr + headerStart,
                                 bufLen - headerStart,
@@ -1483,19 +1520,24 @@ public final class CopySimdCsvImporter {
                             bufCap = newCap;
                             continue;
                         }
-                        final long dataStart = computeDataStart(bufAddr, bufLen, true);
+                        final long dataStart = computeDataStart(bufAddr, bufLen, true, delimiter);
                         if (dataStart < 0) {
                             safeRollback(tableWriter);
                             return false;
                         }
-                        chunkStart = dataStart;
                         isHeaderDone = true;
-                        if (chunkStart >= bufLen) {
+                        final long remainingAfterHeader = bufLen - dataStart;
+                        if (remainingAfterHeader <= 0) {
                             bufLen = 0;
                             continue;
                         }
+                        if (dataStart > 0) {
+                            Vect.memmove(bufAddr, bufAddr + dataStart, remainingAfterHeader);
+                            bufLen = remainingAfterHeader;
+                        }
                     }
 
+                    final long chunkStart = 0;
                     final long chunkEnd;
                     if (isAtEof) {
                         chunkEnd = bufLen;
@@ -1614,10 +1656,10 @@ public final class CopySimdCsvImporter {
                     bufLen = remaining;
                 }
 
-                // Verify file size and mtime before committing so concurrent overwrites fail cleanly.
+                // Verify file snapshot before committing so concurrent overwrites/truncations fail cleanly
+                // while safe append-only growth past a newline boundary is allowed.
                 final long endLen = ff.length(fd);
-                final long endMtime = ff.getLastModified(inputFilePath);
-                if (endLen != fileLength || (initialMtime >= 0 && endMtime >= 0 && endMtime != initialMtime)) {
+                if (endLen < 0 || !fileIdentity.matchesOpenFdData(ff, fd, inputFilePath, endLen, statBuf, false)) {
                     throw TextImportException.instance(
                             CopyImportTask.NO_PHASE,
                             "import file was modified concurrently during COPY [expectedLen="
@@ -1652,6 +1694,9 @@ public final class CopySimdCsvImporter {
             if (bufAddr != 0) {
                 Unsafe.free(bufAddr, bufCap, MemoryTag.NATIVE_IMPORT);
             }
+            if (statBuf != 0) {
+                Unsafe.free(statBuf, ParquetFooterCache.FILE_IDENTITY_BYTES, MemoryTag.NATIVE_IMPORT);
+            }
         }
     }
 
@@ -1665,12 +1710,15 @@ public final class CopySimdCsvImporter {
         ParquetWindowEncodeScheduler.checkBreaker(workerBreaker, cancelFlagAddr);
     }
 
-    private static long computeDataStart(long addr, long len, boolean hasHeader) {
+    private static long computeDataStart(long addr, long len, boolean hasHeader, byte delimiter) {
         if (!hasHeader) {
             return 0;
         }
         long start = skipUtf8Bom(addr, len);
         if (start < len) {
+            if (ReadCsvFunctionFactory.hasMalformedHeaderQuote(addr, start, len, delimiter)) {
+                return -1;
+            }
             final long nlOff = CsvNativeDecoder.findFirstUnquotedNewline(addr + start, len - start, false, true);
             final long headerEnd = nlOff < 0 ? len : start + nlOff;
             boolean isInQuote = false;
@@ -1682,6 +1730,9 @@ public final class CopySimdCsvImporter {
                     // Bare CR outside quotes inside header line: fall back cleanly to legacy lexer.
                     return -1;
                 }
+            }
+            if (isInQuote) {
+                return -1;
             }
             if (nlOff < 0) {
                 return len;
@@ -1695,7 +1746,8 @@ public final class CopySimdCsvImporter {
             FilesFacade ff,
             long fd,
             long fileLength,
-            boolean hasHeader
+            boolean hasHeader,
+            byte delimiter
     ) throws TextImportException {
         if (!hasHeader) {
             return 0;
@@ -1717,11 +1769,14 @@ public final class CopySimdCsvImporter {
                     filled += n;
                 }
                 final long start = skipUtf8Bom(bufAddr, filled);
+                if (start < filled && ReadCsvFunctionFactory.hasMalformedHeaderQuote(bufAddr, start, filled, delimiter)) {
+                    return -1;
+                }
                 final long nlOff = start < filled
                         ? CsvNativeDecoder.findFirstUnquotedNewline(bufAddr + start, filled - start, false, true)
                         : -1;
                 if (nlOff >= 0 || filled >= fileLength) {
-                    return computeDataStart(bufAddr, filled, true);
+                    return computeDataStart(bufAddr, filled, true, delimiter);
                 }
                 if (cap >= HEADER_SCAN_MAX_BYTES) {
                     return -1;

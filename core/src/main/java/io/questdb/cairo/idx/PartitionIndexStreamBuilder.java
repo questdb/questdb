@@ -889,7 +889,7 @@ public final class PartitionIndexStreamBuilder implements QuietCloseable {
             return indexedCols.size();
         }
 
-        public int getCommitMode() {
+        public int getEffectiveCommitMode() {
             return commitMode;
         }
 

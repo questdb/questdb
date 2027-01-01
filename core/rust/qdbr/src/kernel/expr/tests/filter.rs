@@ -3275,3 +3275,176 @@ fn direct_pred_fixed_widths_varchar_null_modes_and_fallbacks() {
         }
     }
 }
+
+/// Column-free multi-conjunct `AND` subtrees are marked `is_held` and planned into 1-row
+/// `Room::Ahead` registers. `filter::conjuncts` must not split them into separate per-batch
+/// conjuncts; otherwise shared subexpressions overwrite 1-row scalar registers and `CASE` /
+/// `COALESCE` fail on batches of > 8 rows.
+#[test]
+fn column_free_multi_conjunct_held_and_subtrees() {
+    use SqlType as T;
+    let tas = TestAllocatorState::new();
+    let n = 300usize;
+    let longs: Vec<i64> = (0..n as i64)
+        .map(|i| if i % 11 == 0 { LONG_NULL } else { i - 50 })
+        .collect();
+    let cols = [fixed(T::LONG, &longs)];
+    let col_oracle: Vec<u32> = (0..n)
+        .filter(|&i| longs[i] != LONG_NULL && longs[i] > 0)
+        .map(|i| i as u32)
+        .collect();
+
+    // 1. Shared subexpression inside held AND subtree:
+    //    `col > 0 AND ((:n - 1) * 10 >= 0 AND (:n - 1) >= 2)`
+    {
+        let mut w = Writer::default();
+        let col_gt = {
+            let a = w.long(0);
+            let b = w.column(0, T::LONG);
+            w.call("LT_LONG", T::BOOLEAN, &[a, b])
+        };
+        let sub1 = {
+            let b = w.bind(0, T::LONG);
+            let one = w.long(1);
+            w.call("SUB_LONG", T::LONG, &[b, one])
+        };
+        let mul1 = {
+            let ten = w.long(10);
+            w.call("MUL_LONG", T::LONG, &[sub1, ten])
+        };
+        let c1 = {
+            let z = w.long(0);
+            w.call_flags("LT_LONG", flags::NEGATED, T::BOOLEAN, &[mul1, z])
+        };
+        let sub2 = {
+            let b = w.bind(0, T::LONG);
+            let one = w.long(1);
+            w.call("SUB_LONG", T::LONG, &[b, one])
+        };
+        let c2 = {
+            let two = w.long(2);
+            w.call_flags("LT_LONG", flags::NEGATED, T::BOOLEAN, &[sub2, two])
+        };
+        let held_and = w.call("AND", T::BOOLEAN, &[c1, c2]);
+        let root = w.call("AND", T::BOOLEAN, &[col_gt, held_and]);
+        w.root(root);
+
+        for tier in tiers() {
+            let mut st = SlottedState::new(state_on(&w, tier, &tas));
+            for (bind_val, matches) in [
+                (Some(5i64), true),
+                (Some(2), false),
+                (Some(3), true),
+                (None, false),
+            ] {
+                let bytes = bind_val.map(|v| v.to_le_bytes());
+                st.bind_value(0, bytes.as_ref().map(|b| &b[..]));
+                for &share in &SHARES {
+                    let mut target = vec![u32::MAX; n];
+                    // SAFETY: `cols` stays live for the filter call.
+                    let count =
+                        unsafe { st.filter(&cols, n, share, 0, None, &mut target) }.unwrap();
+                    let exp = if matches { col_oracle.as_slice() } else { &[] };
+                    assert_eq!(
+                        &target[..count],
+                        exp,
+                        "shared held AND bind={bind_val:?} share={share} {tier:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    // 2. Column-free COALESCE inside held AND subtree:
+    //    `col > 0 AND (COALESCE(:lim, 100) > 0 AND :lim IS NULL)`
+    {
+        let mut w = Writer::default();
+        let col_gt = {
+            let a = w.long(0);
+            let b = w.column(0, T::LONG);
+            w.call("LT_LONG", T::BOOLEAN, &[a, b])
+        };
+        let coal = {
+            let b = w.bind(0, T::LONG);
+            let fallback = w.long(100);
+            w.call("COALESCE", T::LONG, &[b, fallback])
+        };
+        let c1 = {
+            let z = w.long(0);
+            w.call("LT_LONG", T::BOOLEAN, &[z, coal])
+        };
+        let c2 = {
+            let b = w.bind(0, T::LONG);
+            let null_l = w.long(LONG_NULL);
+            w.call("EQ_LONG", T::BOOLEAN, &[b, null_l])
+        };
+        let held_and = w.call("AND", T::BOOLEAN, &[c1, c2]);
+        let root = w.call("AND", T::BOOLEAN, &[col_gt, held_and]);
+        w.root(root);
+
+        for tier in tiers() {
+            let mut st = SlottedState::new(state_on(&w, tier, &tas));
+            for (bind_val, matches) in [(None, true), (Some(5i64), false), (None, true)] {
+                let bytes = bind_val.map(|v| v.to_le_bytes());
+                st.bind_value(0, bytes.as_ref().map(|b| &b[..]));
+                let mut target = vec![u32::MAX; n];
+                // SAFETY: `cols` stays live for the filter call.
+                let count =
+                    unsafe { st.filter(&cols, n, usize::MAX, 0, None, &mut target) }.unwrap();
+                let exp = if matches { col_oracle.as_slice() } else { &[] };
+                assert_eq!(
+                    &target[..count],
+                    exp,
+                    "coalesce held AND bind={bind_val:?} {tier:?}"
+                );
+            }
+        }
+    }
+
+    // 3. Column-free CASE inside held AND subtree:
+    //    `col > 0 AND (CASE WHEN :h < 12 THEN 'am' ELSE 'pm' END = 'am' AND :h >= 0)`
+    {
+        let mut w = Writer::default();
+        let col_gt = {
+            let a = w.long(0);
+            let b = w.column(0, T::LONG);
+            w.call("LT_LONG", T::BOOLEAN, &[a, b])
+        };
+        let cond = {
+            let b = w.bind(0, T::LONG);
+            let twelve = w.long(12);
+            w.call("LT_LONG", T::BOOLEAN, &[b, twelve])
+        };
+        let am = w.constant(T::VARCHAR, b"am");
+        let pm = w.constant(T::VARCHAR, b"pm");
+        let case_expr = w.call("CASE", T::VARCHAR, &[cond, am, pm]);
+        let am2 = w.constant(T::VARCHAR, b"am");
+        let c1 = w.call("EQ_VARCHAR", T::BOOLEAN, &[case_expr, am2]);
+        let c2 = {
+            let b = w.bind(0, T::LONG);
+            let z = w.long(0);
+            w.call_flags("LT_LONG", flags::NEGATED, T::BOOLEAN, &[b, z])
+        };
+        let held_and = w.call("AND", T::BOOLEAN, &[c1, c2]);
+        let root = w.call("AND", T::BOOLEAN, &[col_gt, held_and]);
+        w.root(root);
+
+        for tier in tiers() {
+            let mut st = SlottedState::new(state_on(&w, tier, &tas));
+            for (bind_val, matches) in [(Some(10i64), true), (Some(15), false), (Some(-1), false)] {
+                let bytes = bind_val.map(|v| v.to_le_bytes());
+                st.bind_value(0, bytes.as_ref().map(|b| &b[..]));
+                let mut target = vec![u32::MAX; n];
+                // SAFETY: `cols` stays live for the filter call.
+                let count =
+                    unsafe { st.filter(&cols, n, usize::MAX, 0, None, &mut target) }.unwrap();
+                let exp = if matches { col_oracle.as_slice() } else { &[] };
+                assert_eq!(
+                    &target[..count],
+                    exp,
+                    "case held AND bind={bind_val:?} {tier:?}"
+                );
+            }
+        }
+    }
+}

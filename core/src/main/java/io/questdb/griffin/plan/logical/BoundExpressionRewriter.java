@@ -153,6 +153,7 @@ public final class BoundExpressionRewriter implements Mutable {
     private final ConjunctTest otherConjuncts = this::isOtherConjunct;
     private BoundExpression foldedSubqueryTarget;
     private boolean hasOuterColumnMapped;
+    private boolean isPreservingOuterColumns;
     // Records expression sub-queries dropped by false-conjunction folds onto the resulting ConstantExpression during a
     // view definition compile so surviving WHERE clauses lend their columns while pruned expressions still drop them.
     // clear() leaves this unchanged; the caller that sets it resets it.
@@ -228,6 +229,7 @@ public final class BoundExpressionRewriter implements Mutable {
         foldedSubqueryTarget = null;
         guardedFilterProbe.clear();
         hasOuterColumnMapped = false;
+        isPreservingOuterColumns = false;
         isReplacementPlaced = false;
         outerColumnScope = null;
         removedConjunct = null;
@@ -489,6 +491,14 @@ public final class BoundExpressionRewriter implements Mutable {
      * copied; an unadopted preparation follows the replacement and only its private
      * leaves change IDs. Call only when replacing the old expression occurrence.
      */
+    public boolean isPreservingOuterColumns() {
+        return isPreservingOuterColumns;
+    }
+
+    public void setPreservingOuterColumns(boolean isPreservingOuterColumns) {
+        this.isPreservingOuterColumns = isPreservingOuterColumns;
+    }
+
     public BoundExpression remapColumns(BoundExpression expression, ProjectPlan projection) {
         return map(expression, projectionRemap.of(projection, true), false);
     }
@@ -1423,6 +1433,16 @@ public final class BoundExpressionRewriter implements Mutable {
                 final int columnId = columnIds.get(outer.getColumnId());
                 if (columnId < 0) {
                     return outer;
+                }
+                if (isPreservingOuterColumns) {
+                    final OuterColumnExpression mapped = outerColumns.next().of(
+                            columnId,
+                            outer.getDataType(),
+                            outer.getPosition(),
+                            outer.isSymbolTableStatic()
+                    );
+                    mapped.copyFoldedSubqueriesFrom(outer);
+                    return mapped;
                 }
                 final ColumnExpression mapped = columns.next().of(columnId, outer.getDataType(), outer.getPosition());
                 mapped.copyFoldedSubqueriesFrom(outer);

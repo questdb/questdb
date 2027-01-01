@@ -2164,9 +2164,9 @@ fn m6_3_evict_text_arena_bounding_oom_types_and_same_batch_cycle() {
         ];
 
         // DOUBLE key with `-0.0`, `+0.0`, canonical `NaN`, non-canonical `NaN`, `+Inf`, `-Inf`.
-        // QuestDB GROUP BY keys compare floating-point bits directly (`-0.0` distinct from `+0.0`,
-        // matching legacy record sinks); verify exact parity against both bitwise oracle AND a
-        // non-evicting reference `Grouping`.
+        // `KeyReader` canonicalizes `-0.0` to `+0.0` and all `NaN` bit patterns to canonical
+        // quiet `NaN`; verify exact parity against both canonical oracle AND a non-evicting
+        // reference `Grouping`.
         let spec_f64 = shared_spec(
             GroupSpec::new(&[(0, SqlType::DOUBLE)], &calls, &alloc).unwrap(),
             &alloc,
@@ -2206,7 +2206,11 @@ fn m6_3_evict_text_arena_bounding_oom_types_and_same_batch_cycle() {
                 5 => f64::NEG_INFINITY,
                 _ => (i as f64) * 1.5,
             };
-            let bits = f.to_bits();
+            let bits = if f.is_nan() {
+                f64::NAN.to_bits()
+            } else {
+                (f + 0.0).to_bits()
+            };
             let v = (i % 13) as i64 - 6;
             ks.push(f);
             vs.push(v);
@@ -6351,5 +6355,647 @@ fn t3_heavy_hitter_bypass_plan_variants_and_u32_varchar_ipv4_symbol() {
     }
 
     drop(alloc);
+    assert_eq!(tas.rss_mem_used(), 0);
+}
+
+/// P1-64: sole `COUNT(*)` in-place arg merge accumulates branchlessly into a flat `u32` count
+/// array across unique keys, 1.5x-10x repeats, NULL keys, high cardinality, mixed early state +
+/// arg buffers, random `GroupReader::fetch`, and fused `DirectCountTopK` (ASC & DESC).
+#[test]
+fn sole_count_star_inplace_flat_counts_and_topk_across_repeat_ratios() {
+    use crate::kernel::group::read::GroupReader;
+    use crate::kernel::row_store::{RowBatch, RowFetch};
+
+    let tas = TestAllocatorState::new();
+    let alloc = tas.allocator();
+    let calls = [agg(Function::CountStar, &[], SqlType::LONG, None)];
+    let spec = shared_spec(
+        GroupSpec::new(&[(0, SqlType::LONG)], &calls, &alloc).unwrap(),
+        &alloc,
+    );
+    assert!(spec.is_sole_count_star);
+
+    // 1. Unique, 1.5x, 2.3x, and 10x repeat ratios with NULL keys (`i64::MIN`) and mixed state+arg
+    //    buffers across 2 drivers, verifying both sequential reads and random `GroupReader::fetch`.
+    for (label, total_rows, distinct_keys, force_early_state) in [
+        ("unique", 12_000usize, 12_000usize, false),
+        ("repeat_1_5x", 15_000, 10_000, false),
+        ("repeat_2_3x_mixed_state", 18_400, 8_000, true),
+        ("repeat_10x", 20_000, 2_000, false),
+    ] {
+        let mut ks = Vec::with_capacity(total_rows);
+        let mut oracle: HashMap<i64, i64> = HashMap::new();
+        for i in 0..total_rows {
+            let k = if i % 97 == 0 {
+                i64::MIN
+            } else {
+                ((i.wrapping_mul(2654435761)) % distinct_keys) as i64 - 500
+            };
+            ks.push(k);
+            *oracle.entry(k).or_insert(0) += 1;
+        }
+
+        let mut g = Grouping::new(Arc::clone(&spec), 2, total_rows as u64, 0, &alloc).unwrap();
+        g.partitioning = Partitioning { prior_bits: 0, bits: 4 };
+        g.limits = Limits {
+            run_groups: if force_early_state { 128 } else { 16 },
+            watched_groups: if force_early_state { 256 } else { 32 },
+            max_groups: if force_early_state { 512 } else { 64 },
+            watched_rows: if force_early_state { 512 } else { 64 },
+            skipped_rows: 1 << 24,
+            compacted_rows: 1 << 24,
+        };
+        let mut d0 = GroupDriver::new(Arc::clone(&spec), &alloc).unwrap();
+        let mut d1 = GroupDriver::new(Arc::clone(&spec), &alloc).unwrap();
+        let mid = total_rows / 2;
+        for (drv, slice) in [(&mut d0, &ks[..mid]), (&mut d1, &ks[mid..])] {
+            for chunk in slice.chunks(512) {
+                let cols = [fixed_col(chunk, SqlType::LONG)];
+                let input = GroupInput {
+                    columns: &cols,
+                    rows: chunk.len(),
+                    tokens: Tokens::From(0),
+                    lasting: &[],
+                };
+                unsafe { drv.push(&g, &input) }.unwrap();
+            }
+        }
+        g.finish(&mut d0).unwrap();
+        g.finish(&mut d1).unwrap();
+        run_rounds(&g, &spec, &alloc, 2);
+
+        // Sequential read verification
+        let mut got: HashMap<i64, i64> = HashMap::new();
+        let mut reader = GroupReader::new(Arc::clone(&spec), None, &alloc).unwrap();
+        let mut batch = RowBatch::new(&alloc);
+        let mut all_ids = Vec::new();
+        for p in 0..g.parts().unwrap() {
+            reader.begin(p);
+            let mut rank = 0usize;
+            loop {
+                let prog = unsafe { reader.next(&g, &mut batch) }.unwrap();
+                let n = batch.rows();
+                if n > 0 {
+                    let cols = batch.columns();
+                    let out_k =
+                        unsafe { std::slice::from_raw_parts(cols[0].data as *const i64, n) };
+                    let out_c =
+                        unsafe { std::slice::from_raw_parts(cols[1].data as *const i64, n) };
+                    for i in 0..n {
+                        assert!(
+                            got.insert(out_k[i], out_c[i]).is_none(),
+                            "{label}: duplicate group key {}",
+                            out_k[i]
+                        );
+                        const GROUP_ROW_BITS: u32 = 44;
+                        all_ids.push(((p as u64) << GROUP_ROW_BITS) | (rank as u64));
+                        rank += 1;
+                    }
+                }
+                if prog == Progress::NeedsInput {
+                    break;
+                }
+            }
+        }
+        assert_eq!(got, oracle, "{label}: sequential counts mismatch");
+
+        // Random `GroupReader::fetch` verification across singletons + duplicates + early states
+        let mut fetch_ids: Vec<u64> = all_ids.iter().copied().step_by(7).collect();
+        fetch_ids.reverse();
+        let mut fetch = RowFetch::new(false, None, &alloc);
+        let mut fetched_got: HashMap<i64, i64> = HashMap::new();
+        for id_chunk in fetch_ids.chunks(256) {
+            let id_col = ColumnDesc {
+                layout: layout::ROW_ID,
+                data: id_chunk.as_ptr() as u64,
+                data_size: std::mem::size_of_val(id_chunk) as u64,
+                identity_step: 1,
+                ..ColumnDesc::default()
+            };
+            unsafe { fetch.add(&id_col, id_chunk.len()) }.unwrap();
+            loop {
+                let prog = unsafe { reader.fetch_step(&g, &mut fetch, &mut batch) }.unwrap();
+                match prog {
+                    Progress::NotDone => continue,
+                    Progress::HasOutput => {
+                        let n = batch.rows();
+                        if n > 0 {
+                            let cols = batch.columns();
+                            let out_k = unsafe {
+                                std::slice::from_raw_parts(cols[0].data as *const i64, n)
+                            };
+                            let out_c = unsafe {
+                                std::slice::from_raw_parts(cols[1].data as *const i64, n)
+                            };
+                            for i in 0..n {
+                                fetched_got.insert(out_k[i], out_c[i]);
+                            }
+                        }
+                        break;
+                    }
+                    other => panic!("{label}: unexpected fetch_step progress {other:?}"),
+                }
+            }
+        }
+        assert_eq!(fetched_got.len(), fetch_ids.len(), "{label}: fetch count");
+        for (k, c) in fetched_got {
+            assert_eq!(
+                oracle.get(&k),
+                Some(&c),
+                "{label}: fetch mismatch for key {k}"
+            );
+        }
+
+        // 2. Fused `DirectCountTopK` (both DESC and ASC) over the exact same data
+        for is_desc in [true, false] {
+            let sort_keys = [
+                KeyDesc {
+                    column: 1,
+                    ty: SqlType::LONG.code(),
+                    flags: if is_desc { key_flags::DESC } else { 0 },
+                    symbol_count: 0,
+                },
+                KeyDesc {
+                    column: 0,
+                    ty: SqlType::LONG.code(),
+                    flags: 0,
+                    symbol_count: 0,
+                },
+            ];
+            let out_cols = [
+                TypedColumn { column: 0, ty: SqlType::LONG.code() },
+                TypedColumn { column: 1, ty: SqlType::LONG.code() },
+            ];
+            let order_spec = order_by::Spec {
+                keys: &sort_keys,
+                dictionaries: &[0],
+                columns: &out_cols,
+                locator: None,
+                has_ids: false,
+                tie_mask: 0,
+                is_reversed: false,
+                limit: Limit { rows: 25, is_first: true, is_presorted: false },
+                skip_first: 0,
+                skip_last: 0,
+                drivers: 2,
+                expected_rows: 25,
+            };
+            let mut gt = unsafe {
+                Grouping::new_topn(
+                    Arc::clone(&spec),
+                    &order_spec,
+                    &[],
+                    2,
+                    total_rows as u64,
+                    0,
+                    &alloc,
+                )
+            }
+            .unwrap();
+            gt.partitioning = Partitioning { prior_bits: 0, bits: 4 };
+            gt.limits = g.limits;
+            let mut dt0 = GroupDriver::new(Arc::clone(&spec), &alloc).unwrap();
+            let mut dt1 = GroupDriver::new(Arc::clone(&spec), &alloc).unwrap();
+            for (drv, slice) in [(&mut dt0, &ks[..mid]), (&mut dt1, &ks[mid..])] {
+                for chunk in slice.chunks(512) {
+                    let cols = [fixed_col(chunk, SqlType::LONG)];
+                    let input = GroupInput {
+                        columns: &cols,
+                        rows: chunk.len(),
+                        tokens: Tokens::From(0),
+                        lasting: &[],
+                    };
+                    unsafe { drv.push(&gt, &input) }.unwrap();
+                }
+            }
+            gt.finish(&mut dt0).unwrap();
+            gt.finish(&mut dt1).unwrap();
+            run_rounds(&gt, &spec, &alloc, 2);
+
+            let topn_n = gt.topn_rows().unwrap();
+            let mut topn_batch = RowBatch::new(&alloc);
+            gt.topn_read(0, topn_n, &mut topn_batch).unwrap();
+            let tcols = topn_batch.columns();
+            let tk = unsafe { std::slice::from_raw_parts(tcols[0].data as *const i64, topn_n) };
+            let tc = unsafe { std::slice::from_raw_parts(tcols[1].data as *const i64, topn_n) };
+            let mut expected_sorted: Vec<(i64, i64)> =
+                oracle.iter().map(|(&k, &c)| (k, c)).collect();
+            expected_sorted.sort_by(|a, b| {
+                let ord = if is_desc {
+                    b.1.cmp(&a.1)
+                } else {
+                    a.1.cmp(&b.1)
+                };
+                ord.then_with(|| {
+                    let ak = if a.0 == i64::MIN { i64::MAX } else { a.0 };
+                    let bk = if b.0 == i64::MIN { i64::MAX } else { b.0 };
+                    ak.cmp(&bk)
+                })
+            });
+            expected_sorted.truncate(25);
+            let actual: Vec<(i64, i64)> = tk.iter().copied().zip(tc.iter().copied()).collect();
+            assert_eq!(
+                actual, expected_sorted,
+                "{label}: DirectCountTopK mismatch is_desc={is_desc}"
+            );
+        }
+    }
+
+    drop(spec);
+    drop(alloc);
+    assert_eq!(tas.rss_mem_used(), 0);
+}
+
+/// P1-106: keyed `count_distinct` under a tight query memory limit must judge compaction's
+/// duplicate ratio on newly added rows in partition 0 (not previously compacted unique pairs),
+/// so all partitions compact and the query succeeds within the limit.
+#[test]
+fn part_distinct_compacts_under_tight_memory_limit_across_partitions() {
+    use crate::kernel::group::read::GroupReader;
+    use crate::kernel::row_store::RowBatch;
+
+    let tas = TestAllocatorState::new().with_memory_tracker();
+    // 16 MiB query limit: without the P1-106 fix, repeated partition-0 probes recount previously
+    // compacted unique pairs as unique again, skipping partitions 1..255 until memory explodes.
+    tas.set_tracker_limit(16 << 20);
+    let alloc = tas.allocator();
+
+    let calls = [
+        agg(
+            Function::CountDistinct,
+            &[(1, SqlType::LONG)],
+            SqlType::LONG,
+            None,
+        ),
+        agg(Function::Sum, &[(2, SqlType::LONG)], SqlType::LONG, None),
+    ];
+    let spec = shared_spec(
+        GroupSpec::new(&[(0, SqlType::INT)], &calls, &alloc).unwrap(),
+        &alloc,
+    );
+    assert!(spec.part_distinct.is_some());
+
+    let total_rows = 1_000_000usize;
+    let g = Grouping::new(Arc::clone(&spec), 2, total_rows as u64, 0, &alloc).unwrap();
+    let mut d0 = GroupDriver::new(Arc::clone(&spec), &alloc).unwrap();
+    let mut d1 = GroupDriver::new(Arc::clone(&spec), &alloc).unwrap();
+
+    // 10 keys x ~10_007 distinct values (~100_070 unique pairs across 1,000,000 rows -> ~10x repeat).
+    let chunk_size = 4_096usize;
+    let mut keys_buf = Vec::with_capacity(chunk_size);
+    let mut vals_buf = Vec::with_capacity(chunk_size);
+    let mut sums_buf = Vec::with_capacity(chunk_size);
+    let mut oracle_sets: HashMap<i32, std::collections::HashSet<i64>> = HashMap::new();
+    let mut oracle_sums: HashMap<i32, i64> = HashMap::new();
+
+    for (batch_idx, start) in (0..total_rows).step_by(chunk_size).enumerate() {
+        let end = (start + chunk_size).min(total_rows);
+        keys_buf.clear();
+        vals_buf.clear();
+        sums_buf.clear();
+        for x in start..end {
+            let x64 = (x + 1) as i64;
+            let k = (x64 % 10) as i32;
+            let v = (x64.wrapping_mul(7919)) % 10_007;
+            keys_buf.push(k);
+            vals_buf.push(v);
+            sums_buf.push(x64);
+            oracle_sets.entry(k).or_default().insert(v);
+            *oracle_sums.entry(k).or_insert(0) += x64;
+        }
+        let cols = [
+            fixed_col(&keys_buf, SqlType::INT),
+            fixed_col(&vals_buf, SqlType::LONG),
+            fixed_col(&sums_buf, SqlType::LONG),
+        ];
+        let input = GroupInput {
+            columns: &cols,
+            rows: end - start,
+            tokens: Tokens::From(start as u64),
+            lasting: &[],
+        };
+        let drv = if batch_idx % 2 == 0 { &mut d0 } else { &mut d1 };
+        unsafe { drv.push(&g, &input) }.unwrap();
+    }
+    g.finish(&mut d0).unwrap();
+    g.finish(&mut d1).unwrap();
+    run_rounds(&g, &spec, &alloc, 2);
+
+    let mut got: HashMap<i32, (i64, i64)> = HashMap::new();
+    let mut reader = GroupReader::new(Arc::clone(&spec), None, &alloc).unwrap();
+    let mut batch = RowBatch::new(&alloc);
+    for p in 0..g.parts().unwrap() {
+        reader.begin(p);
+        loop {
+            let prog = unsafe { reader.next(&g, &mut batch) }.unwrap();
+            let n = batch.rows();
+            if n > 0 {
+                let cols = batch.columns();
+                let out_k = unsafe { std::slice::from_raw_parts(cols[0].data as *const i32, n) };
+                let out_u = unsafe { std::slice::from_raw_parts(cols[1].data as *const i64, n) };
+                let out_s = unsafe { std::slice::from_raw_parts(cols[2].data as *const i64, n) };
+                for i in 0..n {
+                    got.insert(out_k[i], (out_u[i], out_s[i]));
+                }
+            }
+            if prog == Progress::NeedsInput {
+                break;
+            }
+        }
+    }
+    assert_eq!(got.len(), oracle_sets.len());
+    for (k, set) in &oracle_sets {
+        assert_eq!(
+            got.get(k),
+            Some(&(set.len() as i64, oracle_sums[k])),
+            "mismatch for key {k}"
+        );
+    }
+
+    drop((batch, reader, d0, d1, g, spec, alloc));
+    assert_eq!(tas.tracker_used(), 0);
+}
+
+/// Blocker 4 regression: unkeyed `COUNT(DISTINCT)` where Driver 0 calls `begin(0)` + `finish`
+/// with 0 pushed rows while Drivers 1 & 2 push overlapping values must sync Driver 0's empty
+/// destination heaps to `grouping.distinct_seed` before `merge_morsels_step` merges into them.
+#[test]
+fn unkeyed_count_distinct_empty_morsel_zero_matches_seed() {
+    use crate::kernel::group::read::GroupReader;
+    use crate::kernel::row_store::RowBatch;
+
+    let tas = TestAllocatorState::new();
+    let alloc = tas.allocator();
+
+    let calls = [agg(
+        Function::CountDistinct,
+        &[(0, SqlType::LONG)],
+        SqlType::LONG,
+        None,
+    )];
+    let spec = shared_spec(GroupSpec::new(&[], &calls, &alloc).unwrap(), &alloc);
+
+    // Run both small (`Set::merge`, `< LARGE_STATE_BYTES`) and large (`Union::of` / cooperative
+    // merge, `>= LARGE_STATE_BYTES`) cardinalities.
+    for (per_driver, overlap) in [(200usize, 100usize), (40_000usize, 15_000usize)] {
+        let g = Grouping::new(Arc::clone(&spec), 3, 0, 0, &alloc).unwrap();
+        let mut d0 = GroupDriver::new(Arc::clone(&spec), &alloc).unwrap();
+        let mut d1 = GroupDriver::new(Arc::clone(&spec), &alloc).unwrap();
+        let mut d2 = GroupDriver::new(Arc::clone(&spec), &alloc).unwrap();
+
+        // Driver 0 opens morsel 0 (`begin(0)`) and finishes with ZERO rows pushed.
+        d0.begin(0).unwrap();
+        g.finish(&mut d0).unwrap();
+
+        let v1: Vec<i64> = (0..per_driver as i64).collect();
+        let v2: Vec<i64> =
+            ((per_driver - overlap) as i64..(2 * per_driver - overlap) as i64).collect();
+        let expected_distinct = (2 * per_driver - overlap) as i64;
+
+        d1.begin(1).unwrap();
+        for chunk in v1.chunks(4_096) {
+            let cols = [fixed_col(chunk, SqlType::LONG)];
+            let input = GroupInput {
+                columns: &cols,
+                rows: chunk.len(),
+                tokens: Tokens::From(0),
+                lasting: &[],
+            };
+            unsafe { d1.push(&g, &input) }.unwrap();
+        }
+        g.finish(&mut d1).unwrap();
+
+        d2.begin(2).unwrap();
+        for chunk in v2.chunks(4_096) {
+            let cols = [fixed_col(chunk, SqlType::LONG)];
+            let input = GroupInput {
+                columns: &cols,
+                rows: chunk.len(),
+                tokens: Tokens::From(0),
+                lasting: &[],
+            };
+            unsafe { d2.push(&g, &input) }.unwrap();
+        }
+        g.finish(&mut d2).unwrap();
+
+        run_rounds(&g, &spec, &alloc, 3);
+        assert_eq!(g.count().unwrap(), 1);
+
+        let mut reader = GroupReader::new(Arc::clone(&spec), None, &alloc).unwrap();
+        let mut batch = RowBatch::new(&alloc);
+        let mut got = Vec::new();
+        for p in 0..g.parts().unwrap() {
+            reader.begin(p);
+            loop {
+                let prog = unsafe { reader.next(&g, &mut batch) }.unwrap();
+                let n = batch.rows();
+                if n > 0 {
+                    let cols = batch.columns();
+                    let vals = unsafe { std::slice::from_raw_parts(cols[0].data as *const i64, n) };
+                    got.extend_from_slice(vals);
+                }
+                if prog == Progress::NeedsInput {
+                    break;
+                }
+            }
+        }
+        assert_eq!(
+            got,
+            vec![expected_distinct],
+            "unkeyed COUNT(DISTINCT) empty morsel 0 mismatch for per_driver={per_driver}"
+        );
+        drop((batch, reader, d0, d1, d2, g));
+    }
+
+    drop((spec, alloc));
+    assert_eq!(tas.rss_mem_used(), 0);
+}
+
+/// Blocker 7 regression: single-key (`order_spec.keys.len() == 1`) `DirectCountTopK` over sole
+/// `COUNT(*)` (`InPlaceArgGroups::has_arg_counts()`) for both DESC and ASC, including ties and
+/// all-duplicate ASC inputs.
+#[test]
+fn sole_count_star_direct_count_topn_single_key_asc_and_desc_with_ties() {
+    use crate::kernel::row_store::RowBatch;
+
+    let tas = TestAllocatorState::new();
+    let alloc = tas.allocator();
+    let calls = [agg(Function::CountStar, &[], SqlType::LONG, None)];
+    let spec = shared_spec(
+        GroupSpec::new(&[(0, SqlType::LONG)], &calls, &alloc).unwrap(),
+        &alloc,
+    );
+    assert!(spec.is_sole_count_star);
+
+    // Case A: mix of tied heavy duplicates (count 12 x4, count 8 x4, count 3 x4) + 4,000 singletons.
+    let mut mixed_ks = Vec::new();
+    for k in 0..4i64 {
+        for _ in 0..12 {
+            mixed_ks.push(k);
+        }
+    }
+    for k in 10..14i64 {
+        for _ in 0..8 {
+            mixed_ks.push(k);
+        }
+    }
+    for k in 20..24i64 {
+        for _ in 0..3 {
+            mixed_ks.push(k);
+        }
+    }
+    for k in 10_000..14_000i64 {
+        mixed_ks.push(k);
+    }
+
+    // Case B: all-duplicate keys (counts 2, 3, 5, 9 — zero singletons) so ASC exercises the
+    // `arg_counts` duplicate loop (`cnt >= 2 && cnt <= max_allowed`) with ties!
+    let mut dup_only_ks = Vec::new();
+    for k in 0..6i64 {
+        for _ in 0..2 {
+            dup_only_ks.push(k);
+        }
+    }
+    for k in 100..106i64 {
+        for _ in 0..3 {
+            dup_only_ks.push(k);
+        }
+    }
+    for k in 200..600i64 {
+        for _ in 0..5 {
+            dup_only_ks.push(k);
+        }
+    }
+    for k in 1_000..1_006i64 {
+        for _ in 0..9 {
+            dup_only_ks.push(k);
+        }
+    }
+
+    for (label, ks, limit_rows) in [
+        ("mixed_with_ties", mixed_ks.as_slice(), 10usize),
+        ("dup_only_with_ties", dup_only_ks.as_slice(), 10usize),
+    ] {
+        let mut oracle: HashMap<i64, i64> = HashMap::new();
+        for &k in ks {
+            *oracle.entry(k).or_insert(0) += 1;
+        }
+        let mut expected_desc: Vec<i64> = oracle.values().copied().collect();
+        expected_desc.sort_unstable_by(|a, b| b.cmp(a));
+        expected_desc.truncate(limit_rows);
+        let mut expected_asc: Vec<i64> = oracle.values().copied().collect();
+        expected_asc.sort_unstable();
+        expected_asc.truncate(limit_rows);
+
+        for is_desc in [true, false] {
+            // Single sort key (`keys.len() == 1`) -> enters `DirectCountTopK` (`has_direct_count_topn`).
+            let sort_keys = [KeyDesc {
+                column: 1,
+                ty: SqlType::LONG.code(),
+                flags: if is_desc { key_flags::DESC } else { 0 },
+                symbol_count: 0,
+            }];
+            let out_cols = [
+                TypedColumn { column: 0, ty: SqlType::LONG.code() },
+                TypedColumn { column: 1, ty: SqlType::LONG.code() },
+            ];
+            let order_spec = order_by::Spec {
+                keys: &sort_keys,
+                dictionaries: &[0],
+                columns: &out_cols,
+                locator: None,
+                has_ids: false,
+                tie_mask: 0,
+                is_reversed: false,
+                limit: Limit {
+                    rows: limit_rows as u64,
+                    is_first: true,
+                    is_presorted: false,
+                },
+                skip_first: 0,
+                skip_last: 0,
+                drivers: 2,
+                expected_rows: limit_rows as u64,
+            };
+            let mut gt = unsafe {
+                Grouping::new_topn(
+                    Arc::clone(&spec),
+                    &order_spec,
+                    &[],
+                    2,
+                    ks.len() as u64,
+                    0,
+                    &alloc,
+                )
+            }
+            .unwrap();
+            assert!(
+                gt.has_direct_count_topn(),
+                "{label}: single-key COUNT(*) Top-N must activate DirectCountTopK"
+            );
+            gt.partitioning = Partitioning { prior_bits: 0, bits: 4 };
+            gt.limits = Limits {
+                run_groups: 32,
+                watched_groups: 64,
+                max_groups: 64,
+                watched_rows: 128,
+                skipped_rows: 1 << 20,
+                compacted_rows: 1 << 20,
+            };
+            let mid = ks.len() / 2;
+            let mut d0 = GroupDriver::new(Arc::clone(&spec), &alloc).unwrap();
+            let mut d1 = GroupDriver::new(Arc::clone(&spec), &alloc).unwrap();
+            for (drv, slice) in [(&mut d0, &ks[..mid]), (&mut d1, &ks[mid..])] {
+                for chunk in slice.chunks(256) {
+                    let cols = [fixed_col(chunk, SqlType::LONG)];
+                    let input = GroupInput {
+                        columns: &cols,
+                        rows: chunk.len(),
+                        tokens: Tokens::From(0),
+                        lasting: &[],
+                    };
+                    unsafe { drv.push(&gt, &input) }.unwrap();
+                }
+            }
+            gt.finish(&mut d0).unwrap();
+            gt.finish(&mut d1).unwrap();
+            run_rounds(&gt, &spec, &alloc, 2);
+
+            let topn_n = gt.topn_rows().unwrap();
+            assert_eq!(topn_n, limit_rows, "{label}: is_desc={is_desc}");
+            let mut topn_batch = RowBatch::new(&alloc);
+            gt.topn_read(0, topn_n, &mut topn_batch).unwrap();
+            let tcols = topn_batch.columns();
+            let tk = unsafe { std::slice::from_raw_parts(tcols[0].data as *const i64, topn_n) };
+            let tc = unsafe { std::slice::from_raw_parts(tcols[1].data as *const i64, topn_n) };
+
+            let mut seen_keys = std::collections::HashSet::new();
+            for i in 0..topn_n {
+                assert!(
+                    seen_keys.insert(tk[i]),
+                    "{label}: duplicate key {} in DirectCountTopK is_desc={is_desc}",
+                    tk[i]
+                );
+                assert_eq!(
+                    oracle.get(&tk[i]),
+                    Some(&tc[i]),
+                    "{label}: wrong count for key {} is_desc={is_desc}",
+                    tk[i]
+                );
+            }
+            let expected_counts = if is_desc {
+                &expected_desc
+            } else {
+                &expected_asc
+            };
+            assert_eq!(
+                tc,
+                expected_counts.as_slice(),
+                "{label}: DirectCountTopK counts mismatch is_desc={is_desc}"
+            );
+        }
+    }
+
+    drop((spec, alloc));
     assert_eq!(tas.rss_mem_used(), 0);
 }

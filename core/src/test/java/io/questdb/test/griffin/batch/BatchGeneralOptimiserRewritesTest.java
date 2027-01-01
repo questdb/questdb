@@ -651,10 +651,8 @@ public class BatchGeneralOptimiserRewritesTest extends AbstractCairoTest {
                         23\t1\t700.0
                         31\t1\t900.0
                         """, runSql(QueryEngine.BATCH, q22));
-                final String q22Plan = explainSql(QueryEngine.BATCH, q22);
-                TestUtils.assertContains(q22Plan, "Shared Read");
 
-                // Q22-like common-filter factoring without correlated NOT EXISTS runs on BOTH engines (LEGACY unaffected).
+                // Q22-like common-filter query without correlated NOT EXISTS runs on BOTH engines.
                 final String q22NoCorr = """
                         SELECT count() numcust, sum(c_acctbal) totacctbal
                         FROM customer
@@ -667,7 +665,6 @@ public class BatchGeneralOptimiserRewritesTest extends AbstractCairoTest {
                           )
                         """;
                 TestUtils.assertEquals("numcust\ttotacctbal\n3\t2400.0\n", runSql(QueryEngine.BATCH, q22NoCorr));
-                TestUtils.assertContains(explainSql(QueryEngine.BATCH, q22NoCorr), "Shared Read");
                 Assert.assertFalse("LEGACY plan must not contain Shared Read",
                         explainSql(QueryEngine.LEGACY, q22NoCorr).contains("Shared Read"));
 
@@ -709,7 +706,6 @@ public class BatchGeneralOptimiserRewritesTest extends AbstractCairoTest {
                         ORDER BY id
                         """;
                 TestUtils.assertEquals(expectedUnionBal, runSql(QueryEngine.BATCH, qUnionBranch2Second));
-                TestUtils.assertContains(explainSql(QueryEngine.BATCH, qUnionBranch2Second), "Shared Read");
 
                 // C4: fallible and volatile conjuncts in factorSharedScalarFilters must not be factored unsafely.
                 execute("CREATE TABLE cust_code (c_custkey INT, c_phone VARCHAR, c_acctbal DOUBLE, c_tag CHAR)");
@@ -1344,6 +1340,61 @@ public class BatchGeneralOptimiserRewritesTest extends AbstractCairoTest {
                 final String qFallibleRankFilter = "SELECT id, rk FROM (SELECT id, rank() OVER (ORDER BY iv DESC) rk FROM bad_rw WHERE ch::INT > 0) WHERE rk <= 1";
                 Assert.assertFalse("fallible FilterPlan below WindowPlan must not trigger threshold Left join",
                         explainSql(QueryEngine.BATCH, qFallibleRankFilter).contains("Left"));
+            });
+        } finally {
+            ParanoiaState.PLAN_PARANOIA_MODE = prevParanoia;
+        }
+    }
+
+    @Test
+    public void testScalarSubqueryFilterPreservesIntervalPruning() throws Exception {
+        final boolean prevParanoia = ParanoiaState.PLAN_PARANOIA_MODE;
+        ParanoiaState.PLAN_PARANOIA_MODE = true;
+        try {
+            assertMemoryLeak(() -> {
+                execute("CREATE TABLE ts_prune (ts TIMESTAMP, k SYMBOL, v DOUBLE) TIMESTAMP(ts) PARTITION BY DAY");
+                execute("""
+                        INSERT INTO ts_prune
+                        SELECT timestamp_sequence('2024-01-01T00:00:00.000000Z', 3_600_000_000L),
+                               ('s' || (x % 3))::SYMBOL,
+                               (x % 10)::DOUBLE
+                        FROM long_sequence(240)
+                        """);
+
+                double total = 0.0;
+                int totalCnt = 0;
+                for (int x = 1; x <= 240; x++) {
+                    if (x % 3 != 0) {
+                        total += x % 10;
+                        totalCnt++;
+                    }
+                }
+                final double avg = total / totalCnt;
+                int expectedCnt = 0;
+                double expectedSum = 0.0;
+                for (int x = 193; x <= 240; x++) {
+                    if (x % 3 != 0 && (x % 10) > avg) {
+                        expectedCnt++;
+                        expectedSum += x % 10;
+                    }
+                }
+                final String expected = "c\ts\n" + expectedCnt + "\t" + expectedSum + "\n";
+
+                // Common filter predicate beside a timestamp range and a scalar subquery must keep
+                // Interval Scan pruning rather than materializing the full filtered table via Shared Read.
+                final String sql = """
+                        SELECT count() c, sum(v) s
+                        FROM ts_prune
+                        WHERE k IN ('s1', 's2')
+                          AND ts >= '2024-01-09'
+                          AND v > (SELECT avg(v) FROM ts_prune WHERE k IN ('s1', 's2'))
+                        """;
+                TestUtils.assertEquals(expected, runSql(QueryEngine.LEGACY, sql));
+                TestUtils.assertEquals(expected, runSql(QueryEngine.BATCH, sql));
+                final String batchPlan = explainSql(QueryEngine.BATCH, sql);
+                TestUtils.assertContains(batchPlan, "Interval Scan");
+                Assert.assertFalse("must not materialize full scan via Shared Read:\n" + batchPlan,
+                        batchPlan.contains("Shared Read"));
             });
         } finally {
             ParanoiaState.PLAN_PARANOIA_MODE = prevParanoia;

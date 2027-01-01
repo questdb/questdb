@@ -45,7 +45,9 @@ use crate::kernel::error::{KernelError, KernelResult};
 use crate::kernel::expr::vector::{Sel, Vector};
 use crate::kernel::group::spec::{DistinctValueKind, GroupSpec, PartDistinctSpec};
 use crate::kernel::group::table::GroupRun;
-use crate::kernel::hash::{finish_columns, fold_word, hash_word, COLUMNS_SEED};
+#[cfg(test)]
+use crate::kernel::hash::COLUMNS_SEED;
+use crate::kernel::hash::{finish_columns, fold_word, hash_word};
 #[cfg(not(target_arch = "aarch64"))]
 use crate::kernel::hash::{finish_hashes, fold_words};
 use crate::kernel::key_columns::{KeyForm, StoredWord};
@@ -97,18 +99,9 @@ pub(super) fn min_switch_room(part: Partitioning) -> usize {
     part.count().saturating_mul(4_096).saturating_add(64 << 10)
 }
 
-/// Generates a non-deterministic per-execution 64-bit hash seed so crafted colliding `(key, val)`
-/// inputs cannot concentrate pairs into one partition or dedup bucket chain (P1-55).
+/// Generates a per-execution 64-bit hash seed for partitioned distinct hashing.
 pub(super) fn next_execution_seed() -> u64 {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use std::time::{SystemTime, UNIX_EPOCH};
-    static EXEC_COUNTER: AtomicU64 = AtomicU64::new(1);
-    let seq = EXEC_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0u64, |d| d.as_nanos() as u64);
-    let addr = (&raw const seq) as u64;
-    finish_columns(fold_word(fold_word(COLUMNS_SEED ^ nanos, seq), addr))
+    crate::kernel::hash::next_execution_seed()
 }
 
 /// Scalar definition of the seeded 64-bit pair hash for `(group_key, distinct_val)`.

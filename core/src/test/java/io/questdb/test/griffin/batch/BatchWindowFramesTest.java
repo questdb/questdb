@@ -886,6 +886,57 @@ public class BatchWindowFramesTest extends AbstractBatchEngineTest {
     }
 
     @Test
+    public void testRangeZeroOffsetExcludeGroupEmptyFrame() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE rz (id INT, k INT, kd DOUBLE, dec DECIMAL(10, 2), ts TIMESTAMP)");
+            execute("""
+                    INSERT INTO rz VALUES
+                        (1, 10, 1.0, 1.00m, '2024-01-01T00:00:00.000000Z'),
+                        (2, 10, 1.0, 1.00m, '2024-01-01T00:00:00.000000Z'),
+                        (3, 20, 2.0, 2.00m, '2024-01-01T00:00:01.000000Z')
+                    """);
+
+            withBatchEngine(() -> {
+                // Zero-offset RANGE frames with EXCLUDE GROUP are always empty; verify both function orders
+                // beside non-empty peer frames, plus EXCLUDE CURRENT ROW (non-empty when peers exist).
+                assertBatchQuery("""
+                        SELECT id,
+                               count(*) OVER (ORDER BY k RANGE BETWEEN 0 PRECEDING AND 0 FOLLOWING EXCLUDE GROUP) AS eg_first,
+                               count(*) OVER (ORDER BY k RANGE BETWEEN CURRENT ROW AND CURRENT ROW) AS cur_second,
+                               count(*) OVER (ORDER BY k RANGE BETWEEN 0 PRECEDING AND CURRENT ROW EXCLUDE GROUP) AS eg_lo,
+                               count(*) OVER (ORDER BY k RANGE BETWEEN CURRENT ROW AND 0 FOLLOWING EXCLUDE GROUP) AS eg_hi,
+                               sum(id) OVER (ORDER BY k RANGE BETWEEN 0 PRECEDING AND 0 FOLLOWING EXCLUDE GROUP) AS eg_sum,
+                               count(*) OVER (ORDER BY k RANGE BETWEEN 0 PRECEDING AND 0 FOLLOWING EXCLUDE CURRENT ROW) AS ecr
+                        FROM rz
+                        ORDER BY id
+                        """, """
+                        id\teg_first\tcur_second\teg_lo\teg_hi\teg_sum\tecr
+                        1\t0\t2\t0\t0\tnull\t1
+                        2\t0\t2\t0\t0\tnull\t1
+                        3\t0\t1\t0\t0\tnull\t0
+                        """);
+
+                // Reversed order in SELECT (non-empty frame first, zero-offset EXCLUDE GROUP second) plus DOUBLE/DECIMAL/TIMESTAMP.
+                assertBatchQuery("""
+                        SELECT id,
+                               count(*) OVER (ORDER BY k RANGE BETWEEN CURRENT ROW AND CURRENT ROW) AS cur_first,
+                               count(*) OVER (ORDER BY k RANGE BETWEEN 0 PRECEDING AND 0 FOLLOWING EXCLUDE GROUP) AS eg_second,
+                               count(*) OVER (ORDER BY kd RANGE BETWEEN 0.0 PRECEDING AND 0.0 FOLLOWING EXCLUDE GROUP) AS eg_dbl,
+                               count(*) OVER (ORDER BY dec RANGE BETWEEN 0.00m PRECEDING AND 0.00m FOLLOWING EXCLUDE GROUP) AS eg_dec,
+                               count(*) OVER (ORDER BY ts RANGE BETWEEN 0 SECOND PRECEDING AND 0 SECOND FOLLOWING EXCLUDE GROUP) AS eg_ts
+                        FROM rz
+                        ORDER BY id
+                        """, """
+                        id\tcur_first\teg_second\teg_dbl\teg_dec\teg_ts
+                        1\t2\t0\t0\t0\t0
+                        2\t2\t0\t0\t0\t0
+                        3\t1\t0\t0\t0\t0
+                        """);
+            });
+        });
+    }
+
+    @Test
     public void testMultiPieceParallelAndFloatDoubleInfinitiesNan() throws Exception {
         assertMemoryLeak(() -> {
             // 1. FLOAT and DOUBLE ORDER BY keys with real -Infinity, -1.0, -0.0, +0.0, 1.0, +Infinity, NaN

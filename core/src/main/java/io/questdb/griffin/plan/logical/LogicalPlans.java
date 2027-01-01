@@ -2551,10 +2551,12 @@ public final class LogicalPlans {
                     groupingStability(aggregate, isParallelGroupByEnabled, readColumnIds, isTemporalJoinAllowed, memo);
             case SampleByPlan sampleBy ->
                     sampleByStability(sampleBy, isParallelGroupByEnabled, readColumnIds, isTemporalJoinAllowed, memo);
-            case FillPlan fill -> fillStability(fill, isParallelGroupByEnabled, readColumnIds, isTemporalJoinAllowed, memo);
+            case FillPlan fill ->
+                    fillStability(fill, isParallelGroupByEnabled, readColumnIds, isTemporalJoinAllowed, memo);
             case LatestByPlan latestBy ->
                     stability(latestBy.getChild(), isParallelGroupByEnabled, readColumnIds, isTemporalJoinAllowed, memo) == SEQUENCE_STABLE ? RESULT_STABLE : 0;
-            case JoinPlan join -> joinStability(join, isParallelGroupByEnabled, readColumnIds, isTemporalJoinAllowed, memo);
+            case JoinPlan join ->
+                    joinStability(join, isParallelGroupByEnabled, readColumnIds, isTemporalJoinAllowed, memo);
             case WindowPlan window ->
                     windowStability(window, isParallelGroupByEnabled, readColumnIds, isTemporalJoinAllowed, memo);
             case DistinctPlan distinct ->
@@ -2568,10 +2570,11 @@ public final class LogicalPlans {
             case DomainReadPlan read -> isTemporalJoinAllowed && read.getProducer() != null
                     && (stability(read.getProducer(), isParallelGroupByEnabled, null, true, memo) & RESULT_STABLE) != 0
                     ? RESULT_STABLE : 0;
-            case SourceReadPlan read -> isTemporalJoinAllowed && read.getSource() != null && read.getSource().getInput() != null
-                    && isStable(read.getSource().getKeyFilter())
-                    && (stability(read.getSource().getInput(), isParallelGroupByEnabled, null, true, memo) & RESULT_STABLE) != 0
-                    ? RESULT_STABLE : 0;
+            case SourceReadPlan read ->
+                    isTemporalJoinAllowed && read.getSource() != null && read.getSource().getInput() != null
+                            && isStable(read.getSource().getKeyFilter())
+                            && (stability(read.getSource().getInput(), isParallelGroupByEnabled, null, true, memo) & RESULT_STABLE) != 0
+                            ? RESULT_STABLE : 0;
             case HorizonJoinPlan _, SharedReadPlan _, WindowJoinPlan _ -> 0;
         };
         if (memo != null && readColumnIds == null) {

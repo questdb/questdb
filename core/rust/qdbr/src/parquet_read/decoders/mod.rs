@@ -35,6 +35,7 @@ pub(crate) mod unpack;
 
 use crate::parquet::error::{fmt_err, ParquetResult};
 
+pub(crate) use self::dictionary::{parse_var_dict_spans, CachedVarDict};
 pub use self::dictionary::{
     BasePrimitiveDictDecoder, BaseVarDictDecoder, ConvertablePrimitiveDictDecoder,
     FixedDictDecoder, PrimitiveDictDecoder, RleLocalIsGlobalSymbolDictDecoder, VarDictDecoder,
@@ -47,9 +48,8 @@ pub(crate) use delta_length_array::DeltaLengthValues;
 pub use delta_length_array::{DeltaLAAuxOnlyDecoder, DeltaLAVarcharSliceDecoder};
 pub use plain::{PlainBooleanDecoder, PlainPrimitiveDecoder};
 pub use rle::{RepeatN, RleBooleanDecoder, RleIterator};
-pub(crate) use rle_dict_codes::{
-    build_dict_aux_entries, is_eligible_dict_len, next_dict_id, RleDictCodesDecoder,
-};
+pub(crate) use rle_dict_codes::{is_eligible_dict_len, next_dict_id, RleDictCodesDecoder};
+pub(crate) use rle_dict_varchar_slice::build_varchar_slice_dict_aux;
 pub use rle_dict_varchar_slice::RleDictVarcharSliceDecoder;
 pub use rle_dictionary::RleDictionaryDecoder;
 

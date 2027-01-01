@@ -249,6 +249,9 @@ final class CountDistinctSymbol implements BatchOperator {
                 return false;
             }
             final int layout = view.getLayout();
+            if (layout == ColumnView.LAYOUT_UNREAD) {
+                throw ColumnView.unreadColumnError();
+            }
             if (layout == ColumnView.LAYOUT_ABSENT) {
                 return knownCount == 0 && !view.hasRowErrors();
             }
@@ -645,7 +648,11 @@ final class CountDistinctSymbol implements BatchOperator {
                 int known = knownCounts.get(c);
                 if (known == UNINIT_SYMBOL_COUNT) {
                     // Never resolve UNKNOWN from an empty or absent-column batch; wait for a real column batch.
-                    if (rowCount > 0 && view.getLayout() != ColumnView.LAYOUT_ABSENT) {
+                    final int viewLayout = view.getLayout();
+                    if (rowCount > 0 && viewLayout == ColumnView.LAYOUT_UNREAD) {
+                        throw ColumnView.unreadColumnError();
+                    }
+                    if (rowCount > 0 && viewLayout != ColumnView.LAYOUT_ABSENT) {
                         final SymbolTable st = view.getSymbolTable();
                         final StaticSymbolTable staticTable = st != null ? st.getStaticSymbolTable() : null;
                         known = staticTable != null ? staticTable.getSymbolCount() : UNKNOWN_SYMBOL_COUNT;

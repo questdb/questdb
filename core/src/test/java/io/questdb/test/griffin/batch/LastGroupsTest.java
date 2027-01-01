@@ -337,6 +337,72 @@ public class LastGroupsTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testDistinctTimestampAndKeyNegativeLimit() throws Exception {
+        run((engine, compiler, context) -> {
+            engine.execute("""
+                    CREATE TABLE w (ts TIMESTAMP, a INT) TIMESTAMP(ts) PARTITION BY DAY
+                    """, context);
+            engine.execute("""
+                    INSERT INTO w VALUES
+                        ('2024-01-01T00:00:01.000000Z', 1),
+                        ('2024-01-01T00:00:01.000000Z', 2),
+                        ('2024-01-01T00:00:02.000000Z', 10),
+                        ('2024-01-01T00:00:02.000000Z', 20),
+                        ('2024-01-01T00:00:02.000000Z', 10),
+                        ('2024-01-01T00:00:03.000000Z', 100),
+                        ('2024-01-01T00:00:03.000000Z', 200),
+                        ('2024-01-01T00:00:03.000000Z', 300)
+                    """, context);
+
+            final QueryEngine previousEngine = context.getQueryEngine();
+            try {
+                context.setQueryEngine(QueryEngine.BATCH);
+                final String baseSql = "SELECT DISTINCT ts, a FROM w ORDER BY ts";
+                final List<String> all = lines(compiler, context, baseSql);
+                Assert.assertEquals(7, all.size());
+                // Distinct rows at each timestamp must remain in ascending timestamp order under negative LIMIT.
+                for (int n : new int[]{1, 2, 3, 4, 5, 7, 10}) {
+                    final String limited = baseSql + " LIMIT -" + n;
+                    final List<String> actual = lines(compiler, context, limited);
+                    final int expectedSize = Math.min(n, all.size());
+                    Assert.assertEquals(limited, expectedSize, actual.size());
+                    // Compare timestamp column order (and exact tail slice for ordered tie-breaking).
+                    Assert.assertEquals(limited + " timestamps",
+                            keys(all.subList(all.size() - expectedSize, all.size()), 1),
+                            keys(actual, 1));
+                }
+                final List<String> rangeActual = lines(compiler, context, baseSql + " LIMIT -5, -2");
+                Assert.assertEquals(3, rangeActual.size());
+                Assert.assertEquals(keys(all.subList(2, 5), 1), keys(rangeActual, 1));
+
+                // Deterministic tie-broken variant with ORDER BY ts, a LIMIT -n.
+                final String orderedSql = "SELECT DISTINCT ts, a FROM w ORDER BY ts, a";
+                final List<String> allOrdered = lines(compiler, context, orderedSql);
+                for (int n : new int[]{1, 2, 3, 5}) {
+                    final String limited = orderedSql + " LIMIT -" + n;
+                    Assert.assertEquals(limited, allOrdered.subList(allOrdered.size() - n, allOrdered.size()), lines(compiler, context, limited));
+                }
+                Assert.assertEquals(allOrdered.subList(2, 5), lines(compiler, context, orderedSql + " LIMIT -5, -2"));
+
+                // Larger table with timestamp ties across partitions.
+                createTies(engine, context);
+                final String tiesSql = "SELECT DISTINCT ts, a FROM ties ORDER BY ts";
+                final List<String> tiesAll = lines(compiler, context, tiesSql);
+                for (int n : new int[]{1, 3, 10, 50}) {
+                    final String limited = tiesSql + " LIMIT -" + n;
+                    final List<String> actual = lines(compiler, context, limited);
+                    Assert.assertEquals(limited, n, actual.size());
+                    Assert.assertEquals(limited + " timestamps",
+                            keys(tiesAll.subList(tiesAll.size() - n, tiesAll.size()), 1),
+                            keys(actual, 1));
+                }
+            } finally {
+                context.setQueryEngine(previousEngine);
+            }
+        });
+    }
+
+    @Test
     public void testLastGroupsOfTime() throws Exception {
         run((engine, compiler, context) -> {
             final long[] hourSums = hourlySumsOfT();

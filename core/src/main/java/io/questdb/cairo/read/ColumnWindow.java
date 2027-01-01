@@ -28,6 +28,7 @@ import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnTypeDriver;
 import io.questdb.std.DirectIntList;
 import io.questdb.std.IntHashSet;
+import io.questdb.std.IntList;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.ObjList;
 import org.jetbrains.annotations.Nullable;
@@ -64,6 +65,7 @@ public final class ColumnWindow extends FileWindow {
     private static final int PHASE_IDLE = 0;
     private static final int PHASE_READY = 3;
     private final ObjList<WindowColumn> columns = new ObjList<>();
+    private final IntList columnTypes = new IntList();
     private final SelectedRows selectedRows = new SelectedRows(this);
     private long alignment;
     // the bytes the rows of a window take at most, see fitByteLimit and SelectedRows; 0 for no limit
@@ -307,11 +309,14 @@ public final class ColumnWindow extends FileWindow {
                 columns.getQuick(i).setMemoryTracker(tracker);
             }
         }
-        if (this.reader != reader || columns.size() != reader.getColumnCount()) {
+        if (!hasSameColumns(reader)) {
             close();
             columns.clear();
+            columnTypes.clear();
             for (int i = 0, n = reader.getColumnCount(); i < n; i++) {
-                columns.add(new WindowColumn(i, reader.getColumnType(i), tracker));
+                final int type = reader.getColumnType(i);
+                columns.add(new WindowColumn(i, type, tracker));
+                columnTypes.add(type);
             }
         }
         this.reader = reader;
@@ -545,6 +550,18 @@ public final class ColumnWindow extends FileWindow {
 
     private @Nullable WindowBuffer previousData(WindowColumn column) {
         return previous != null ? previous.columns.getQuick(column.index).data : null;
+    }
+
+    private boolean hasSameColumns(IoTableReader reader) {
+        if (this.reader != reader || columns.size() != reader.getColumnCount()) {
+            return false;
+        }
+        for (int i = 0, n = columns.size(); i < n; i++) {
+            if (columnTypes.getQuick(i) != reader.getColumnType(i)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private void readData(WindowColumn column) {

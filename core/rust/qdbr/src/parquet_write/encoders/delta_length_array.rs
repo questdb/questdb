@@ -216,7 +216,7 @@ pub fn encode_string(
             match string_get_utf16_at_offset(column.primary_data, offset)? {
                 Some(utf16) => {
                     tmp_utf8.clear();
-                    append_utf8_from_utf16(&mut tmp_utf8, utf16)?;
+                    append_utf8_from_utf16(&mut tmp_utf8, utf16);
                     builder.push_present(&tmp_utf8, &mut bloom)?;
                 }
                 None => builder.push_null()?,

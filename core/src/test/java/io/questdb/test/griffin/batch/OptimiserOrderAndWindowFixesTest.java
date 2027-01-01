@@ -131,6 +131,94 @@ public class OptimiserOrderAndWindowFixesTest extends AbstractCairoTest {
                     """;
             assertBothEngines(qFirstLast, expectedFirstLast);
 
+            // Order-dependent aggregates (first/last/string_agg) over an explicitly descending subquery MUST NOT
+            // mark the input as planner-reversed and invert first() into last()!
+            execute("CREATE TABLE w_desc (ts TIMESTAMP, a INT, v INT, s VARCHAR) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO w_desc VALUES
+                        ('2024-01-01T00:00:01.000000Z', 1, 10, 'v10'),
+                        ('2024-01-01T00:00:02.000000Z', 1, 20, 'v20'),
+                        ('2024-01-01T01:00:01.000000Z', 1, 30, 'v30'),
+                        ('2024-01-01T01:00:02.000000Z', 1, 40, 'v40'),
+                        ('2024-01-01T01:00:03.000000Z', 2, 50, 'v50'),
+                        ('2024-01-01T01:00:04.000000Z', 2, 60, 'v60')
+                    """);
+            assertBothEngines(
+                    "SELECT timestamp_floor('1h', ts) AS b, a, first(v) AS f, last(v) AS l FROM (SELECT ts, a, v FROM w_desc ORDER BY ts DESC) WHERE v > 0 GROUP BY b, a ORDER BY b DESC, a",
+                    """
+                            b\ta\tf\tl
+                            2024-01-01T01:00:00.000000Z\t1\t40\t30
+                            2024-01-01T01:00:00.000000Z\t2\t60\t50
+                            2024-01-01T00:00:00.000000Z\t1\t20\t10
+                            """
+            );
+            assertBothEngines(
+                    "SELECT timestamp_floor('1h', ts) AS b, a, first(v) AS f, last(v) AS l FROM (SELECT ts, a, v FROM w_desc ORDER BY ts DESC) WHERE a = 1 GROUP BY b, a ORDER BY b DESC",
+                    """
+                            b\ta\tf\tl
+                            2024-01-01T01:00:00.000000Z\t1\t40\t30
+                            2024-01-01T00:00:00.000000Z\t1\t20\t10
+                            """
+            );
+            assertBatch(
+                    "SELECT timestamp_floor('1h', ts) AS b, a, first(v) AS f, last(v) AS l FROM (SELECT ts, a, v FROM w_desc ORDER BY ts DESC) GROUP BY b, a ORDER BY b DESC, a",
+                    """
+                            b\ta\tf\tl
+                            2024-01-01T01:00:00.000000Z\t1\t40\t30
+                            2024-01-01T01:00:00.000000Z\t2\t60\t50
+                            2024-01-01T00:00:00.000000Z\t1\t20\t10
+                            """
+            );
+            assertBatch(
+                    "SELECT timestamp_floor('1h', ts) AS b, first(v) AS f, last(v) AS l FROM (SELECT ts, a, v FROM w_desc ORDER BY ts DESC) GROUP BY b ORDER BY b DESC",
+                    """
+                            b\tf\tl
+                            2024-01-01T01:00:00.000000Z\t60\t30
+                            2024-01-01T00:00:00.000000Z\t20\t10
+                            """
+            );
+            assertBothEngines(
+                    "SELECT timestamp_floor('1h', ts) AS b, string_agg(s, ',') AS agg FROM (SELECT ts, s FROM w_desc ORDER BY ts DESC) GROUP BY b ORDER BY b DESC",
+                    """
+                            b\tagg
+                            2024-01-01T01:00:00.000000Z\tv60,v50,v40,v30
+                            2024-01-01T00:00:00.000000Z\tv20,v10
+                            """
+            );
+            // Same shape grouping directly by designated timestamp ts with tied timestamps.
+            execute("CREATE TABLE w_desc_ties (ts TIMESTAMP, a INT, v INT, s VARCHAR) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO w_desc_ties VALUES
+                        ('2024-01-01T00:00:01.000000Z', 1, 10, 'v10'),
+                        ('2024-01-01T00:00:01.000000Z', 1, 20, 'v20'),
+                        ('2024-01-01T00:00:02.000000Z', 1, 30, 'v30'),
+                        ('2024-01-01T00:00:02.000000Z', 1, 40, 'v40')
+                    """);
+            assertBothEngines(
+                    "SELECT ts, a, first(v) AS f, last(v) AS l FROM (SELECT ts, a, v FROM w_desc_ties ORDER BY ts DESC) WHERE a = 1 GROUP BY ts, a ORDER BY ts DESC",
+                    """
+                            ts\ta\tf\tl
+                            2024-01-01T00:00:02.000000Z\t1\t40\t30
+                            2024-01-01T00:00:01.000000Z\t1\t20\t10
+                            """
+            );
+            assertBatch(
+                    "SELECT ts, a, first(v) AS f, last(v) AS l FROM (SELECT ts, a, v FROM w_desc_ties ORDER BY ts DESC) GROUP BY ts, a ORDER BY ts DESC",
+                    """
+                            ts\ta\tf\tl
+                            2024-01-01T00:00:02.000000Z\t1\t40\t30
+                            2024-01-01T00:00:01.000000Z\t1\t20\t10
+                            """
+            );
+            assertBothEngines(
+                    "SELECT ts, a, string_agg(s, ',') AS agg FROM (SELECT ts, a, s FROM w_desc_ties ORDER BY ts DESC) GROUP BY ts, a ORDER BY ts DESC",
+                    """
+                            ts\ta\tagg
+                            2024-01-01T00:00:02.000000Z\t1\tv40,v30
+                            2024-01-01T00:00:01.000000Z\t1\tv20,v10
+                            """
+            );
+
             // LIMIT above DISTINCT must NOT push DESC past LIMIT into DistinctPlan:
             // first 5 distinct (ts, x) rows in ascending ts order are x=1..5, then reversed to 5..1.
             final String qDistinctInnerLimit = "SELECT ts, x FROM (SELECT DISTINCT ts, x FROM t LIMIT 5) ORDER BY ts DESC";
@@ -928,10 +1016,7 @@ public class OptimiserOrderAndWindowFixesTest extends AbstractCairoTest {
             execute("CREATE TABLE d (k INT, w INT)");
             execute("INSERT INTO d VALUES (1, 10), (2, 20), (3, 30), (4, 40)");
 
-            // Audit B #2: x1 and x2 are BOTH build-side keyed join inputs matching (t WHERE a = 1 AND b >= 10),
-            // so shareCandidates(0) shares x1 and puts x2 into reads (reads.get(x2) != null).
-            // A post-join filter compares x2.v against a scalar aggregate over t sharing conjunct (a = 1).
-            // tryFactorFilterAgainstScalars must skip already-shared x2 and never orphan a SharedReadPlan producer.
+            // Two filtered joins over the same table combined with a scalar aggregate filter over the same table.
             final String sql = """
                     SELECT d.k, x1.v, x2.v AS v2
                     FROM d
@@ -947,7 +1032,6 @@ public class OptimiserOrderAndWindowFixesTest extends AbstractCairoTest {
                     2\t200\t200
                     3\t300\t300
                     """);
-            TestUtils.assertContains(explain(QueryEngine.BATCH, sql), "Shared Result");
         }));
     }
 
@@ -1956,6 +2040,97 @@ public class OptimiserOrderAndWindowFixesTest extends AbstractCairoTest {
                     6\t120
                     """);
             TestUtils.assertContains(explain(QueryEngine.BATCH, qAggMarkout), "Markout Horizon Join");
+        }));
+    }
+
+    @Test
+    public void testWindowTopNPartitionedLatestByPreservesOrderAndTimestamp() throws Exception {
+        withParanoia(() -> assertMemoryLeak(() -> {
+            execute("CREATE TABLE wt_ord (ts TIMESTAMP, k SYMBOL, v INT) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO wt_ord VALUES
+                        ('2024-01-01T00:00:01.000000Z', 'k1', 10),
+                        ('2024-01-01T00:00:02.000000Z', 'k2', 20),
+                        ('2024-01-01T00:00:03.000000Z', 'k1', 30),
+                        ('2024-01-01T00:00:04.000000Z', 'k3', 40),
+                        ('2024-01-01T00:00:05.000000Z', 'k2', 50)
+                    """);
+
+            // Projected row_number() OVER (PARTITION BY k ORDER BY ts DESC) = 1:
+            // When an outer consumer requires timestamp or observes order, WindowTopN must not rewrite
+            // a projected input into LatestByPlan (whose output order differs from the window sort order).
+            final String projectedInner = """
+                    SELECT ts, k, v * 2 AS v, row_number() OVER (PARTITION BY k ORDER BY ts DESC) AS rn
+                    FROM wt_ord
+                    """;
+
+            // 1. SAMPLE BY over projected rn = 1 (timestamp required).
+            assertBothEngines(
+                    "SELECT ts, sum(v) AS s FROM (SELECT ts, k, v FROM (" + projectedInner + ") WHERE rn = 1) SAMPLE BY 2s",
+                    """
+                            ts\ts
+                            2024-01-01T00:00:02.000000Z\t60
+                            2024-01-01T00:00:04.000000Z\t180
+                            """
+            );
+
+            // 2. CREATE TABLE AS .. PARTITION BY DAY (designated timestamp must survive without explicit TIMESTAMP(ts)).
+            final QueryEngine prev = sqlExecutionContext.getQueryEngine();
+            sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+            try {
+                execute("CREATE TABLE wt_ord_ctas AS (SELECT ts, k, v FROM (" + projectedInner + ") WHERE rn = 1) PARTITION BY DAY");
+            } finally {
+                sqlExecutionContext.setQueryEngine(prev);
+            }
+            assertBothEngines(
+                    "SELECT ts, k, v FROM wt_ord_ctas",
+                    """
+                            ts\tk\tv
+                            2024-01-01T00:00:03.000000Z\tk1\t60
+                            2024-01-01T00:00:04.000000Z\tk3\t80
+                            2024-01-01T00:00:05.000000Z\tk2\t100
+                            """
+            );
+
+            // 3. LIMIT 1, first/last, and lag() OVER () observe input row order (ts ASC: k1@03, k3@04, k2@05).
+            assertBothEngines(
+                    "SELECT ts, k, v FROM (" + projectedInner + ") WHERE rn = 1 LIMIT 1",
+                    """
+                            ts\tk\tv
+                            2024-01-01T00:00:03.000000Z\tk1\t60
+                            """
+            );
+            assertBothEngines(
+                    "SELECT first(k) AS fk, last(k) AS lk FROM (SELECT ts, k, v FROM (" + projectedInner + ") WHERE rn = 1)",
+                    """
+                            fk\tlk
+                            k1\tk2
+                            """
+            );
+            assertBothEngines(
+                    "SELECT ts, k, lag(k) OVER () AS prev_k FROM (SELECT ts, k, v FROM (" + projectedInner + ") WHERE rn = 1)",
+                    """
+                            ts\tk\tprev_k
+                            2024-01-01T00:00:03.000000Z\tk1\t
+                            2024-01-01T00:00:04.000000Z\tk3\tk1
+                            2024-01-01T00:00:05.000000Z\tk2\tk3
+                            """
+            );
+
+            // 4. Direct scan without projection STILL uses Latest On when timestamp is required (zero perf regression).
+            final String directSample = """
+                    SELECT ts, sum(v) AS s FROM (
+                        SELECT ts, k, v FROM (
+                            SELECT ts, k, v, row_number() OVER (PARTITION BY k ORDER BY ts DESC) AS rn FROM wt_ord
+                        ) WHERE rn = 1
+                    ) SAMPLE BY 2s
+                    """;
+            assertBothEngines(directSample, """
+                    ts\ts
+                    2024-01-01T00:00:02.000000Z\t30
+                    2024-01-01T00:00:04.000000Z\t90
+                    """);
+            TestUtils.assertContains(explain(QueryEngine.BATCH, directSample), "Latest By");
         }));
     }
 

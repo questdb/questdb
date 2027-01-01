@@ -168,6 +168,7 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
     private final Utf8SequenceObjHashMap<PGPipelineEntry> namedPortals;
     private final Utf8SequenceObjHashMap<PGPipelineEntry> namedStatements;
     private final ObjObjHashMap<TableToken, TableWriterAPI> pendingWriters;
+    private final ObjList<PGPipelineEntry> pendingReleaseEntries = new ObjList<>();
     private final ArrayDeque<PGPipelineEntry> pipeline = new ArrayDeque<>();
     private final Consumer<? super Utf8Sequence> preparedStatementDeallocator = this::deallocateNamedStatement;
     private final ResponseUtf8Sink responseUtf8Sink = new ResponseUtf8Sink();
@@ -208,6 +209,7 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
     private boolean tlsSessionStarting = false;
     private long totalReceived = 0;
     private int transactionState = IMPLICIT_TRANSACTION;
+    private @Nullable PGPipelineEntry unnamedPortal;
     private QueryEngine unnamedStatementCompiledEngine;
     private QueryEngine unnamedStatementQueryEngine;
     private CharSequence unnamedStatementSql;
@@ -321,8 +323,9 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
 
         do {
             if (pipelineCurrentEntry != null) {
-                // do not return named portals and statements, since they are returned later
-                if (!pipelineCurrentEntry.isPreparedStatement() && !pipelineCurrentEntry.isPortal()) {
+                // Copies retain the blueprint's namedStatement for diagnostics, so release
+                // copies here; original named statements and portals are released below.
+                if (pipelineCurrentEntry.isCopy() || (!pipelineCurrentEntry.isPreparedStatement() && !pipelineCurrentEntry.isPortal())) {
                     releaseToPool(pipelineCurrentEntry);
                 }
             }
@@ -331,6 +334,24 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
         // clear named statements and named portals
         freePipelineEntriesFrom(namedStatements, true);
         freePipelineEntriesFrom(namedPortals, false);
+        if (unnamedPortal != null) {
+            final PGPipelineEntry portal = unnamedPortal;
+            unnamedPortal = null;
+            releaseToPool(portal);
+        }
+        while (pendingReleaseEntries.size() > 0) {
+            final PGPipelineEntry deferred = pendingReleaseEntries.getLast();
+            pendingReleaseEntries.remove(pendingReleaseEntries.size() - 1);
+            deferred.clearPendingRelease();
+            if (!deferred.isBorrowed()) {
+                releaseToPool(deferred);
+            } else {
+                deferred.close();
+                if (deferred.markReleasedToPool()) {
+                    entryPool.release(deferred);
+                }
+            }
+        }
 
         unnamedStatementCompiledEngine = null;
         unnamedStatementQueryEngine = null;
@@ -606,10 +627,18 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
 
     private void deallocateNamedStatement(Utf8Sequence statementName) {
         PGPipelineEntry pe = removeNamedStatementFromCache(statementName);
-
-        // the entry with a named prepared statement must be returned back to the pool
-        // otherwise we will leak memory until the connection is closed.
-        releaseToPool(pe);
+        if (pe != null) {
+            pe.detachNamedStatement();
+            if (unnamedPortal == pe
+                    || (unnamedPortal != null
+                    && (unnamedPortal.getParentPreparedStatementPipelineEntry() == pe
+                    || unnamedPortal.getBorrowedFrom() == pe))) {
+                retireUnnamedPortal();
+            }
+            if (pe != pipelineCurrentEntry && !pipeline.contains(pe)) {
+                releaseToPool(pe);
+            }
+        }
     }
 
     private void doSendWithRetries(int bufferOffset, int bufferSize) throws PeerDisconnectedException, PeerIsSlowToReadException {
@@ -667,7 +696,9 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
         for (int i = 0, n = names.size(); i < n; i++) {
             PGPipelineEntry pe = cache.get(names.getQuick(i));
             pe.setStateClosed(true, isStatementClose);
-            pe.cacheIfPossible(taiCache, true);
+            if (!pe.isBorrowed()) {
+                pe.cacheIfPossible(taiCache, true);
+            }
             releaseToPool(pe);
         }
         cache.clear();
@@ -785,7 +816,7 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
         return entry.getSelectCacheKey().of(sqlExecutionContext).insertKey(sqlText);
     }
 
-    private void lookupPipelineEntryForNamedPortal(@Nullable Utf8Sequence namedPortal) throws PGMessageProcessingException {
+    private void lookupPipelineEntryForNamedPortal(@Nullable Utf8Sequence namedPortal, boolean isExecute) throws PGMessageProcessingException {
         if (namedPortal != null) {
             PGPipelineEntry pe = namedPortals.get(namedPortal);
             if (pe == null) {
@@ -793,7 +824,22 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
                         .put(" portal does not exist [name=").put(namedPortal).put(']');
             }
 
-            replaceCurrentPipelineEntry(pe);
+            replaceCurrentPipelineEntryForPortal(pe, false, isExecute);
+        } else if (unnamedPortal != null) {
+            replaceCurrentPipelineEntryForPortal(unnamedPortal, true, isExecute);
+        } else if (pipelineCurrentEntry != null && pipelineCurrentEntry.isPreparedStatement() && !pipelineCurrentEntry.isStateClosed()) {
+            // Preserve compatibility with Describe('S', stmt) followed by Execute("") / Describe('P', "").
+            return;
+        } else {
+            if (pipelineCurrentEntry != null) {
+                if (pipelineCurrentEntry.isDirty()) {
+                    addPipelineEntry();
+                } else {
+                    releaseToPoolIfAbandoned(pipelineCurrentEntry);
+                    pipelineCurrentEntry = null;
+                }
+            }
+            throw msgKaput().put(isExecute ? "spurious execute message" : "spurious describe message received");
         }
     }
 
@@ -1001,10 +1047,18 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
             // current entry as the portal
             pipelineCurrentEntry.setNamedPortal(true, immutableNamedPortal);
             namedPortals.putAt(namedPortalIndex, immutableNamedPortal, pipelineCurrentEntry);
+        } else {
+            if (unnamedPortal != null && unnamedPortal != pipelineCurrentEntry) {
+                retireUnnamedPortal();
+            }
+            unnamedPortal = pipelineCurrentEntry;
         }
     }
 
     private void msgClose(long lo, long msgLimit) throws PGMessageProcessingException {
+        if (pipelineCurrentEntry != null && pipelineCurrentEntry.isError()) {
+            return;
+        }
         // 'close' message can either:
         // - close the named entity, portal or statement
         final byte type = Unsafe.getByte(lo);
@@ -1013,15 +1067,17 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
         switch (type) {
             case 'S':
                 // invalid statement names are allowed (as noop)
-                // Closing statement also closes all bound portals. Portals will have the same
-                // reference of the pipeline entry as the statement, so we only need to remove this
-                // reference from maps.
+                // Closing statement also closes all bound portals.
                 lo = lo + 1;
                 final long hi = getUtf8StrSize(lo, msgLimit, "bad prepared statement name length", pipelineCurrentEntry);
                 if (lo == hi) {
                     unnamedStatementCompiledEngine = null;
                     unnamedStatementQueryEngine = null;
                     unnamedStatementSql = null;
+                    unnamedParameterTypes.clear();
+                    if (unnamedPortal != null && !unnamedPortal.isPreparedStatement() && unnamedPortal.getParentPreparedStatementPipelineEntry() == null) {
+                        retireUnnamedPortal();
+                    }
                 }
                 lookedUpPipelineEntry = removeNamedStatementFromCache(getUtf8NamedStatement(lo, hi));
                 isStatementClose = true;
@@ -1029,37 +1085,51 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
             case 'P':
                 lo = lo + 1;
                 final long high = getUtf8StrSize(lo, msgLimit, "bad prepared portal name length (close)", pipelineCurrentEntry);
-                lookedUpPipelineEntry = removeNamedPortalFromCache(getUtf8NamedPortal(lo, high));
+                final Utf8Sequence portalName = getUtf8NamedPortal(lo, high);
+                if (portalName == null) {
+                    retireUnnamedPortal();
+                    lookedUpPipelineEntry = null;
+                } else {
+                    lookedUpPipelineEntry = removeNamedPortalFromCache(portalName);
+                }
                 break;
             default:
                 throw msgKaput().put("invalid type for close message [type=").put(type).put(']');
         }
 
-        if (lookedUpPipelineEntry == null) {
-            if (pipelineCurrentEntry != null && (Unsafe.getByte(lo) != 0 || pipelineCurrentEntry.isPortal())) {
-                if (pipelineCurrentEntry.isDirty()) {
-                    addPipelineEntry();
-                } else {
-                    releaseToPoolIfAbandoned(pipelineCurrentEntry);
-                    pipelineCurrentEntry = null;
+        if (lookedUpPipelineEntry != null) {
+            if (isStatementClose) {
+                lookedUpPipelineEntry.detachNamedStatement();
+                if (unnamedPortal == lookedUpPipelineEntry
+                        || (unnamedPortal != null
+                        && (unnamedPortal.getParentPreparedStatementPipelineEntry() == lookedUpPipelineEntry
+                        || unnamedPortal.getBorrowedFrom() == lookedUpPipelineEntry))) {
+                    retireUnnamedPortal();
                 }
             }
-            if (pipelineCurrentEntry == null) {
-                pipelineCurrentEntry = entryPool.next();
-            }
-            // we are liable to look up the current entry, depending on how protocol is used
-            // if this the case, we should not attempt to save the current entry prematurely
-        } else if (lookedUpPipelineEntry != pipelineCurrentEntry) {
-            if (pipelineCurrentEntry != null) {
-                if (pipelineCurrentEntry.isDirty()) {
-                    addPipelineEntry();
-                } else {
-                    releaseToPoolIfAbandoned(pipelineCurrentEntry);
+            lookedUpPipelineEntry.detachPortal();
+            if (lookedUpPipelineEntry != pipelineCurrentEntry && !pipeline.contains(lookedUpPipelineEntry)) {
+                if (!lookedUpPipelineEntry.isBorrowed()) {
+                    if (lookedUpPipelineEntry.isSuspended()) {
+                        lookedUpPipelineEntry.closeSuspendedCursor();
+                    }
+                    lookedUpPipelineEntry.cacheIfPossible(taiCache, !lookedUpPipelineEntry.isError());
                 }
+                releaseToPool(lookedUpPipelineEntry);
             }
-            pipelineCurrentEntry = lookedUpPipelineEntry;
         }
 
+        // Always emit CloseComplete on a dedicated entry so an already-queued statement or portal
+        // is never re-activated as pipelineCurrentEntry or released twice during sync.
+        if (pipelineCurrentEntry != null) {
+            if (pipelineCurrentEntry.isDirty()) {
+                addPipelineEntry();
+            } else {
+                releaseToPoolIfAbandoned(pipelineCurrentEntry);
+                pipelineCurrentEntry = null;
+            }
+        }
+        pipelineCurrentEntry = entryPool.next();
         pipelineCurrentEntry.setStateClosed(true, isStatementClose);
     }
 
@@ -1074,7 +1144,7 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
         boolean isPortal = Unsafe.getByte(lo) == 'P';
         final long hi = getUtf8StrSize(lo + 1, msgLimit, "bad prepared statement name length (describe)", pipelineCurrentEntry);
         if (isPortal) {
-            lookupPipelineEntryForNamedPortal(getUtf8NamedPortal(lo + 1, hi));
+            lookupPipelineEntryForNamedPortal(getUtf8NamedPortal(lo + 1, hi), false);
         } else {
             lookupPipelineEntryForNamedStatement(lo + 1, hi);
         }
@@ -1096,7 +1166,7 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
         }
 
         final long hi = getUtf8StrSize(lo, msgLimit, "bad portal name length (execute)", pipelineCurrentEntry);
-        lookupPipelineEntryForNamedPortal(getUtf8NamedPortal(lo, hi));
+        lookupPipelineEntryForNamedPortal(getUtf8NamedPortal(lo, hi), true);
 
         if (pipelineCurrentEntry == null) {
             throw msgKaput().put("spurious execute message");
@@ -1105,6 +1175,11 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
         lo = hi + 1;
         pipelineCurrentEntry.setReturnRowCountLimit(pipelineCurrentEntry.getInt(lo, msgLimit, "could not read max rows value"));
         pipelineCurrentEntry.setStateExec(true);
+        if (pipelineCurrentEntry.getResumePortalTarget() != null) {
+            // The target portal's earlier Execute is still queued in this pipeline;
+            // syncPipeline() will resume the target portal's cursor with this limit.
+            return;
+        }
         try {
             if (pipelineCurrentEntry.hasSqlExecutionOwner()) {
                 if (!circuitBreaker.isCancelled()) {
@@ -1210,6 +1285,22 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
         }
     }
 
+    private void retireUnnamedPortal() {
+        final PGPipelineEntry portal = unnamedPortal;
+        if (portal != null) {
+            unnamedPortal = null;
+            if (portal.isSuspended() && !portal.isPortal() && !portal.isBorrowed()) {
+                portal.closeSuspendedCursor();
+            }
+            if (portal != pipelineCurrentEntry && !pipeline.contains(portal)) {
+                if (!portal.isBorrowed() && !portal.isPortal() && !portal.isPreparedStatement()) {
+                    portal.cacheIfPossible(taiCache, !portal.isError());
+                }
+                releaseToPoolIfAbandoned(portal);
+            }
+        }
+    }
+
     private void updateTransactionState(int next) {
         if (next == IMPLICIT_TRANSACTION && transactionState != IMPLICIT_TRANSACTION) {
             final ObjList<Utf8String> names = namedPortals.keys();
@@ -1217,6 +1308,7 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
                 final PGPipelineEntry portal = removeNamedPortalFromCache(names.getLast());
                 retirePortal(portal);
             }
+            retireUnnamedPortal();
         }
         transactionState = next;
     }
@@ -1421,6 +1513,7 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
         unnamedStatementCompiledEngine = null;
         unnamedStatementQueryEngine = null;
         unnamedStatementSql = null;
+        retireUnnamedPortal();
         CharacterStoreEntry e = sqlTextCharacterStore.newEntry();
         if (!Utf8s.utf8ToUtf16(lo, limit - 1, e)) {
             throw msgKaput().put("invalid UTF8 bytes in parse query");
@@ -1756,7 +1849,7 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
             return null;
         }
         final Utf8Sequence namedPortal = getUtf8NamedPortal(msgLo, portalHi);
-        return namedPortal != null ? namedPortals.get(namedPortal) : pipelineCurrentEntry;
+        return namedPortal != null ? namedPortals.get(namedPortal) : (unnamedPortal != null ? unnamedPortal : pipelineCurrentEntry);
     }
 
     private @Nullable QueryEngine peekBindQueryEngine(long msgLo, long msgLimit) {
@@ -1797,7 +1890,13 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
             return null;
         }
         final Utf8Sequence namedPortal = getUtf8NamedPortal(msgLo, portalHi);
-        final PGPipelineEntry entry = namedPortal != null ? namedPortals.get(namedPortal) : pipelineCurrentEntry;
+        final PGPipelineEntry entry = namedPortal != null
+                ? namedPortals.get(namedPortal)
+                : (unnamedPortal != null
+                ? unnamedPortal
+                : (pipelineCurrentEntry != null && pipelineCurrentEntry.isPreparedStatement() && !pipelineCurrentEntry.isStateClosed()
+                ? pipelineCurrentEntry
+                : null));
         return entry == null ? null : entry.getCompiledQueryEngine();
     }
 
@@ -1815,8 +1914,46 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
     }
 
     private void releaseToPool(@NotNull PGPipelineEntry pe) {
-        pe.close();
-        entryPool.release(pe);
+        if (pe.isBorrowed()) {
+            pe.clearState();
+            if (!pe.isPendingRelease()) {
+                pe.markPendingRelease();
+                pendingReleaseEntries.add(pe);
+            }
+            return;
+        }
+        if (pe.markReleasedToPool()) {
+            if (bindingServiceConfiguredFor == pe) {
+                bindingServiceConfiguredFor = null;
+            }
+            if (unnamedPortal == pe) {
+                unnamedPortal = null;
+            }
+            final PGPipelineEntry owner = pe.getBorrowedFrom();
+            pe.close();
+            entryPool.release(pe);
+            if (owner != null && !owner.isBorrowed() && owner.isPendingRelease()) {
+                final int idx = pendingReleaseEntries.indexOf(owner);
+                if (idx >= 0) {
+                    pendingReleaseEntries.remove(idx);
+                }
+                owner.clearPendingRelease();
+                if (owner != pipelineCurrentEntry && owner != unnamedPortal && !pipeline.contains(owner)) {
+                    if (owner.isSuspended()) {
+                        owner.closeSuspendedCursor();
+                    }
+                    owner.cacheIfPossible(taiCache, !owner.isError());
+                    releaseToPool(owner);
+                }
+            }
+        }
+    }
+
+    private void replaceQueuedEntry(PGPipelineEntry oldEntry, PGPipelineEntry replacement) {
+        for (int i = 0, n = pipeline.size(); i < n; i++) {
+            final PGPipelineEntry entry = pipeline.poll();
+            pipeline.add(entry == oldEntry ? replacement : entry);
+        }
     }
 
     private PGPipelineEntry removeNamedPortalFromCache(Utf8Sequence portalName) {
@@ -1869,12 +2006,54 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
         if (nextEntry == pipelineCurrentEntry) {
             return;
         }
-        // Alright, the client wants to use the named statement. What if they just
-        // send "parse" message and want to abandon it?
-        releaseToPoolIfAbandoned(pipelineCurrentEntry);
-        // it is safe to overwrite the pipeline entry,
-        // named entries will be held in the hash map
-        pipelineCurrentEntry = nextEntry.copyIfExecuted(entryPool);
+        if (pipelineCurrentEntry != null) {
+            if (pipelineCurrentEntry.isDirty()) {
+                addPipelineEntry();
+            } else {
+                releaseToPoolIfAbandoned(pipelineCurrentEntry);
+                pipelineCurrentEntry = null;
+            }
+        }
+        // Copy if already executed or still queued in the pipeline so reordering
+        // (e.g. Parse a; Parse b; Bind b; Execute; Bind a; Execute) preserves execution order.
+        pipelineCurrentEntry = nextEntry.copyIfExecutedOrQueued(entryPool, pipeline.contains(nextEntry));
+    }
+
+    private void replaceCurrentPipelineEntryForPortal(PGPipelineEntry portalEntry, boolean isUnnamed, boolean isExecute) {
+        if (portalEntry == pipelineCurrentEntry) {
+            if (!isExecute || !portalEntry.isStateExec()) {
+                return;
+            }
+            // Back-to-back Execute on the same portal before Sync: enqueue the first
+            // Execute and create a resume delegate below so the portal keeps its cursor.
+            addPipelineEntry();
+        } else if (pipelineCurrentEntry != null) {
+            if (pipelineCurrentEntry.isDirty()) {
+                addPipelineEntry();
+            } else {
+                releaseToPoolIfAbandoned(pipelineCurrentEntry);
+                pipelineCurrentEntry = null;
+            }
+        }
+        if (!isExecute) {
+            if (portalEntry.isStateExec() || pipeline.contains(portalEntry)) {
+                pipelineCurrentEntry = portalEntry.copyForDescribe(entryPool);
+            } else {
+                pipelineCurrentEntry = portalEntry;
+            }
+            return;
+        }
+        if (portalEntry.isStateExec()) {
+            // Earlier Execute on this portal is still queued; resume its live cursor on Sync.
+            pipelineCurrentEntry = portalEntry.createPortalResumeDelegate(entryPool);
+        } else if (pipeline.contains(portalEntry)) {
+            // Preserve queued Parse/Bind/Describe responses in order on a stub so the portal
+            // itself runs Execute and retains ownership of its live cursor and compiled resources.
+            replaceQueuedEntry(portalEntry, portalEntry.copyPreExecStateOnly(entryPool));
+            pipelineCurrentEntry = portalEntry;
+        } else {
+            pipelineCurrentEntry = portalEntry;
+        }
     }
 
     private @Nullable QueryEngine resolveMessageQueryEngine(byte type, long msgLo, long msgLimit) {
@@ -1942,6 +2121,33 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
     // Send responses from the pipeline entries we have accumulated so far.
     private void syncPipeline() throws PeerIsSlowToReadException, PeerDisconnectedException {
         while (pipelineCurrentEntry != null || (pipelineCurrentEntry = pipeline.poll()) != null) {
+            final PGPipelineEntry resumeTarget = pipelineCurrentEntry.getResumePortalTarget();
+            if (resumeTarget != null) {
+                final PGPipelineEntry delegate = pipelineCurrentEntry;
+                if (delegate.isError()) {
+                    // Preserve any protocol error recorded on the delegate itself so ErrorResponse is emitted.
+                    delegate.clearResumePortalTarget();
+                } else if (resumeTarget.isSuspended()) {
+                    final int resumeLimit = delegate.getReturnRowCountLimit();
+                    resumeTarget.setReturnRowCountLimit(resumeLimit);
+                    resumeTarget.setStateExec(true);
+                    if (!circuitBreaker.isCancelled()) {
+                        circuitBreaker.resetTimer();
+                    }
+                    pipelineCurrentEntry = resumeTarget;
+                    releaseToPool(delegate);
+                    continue;
+                } else if (resumeTarget.isError() || resumeTarget.isPortalErroredInPipeline()) {
+                    // Earlier Execute on this portal failed in this pipeline; skip subsequent resume delegates.
+                    pipelineCurrentEntry = pipeline.poll();
+                    releaseToPool(delegate);
+                    continue;
+                } else {
+                    // Earlier Execute on this portal completed without suspension; emit a zero-row
+                    // CommandComplete without re-executing the statement.
+                    delegate.markExhaustedPortalNoop(resumeTarget);
+                }
+            }
             if (fiberTask != null && pipelineCurrentEntry.isStateExec() && !pipelineCurrentEntry.isError()) {
                 if (pipelineCurrentEntry.hasBatchCursor()) {
                     try {
@@ -2005,10 +2211,17 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
                 if (bindingServiceConfiguredFor == pipelineCurrentEntry) {
                     bindingServiceConfiguredFor = null;
                 }
-                if (pipelineCurrentEntry.isSuspended() && (!pipelineCurrentEntry.isPortal() || isError || isClosed)) {
+                if (pipelineCurrentEntry.isSuspended()
+                        && ((!pipelineCurrentEntry.isPortal() && pipelineCurrentEntry != unnamedPortal && !pipelineCurrentEntry.isBorrowed())
+                        || isError || isClosed)) {
                     pipelineCurrentEntry.closeSuspendedCursor();
                 }
-                pipelineCurrentEntry.cacheIfPossible(taiCache, !isError);
+                if (unnamedPortal == pipelineCurrentEntry && (isExec || isError || isClosed) && !pipelineCurrentEntry.isSuspended()) {
+                    unnamedPortal = null;
+                }
+                if (pipelineCurrentEntry != unnamedPortal && !pipelineCurrentEntry.isBorrowed()) {
+                    pipelineCurrentEntry.cacheIfPossible(taiCache, !isError);
+                }
                 releaseToPoolIfAbandoned(pipelineCurrentEntry);
                 pipelineCurrentEntry = nextEntry;
             } else {
@@ -2139,7 +2352,7 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
 
     void releaseToPoolIfAbandoned(PGPipelineEntry pe) {
         if (pe != null) {
-            if (pe.isCopy || (!pe.isPreparedStatement() && !pe.isPortal())) {
+            if (pe != unnamedPortal && (pe.isCopy || (!pe.isPreparedStatement() && !pe.isPortal()))) {
                 releaseToPool(pe);
             } else {
                 pe.clearState();

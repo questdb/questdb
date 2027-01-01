@@ -26,6 +26,7 @@ package io.questdb.griffin.engine.table;
 
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.idx.BitmapIndexFwdReader;
+import io.questdb.cairo.idx.IndexFwdNullReader;
 import io.questdb.cairo.idx.IndexReader;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.PageFrame;
@@ -91,14 +92,23 @@ public class SymbolIndexRowCursorFactory implements SymbolFunctionRowCursorFacto
 
     @Override
     public long getRow(PageFrame pageFrame, long rowLo, long rowHi, long rowIndex) {
-        final BitmapIndexFwdReader reader = (BitmapIndexFwdReader) pageFrame.getIndexReader(columnIndex, IndexReader.DIR_FORWARD);
+        final IndexReader rawReader = pageFrame.getIndexReader(columnIndex, IndexReader.DIR_FORWARD);
+        if (rawReader instanceof IndexFwdNullReader) {
+            assert symbolKey == 0;
+            return indexDirection == IndexReader.DIR_BACKWARD ? rowHi - rowIndex : rowLo + rowIndex;
+        }
+        final BitmapIndexFwdReader reader = (BitmapIndexFwdReader) rawReader;
         final long indexShift = pageFrame.getIndexRowLo() - pageFrame.getPartitionLo();
         return reader.getRow(symbolKey, rowLo + indexShift, rowHi + indexShift, indexDirection, rowIndex) - indexShift;
     }
 
     @Override
     public long getRowCount(PageFrame pageFrame, long rowLo, long rowHi, long maxCount) {
-        if (!(pageFrame.getIndexReader(columnIndex, IndexReader.DIR_FORWARD) instanceof BitmapIndexFwdReader reader)) {
+        final IndexReader rawReader = pageFrame.getIndexReader(columnIndex, IndexReader.DIR_FORWARD);
+        if (rawReader instanceof IndexFwdNullReader) {
+            return symbolKey == 0 && rowHi >= rowLo ? rowHi - rowLo + 1 : 0;
+        }
+        if (!(rawReader instanceof BitmapIndexFwdReader reader)) {
             return -1;
         }
         final long indexShift = pageFrame.getIndexRowLo() - pageFrame.getPartitionLo();

@@ -29,14 +29,19 @@ import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.CursorPrinter;
+import io.questdb.cairo.TableToken;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
+import io.questdb.cairo.wal.ApplyWal2TableJob;
+import io.questdb.cairo.wal.CheckWalTransactionsJob;
+import io.questdb.cairo.wal.WalWriter;
 import io.questdb.cairo.wal.seq.SeqTxnTracker;
 import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.QueryPendingException;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.functions.bind.BindVariableServiceImpl;
 import io.questdb.griffin.engine.functions.catalogue.TxIDCurrentFunctionFactory;
 import io.questdb.mp.WorkerPool;
@@ -45,6 +50,8 @@ import io.questdb.mp.continuation.FiberCancellationSignal;
 import io.questdb.mp.continuation.SuspensionScope;
 import io.questdb.mp.continuation.TaskWait;
 import io.questdb.std.FlyweightMessageContainer;
+import io.questdb.std.Misc;
+import io.questdb.std.Numbers;
 import io.questdb.std.Rnd;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
@@ -60,6 +67,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.Callable;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
@@ -158,6 +166,10 @@ public class WindowInputTest extends AbstractCairoTest {
     private static final String ZEROS = "-0.0, 0.0, -0.0, -0.0, 0.0";
     // calls whose arithmetic depends on the order of its steps
     private static final Pattern STATISTIC = Pattern.compile("(corr|covar_|stddev_|var_).*|avg\\(.*'.*");
+    // Supported calls for each (shape, frame) depend only on the deterministic schema and batch planner.
+    private static final Map<SupportedKey, List<String>> SUPPORTED_CALLS = new ConcurrentHashMap<>();
+    // Next random value after drawing N values from new Rnd(SEED, SEED) via rnd_int(0, 4, 2).
+    private static final Map<Integer, Long> NEXT_DRAW_AFTER_COUNT = new ConcurrentHashMap<>();
 
     /**
      * A call with the same result in each row needs neither its argument nor its key, and no window.
@@ -436,6 +448,8 @@ public class WindowInputTest extends AbstractCairoTest {
             for (Shape shape : queries.shapes) {
                 final int expectedCount = expectedRowCount(shape, queries.rowCount);
                 for (String frame : queries.frames) {
+                    final int failuresBefore = queries.failures.size();
+                    final List<String> supportedForKey = new ArrayList<>();
                     for (String call : CALLS) {
                         final String sql = plain(template("d", List.of(call), shape, frame));
                         queries.check(sql, () -> {
@@ -444,13 +458,18 @@ public class WindowInputTest extends AbstractCairoTest {
                                 Assert.assertNull("expected extended frame to succeed: " + sql, outcome.failure);
                                 Assert.assertNotNull(sql, outcome.rows);
                                 Assert.assertEquals(expectedCount, outcome.rows.size());
+                                supportedForKey.add(call);
                             } else if (outcome.failure == null) {
                                 Assert.assertNotNull(sql, outcome.rows);
                                 Assert.assertEquals(expectedCount, outcome.rows.size());
+                                supportedForKey.add(call);
                             } else {
                                 Assert.assertFalse("empty error message for " + sql, outcome.failure.message.isEmpty());
                             }
                         });
+                    }
+                    if (queries.failures.size() == failuresBefore) {
+                        SUPPORTED_CALLS.putIfAbsent(new SupportedKey(shape, frame), List.copyOf(supportedForKey));
                     }
                 }
             }
@@ -503,13 +522,36 @@ public class WindowInputTest extends AbstractCairoTest {
             }
             for (String frame : queries.frames) {
                 final List<String> calls = queries.supported(shape, frame);
+                if (calls.isEmpty()) {
+                    continue;
+                }
+                final List<String> allExpected = queries.plainRows(plain(template("d", calls, shape, frame)));
+                final Map<String, List<String>> expectedByCall = projectSingleCallRows(calls, allExpected);
                 for (Input input : new Input[]{Input.KEY, Input.ORDER, Input.SECOND, Input.VALUE}) {
                     for (String call : input.readersOf(calls, shape)) {
-                        assertFailuresOf(queries, List.of(call), shape, frame, "$", input, null, null);
+                        assertFailuresOf(queries, List.of(call), shape, frame, "$", input, null, null, expectedByCall.get(call));
                     }
                 }
             }
         }
+    }
+
+    private static Map<String, List<String>> projectSingleCallRows(List<String> calls, List<String> allRows) {
+        final Map<String, List<String>> byCall = new HashMap<>(calls.size() * 2);
+        final int rowCount = allRows.size();
+        final String[][] splitRows = new String[rowCount][];
+        for (int r = 0; r < rowCount; r++) {
+            splitRows[r] = allRows.get(r).split("\t", -1);
+        }
+        for (int c = 0, n = calls.size(); c < n; c++) {
+            final List<String> projected = new ArrayList<>(rowCount);
+            for (int r = 0; r < rowCount; r++) {
+                final String[] cells = splitRows[r];
+                projected.add(cells[0] + '\t' + cells[1] + '\t' + cells[2 + c]);
+            }
+            byCall.put(calls.get(c), projected);
+        }
+        return byCall;
     }
 
     /**
@@ -527,50 +569,90 @@ public class WindowInputTest extends AbstractCairoTest {
             @Nullable Input failing,
             @Nullable Input waiting
     ) throws Exception {
+        assertFailuresOf(queries, calls, shape, frame, reader, input, failing, waiting, null);
+    }
+
+    private static void assertFailuresOf(
+            Queries queries,
+            List<String> calls,
+            Shape shape,
+            String frame,
+            String reader,
+            Input input,
+            @Nullable Input failing,
+            @Nullable Input waiting,
+            @Nullable List<String> precomputedExpected
+    ) throws Exception {
         final String template = reader.replace("$", template("d", calls, shape, frame));
-        final List<String> expected = queries.plainRows(plain(template));
+        final List<String> expected = precomputedExpected != null ? precomputedExpected : queries.plainRows(plain(template));
         final String badValue = "('" + BAD_VALUE + "' || x || '!')::DECIMAL(30, 2)";
         final String badTemplate = inRow(template, input, failing, badValue);
         final String reference = plain(badTemplate);
         final String sql = waiting == null ? reference : plain(waiting.replace(badTemplate, column -> waitIn(":n - 1", column)));
+        final long[] probeValues = {Numbers.LONG_NULL, 1_000_003L, -1_000_003L};
+        RecordCursorFactory probeFactory = null;
+        final boolean[] cachedRefFailed = waiting != null ? queries.failurePresenceBySql.get(reference) : null;
+        final boolean[] recordedFailed = waiting == null ? new boolean[queries.testedRows.length] : null;
         queries.bind(0);
+        queries.bindProbe(0);
         try (
-                RecordCursorFactory referenceFactory = waiting == null ? null : queries.compile(QueryEngine.BATCH, reference);
+                RecordCursorFactory referenceFactory = waiting == null || cachedRefFailed != null ? null : queries.compile(QueryEngine.BATCH, reference);
                 RecordCursorFactory factory = queries.compile(QueryEngine.BATCH, sql)
         ) {
-            for (int row : queries.testedRows) {
-                queries.check(sql + " in row " + row, () -> {
-                    queries.bind(row);
-                    if (waiting != null) {
-                        queries.commit();
-                    }
-                    final Outcome outcome = queries.outcome(QueryEngine.BATCH, factory);
-                    if (referenceFactory != null) {
-                        final Outcome refOutcome = queries.outcome(QueryEngine.BATCH, referenceFactory);
-                        Assert.assertEquals("wait changed failure presence", refOutcome.failure != null, outcome.failure != null);
-                    }
-                    if (outcome.failure != null) {
-                        final boolean rowFilteredOut = shape.rows.contains("x % 4 <> 1")
-                                && row % 4 == 1
-                                && (failing == null || (row - 1) % 4 == 1);
-                        Assert.assertFalse("filtered-out row must not fail: " + outcome.failure, rowFilteredOut);
-                        final String message = outcome.failure.message;
-                        Assert.assertTrue(message, message.contains(BAD_VALUE + row + "!")
-                                || failing != null && message.contains(BAD_VALUE + (row - 1) + "!"));
-                        Assert.assertTrue(outcome.failure.toString(), sql.startsWith("|| '!')::DECIMAL", outcome.failure.position));
-                        return;
-                    }
-                    assertRows(calls, expected, outcome.rows);
-                    for (String value : new String[]{"NULL", "1_000_003", "(-1_000_003)"}) {
-                        // no result needs the value
-                        assertRows(calls, expected, queries.rows(QueryEngine.BATCH, plain(inRow(template, input, failing, value))));
-                    }
+            final RecordCursorFactory[] probeHolder = {null};
+            try {
+                for (int r = 0; r < queries.testedRows.length; r++) {
+                    final int rowIndex = r;
+                    final int row = queries.testedRows[r];
+                    queries.check(sql + " in row " + row, () -> {
+                        queries.bind(row);
+                        if (waiting != null) {
+                            queries.commit();
+                        }
+                        final Outcome outcome = queries.outcome(QueryEngine.BATCH, factory);
+                        if (recordedFailed != null) {
+                            recordedFailed[rowIndex] = outcome.failure != null;
+                        }
+                        if (cachedRefFailed != null) {
+                            Assert.assertEquals("wait changed failure presence", cachedRefFailed[rowIndex], outcome.failure != null);
+                        } else if (referenceFactory != null) {
+                            final Outcome refOutcome = queries.outcome(QueryEngine.BATCH, referenceFactory);
+                            Assert.assertEquals("wait changed failure presence", refOutcome.failure != null, outcome.failure != null);
+                        }
+                        if (outcome.failure != null) {
+                            final boolean rowFilteredOut = shape.rows.contains("x % 4 <> 1")
+                                    && row % 4 == 1
+                                    && (failing == null || (row - 1) % 4 == 1);
+                            Assert.assertFalse("filtered-out row must not fail: " + outcome.failure, rowFilteredOut);
+                            final String message = outcome.failure.message;
+                            Assert.assertTrue(message, message.contains(BAD_VALUE + row + "!")
+                                    || failing != null && message.contains(BAD_VALUE + (row - 1) + "!"));
+                            Assert.assertTrue(outcome.failure.toString(), sql.startsWith("|| '!')::DECIMAL", outcome.failure.position));
+                            return;
+                        }
+                        assertRows(calls, expected, outcome.rows);
+                        if (probeHolder[0] == null) {
+                            probeHolder[0] = queries.compile(QueryEngine.BATCH, plain(inRow(template, input, failing, ":p")));
+                        }
+                        for (long probe : probeValues) {
+                            // no result needs the value
+                            queries.bindProbe(probe);
+                            assertRows(calls, expected, queries.rows(QueryEngine.BATCH, probeHolder[0]));
+                        }
+                    });
+                }
+                if (recordedFailed != null) {
+                    queries.failurePresenceBySql.put(reference, recordedFailed);
+                }
+                queries.check(sql + " after the failures", () -> {
+                    queries.bind(0);
+                    assertRows(calls, expected, queries.rows(QueryEngine.BATCH, factory));
                 });
+            } finally {
+                probeFactory = probeHolder[0];
             }
-            queries.check(sql + " after the failures", () -> {
-                queries.bind(0);
-                assertRows(calls, expected, queries.rows(QueryEngine.BATCH, factory));
-            });
+        } finally {
+            Misc.free(probeFactory);
         }
     }
 
@@ -583,10 +665,22 @@ public class WindowInputTest extends AbstractCairoTest {
             for (String frame : queries.frames) {
                 final List<String> calls = queries.supported(shape, frame);
                 for (Input input : Input.values()) {
-                    for (String call : input.readersOf(calls, shape)) {
-                        queries.assertDraws(
+                    final List<String> readers = input.readersOf(calls, shape);
+                    if (readers.isEmpty()) {
+                        continue;
+                    }
+                    // Materialized column `r` in `drawn` is deterministic across calls, so compute all
+                    // reference columns in one SELECT and slice per single call while keeping each
+                    // tested window query single-call.
+                    final List<String> batchedExpected = queries.rows(
+                            QueryEngine.BATCH,
+                            plain(input.replace(template("drawn", readers, stored, frame), column -> "r" + castOf(column)))
+                    );
+                    final Map<String, List<String>> expectedByCall = projectSingleCallRows(readers, batchedExpected);
+                    for (String call : readers) {
+                        queries.assertDrawsExpected(
                                 plain(input.replace(template("d", List.of(call), shape, frame), column -> draw + castOf(column))),
-                                plain(input.replace(template("drawn", List.of(call), stored, frame), column -> "r" + castOf(column))),
+                                expectedByCall.get(call),
                                 List.of(call)
                         );
                     }
@@ -647,11 +741,17 @@ public class WindowInputTest extends AbstractCairoTest {
         count[0] = 0;
         final String sql = INPUT.matcher(template).replaceAll(input ->
                 (count[0]++ == waiting ? waitingDraw.replace("$", "wait_wal_table('observed')") : draw) + castOf(input.group(1)));
-        queries.execute("CREATE TABLE drawn AS (SELECT *" + draws + " FROM " + shape.rows.replace("$", "d") + ")" + (shape.isTimed ? " TIMESTAMP(ts)" : ""));
+        final int drawCount = count[0];
+        final String drawnTable = queries.prepareDrawnTable(shape.isTimed, drawCount);
+        final StringBuilder insertCols = new StringBuilder("x, ts, c, g, e8, e16, e32, e64, e128, e256");
+        for (int i = 0; i < drawCount; i++) {
+            insertCols.append(", r").append(i);
+        }
+        queries.execute("INSERT INTO " + drawnTable + " (" + insertCols + ") SELECT x, ts, c, g, e8, e16, e32, e64, e128, e256"
+                + draws + " FROM " + shape.rows.replace("$", "d"));
         final long nextDraw = queries.context.getRandom().nextLong();
-        final String drawnRows = new Shape("$", shape.key, shape.order, shape.isTimed).source("drawn");
+        final String drawnRows = new Shape("$", shape.key, shape.order, shape.isTimed).source(drawnTable);
         final List<String> expected = queries.rows(QueryEngine.BATCH, plain(reference.replace(shape.source("$"), drawnRows)));
-        queries.execute("DROP TABLE drawn");
         final String query = plain(sql.replace(shape.source("$"), shape.source("d")));
         try (RecordCursorFactory factory = queries.compile(QueryEngine.BATCH, query)) {
             queries.check(query, () -> {
@@ -683,7 +783,15 @@ public class WindowInputTest extends AbstractCairoTest {
         setProperty(PropertyKey.CAIRO_SMALL_SQL_PAGE_FRAME_MAX_ROWS, frameRows);
         assertMemoryLeak(() -> {
             final TestWorkerPool pool = drivers == 1 ? null : new TestWorkerPool("window-input", drivers, Metrics.DISABLED, WorkerPoolMode.FIBER_HOST);
-            try (SqlExecutionContext context = TestUtils.createSqlExecutionCtx(engine, new BindVariableServiceImpl(configuration), drivers)) {
+            try (SqlExecutionContext context = new SqlExecutionContextImpl(engine, drivers) {
+                @Override
+                public boolean shouldLogSql() {
+                    return false;
+                }
+            }.with(
+                    engine.getConfiguration().getFactoryProvider().getSecurityContextFactory().getRootContext(),
+                    new BindVariableServiceImpl(configuration)
+            )) {
                 if (pool != null) {
                     TestUtils.setupWorkerPool(pool, engine);
                     pool.start(LOG);
@@ -699,9 +807,10 @@ public class WindowInputTest extends AbstractCairoTest {
                         (x % 3)::DECIMAL(2, 0) e8, (x % 5)::DECIMAL(4, 1) e16, (x % 7)::DECIMAL(9, 2) e32, (x % 11)::DECIMAL(18, 2) e64,
                         (x % 13)::DECIMAL(38, 2) e128, (x % 17)::DECIMAL(70, 2) e256
                         FROM long_sequence($)) TIMESTAMP(ts)""".replace("$", Integer.toString(rowCount)));
-                final Queries queries = new Queries(context, drivers, rowCount);
-                check.run(queries);
-                Assert.assertEquals("", String.join("\n\n", queries.failures));
+                try (Queries queries = new Queries(context, drivers, rowCount)) {
+                    check.run(queries);
+                    Assert.assertEquals("", String.join("\n\n", queries.failures));
+                }
             } finally {
                 engine.getBatchTestHooks().setSmallDataShared(false);
                 if (pool != null) {
@@ -924,17 +1033,22 @@ public class WindowInputTest extends AbstractCairoTest {
         void run(Queries queries) throws Exception;
     }
 
-    private static final class Queries {
+    private static final class Queries implements AutoCloseable {
+        private final CheckWalTransactionsJob checkWalTransactionsJob;
         private final SeqTxnTracker commits;
         private final SqlExecutionContext context;
+        private final Map<String, boolean[]> failurePresenceBySql = new HashMap<>();
         private final List<String> failures = new ArrayList<>();
         private final String[] frames;
         private final Map<String, List<String>> plainRows = new HashMap<>();
         private final String[] readers;
         private final int rowCount;
         private final Shape[] shapes;
-        private final Map<SupportedKey, List<String>> supportedCalls = new HashMap<>();
         private final int[] testedRows;
+        private final ApplyWal2TableJob walApplyJob;
+        private final WalWriter observedWriter;
+        private int drawnTimedCols = -1;
+        private int drawnPlainCols = -1;
 
         private Queries(SqlExecutionContext context, int drivers, int rowCount) {
             final boolean isSmall = rowCount == ROWS;
@@ -945,7 +1059,18 @@ public class WindowInputTest extends AbstractCairoTest {
             // each in another batch; a shape filters the first one out, and a reader the second
             this.testedRows = isSmall ? new int[]{1, 12, ROWS} : new int[]{2_050, rowCount};
             this.context = context;
-            this.commits = engine.getTableSequencerAPI().getTxnTracker(engine.verifyTableName("observed"));
+            final TableToken observedToken = engine.verifyTableName("observed");
+            this.commits = engine.getTableSequencerAPI().getTxnTracker(observedToken);
+            this.observedWriter = engine.getWalWriter(observedToken);
+            this.walApplyJob = new ApplyWal2TableJob(engine, 0);
+            this.checkWalTransactionsJob = new CheckWalTransactionsJob(engine);
+        }
+
+        @Override
+        public void close() {
+            Misc.free(observedWriter);
+            Misc.free(walApplyJob);
+            Misc.free(checkWalTransactionsJob);
         }
 
         /**
@@ -954,21 +1079,83 @@ public class WindowInputTest extends AbstractCairoTest {
         void assertDraws(String sql, String reference, List<String> calls) {
             check(sql, () -> {
                 final List<String> expected = rows(QueryEngine.BATCH, reference);
-                final Rnd draws = new Rnd(SEED, SEED);
-                context.setRandom(draws);
-                final long drawCount = TxIDCurrentFunctionFactory.getTxID();
-                assertRows(calls, expected, rows(QueryEngine.BATCH, sql));
-                if (TxIDCurrentFunctionFactory.getTxID() != drawCount) {
-                    Assert.assertEquals(expected.size(), TxIDCurrentFunctionFactory.getTxID() - drawCount);
-                    context.setRandom(new Rnd(SEED, SEED));
-                    rows(QueryEngine.BATCH, "SELECT rnd_int(0, 4, 2) FROM long_sequence(" + expected.size() + ")");
-                    Assert.assertEquals(context.getRandom().nextLong(), draws.nextLong());
-                }
+                verifyDraws(sql, expected, calls);
             });
+        }
+
+        void assertDrawsExpected(String sql, List<String> expected, List<String> calls) {
+            check(sql, () -> verifyDraws(sql, expected, calls));
+        }
+
+        private void verifyDraws(String sql, List<String> expected, List<String> calls) throws Exception {
+            final Rnd draws = new Rnd(SEED, SEED);
+            context.setRandom(draws);
+            final long drawCount = TxIDCurrentFunctionFactory.getTxID();
+            assertRows(calls, expected, rows(QueryEngine.BATCH, sql));
+            if (TxIDCurrentFunctionFactory.getTxID() != drawCount) {
+                Assert.assertEquals(expected.size(), TxIDCurrentFunctionFactory.getTxID() - drawCount);
+                Assert.assertEquals(nextDrawAfter(expected.size()), draws.nextLong());
+            }
+        }
+
+        private long nextDrawAfter(int count) throws Exception {
+            Long cached = NEXT_DRAW_AFTER_COUNT.get(count);
+            if (cached == null) {
+                context.setRandom(new Rnd(SEED, SEED));
+                rows(QueryEngine.BATCH, "SELECT rnd_int(0, 4, 2) FROM long_sequence(" + count + ")");
+                cached = context.getRandom().nextLong();
+                NEXT_DRAW_AFTER_COUNT.put(count, cached);
+            }
+            return cached;
         }
 
         void bind(long row) throws SqlException {
             context.getBindVariableService().setLong("n", row);
+        }
+
+        void bindProbe(long value) throws SqlException {
+            context.getBindVariableService().setLong("p", value);
+        }
+
+        String prepareDrawnTable(boolean isTimed, int drawCols) throws SqlException {
+            final String table = isTimed ? "drawn_timed" : "drawn_plain";
+            int current = isTimed ? drawnTimedCols : drawnPlainCols;
+            if (current < 0) {
+                final int initial = Math.max(drawCols, 200);
+                final StringBuilder ddl = new StringBuilder("CREATE TABLE ").append(table)
+                        .append(" (x LONG, ts TIMESTAMP, c VARCHAR, g INT, e8 DECIMAL(2, 0), e16 DECIMAL(4, 1), e32 DECIMAL(9, 2), e64 DECIMAL(18, 2), e128 DECIMAL(38, 2), e256 DECIMAL(70, 2)");
+                for (int i = 0; i < initial; i++) {
+                    ddl.append(", r").append(i).append(" INT");
+                }
+                ddl.append(')');
+                if (isTimed) {
+                    ddl.append(" TIMESTAMP(ts)");
+                }
+                execute(ddl.toString());
+                if (isTimed) {
+                    drawnTimedCols = initial;
+                } else {
+                    drawnPlainCols = initial;
+                }
+            } else {
+                execute("TRUNCATE TABLE " + table);
+                if (drawCols > current) {
+                    final StringBuilder alter = new StringBuilder("ALTER TABLE ").append(table).append(" ADD COLUMN ");
+                    for (int i = current; i < drawCols; i++) {
+                        if (i > current) {
+                            alter.append(", ");
+                        }
+                        alter.append('r').append(i).append(" INT");
+                    }
+                    execute(alter.toString());
+                    if (isTimed) {
+                        drawnTimedCols = drawCols;
+                    } else {
+                        drawnPlainCols = drawCols;
+                    }
+                }
+            }
+            return table;
         }
 
         /**
@@ -1013,9 +1200,17 @@ public class WindowInputTest extends AbstractCairoTest {
         /**
          * Commits to the table that queries wait for, which applies the commit once {@link #rows} waits.
          */
-        void commit() throws SqlException {
-            context.setQueryEngine(QueryEngine.BATCH);
-            engine.execute("INSERT INTO observed VALUES (1)", context);
+        void commit() {
+            observedWriter.newRow(1).append();
+            observedWriter.commit();
+        }
+
+        private void drainObserved() {
+            walApplyJob.drain(0);
+            if (commits.getWriterTxn() < commits.getSeqTxn()) {
+                checkWalTransactionsJob.run();
+                walApplyJob.drain(0);
+            }
         }
 
         RecordCursorFactory compile(QueryEngine queryEngine, String sql) throws SqlException {
@@ -1084,12 +1279,18 @@ public class WindowInputTest extends AbstractCairoTest {
                         Objects.requireNonNull(wait.getAndSet(null)).arm(woken::countDown);
                         // it ends as the drivers go on, or with the commit that one of them waits for
                         final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
-                        while (!woken.await(1, TimeUnit.MILLISECONDS)) {
-                            Assert.assertTrue("the wait does not end", System.nanoTime() < deadline);
+                        while (woken.getCount() > 0) {
                             if (commits.getWaiterRegistrationCount() > waitCount) {
                                 waitCount = commits.getWaiterRegistrationCount();
-                                TestUtils.drainWalQueue(engine);
+                                drainObserved();
+                                if (woken.getCount() == 0) {
+                                    break;
+                                }
                             }
+                            if (woken.await(100, TimeUnit.MICROSECONDS)) {
+                                break;
+                            }
+                            Assert.assertTrue("the wait does not end", System.nanoTime() < deadline);
                         }
                         continue;
                     }
@@ -1129,7 +1330,7 @@ public class WindowInputTest extends AbstractCairoTest {
          */
         List<String> supported(Shape shape, String frame) throws Exception {
             final SupportedKey key = new SupportedKey(shape, frame);
-            List<String> cached = supportedCalls.get(key);
+            List<String> cached = SUPPORTED_CALLS.get(key);
             if (cached == null) {
                 final List<String> calls = new ArrayList<>();
                 for (String call : CALLS) {
@@ -1138,7 +1339,7 @@ public class WindowInputTest extends AbstractCairoTest {
                     }
                 }
                 cached = List.copyOf(calls);
-                supportedCalls.put(key, cached);
+                SUPPORTED_CALLS.put(key, cached);
             }
             return new ArrayList<>(cached);
         }

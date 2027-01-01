@@ -36,13 +36,14 @@ use crate::kernel::simd::{Isa, Tier};
 use crate::parquet::error::{fmt_err, ParquetResult};
 use crate::parquet_read::column_sink::{Pushable, SparseRows, Values};
 use crate::parquet_read::decode::make_room;
-use crate::parquet_read::decoders::dictionary::BaseVarDictDecoder;
 use crate::parquet_read::decoders::simd_unpack::{
     report_oob_u16, report_oob_u32, report_oob_u8, PackConsumer, RleBatchConsumer, SimdRleStream,
     NARROW_STEP, WIDE_STEP,
 };
 use crate::parquet_read::decoders::spread::spread;
-use crate::parquet_read::page::{DictPage, ValuePosition};
+#[cfg(test)]
+use crate::parquet_read::page::DictPage;
+use crate::parquet_read::page::ValuePosition;
 use crate::parquet_read::ColumnChunkBuffers;
 use std::ptr;
 use std::simd::prelude::SimdUint;
@@ -78,6 +79,7 @@ pub(crate) const fn is_eligible_dict_len(num_values: usize) -> bool {
 /// Parses `dict_page` into `VarcharSlice` `[header, ptr]` aux entries matching the
 /// `kernel::expr::input::layout::DICT` contract. When `ascii` is false, inspects each
 /// dictionary entry once with SIMD to set the per-entry ASCII flag bit.
+#[cfg(test)]
 pub(crate) fn build_dict_aux_entries(
     dict_page: &DictPage<'_>,
     ascii: bool,
@@ -91,9 +93,14 @@ pub(crate) fn build_dict_aux_entries(
             MAX_DICT_CACHE_ENTRIES
         ));
     }
-    let dict_decoder = BaseVarDictDecoder::try_new(dict_page)?;
-    let dict_len = dict_decoder.dict_values.len();
-    if !is_eligible_dict_len(dict_len) {
+    let dict_len = crate::parquet_read::decoders::build_varchar_slice_dict_aux(
+        dict_page,
+        ascii,
+        false,
+        crate::kernel::simd::Tier::detect(),
+        out,
+    )?;
+    if !is_eligible_dict_len(dict_len as usize) {
         return Err(fmt_err!(
             Layout,
             "parsed dictionary length {} is outside LAYOUT_DICT bounds [1, {}]",
@@ -101,30 +108,7 @@ pub(crate) fn build_dict_aux_entries(
             MAX_DICT_CACHE_ENTRIES
         ));
     }
-    out.clear();
-    out.try_reserve_exact(dict_len).map_err(|_| {
-        fmt_err!(
-            OutOfMemory(None),
-            "cannot allocate {dict_len} dictionary aux entries"
-        )
-    })?;
-    let tier = crate::kernel::simd::Tier::detect();
-    for &value in &dict_decoder.dict_values {
-        if value.len() >= (1usize << 28) {
-            return Err(fmt_err!(
-                Layout,
-                "dictionary value length {} exceeds 28-bit header capacity",
-                value.len()
-            ));
-        }
-        let len = value.len() as u32;
-        let is_ascii =
-            ascii || crate::parquet_read::decoders::ascii::is_ascii_bytes_with_tier(value, tier);
-        let header: u32 = (len << 4) | if is_ascii { 3 } else { 1 };
-        let ptr = value.as_ptr() as u64;
-        out.push([header as u64, ptr]);
-    }
-    Ok(dict_len as u32)
+    Ok(dict_len)
 }
 
 /// Direct `i32` code decoder for RLE/bit-packed Parquet dictionary data pages.

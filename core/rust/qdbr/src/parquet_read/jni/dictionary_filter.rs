@@ -117,7 +117,13 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetDicti
         column_count,
     )
     .and_then(|call| {
-        let PmCall { ctx, source, parquet_meta_reader, col_pairs } = call;
+        let PmCall {
+            ctx,
+            source,
+            parquet_meta_reader,
+            meta_source_id,
+            col_pairs,
+        } = call;
         // SAFETY: the driver of the filter owns both, and the decode context.
         let (filter, state) = unsafe { both(filter, state) }?;
         let consumed = unsafe { consumed_slice(consumed_bits, consumed_bits_len) }?;
@@ -175,6 +181,7 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetDicti
                     };
                     Ok(
                         filter_chunk(source, parquet_meta_reader, index, ty, row_group)?
+                            .with_source_id(meta_source_id)
                             .with_consumed(is_column_consumed(consumed, column))
                             .with_offset_index(offset_index)
                             // SAFETY: caller keeps page_index alive for this JNI call.
@@ -225,7 +232,13 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetDicti
         column_count,
     )
     .and_then(|call| {
-        let PmCall { ctx, source, parquet_meta_reader, col_pairs } = call;
+        let PmCall {
+            ctx,
+            source,
+            parquet_meta_reader,
+            meta_source_id,
+            col_pairs,
+        } = call;
         if filter.is_null() || !filter.is_aligned() {
             return Err(fmt_err!(
                 InvalidLayout,
@@ -282,6 +295,7 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetDicti
                     };
                     Ok(
                         filter_chunk_for_rf(source, parquet_meta_reader, index, ty, row_group)?
+                            .with_source_id(meta_source_id)
                             .with_consumed(is_column_consumed(consumed, column))
                             .with_offset_index(offset_index)
                             // SAFETY: caller keeps page_index alive for this JNI call.

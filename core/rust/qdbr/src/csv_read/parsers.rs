@@ -864,12 +864,139 @@ fn parse_decimal_float(s: &[u8]) -> Option<DecimalFloat> {
     })
 }
 
+/// Returns `true` iff all 8 little-endian bytes of `chunk` are ASCII decimal digits (`b'0'..=b'9'`).
+#[inline(always)]
+fn is_8_digits_swar(chunk: u64) -> bool {
+    let a = chunk.wrapping_add(0x4646_4646_4646_4646);
+    let b = chunk.wrapping_sub(0x3030_3030_3030_3030);
+    ((a | b) & 0x8080_8080_8080_8080) == 0
+}
+
+/// Decodes 8 little-endian ASCII decimal digits into `0..=99_999_999`.
+#[inline(always)]
+fn parse_8_digits_swar_u64(mut val: u64) -> u64 {
+    val = val.wrapping_sub(0x3030_3030_3030_3030);
+    val = (val * 10 + (val >> 8)) & 0x00FF_00FF_00FF_00FF;
+    val = (val * 100 + (val >> 16)) & 0x0000_FFFF_0000_FFFF;
+    val = (val * 10_000 + (val >> 32)) & 0x0000_0000_FFFF_FFFF;
+    val
+}
+
+/// Safe forward-SWAR fast path for plain decimal `f64` tokens (`-?<int>(.<frac>)?` up to 19
+/// total digits, no exponent or leading `+`). All 8-byte loads are strictly forward-guarded
+/// on `len - p >= 8`, never reading outside `s`. Returns `None` on edge cases to fall back
+/// to [`parse_decimal_float`] / [`parse_float_copy_slow`].
+#[inline(always)]
+fn try_parse_f64_fast(s: &[u8]) -> Option<f64> {
+    let len = s.len();
+    if len == 0 {
+        return None;
+    }
+    let ptr = s.as_ptr();
+    // SAFETY: `len > 0` checked above.
+    let first = unsafe { *ptr };
+    let (neg, mut p) = if first == b'-' {
+        if len == 1 {
+            return None;
+        }
+        (true, 1usize)
+    } else {
+        (false, 0usize)
+    };
+
+    let mut m: u64 = 0;
+    let int_start = p;
+    while len - p >= 8 {
+        // SAFETY: `p + 8 <= len`.
+        let chunk = u64::from_le_bytes(unsafe { ptr.add(p).cast::<[u8; 8]>().read() });
+        if !is_8_digits_swar(chunk) {
+            break;
+        }
+        if (p - int_start) + 8 > 19 {
+            return None;
+        }
+        m = m * 100_000_000 + parse_8_digits_swar_u64(chunk);
+        p += 8;
+    }
+    while p < len {
+        // SAFETY: `p < len`.
+        let d = unsafe { *ptr.add(p) }.wrapping_sub(b'0');
+        if d > 9 {
+            break;
+        }
+        if (p - int_start) + 1 > 19 {
+            return None;
+        }
+        m = m * 10 + d as u64;
+        p += 1;
+    }
+    let int_digits = p - int_start;
+    if int_digits == 0 {
+        return None;
+    }
+
+    let mut frac_digits = 0usize;
+    if p < len {
+        // SAFETY: `p < len`.
+        if unsafe { *ptr.add(p) } != b'.' {
+            return None;
+        }
+        p += 1;
+        let frac_start = p;
+        while len - p >= 8 {
+            // SAFETY: `p + 8 <= len`.
+            let chunk = u64::from_le_bytes(unsafe { ptr.add(p).cast::<[u8; 8]>().read() });
+            if !is_8_digits_swar(chunk) {
+                break;
+            }
+            if int_digits + (p - frac_start) + 8 > 19 {
+                return None;
+            }
+            m = m * 100_000_000 + parse_8_digits_swar_u64(chunk);
+            p += 8;
+        }
+        while p < len {
+            // SAFETY: `p < len`.
+            let d = unsafe { *ptr.add(p) }.wrapping_sub(b'0');
+            if d > 9 {
+                return None;
+            }
+            if int_digits + (p - frac_start) + 1 > 19 {
+                return None;
+            }
+            m = m * 10 + d as u64;
+            p += 1;
+        }
+        frac_digits = p - frac_start;
+    }
+
+    if m == 0 {
+        return Some(if neg { -0.0 } else { 0.0 });
+    }
+    if m < (1u64 << 53) && frac_digits <= 22 {
+        let v = if frac_digits == 0 {
+            m as f64
+        } else {
+            (m as f64) / POW10_F64[frac_digits]
+        };
+        return Some(if neg { -v } else { v });
+    }
+    let v = crate::kernel::expr::ops::digits::nearest::<f64>(m, -(frac_digits as i32), false)?;
+    if v.is_infinite() || v == 0.0 {
+        return None;
+    }
+    Some(if neg { -v } else { v })
+}
+
 /// Parses a QuestDB `DOUBLE` matching `DoubleAdapter` (`Numbers.parseDouble` ->
 /// `FastDoubleParser.parseDouble(..., rejectOverflow = true)`).
 #[inline(always)]
 pub fn parse_f64_copy(s: &[u8]) -> CsvResult<f64> {
     if s.is_empty() || is_null_keyword(s) {
         return Ok(f64::NAN);
+    }
+    if let Some(v) = try_parse_f64_fast(s) {
+        return Ok(v);
     }
     if let Some(df) = parse_decimal_float(s) {
         if df.mantissa == 0 {

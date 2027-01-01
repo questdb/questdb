@@ -52,11 +52,7 @@ pub trait Bits:
 
     fn reduce_op<S: Simd, O: BitOp>(simd: S, values: &[Self]) -> Self;
 
-    fn reduce_nullable<S: Simd, O: BitOp>(
-        simd: S,
-        values: &[Self],
-        null: Self,
-    ) -> (Self, Self, bool);
+    fn reduce_nullable<S: Simd, O: BitOp>(simd: S, values: &[Self], null: Self) -> (Self, bool);
 }
 
 macro_rules! bits {
@@ -86,15 +82,14 @@ macro_rules! bits {
                 simd: S,
                 values: &[Self],
                 null: Self,
-            ) -> (Self, Self, bool) {
+            ) -> (Self, bool) {
                 let null_vec = Lanes::<$ty, $lanes>::splat(null);
                 let identity = Lanes::<$ty, $lanes>::splat(O::identity());
-                let zero = Lanes::<$ty, $lanes>::splat(0);
-                let start = (identity, zero, Mask::splat(false));
-                let (all, signs, has_value) = reduce::<
+                let start = (identity, Mask::splat(false));
+                let (all, has_value) = reduce::<
                     S,
                     $ty,
-                    (Lanes<$ty, $lanes>, Lanes<$ty, $lanes>, Mask<$ty, $lanes>),
+                    (Lanes<$ty, $lanes>, Mask<$ty, $lanes>),
                     $lanes,
                 >(
                     simd,
@@ -102,18 +97,17 @@ macro_rules! bits {
                     null,
                     start,
                     #[inline(always)]
-                    |(all, signs, has_value), chunk| {
+                    |(all, has_value), chunk| {
                         let is_value = chunk.simd_ne(null_vec);
                         let added = is_value.select(chunk, identity);
-                        let sign = is_value.select(chunk, zero);
-                        (O::apply_simd(all, added), signs | sign, has_value | is_value)
+                        (O::apply_simd(all, added), has_value | is_value)
                     },
                     #[inline(always)]
-                    |(all_a, signs_a, has_a), (all_b, signs_b, has_b)| {
-                        (O::apply_simd(all_a, all_b), signs_a | signs_b, has_a | has_b)
+                    |(all_a, has_a), (all_b, has_b)| {
+                        (O::apply_simd(all_a, all_b), has_a | has_b)
                     },
                 );
-                (O::reduce_simd(all), signs.reduce_or(), has_value.any())
+                (O::reduce_simd(all), has_value.any())
             }
         }
     )*};
@@ -145,11 +139,6 @@ pub trait BitOp: Copy + Default + Send + Sync + 'static {
 
     /// Whether every operation from `state` on gives `state`.
     fn is_final<T: Bits>(state: T) -> bool;
-
-    /// Whether no part of the operation can have given `null` when all of it gave
-    /// `result`, from values that are not `null`, the integer of the sign bit alone, and
-    /// of which some have that bit if `has_sign`.
-    fn is_never_null<T: Bits>(result: T, null: T, has_sign: bool) -> bool;
 }
 
 #[derive(Copy, Clone, Default)]
@@ -193,12 +182,6 @@ impl BitOp for And {
     fn is_final<T: Bits>(state: T) -> bool {
         state == T::ZERO
     }
-
-    #[inline(always)]
-    fn is_never_null<T: Bits>(result: T, null: T, _has_sign: bool) -> bool {
-        // what follows a part of the sign bit alone keeps that or nothing
-        result != null && result != T::ZERO
-    }
 }
 
 impl BitOp for Or {
@@ -232,12 +215,6 @@ impl BitOp for Or {
     #[inline(always)]
     fn is_final<T: Bits>(_state: T) -> bool {
         false
-    }
-
-    #[inline(always)]
-    fn is_never_null<T: Bits>(_result: T, _null: T, _has_sign: bool) -> bool {
-        // a value with the sign bit has another one, which stays
-        true
     }
 }
 
@@ -273,102 +250,80 @@ impl BitOp for Xor {
     fn is_final<T: Bits>(_state: T) -> bool {
         false
     }
-
-    #[inline(always)]
-    fn is_never_null<T: Bits>(_result: T, _null: T, has_sign: bool) -> bool {
-        !has_sign
-    }
 }
 
-/// The operation over INT or LONG values: NULL adds nothing, and a state that
-/// becomes NULL starts again at the next value.
+/// Packed accumulator state for [`NullableBits`]: keeps an explicit non-empty flag so
+/// intermediate results equal to `T::NULL` (`i32::MIN` / `i64::MIN`) never reset the fold.
+#[derive(Copy, Clone)]
+#[repr(C, packed)]
+pub struct NullableBitState<T> {
+    value: T,
+    has_value: u8,
+}
+
+/// The operation over INT or LONG values: NULL adds nothing, and an explicit non-empty flag
+/// distinguishes an empty group from a running value equal to `T::NULL`.
 #[derive(Copy, Clone, Default)]
 pub struct NullableBits<T, O>(PhantomData<(T, O)>);
 
-/// What a value adds: the identity for NULL.
-#[inline(always)]
-fn added<T: Bits + Nullable, O: BitOp>(value: T) -> T {
-    if value == T::NULL {
-        O::identity()
-    } else {
-        value
-    }
-}
-
 impl<T: Bits + Nullable, O: BitOp> Fold for NullableBits<T, O> {
-    type State = T;
+    type State = NullableBitState<T>;
     type Row = T;
     type Out = T;
 
     const HAS_RUNS: bool = true;
 
-    fn empty(self) -> T {
-        T::NULL
+    fn empty(self) -> NullableBitState<T> {
+        NullableBitState { value: O::identity(), has_value: 0 }
     }
 
     #[inline(always)]
-    fn add(self, state: T, value: T) -> T {
-        let both = if state == T::NULL {
-            value
-        } else {
-            O::apply(state, value)
-        };
+    fn add(self, state: NullableBitState<T>, value: T) -> NullableBitState<T> {
         if value == T::NULL {
             state
         } else {
-            both
+            NullableBitState { value: O::apply(state.value, value), has_value: 1 }
         }
     }
 
     #[inline(always)]
-    fn add_run<S: Simd>(self, simd: S, mut state: T, values: &[T]) -> T {
+    fn add_run<S: Simd>(
+        self,
+        simd: S,
+        mut state: NullableBitState<T>,
+        values: &[T],
+    ) -> NullableBitState<T> {
         for values in values.chunks(RUN) {
-            let start = if state == T::NULL {
-                O::identity()
-            } else {
-                state
-            };
-            let (chunk_all, chunk_signs, chunk_has_value) =
-                T::reduce_nullable::<S, O>(simd, values, T::NULL);
-            let has_value = state != T::NULL || chunk_has_value;
-            if !has_value {
-                continue;
-            }
-            let all = O::apply(start, chunk_all);
-            let signs = (if state != T::NULL { state } else { T::ZERO }) | chunk_signs;
-            if O::is_never_null(all, T::NULL, signs & T::NULL != T::ZERO) {
-                state = all;
-                continue;
-            }
-            // most parts are not NULL
-            let mut part = start;
-            let mut is_null = false;
-            for &value in values {
-                part = O::apply(part, added::<T, O>(value));
-                is_null |= part == T::NULL;
-            }
-            if !is_null {
-                state = part;
-                continue;
-            }
-            for &value in values {
-                state = self.add(state, value);
-            }
-            if O::is_final(state) {
-                return state;
+            let (chunk_all, chunk_has_value) = T::reduce_nullable::<S, O>(simd, values, T::NULL);
+            if chunk_has_value {
+                state = NullableBitState {
+                    value: O::apply(state.value, chunk_all),
+                    has_value: 1,
+                };
+                if O::is_final(state.value) {
+                    return state;
+                }
             }
         }
         state
     }
 
     #[inline(always)]
-    fn merge(self, into: T, from: T) -> T {
-        self.add(into, from)
+    fn merge(self, into: NullableBitState<T>, from: NullableBitState<T>) -> NullableBitState<T> {
+        // An empty state stores `O::identity()`, so `O::apply` preserves the other side branchlessly.
+        NullableBitState {
+            value: O::apply(into.value, from.value),
+            has_value: into.has_value | from.has_value,
+        }
     }
 
     #[inline(always)]
-    fn finish(self, state: T) -> T {
-        state
+    fn finish(self, state: NullableBitState<T>) -> T {
+        if state.has_value != 0 {
+            state.value
+        } else {
+            T::NULL
+        }
     }
 }
 

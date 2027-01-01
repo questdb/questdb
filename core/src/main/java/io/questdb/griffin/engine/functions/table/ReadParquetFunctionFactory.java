@@ -153,7 +153,7 @@ public class ReadParquetFunctionFactory implements FunctionFactory {
         }
 
         context.storeTelemetry(TelemetryEvent.READ_PARQUET, TelemetryOrigin.NO_MATTERS);
-        if (context.isParallelReadParquetEnabled() && fileSize <= ParquetFooterCache.getMaxSnapshotFileBytes()) {
+        if (context.isParallelReadParquetEnabled()) {
             return new CursorFunction(new ReadParquetPageFrameRecordCursorFactory(configuration, path, metadata, isBinaryAsString));
         } else {
             return new CursorFunction(new ReadParquetRecordCursorFactory(configuration, path, metadata, isBinaryAsString));

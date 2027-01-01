@@ -52,6 +52,26 @@ pub const NL_BIT: u32 = 0x8000_0000;
 pub struct ScanConfig {
     pub delimiter: u8,
     pub has_quotes: bool,
+    /// When `!has_quotes`, detect genuine RFC-4180 quoted fields (for files whose sniff sample
+    /// contained zero quotes and defaulted to unquoted mode). Disabled when unquoted mode was
+    /// deliberately selected for literal-quote data (`saw_unquoted_quote == true`).
+    pub detect_unexpected_quotes: bool,
+    /// Whether `end` in `scan_structural` is the true end of the input file (rather than a
+    /// streaming non-EOF window boundary where the trailing partial row will be rescanned once
+    /// more bytes arrive).
+    pub is_window_eof: bool,
+}
+
+impl ScanConfig {
+    #[inline]
+    pub const fn new(delimiter: u8, has_quotes: bool) -> Self {
+        Self {
+            delimiter,
+            has_quotes,
+            detect_unexpected_quotes: false,
+            is_window_eof: true,
+        }
+    }
 }
 
 /// Output of one SIMD structural scan pass.
@@ -258,16 +278,19 @@ unsafe fn extract_tokens_64(
     out_ptr
 }
 
-struct SimdScanTask<'a, const HAS_QUOTES: bool> {
+struct SimdScanTask<'a, const HAS_QUOTES: bool, const DETECT_UNQUOTED_QUOTES: bool> {
     input: &'a [u8],
     start: usize,
     end: usize,
     delimiter: u8,
     in_quote: bool,
+    is_window_eof: bool,
     out_tokens: &'a mut [u32],
 }
 
-impl<const HAS_QUOTES: bool> SimdTask for SimdScanTask<'_, HAS_QUOTES> {
+impl<const HAS_QUOTES: bool, const DETECT_UNQUOTED_QUOTES: bool> SimdTask
+    for SimdScanTask<'_, HAS_QUOTES, DETECT_UNQUOTED_QUOTES>
+{
     type Output = ScanOutput;
 
     #[inline(always)]
@@ -280,7 +303,9 @@ impl<const HAS_QUOTES: bool> SimdTask for SimdScanTask<'_, HAS_QUOTES> {
     }
 }
 
-impl<const HAS_QUOTES: bool> SimdScanTask<'_, HAS_QUOTES> {
+impl<const HAS_QUOTES: bool, const DETECT_UNQUOTED_QUOTES: bool>
+    SimdScanTask<'_, HAS_QUOTES, DETECT_UNQUOTED_QUOTES>
+{
     #[inline(always)]
     fn run_blocks<S: Isa, B: ByteBlock>(self, simd: S) -> ScanOutput {
         let input_ptr = self.input.as_ptr();
@@ -315,13 +340,19 @@ impl<const HAS_QUOTES: bool> SimdScanTask<'_, HAS_QUOTES> {
 
         #[allow(clippy::too_many_arguments)]
         #[inline(always)]
-        unsafe fn process_block<S: Isa, B: ByteBlock, const HAS_QUOTES: bool>(
+        unsafe fn process_block<
+            S: Isa,
+            B: ByteBlock,
+            const HAS_QUOTES: bool,
+            const DETECT_UNQUOTED_QUOTES: bool,
+        >(
             simd: S,
             block: B,
             chunk_len: usize,
             valid_mask: u64,
             offset: usize,
             end: usize,
+            is_window_eof: bool,
             input_ptr: *const u8,
             delimiter: u8,
             v_delim: B::Splat,
@@ -413,6 +444,102 @@ impl<const HAS_QUOTES: bool> SimdScanTask<'_, HAS_QUOTES> {
                 }
             } else {
                 let bits = delim_mask | nl_mask;
+                if DETECT_UNQUOTED_QUOTES && malformed_quote_offset.is_none() {
+                    let quote_mask = block.eq_mask(simd, v_quote) & valid_mask;
+                    if quote_mask == 0 {
+                        // Any delimiter or newline ends an unclosed literal field-start `"` so
+                        // later fields/rows never inherit stale quote tracking.
+                        if *in_quote_carry != 0 && bits != 0 {
+                            *in_quote_carry = 0;
+                        }
+                    } else {
+                        let mut qm = quote_mask;
+                        let mut prev_bit: i32 = -1;
+                        if *in_quote_carry == 2 {
+                            // Consume the second `"` of a `""` escape straddling the prior block boundary.
+                            qm &= !1u64;
+                            *in_quote_carry = 1;
+                            prev_bit = 0;
+                        }
+                        while qm != 0 {
+                            let bit = qm.trailing_zeros() as usize;
+                            qm &= qm - 1;
+                            if *in_quote_carry != 0 {
+                                let above_prev = if prev_bit < 0 {
+                                    !0u64
+                                } else if prev_bit >= 63 {
+                                    0u64
+                                } else {
+                                    !0u64 << (prev_bit + 1)
+                                };
+                                let below_bit = (1u64 << bit) - 1;
+                                if (bits & above_prev & below_bit) != 0 {
+                                    *in_quote_carry = 0;
+                                }
+                            }
+                            prev_bit = bit as i32;
+                            let pos = offset + bit;
+                            if *in_quote_carry == 0 {
+                                let at_field_start = if pos == 0 {
+                                    true
+                                } else {
+                                    // SAFETY: `pos > 0 && pos < end <= input.len()`.
+                                    let pb = unsafe { *input_ptr.add(pos - 1) };
+                                    pb == delimiter || pb == b'\n'
+                                };
+                                if at_field_start {
+                                    *in_quote_carry = 1;
+                                }
+                            } else {
+                                let next_pos = pos + 1;
+                                if next_pos < end {
+                                    // SAFETY: `next_pos < end <= input.len()`.
+                                    let nb = unsafe { *input_ptr.add(next_pos) };
+                                    if nb == b'"' {
+                                        if bit + 1 < chunk_len {
+                                            qm &= !(1u64 << (bit + 1));
+                                            prev_bit = (bit + 1) as i32;
+                                        } else {
+                                            *in_quote_carry = 2;
+                                        }
+                                        continue;
+                                    }
+                                    let is_cr_eol = nb == b'\r'
+                                        && if next_pos + 1 < end {
+                                            // SAFETY: `next_pos + 1 < end <= input.len()`.
+                                            unsafe { *input_ptr.add(next_pos + 1) == b'\n' }
+                                        } else {
+                                            is_window_eof
+                                        };
+                                    let at_field_end = nb == delimiter || nb == b'\n' || is_cr_eol;
+                                    if at_field_end {
+                                        *malformed_quote_offset = Some(pos);
+                                        *in_quote_carry = 0;
+                                        break;
+                                    }
+                                    // Closed before trailing unquoted text (e.g. `"Title" at 10`):
+                                    // literal unquoted text, reset tracking.
+                                    *in_quote_carry = 0;
+                                } else {
+                                    // At a streaming non-EOF window boundary, wait for the next
+                                    // window to inspect the byte following `"` when this trailing
+                                    // partial row is rescanned from `row_start`.
+                                    if is_window_eof {
+                                        *malformed_quote_offset = Some(pos);
+                                    }
+                                    *in_quote_carry = 0;
+                                    break;
+                                }
+                            }
+                        }
+                        if *in_quote_carry == 1
+                            && prev_bit < 63
+                            && (bits & (!0u64 << (prev_bit + 1))) != 0
+                        {
+                            *in_quote_carry = 0;
+                        }
+                    }
+                }
                 if bits != 0 {
                     // SAFETY: caller ensures `out_ptr <= safe_out_end`.
                     out_ptr = unsafe { extract_tokens_64(bits, nl_mask, offset as u32, out_ptr) };
@@ -427,13 +554,14 @@ impl<const HAS_QUOTES: bool> SimdScanTask<'_, HAS_QUOTES> {
             ascii_acc = B::acc_or(ascii_acc, block);
             // SAFETY: `out_ptr <= safe_out_end` and `offset + 64 <= end`.
             out_ptr = unsafe {
-                process_block::<S, B, HAS_QUOTES>(
+                process_block::<S, B, HAS_QUOTES, DETECT_UNQUOTED_QUOTES>(
                     simd,
                     block,
                     64,
                     !0u64,
                     offset,
                     end,
+                    self.is_window_eof,
                     input_ptr,
                     self.delimiter,
                     v_delim,
@@ -462,13 +590,14 @@ impl<const HAS_QUOTES: bool> SimdScanTask<'_, HAS_QUOTES> {
             let valid_mask = (1u64 << rem) - 1;
             // SAFETY: `out_ptr <= safe_out_end` and `offset + rem == end`.
             out_ptr = unsafe {
-                process_block::<S, B, HAS_QUOTES>(
+                process_block::<S, B, HAS_QUOTES, DETECT_UNQUOTED_QUOTES>(
                     simd,
                     block,
                     rem,
                     valid_mask,
                     offset,
                     end,
+                    self.is_window_eof,
                     input_ptr,
                     self.delimiter,
                     v_delim,
@@ -482,6 +611,12 @@ impl<const HAS_QUOTES: bool> SimdScanTask<'_, HAS_QUOTES> {
                 )
             };
             offset = end;
+        }
+
+        if !HAS_QUOTES && DETECT_UNQUOTED_QUOTES && in_quote_carry == 2 && offset < end {
+            // `input[offset]` is the second `"` of a cross-boundary `""` (pure ASCII, non-delim).
+            offset += 1;
+            in_quote_carry = 1;
         }
 
         // SAFETY: `out_ptr` advances from `out_base` within `self.out_tokens`.
@@ -512,24 +647,39 @@ pub fn scan_structural(
     if config.has_quotes {
         dispatch(
             tier,
-            SimdScanTask::<true> {
+            SimdScanTask::<true, false> {
                 input,
                 start,
                 end,
                 delimiter: config.delimiter,
                 in_quote,
+                is_window_eof: config.is_window_eof,
+                out_tokens,
+            },
+        )
+    } else if config.detect_unexpected_quotes {
+        dispatch(
+            tier,
+            SimdScanTask::<false, true> {
+                input,
+                start,
+                end,
+                delimiter: config.delimiter,
+                in_quote,
+                is_window_eof: config.is_window_eof,
                 out_tokens,
             },
         )
     } else {
         dispatch(
             tier,
-            SimdScanTask::<false> {
+            SimdScanTask::<false, false> {
                 input,
                 start,
                 end,
                 delimiter: config.delimiter,
-                in_quote: false,
+                in_quote,
+                is_window_eof: config.is_window_eof,
                 out_tokens,
             },
         )
@@ -537,10 +687,14 @@ pub fn scan_structural(
 }
 
 #[cfg(test)]
-struct NarrowScanTask<'a, const HAS_QUOTES: bool>(SimdScanTask<'a, HAS_QUOTES>);
+struct NarrowScanTask<'a, const HAS_QUOTES: bool, const DETECT_UNQUOTED_QUOTES: bool>(
+    SimdScanTask<'a, HAS_QUOTES, DETECT_UNQUOTED_QUOTES>,
+);
 
 #[cfg(test)]
-impl<const HAS_QUOTES: bool> SimdTask for NarrowScanTask<'_, HAS_QUOTES> {
+impl<const HAS_QUOTES: bool, const DETECT_UNQUOTED_QUOTES: bool> SimdTask
+    for NarrowScanTask<'_, HAS_QUOTES, DETECT_UNQUOTED_QUOTES>
+{
     type Output = ScanOutput;
 
     #[inline(always)]
@@ -564,24 +718,39 @@ pub(super) fn scan_structural_narrow_for_test(
     if config.has_quotes {
         dispatch(
             tier,
-            NarrowScanTask(SimdScanTask::<true> {
+            NarrowScanTask(SimdScanTask::<true, false> {
                 input,
                 start,
                 end,
                 delimiter: config.delimiter,
                 in_quote,
+                is_window_eof: config.is_window_eof,
+                out_tokens,
+            }),
+        )
+    } else if config.detect_unexpected_quotes {
+        dispatch(
+            tier,
+            NarrowScanTask(SimdScanTask::<false, true> {
+                input,
+                start,
+                end,
+                delimiter: config.delimiter,
+                in_quote,
+                is_window_eof: config.is_window_eof,
                 out_tokens,
             }),
         )
     } else {
         dispatch(
             tier,
-            NarrowScanTask(SimdScanTask::<false> {
+            NarrowScanTask(SimdScanTask::<false, false> {
                 input,
                 start,
                 end,
                 delimiter: config.delimiter,
-                in_quote: false,
+                in_quote,
+                is_window_eof: config.is_window_eof,
                 out_tokens,
             }),
         )

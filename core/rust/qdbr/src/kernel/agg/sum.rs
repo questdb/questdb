@@ -1011,26 +1011,24 @@ pub trait Compensation: Copy + Send + Sync + 'static {
     fn finish(sum: (f64, f64)) -> f64;
 }
 
-/// `ksum`: Kahan's summation. The next value takes the rest up.
+/// `ksum`: compensated summation keeping residual terms separate across lanes and merges.
 #[derive(Copy, Clone)]
 pub struct Kahan;
 
 impl Compensation for Kahan {
     #[inline(always)]
-    fn add<R: Real>((sum, rest): (R, R), value: R) -> (R, R) {
-        let value = value + rest;
-        let next = sum + value;
-        (next, value - (next - sum))
+    fn add<R: Real>(sum: (R, R), value: R) -> (R, R) {
+        Neumaier::add(sum, value)
     }
 
     #[inline(always)]
     fn merge<R: Real>(into: (R, R), from: (R, R)) -> (R, R) {
-        Self::add(into, from.0 + from.1)
+        Neumaier::merge(into, from)
     }
 
     #[inline(always)]
-    fn finish((sum, _): (f64, f64)) -> f64 {
-        sum
+    fn finish(sum: (f64, f64)) -> f64 {
+        Neumaier::finish(sum)
     }
 }
 

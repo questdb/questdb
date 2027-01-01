@@ -251,8 +251,7 @@ fn lookup_or_insert_utf16<'a>(
     let len_pos = dict_buffer.len();
     dict_buffer.extend_from_slice(&0u32.to_le_bytes());
     let utf8_start = dict_buffer.len();
-    let utf8_len = write_utf8_from_utf16_iter(dict_buffer, utf16.iter().copied())
-        .map_err(|e| fmt_err!(Layout, "invalid UTF-16 data in string column: {e}"))?;
+    let utf8_len = write_utf8_from_utf16_iter(dict_buffer, utf16.iter().copied());
     if dict_buffer.len() > max_dict_bytes {
         return Ok(None);
     }

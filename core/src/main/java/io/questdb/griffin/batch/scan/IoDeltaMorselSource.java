@@ -1522,7 +1522,8 @@ public final class IoDeltaMorselSource extends MorselReaderBase implements FileW
             final int slot = primaryColumnToSlot.getQuick(i);
             final ColumnView view = batch.getColumn(i);
             if (slot < 0) {
-                view.ofAbsent();
+                view.ofUnread();
+                continue;
             } else if (isBaseOnlyWindow) {
                 if (!bindBaseViewByColId(view, baseOnlyPrimaryViews, baseOnlyPrimaryDictIds, mapping.getOriginalWriterIndex(i), i, currentWindowPin)) {
                     view.ofAbsent();

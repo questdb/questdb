@@ -125,6 +125,8 @@ public final class TableScan extends AbstractTableScan {
     // ample parallel morsel granularity across drivers while collapsing claim-lock overhead.
     private static final int COALESCE_MIN_PARTITIONS = 64;
     private static final int COALESCE_TARGET_MORSELS = 64;
+    // Maximum row gap within a partition coalesced into a single key-order index cursor run
+    private static final long KEY_ORDER_MAX_GAP_ROWS = 1024;
     // Maximum rows claimed in small slices on a mapped Parquet frame while a terminal sink is admitting.
     private static final int ADMITTING_PARQUET_SLICE_LIMIT = 65_536;
     private static final long CROSS_PARTITION_PHASE2_BUDGET_BYTES = 16L << 20;
@@ -896,6 +898,14 @@ public final class TableScan extends AbstractTableScan {
     @Override
     public @Nullable IntHashSet decidedEarlyColumns() {
         return retainer != null ? retainer.getDecidedEarlyColumns() : null;
+    }
+
+    long getIndexFirstNLimit() {
+        return index != null && isIndexOpen ? index.getFirstNLimit() : -1;
+    }
+
+    long getIndexRowBound() {
+        return index != null && isIndexOpen ? index.getRowBound() : -1;
     }
 
     /**
@@ -2231,11 +2241,24 @@ public final class TableScan extends AbstractTableScan {
                     isAborted = true;
                     break;
                 }
-                if (frameLo < runMinRow) {
+                final long gap = isDesc ? prevLo - frameHi : frameLo - prevHi;
+                if (gap >= KEY_ORDER_MAX_GAP_ROWS) {
+                    keyOrderRunFrameRanges.add(runFrameStart);
+                    keyOrderRunFrameRanges.add(serial);
+                    keyOrderRunRowBounds.add(runMinRow);
+                    keyOrderRunRowBounds.add(runMaxRow);
+                    keyOrderRunReaders.add(keyOrderRunReaders.getLast());
+                    keyOrderRunNullFlags.add(keyOrderRunNullFlags.getLast());
+                    runFrameStart = serial;
                     runMinRow = frameLo;
-                }
-                if (frameHi - 1 > runMaxRow) {
                     runMaxRow = frameHi - 1;
+                } else {
+                    if (frameLo < runMinRow) {
+                        runMinRow = frameLo;
+                    }
+                    if (frameHi - 1 > runMaxRow) {
+                        runMaxRow = frameHi - 1;
+                    }
                 }
             }
             prevLo = frameLo;
@@ -2295,7 +2318,7 @@ public final class TableScan extends AbstractTableScan {
         if (keyOrderKeyIdx >= keyCount || runCount == 0 || rowsLeft <= 0) {
             return false;
         }
-        final int limit = (int) Math.min(Math.min(Math.max(maxRows, 1), (long) BatchRuntime.BATCH_ROW_COUNT * 4L), rowsLeft);
+        final int limit = (int) Math.min(Math.min(Math.max(maxRows, 1), (long) BatchRuntime.BATCH_ROW_COUNT * 2L), rowsLeft);
         final boolean isDesc = index.isRowBackward();
         final SqlExecutionCircuitBreaker circuitBreaker = openContext != null ? openContext.getCircuitBreaker() : null;
         final DirectLongList out = target.beginDeferredIndexRows();

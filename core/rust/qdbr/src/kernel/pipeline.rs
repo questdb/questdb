@@ -1309,7 +1309,7 @@ fn first_physical(columns: &[ColumnDesc], rows: usize) -> u32 {
     let mut starts = columns
         .iter()
         .filter(|column| column.index == 0 && column.identity_step == 1)
-        .filter(|column| column.layout != layout::ABSENT);
+        .filter(|column| !matches!(column.layout, layout::ABSENT | layout::UNREAD));
     let start = starts.next().map_or(0, |column| column.identity_start);
     match usize::try_from(start) {
         Ok(first)
@@ -1359,7 +1359,9 @@ fn can_eval_dense_masked(
         if col.error_count != 0 {
             return Ok(false);
         }
-        if col.layout == layout::ABSENT || (col.index == 0 && col.identity_step == 0) {
+        if matches!(col.layout, layout::ABSENT | layout::UNREAD)
+            || (col.index == 0 && col.identity_step == 0)
+        {
             dense_cols.push(*col)?;
         } else if col.index == mask.index_ptr {
             dense_cols.push(ColumnDesc {
@@ -1450,5 +1452,105 @@ fn columns_at<'a>(
         Ok(columns)
     } else {
         columns_from(columns, first, rest)
+    }
+}
+
+#[cfg(test)]
+mod unread_tests {
+    use super::*;
+    use crate::allocator::TestAllocatorState;
+    use crate::kernel::expr::program::Program;
+    use crate::kernel::expr::tests::Writer;
+    use crate::kernel::expr::types::SqlType;
+    use std::sync::Arc;
+
+    #[test]
+    fn pipeline_plumbing_skips_layout_unread_while_value_reader_rejects_it() {
+        let tas = TestAllocatorState::new();
+        let alloc = tas.allocator();
+
+        let unread = ColumnDesc {
+            layout: layout::UNREAD,
+            ty: SqlType::LONG.code(),
+            index: 0,
+            identity_start: 777,
+            identity_step: 1,
+            ..ColumnDesc::default()
+        };
+        let vals = [10i64, 20, 30, 40];
+        let mut live = ColumnDesc {
+            layout: layout::FIXED,
+            ty: SqlType::LONG.code(),
+            data: vals.as_ptr() as u64,
+            data_size: std::mem::size_of_val(&vals) as u64,
+            identity_start: 5,
+            identity_step: 1,
+            ..ColumnDesc::default()
+        };
+
+        // `first_physical` must skip `layout::UNREAD` and read `identity_start` from `live`.
+        assert_eq!(first_physical(&[unread, live], 4), 5);
+
+        // `can_eval_dense_masked` must preserve `layout::UNREAD` without disqualifying dense eval.
+        let mut w = Writer::default();
+        let c1 = w.column(1, SqlType::LONG);
+        let one = w.long(1);
+        let sum = w.call("ADD_LONG", SqlType::LONG, &[c1, one]);
+        w.root(sum);
+        let bytes = w.bytes();
+        let program = Arc::try_new_in(
+            Program::parse(&bytes, alloc.clone()).unwrap(),
+            alloc.clone(),
+        )
+        .unwrap();
+        let state = State::new(program, Tier::detect(), alloc.clone()).unwrap();
+
+        let idx = [0i32, 2];
+        live.index = idx.as_ptr() as u64;
+        live.identity_start = 0;
+        live.identity_step = 0;
+        let mut words = [0u64; 32];
+        words[0] = 0b0101;
+        let mask = FilterMask {
+            index_ptr: idx.as_ptr() as u64,
+            base_row: 0,
+            total_rows: 4,
+            kept_rows: 2,
+            words,
+        };
+        let mut dense_cols = AcVec::new_in(alloc.clone());
+        let ok = can_eval_dense_masked(&state, &[unread, live], &mask, &mut dense_cols).unwrap();
+        assert!(ok, "layout::UNREAD must not break dense masked evaluation");
+        assert_eq!(dense_cols[0].layout, layout::UNREAD);
+        assert_eq!(dense_cols[1].index, 0);
+        assert_eq!(dense_cols[1].identity_step, 1);
+
+        // Actual value evaluation MUST strictly reject reading a `layout::UNREAD` column.
+        let mut w0 = Writer::default();
+        let c0 = w0.column(0, SqlType::LONG);
+        w0.root(c0);
+        let bytes0 = w0.bytes();
+        let prog0 = Arc::try_new_in(
+            Program::parse(&bytes0, alloc.clone()).unwrap(),
+            alloc.clone(),
+        )
+        .unwrap();
+        let mut state0 = State::new(prog0, Tier::detect(), alloc.clone()).unwrap();
+        let mut out_batch = RowBatch::new(&alloc);
+        // SAFETY: `unread` and `live` stay live across `evaluate_with_mask`.
+        let err = unsafe {
+            out_batch.evaluate_with_mask(
+                &mut state0,
+                &[unread, live],
+                4,
+                Options::default(),
+                &[0],
+                None,
+            )
+        };
+        assert!(
+            err.is_err(),
+            "expression evaluation must reject layout::UNREAD"
+        );
     }
 }

@@ -75,12 +75,14 @@ final class PlanMatcher implements Mutable {
     private final EqualColumns equalColumns;
     private final TableFunctionSources functionSources;
     private final ObjList<JoinInput> joinSteps = new ObjList<>();
-    // nested snapshots for mark/commit/rollback: triples of (scansSize, joinStepsSize, twinLogSize)
+    // nested snapshots for mark/commit/rollback: quadruples of (scansSize, joinStepsSize, twinLogSize, matchedSubqueriesSize)
     private final IntList marks = new IntList();
+    private final ObjList<Subquery> matchedSubqueries = new ObjList<>();
     /**
      * The steps of the second plans whose build side a hint names, each the same as the one of {@link #joinSteps}.
      */
     private final ObjList<JoinInput> otherJoinSteps = new ObjList<>();
+    private final ObjList<Subquery> otherMatchedSubqueries = new ObjList<>();
     private final ObjList<ScanPlan> otherScans = new ObjList<>();
     /**
      * The column of the output of a projection that passes each column of its input on, by column id.
@@ -114,7 +116,9 @@ final class PlanMatcher implements Mutable {
         conjuncts.clear();
         joinSteps.clear();
         marks.clear();
+        matchedSubqueries.clear();
         otherJoinSteps.clear();
+        otherMatchedSubqueries.clear();
         otherScans.clear();
         passedIds.clear();
         scans.clear();
@@ -196,10 +200,11 @@ final class PlanMatcher implements Mutable {
         boolean isSame = otherBase - base == end - otherBase;
         for (int i = otherBase; i < end && isSame; i++) {
             // copies of a sub-query mostly have their conditions in one order
-            int index = base + i - otherBase;
+            final int preferred = base + i - otherBase;
+            int index = preferred;
             if (!isSameNullable(conjuncts.getQuick(index), conjuncts.getQuick(i))) {
                 index = base;
-                while (index < otherBase && !isSameNullable(conjuncts.getQuick(index), conjuncts.getQuick(i))) {
+                while (index < otherBase && (index == preferred || !isSameNullable(conjuncts.getQuick(index), conjuncts.getQuick(i)))) {
                     index++;
                 }
             }
@@ -558,7 +563,7 @@ final class PlanMatcher implements Mutable {
     }
 
     void commit(int mark) {
-        assert mark >= 0 && mark + 3 == marks.size();
+        assert mark >= 0 && mark + 4 == marks.size();
         marks.setPos(mark);
         if (mark == 0) {
             twinLog.clear();
@@ -570,14 +575,16 @@ final class PlanMatcher implements Mutable {
         marks.add(scans.size());
         marks.add(joinSteps.size());
         marks.add(twinLog.size());
+        marks.add(matchedSubqueries.size());
         return mark;
     }
 
     void rollback(int mark) {
-        assert mark >= 0 && mark + 3 == marks.size();
+        assert mark >= 0 && mark + 4 == marks.size();
         final int scansSize = marks.getQuick(mark);
         final int joinStepsSize = marks.getQuick(mark + 1);
         final int twinLogSize = marks.getQuick(mark + 2);
+        final int matchedSubqueriesSize = marks.getQuick(mark + 3);
         marks.setPos(mark);
         scans.set(scansSize, scans.size(), null);
         scans.setPos(scansSize);
@@ -587,6 +594,10 @@ final class PlanMatcher implements Mutable {
         joinSteps.setPos(joinStepsSize);
         otherJoinSteps.set(joinStepsSize, otherJoinSteps.size(), null);
         otherJoinSteps.setPos(joinStepsSize);
+        matchedSubqueries.set(matchedSubqueriesSize, matchedSubqueries.size(), null);
+        matchedSubqueries.setPos(matchedSubqueriesSize);
+        otherMatchedSubqueries.set(matchedSubqueriesSize, otherMatchedSubqueries.size(), null);
+        otherMatchedSubqueries.setPos(matchedSubqueriesSize);
         for (int i = twinLog.size() - 2; i >= twinLogSize; i -= 2) {
             final int key = twinLog.getQuick(i);
             final int previous = twinLog.getQuick(i + 1);
@@ -656,7 +667,7 @@ final class PlanMatcher implements Mutable {
      * of its columns, see {@link #twinOf}. A column of {@code other} that {@code plan} computes and drops has no twin.
      */
     boolean isSame(LogicalPlan plan, LogicalPlan other) {
-        return isSame(plan, other, false);
+        return isSame(plan, other, isVolatileAllowed);
     }
 
     boolean isSame(LogicalPlan plan, LogicalPlan other, boolean isVolatileAllowed) {
@@ -730,6 +741,11 @@ final class PlanMatcher implements Mutable {
         if (output.getColumnCount() != otherOutput.getColumnCount()) {
             return false;
         }
+        for (int i = 0, n = matchedSubqueries.size(); i < n; i++) {
+            if (matchedSubqueries.getQuick(i) == subquery && otherMatchedSubqueries.getQuick(i) == other) {
+                return true;
+            }
+        }
         final int mark = mark();
         if (!isSame(subquery.getRoot(), other.getRoot())) {
             rollback(mark);
@@ -741,6 +757,8 @@ final class PlanMatcher implements Mutable {
                 return false;
             }
         }
+        matchedSubqueries.add(subquery);
+        otherMatchedSubqueries.add(other);
         commit(mark);
         return true;
     }
@@ -752,11 +770,25 @@ final class PlanMatcher implements Mutable {
      */
     void replaceOthers() {
         for (int i = 0, n = scans.size(); i < n; i++) {
-            scans.getQuick(i).addReferencedColumns(otherScans.getQuick(i));
+            final ScanPlan scan = scans.getQuick(i);
+            final ScanPlan other = otherScans.getQuick(i);
+            if (scan == other || hasReplacedScanPair(i, scan, other)) {
+                continue;
+            }
+            scan.addReferencedColumns(other);
         }
         for (int i = 0, n = joinSteps.size(); i < n; i++) {
             joinSteps.getQuick(i).setHintedBuildSide(otherJoinSteps.getQuick(i).getHintedBuildSide());
         }
+    }
+
+    private boolean hasReplacedScanPair(int limit, ScanPlan scan, ScanPlan other) {
+        for (int i = 0; i < limit; i++) {
+            if (scans.getQuick(i) == scan && otherScans.getQuick(i) == other) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**

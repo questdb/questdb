@@ -4877,3 +4877,170 @@ fn medium10_oom_cancellation_and_large_scale() {
         assert_eq!(state.tagged_used(), 0);
     }
 }
+
+#[test]
+fn shared_bounds_ignore_exclusion_when_checking_static_emptiness() {
+    let state = TestAllocatorState::new();
+    let alloc = state.allocator();
+    let mut rng = StdRng::seed_from_u64(0x51C3_00F7);
+
+    // Two partitions with peer groups of sizes [2, 3, 1] and [4, 2].
+    let part_lens = [6usize, 6];
+    let len: usize = part_lens.iter().sum();
+    let peer_starts = [0usize, 2, 5, 6, 10];
+    let expected_peer_sizes = [2i64, 2, 3, 3, 3, 1, 4, 4, 4, 4, 2, 2];
+    let vals_i64: Vec<i64> = (1..=len as i64).collect();
+
+    let mut layout = Layout::new(Kind::Narrow, &part_lens, &mut rng, alloc.clone());
+    let partitions = layout.marks(&layout.starts);
+    let peers_marks = layout.marks(&peer_starts);
+    let c_val = layout.store(0, &vals_i64);
+
+    let rows = Rows {
+        order: layout.order(),
+        partitions: &partitions,
+        peers: Some(&peers_marks),
+        times: None,
+        is_time_descending: None,
+        range: None,
+        failed: None,
+        is_output_staged: false,
+    };
+
+    for mode in [FrameMode::Range, FrameMode::Groups, FrameMode::Rows] {
+        let f_excl = Frame::new(
+            mode,
+            Bound::CURRENT_ROW,
+            Bound::CURRENT_ROW,
+            Exclusion::Group,
+        )
+        .unwrap();
+        let f_plain = Frame::new(
+            mode,
+            Bound::CURRENT_ROW,
+            Bound::CURRENT_ROW,
+            Exclusion::NoOthers,
+        )
+        .unwrap();
+        assert!(f_excl.is_statically_empty());
+        assert!(!f_plain.is_statically_empty());
+        // For `Range` and `Rows`, `Frame::new` keeps `lo == hi == CURRENT ROW` with
+        // `Exclusion::Group`, so `f_excl` and `f_plain` share one `Bounds` entry. For `Groups`,
+        // `Frame::new` canonicalizes `hi` to `1 PRECEDING`, so we also exercise the raw
+        // uncanonicalized `Groups` frame against `Frames::of` to pin `GroupsEdges::fill`.
+        let f_shared_excl = if matches!(mode, FrameMode::Groups) {
+            assert!(f_excl.is_base_statically_empty());
+            Frame {
+                mode,
+                lo: Bound::CURRENT_ROW,
+                hi: Bound::CURRENT_ROW,
+                exclusion: Exclusion::Group,
+            }
+        } else {
+            f_excl
+        };
+        assert!(f_shared_excl.is_statically_empty());
+        assert!(!f_shared_excl.is_base_statically_empty());
+
+        for tier in all_tiers() {
+            // 1) Shared `Frames` queried with EXCLUDE GROUP first must still populate
+            //    non-empty base bounds for a subsequent EXCLUDE NO OTHERS sibling.
+            let mut frames = Frames::new(&rows, tier, &alloc);
+            let piece = 0..len;
+            let (ef, et) = unsafe { frames.of(f_shared_excl, &piece) }.unwrap();
+            let ef_owned = ef.to_vec();
+            let et_owned = et.to_vec();
+            let (pf, pt) = unsafe { frames.of(f_plain, &piece) }.unwrap();
+            assert_eq!(
+                pf,
+                ef_owned.as_slice(),
+                "shared bounds mismatch {mode:?} {tier:?}"
+            );
+            assert_eq!(
+                pt,
+                et_owned.as_slice(),
+                "shared bounds mismatch {mode:?} {tier:?}"
+            );
+            for pos in 0..len {
+                let expected_width = if matches!(mode, FrameMode::Rows) {
+                    1
+                } else {
+                    expected_peer_sizes[pos] as usize
+                };
+                assert_eq!(
+                    pt[pos] - pf[pos],
+                    expected_width,
+                    "base frame width poisoned by EXCLUDE GROUP {mode:?} {tier:?} pos={pos}"
+                );
+            }
+
+            // 2) Execute two sibling window calls sharing one `Frames` via `evaluate()` in both orders.
+            for (first_frame, second_frame, first_is_excl) in
+                [(f_excl, f_plain, true), (f_plain, f_excl, false)]
+            {
+                let call_a = Call {
+                    family: Family::Count,
+                    args: &[],
+                    result: SqlType::LONG,
+                    frame: first_frame,
+                    is_partitioned: true,
+                    is_ignoring_nulls: false,
+                    params: &[],
+                    position: 0,
+                };
+                let call_b = Call {
+                    family: Family::Count,
+                    args: &[],
+                    result: SqlType::LONG,
+                    frame: second_frame,
+                    is_partitioned: true,
+                    is_ignoring_nulls: false,
+                    params: &[],
+                    position: 1,
+                };
+                let mut fn_a =
+                    unsafe { create(call_a, &[], layout.cells::<i64>(1), &rows, tier, &alloc) }
+                        .unwrap();
+                let mut fn_b =
+                    unsafe { create(call_b, &[], layout.cells::<i64>(2), &rows, tier, &alloc) }
+                        .unwrap();
+                for task in 0..tasks_of(len) {
+                    fn_a.prepare(&rows, task).unwrap();
+                    fn_b.prepare(&rows, task).unwrap();
+                }
+                fn_a.link(&rows).unwrap();
+                fn_b.link(&rows).unwrap();
+                for task in 0..tasks_of(len) {
+                    let fns: [&dyn Function; 2] = [fn_a.as_ref(), fn_b.as_ref()];
+                    evaluate(fns.into_iter(), &rows, task, tier, &alloc).unwrap();
+                }
+                let got_a = layout.load::<i64>(1);
+                let got_b = layout.load::<i64>(2);
+                let (got_excl, got_plain) = if first_is_excl {
+                    (got_a, got_b)
+                } else {
+                    (got_b, got_a)
+                };
+                let exp_plain: Vec<i64> = if matches!(mode, FrameMode::Rows) {
+                    vec![1; len]
+                } else {
+                    expected_peer_sizes.to_vec()
+                };
+                assert_eq!(
+                    got_excl,
+                    vec![0i64; len],
+                    "EXCLUDE GROUP must be 0 {mode:?} {tier:?} first_excl={first_is_excl}"
+                );
+                assert_eq!(
+                    got_plain, exp_plain,
+                    "sibling CURRENT ROW count wrong {mode:?} {tier:?} first_excl={first_is_excl}"
+                );
+            }
+        }
+    }
+    let _ = c_val;
+    drop(peers_marks);
+    drop(partitions);
+    drop(layout);
+    assert_eq!(state.tagged_used(), 0);
+}

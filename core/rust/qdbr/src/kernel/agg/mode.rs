@@ -160,6 +160,21 @@ impl Slot for Number {
     }
 
     #[inline(always)]
+    fn hash_seeded(&self, _seed: u64) -> u64 {
+        // `Number` has `IS_LEGACY = true` and preserves the legacy table probe order for ties.
+        self.hash()
+    }
+
+    #[inline(always)]
+    fn hash_all_seeded(
+        elements: &[Self],
+        _seed: u64,
+        hashes: &mut [u64; crate::kernel::agg::sets::AHEAD],
+    ) {
+        Self::hash_all(elements, hashes);
+    }
+
+    #[inline(always)]
     fn is_same(&self, other: &Self) -> bool {
         self.key == other.key
     }
