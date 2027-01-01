@@ -39,6 +39,7 @@ import io.questdb.std.str.Path;
 import org.jetbrains.annotations.Nullable;
 
 public class PostingIndexBwdReader extends AbstractPostingIndexReader {
+    private static final int EF_BWD_SIMD_MIN_WORD_BITS = 16;
     private static final int MIN_BUFFER_CAPACITY = 4;
     private final ObjList<Cursor> freeCursors = new ObjList<>();
     private final ObjList<NullCursor> freeNullCursors = new ObjList<>();
@@ -275,8 +276,11 @@ public class PostingIndexBwdReader extends AbstractPostingIndexReader {
         private long efHighOffset;
         private int efHighWordIdx;
         private int efL;
+        private int efLowBytes;
+        private int efNumHighWords;
         private int efRankBeforeHighWord;
         private int efRankedCheckpoint;
+        private int efTotalCount;
         private boolean isEFRanked;
         private long efLowMask;
         private long efLowOffset;
@@ -805,6 +809,9 @@ public class PostingIndexBwdReader extends AbstractPostingIndexReader {
             this.isEFMode = false;
             this.isEFRanked = false;
             this.efHighWordIdx = -1;
+            this.efLowBytes = 0;
+            this.efNumHighWords = 0;
+            this.efTotalCount = 0;
             this.efRankBeforeHighWord = 0;
             this.efRankedCheckpoint = -1;
             this.isFlatMode = false;
@@ -925,21 +932,47 @@ public class PostingIndexBwdReader extends AbstractPostingIndexReader {
                         continue;
                     }
                     rankBefore = Unsafe.getInt(efRankDirAddr + (long) efHighWordIdx * Integer.BYTES);
+                    if (rankBefore < 0) {
+                        throw CairoException.critical(0).put(INDEX_CORRUPT).put(": negative EF rank");
+                    }
                 }
                 if (word == 0) {
                     efHighWordIdx--;
                     continue;
                 }
-                int bufIdx = 0;
-                long w = word;
-                while (w != 0) {
-                    int trail = Long.numberOfTrailingZeros(w);
-                    int globalIdx = rankBefore + bufIdx;
-                    long highValue = (long) efHighWordIdx * 64 + trail - globalIdx;
-                    long low = PostingIndexUtils.readBitsWord(baseAddr + efLowOffset, (long) globalIdx * efL, efL) & efLowMask;
-                    Unsafe.putLong(blockBufferAddr + (long) bufIdx * Long.BYTES, (highValue << efL) | low);
-                    bufIdx++;
-                    w &= w - 1;
+                final int wordPop = Long.bitCount(word);
+                int bufIdx;
+                if (efL <= 63 && wordPop >= EF_BWD_SIMD_MIN_WORD_BITS && rankBefore < efTotalCount) {
+                    final long packed = NativeEliasFano.decodeChunk(
+                            baseAddr + efLowOffset,
+                            efLowBytes,
+                            baseAddr + efHighOffset,
+                            efNumHighWords,
+                            efTotalCount,
+                            efL,
+                            efHighWordIdx,
+                            rankBefore,
+                            1,
+                            blockBufferAddr,
+                            blockBufferCapacity
+                    );
+                    bufIdx = NativeEliasFano.unpackDecodedCount(packed);
+                } else {
+                    bufIdx = 0;
+                    long w = word;
+                    while (w != 0 && rankBefore + bufIdx < efTotalCount) {
+                        int trail = Long.numberOfTrailingZeros(w);
+                        int globalIdx = rankBefore + bufIdx;
+                        long highValue = (long) efHighWordIdx * 64 + trail - globalIdx;
+                        long low = PostingIndexUtils.readBitsWord(baseAddr + efLowOffset, (long) globalIdx * efL, efL) & efLowMask;
+                        Unsafe.putLong(blockBufferAddr + (long) bufIdx * Long.BYTES, (efL == 64 ? 0L : (highValue << efL)) | low);
+                        bufIdx++;
+                        w &= w - 1;
+                    }
+                }
+                if (bufIdx == 0) {
+                    efHighWordIdx--;
+                    continue;
                 }
                 blockBufferPos = bufIdx - 1;
                 bufferRangeChecked = false;
@@ -1356,6 +1389,8 @@ public class PostingIndexBwdReader extends AbstractPostingIndexReader {
                 if (lowBytes < 0 || lowBytes > memSize - pos) {
                     throw CairoException.critical(0).put(INDEX_CORRUPT).put(": EF low bits exceed valueMem [lowBytes=").put(lowBytes).put(']');
                 }
+                this.efLowBytes = lowBytes;
+                this.efTotalCount = efTotalCount;
                 efHighOffset = pos + lowBytes;
                 final long highMax = efL == 64 ? 0L : (u >>> efL);
                 final long highBits = (long) efTotalCount + highMax;
@@ -1367,6 +1402,7 @@ public class PostingIndexBwdReader extends AbstractPostingIndexReader {
                     throw CairoException.critical(0).put(INDEX_CORRUPT).put(": EF high vector exceeds valueMem");
                 }
                 int efNumHighWords = (int) efNumHighWordsLong;
+                this.efNumHighWords = efNumHighWords;
                 if (isSingleRow && efTotalCount > 0 && efTotalCount == totalValueCount) {
                     int w = efNumHighWords - 1;
                     long word = 0;
@@ -1421,9 +1457,12 @@ public class PostingIndexBwdReader extends AbstractPostingIndexReader {
                         );
                         efRankDirCapacity = newCap;
                     }
-                    int cumulative = 0;
+                    long cumulative = 0L;
                     for (int w = 0; w < efNumHighWords; w++) {
-                        Unsafe.putInt(efRankDirAddr + (long) w * Integer.BYTES, cumulative);
+                        if (cumulative > Integer.MAX_VALUE) {
+                            throw CairoException.critical(0).put(INDEX_CORRUPT).put(": EF rank overflow");
+                        }
+                        Unsafe.putInt(efRankDirAddr + (long) w * Integer.BYTES, (int) cumulative);
                         cumulative += Long.bitCount(Unsafe.getLong(baseAddr + efHighOffset + (long) w * 8));
                     }
                 }

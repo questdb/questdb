@@ -37,6 +37,7 @@ import io.questdb.std.str.Path;
 import org.jetbrains.annotations.Nullable;
 
 public class PostingIndexFwdReader extends AbstractPostingIndexReader {
+    private static final int EF_CHUNK_BATCH_SIZE = 512;
     private static final int MIN_BUFFER_CAPACITY = 4;
     private final ObjList<Cursor> freeCursors = new ObjList<>();
     private final ObjList<NullCursor> freeNullCursors = new ObjList<>();
@@ -266,7 +267,7 @@ public class PostingIndexFwdReader extends AbstractPostingIndexReader {
         private long efHighOffset;
         private int efHighWordIdx;
         private int efL;
-        private long efLowMask;
+        private int efLowBytes;
         private long efLowOffset;
         private int efNumHighWords;
         private int efOutputCount;
@@ -400,7 +401,7 @@ public class PostingIndexFwdReader extends AbstractPostingIndexReader {
                 }
 
                 // EF mode: decode next chunk
-                if (isEFMode && efOutputCount < efTotalCount) {
+                if (isEFMode && efHighWordIdx < efNumHighWords && efOutputCount < efTotalCount) {
                     decodeNextEFChunk();
                     continue;
                 }
@@ -485,6 +486,9 @@ public class PostingIndexFwdReader extends AbstractPostingIndexReader {
             this.blockBufferEnd = 0;
             this.constantDeltaRemaining = 0;
             this.isEFMode = false;
+            this.efHighWordIdx = 0;
+            this.efNumHighWords = 0;
+            this.efLowBytes = 0;
             this.efOutputCount = 0;
             this.efTotalCount = 0;
             this.isFlatMode = false;
@@ -553,66 +557,28 @@ public class PostingIndexFwdReader extends AbstractPostingIndexReader {
         }
 
         private void decodeNextEFChunk() {
-            // Fused single-pass: extract low bits from a sliding 64-bit window
-            // while scanning high bits, writing each value in one store.
-            // Accumulates across multiple high-bits words to fill the buffer.
-            ensureBuffer(PostingIndexUtils.PACKED_BATCH_SIZE);
-            int totalBuf = 0;
-            long baseAddr = fwdOwner.valueMem.addressOf(0);
-
-            // Load low-bits window at current position
-            long lowBitPos = (long) efOutputCount * efL;
-            long lowWordAddr = baseAddr + efLowOffset + ((lowBitPos >>> 6) << 3);
-            int lowBitOffset = (int) (lowBitPos & 63);
-
-            while (efHighWordIdx < efNumHighWords && efOutputCount < efTotalCount && totalBuf < blockBufferCapacity) {
-                long word = Unsafe.getLong(baseAddr + efHighOffset + (long) efHighWordIdx * 8);
-                if (word == 0) {
-                    efHighWordIdx++;
-                    continue;
-                }
-                int chunkCount = Math.min(Long.bitCount(word), efTotalCount - efOutputCount);
-                if (chunkCount > blockBufferCapacity - totalBuf) {
-                    break;
-                }
-
-                long base = (long) efHighWordIdx * 64 - efOutputCount;
-                int bufPos = 0;
-                while (word != 0 && bufPos < chunkCount) {
-                    int trail = Long.numberOfTrailingZeros(word);
-
-                    // Extract L low bits from the sliding window
-                    long low;
-                    if (efL == 0) {
-                        low = 0;
-                    } else {
-                        long lowWord = Unsafe.getLong(lowWordAddr);
-                        low = (lowWord >>> lowBitOffset) & efLowMask;
-                        if (lowBitOffset + efL > 64) {
-                            // Spans two words — merge bits from next word
-                            low |= (Unsafe.getLong(lowWordAddr + 8) << (64 - lowBitOffset)) & efLowMask;
-                        }
-                        lowBitOffset += efL;
-                        if (lowBitOffset >= 64) {
-                            lowWordAddr += 8;
-                            lowBitOffset -= 64;
-                        }
-                    }
-
-                    Unsafe.putLong(
-                            blockBufferAddr + (long) (totalBuf + bufPos) * Long.BYTES,
-                            ((base + trail) << efL) | low);
-                    bufPos++;
-                    efOutputCount++;
-                    base--;
-                    word &= word - 1;
-                }
-
-                totalBuf += chunkCount;
-                efHighWordIdx++;
-            }
+            // Single-pass L1-tiled Rust SIMD decode across consecutive high-bit words.
+            final int targetCap = Math.min(Math.max(efTotalCount, PostingIndexUtils.PACKED_BATCH_SIZE), EF_CHUNK_BATCH_SIZE);
+            ensureBuffer(targetCap);
+            final long baseAddr = fwdOwner.valueMem.addressOf(0);
+            final long packed = NativeEliasFano.decodeChunk(
+                    baseAddr + efLowOffset,
+                    efLowBytes,
+                    baseAddr + efHighOffset,
+                    efNumHighWords,
+                    efTotalCount,
+                    efL,
+                    efHighWordIdx,
+                    efOutputCount,
+                    Integer.MAX_VALUE,
+                    blockBufferAddr,
+                    blockBufferCapacity
+            );
+            final int decoded = NativeEliasFano.unpackDecodedCount(packed);
+            efHighWordIdx = NativeEliasFano.unpackNextWordIdx(packed);
+            efOutputCount += decoded;
             blockBufferPos = 0;
-            blockBufferEnd = totalBuf;
+            blockBufferEnd = decoded;
             bufferRangeChecked = false;
         }
 
@@ -907,22 +873,61 @@ public class PostingIndexFwdReader extends AbstractPostingIndexReader {
                 return;
             }
 
+            isEFMode = false;
+            final long memSize = fwdOwner.valueMem.size();
+            if (encodedOffset < 0 || encodedOffset > memSize - Integer.BYTES) {
+                throw CairoException.critical(0)
+                        .put("corrupt posting index: encoded offset out of bounds [off=").put(encodedOffset)
+                        .put(", size=").put(memSize).put(']');
+            }
             long baseAddr = fwdOwner.valueMem.addressOf(0);
             long pos = encodedOffset;
             int firstWord = Unsafe.getInt(baseAddr + pos);
             if (firstWord == PostingIndexUtils.EF_FORMAT_SENTINEL) {
+                if (encodedOffset > memSize - PostingIndexUtils.EF_HEADER_SIZE) {
+                    throw CairoException.critical(0)
+                            .put("corrupt posting index: truncated EF header [off=").put(encodedOffset)
+                            .put(", size=").put(memSize).put(']');
+                }
                 pos += 4;
-                efTotalCount = Unsafe.getInt(baseAddr + pos);
+                final int totalCount = Unsafe.getInt(baseAddr + pos);
                 pos += 4;
-                efL = Unsafe.getByte(baseAddr + pos) & 0xFF;
+                final int bitsL = Unsafe.getByte(baseAddr + pos) & 0xFF;
                 pos += 1;
-                long u = Unsafe.getLong(baseAddr + pos);
+                final long u = Unsafe.getLong(baseAddr + pos);
                 pos += 8;
-                efLowMask = (efL < 64) ? (1L << efL) - 1 : -1L;
-                efLowOffset = pos;
-                int lowBytes = PostingIndexUtils.efLowBytesAligned(efTotalCount, efL);
-                efHighOffset = pos + lowBytes;
-                efNumHighWords = (int) ((efTotalCount + (u >>> efL) + 63) / 64);
+                if (totalCount < 0) {
+                    throw CairoException.critical(0)
+                            .put("corrupt posting index: negative EF total count [count=").put(totalCount).put(']');
+                }
+                if (bitsL > 63) {
+                    throw CairoException.critical(0)
+                            .put("corrupt posting index: invalid EF bitsL [bitsL=").put(bitsL).put(']');
+                }
+                final long lowOffset = pos;
+                final int lowBytes = PostingIndexUtils.efLowBytesAligned(totalCount, bitsL);
+                if (lowBytes < 0 || lowBytes > memSize - pos) {
+                    throw CairoException.critical(0)
+                            .put("corrupt posting index: EF low bits exceed valueMem [lowBytes=").put(lowBytes).put(']');
+                }
+                final long highOffset = pos + lowBytes;
+                final long highPart = u >>> bitsL;
+                if (highPart < 0 || highPart > Long.MAX_VALUE - totalCount - 63L) {
+                    throw CairoException.critical(0).put("EF index too large");
+                }
+                final long numHighWordsL = (totalCount + highPart + 63L) >>> 6;
+                if (numHighWordsL > Integer.MAX_VALUE
+                        || highOffset > memSize
+                        || numHighWordsL > (memSize - highOffset) / Long.BYTES) {
+                    throw CairoException.critical(0)
+                            .put("corrupt posting index: EF high vector exceeds valueMem");
+                }
+                efTotalCount = totalCount;
+                efL = bitsL;
+                efLowOffset = lowOffset;
+                efLowBytes = lowBytes;
+                efHighOffset = highOffset;
+                efNumHighWords = (int) numHighWordsL;
                 efHighWordIdx = 0;
                 efOutputCount = 0;
                 isEFMode = true;
@@ -933,7 +938,6 @@ public class PostingIndexFwdReader extends AbstractPostingIndexReader {
                 constantDeltaRemaining = 0;
                 return;
             }
-            isEFMode = false;
             if (firstWord < 0 || firstWord > (totalValueCount + PostingIndexUtils.BLOCK_CAPACITY - 1) / PostingIndexUtils.BLOCK_CAPACITY) {
                 throw CairoException.critical(0).put("corrupt posting index: invalid block count [blockCount=")
                         .put(firstWord).put(", totalValues=").put(totalValueCount).put(']');

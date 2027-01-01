@@ -150,16 +150,22 @@ public class PostingIndexBwdLastCursorHardeningTest extends AbstractCairoTest {
                         Assert.assertFalse("bit 0 must stay unset for empty [0, 0) key range", found.get(0));
                     }
 
-                    // 2. S2 #20: passing r1's detached cursor to r2 must NOT reuse r1's cursor.
+                    // 2. Passing r1's detached cursor to r2 rebinds the static cursor to r2 cleanly
+                    // without leaking r1's rows or native scratch across readers.
                     final CoveringRowCursor c1 = r1.getDetachedLastCursor(1, 0, 500, null, null);
                     try {
                         Assert.assertEquals(14, c1.readSingle());
                         final CoveringRowCursor c2 = r2.getDetachedLastCursor(1, 0, 500, null, c1);
                         try {
-                            Assert.assertNotSame("foreign cursor must not be reused across readers", c1, c2);
+                            Assert.assertSame("detached cursor must be rebound across readers", c1, c2);
                             Assert.assertEquals(200, c2.readSingle());
+                            final CoveringRowCursor c3 = r1.getDetachedLastCursor(1, 0, 500, null, c2);
+                            Assert.assertSame("detached cursor must rebind back to r1", c1, c3);
+                            Assert.assertEquals(14, c3.readSingle());
                         } finally {
-                            Misc.free(c2);
+                            if (c2 != c1) {
+                                Misc.free(c2);
+                            }
                         }
                     } finally {
                         Misc.free(c1);
