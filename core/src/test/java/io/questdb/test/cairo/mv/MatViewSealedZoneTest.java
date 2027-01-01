@@ -4424,8 +4424,10 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
                         insertLateRows(node, context, 20);
                         applyBaseWal(node);
                         switch (cause) {
-                            case "unapplied seal" -> appendPartitionEvent(node, "v", SEAL_TXN_TYPE, ts("2024-01-02T00:00:00"));
-                            case "unapplied drop" -> node.execute("ALTER MATERIALIZED VIEW v DROP PARTITION LIST '2024-01-03'", context);
+                            case "unapplied seal" ->
+                                    appendPartitionEvent(node, "v", SEAL_TXN_TYPE, ts("2024-01-02T00:00:00"));
+                            case "unapplied drop" ->
+                                    node.execute("ALTER MATERIALIZED VIEW v DROP PARTITION LIST '2024-01-03'", context);
                             default -> failViewReaders();
                         }
                         if (!isIncremental) {

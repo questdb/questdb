@@ -15582,9 +15582,11 @@ public class MatViewTest extends AbstractCairoTest {
                                 appendIntRow(walWriter, ts, i);
                                 walWriter.commitWithParams(ts, ts + Micros.HOUR_MICROS, WAL_DEDUP_MODE_REPLACE_RANGE);
                             }
-                            case 2 -> walWriter.commitWithParams(ts, ts + Micros.HOUR_MICROS, WAL_DEDUP_MODE_REPLACE_RANGE);
+                            case 2 ->
+                                    walWriter.commitWithParams(ts, ts + Micros.HOUR_MICROS, WAL_DEDUP_MODE_REPLACE_RANGE);
                             case 3 -> walWriter.truncateSoft();
-                            case 4 -> walWriter.appendCustomEvent((byte) (64 + rnd.nextInt(64)), mem -> mem.putLong(ts));
+                            case 4 ->
+                                    walWriter.appendCustomEvent((byte) (64 + rnd.nextInt(64)), mem -> mem.putLong(ts));
                             case 5 -> {
                                 // A statement takes the pool's idle writer with the lowest WAL id: the one that goes back to the
                                 // pool right before it, or, while all of them are busy, one with a WAL of its own.

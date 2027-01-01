@@ -1775,7 +1775,8 @@ public class MatViewFuzzOpGeneratorCoverageTest {
                         case VIEW_FULL -> fullAfterSeal[v]++;
                         case VIEW_RANGE -> rangeAfterSeal[v]++;
                         case VIEW_DROP_PARTITION_LIST, VIEW_DROP_PARTITION_WHERE -> dropPartitionAfterSeal[v]++;
-                        case BASE_REPLACE, BASE_REPLACE_FULL_RESTART, BASE_REPLACE_RESUME_RESTART -> replaceAfterSeal[v]++;
+                        case BASE_REPLACE, BASE_REPLACE_FULL_RESTART, BASE_REPLACE_RESUME_RESTART ->
+                                replaceAfterSeal[v]++;
                         case VIEW_PERIOD_REFRESH -> periodRefreshAfterSeal++;
                         default -> {
                         }
