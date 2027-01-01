@@ -1,0 +1,106 @@
+# Dedicated verification jobs for the shipped default query engine (legacy) and explicit batch I/O
+# read mode (io), complementing the PR coverage legs (which run batch + mmap):
+# - linux_x64_batch_read_io pins explicit buffered I/O (-Dquestdb.test.batch.read.mode=io) on the
+#   batch engine suites, explicit-read coverage tests, and QueryFuzzTest.
+# - linux_x64_legacy_griffin and linux_x64_legacy_cairo pin the shipped default legacy engine
+#   (-Dquestdb.test.query.engine=legacy) across the griffin and cairo test suites without affecting
+#   JaCoCo diff-coverage stability on the PR coverage legs.
+jobs:
+  - job: linux_x64_batch_read_io
+    workspace:
+      clean: all
+    displayName: "on linux-x64, explicit reads (io)"
+    pool:
+      name: "hetzner-incus-zfs"
+    timeoutInMinutes: 80
+    condition: and(succeeded(), ne(variables['System.PullRequest.IsFork'], 'true'))
+    variables:
+      TEST_REACTOR_ARGS: "-pl core -am"
+      SOURCE_CODE_CHANGED: $[stageDependencies.CheckChanges.CheckChanges.outputs['check_coverage.SOURCE_CODE_CHANGED']]
+      RUST_SOURCE_CODE_CHANGED: $[stageDependencies.CheckChanges.CheckChanges.outputs['check_coverage.RUST_SOURCE_CODE_CHANGED']]
+      CODE_COVERAGE_TOOL_OPTION: $[stageDependencies.CheckChanges.CheckChanges.outputs['check_coverage.CODE_COVERAGE_TOOL_OPTION']]
+      DIFF_COVER_THRESHOLD_PCT: 50
+      ARCHIVED_CRASH_LOG: "$(Build.ArtifactStagingDirectory)/questdb-crash-$(Build.SourceBranchName)-$(Build.SourceVersion)-$(System.StageAttempt)-$(Agent.OS)-$(jdk).log"
+      testset: "plain-batch-read"
+      includeTests: "**/griffin/batch/**,**/griffin/fuzz/QueryFuzzTest*,**/griffin/fuzz/IoScanShapeCoverageTest*,**/cutlass/pgwire/PGBatchPlanCacheTest*,**/cutlass/http/ExpParquetExportTest*,**/cutlass/parquet/HTTPSerialParquetExporterTest*,**/ServerMainTest*,**/cairo/TestQueryEngineSwitchTest*,**/cairo/BootstrapQueryEngineTest*,**/QueryAssertionQueryEngineTest*"
+      excludeTests: ""
+      javadoc_step: ""
+      javadoc_profile: ""
+      jdk: "1.25"
+      os: Linux
+      JAVA_HOME_25_X64: "/usr/lib/jvm/java-25-openjdk-amd64"
+      JAVA_HOME: "/usr/lib/jvm/java-25-openjdk-amd64"
+      poolName: "hetzner-incus-zfs"
+    steps:
+      - template: steps.yml
+        parameters:
+          artifactNameSuffix: "-batch-read-io"
+          prebuiltRustArtifact: qdbr-native-linux-x86-64
+          testBatchReadMode: io
+          testTimeoutInMinutes: 70
+
+  - job: linux_x64_legacy_griffin
+    workspace:
+      clean: all
+    displayName: "on linux-x64, legacy engine (griffin)"
+    pool:
+      name: "hetzner-incus"
+    timeoutInMinutes: 80
+    condition: and(succeeded(), ne(variables['System.PullRequest.IsFork'], 'true'))
+    variables:
+      TEST_REACTOR_ARGS: "-pl core -am"
+      SOURCE_CODE_CHANGED: $[stageDependencies.CheckChanges.CheckChanges.outputs['check_coverage.SOURCE_CODE_CHANGED']]
+      RUST_SOURCE_CODE_CHANGED: $[stageDependencies.CheckChanges.CheckChanges.outputs['check_coverage.RUST_SOURCE_CODE_CHANGED']]
+      CODE_COVERAGE_TOOL_OPTION: $[stageDependencies.CheckChanges.CheckChanges.outputs['check_coverage.CODE_COVERAGE_TOOL_OPTION']]
+      DIFF_COVER_THRESHOLD_PCT: 50
+      ARCHIVED_CRASH_LOG: "$(Build.ArtifactStagingDirectory)/questdb-crash-$(Build.SourceBranchName)-$(Build.SourceVersion)-$(System.StageAttempt)-$(Agent.OS)-$(jdk).log"
+      testset: "plain-legacy-griffin"
+      includeTests: "**/griffin/**"
+      excludeTests: "**/griffin/batch/**,**/O3*Test**,**/**Fuzz**"
+      javadoc_step: ""
+      javadoc_profile: ""
+      jdk: "1.25"
+      os: Linux
+      JAVA_HOME_25_X64: "/usr/lib/jvm/java-25-openjdk-amd64"
+      JAVA_HOME: "/usr/lib/jvm/java-25-openjdk-amd64"
+      poolName: "hetzner-incus"
+    steps:
+      - template: steps.yml
+        parameters:
+          artifactNameSuffix: "-legacy-griffin"
+          prebuiltRustArtifact: qdbr-native-linux-x86-64
+          testQueryEngine: legacy
+          testTimeoutInMinutes: 70
+
+  - job: linux_x64_legacy_cairo
+    workspace:
+      clean: all
+    displayName: "on linux-x64, legacy engine (cairo)"
+    pool:
+      name: "hetzner-incus"
+    timeoutInMinutes: 80
+    condition: and(succeeded(), ne(variables['System.PullRequest.IsFork'], 'true'))
+    variables:
+      TEST_REACTOR_ARGS: "-pl core -am"
+      SOURCE_CODE_CHANGED: $[stageDependencies.CheckChanges.CheckChanges.outputs['check_coverage.SOURCE_CODE_CHANGED']]
+      RUST_SOURCE_CODE_CHANGED: $[stageDependencies.CheckChanges.CheckChanges.outputs['check_coverage.RUST_SOURCE_CODE_CHANGED']]
+      CODE_COVERAGE_TOOL_OPTION: $[stageDependencies.CheckChanges.CheckChanges.outputs['check_coverage.CODE_COVERAGE_TOOL_OPTION']]
+      DIFF_COVER_THRESHOLD_PCT: 50
+      ARCHIVED_CRASH_LOG: "$(Build.ArtifactStagingDirectory)/questdb-crash-$(Build.SourceBranchName)-$(Build.SourceVersion)-$(System.StageAttempt)-$(Agent.OS)-$(jdk).log"
+      testset: "plain-legacy-cairo"
+      includeTests: "**/cairo/**"
+      excludeTests: "**/O3*Test**,**/**Fuzz**"
+      javadoc_step: ""
+      javadoc_profile: ""
+      jdk: "1.25"
+      os: Linux
+      JAVA_HOME_25_X64: "/usr/lib/jvm/java-25-openjdk-amd64"
+      JAVA_HOME: "/usr/lib/jvm/java-25-openjdk-amd64"
+      poolName: "hetzner-incus"
+    steps:
+      - template: steps.yml
+        parameters:
+          artifactNameSuffix: "-legacy-cairo"
+          prebuiltRustArtifact: qdbr-native-linux-x86-64
+          testQueryEngine: legacy
+          testTimeoutInMinutes: 70

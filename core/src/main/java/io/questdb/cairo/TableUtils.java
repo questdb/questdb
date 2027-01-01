@@ -3069,7 +3069,8 @@ public final class TableUtils {
                             dedupSortVersion,
                             dedupKeyIds.getAddress(),
                             (int) dedupKeyIds.size(),
-                            isDedupSortChecked
+                            isDedupSortChecked,
+                            configuration.isPartitionEncoderParquetByteStreamSplitEnabled()
                     );
                 }
                 // Persist _pm before the caller commits _txn. _txn field 3 will reference

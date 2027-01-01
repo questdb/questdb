@@ -3605,6 +3605,11 @@ public class PropServerConfigurationTest {
         final PropServerConfiguration defaultConfig = newPropServerConfiguration(defaults);
         Assert.assertEquals(262_144, defaultConfig.getCairoConfiguration().getPartitionEncoderParquetRowGroupSize());
         Assert.assertEquals(256L * 1024L * 1024L, defaultConfig.getCairoConfiguration().getPartitionEncoderParquetRowGroupMaxBytes());
+        Assert.assertFalse(defaultConfig.getCairoConfiguration().isPartitionEncoderParquetByteStreamSplitEnabled());
+
+        final Properties bssEnabled = new Properties();
+        bssEnabled.setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_BYTE_STREAM_SPLIT_ENABLED.getPropertyPath(), "true");
+        Assert.assertTrue(newPropServerConfiguration(bssEnabled).getCairoConfiguration().isPartitionEncoderParquetByteStreamSplitEnabled());
 
         final Properties custom = new Properties();
         custom.setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE.getPropertyPath(), "524288");

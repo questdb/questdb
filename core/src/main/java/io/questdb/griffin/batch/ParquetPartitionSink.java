@@ -38,8 +38,10 @@ import io.questdb.cairo.MapWriter;
 import io.questdb.cairo.MetadataCacheReader;
 import io.questdb.cairo.ParquetWindowEncodeScheduler;
 import io.questdb.cairo.PartitionBy;
+import io.questdb.cairo.SymbolMapReader;
 import io.questdb.cairo.SymbolMapWriter;
 import io.questdb.cairo.TableColumnMetadata;
+import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.TableWriter;
@@ -126,10 +128,12 @@ public final class ParquetPartitionSink {
     private static final long DEFAULT_STREAM_FLUSH_BYTES = 32L * 1024L * 1024L;
     private static final int DRAIN_SLICE_ROWS = 2_048;
     private static final Log LOG = LogFactory.getLog(ParquetPartitionSink.class);
+    private static final long MAX_DEFAULT_HARD_MEM_CAP_BYTES = 2L * 1024L * 1024L * 1024L;
     private static final long MAX_ENCODE_WINDOW_BYTES = 64L * 1024L * 1024L;
     private static final long MAX_STREAM_FLUSH_BYTES = 16L * 1024L * 1024L;
     // Sentinel for parquet_meta_fd: Rust opens, writes, and closes _pm beside data.parquet.
     private static final int META_FD_CREATE_BESIDE_DATA = -2;
+    private static final long MIN_RAM_SPILL_QUERY_LIMIT_BYTES = 128L * 1024L * 1024L;
     private static final long MIN_STREAMING_LIMIT_BYTES = 1024L * 1024L;
     private static final long MIN_STREAM_FLUSH_BYTES = 512L * 1024L;
     private static final int PARTITION_ENCODE_RESULT_BYTES = 40;
@@ -198,6 +202,16 @@ public final class ParquetPartitionSink {
     @TestOnly
     public static void setMinInsertRowsForTesting(long rows) {
         minInsertRowsOverride = rows == DEFAULT_MIN_INSERT_ROWS ? -1L : Math.max(1L, rows);
+    }
+
+    @TestOnly
+    public static long resolveHardMemCapBytesForTesting(long effectiveMemoryLimit) {
+        return resolveHardMemCapBytes(effectiveMemoryLimit);
+    }
+
+    @TestOnly
+    public static long resolveRamSpillBudgetBytesForTesting(long rawSpillBudgetBytes, long effectiveMemoryLimit) {
+        return resolveRamSpillBudgetBytes(rawSpillBudgetBytes, effectiveMemoryLimit, null);
     }
 
     @TestOnly
@@ -808,15 +822,51 @@ public final class ParquetPartitionSink {
         return true;
     }
 
-    private static long resolveRamSpillBudgetBytes(long rawSpillBudgetBytes) {
-        // Keep tight test spill caps pure-disk so disk-spill tests stay deterministic.
-        if (spillThresholdOverride > 0 && spillThresholdOverride < 16L * 1024L * 1024L) {
-            return 0L;
+    private static long resolveHardMemCapBytes(long effectiveMemoryLimit) {
+        final long spillOverride = spillThresholdOverride;
+        if (spillOverride > 0) {
+            return spillOverride;
         }
+        if (effectiveMemoryLimit > 0 && effectiveMemoryLimit < MIN_STREAMING_LIMIT_BYTES) {
+            // Tight sub-MiB trackers (e.g. OOM enforcement tests) let MemoryTracker fail directly.
+            return Long.MAX_VALUE;
+        }
+        final long machineCap = resolveMachineHardMemCapBytes();
+        if (effectiveMemoryLimit >= MIN_STREAMING_LIMIT_BYTES) {
+            // Keep headroom below the query memory limit so Mode-3 spill and
+            // merge scratch buffers never breach the tracker, while allowing
+            // generous query limits to avoid needless spill-merge cycles.
+            return Math.max(MIN_STREAM_FLUSH_BYTES, Math.min(machineCap, effectiveMemoryLimit / 4L));
+        }
+        return machineCap;
+    }
+
+    private static long resolveMachineHardMemCapBytes() {
+        final long rssLimit = Unsafe.getRssMemLimit();
+        if (rssLimit > 0) {
+            final long freeEstimate = rssLimit - Unsafe.getRssMemUsed();
+            final long scaled = freeEstimate > 0 ? (freeEstimate >>> 2) : 0L;
+            return Math.max(DEFAULT_STREAM_FLUSH_BYTES, Math.min(MAX_DEFAULT_HARD_MEM_CAP_BYTES, scaled));
+        }
+        final long totalPhys = Os.getMemorySizeFromMXBean();
+        if (totalPhys <= 0) {
+            return DEFAULT_HARD_MEM_CAP_BYTES;
+        }
+        final long jvmMax = Runtime.getRuntime().maxMemory();
+        final long jvmReserve = (jvmMax > 0 && jvmMax < totalPhys) ? jvmMax : 0L;
+        final long freeEstimate = totalPhys - jvmReserve - Unsafe.getRssMemUsed();
+        if (freeEstimate <= 0) {
+            return DEFAULT_HARD_MEM_CAP_BYTES;
+        }
+        final long scaled = freeEstimate >>> 2;
+        return Math.max(DEFAULT_HARD_MEM_CAP_BYTES, Math.min(MAX_DEFAULT_HARD_MEM_CAP_BYTES, scaled));
+    }
+
+    private static long resolveMachineRamSpillBudgetBytes(long rawSpillBudgetBytes) {
         final long rssLimit = Unsafe.getRssMemLimit();
         if (rssLimit > 0) {
             final long headroom = rssLimit - Unsafe.getRssMemUsed() - rawSpillBudgetBytes;
-            return headroom > 0 ? (headroom * 40L) / 100L : 0L;
+            return headroom > 0 ? (headroom / 5L) * 2L : 0L;
         }
         final long totalPhys = Os.getMemorySizeFromMXBean();
         if (totalPhys <= 0) {
@@ -825,7 +875,36 @@ public final class ParquetPartitionSink {
         final long jvmMax = Runtime.getRuntime().maxMemory();
         final long jvmReserve = (jvmMax > 0 && jvmMax < totalPhys) ? jvmMax : 0L;
         final long freeEstimate = totalPhys - jvmReserve - Unsafe.getRssMemUsed() - rawSpillBudgetBytes;
-        return freeEstimate > 0 ? (freeEstimate * 45L) / 100L : 0L;
+        return freeEstimate > 0 ? (freeEstimate / 20L) * 9L : 0L;
+    }
+
+    private static long resolveRamSpillBudgetBytes(
+            long rawSpillBudgetBytes,
+            long effectiveMemoryLimit,
+            @Nullable MemoryTracker activeMemoryTracker
+    ) {
+        // Keep tight test spill caps pure-disk so disk-spill tests stay deterministic.
+        if (spillThresholdOverride > 0 && spillThresholdOverride < 16L * 1024L * 1024L) {
+            return 0L;
+        }
+        final long machineBudget = resolveMachineRamSpillBudgetBytes(rawSpillBudgetBytes);
+        if (effectiveMemoryLimit > 0L) {
+            // RAM spill blocks stay pinned in the query's MemoryTracker until Stage-2 merge completes.
+            // Under tight query memory limits, spill directly to disk so Stage-2 merge keeps full headroom.
+            if (effectiveMemoryLimit < MIN_RAM_SPILL_QUERY_LIMIT_BYTES) {
+                return 0L;
+            }
+            final long remaining = activeMemoryTracker != null
+                    ? activeMemoryTracker.getAvailableBytes()
+                    : Math.max(0L, effectiveMemoryLimit - rawSpillBudgetBytes);
+            if (remaining <= 0L || rawSpillBudgetBytes >= (remaining >>> 1)) {
+                return 0L;
+            }
+            final long reserve = rawSpillBudgetBytes << 1;
+            final long trackerBudget = (remaining - reserve) >>> 2;
+            return Math.min(machineBudget, trackerBudget);
+        }
+        return machineBudget;
     }
 
     public static native void nativeAbortStreaming(long sinkPtr) throws CairoException;
@@ -1041,7 +1120,8 @@ public final class ParquetPartitionSink {
             double bloomFilterFpp,
             double minCompressionRatio,
             long seqTxn,
-            int windowRgs
+            int windowRgs,
+            boolean isByteStreamSplitEnabled
     ) throws CairoException;
 
     public static native void nativeMergePlanPermuteColumn(
@@ -1082,7 +1162,8 @@ public final class ParquetPartitionSink {
             double bloomFilterFpp,
             double minCompressionRatio,
             long seqTxn,
-            int windowRgs
+            int windowRgs,
+            boolean isByteStreamSplitEnabled
     ) throws CairoException;
 
     public static native long nativeOpenSpilledParquetMerger(
@@ -1103,7 +1184,8 @@ public final class ParquetPartitionSink {
             double bloomFilterFpp,
             double minCompressionRatio,
             long seqTxn,
-            long cancelFlagAddr
+            long cancelFlagAddr,
+            boolean isByteStreamSplitEnabled
     ) throws CairoException;
 
     public static native void nativePermuteColumn(
@@ -1195,7 +1277,8 @@ public final class ParquetPartitionSink {
             double minCompressionRatio,
             long seqTxn,
             int windowRgs,
-            long cancelFlagAddr
+            long cancelFlagAddr,
+            boolean isByteStreamSplitEnabled
     ) throws CairoException;
 
     private static native void nativeWriteStreamWindow(
@@ -1304,7 +1387,7 @@ public final class ParquetPartitionSink {
         private final BitSet createdPartDirs;
         private final long effectiveMemoryLimit;
         private final CairoEngine engine;
-        private final ObjList<CharSequenceIntHashMap> existingSymMaps;
+        private final ObjList<@Nullable SymbolMapReader> existingSymReaders;
         private final BitSet existingSymNullFlags;
         private final IntList expectedSymbolCounts;
         private final long hardMemCapBytes;
@@ -1342,6 +1425,7 @@ public final class ParquetPartitionSink {
         private boolean hasUnretainedTracker;
         private @Nullable PartitionIndexStreamBuilder.Factory indexFactory;
         private @Nullable GenericRecordMetadata indexFsyncMeta;
+        private boolean isInputUnsortedOrCrossOoo;
         private boolean isParquetStaged;
         private boolean isSpillConfigured;
         private boolean isStagingCreated;
@@ -1361,6 +1445,7 @@ public final class ParquetPartitionSink {
         private int stagingRootLen;
         private long symDescsAddr;
         private long symDescsBytes;
+        private @Nullable TableReader symTableReader;
 
         static @Nullable StagedDirectInsert tryCreate(
                 CairoEngine engine,
@@ -1444,23 +1529,18 @@ public final class ParquetPartitionSink {
                         MIN_STREAM_FLUSH_BYTES,
                         Math.min(MAX_STREAM_FLUSH_BYTES, limit / 5L)
                 );
-                // Keep headroom below the query memory limit so Mode-3 spill and
-                // merge scratch buffers never breach the tracker.
-                this.hardMemCapBytes = Math.max(
-                        MIN_STREAM_FLUSH_BYTES,
-                        Math.min(DEFAULT_HARD_MEM_CAP_BYTES, limit / 3L)
-                );
+                this.hardMemCapBytes = resolveHardMemCapBytes(limit);
             } else {
                 this.isStreamingMemoryCapEnabled = true;
                 this.streamFlushBytes = DEFAULT_STREAM_FLUSH_BYTES;
-                this.hardMemCapBytes = DEFAULT_HARD_MEM_CAP_BYTES;
+                this.hardMemCapBytes = resolveHardMemCapBytes(0L);
             }
 
             final int colCount = plan.targetColTypes.size();
             this.createdPartDirs = new BitSet();
             this.symbolNullFlags = new BitSet(colCount);
             this.existingSymNullFlags = new BitSet(colCount);
-            this.existingSymMaps = new ObjList<>(colCount);
+            this.existingSymReaders = new ObjList<>(colCount);
             this.localSymMaps = new ObjList<>(colCount);
             this.localSymValues = new ObjList<>(colCount);
             this.localSymScratch = new ObjList<>(colCount);
@@ -1485,7 +1565,7 @@ public final class ParquetPartitionSink {
                     symCount++;
                     symColIndices.add(c);
                 }
-                existingSymMaps.add(null);
+                existingSymReaders.add(null);
                 localSymMaps.add(isSym ? new CharSequenceIntHashMap() : null);
                 localSymValues.add(isSym ? new ObjList<>() : null);
                 localSymScratch.add(null);
@@ -1777,6 +1857,9 @@ public final class ParquetPartitionSink {
                 }
                 return true;
             } finally {
+                // Close read-only symbol map mmaps before publishStagedPartitions() acquires
+                // TableWriter and potentially rescales symbol capacity (replacing symbol files).
+                closeExistingSymReaders();
                 if (!isStagedSuccess && !hasStreamedPartitions && !hasSpilledPartitions) {
                     cleanupStagingDir();
                 }
@@ -1791,11 +1874,13 @@ public final class ParquetPartitionSink {
         long drainToWriter(TableWriterAPI writer, long commitInterval, long o3MaxLag) {
             abortOpenStreamIndexBuilders();
             if (sinkPtr == 0) {
+                closeExistingSymReaders();
                 cleanupStagingDir();
                 return 0;
             }
             final int partCount = nativeGetPartitionCount(sinkPtr);
             if (partCount <= 0 && spilledParquetPartCount <= 0) {
+                closeExistingSymReaders();
                 cleanupStagingDir();
                 return 0;
             }
@@ -1804,7 +1889,13 @@ public final class ParquetPartitionSink {
                 // Mid-stream fallback after Mode-3 spill (e.g. later batch hit APPEND_OVERLAP):
                 // materialize spilled runs + buffered tail into stagedRoot/p{p}/data.parquet so
                 // the ParquetPartitionDecoder loop below drains every row cleanly in bounded RAM.
-                encodeSpilledPartitions(true, null, breaker);
+                try {
+                    encodeSpilledPartitions(true, null, breaker);
+                } finally {
+                    closeExistingSymReaders();
+                }
+            } else {
+                closeExistingSymReaders();
             }
             if (spilledParquetPartCount == 0 && hasStreamedPartitions) {
                 // Close any open streaming ChunkedWriter into valid data.parquet + _pm while
@@ -2236,6 +2327,7 @@ public final class ParquetPartitionSink {
             final int partCount = nativeGetPartitionCount(sinkPtr);
             final long summariesBytes = (long) Math.max(partCount, 1) * 4L * Long.BYTES;
             long summariesAddr = 0L;
+            boolean initialized = false;
             try {
                 try {
                     final long writerMetaVersion = writer.getMetadataVersion();
@@ -2319,12 +2411,15 @@ public final class ParquetPartitionSink {
                         this.indexFactory = null;
                     }
 
-                    // Snapshot read-only projected symbol tables so TableWriter is neither mutated
-                    // nor held across streaming flushes or parallel Parquet encoding.
+                    // Snapshot read-only symbol map metadata and pin a pooled TableReader ONLY when
+                    // at least one referenced SYMBOL column already holds entries. Holding a pooled
+                    // TableReader coordinates safely with ReaderPool/lockReaders() (TRUNCATE/DROP)
+                    // while avoiding full existing symbol table materialization on Java heap.
                     if (symColCount > 0) {
                         symDescsBytes = (long) symColCount * SYMBOL_ENCODE_DESC_BYTES;
                         symDescsAddr = Unsafe.malloc(symDescsBytes, MemoryTag.NATIVE_PARQUET_EXPORTER);
                         final int colCount = plan.targetColTypes.size();
+                        boolean hasAnyExistingReferencedSym = false;
                         for (int c = 0; c < colCount; c++) {
                             if (!ColumnType.isSymbol(plan.targetColTypes.getQuick(c))) {
                                 continue;
@@ -2337,43 +2432,28 @@ public final class ParquetPartitionSink {
                             }
                             newSymbolsToAdd.setQuick(c, new ObjList<>());
                             syncedLocalSymCounts.setQuick(c, 0);
-
-                            if (existingCount > 0) {
-                                final CharSequenceIntHashMap existingMap = new CharSequenceIntHashMap(
-                                        Math.max(16, existingCount)
-                                );
-                                final MemoryR offsetsMem = mapWriter.getSymbolOffsetsMemory();
-                                final MemoryR valuesMem = mapWriter.getSymbolValuesMemory();
-                                final long existingValsBytes = offsetsMem.getLong(SymbolMapWriter.keyToOffset(existingCount));
-                                final long existingValsSrcAddr = existingValsBytes > 0 ? valuesMem.addressOf(0) : 0L;
-                                final long existingOffsSrcAddr = offsetsMem.addressOf(SymbolMapWriter.HEADER_SIZE);
-
-                                final long offsCap = Math.max(256L, (long) existingCount << 3);
-                                final long offsPtr = Unsafe.malloc(offsCap, MemoryTag.NATIVE_PARQUET_EXPORTER);
-                                projOffsAddrs.setQuick(c, offsPtr);
-                                projOffsCaps.setQuick(c, offsCap);
-                                Unsafe.getUnsafe().copyMemory(existingOffsSrcAddr, offsPtr, (long) existingCount << 3);
-
-                                if (existingValsBytes > 0) {
-                                    final long valsCap = Math.max(1024L, existingValsBytes);
-                                    final long valsPtr = Unsafe.malloc(valsCap, MemoryTag.NATIVE_PARQUET_EXPORTER);
-                                    projValsAddrs.setQuick(c, valsPtr);
-                                    projValsCaps.setQuick(c, valsCap);
-                                    projValsLens.setQuick(c, existingValsBytes);
-                                    Unsafe.getUnsafe().copyMemory(existingValsSrcAddr, valsPtr, existingValsBytes);
-
-                                    final DirectString ds = new DirectString();
-                                    for (int k = 0; k < existingCount; k++) {
-                                        final long off = Unsafe.getLong(offsPtr + ((long) k << 3));
-                                        final int charLen = Unsafe.getInt(valsPtr + off);
-                                        if (charLen >= 0) {
-                                            final long strStart = valsPtr + off + Integer.BYTES;
-                                            ds.of(strStart, strStart + ((long) charLen << 1));
-                                            existingMap.put(Chars.toString(ds), k);
-                                        }
-                                    }
+                            if (plan.targetToSource.getQuick(c) >= 0 && existingCount > 0) {
+                                hasAnyExistingReferencedSym = true;
+                            }
+                        }
+                        if (hasAnyExistingReferencedSym) {
+                            final TableReader reader;
+                            try {
+                                reader = engine.getReader(tableToken);
+                            } catch (EntryUnavailableException e) {
+                                return false;
+                            }
+                            symTableReader = reader;
+                            if (reader.getTxn() != snapshotTxn
+                                    || reader.getMetadataVersion() != snapshotMetadataVersion) {
+                                return false;
+                            }
+                            for (int c = 0; c < colCount; c++) {
+                                if (ColumnType.isSymbol(plan.targetColTypes.getQuick(c))
+                                        && plan.targetToSource.getQuick(c) >= 0
+                                        && expectedSymbolCounts.getQuick(c) > 0) {
+                                    existingSymReaders.setQuick(c, reader.getSymbolMapReader(c));
                                 }
-                                existingSymMaps.setQuick(c, existingMap);
                             }
                         }
                     }
@@ -2406,8 +2486,12 @@ public final class ParquetPartitionSink {
                 isStagingCreated = true;
                 stagingRootLen = stagedRoot.size();
                 isStagingInitialized = true;
+                initialized = true;
                 return true;
             } finally {
+                if (!initialized) {
+                    closeExistingSymReaders();
+                }
                 if (summariesAddr != 0) {
                     Unsafe.free(summariesAddr, summariesBytes, MemoryTag.NATIVE_PARQUET_EXPORTER);
                 }
@@ -2477,9 +2561,25 @@ public final class ParquetPartitionSink {
 
             final int colCount = plan.targetColTypes.size();
             final int maxWorkers = parallelRunner.getMaxWorkers();
-            final int requestedWindowRgs = maxWorkers <= 1
-                    ? 1
-                    : Math.max(1, Math.min(16, (maxWorkers + Math.max(1, colCount) - 1) / Math.max(1, colCount)));
+            final long remainingBudget = remainingQueryBudgetBytes();
+            final int effectiveWorkers = remainingBudget > 0L
+                    ? Math.max(1, (int) Math.min(maxWorkers, Math.max(MIN_STREAM_FLUSH_BYTES, remainingBudget / 2L) / (8L * 1024L * 1024L)))
+                    : maxWorkers;
+            final long configRgMaxBytes = configuration.getPartitionEncoderParquetRowGroupMaxBytes();
+            final long effectiveRgMaxBytes;
+            final int requestedWindowRgs;
+            if (remainingBudget > 0L) {
+                final long capBytes = Math.max(256L * 1024L, remainingBudget / 4L);
+                effectiveRgMaxBytes = configRgMaxBytes > 0 ? Math.min(configRgMaxBytes, capBytes) : capBytes;
+                requestedWindowRgs = remainingBudget < 32L * 1024L * 1024L || effectiveWorkers <= 1
+                        ? 1
+                        : Math.max(1, Math.min(16, (effectiveWorkers + Math.max(1, colCount) - 1) / Math.max(1, colCount)));
+            } else {
+                effectiveRgMaxBytes = configRgMaxBytes;
+                requestedWindowRgs = maxWorkers <= 1
+                        ? 1
+                        : Math.max(1, Math.min(16, (maxWorkers + Math.max(1, colCount) - 1) / Math.max(1, colCount)));
+            }
             final long infoBytes = (long) STREAM_FLUSH_INFO_LONGS * Long.BYTES;
             final long colDescBytes = indexFactory != null
                     ? (long) colCount * PartitionIndexStreamBuilder.COL_DESC_STRIDE_BYTES
@@ -2506,14 +2606,15 @@ public final class ParquetPartitionSink {
                         configuration.isPartitionEncoderParquetStatisticsEnabled(),
                         configuration.isPartitionEncoderParquetRawArrayEncoding(),
                         configuration.getPartitionEncoderParquetRowGroupSize(),
-                        configuration.getPartitionEncoderParquetRowGroupMaxBytes(),
+                        effectiveRgMaxBytes,
                         configuration.getPartitionEncoderParquetDataPageSize(),
                         configuration.getPartitionEncoderParquetVersion(),
                         configuration.getPartitionEncoderParquetBloomFilterFpp(),
                         configuration.getPartitionEncoderParquetMinCompressionRatio(),
                         snapshotSeqTxn,
                         requestedWindowRgs,
-                        cancelAddr
+                        cancelAddr,
+                        configuration.isPartitionEncoderParquetByteStreamSplitEnabled()
                 );
 
                 infoAddr = Unsafe.malloc(infoBytes, MemoryTag.NATIVE_PARQUET_EXPORTER);
@@ -2547,7 +2648,7 @@ public final class ParquetPartitionSink {
                         nativeFillStreamFlushColDescs(flushCtxPtr, colDescAddr, colCount);
                     }
 
-                    final boolean isRunInline = maxWorkers <= 1
+                    final boolean isRunInline = effectiveWorkers <= 1
                             || (chunkRows < ParquetWindowEncodeScheduler.SMALL_PARTITION_INLINE_ROW_THRESHOLD && colCount <= 8);
                     boolean isChunkIndexed = idxCount == 0;
 
@@ -2586,7 +2687,7 @@ public final class ParquetPartitionSink {
                             final int totalItems = windowIdxCount + encodeItems;
                             parallelRunner.run(
                                     totalItems,
-                                    maxWorkers,
+                                    effectiveWorkers,
                                     itemIndex -> {
                                         try {
                                             if (itemIndex < windowIdxCount) {
@@ -2693,7 +2794,15 @@ public final class ParquetPartitionSink {
             return builder;
         }
 
+        private void closeExistingSymReaders() {
+            for (int i = 0, n = existingSymReaders.size(); i < n; i++) {
+                existingSymReaders.setQuick(i, null);
+            }
+            symTableReader = Misc.free(symTableReader);
+        }
+
         private void freeProjectedSymbolResources() {
+            closeExistingSymReaders();
             if (symDescsAddr != 0) {
                 Unsafe.free(symDescsAddr, symDescsBytes, MemoryTag.NATIVE_PARQUET_EXPORTER);
                 symDescsAddr = 0;
@@ -2733,6 +2842,19 @@ public final class ParquetPartitionSink {
             final long bufferedBytes = nativeGetBufferedBytes(sinkPtr);
             if (hasSpilledPartitions) {
                 if (isOverHardMemoryCap(bufferedBytes)) {
+                    spillBufferedPartitions(breaker);
+                }
+                return APPEND_OK;
+            }
+
+            if (!hasStreamedPartitions && isInputUnsortedOrCrossOoo) {
+                if (totalRows < streamStartThreshold) {
+                    return isOverHardMemoryCap(bufferedBytes) ? APPEND_MEMORY_CAP : APPEND_OK;
+                }
+                if (isOverHardMemoryCap(bufferedBytes)) {
+                    if (!ensureStagingInitialized()) {
+                        return APPEND_OVERLAP;
+                    }
                     spillBufferedPartitions(breaker);
                 }
                 return APPEND_OK;
@@ -2779,6 +2901,9 @@ public final class ParquetPartitionSink {
                 // Mode-2 ordered streaming (Rules 1 & 2) runs ONLY when data is monotonic across
                 // and within partitions (or a Mode-2 stream has already opened). Unsorted /
                 // cross-partition-interleaved data skips Mode 2 and falls through to Mode 3 spill!
+                if (isAnyUnsortedOrCrossOoo && !hasStreamedPartitions) {
+                    isInputUnsortedOrCrossOoo = true;
+                }
                 if (!isAnyUnsortedOrCrossOoo || hasStreamedPartitions) {
                     // Rule 1: Finalize older partitions once input time advances into a newer partition.
                     for (int p = 0; p < partCount; p++) {
@@ -2864,6 +2989,8 @@ public final class ParquetPartitionSink {
             final boolean isStatsEnabled = !isForFallbackDrain
                     && configuration.isPartitionEncoderParquetStatisticsEnabled();
             final boolean isRawArrayEncoding = configuration.isPartitionEncoderParquetRawArrayEncoding();
+            final boolean isByteStreamSplitEnabled = !isForFallbackDrain
+                    && configuration.isPartitionEncoderParquetByteStreamSplitEnabled();
             final long rowGroupSize = configuration.getPartitionEncoderParquetRowGroupSize();
             final long rowGroupMaxBytes = configuration.getPartitionEncoderParquetRowGroupMaxBytes();
             final long dataPageSize = configuration.getPartitionEncoderParquetDataPageSize();
@@ -2918,15 +3045,36 @@ public final class ParquetPartitionSink {
                 breaker.statefulThrowExceptionIfTrippedOrYield();
 
                 final int maxWorkers = parallelRunner.getMaxWorkers();
+                final long remainingBudget = remainingQueryBudgetBytes();
+                final int partitionWorkers;
+                final int colWorkers;
+                final long effectiveRowGroupMaxBytes;
+                if (remainingBudget > 0L) {
+                    // Size concurrent merge workers and chunk byte ceiling from remaining query budget
+                    // so multi-partition Stage-2 merges never burst past cairo.query.memory.limit.bytes.
+                    final long mergeBudget = Math.max(MIN_STREAM_FLUSH_BYTES, remainingBudget / 2L);
+                    partitionWorkers = Math.max(1, (int) Math.min(maxWorkers, mergeBudget / (16L * 1024L * 1024L)));
+                    colWorkers = Math.max(1, (int) Math.min(maxWorkers, mergeBudget / (8L * 1024L * 1024L)));
+                    final boolean willRunPartitionParallel = spillPartCount >= partitionWorkers && partitionWorkers > 1;
+                    final int activeMergers = willRunPartitionParallel ? Math.min(spillPartCount, partitionWorkers) : 1;
+                    final long perMergerBudget = mergeBudget / activeMergers;
+                    final long capBytes = Math.max(256L * 1024L, perMergerBudget / 3L);
+                    effectiveRowGroupMaxBytes = rowGroupMaxBytes > 0 ? Math.min(rowGroupMaxBytes, capBytes) : capBytes;
+                } else {
+                    partitionWorkers = maxWorkers;
+                    colWorkers = maxWorkers;
+                    effectiveRowGroupMaxBytes = rowGroupMaxBytes;
+                }
+
                 final long activeRunSet = runSetPtr;
                 final long activeSpillPartsAddr = spillPartsAddr;
                 final long activeResultsAddr = resultsAddr;
-                if (spillPartCount >= maxWorkers || maxWorkers <= 1) {
+                if (spillPartCount >= partitionWorkers && partitionWorkers > 1) {
                     final Fiber callerFiber = Fiber.current();
                     final Thread callerThread = Thread.currentThread();
                     parallelRunner.run(
                             spillPartCount,
-                            maxWorkers,
+                            partitionWorkers,
                             p -> {
                                 final boolean isCaller = callerFiber != null
                                         ? Fiber.current() == callerFiber
@@ -2951,13 +3099,14 @@ public final class ParquetPartitionSink {
                                             isStatsEnabled,
                                             isRawArrayEncoding,
                                             rowGroupSize,
-                                            rowGroupMaxBytes,
+                                            effectiveRowGroupMaxBytes,
                                             dataPageSize,
                                             parquetVersion,
                                             bloomFilterFpp,
                                             minCompressionRatio,
                                             snapshotSeqTxn,
-                                            cancelAddr
+                                            cancelAddr,
+                                            isByteStreamSplitEnabled
                                     );
                                     ParquetWindowEncodeScheduler.runSpilledParquetMerger(
                                             mergerPtr,
@@ -3000,13 +3149,14 @@ public final class ParquetPartitionSink {
                                     isStatsEnabled,
                                     isRawArrayEncoding,
                                     rowGroupSize,
-                                    rowGroupMaxBytes,
+                                    effectiveRowGroupMaxBytes,
                                     dataPageSize,
                                     parquetVersion,
                                     bloomFilterFpp,
                                     minCompressionRatio,
                                     snapshotSeqTxn,
-                                    cancelAddr
+                                    cancelAddr,
+                                    isByteStreamSplitEnabled
                             );
                             ParquetWindowEncodeScheduler.runSpilledParquetMerger(
                                     mergerPtr,
@@ -3015,7 +3165,7 @@ public final class ParquetPartitionSink {
                                     activeIdxFactory,
                                     false,
                                     parallelRunner,
-                                    maxWorkers,
+                                    colWorkers,
                                     breaker,
                                     cancelAddr,
                                     resultOut,
@@ -3073,7 +3223,11 @@ public final class ParquetPartitionSink {
                                 .put("could not create direct parquet spill directory [path=").put(spillPath).put(']');
                     }
                     spillSink.put(spillPath);
-                    final long ramSpillBudgetBytes = resolveRamSpillBudgetBytes(hardMemCapBytes);
+                    final long ramSpillBudgetBytes = resolveRamSpillBudgetBytes(
+                            hardMemCapBytes,
+                            effectiveMemoryLimit,
+                            activeMemoryTracker
+                    );
                     nativeConfigureSpill(sinkPtr, spillSink.ptr(), spillSink.size(), hardMemCapBytes, ramSpillBudgetBytes, 0);
                 }
                 isSpillConfigured = true;
@@ -3101,7 +3255,28 @@ public final class ParquetPartitionSink {
 
             final int colCount = plan.targetColTypes.size();
             final int maxWorkers = parallelRunner.getMaxWorkers();
-            final boolean isPartitionParallel = partCount >= maxWorkers || maxWorkers <= 1;
+            final long remainingBudget = remainingQueryBudgetBytes();
+            final int partitionWorkers;
+            final int colWorkers;
+            final long effectiveRowGroupMaxBytes;
+            final long effectiveWindowBytes;
+            final long configRowGroupMaxBytes = configuration.getPartitionEncoderParquetRowGroupMaxBytes();
+            if (remainingBudget > 0L) {
+                final long encodeBudget = Math.max(MIN_STREAM_FLUSH_BYTES, remainingBudget / 2L);
+                partitionWorkers = Math.max(1, (int) Math.min(maxWorkers, encodeBudget / (16L * 1024L * 1024L)));
+                colWorkers = Math.max(1, (int) Math.min(maxWorkers, encodeBudget / (8L * 1024L * 1024L)));
+                final boolean willRunPartitionParallel = partCount >= partitionWorkers && partitionWorkers > 1;
+                final int activeEncoders = willRunPartitionParallel ? Math.min(partCount, partitionWorkers) : 1;
+                final long capBytes = Math.max(256L * 1024L, (encodeBudget / activeEncoders) / 3L);
+                effectiveRowGroupMaxBytes = configRowGroupMaxBytes > 0 ? Math.min(configRowGroupMaxBytes, capBytes) : capBytes;
+                effectiveWindowBytes = Math.min(MAX_ENCODE_WINDOW_BYTES, Math.max(256L * 1024L, encodeBudget / 2L));
+            } else {
+                partitionWorkers = maxWorkers;
+                colWorkers = maxWorkers;
+                effectiveRowGroupMaxBytes = configRowGroupMaxBytes;
+                effectiveWindowBytes = MAX_ENCODE_WINDOW_BYTES;
+            }
+            final boolean isPartitionParallel = partCount >= partitionWorkers && partitionWorkers > 1;
             final long summariesBytes = (long) partCount * 4L * Long.BYTES;
             final long resultsBytes = (long) partCount * PARTITION_ENCODE_RESULT_BYTES;
             final long colDescBytesPerPart = (long) colCount * PartitionIndexStreamBuilder.COL_DESC_STRIDE_BYTES;
@@ -3145,8 +3320,8 @@ public final class ParquetPartitionSink {
                 );
                 final boolean isStatsEnabled = configuration.isPartitionEncoderParquetStatisticsEnabled();
                 final boolean isRawArrayEncoding = configuration.isPartitionEncoderParquetRawArrayEncoding();
+                final boolean isByteStreamSplitEnabled = configuration.isPartitionEncoderParquetByteStreamSplitEnabled();
                 final long rowGroupSize = configuration.getPartitionEncoderParquetRowGroupSize();
-                final long rowGroupMaxBytes = configuration.getPartitionEncoderParquetRowGroupMaxBytes();
                 final long dataPageSize = configuration.getPartitionEncoderParquetDataPageSize();
                 final int parquetVersion = configuration.getPartitionEncoderParquetVersion();
                 final double bloomFilterFpp = configuration.getPartitionEncoderParquetBloomFilterFpp();
@@ -3161,7 +3336,7 @@ public final class ParquetPartitionSink {
                     final long activeColDescsAddr = colDescsAddr;
                     parallelRunner.run(
                             partCount,
-                            maxWorkers,
+                            partitionWorkers,
                             p -> {
                                 final boolean isCaller = callerFiber != null
                                         ? Fiber.current() == callerFiber
@@ -3207,13 +3382,14 @@ public final class ParquetPartitionSink {
                                             isStatsEnabled,
                                             isRawArrayEncoding,
                                             rowGroupSize,
-                                            rowGroupMaxBytes,
+                                            effectiveRowGroupMaxBytes,
                                             dataPageSize,
                                             parquetVersion,
                                             bloomFilterFpp,
                                             minCompressionRatio,
                                             snapshotSeqTxn,
-                                            1
+                                            1,
+                                            isByteStreamSplitEnabled
                                     );
                                     ParquetWindowEncodeScheduler.runEncodeSession(
                                             sessionPtr,
@@ -3246,10 +3422,10 @@ public final class ParquetPartitionSink {
                         final long resultOut = resultsAddr + (long) p * PARTITION_ENCODE_RESULT_BYTES;
                         try {
                             if (nativePrepareSort(sinkPtr, partIdx, cancelAddr) != 0) {
-                                if (partRows >= SMALL_SORT_INLINE_ROW_THRESHOLD && colCount > 1) {
+                                if (partRows >= SMALL_SORT_INLINE_ROW_THRESHOLD && colCount > 1 && colWorkers > 1) {
                                     parallelRunner.run(
                                             colCount,
-                                            maxWorkers,
+                                            colWorkers,
                                             colIdx -> {
                                                 try {
                                                     nativePermuteColumn(sinkPtr, partIdx, colIdx, cancelAddr);
@@ -3269,10 +3445,10 @@ public final class ParquetPartitionSink {
                             }
 
                             final int symCount = symColIndices.size();
-                            if (symCount > 1 && partRows >= SMALL_SORT_INLINE_ROW_THRESHOLD) {
+                            if (symCount > 1 && partRows >= SMALL_SORT_INLINE_ROW_THRESHOLD && colWorkers > 1) {
                                 parallelRunner.run(
                                         symCount,
-                                        maxWorkers,
+                                        colWorkers,
                                         sIdx -> {
                                             final int colIdx = symColIndices.getQuick(sIdx);
                                             final DirectIntList remap = projRemapLists.getQuick(colIdx);
@@ -3318,11 +3494,11 @@ public final class ParquetPartitionSink {
                             }
 
                             final int windowRgs = ParquetWindowEncodeScheduler.computeWindowRgs(
-                                    maxWorkers,
+                                    colWorkers,
                                     colCount,
                                     partRows,
                                     rowGroupSize,
-                                    MAX_ENCODE_WINDOW_BYTES
+                                    effectiveWindowBytes
                             );
                             final DirectUtf8Sink dstSink = parquetPathSinks.getQuick(partIdx);
                             final long sessionPtr = nativeOpenEncodeSession(
@@ -3337,13 +3513,14 @@ public final class ParquetPartitionSink {
                                     isStatsEnabled,
                                     isRawArrayEncoding,
                                     rowGroupSize,
-                                    rowGroupMaxBytes,
+                                    effectiveRowGroupMaxBytes,
                                     dataPageSize,
                                     parquetVersion,
                                     bloomFilterFpp,
                                     minCompressionRatio,
                                     snapshotSeqTxn,
-                                    windowRgs
+                                    windowRgs,
+                                    isByteStreamSplitEnabled
                             );
                             ParquetWindowEncodeScheduler.runEncodeSession(
                                     sessionPtr,
@@ -3354,7 +3531,7 @@ public final class ParquetPartitionSink {
                                     activeIdxFactory,
                                     false,
                                     parallelRunner,
-                                    maxWorkers,
+                                    colWorkers,
                                     breaker,
                                     cancelAddr,
                                     resultOut
@@ -3447,6 +3624,57 @@ public final class ParquetPartitionSink {
             return cancelFlagAddr;
         }
 
+        private long remainingQueryBudgetBytes() {
+            if (effectiveMemoryLimit < MIN_STREAMING_LIMIT_BYTES) {
+                return 0L;
+            }
+            return activeMemoryTracker != null
+                    ? Math.max(MIN_STREAM_FLUSH_BYTES, activeMemoryTracker.getAvailableBytes())
+                    : effectiveMemoryLimit;
+        }
+
+        private void appendProjectedSymbolValue(int colIdx, int globalKey, String sym) {
+            long offsAddr = projOffsAddrs.getQuick(colIdx);
+            long offsCap = projOffsCaps.getQuick(colIdx);
+            final long neededOffsBytes = (long) (globalKey + 1) << 3;
+            if (neededOffsBytes > offsCap) {
+                final long oldCap = offsCap;
+                final long newCap = Math.max(neededOffsBytes, Math.max(256L, oldCap << 1));
+                offsAddr = offsAddr == 0L
+                        ? Unsafe.malloc(newCap, MemoryTag.NATIVE_PARQUET_EXPORTER)
+                        : Unsafe.realloc(offsAddr, oldCap, newCap, MemoryTag.NATIVE_PARQUET_EXPORTER);
+                Unsafe.getUnsafe().setMemory(offsAddr + oldCap, newCap - oldCap, (byte) 0);
+                offsCap = newCap;
+                projOffsAddrs.setQuick(colIdx, offsAddr);
+                projOffsCaps.setQuick(colIdx, offsCap);
+            }
+
+            long valsAddr = projValsAddrs.getQuick(colIdx);
+            long valsCap = projValsCaps.getQuick(colIdx);
+            long valsLen = projValsLens.getQuick(colIdx);
+            final int charLen = sym.length();
+            final long entryBytes = Integer.BYTES + ((long) charLen << 1);
+            final long neededValsBytes = valsLen + entryBytes;
+            if (neededValsBytes > valsCap) {
+                final long newCap = Math.max(neededValsBytes, Math.max(1024L, valsCap << 1));
+                valsAddr = valsAddr == 0L
+                        ? Unsafe.malloc(newCap, MemoryTag.NATIVE_PARQUET_EXPORTER)
+                        : Unsafe.realloc(valsAddr, valsCap, newCap, MemoryTag.NATIVE_PARQUET_EXPORTER);
+                valsCap = newCap;
+                projValsAddrs.setQuick(colIdx, valsAddr);
+                projValsCaps.setQuick(colIdx, valsCap);
+            }
+
+            Unsafe.putLong(offsAddr + ((long) globalKey << 3), valsLen);
+            Unsafe.putInt(valsAddr + valsLen, charLen);
+            long curPos = valsLen + Integer.BYTES;
+            for (int ch = 0; ch < charLen; ch++) {
+                Unsafe.putChar(valsAddr + curPos, sym.charAt(ch));
+                curPos += Character.BYTES;
+            }
+            projValsLens.setQuick(colIdx, curPos);
+        }
+
         private void syncProjectedSymbols() {
             if (symColCount == 0) {
                 return;
@@ -3457,8 +3685,23 @@ public final class ParquetPartitionSink {
                 if (!ColumnType.isSymbol(plan.targetColTypes.getQuick(c))) {
                     continue;
                 }
+                final long base = symDescsAddr + (long) symSlot * SYMBOL_ENCODE_DESC_BYTES;
+                if (plan.targetToSource.getQuick(c) < 0) {
+                    // Omitted SYMBOL column is all NULL; never touch existing symbol files.
+                    Unsafe.putInt(base, c);
+                    Unsafe.putInt(base + 4, 0);
+                    Unsafe.putLong(base + 8, 0L);
+                    Unsafe.putLong(base + 16, 0L);
+                    Unsafe.putLong(base + 24, 0L);
+                    Unsafe.putLong(base + 32, 0L);
+                    Unsafe.putLong(base + 40, 0L);
+                    Unsafe.putLong(base + 48, 0L);
+                    symSlot++;
+                    continue;
+                }
+
                 final int existingCount = expectedSymbolCounts.getQuick(c);
-                final CharSequenceIntHashMap existingMap = existingSymMaps.getQuick(c);
+                final SymbolMapReader symReader = existingSymReaders.getQuick(c);
                 final ObjList<String> localVals = localSymValues.getQuick(c);
                 final ObjList<String> added = newSymbolsToAdd.getQuick(c);
                 final int alreadySynced = syncedLocalSymCounts.getQuick(c);
@@ -3473,68 +3716,74 @@ public final class ParquetPartitionSink {
                         remap.setCapacity(curLocalCount);
                     }
 
-                    long offsAddr = projOffsAddrs.getQuick(c);
-                    long offsCap = projOffsCaps.getQuick(c);
-                    long valsAddr = projValsAddrs.getQuick(c);
-                    long valsCap = projValsCaps.getQuick(c);
-                    long valsLen = projValsLens.getQuick(c);
-
                     for (int i = alreadySynced; i < curLocalCount; i++) {
                         final String sym = localVals.getQuick(i);
-                        final int existingKey = existingMap != null ? existingMap.get(sym) : -1;
+                        final int existingKey = symReader != null ? symReader.keyOf(sym) : SymbolTable.VALUE_NOT_FOUND;
                         if (existingKey >= 0) {
                             remap.add(existingKey);
+                            if (projOffsAddrs.getQuick(c) != 0L) {
+                                // Already transitioned to owned load-only buffers; record this existing symbol too.
+                                appendProjectedSymbolValue(c, existingKey, sym);
+                            }
                         } else {
                             final int globalKey = existingCount + added.size();
                             remap.add(globalKey);
                             added.add(sym);
-
-                            final long neededOffsBytes = (long) (globalKey + 1) << 3;
-                            if (neededOffsBytes > offsCap) {
-                                final long newCap = Math.max(neededOffsBytes, Math.max(256L, offsCap << 1));
-                                offsAddr = offsAddr == 0L
-                                        ? Unsafe.malloc(newCap, MemoryTag.NATIVE_PARQUET_EXPORTER)
-                                        : Unsafe.realloc(offsAddr, offsCap, newCap, MemoryTag.NATIVE_PARQUET_EXPORTER);
-                                offsCap = newCap;
+                            if (projOffsAddrs.getQuick(c) == 0L) {
+                                // First new symbol: allocate owned load-only buffers sized to cover globalKey
+                                // and backfill only the load's previously resolved symbols (0..i-1).
+                                final long initCap = Math.max(256L, (long) (globalKey + 1) << 3);
+                                final long offsAddr = Unsafe.malloc(initCap, MemoryTag.NATIVE_PARQUET_EXPORTER);
+                                Unsafe.getUnsafe().setMemory(offsAddr, initCap, (byte) 0);
                                 projOffsAddrs.setQuick(c, offsAddr);
-                                projOffsCaps.setQuick(c, offsCap);
+                                projOffsCaps.setQuick(c, initCap);
+                                for (int k = 0; k < i; k++) {
+                                    appendProjectedSymbolValue(c, remap.get(k), localVals.getQuick(k));
+                                }
                             }
-
-                            final int charLen = sym.length();
-                            final long entryBytes = Integer.BYTES + ((long) charLen << 1);
-                            final long neededValsBytes = valsLen + entryBytes;
-                            if (neededValsBytes > valsCap) {
-                                final long newCap = Math.max(neededValsBytes, Math.max(1024L, valsCap << 1));
-                                valsAddr = valsAddr == 0L
-                                        ? Unsafe.malloc(newCap, MemoryTag.NATIVE_PARQUET_EXPORTER)
-                                        : Unsafe.realloc(valsAddr, valsCap, newCap, MemoryTag.NATIVE_PARQUET_EXPORTER);
-                                valsCap = newCap;
-                                projValsAddrs.setQuick(c, valsAddr);
-                                projValsCaps.setQuick(c, valsCap);
-                            }
-
-                            Unsafe.putLong(offsAddr + ((long) globalKey << 3), valsLen);
-                            Unsafe.putInt(valsAddr + valsLen, charLen);
-                            long curPos = valsLen + Integer.BYTES;
-                            for (int ch = 0; ch < charLen; ch++) {
-                                Unsafe.putChar(valsAddr + curPos, sym.charAt(ch));
-                                curPos += Character.BYTES;
-                            }
-                            valsLen = curPos;
-                            projValsLens.setQuick(c, valsLen);
+                            appendProjectedSymbolValue(c, globalKey, sym);
                         }
                     }
                     syncedLocalSymCounts.setQuick(c, curLocalCount);
                 }
 
-                final int projectedCount = existingCount + added.size();
                 final boolean isNotNull = !existingSymNullFlags.get(c) && !symbolNullFlags.get(c);
-                final long base = symDescsAddr + (long) symSlot * SYMBOL_ENCODE_DESC_BYTES;
+                final long valsAddr;
+                final long valsLen;
+                final long offsAddr;
+                final long projectedCount;
+                if (curLocalCount == 0) {
+                    valsAddr = 0L;
+                    valsLen = 0L;
+                    offsAddr = 0L;
+                    projectedCount = 0L;
+                } else if (projOffsAddrs.getQuick(c) != 0L) {
+                    valsAddr = projValsAddrs.getQuick(c);
+                    valsLen = projValsLens.getQuick(c);
+                    offsAddr = projOffsAddrs.getQuick(c);
+                    projectedCount = (long) existingCount + added.size();
+                } else if (symReader != null && existingCount > 0) {
+                    // Zero-copy mmap mode: every symbol in this load already exists in the table.
+                    // The pooled symTableReader keeps these mmaps pinned safely via ReaderPool.
+                    final MemoryR offsMem = symReader.getSymbolOffsetsColumn();
+                    final MemoryR valsMem = symReader.getSymbolValuesColumn();
+                    final long existingValsBytes = offsMem.getLong(SymbolMapWriter.keyToOffset(existingCount));
+                    valsAddr = existingValsBytes > 0L ? valsMem.addressOf(0) : 0L;
+                    valsLen = existingValsBytes;
+                    offsAddr = offsMem.addressOf(SymbolMapWriter.HEADER_SIZE);
+                    projectedCount = existingCount;
+                } else {
+                    valsAddr = 0L;
+                    valsLen = 0L;
+                    offsAddr = 0L;
+                    projectedCount = 0L;
+                }
+
                 Unsafe.putInt(base, c);
                 Unsafe.putInt(base + 4, isNotNull ? 1 : 0);
-                Unsafe.putLong(base + 8, projValsAddrs.getQuick(c));
-                Unsafe.putLong(base + 16, projValsLens.getQuick(c));
-                Unsafe.putLong(base + 24, projOffsAddrs.getQuick(c));
+                Unsafe.putLong(base + 8, valsAddr);
+                Unsafe.putLong(base + 16, valsLen);
+                Unsafe.putLong(base + 24, offsAddr);
                 Unsafe.putLong(base + 32, projectedCount);
                 Unsafe.putLong(base + 40, remap != null && remap.size() > 0 ? remap.getAddress() : 0L);
                 Unsafe.putLong(base + 48, remap != null ? remap.size() : 0L);

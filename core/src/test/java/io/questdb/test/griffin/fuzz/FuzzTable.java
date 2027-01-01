@@ -48,6 +48,7 @@ public final class FuzzTable {
     private final String parquetPartitions;
     private final FuzzTable shadow;
     private final String tsColumnName;
+    private String parquetFilePath;
 
     public FuzzTable(String name, ObjList<FuzzColumn> columns, String tsColumnName) {
         this(name, columns, tsColumnName, ParquetMode.NONE, null, null, null);
@@ -98,8 +99,16 @@ public final class FuzzTable {
         return name;
     }
 
+    public String getParquetFilePath() {
+        return parquetFilePath;
+    }
+
     public ParquetMode getParquetMode() {
         return parquetMode;
+    }
+
+    public void setParquetFilePath(String parquetFilePath) {
+        this.parquetFilePath = parquetFilePath;
     }
 
     /**

@@ -204,6 +204,50 @@ public class PartitionUpdater implements QuietCloseable {
             long existingParquetFileSize,
             long seqTxn
     ) {
+        of(
+                srcPath,
+                readerFd,
+                readFileSize,
+                writerFd,
+                writeFileSize,
+                timestampIndex,
+                compressionCodec,
+                statisticsEnabled,
+                rawArrayEncoding,
+                rowGroupSize,
+                dataPageSize,
+                bloomFilterFpp,
+                minCompressionRatio,
+                parquetMetaFd,
+                parquetMetaFileSize,
+                appendBase,
+                existingParquetFileSize,
+                seqTxn,
+                false
+        );
+    }
+
+    public void of(
+            @Transient LPSZ srcPath,
+            int readerFd,
+            long readFileSize,
+            int writerFd,
+            long writeFileSize,
+            int timestampIndex,
+            long compressionCodec,
+            boolean statisticsEnabled,
+            boolean rawArrayEncoding,
+            long rowGroupSize,
+            long dataPageSize,
+            double bloomFilterFpp,
+            double minCompressionRatio,
+            int parquetMetaFd,
+            long parquetMetaFileSize,
+            long appendBase,
+            long existingParquetFileSize,
+            long seqTxn,
+            boolean byteStreamSplitEnabled
+    ) {
         final long allocator = Unsafe.getNativeAllocator(MemoryTag.NATIVE_PARQUET_PARTITION_UPDATER);
         destroy();
         ptr = create(  // throws CairoException on error
@@ -226,7 +270,8 @@ public class PartitionUpdater implements QuietCloseable {
                 parquetMetaFileSize,
                 appendBase,
                 existingParquetFileSize,
-                seqTxn
+                seqTxn,
+                byteStreamSplitEnabled
         );
     }
 
@@ -416,7 +461,8 @@ public class PartitionUpdater implements QuietCloseable {
             long parquetMetaFileSize,
             long appendBase,
             long existingParquetFileSize,
-            long seqTxn
+            long seqTxn,
+            boolean byteStreamSplitEnabled
     ) throws CairoException;
 
     private static native void destroy(long impl);

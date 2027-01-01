@@ -118,6 +118,7 @@ pub struct ParquetUpdater {
     row_group_size: Option<usize>,
     data_page_size: Option<usize>,
     raw_array_encoding: bool,
+    byte_stream_split_enabled: bool,
     bloom_filter_columns: HashSet<usize>,
     min_compression_ratio: f64,
     copy_buffer: Vec<u8>,
@@ -481,6 +482,7 @@ impl ParquetUpdater {
             parquet_file,
             compression_options: compression_options.into(),
             raw_array_encoding,
+            byte_stream_split_enabled: false,
             row_group_size,
             data_page_size,
             bloom_filter_columns,
@@ -518,6 +520,12 @@ impl ParquetUpdater {
             source_chunk_ascii: Vec::new(),
             displaced_row_groups: HashSet::new(),
         })
+    }
+
+    /// Enables or disables adaptive `BYTE_STREAM_SPLIT` selection for newly encoded
+    /// DEFAULT FLOAT/DOUBLE columns in this updater. Explicit per-column overrides still apply.
+    pub fn set_byte_stream_split_enabled(&mut self, enabled: bool) {
+        self.byte_stream_split_enabled = enabled;
     }
 
     /// Reads the ASCII flags of the source file's column chunks from its `_pm`, at the snapshot
@@ -940,6 +948,7 @@ impl ParquetUpdater {
             &self.bloom_filter_columns,
             false,
             true, // check_ascii
+            self.byte_stream_split_enabled,
         )?;
         self.track_varchar_all_ascii(partition, &is_chunk_ascii);
 
@@ -1058,6 +1067,7 @@ impl ParquetUpdater {
             &self.bloom_filter_columns,
             false,
             true, // check_ascii
+            self.byte_stream_split_enabled,
         )?;
         self.track_varchar_all_ascii(partition, &is_chunk_ascii);
 
@@ -1826,6 +1836,7 @@ impl ParquetUpdater {
                 &changed_bloom_columns,
                 false,
                 true, // check_ascii
+                self.byte_stream_split_enabled,
             )?;
         self.track_varchar_all_ascii(partition, &is_changed_chunk_ascii);
         for (&target_pos, &is_ascii) in changed_target_positions.iter().zip(&is_changed_chunk_ascii)

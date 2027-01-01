@@ -88,6 +88,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.regex.Pattern;
 
@@ -926,6 +927,296 @@ public final class PlanOrderOracle {
     }
 
     /**
+     * Verifies whether a difference between {@code firstRows} and {@code secondRows} is explained purely by
+     * {@code mode()} frequency ties (multiple values sharing the exact maximum frequency in a group, where each
+     * engine or hash-map layout may pick a different tied mode). Recomputes exact value frequencies per group
+     * directly from the aggregate's input, requires every {@code mode()} output cell on both sides to be a true
+     * maximum-frequency mode for its group, and compares all remaining columns and row order via {@link Case#compare}.
+     */
+    public boolean matchesModeTies(String sql, CharSequence firstRows, CharSequence secondRows) throws Exception {
+        final QueryEngine previous = context.getQueryEngine();
+        final boolean isParallel = context.isParallelGroupByEnabled();
+        context.setQueryEngine(QueryEngine.LEGACY);
+        context.setParallelGroupByEnabled(false);
+        try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine);
+             RecordCursorFactory ignored = compiler.compile(sql, context).getRecordCursorFactory()) {
+            final LogicalPlan root = compiler.getPlanForTesting();
+            final AggregatePlan group = findTopAggregateWithMode(root);
+            if (group == null || group.hasGroupingSets()) {
+                return false;
+            }
+            final List<List<String>> first = parse(firstRows);
+            final List<List<String>> second = parse(secondRows);
+            if (first.size() != second.size()) {
+                return false;
+            }
+            final OutputSchema rootOut = root.getOutput();
+            final OutputSchema groupOut = group.getOutput();
+            final int keyCount = group.getGroupingExpressions().size();
+            final ObjList<FunctionExpression> aggs = group.getAggregates();
+
+            final int[] keyOutIndices = new int[keyCount];
+            Arrays.fill(keyOutIndices, -1);
+            final boolean[] keyIsFp = new boolean[keyCount];
+            for (int k = 0; k < keyCount; k++) {
+                final int tag = ColumnType.tagOf(groupOut.getColumnType(k));
+                keyIsFp[k] = tag == ColumnType.FLOAT || tag == ColumnType.DOUBLE;
+            }
+
+            final IntList modeOutCols = new IntList();
+            final IntList modeAggIndices = new IntList();
+            final boolean[] modeIsFp = new boolean[aggs.size()];
+            for (int outIdx = 0, outCount = rootOut.getColumnCount(); outIdx < outCount; outIdx++) {
+                final int grpColIdx = traceOutputToGroupColumn(root, group, outIdx);
+                if (grpColIdx < 0) {
+                    continue;
+                }
+                if (grpColIdx < keyCount) {
+                    keyOutIndices[grpColIdx] = outIdx;
+                } else {
+                    final int aggIdx = grpColIdx - keyCount;
+                    final FunctionExpression call = aggs.getQuick(aggIdx);
+                    if ("mode".equals(call.getName()) && call.getArgumentCount() == 1) {
+                        modeOutCols.add(outIdx);
+                        modeAggIndices.add(aggIdx);
+                        final int tag = ColumnType.tagOf(call.getDataType());
+                        modeIsFp[aggIdx] = tag == ColumnType.FLOAT || tag == ColumnType.DOUBLE;
+                    }
+                }
+            }
+            if (modeOutCols.size() == 0) {
+                return false;
+            }
+            for (int k = 0; k < keyCount; k++) {
+                if (keyOutIndices[k] < 0) {
+                    return false;
+                }
+            }
+
+            final List<Integer> groupPath = new ArrayList<>();
+            if (!findPath(root, group, groupPath)) {
+                return false;
+            }
+            final List<List<String>> inputRows;
+            try (ModeInputCompiler inputCompiler = new ModeInputCompiler(engine, groupPath, modeAggIndices);
+                 RecordCursorFactory inputFactory = inputCompiler.compile(sql, context).getRecordCursorFactory()) {
+                inputRows = read(inputFactory, context);
+            }
+            if (inputRows.isEmpty()) {
+                return false;
+            }
+
+            final int modeCount = modeOutCols.size();
+            final String[] modeNullSentinels = new String[modeCount];
+            for (int m = 0; m < modeCount; m++) {
+                final FunctionExpression call = aggs.getQuick(modeAggIndices.getQuick(m));
+                modeNullSentinels[m] = nullSentinelForType(call.argumentAt(0).getDataType());
+            }
+            final List<Map<List<String>, Map<String, Integer>>> countsPerMode = new ArrayList<>(modeCount);
+            for (int m = 0; m < modeCount; m++) {
+                countsPerMode.add(new HashMap<>());
+            }
+            for (List<String> row : inputRows) {
+                final List<String> key = new ArrayList<>(keyCount);
+                for (int k = 0; k < keyCount; k++) {
+                    key.add(normalizeZero(row.get(k), keyIsFp[k]));
+                }
+                for (int m = 0; m < modeCount; m++) {
+                    final String val = normalizeZero(row.get(keyCount + m), modeIsFp[modeAggIndices.getQuick(m)]);
+                    final Map<String, Integer> freq = countsPerMode.get(m).computeIfAbsent(key, ignoredKey -> new HashMap<>());
+                    final String nullSentinel = modeNullSentinels[m];
+                    if (nullSentinel == null || !nullSentinel.equals(val)) {
+                        freq.merge(val, 1, Integer::sum);
+                    }
+                }
+            }
+
+            final List<Map<List<String>, Set<String>>> validModesPerSlot = new ArrayList<>(modeCount);
+            for (int m = 0; m < modeCount; m++) {
+                final String nullSentinel = modeNullSentinels[m];
+                final Map<List<String>, Set<String>> validByKey = new HashMap<>();
+                for (Map.Entry<List<String>, Map<String, Integer>> entry : countsPerMode.get(m).entrySet()) {
+                    int maxFreq = 0;
+                    for (int f : entry.getValue().values()) {
+                        if (f > maxFreq) {
+                            maxFreq = f;
+                        }
+                    }
+                    final Set<String> best = new HashSet<>();
+                    if (maxFreq == 0) {
+                        if (nullSentinel != null) {
+                            best.add(nullSentinel);
+                        }
+                    } else {
+                        for (Map.Entry<String, Integer> ve : entry.getValue().entrySet()) {
+                            if (ve.getValue() == maxFreq) {
+                                best.add(ve.getKey());
+                            }
+                        }
+                    }
+                    validByKey.put(entry.getKey(), best);
+                }
+                validModesPerSlot.add(validByKey);
+            }
+
+            final Map<List<String>, List<String>> firstModeValsByKey = new HashMap<>();
+            for (List<String> row : first) {
+                final List<String> key = extractModeGroupKey(row, keyOutIndices, keyIsFp);
+                final List<String> vals = new ArrayList<>(modeCount);
+                for (int m = 0; m < modeCount; m++) {
+                    final int outCol = modeOutCols.getQuick(m);
+                    final boolean isFp = modeIsFp[modeAggIndices.getQuick(m)];
+                    final String val = row.get(outCol);
+                    final Set<String> valid = validModesPerSlot.get(m).get(key);
+                    if (valid == null || !valid.contains(normalizeZero(val, isFp))) {
+                        return false;
+                    }
+                    vals.add(val);
+                }
+                firstModeValsByKey.put(key, vals);
+            }
+
+            final List<List<String>> normalizedSecond = new ArrayList<>(second.size());
+            for (List<String> row : second) {
+                final List<String> key = extractModeGroupKey(row, keyOutIndices, keyIsFp);
+                final List<String> copy = new ArrayList<>(row);
+                final List<String> firstVals = firstModeValsByKey.get(key);
+                for (int m = 0; m < modeCount; m++) {
+                    final int outCol = modeOutCols.getQuick(m);
+                    final boolean isFp = modeIsFp[modeAggIndices.getQuick(m)];
+                    final String val = row.get(outCol);
+                    final Set<String> valid = validModesPerSlot.get(m).get(key);
+                    if (valid == null || !valid.contains(normalizeZero(val, isFp))) {
+                        return false;
+                    }
+                    if (firstVals != null) {
+                        copy.set(outCol, firstVals.get(m));
+                    }
+                }
+                normalizedSecond.add(copy);
+            }
+
+            new Case(sql, root, first).compare(normalizedSecond);
+            return true;
+        } finally {
+            context.setParallelGroupByEnabled(isParallel);
+            context.setQueryEngine(previous);
+        }
+    }
+
+    private static List<String> extractModeGroupKey(List<String> row, int[] keyOutIndices, boolean[] keyIsFp) {
+        final List<String> key = new ArrayList<>(keyOutIndices.length);
+        for (int k = 0; k < keyOutIndices.length; k++) {
+            key.add(normalizeZero(row.get(keyOutIndices[k]), keyIsFp[k]));
+        }
+        return key;
+    }
+
+    private static AggregatePlan findTopAggregateWithMode(LogicalPlan root) {
+        LogicalPlan cur = root;
+        while (cur instanceof LimitPlan || cur instanceof SortPlan || cur instanceof ProjectPlan || cur instanceof FilterPlan) {
+            cur = cur.inputAt(0);
+        }
+        if (cur instanceof AggregatePlan agg) {
+            for (int i = 0, n = agg.getAggregates().size(); i < n; i++) {
+                final FunctionExpression call = agg.getAggregates().getQuick(i);
+                if ("mode".equals(call.getName()) && call.getArgumentCount() == 1) {
+                    return agg;
+                }
+            }
+        }
+        return null;
+    }
+
+    private static String normalizeZero(String val, boolean isFp) {
+        return isFp && "-0.0".equals(val) ? "0.0" : val;
+    }
+
+    /**
+     * Exact SQL NULL encoding produced by {@link FuzzQueryProbe#materialize} / {@link CursorPrinter#printColumn}
+     * for {@code colType}, or {@code null} when the type has no SQL NULL representation.
+     */
+    private static String nullSentinelForType(int colType) {
+        return switch (ColumnType.tagOf(colType)) {
+            case ColumnType.STRING, ColumnType.SYMBOL, ColumnType.VARCHAR -> "\\N";
+            case ColumnType.INT, ColumnType.LONG, ColumnType.FLOAT, ColumnType.DOUBLE,
+                 ColumnType.NULL, ColumnType.ARRAY -> "null";
+            case ColumnType.BYTE, ColumnType.SHORT, ColumnType.BOOLEAN -> null;
+            default -> "";
+        };
+    }
+
+    private static int traceOutputToGroupColumn(LogicalPlan root, AggregatePlan group, int outIdx) {
+        int colId = root.getOutput().getColumnId(outIdx);
+        LogicalPlan cur = root;
+        while (cur != group && colId >= 0) {
+            if (cur instanceof ProjectPlan project) {
+                final int idx = project.getOutput().getColumnIndexById(colId);
+                if (idx < 0 || !(project.getExpressions().getQuick(idx) instanceof ColumnExpression ref) || ref.isCast()) {
+                    return -1;
+                }
+                colId = ref.getColumnId();
+            }
+            cur = cur.inputAt(0);
+        }
+        return colId >= 0 ? group.getOutput().getColumnIndexById(colId) : -1;
+    }
+
+    private static final class ModeInputCompiler extends SqlCompilerImpl {
+        private final List<Integer> groupPath;
+        private final IntList modeAggIndices;
+
+        ModeInputCompiler(CairoEngine engine, List<Integer> groupPath, IntList modeAggIndices) {
+            super(engine);
+            this.groupPath = groupPath;
+            this.modeAggIndices = modeAggIndices;
+        }
+
+        @Override
+        protected RecordCursorFactory generateSelectOneShot(QueryModel model, Subquery subquery, SqlExecutionContext context, boolean log)
+                throws SqlException {
+            if (subquery != null) {
+                return super.generateSelectOneShot(model, subquery, context, log);
+            }
+            LogicalPlan node = getPlanForTesting();
+            for (int next : groupPath) {
+                node = node.inputAt(next);
+            }
+            final AggregatePlan group = (AggregatePlan) node;
+            final LogicalPlan child = group.getChild();
+            final OutputSchema childOut = child.getOutput();
+            final ProjectPlan project = new ProjectPlan().of(child, group.getPosition());
+            int nextId = 1_000_000;
+            final ObjList<BoundExpression> groupExprs = group.getGroupingExpressions();
+            for (int k = 0, n = groupExprs.size(); k < n; k++) {
+                final BoundExpression expr = groupExprs.getQuick(k);
+                project.getOutput().add(nextId++, "k" + k, expr.getDataType(), true);
+                if (expr instanceof ColumnExpression ref) {
+                    final int srcIdx = childOut.getColumnIndexById(ref.getColumnId());
+                    if (srcIdx >= 0) {
+                        project.getOutput().setSymbolTableStatic(project.getOutput().getColumnCount() - 1, childOut.isSymbolTableStatic(srcIdx));
+                    }
+                }
+                project.getExpressions().add(expr);
+            }
+            for (int m = 0, n = modeAggIndices.size(); m < n; m++) {
+                final FunctionExpression call = group.getAggregates().getQuick(modeAggIndices.getQuick(m));
+                final BoundExpression arg = call.argumentAt(0);
+                project.getOutput().add(nextId++, "m" + m, arg.getDataType(), true);
+                if (arg instanceof ColumnExpression ref) {
+                    final int srcIdx = childOut.getColumnIndexById(ref.getColumnId());
+                    if (srcIdx >= 0) {
+                        project.getOutput().setSymbolTableStatic(project.getOutput().getColumnCount() - 1, childOut.isSymbolTableStatic(srcIdx));
+                    }
+                }
+                project.getExpressions().add(arg);
+            }
+            project.setStage(group.getStage());
+            return generatePlan(project, context);
+        }
+    }
+
+    /**
      * Compares the batch rows of {@code sql} with legacy's serial plan when an aggregate of {@code sql} computes a
      * function whose value follows the order of its input, such as mode(), which breaks a tie by the slot order of the
      * map its values built: legacy's parallel plan merges the states of its workers as they split the rows, see
@@ -1598,16 +1889,24 @@ public final class PlanOrderOracle {
             }
             replayedRoot = root;
             LogicalPlan node = resolveGeneratedNode(root);
-            // When executing an AggregatePlan standalone as a cut on BATCH, materialize all of its output columns
-            // so the cut table matches LEGACY's column values rather than leaving pruned-for-consumer columns NULL.
-            if (node instanceof AggregatePlan agg && agg.hasReadOutputColumns()) {
-                agg.clearReadOutputColumns();
-            }
+            // When executing a cut subtree standalone on BATCH, materialize all output columns of any
+            // AggregatePlan inside the cut (even below FilterPlan/ProjectPlan wrappers such as grouped CTEs)
+            // so the cut table matches LEGACY's column values rather than leaving unprojected group keys NULL.
+            clearAggregateReadOutputColumns(node);
             if (generatedTargetOutput != null && !sameOutputColumns(node.getOutput(), generatedTargetOutput)
                     && containsAllColumnIds(node.getOutput(), generatedTargetOutput)) {
                 node = projectTargetColumns(node, generatedTargetOutput);
             }
             return generatePlan(node, context);
+        }
+
+        private static void clearAggregateReadOutputColumns(LogicalPlan plan) {
+            if (plan instanceof AggregatePlan agg && agg.hasReadOutputColumns()) {
+                agg.clearReadOutputColumns();
+            }
+            for (int i = 0, n = plan.inputCount(); i < n; i++) {
+                clearAggregateReadOutputColumns(plan.inputAt(i));
+            }
         }
 
         private static boolean containsAllColumnIds(OutputSchema actual, OutputSchema target) {

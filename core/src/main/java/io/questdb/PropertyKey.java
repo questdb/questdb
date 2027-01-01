@@ -787,6 +787,7 @@ public enum PropertyKey implements ConfigPropertyKey {
     CAIRO_PARTITION_ENCODER_PARQUET_VERSION("cairo.partition.encoder.parquet.version"),
     CAIRO_PARTITION_ENCODER_PARQUET_STATISTICS_ENABLED("cairo.partition.encoder.parquet.statistics.enabled"),
     CAIRO_PARTITION_ENCODER_PARQUET_RAW_ARRAY_ENCODING_ENABLED("cairo.partition.encoder.parquet.raw.array.encoding.enabled"),
+    CAIRO_PARTITION_ENCODER_PARQUET_BYTE_STREAM_SPLIT_ENABLED("cairo.partition.encoder.parquet.byte.stream.split.enabled"),
     CAIRO_PARTITION_ENCODER_PARQUET_MIN_COMPRESSION_RATIO("cairo.partition.encoder.parquet.min.compression.ratio"),
     CAIRO_PARTITION_ENCODER_PARQUET_COMPRESSION_CODEC("cairo.partition.encoder.parquet.compression.codec"),
     CAIRO_PARTITION_ENCODER_PARQUET_COMPRESSION_LEVEL("cairo.partition.encoder.parquet.compression.level"),

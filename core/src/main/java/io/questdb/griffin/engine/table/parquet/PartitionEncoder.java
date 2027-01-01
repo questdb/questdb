@@ -288,6 +288,54 @@ public class PartitionEncoder {
             int dedupKeyCount,
             boolean isDedupSortChecked
     ) {
+        return encodeWithOptions(
+                descriptor,
+                destPath,
+                compressionCodec,
+                statisticsEnabled,
+                rawArrayEncoding,
+                rowGroupSize,
+                rowGroupMaxBytes,
+                dataPageSize,
+                version,
+                bloomFilterColumnIndexesPtr,
+                bloomFilterColumnCount,
+                bloomFilterFpp,
+                minCompressionRatio,
+                parquetMetaFd,
+                squashTracker,
+                seqTxn,
+                dedupSortVersion,
+                dedupKeyIdsPtr,
+                dedupKeyCount,
+                isDedupSortChecked,
+                false
+        );
+    }
+
+    public static long encodeWithOptions(
+            PartitionDescriptor descriptor,
+            Path destPath,
+            long compressionCodec,
+            boolean statisticsEnabled,
+            boolean rawArrayEncoding,
+            long rowGroupSize,
+            long rowGroupMaxBytes,
+            long dataPageSize,
+            int version,
+            long bloomFilterColumnIndexesPtr,
+            int bloomFilterColumnCount,
+            double bloomFilterFpp,
+            double minCompressionRatio,
+            int parquetMetaFd,
+            long squashTracker,
+            long seqTxn,
+            long dedupSortVersion,
+            long dedupKeyIdsPtr,
+            int dedupKeyCount,
+            boolean isDedupSortChecked,
+            boolean byteStreamSplitEnabled
+    ) {
         assert bloomFilterColumnCount >= 0;
         assert dedupKeyCount == 0 || dedupKeyIdsPtr != 0;
         assert bloomFilterColumnCount == 0 || bloomFilterColumnIndexesPtr != 0;
@@ -327,7 +375,8 @@ public class PartitionEncoder {
                     dedupSortVersion,
                     dedupKeyIdsPtr,
                     dedupKeyCount,
-                    isDedupSortChecked
+                    isDedupSortChecked,
+                    byteStreamSplitEnabled
             );
         } finally {
             descriptor.clear();
@@ -547,7 +596,8 @@ public class PartitionEncoder {
             long dedupSortVersion,
             long dedupKeyIdsPtr,
             int dedupKeyCount,
-            boolean isDedupSortChecked
+            boolean isDedupSortChecked,
+            boolean byteStreamSplitEnabled
     ) throws CairoException;
 
     private static native boolean isDedupKeyOrdered(

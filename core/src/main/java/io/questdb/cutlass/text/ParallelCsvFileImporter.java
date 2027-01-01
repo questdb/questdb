@@ -39,6 +39,7 @@ import io.questdb.cairo.GenericRecordMetadata;
 import io.questdb.cairo.IndexType;
 import io.questdb.cairo.MapWriter;
 import io.questdb.cairo.MetadataCacheWriter;
+import io.questdb.cairo.ParquetMetaFileReader;
 import io.questdb.cairo.PartitionBy;
 import io.questdb.cairo.SecurityContext;
 import io.questdb.cairo.SymbolMapWriter;
@@ -985,6 +986,7 @@ public class ParallelCsvFileImporter implements Closeable, Mutable {
         );
         final boolean isStatisticsEnabled = configuration.isPartitionEncoderParquetStatisticsEnabled();
         final boolean isRawArrayEncoding = configuration.isPartitionEncoderParquetRawArrayEncoding();
+        final boolean isByteStreamSplitEnabled = configuration.isPartitionEncoderParquetByteStreamSplitEnabled();
         final int rowGroupSize = configuration.getPartitionEncoderParquetRowGroupSize();
         final long rowGroupMaxBytes = configuration.getPartitionEncoderParquetRowGroupMaxBytes();
         final int dataPageSize = configuration.getPartitionEncoderParquetDataPageSize();
@@ -1146,7 +1148,12 @@ public class ParallelCsvFileImporter implements Closeable, Mutable {
                                 minCompressionRatio,
                                 Files.toOsFd(metaFd),
                                 -1L,
-                                seqTxn
+                                seqTxn,
+                                ParquetMetaFileReader.DEDUP_SORT_VERSION_UNSET,
+                                0,
+                                0,
+                                false,
+                                isByteStreamSplitEnabled
                         );
                     } finally {
                         if (metaFd != -1) {

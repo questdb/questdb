@@ -120,6 +120,8 @@ public final class QueryFuzzDriver {
 
     public static void run(CairoEngine engine, SqlExecutionContext sqlExecutionContext, FuzzConfig config, Rnd rnd,
                            ObjList<FuzzTable> tables, String queryWorkerNamePrefix, Phase phase, Consumer<Rnd> querySetup) throws Exception {
+        final long seed0 = rnd.getSeed0();
+        final long seed1 = rnd.getSeed1();
         for (int i = 0; i < tables.size(); i++) {
             logSchema(tables.getQuick(i));
             if (tables.getQuick(i).getShadow() != null) {
@@ -344,7 +346,7 @@ public final class QueryFuzzDriver {
                 .$();
 
         if (failures.size() > 0) {
-            throw buildFailure(failures);
+            throw buildFailure(failures, seed0, seed1);
         }
         // Guard each generator against emitting SQL the engine cannot compile, and against emitting
         // nothing at all. A shape whose generator drifts out of step with the engine's rules still
@@ -541,8 +543,17 @@ public final class QueryFuzzDriver {
     }
 
     static AssertionError buildFailure(ObjList<QueryRunner.Result> failures) {
+        return buildFailure(failures, null, null);
+    }
+
+    static AssertionError buildFailure(ObjList<QueryRunner.Result> failures, Long seed0, Long seed1) {
         StringBuilder sb = new StringBuilder("query fuzz found ").append(failures.size())
-                .append(" unexpected failure(s):\n");
+                .append(" unexpected failure(s)");
+        if (seed0 != null && seed1 != null) {
+            sb.append(" [repro: -Dquestdb.fuzz.s0=").append(seed0)
+                    .append(" -Dquestdb.fuzz.s1=").append(seed1).append(']');
+        }
+        sb.append(":\n");
         for (int i = 0, n = failures.size(); i < n; i++) {
             QueryRunner.Result r = failures.getQuick(i);
             sb.append("  [").append(i + 1).append("] ")

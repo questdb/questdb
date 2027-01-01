@@ -54,6 +54,7 @@ public final class FuzzConfig {
     public static final String LATEST_ON_PROP = "questdb.fuzz.lateston";
     public static final String OUTER_JOIN_PROP = "questdb.fuzz.outerjoin";
     public static final String QUERIES_PROP = "questdb.fuzz.queries";
+    public static final String ROWS_PROP = "questdb.fuzz.rows";
     public static final String SET_OPERATION_PROP = "questdb.fuzz.setop";
     // The day the rows of every fuzz table start at.
     public static final String TS_START = "2024-01-01";
@@ -134,6 +135,10 @@ public final class FuzzConfig {
     }
 
     private FuzzConfig(Rnd rnd, int minRowsPerTable, int rowsPerTableRange, long stepMicros, int defaultNumQueries) {
+        this(rnd, minRowsPerTable, rowsPerTableRange, stepMicros, defaultNumQueries, true, true);
+    }
+
+    private FuzzConfig(Rnd rnd, int minRowsPerTable, int rowsPerTableRange, long stepMicros, int defaultNumQueries, boolean defaultMapPage, boolean defaultFaults) {
         // Half of the runs cut each day of at most 48 rows into frames, so that buckets cross frames.
         this.pageFrameMaxRows = rnd.nextBoolean() ? 1 + rnd.nextInt(MAX_SMALL_PAGE_FRAME_ROWS) : 0;
         // At least two: QueryGenerator gates every join shape (TEMPORAL, HORIZON, WINDOW JOIN) on
@@ -142,13 +147,19 @@ public final class FuzzConfig {
         // (the others just pick one at random), so the floor costs nothing and keeps the join
         // generators in every run.
         this.numTables = 2 + rnd.nextInt(2);
-        this.rowsPerTable = minRowsPerTable + rnd.nextInt(rowsPerTableRange);
+        final int drawnRows = minRowsPerTable + rnd.nextInt(rowsPerTableRange);
+        final Integer rowsOverride = Integer.getInteger(ROWS_PROP);
+        this.rowsPerTable = rowsOverride != null && rowsOverride > 0 ? rowsOverride : drawnRows;
         // Wide enough that one table takes a real slice off the shuffled type
         // deck FuzzTableFactory deals from, so a run covers a good part of the
         // type registry even when it builds a single table.
         this.minColumnsPerTable = 5;
         this.maxColumnsPerTable = 12;
-        this.stepMicros = stepMicros;
+        // Keep large row overrides within 3-4 DAY partitions of 2024 so single-year
+        // Parquet exports and DAY partition layouts stay bounded.
+        this.stepMicros = rowsOverride != null && rowsOverride > 1_000
+                ? Math.max(1_000L, (3L * 24L * 60L * 60L * 1_000_000L) / this.rowsPerTable)
+                : stepMicros;
         this.tsStart = TS_START;
         this.numQueries = Integer.getInteger(QUERIES_PROP, defaultNumQueries);
         this.dumpPath = System.getProperty(DUMP_PROP);
@@ -164,13 +175,13 @@ public final class FuzzConfig {
         // Reruns every differential query with a map page of a few hundred bytes at most and
         // compares the results (see QueryRunner). Pass -Dquestdb.fuzz.diff.mappage=false
         // to drop the comparison.
-        this.isDiffMapPageEnabled = Boolean.parseBoolean(System.getProperty(DIFF_MAP_PAGE_PROP, "true"));
+        this.isDiffMapPageEnabled = defaultMapPage && Boolean.parseBoolean(System.getProperty(DIFF_MAP_PAGE_PROP, "true"));
         // Runs every query twice from one batch plan, the second execution beside the first and for a context of
         // another worker count, and compares the rows (see QueryRunner). Pass -Dquestdb.fuzz.diff.reuse=false to drop
         // the comparison.
         this.isDiffReuseEnabled = Boolean.parseBoolean(System.getProperty(DIFF_REUSE_PROP, "true"));
         this.isVerifyCursorEnabled = Boolean.parseBoolean(System.getProperty(VERIFY_CURSOR_PROP, "true"));
-        this.isFaultInjectionEnabled = Boolean.parseBoolean(System.getProperty(FAULTS_PROP, "true"));
+        this.isFaultInjectionEnabled = defaultFaults && Boolean.parseBoolean(System.getProperty(FAULTS_PROP, "true"));
         this.faultProbabilityPct = Integer.getInteger(FAULT_PCT_PROP, 15);
         // On by default, like fault injection: parallel fault injection runs
         // fault-injected queries with parallel SQL execution enabled so the
@@ -237,6 +248,15 @@ public final class FuzzConfig {
 
     public static FuzzConfig forConcurrency(Rnd rnd) {
         return new FuzzConfig(rnd, 600, 1_200, 3L * 60L * 1_000_000L, CONCURRENT_NUM_QUERIES);
+    }
+
+    /**
+     * Multi-morsel configuration: tables exceed two 2,048-row batches across multiple DAY partitions
+     * so window-over-filter, sort, join, and read_parquet paths exercise multi-morsel execution.
+     */
+    public static FuzzConfig forMultiMorsel(Rnd rnd) {
+        // 4_500..5_000 rows at 60s step = ~3.1..3.5 days (3-4 DAY partitions within 2024).
+        return new FuzzConfig(rnd, 4_500, 500, 60L * 1_000_000L, 60, false, false);
     }
 
     /**

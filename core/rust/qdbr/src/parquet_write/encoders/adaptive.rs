@@ -118,6 +118,7 @@ pub(crate) fn select_non_dict_encoding(
     total_rows: usize,
     compression: CompressionOptions,
     min_compression_ratio: f64,
+    allow_byte_stream_split: bool,
 ) -> Option<Encoding> {
     let delta_ok = match (pt.physical_type, column_tag) {
         (
@@ -224,6 +225,9 @@ pub(crate) fn select_non_dict_encoding(
             )
         }
         (PhysicalType::Float, ColumnTypeTag::Float) => {
+            if !allow_byte_stream_split {
+                return None;
+            }
             let probe_codec = probe_compression_codec(compression)?;
             return should_use_bss::<f32>(
                 columns,
@@ -236,6 +240,9 @@ pub(crate) fn select_non_dict_encoding(
             .then_some(Encoding::ByteStreamSplit);
         }
         (PhysicalType::Double, ColumnTypeTag::Double) => {
+            if !allow_byte_stream_split {
+                return None;
+            }
             let probe_codec = probe_compression_codec(compression)?;
             return should_use_bss::<f64>(
                 columns,
@@ -960,6 +967,7 @@ mod tests {
                 n,
                 CompressionOptions::Lz4Raw,
                 0.0,
+                true,
             ),
             Some(Encoding::DeltaBinaryPacked)
         );
@@ -979,6 +987,7 @@ mod tests {
                 n,
                 CompressionOptions::Uncompressed,
                 0.0,
+                true,
             ),
             Some(Encoding::DeltaBinaryPacked)
         );
@@ -1005,6 +1014,7 @@ mod tests {
                 n,
                 CompressionOptions::Lz4Raw,
                 0.0,
+                true,
             ),
             None
         );
@@ -1024,6 +1034,7 @@ mod tests {
                 n,
                 CompressionOptions::Lz4Raw,
                 0.0,
+                true,
             ),
             Some(Encoding::DeltaBinaryPacked)
         );
@@ -1050,6 +1061,7 @@ mod tests {
                 n,
                 CompressionOptions::Lz4Raw,
                 0.0,
+                true,
             ),
             None
         );
@@ -1067,6 +1079,7 @@ mod tests {
                 n,
                 CompressionOptions::Lz4Raw,
                 0.0,
+                true,
             ),
             None
         );
@@ -1084,6 +1097,7 @@ mod tests {
                 127,
                 CompressionOptions::Lz4Raw,
                 0.0,
+                true,
             ),
             None
         );
@@ -1117,6 +1131,7 @@ mod tests {
                 n,
                 CompressionOptions::Lz4Raw,
                 0.0,
+                false,
             ),
             Some(Encoding::DeltaBinaryPacked)
         );
@@ -1141,6 +1156,7 @@ mod tests {
                 n,
                 CompressionOptions::Lz4Raw,
                 0.0,
+                false,
             ),
             Some(Encoding::DeltaBinaryPacked)
         );
@@ -1157,6 +1173,7 @@ mod tests {
                 n,
                 CompressionOptions::Lz4Raw,
                 0.0,
+                false,
             ),
             Some(Encoding::DeltaBinaryPacked)
         );
@@ -1174,6 +1191,7 @@ mod tests {
                 n,
                 CompressionOptions::Lz4Raw,
                 0.0,
+                false,
             ),
             None
         );
@@ -1202,6 +1220,7 @@ mod tests {
                 n,
                 CompressionOptions::Lz4Raw,
                 0.0,
+                false,
             ),
             None
         );
@@ -1217,6 +1236,7 @@ mod tests {
                 n,
                 CompressionOptions::Lz4Raw,
                 0.0,
+                false,
             ),
             None
         );
@@ -1250,6 +1270,23 @@ mod tests {
                 n,
                 CompressionOptions::Uncompressed,
                 0.0,
+                true,
+            ),
+            None
+        );
+
+        // Disabled BSS gate MUST NOT choose BYTE_STREAM_SPLIT even on smooth compressed doubles
+        assert_eq!(
+            select_non_dict_encoding(
+                &pt_for(ColumnTypeTag::Double),
+                ColumnTypeTag::Double,
+                &[col],
+                0,
+                n,
+                n,
+                CompressionOptions::Lz4Raw,
+                0.0,
+                false,
             ),
             None
         );
@@ -1271,6 +1308,7 @@ mod tests {
                     n,
                     codec,
                     0.0,
+                    true,
                 ),
                 Some(Encoding::ByteStreamSplit),
                 "expected ByteStreamSplit for smooth f64 under {codec:?}"
@@ -1289,6 +1327,7 @@ mod tests {
                 n,
                 CompressionOptions::Lz4Raw,
                 50.0,
+                true,
             ),
             None,
             "impossibly high min_compression_ratio must reject BYTE_STREAM_SPLIT"
@@ -1303,6 +1342,7 @@ mod tests {
                 n,
                 CompressionOptions::Zstd(ZstdLevel::try_new(1).ok()),
                 50.0,
+                true,
             ),
             None,
             "impossibly high min_compression_ratio must reject BYTE_STREAM_SPLIT under ZSTD"
@@ -1317,6 +1357,7 @@ mod tests {
                 n,
                 CompressionOptions::Lz4Raw,
                 1.2,
+                true,
             ),
             Some(Encoding::ByteStreamSplit),
             "achievable min_compression_ratio must still select BYTE_STREAM_SPLIT"
@@ -1349,6 +1390,7 @@ mod tests {
                     n,
                     codec,
                     0.0,
+                    true,
                 ),
                 None,
                 "random IEEE-754 noise must stay PLAIN under {codec:?}"
@@ -1380,6 +1422,7 @@ mod tests {
                     n,
                     codec,
                     0.0,
+                    true,
                 ),
                 None,
                 "codec {codec:?} must not select BYTE_STREAM_SPLIT"
@@ -1397,6 +1440,7 @@ mod tests {
                 n,
                 CompressionOptions::Brotli(BrotliLevel::try_new(1).ok()),
                 0.0,
+                true,
             ),
             Some(Encoding::ByteStreamSplit)
         );
@@ -1414,6 +1458,7 @@ mod tests {
                 small_f32.len(),
                 CompressionOptions::Lz4Raw,
                 0.0,
+                true,
             ),
             None
         );
@@ -1439,11 +1484,12 @@ mod tests {
                 sparse_f32.len(),
                 CompressionOptions::Lz4Raw,
                 0.0,
+                true,
             ),
             None
         );
 
-        // f32: >= 256 rows smooth telemetry -> ByteStreamSplit
+        // f32: >= 256 rows smooth telemetry -> ByteStreamSplit when allowed, None when disabled
         let smooth_f32: Vec<f32> = (0..512).map(|i| 10.0 + i as f32 * 0.001).collect();
         let col_smooth = make_column_with_top("f", ColumnTypeTag::Float, &smooth_f32, 0, 0);
         assert_eq!(
@@ -1456,6 +1502,21 @@ mod tests {
                 smooth_f32.len(),
                 CompressionOptions::Lz4Raw,
                 0.0,
+                false,
+            ),
+            None
+        );
+        assert_eq!(
+            select_non_dict_encoding(
+                &pt_for(ColumnTypeTag::Float),
+                ColumnTypeTag::Float,
+                &[col_smooth],
+                0,
+                smooth_f32.len(),
+                smooth_f32.len(),
+                CompressionOptions::Lz4Raw,
+                0.0,
+                true,
             ),
             Some(Encoding::ByteStreamSplit)
         );
@@ -1648,6 +1709,7 @@ mod tests {
                 n,
                 CompressionOptions::Lz4Raw,
                 1.2,
+                false,
             ),
             Some(Encoding::DeltaBinaryPacked)
         );
@@ -1713,6 +1775,7 @@ mod tests {
                 n,
                 CompressionOptions::Lz4Raw,
                 1.2,
+                false,
             ),
             Some(Encoding::DeltaBinaryPacked)
         );
@@ -1726,6 +1789,7 @@ mod tests {
                 n,
                 CompressionOptions::Lz4Raw,
                 1.2,
+                false,
             ),
             None
         );

@@ -87,6 +87,7 @@ public class ParquetAdaptiveWriterAndCountTest extends AbstractBatchEngineTest {
                     setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 2_000);
                     setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_DATA_PAGE_SIZE, 4_096);
                     setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_COMPRESSION_CODEC, "lz4_raw");
+                    setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_BYTE_STREAM_SPLIT_ENABLED, "true");
 
                     final String tbl = "adapt_dbss_v" + pqVersion + "_" + readMode;
                     engine.execute("CREATE TABLE " + tbl + " ("
@@ -791,6 +792,7 @@ public class ParquetAdaptiveWriterAndCountTest extends AbstractBatchEngineTest {
                 setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_DATA_PAGE_SIZE, 0);
                 setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_MIN_COMPRESSION_RATIO, "1.2");
                 setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_COMPRESSION_CODEC, "auto");
+                setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_BYTE_STREAM_SPLIT_ENABLED, "true");
 
                 final String autoTbl = "auto_comp_v" + pqVersion;
                 final String lz4Tbl = "lz4_comp_v" + pqVersion;
@@ -893,6 +895,121 @@ public class ParquetAdaptiveWriterAndCountTest extends AbstractBatchEngineTest {
                 );
             });
         }
+    }
+
+    @Test
+    public void testByteStreamSplitDisabledByDefaultAcrossConvertAndUpdate() throws Exception {
+        final String ddlTemplate = """
+                CREATE TABLE %s (
+                    ts TIMESTAMP,
+                    smooth_dbl DOUBLE,
+                    smooth_flt FLOAT,
+                    explicit_bss_dbl DOUBLE PARQUET(BYTE_STREAM_SPLIT),
+                    explicit_bss_flt FLOAT PARQUET(BYTE_STREAM_SPLIT)
+                ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL""";
+
+        final String insertBaseTemplate = """
+                INSERT INTO %s
+                SELECT
+                    ('2024-07-01'::TIMESTAMP + (x - 1) * 1_000_000L)::TIMESTAMP,
+                    1000.0 + x * 0.0025,
+                    (50.0 + x * 0.01)::FLOAT,
+                    rnd_double(0) * 1e6,
+                    (rnd_float(0) * 1e4)::FLOAT
+                FROM long_sequence(2_000)""";
+
+        // 1. Default config (false): adaptive BSS is skipped on FLOAT/DOUBLE across CONVERT and
+        //    O3 PartitionUpdater, while explicit PARQUET(BYTE_STREAM_SPLIT) still works.
+        runParallel(2, (engine, compiler, context) -> {
+            Assert.assertFalse(
+                    "BYTE_STREAM_SPLIT must default to disabled for rollback compatibility",
+                    engine.getConfiguration().isPartitionEncoderParquetByteStreamSplitEnabled()
+            );
+            setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_COMPRESSION_CODEC, "lz4_raw");
+
+            // a) CONVERT PARTITION TO PARQUET (PartitionEncoder)
+            engine.execute(String.format(ddlTemplate, "bss_def_conv"), context);
+            engine.execute(String.format(insertBaseTemplate, "bss_def_conv"), context);
+            engine.execute("INSERT INTO bss_def_conv VALUES ('2024-07-02T00:00:00.000000Z', 1.0, 1.0, 1.0, 1.0)", context);
+            final String expectedBase = runBatchToString(
+                    compiler, context,
+                    "SELECT count(), round(sum(smooth_dbl), 4), round(sum(smooth_flt::DOUBLE), 2) FROM bss_def_conv WHERE ts IN '2024-07-01'"
+            );
+            engine.execute("ALTER TABLE bss_def_conv CONVERT PARTITION TO PARQUET LIST '2024-07-01'", context);
+
+            final FilesFacade ff = engine.getConfiguration().getFilesFacade();
+            final String convPq = findParquetFile(engine, "bss_def_conv").toString();
+            ParquetTestUtils.assertColumnsUseEncoding(convPq, ff, ParquetEncoding.ENCODING_PLAIN, 1, 2);
+            ParquetTestUtils.assertColumnsUseEncoding(convPq, ff, ParquetEncoding.ENCODING_BYTE_STREAM_SPLIT, 3, 4);
+            assertBatchResultWithMetrics(
+                    compiler, context,
+                    "SELECT count(), round(sum(smooth_dbl), 4), round(sum(smooth_flt::DOUBLE), 2) FROM bss_def_conv WHERE ts IN '2024-07-01'",
+                    expectedBase
+            );
+
+            // b) O3 merge into existing Parquet partition (PartitionUpdater)
+            engine.execute("""
+                    INSERT INTO bss_def_conv
+                    SELECT
+                        ('2024-07-01T00:00:00.500000Z'::TIMESTAMP + (x - 1) * 1_000_000L)::TIMESTAMP,
+                        2000.0 + x * 0.0025,
+                        (150.0 + x * 0.01)::FLOAT,
+                        rnd_double(0) * 1e6,
+                        (rnd_float(0) * 1e4)::FLOAT
+                    FROM long_sequence(500)""", context);
+            final String updPq = findParquetFile(engine, "bss_def_conv").toString();
+            ParquetTestUtils.assertColumnsUseEncoding(updPq, ff, ParquetEncoding.ENCODING_PLAIN, 1, 2);
+            ParquetTestUtils.assertColumnsUseEncoding(updPq, ff, ParquetEncoding.ENCODING_BYTE_STREAM_SPLIT, 3, 4);
+            assertBatchResultWithMetrics(
+                    compiler, context,
+                    "SELECT count() FROM bss_def_conv WHERE ts IN '2024-07-01'",
+                    "count\n2500\n"
+            );
+        });
+
+        // 2. Explicitly enabled (true): adaptive BSS activates on smooth FLOAT/DOUBLE across both paths.
+        runParallel(2, (engine, compiler, context) -> {
+            setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_COMPRESSION_CODEC, "lz4_raw");
+            setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_BYTE_STREAM_SPLIT_ENABLED, "true");
+            Assert.assertTrue(engine.getConfiguration().isPartitionEncoderParquetByteStreamSplitEnabled());
+
+            // a) CONVERT PARTITION TO PARQUET
+            engine.execute(String.format(ddlTemplate, "bss_en_conv"), context);
+            engine.execute(String.format(insertBaseTemplate, "bss_en_conv"), context);
+            engine.execute("INSERT INTO bss_en_conv VALUES ('2024-07-02T00:00:00.000000Z', 1.0, 1.0, 1.0, 1.0)", context);
+            final String expectedEnBase = runBatchToString(
+                    compiler, context,
+                    "SELECT count(), round(sum(smooth_dbl), 4), round(sum(smooth_flt::DOUBLE), 2) FROM bss_en_conv WHERE ts IN '2024-07-01'"
+            );
+            engine.execute("ALTER TABLE bss_en_conv CONVERT PARTITION TO PARQUET LIST '2024-07-01'", context);
+
+            final FilesFacade ff = engine.getConfiguration().getFilesFacade();
+            final String convPq = findParquetFile(engine, "bss_en_conv").toString();
+            ParquetTestUtils.assertColumnsUseEncoding(convPq, ff, ParquetEncoding.ENCODING_BYTE_STREAM_SPLIT, 1, 2, 3, 4);
+            assertBatchResultWithMetrics(
+                    compiler, context,
+                    "SELECT count(), round(sum(smooth_dbl), 4), round(sum(smooth_flt::DOUBLE), 2) FROM bss_en_conv WHERE ts IN '2024-07-01'",
+                    expectedEnBase
+            );
+
+            // b) O3 merge into existing Parquet partition
+            engine.execute("""
+                    INSERT INTO bss_en_conv
+                    SELECT
+                        ('2024-07-01T00:00:00.500000Z'::TIMESTAMP + (x - 1) * 1_000_000L)::TIMESTAMP,
+                        2000.0 + x * 0.0025,
+                        (150.0 + x * 0.01)::FLOAT,
+                        rnd_double(0) * 1e6,
+                        (rnd_float(0) * 1e4)::FLOAT
+                    FROM long_sequence(500)""", context);
+            final String updPq = findParquetFile(engine, "bss_en_conv").toString();
+            ParquetTestUtils.assertColumnsUseEncoding(updPq, ff, ParquetEncoding.ENCODING_BYTE_STREAM_SPLIT, 1, 2, 3, 4);
+            assertBatchResultWithMetrics(
+                    compiler, context,
+                    "SELECT count(), round(sum(smooth_dbl), 4), round(sum(smooth_flt::DOUBLE), 2) FROM bss_en_conv WHERE ts IN '2024-07-01'",
+                    "count\tround\tround1\n2500\t3005315.625\t196262.5\n"
+            );
+        });
     }
 
     private static PlanAnalysis assertBatchResultWithMetrics(

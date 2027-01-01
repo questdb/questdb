@@ -884,6 +884,7 @@ public final class CopySimdCsvImporter {
                 );
                 final boolean isStatisticsEnabled = configuration.isPartitionEncoderParquetStatisticsEnabled();
                 final boolean isRawArrayEncoding = configuration.isPartitionEncoderParquetRawArrayEncoding();
+                final boolean isByteStreamSplitEnabled = configuration.isPartitionEncoderParquetByteStreamSplitEnabled();
                 final long dataPageSize = configuration.getPartitionEncoderParquetDataPageSize();
                 final int parquetVersion = configuration.getPartitionEncoderParquetVersion();
                 final double bloomFilterFpp = configuration.getPartitionEncoderParquetBloomFilterFpp();
@@ -910,6 +911,7 @@ public final class CopySimdCsvImporter {
                             compressionCodec,
                             isStatisticsEnabled,
                             isRawArrayEncoding,
+                            isByteStreamSplitEnabled,
                             rowGroupSize,
                             rowGroupMaxBytes,
                             dataPageSize,
@@ -938,6 +940,7 @@ public final class CopySimdCsvImporter {
                             compressionCodec,
                             isStatisticsEnabled,
                             isRawArrayEncoding,
+                            isByteStreamSplitEnabled,
                             rowGroupSize,
                             rowGroupMaxBytes,
                             dataPageSize,
@@ -2085,6 +2088,7 @@ public final class CopySimdCsvImporter {
             long compressionCodec,
             boolean isStatisticsEnabled,
             boolean isRawArrayEncoding,
+            boolean isByteStreamSplitEnabled,
             long rowGroupSize,
             long rowGroupMaxBytes,
             long dataPageSize,
@@ -2138,6 +2142,7 @@ public final class CopySimdCsvImporter {
                         compressionCodec,
                         isStatisticsEnabled,
                         isRawArrayEncoding,
+                        isByteStreamSplitEnabled,
                         rowGroupSize,
                         rowGroupMaxBytes,
                         dataPageSize,
@@ -2178,6 +2183,7 @@ public final class CopySimdCsvImporter {
             long compressionCodec,
             boolean isStatisticsEnabled,
             boolean isRawArrayEncoding,
+            boolean isByteStreamSplitEnabled,
             long rowGroupSize,
             long rowGroupMaxBytes,
             long dataPageSize,
@@ -2250,6 +2256,7 @@ public final class CopySimdCsvImporter {
                         compressionCodec,
                         isStatisticsEnabled,
                         isRawArrayEncoding,
+                        isByteStreamSplitEnabled,
                         rowGroupSize,
                         rowGroupMaxBytes,
                         dataPageSize,

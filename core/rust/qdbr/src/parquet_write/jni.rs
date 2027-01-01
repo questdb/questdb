@@ -278,6 +278,7 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_PartitionUpd
     append_base: jlong,
     existing_parquet_file_size: jlong,
     seq_txn: jlong,
+    byte_stream_split_enabled: jboolean,
 ) -> *mut ParquetUpdater {
     let env = &mut env;
     let create = || -> ParquetResult<ParquetUpdater> {
@@ -310,7 +311,7 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_PartitionUpd
             None
         };
 
-        ParquetUpdater::new(
+        let mut updater = ParquetUpdater::new(
             allocator,
             reader_file,
             read_file_size,
@@ -329,7 +330,9 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_PartitionUpd
             append_base as u64,
             existing_parquet_file_size,
             SeqTxn::new(seq_txn),
-        )
+        )?;
+        updater.set_byte_stream_split_enabled(byte_stream_split_enabled != 0);
+        Ok(updater)
     };
 
     match create() {
@@ -793,6 +796,7 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_PartitionEnc
     dedup_key_ids_ptr: *const jint,
     dedup_key_count: jint,
     dedup_sort_checked: jboolean,
+    byte_stream_split_enabled: jboolean,
 ) -> jlong {
     let env = &mut env;
     let encode = || -> ParquetResult<i64> {
@@ -881,7 +885,8 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_PartitionEnc
             .with_bloom_filter_fpp(bloom_filter_fpp)
             .with_min_compression_ratio(min_compression_ratio)
             .with_squash_tracker(squash_tracker)
-            .with_seq_txn(seq_txn);
+            .with_seq_txn(seq_txn)
+            .with_adaptive_byte_stream_split(byte_stream_split_enabled != 0);
 
         let (schema, additional_meta) = crate::parquet_write::schema::to_parquet_schema(
             &partition,
@@ -1435,7 +1440,8 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_PartitionEnc
             .with_sorting_columns(sorting_columns.clone())
             .with_bloom_filter_columns(bloom_filter_cols)
             .with_bloom_filter_fpp(bloom_fpp)
-            .with_min_compression_ratio(min_compression_ratio);
+            .with_min_compression_ratio(min_compression_ratio)
+            .with_adaptive_byte_stream_split(false);
         let chunked_writer = parquet_writer.chunked_with_compressions(
             parquet_schema,
             encodings,
@@ -1645,6 +1651,7 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_PartitionFra
     dedup_key_ids_ptr: *const jint,
     dedup_key_count: jint,
     dedup_sort_checked: jboolean,
+    byte_stream_split_enabled: jboolean,
 ) -> *mut PartitionFrameWriter {
     let env = &mut env;
     let create = || -> ParquetResult<PartitionFrameWriter> {
@@ -1733,6 +1740,7 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_PartitionFra
             .with_min_compression_ratio(min_compression_ratio)
             .with_squash_tracker(squash_tracker)
             .with_seq_txn(seq_txn)
+            .with_adaptive_byte_stream_split(byte_stream_split_enabled != 0)
             .chunked_with_compressions(schema, encodings, compressions)?;
 
         let mut writer = PartitionFrameWriter::new(

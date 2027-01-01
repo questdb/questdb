@@ -74,15 +74,27 @@ final class PlanOrder {
     final LogicalPlan boundary;
     final LimitPlan limit;
     final Mode mode;
+    private final boolean[] isFpColumn;
     private final int[] keys;
     private final double[] tolerance;
 
-    private PlanOrder(Mode mode, int[] keys, double[] tolerance, LimitPlan limit, LogicalPlan boundary) {
+    private PlanOrder(Mode mode, int[] keys, double[] tolerance, boolean[] isFpColumn, LimitPlan limit, LogicalPlan boundary) {
         this.mode = mode;
         this.keys = keys;
         this.tolerance = tolerance;
+        this.isFpColumn = isFpColumn;
         this.limit = limit;
         this.boundary = boundary;
+    }
+
+    private static boolean[] fpColumnFlags(OutputSchema output) {
+        final int n = output.getColumnCount();
+        final boolean[] flags = new boolean[n];
+        for (int i = 0; i < n; i++) {
+            final int tag = ColumnType.tagOf(output.getColumnType(i));
+            flags[i] = tag == ColumnType.FLOAT || tag == ColumnType.DOUBLE;
+        }
+        return flags;
     }
 
     /**
@@ -127,16 +139,16 @@ final class PlanOrder {
     static PlanOrder ofExpected(LogicalPlan root, boolean isSorted) {
         final PlanOrder order = of(root, null, false);
         if (order.mode == Mode.CUT) {
-            return new PlanOrder(Mode.SEQUENCE, null, order.tolerance, null, null);
+            return new PlanOrder(Mode.SEQUENCE, null, order.tolerance, order.isFpColumn, null, null);
         }
         if (order.mode == Mode.UNORDERED && order.limit == null) {
             // a join that may read either side first gives up the timestamp that its output names
             final int timestampIndex = PhysicalProperties.timestampIndex(root);
             if (timestampIndex >= 0) {
-                return new PlanOrder(Mode.KEYS, new int[]{timestampIndex}, order.tolerance, null, null);
+                return new PlanOrder(Mode.KEYS, new int[]{timestampIndex}, order.tolerance, order.isFpColumn, null, null);
             }
             if (isSorted) {
-                return new PlanOrder(Mode.SEQUENCE, null, order.tolerance, null, null);
+                return new PlanOrder(Mode.SEQUENCE, null, order.tolerance, order.isFpColumn, null, null);
             }
         }
         return order;
@@ -159,7 +171,7 @@ final class PlanOrder {
             return null;
         }
         final LimitPlan limit = upper != null ? upper : order.limit;
-        return new PlanOrder(order.mode, order.keys, order.tolerance, limit, order.limit != null ? order.limit.getChild() : ranked);
+        return new PlanOrder(order.mode, order.keys, order.tolerance, order.isFpColumn, limit, order.limit != null ? order.limit.getChild() : ranked);
     }
 
     static PlanOrder of(LogicalPlan node, LimitPlan ignored) {
@@ -178,6 +190,7 @@ final class PlanOrder {
         final PlanOrder input = node.inputCount() == 0 ? null : of(node.inputAt(0), ignored, isLegacyOrder);
         final OutputSchema output = node.getOutput();
         final double[] tolerance = new double[output.getColumnCount()];
+        final boolean[] isFpColumn = fpColumnFlags(output);
         // the columns that the node passes on stay as far off, also above a cut
         for (int i = 0; input != null && !(node instanceof GroupingPlan) && i < tolerance.length; i++) {
             final int from = sourceColumn(node, i);
@@ -192,7 +205,7 @@ final class PlanOrder {
             // DISTINCT depends only on the set of input rows, never on their order: dropping hidden sort/bucket keys
             // in a projection directly beneath DISTINCT is not a real order cut (unlike an order-dependent aggregate or LIMIT).
             if (input.mode != Mode.CUT || isHiddenKeyCut) {
-                return new PlanOrder(Mode.UNORDERED, null, tolerance, null, null);
+                return new PlanOrder(Mode.UNORDERED, null, tolerance, isFpColumn, null, null);
             }
         }
         final boolean absorbsHiddenKeyCut = isHiddenKeyCut && (
@@ -200,7 +213,7 @@ final class PlanOrder {
                         || node instanceof GroupingPlan group && isOrderIndependent(group)
         );
         if (input != null && !(node instanceof ProjectPlan) && !absorbsHiddenKeyCut && (input.mode == Mode.CUT || input.limit != null)) {
-            return new PlanOrder(Mode.CUT, null, tolerance, input.limit, input.boundary != null ? input.boundary : input.limit);
+            return new PlanOrder(Mode.CUT, null, tolerance, isFpColumn, input.limit, input.boundary != null ? input.boundary : input.limit);
         }
         if (node instanceof GroupingPlan group) {
             int count = group.getGroupingExpressions().size();
@@ -217,32 +230,32 @@ final class PlanOrder {
                 );
             }
             if (hasOrderCut) {
-                return new PlanOrder(Mode.CUT, null, tolerance, null, group.getChild());
+                return new PlanOrder(Mode.CUT, null, tolerance, isFpColumn, null, group.getChild());
             }
             if (group instanceof SampleByPlan sample) {
                 if (!PlanToFactoryRules.isKeyedSampleBy(sample)) {
-                    return new PlanOrder(Mode.SEQUENCE, null, tolerance, null, null);
+                    return new PlanOrder(Mode.SEQUENCE, null, tolerance, isFpColumn, null, null);
                 }
                 final int bucketKeyIndex = sample.getBucketKeyIndex();
                 if (bucketKeyIndex >= 0) {
-                    return new PlanOrder(Mode.KEYS, new int[]{bucketKeyIndex}, tolerance, null, null);
+                    return new PlanOrder(Mode.KEYS, new int[]{bucketKeyIndex}, tolerance, isFpColumn, null, null);
                 }
-                return new PlanOrder(Mode.UNORDERED, null, tolerance, null, null);
+                return new PlanOrder(Mode.UNORDERED, null, tolerance, isFpColumn, null, null);
             }
             if (group instanceof AggregatePlan agg && agg.getAlgorithm() != null && agg.getStreamKeyIndex() >= 0) {
                 if (count == 1) {
-                    return new PlanOrder(Mode.SEQUENCE, null, tolerance, null, null);
+                    return new PlanOrder(Mode.SEQUENCE, null, tolerance, isFpColumn, null, null);
                 }
-                return new PlanOrder(Mode.KEYS, new int[]{agg.getStreamKeyIndex()}, tolerance, null, null);
+                return new PlanOrder(Mode.KEYS, new int[]{agg.getStreamKeyIndex()}, tolerance, isFpColumn, null, null);
             }
             final boolean ordered = count == 0;
-            return new PlanOrder(ordered ? Mode.SEQUENCE : Mode.UNORDERED, null, tolerance, null, null);
+            return new PlanOrder(ordered ? Mode.SEQUENCE : Mode.UNORDERED, null, tolerance, isFpColumn, null, null);
         }
         if (input == null) {
             // a read of several index keys for an aggregate without keys delivers them key by key within each page frame
             final boolean isKeyPerFrame = node instanceof ScanPlan scan
                     && scan.getAccessPath() != null && scan.getIndexOrder() == IndexOrder.KEY_PER_FRAME;
-            return new PlanOrder(isKeyPerFrame ? Mode.UNORDERED : Mode.SEQUENCE, null, tolerance, null, null);
+            return new PlanOrder(isKeyPerFrame ? Mode.UNORDERED : Mode.SEQUENCE, null, tolerance, isFpColumn, null, null);
         }
         Mode mode = absorbsHiddenKeyCut ? Mode.UNORDERED : input.mode;
         LogicalPlan boundary = absorbsHiddenKeyCut ? null : input.boundary;
@@ -250,7 +263,7 @@ final class PlanOrder {
         int[] keys = absorbsHiddenKeyCut ? null : input.keys;
         if (node instanceof LatestByPlan latest) {
             if (mode != Mode.SEQUENCE) {
-                return new PlanOrder(Mode.CUT, null, tolerance, null, node.inputAt(0));
+                return new PlanOrder(Mode.CUT, null, tolerance, isFpColumn, null, node.inputAt(0));
             }
             if (latest.getAlgorithm() == LatestByPlan.Algorithm.LIGHT) {
                 mode = Mode.UNORDERED;
@@ -280,7 +293,7 @@ final class PlanOrder {
                 // a row of the master of an ASOF or a LT JOIN finds its match by its own time, whichever row of that time comes first
                 final boolean isMatchedByRow = !isLegacyOrder && (step.getJoinType() == JoinKind.ASOF || step.getJoinType() == JoinKind.LT);
                 if (step.getJoinType().isTemporal() && (rightUnordered || mode != Mode.SEQUENCE && !isMatchedByRow)) {
-                    return new PlanOrder(Mode.CUT, null, tolerance, null, rightUnordered ? right : join.inputAt(0));
+                    return new PlanOrder(Mode.CUT, null, tolerance, isFpColumn, null, rightUnordered ? right : join.inputAt(0));
                 }
                 if (!step.getJoinType().isTemporal() || step.isKeyed() && step.getJoinType().isMasterNulling() || rightUnordered || mode != Mode.SEQUENCE) {
                     mode = Mode.UNORDERED;
@@ -354,7 +367,7 @@ final class PlanOrder {
                 identical = sourceColumn(node, i) == i;
             }
             if (!identical) {
-                return new PlanOrder(Mode.CUT, null, tolerance, input.limit, input.limit);
+                return new PlanOrder(Mode.CUT, null, tolerance, isFpColumn, input.limit, input.limit);
             }
         }
         if (keys != null && node instanceof ProjectPlan && mode != Mode.CUT) {
@@ -369,11 +382,11 @@ final class PlanOrder {
                 }
             }
             if (Arrays.stream(mapped).anyMatch(i -> i < 0)) {
-                return new PlanOrder(Mode.CUT, null, tolerance, input.limit, node.inputAt(0));
+                return new PlanOrder(Mode.CUT, null, tolerance, isFpColumn, input.limit, node.inputAt(0));
             }
             keys = mapped;
         }
-        return new PlanOrder(mode, keys, tolerance, limit, boundary);
+        return new PlanOrder(mode, keys, tolerance, isFpColumn, limit, boundary);
     }
 
     private static double accumulationTolerance(FunctionExpression call) {
@@ -696,12 +709,13 @@ final class PlanOrder {
         if (Arrays.stream(tolerance).allMatch(value -> value == 0)) {
             final var counts = new HashMap<List<String>, Integer>();
             for (var row : reference) {
-                counts.merge(row, 1, Integer::sum);
+                counts.merge(normalizeSignedZeros(row), 1, Integer::sum);
             }
             for (var row : result) {
-                int count = counts.getOrDefault(row, 0);
+                final List<String> normalized = normalizeSignedZeros(row);
+                int count = counts.getOrDefault(normalized, 0);
                 Assert.assertTrue("unexpected row or multiplicity " + row, count > 0);
-                counts.put(row, count - 1);
+                counts.put(normalized, count - 1);
             }
             return;
         }
@@ -724,27 +738,55 @@ final class PlanOrder {
     }
 
     /**
-     * The values of {@code row} in its columns without a tolerance, which {@link #sameRow} compares by equality.
+     * The values of {@code row} in its columns without a tolerance, which {@link #sameRow} compares by equality,
+     * normalizing signed zero ({@code -0.0} -> {@code 0.0}) on FLOAT/DOUBLE columns where SQL treats them as tied.
      */
     private List<String> exactColumns(List<String> row) {
         final List<String> values = new ArrayList<>();
         for (int i = 0, n = row.size(); i < n; i++) {
             if (i >= tolerance.length || tolerance[i] == 0) {
-                values.add(row.get(i));
+                values.add(normalizeCell(row.get(i), isFp(i)));
             }
         }
         return values;
     }
 
+    private boolean isFp(int col) {
+        return col >= 0 && col < isFpColumn.length && isFpColumn[col];
+    }
+
+    private List<String> normalizeSignedZeros(List<String> row) {
+        boolean hasNegZero = false;
+        for (int i = 0, n = row.size(); i < n; i++) {
+            if (isFp(i) && "-0.0".equals(row.get(i))) {
+                hasNegZero = true;
+                break;
+            }
+        }
+        if (!hasNegZero) {
+            return row;
+        }
+        final List<String> normalized = new ArrayList<>(row.size());
+        for (int i = 0, n = row.size(); i < n; i++) {
+            normalized.add(normalizeCell(row.get(i), isFp(i)));
+        }
+        return normalized;
+    }
+
+    private static String normalizeCell(String value, boolean isFp) {
+        return isFp && "-0.0".equals(value) ? "0.0" : value;
+    }
+
     /**
      * Whether the rows tie on the sort keys. A key an aggregate accumulates ties within its tolerance, and the keys
      * after it do not order rows that tie on it: each engine sorts by its own rounding of the key, so rows that tie
-     * within the tolerance may come in either order.
+     * within the tolerance may come in either order. On FLOAT/DOUBLE sort keys, {@code -0.0} and {@code 0.0} compare
+     * equal in SQL and therefore tie.
      */
     boolean sameKeys(List<String> a, List<String> b) {
         for (int col : keys) {
             Assert.assertTrue("sort key must be observed below a projection that hides it", col >= 0);
-            if (!sameValue(a.get(col), b.get(col), tolerance[col])) {
+            if (!sameValue(a.get(col), b.get(col), tolerance[col], isFp(col))) {
                 return false;
             }
             if (tolerance[col] != 0) {
@@ -759,15 +801,18 @@ final class PlanOrder {
             return false;
         }
         for (int i = 0; i < a.size(); i++) {
-            if (!sameValue(a.get(i), b.get(i), tolerance[i])) {
+            if (!sameValue(a.get(i), b.get(i), tolerance[i], isFp(i))) {
                 return false;
             }
         }
         return true;
     }
 
-    private static boolean sameValue(String a, String b, double tolerance) {
+    private static boolean sameValue(String a, String b, double tolerance, boolean isFp) {
         if (Objects.equals(a, b)) {
+            return true;
+        }
+        if (isFp && (("0.0".equals(a) && "-0.0".equals(b)) || ("-0.0".equals(a) && "0.0".equals(b)))) {
             return true;
         }
         if (tolerance == 0 || a == null || b == null || a.isEmpty() || b.isEmpty() || a.equals("null") || b.equals("null")) {

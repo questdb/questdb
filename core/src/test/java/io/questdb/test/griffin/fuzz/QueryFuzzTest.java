@@ -35,6 +35,7 @@ import io.questdb.cairo.read.ScanReadMode;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
+import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlException;
@@ -84,8 +85,10 @@ import org.junit.Test;
 import java.io.BufferedWriter;
 import java.io.FileWriter;
 import java.io.IOException;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.nio.file.StandardCopyOption;
 import java.util.Arrays;
 import java.util.Locale;
 import java.util.concurrent.CountDownLatch;
@@ -2528,56 +2531,69 @@ public class QueryFuzzTest extends AbstractCairoTest {
 
     @Test
     public void testBatchQueryFuzz() throws Exception {
-        runQueryFuzz(QueryEngine.BATCH);
+        runQueryFuzz(QueryEngine.BATCH, false);
+    }
+
+    @Test
+    public void testBatchQueryFuzzMultiMorsel() throws Exception {
+        runQueryFuzz(QueryEngine.BATCH, true);
     }
 
     @Test
     public void testQueryFuzz() throws Exception {
-        runQueryFuzz(QueryEngine.LEGACY);
+        runQueryFuzz(QueryEngine.LEGACY, false);
     }
 
-    private void runQueryFuzz(QueryEngine queryEngine) throws Exception {
+    private void runQueryFuzz(QueryEngine queryEngine, boolean isMultiMorsel) throws Exception {
         // Enable dev mode so the test_fault() function the FUNCTION fault relies on
         // is active; it folds to the constant true otherwise.
         setProperty(PropertyKey.DEV_MODE_ENABLED, "true");
+        setProperty(PropertyKey.CAIRO_SQL_COPY_ROOT, root);
         // Install a FailureFileFacade as the engine's files facade so the runner can
         // arm file-I/O faults; it is a transparent passthrough until armed.
         final FailureFileFacade faultFf = new FailureFileFacade(engine.getConfiguration().getFilesFacade());
         engine.clear();
-        assertMemoryLeak(faultFf, () -> {
-            // Query (SQL) jobs and writer (O3 / purge / index) jobs run on two
-            // separate pools so runFuzz can halt the writer pool once the tables are
-            // built, leaving the query loop with no background file ops or native
-            // allocations on the shared workers. That quiesced query phase lets FILE
-            // and MALLOC faults run under parallel SQL execution. The fresh
-            // SqlExecutionContext advertises the real pool width to the planner (the
-            // default test context reports getSharedQueryWorkerCount()=1).
-            final int workerCount = Integer.getInteger("questdb.fuzz.workers", 4);
-            final Rnd rnd = newFuzzRandom();
-            applyReadSettings(rnd);
-            final WorkerPool queryPool = newFuzzPool(rnd, QUERY_POOL_NAME, workerCount);
-            WorkerPoolUtils.setupQueryJobs(queryPool, engine, true);
-            final WorkerPool writerPool = newFuzzPool(rnd, WRITER_POOL_NAME, workerCount);
-            WorkerPoolUtils.setupWriterJobs(writerPool, engine);
-            queryPool.start(LOG);
-            writerPool.start(LOG);
-            try (
-                    SqlExecutionContext parallelCtx = new SqlExecutionContextImpl(engine, workerCount)
-                            .with(securityContext, bindVariableService, null, -1, circuitBreaker);
-                    SqlExecutionContextImpl reuseCtx = newReuseContext(parallelCtx)
-            ) {
-                parallelCtx.setQueryEngine(queryEngine);
-                parallelCtx.initNow();
-                runFuzz(rnd, parallelCtx, reuseCtx, writerPool, QUERY_POOL_NAME + '_');
-            } finally {
-                // Suppress halt-time failures so they don't mask the original
-                // assertion or test exception that's already on its way out. halt()
-                // is idempotent, so halting the writer pool here is a no-op once
-                // runFuzz has already halted it after the build phase.
-                haltQuietly(writerPool);
-                haltQuietly(queryPool);
-            }
-        });
+        try {
+            assertMemoryLeak(faultFf, () -> {
+                // Query (SQL) jobs and writer (O3 / purge / index) jobs run on two
+                // separate pools so runFuzz can halt the writer pool once the tables are
+                // built, leaving the query loop with no background file ops or native
+                // allocations on the shared workers. That quiesced query phase lets FILE
+                // and MALLOC faults run under parallel SQL execution. The fresh
+                // SqlExecutionContext advertises the real pool width to the planner (the
+                // default test context reports getSharedQueryWorkerCount()=1).
+                final int workerCount = Integer.getInteger("questdb.fuzz.workers", 4);
+                final Rnd rnd = newFuzzRandom();
+                final long seed0 = rnd.getSeed0();
+                final long seed1 = rnd.getSeed1();
+                applyReadSettings(rnd);
+                final WorkerPool queryPool = newFuzzPool(rnd, QUERY_POOL_NAME, workerCount);
+                WorkerPoolUtils.setupQueryJobs(queryPool, engine, true);
+                final WorkerPool writerPool = newFuzzPool(rnd, WRITER_POOL_NAME, workerCount);
+                WorkerPoolUtils.setupWriterJobs(writerPool, engine);
+                queryPool.start(LOG);
+                writerPool.start(LOG);
+                try (
+                        SqlExecutionContext parallelCtx = new SqlExecutionContextImpl(engine, workerCount)
+                                .with(securityContext, bindVariableService, null, -1, circuitBreaker);
+                        SqlExecutionContextImpl reuseCtx = newReuseContext(parallelCtx)
+                ) {
+                    parallelCtx.setQueryEngine(queryEngine);
+                    parallelCtx.initNow();
+                    final FuzzConfig config = isMultiMorsel ? FuzzConfig.forMultiMorsel(rnd) : new FuzzConfig(rnd);
+                    runFuzz(rnd, seed0, seed1, config, parallelCtx, reuseCtx, writerPool, QUERY_POOL_NAME + '_', !isMultiMorsel);
+                } finally {
+                    // Suppress halt-time failures so they don't mask the original
+                    // assertion or test exception that's already on its way out. halt()
+                    // is idempotent, so halting the writer pool here is a no-op once
+                    // runFuzz has already halted it after the build phase.
+                    haltQuietly(writerPool);
+                    haltQuietly(queryPool);
+                }
+            });
+        } finally {
+            setProperty(PropertyKey.CAIRO_SQL_COPY_ROOT, (String) null);
+        }
     }
 
     @Test
@@ -3169,7 +3185,8 @@ public class QueryFuzzTest extends AbstractCairoTest {
     }
 
     private static boolean batchPlanStopsFaultAtLimit(String sql) throws SqlException {
-        try (RecordCursorFactory factory = engine.select(sql, sqlExecutionContext)) {
+        try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine);
+             RecordCursorFactory factory = engine.select(compiler, sql, sqlExecutionContext)) {
             final RecordCursorFactory base = factory instanceof QueryProgress progress ? progress.getBaseFactory() : factory;
             Assert.assertTrue(sql, base instanceof BatchRecordCursorFactory);
             final TextPlanSink sink = new TextPlanSink();
@@ -3178,7 +3195,7 @@ public class QueryFuzzTest extends AbstractCairoTest {
                 while (cursor.hasNext()) {
                     cursor.getRecord();
                 }
-                return QueryRunner.batchPlanStopsFaultAtLimit(sink, metrics.metrics());
+                return QueryRunner.batchPlanStopsFaultAtLimit(sink, metrics.metrics(), compiler.getPlanForTesting());
             }
         }
     }
@@ -3208,8 +3225,46 @@ public class QueryFuzzTest extends AbstractCairoTest {
                     logSchema(t.getShadow());
                 }
             }
+            // Export the primary table to a standalone Parquet file under sqlCopyInputRoot
+            // so QueryGenerator can draw read_parquet('pq_fuzz_t0.parquet') sources.
+            if (tables.size() > 0 && engine.getConfiguration().getSqlCopyInputRoot() != null) {
+                exportParquetSourceFile(tables.getQuick(0), build);
+            }
         }
         return tables;
+    }
+
+    private static void exportParquetSourceFile(FuzzTable table, SqlExecutionContext buildCtx) throws SqlException {
+        final String tmpTable = "_pq_export_" + table.getName();
+        final String fileName = "pq_" + table.getName() + ".parquet";
+        engine.execute("DROP TABLE IF EXISTS " + tmpTable, buildCtx);
+        try {
+            engine.execute(
+                    "CREATE TABLE " + tmpTable + " AS (SELECT * FROM " + table.getName()
+                            + ") TIMESTAMP(" + table.getTsColumnName() + ") PARTITION BY YEAR BYPASS WAL",
+                    buildCtx
+            );
+            engine.execute("ALTER TABLE " + tmpTable + " CONVERT PARTITION TO PARQUET LIST '2024'", buildCtx);
+            final Path tableDir = Paths.get(root, engine.verifyTableName(tmpTable).getDirName());
+            Path found = null;
+            try (var stream = Files.walk(tableDir)) {
+                for (Path p : (Iterable<Path>) stream::iterator) {
+                    if ("data.parquet".equals(p.getFileName().toString())) {
+                        found = p;
+                        break;
+                    }
+                }
+            }
+            if (found != null) {
+                final Path dst = Paths.get(engine.getConfiguration().getSqlCopyInputRoot().toString(), fileName);
+                Files.copy(found, dst, StandardCopyOption.REPLACE_EXISTING);
+                table.setParquetFilePath(fileName);
+            }
+        } catch (IOException e) {
+            throw new AssertionError("failed to export read_parquet fuzz source file " + fileName, e);
+        } finally {
+            engine.execute("DROP TABLE IF EXISTS " + tmpTable, buildCtx);
+        }
     }
 
     private static void assertBinomialLowerTail(double expected, int k, int n) {
@@ -3654,9 +3709,8 @@ public class QueryFuzzTest extends AbstractCairoTest {
      * {@code reuseContext}: the context of another worker count for the reuse axis, which the run uses unless
      * {@link FuzzConfig#isDiffReuseEnabled()} says otherwise.
      */
-    private static void runFuzz(Rnd rnd, SqlExecutionContext sqlExecutionContext, SqlExecutionContext reuseContext, WorkerPool writerPool,
-                                String queryWorkerNamePrefix) throws Exception {
-        final FuzzConfig config = new FuzzConfig(rnd);
+    private static void runFuzz(Rnd rnd, long seed0, long seed1, FuzzConfig config, SqlExecutionContext sqlExecutionContext, SqlExecutionContext reuseContext, WorkerPool writerPool,
+                                String queryWorkerNamePrefix, boolean runFaults) throws Exception {
         final ObjList<FuzzTable> tables = setUpRun(rnd, config);
 
         // Writes are done: close the build-phase writers and halt the writer pool
@@ -3850,7 +3904,16 @@ public class QueryFuzzTest extends AbstractCairoTest {
                 .$();
 
         if (failures.size() > 0) {
-            throw QueryFuzzDriver.buildFailure(failures);
+            throw QueryFuzzDriver.buildFailure(failures, seed0, seed1);
+        }
+
+        // Verify kept BatchRecordCursorFactory plans across INSERT and TRUNCATE + re-INSERT mutations.
+        if (config.isDiffReuseEnabled() && tables.size() > 0) {
+            runKeptPlanMutationPass(rnd, sqlExecutionContext, tables, config, seed0, seed1);
+        }
+
+        if (!runFaults) {
+            return;
         }
         // Guard each generator against emitting SQL the engine cannot compile, and against emitting
         // nothing at all. A shape whose generator drifts out of step with the engine's rules still
@@ -4011,6 +4074,174 @@ public class QueryFuzzTest extends AbstractCairoTest {
                         "fault type " + type.name() + " armed on " + armed
                                 + " queries but never fired; that injector looks disarmed",
                         runner.getFaultsFired(type) > 0
+                );
+            }
+        }
+    }
+
+    private static void runKeptPlanMutationPass(
+            Rnd rnd,
+            SqlExecutionContext ctx,
+            ObjList<FuzzTable> tables,
+            FuzzConfig config,
+            long seed0,
+            long seed1
+    ) throws Exception {
+        final int keptCount = 12;
+        final ObjList<String> sqls = new ObjList<>(keptCount);
+        final ObjList<RecordCursorFactory> factories = new ObjList<>(keptCount);
+        final QueryEngine savedEngine = ctx.getQueryEngine();
+        final StringSink batchRows = new StringSink();
+        final StringSink legacyRows = new StringSink();
+        try {
+            // Compile and hold a small batch of diverse queries over the live fuzz tables.
+            ctx.setQueryEngine(QueryEngine.BATCH);
+            int attempts = 0;
+            while (sqls.size() < keptCount && attempts < keptCount * 4) {
+                attempts++;
+                final GeneratedQuery q = QueryGenerator.generate(
+                        rnd, tables, null, false,
+                        config.isWindowEnabled(), config.isLatestOnEnabled(),
+                        config.isHorizonJoinEnabled(), config.isWindowJoinEnabled(),
+                        config.isHashJoinEnabled(), config.isSetOperationEnabled(),
+                        config.isGroupingSetsEnabled(), config
+                );
+                if (!q.deterministic() || q.hasBind()) {
+                    continue;
+                }
+                RecordCursorFactory f = null;
+                try {
+                    f = engine.select(q.sql(), ctx);
+                    // Smoke-run once before mutation; skip queries that legitimately throw at runtime.
+                    batchRows.clear();
+                    try (RecordCursor c = f.getCursor(ctx)) {
+                        FuzzQueryProbe.materialize(c, f.getMetadata(), f.getMetadata().getColumnCount(), batchRows);
+                    }
+                    sqls.add(q.sql());
+                    factories.add(f);
+                    f = null;
+                } catch (SqlException | ImplicitCastException ignored) {
+                    Misc.free(f);
+                } catch (Exception e) {
+                    Misc.free(f);
+                    if (!FuzzQueryProbe.isDecimalAggregationOverflow(e)) {
+                        throw new AssertionError(
+                                "kept-plan initial execution failed [repro: -Dquestdb.fuzz.s0=" + seed0
+                                        + " -Dquestdb.fuzz.s1=" + seed1 + "] sql: " + q.sql(),
+                                e
+                        );
+                    }
+                }
+            }
+            if (sqls.size() == 0) {
+                return;
+            }
+
+            final FuzzTable target = tables.getQuick(0);
+            final String targetName = target.getName();
+            final String shadowName = target.getShadow() != null ? target.getShadow().getName() : null;
+            if (shadowName == null) {
+                return;
+            }
+
+            // Phase 1: INSERT new rows into target (appending a copy of shadow rows) and re-execute kept plans.
+            ctx.setQueryEngine(QueryEngine.LEGACY);
+            engine.execute("INSERT INTO " + targetName + " SELECT * FROM " + shadowName + " LIMIT 10", ctx);
+            drainWalQueue();
+            verifyKeptFactoriesAgainstLegacy(sqls, factories, ctx, batchRows, legacyRows, "after INSERT", seed0, seed1);
+
+            // Phase 2: TRUNCATE target, re-INSERT rows, and re-execute the same kept plans.
+            ctx.setQueryEngine(QueryEngine.LEGACY);
+            engine.execute("TRUNCATE TABLE " + targetName, ctx);
+            drainWalQueue();
+            engine.execute("INSERT INTO " + targetName + " SELECT * FROM " + shadowName, ctx);
+            drainWalQueue();
+            verifyKeptFactoriesAgainstLegacy(sqls, factories, ctx, batchRows, legacyRows, "after TRUNCATE+INSERT", seed0, seed1);
+        } finally {
+            Misc.freeObjList(factories);
+            ctx.setQueryEngine(savedEngine);
+        }
+    }
+
+    private static void verifyKeptFactoriesAgainstLegacy(
+            ObjList<String> sqls,
+            ObjList<RecordCursorFactory> factories,
+            SqlExecutionContext ctx,
+            StringSink batchRows,
+            StringSink legacyRows,
+            String phase,
+            long seed0,
+            long seed1
+    ) throws Exception {
+        final PlanOrderOracle oracle = new PlanOrderOracle(engine, ctx);
+        for (int i = 0, n = sqls.size(); i < n; i++) {
+            final String sql = sqls.getQuick(i);
+            RecordCursorFactory factory = factories.getQuick(i);
+            ctx.setQueryEngine(QueryEngine.BATCH);
+            batchRows.clear();
+            try {
+                try (RecordCursor cursor = factory.getCursor(ctx)) {
+                    FuzzQueryProbe.materialize(cursor, factory.getMetadata(), factory.getMetadata().getColumnCount(), batchRows);
+                } catch (TableReferenceOutOfDateException stale) {
+                    factories.setQuick(i, null);
+                    Misc.free(factory);
+                    factory = engine.select(sql, ctx);
+                    factories.setQuick(i, factory);
+                    batchRows.clear();
+                    try (RecordCursor cursor = factory.getCursor(ctx)) {
+                        FuzzQueryProbe.materialize(cursor, factory.getMetadata(), factory.getMetadata().getColumnCount(), batchRows);
+                    }
+                }
+            } catch (SqlException | ImplicitCastException ignored) {
+                continue;
+            } catch (Exception e) {
+                if (FuzzQueryProbe.isDecimalAggregationOverflow(e)) {
+                    continue;
+                }
+                throw new AssertionError(
+                        "kept-plan execution failed " + phase + " [repro: -Dquestdb.fuzz.s0=" + seed0
+                                + " -Dquestdb.fuzz.s1=" + seed1 + "] sql: " + sql,
+                        e
+                );
+            }
+
+            ctx.setQueryEngine(QueryEngine.LEGACY);
+            legacyRows.clear();
+            try (RecordCursorFactory legacyFactory = engine.select(sql, ctx);
+                 RecordCursor legacyCursor = legacyFactory.getCursor(ctx)) {
+                FuzzQueryProbe.materialize(legacyCursor, legacyFactory.getMetadata(), legacyFactory.getMetadata().getColumnCount(), legacyRows);
+            } catch (SqlException | ImplicitCastException | UnsupportedOperationException ignored) {
+                continue;
+            } catch (Exception e) {
+                if (FuzzQueryProbe.isDecimalAggregationOverflow(e)) {
+                    continue;
+                }
+                throw new AssertionError(
+                        "legacy reference failed " + phase + " [repro: -Dquestdb.fuzz.s0=" + seed0
+                                + " -Dquestdb.fuzz.s1=" + seed1 + "] sql: " + sql,
+                        e
+                );
+            }
+
+            if (Chars.equals(legacyRows, batchRows)) {
+                continue;
+            }
+            try {
+                oracle.compare(sql, legacyRows, batchRows);
+            } catch (AssertionError | Exception diff) {
+                if (diff.getMessage() != null && diff.getMessage().contains("compare each engine with legacy above its own cut")) {
+                    continue;
+                }
+                if (diff instanceof AssertionError && oracle.compareWindowMoment(sql, legacyRows, batchRows)) {
+                    continue;
+                }
+                if (Chars.containsLowerCase(sql, "mode(") && oracle.matchesModeTies(sql, legacyRows, batchRows)) {
+                    continue;
+                }
+                throw new AssertionError(
+                        "kept-plan divergence " + phase + " [repro: -Dquestdb.fuzz.s0=" + seed0
+                                + " -Dquestdb.fuzz.s1=" + seed1 + "] sql: " + sql,
+                        diff
                 );
             }
         }

@@ -168,7 +168,8 @@ final class ParquetPartitionConverter implements QuietCloseable {
                     dedupSortVersion,
                     dedupKeyIds.getAddress(),
                     (int) dedupKeyIds.size(),
-                    isDedupSortChecked
+                    isDedupSortChecked,
+                    configuration.isPartitionEncoderParquetByteStreamSplitEnabled()
             );
 
             rowCount = 0;

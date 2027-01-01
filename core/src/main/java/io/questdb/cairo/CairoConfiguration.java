@@ -1865,6 +1865,10 @@ public interface CairoConfiguration {
 
     boolean isParquetExportStatisticsEnabled();
 
+    default boolean isPartitionEncoderParquetByteStreamSplitEnabled() {
+        return false;
+    }
+
     boolean isPartitionEncoderParquetRawArrayEncoding();
 
     boolean isPartitionEncoderParquetStatisticsEnabled();

@@ -435,6 +435,9 @@ pub struct ParquetWriter<W: Write> {
     /// Enable whole-row-group adaptive encoding selection (RLE_DICTIONARY / DELTA_BINARY_PACKED /
     /// BYTE_STREAM_SPLIT) for DEFAULT-encoded columns. Enabled by default.
     adaptive_encoding: bool,
+    /// Allow adaptive encoding selection to emit `BYTE_STREAM_SPLIT` on FLOAT/DOUBLE columns.
+    /// Explicit per-column `PARQUET(BYTE_STREAM_SPLIT)` overrides are unaffected by this gate.
+    adaptive_byte_stream_split: bool,
 }
 
 impl<W: Write> ParquetWriter<W> {
@@ -460,6 +463,7 @@ impl<W: Write> ParquetWriter<W> {
             squash_tracker: -1,
             seq_txn: SeqTxn::UNSET,
             adaptive_encoding: true,
+            adaptive_byte_stream_split: true,
         }
     }
 
@@ -557,6 +561,13 @@ impl<W: Write> ParquetWriter<W> {
         self
     }
 
+    /// Enable or disable adaptive `BYTE_STREAM_SPLIT` selection for DEFAULT-encoded FLOAT/DOUBLE
+    /// columns. Explicit per-column `PARQUET(BYTE_STREAM_SPLIT)` overrides still apply.
+    pub fn with_adaptive_byte_stream_split(mut self, adaptive_byte_stream_split: bool) -> Self {
+        self.adaptive_byte_stream_split = adaptive_byte_stream_split;
+        self
+    }
+
     fn write_options(&self) -> WriteOptions {
         WriteOptions {
             write_statistics: self.statistics,
@@ -613,6 +624,7 @@ impl<W: Write> ParquetWriter<W> {
             bloom_filter_columns: self.bloom_filter_columns,
             parallel,
             adaptive_encoding: self.adaptive_encoding,
+            adaptive_byte_stream_split: self.adaptive_byte_stream_split,
             chunk_ascii: None,
         })
     }
@@ -644,6 +656,7 @@ pub struct ChunkedWriter<W: Write> {
     bloom_filter_columns: HashSet<usize>,
     parallel: bool,
     adaptive_encoding: bool,
+    adaptive_byte_stream_split: bool,
     // By row group written, then by column: whether every value of the column chunk is ASCII.
     // None unless track_chunk_ascii() asked for it.
     chunk_ascii: Option<Vec<Vec<bool>>>,
@@ -709,6 +722,7 @@ impl<W: Write> ChunkedWriter<W> {
                     self.parallel,
                     self.chunk_ascii.is_some(),
                     self.adaptive_encoding,
+                    self.adaptive_byte_stream_split,
                 )?;
             self.writer.write(row_group, &bloom_hashes)?;
             if let Some(chunk_ascii) = self.chunk_ascii.as_mut() {
@@ -740,6 +754,7 @@ impl<W: Write> ChunkedWriter<W> {
                 self.parallel,
                 self.chunk_ascii.is_some(),
                 self.adaptive_encoding,
+                self.adaptive_byte_stream_split,
             )?;
         self.writer.write(row_group, &bloom_hashes)?;
         if let Some(chunk_ascii) = self.chunk_ascii.as_mut() {
@@ -793,6 +808,7 @@ impl<W: Write> ChunkedWriter<W> {
             write_options: self.options,
             bloom_filter_columns: self.bloom_filter_columns.clone(),
             adaptive_encoding: self.adaptive_encoding,
+            adaptive_byte_stream_split: self.adaptive_byte_stream_split,
             check_ascii: self.chunk_ascii.is_some(),
         }
     }
@@ -870,6 +886,7 @@ pub struct ColumnEncodeConfig {
     pub write_options: WriteOptions,
     pub bloom_filter_columns: HashSet<usize>,
     pub adaptive_encoding: bool,
+    pub adaptive_byte_stream_split: bool,
     pub check_ascii: bool,
 }
 
@@ -989,6 +1006,7 @@ pub fn encode_single_column_chunk(
         bloom_arc.clone(),
         cfg.check_ascii,
         is_adaptive,
+        cfg.adaptive_byte_stream_split,
     )?;
 
     let col_compression = resolve_column_chunk_compression(
@@ -1076,6 +1094,7 @@ pub fn create_row_group(
         bloom_filter_columns,
         parallel,
         check_ascii,
+        true,
     )
 }
 
@@ -1092,6 +1111,7 @@ pub(crate) fn create_row_group_with_compression(
     bloom_filter_columns: &HashSet<usize>,
     parallel: bool,
     check_ascii: bool,
+    adaptive_byte_stream_split: bool,
 ) -> ParquetResult<(RowGroupIter<'static, ParquetError>, BloomHashes, Vec<bool>)> {
     // A single-partition row group is a degenerate multi-partition write with
     // one partition; the bounds collapse to (offset, offset + length).
@@ -1109,6 +1129,7 @@ pub(crate) fn create_row_group_with_compression(
         parallel,
         check_ascii,
         true,
+        adaptive_byte_stream_split,
     )
 }
 
@@ -1156,6 +1177,7 @@ pub fn create_row_group_from_partitions(
         parallel,
         check_ascii,
         true,
+        true,
     )
 }
 
@@ -1173,6 +1195,7 @@ fn create_row_group_from_partitions_with_adaptive(
     parallel: bool,
     check_ascii: bool,
     adaptive_encoding: bool,
+    adaptive_byte_stream_split: bool,
 ) -> ParquetResult<(RowGroupIter<'static, ParquetError>, BloomHashes, Vec<bool>)> {
     if partitions.is_empty() {
         return Err(fmt_err!(
@@ -1266,6 +1289,7 @@ fn create_row_group_from_partitions_with_adaptive(
             bloom_set,
             check_ascii,
             is_adaptive,
+            adaptive_byte_stream_split,
         )?;
 
         let col_compression = resolve_column_chunk_compression(

@@ -830,6 +830,7 @@ public final class ParquetWindowEncodeScheduler {
             long compressionCodec,
             boolean isStatisticsEnabled,
             boolean isRawArrayEncoding,
+            boolean isByteStreamSplitEnabled,
             long rowGroupSize,
             long rowGroupMaxBytes,
             long dataPageSize,
@@ -987,7 +988,8 @@ public final class ParquetWindowEncodeScheduler {
                             bloomFilterFpp,
                             minCompressionRatio,
                             seqTxn,
-                            1
+                            1,
+                            isByteStreamSplitEnabled
                     );
                     isSessionConsumed = true;
                     runEncodeSession(
@@ -1097,7 +1099,8 @@ public final class ParquetWindowEncodeScheduler {
                         bloomFilterFpp,
                         minCompressionRatio,
                         seqTxn,
-                        reqWindowRgs
+                        reqWindowRgs,
+                        isByteStreamSplitEnabled
                 );
                 slot.rgCount = ParquetPartitionSink.nativeGetSessionRgCount(slot.encSessionPtr);
                 slot.windowRgs = Math.max(1, ParquetPartitionSink.nativeGetSessionWindowRgs(slot.encSessionPtr));
@@ -1172,6 +1175,7 @@ public final class ParquetWindowEncodeScheduler {
             long compressionCodec,
             boolean isStatisticsEnabled,
             boolean isRawArrayEncoding,
+            boolean isByteStreamSplitEnabled,
             long rowGroupSize,
             long rowGroupMaxBytes,
             long dataPageSize,
@@ -1324,7 +1328,8 @@ public final class ParquetWindowEncodeScheduler {
                         bloomFilterFpp,
                         minCompressionRatio,
                         seqTxn,
-                        cancelFlagAddr
+                        cancelFlagAddr,
+                        isByteStreamSplitEnabled
                 );
                 if (idxCount > 0) {
                     slot.partDirPath.of(partDirSinks.getQuick(partIdx));
@@ -1378,7 +1383,8 @@ public final class ParquetWindowEncodeScheduler {
                             bloomFilterFpp,
                             minCompressionRatio,
                             seqTxn,
-                            cancelFlagAddr
+                            cancelFlagAddr,
+                            isByteStreamSplitEnabled
                     );
                     isMergerConsumed = true;
                     runSpilledParquetMerger(

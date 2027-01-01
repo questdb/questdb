@@ -84,9 +84,10 @@ import io.questdb.test.griffin.fuzz.expr.BindContext;
 public final class QueryGenerator {
 
     // Out of 100.
-    private static final int VIRTUAL_BASE_PCT = 10;  // real vs long_sequence
-    private static final int WRAP_CTE_PCT = 10;      // of the remaining 100, wrap in CTE
-    private static final int WRAP_SUBQUERY_PCT = 10; // of the remaining 100, wrap in subquery
+    private static final int PARQUET_FILE_BASE_PCT = 8; // read_parquet() external file source
+    private static final int VIRTUAL_BASE_PCT = 10;     // real vs long_sequence
+    private static final int WRAP_CTE_PCT = 10;         // of the remaining 100, wrap in CTE
+    private static final int WRAP_SUBQUERY_PCT = 10;    // of the remaining 100, wrap in subquery
 
     private QueryGenerator() {
     }
@@ -227,9 +228,15 @@ public final class QueryGenerator {
     }
 
     private static FuzzSource pickSource(Rnd rnd, FuzzTable realTable) {
-        FuzzSource base = rnd.nextInt(100) < VIRTUAL_BASE_PCT
-                ? FuzzSource.longSequence(rnd)
-                : FuzzSource.direct(realTable);
+        final int baseDraw = rnd.nextInt(100);
+        final FuzzSource base;
+        if (baseDraw < VIRTUAL_BASE_PCT) {
+            base = FuzzSource.longSequence(rnd);
+        } else if (realTable.getParquetFilePath() != null && baseDraw < VIRTUAL_BASE_PCT + PARQUET_FILE_BASE_PCT) {
+            base = FuzzSource.readParquet(realTable);
+        } else {
+            base = FuzzSource.direct(realTable);
+        }
 
         int wrap = rnd.nextInt(100);
         if (wrap < WRAP_CTE_PCT) {

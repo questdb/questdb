@@ -2222,6 +2222,11 @@ public class CairoConfigurationWrapper implements CairoConfiguration {
     }
 
     @Override
+    public boolean isPartitionEncoderParquetByteStreamSplitEnabled() {
+        return getDelegate().isPartitionEncoderParquetByteStreamSplitEnabled();
+    }
+
+    @Override
     public boolean isPartitionEncoderParquetRawArrayEncoding() {
         return getDelegate().isPartitionEncoderParquetRawArrayEncoding();
     }

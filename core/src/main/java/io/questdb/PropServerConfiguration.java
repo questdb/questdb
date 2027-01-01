@@ -536,6 +536,7 @@ public class PropServerConfiguration implements ServerConfiguration {
     private final double partitionCompactionTablePressureDeadRatio;
     private final long partitionCompactionTimeBudgetMs;
     private final double partitionEncoderParquetBloomFilterFpp;
+    private final boolean partitionEncoderParquetByteStreamSplitEnabled;
     private final int partitionEncoderParquetCompressionCodec;
     private final int partitionEncoderParquetCompressionLevel;
     private final int partitionEncoderParquetDataPageSize;
@@ -2909,6 +2910,7 @@ public class PropServerConfiguration implements ServerConfiguration {
         // of Parquet's nested LIST encoding. Compatibility with external tools is not a concern
         // since these parquet files are internal to QuestDB.
         this.partitionEncoderParquetRawArrayEncoding = getBoolean(properties, env, PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_RAW_ARRAY_ENCODING_ENABLED, true);
+        this.partitionEncoderParquetByteStreamSplitEnabled = getBoolean(properties, env, PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_BYTE_STREAM_SPLIT_ENABLED, false);
         int defaultCompressionLevel = partitionEncoderParquetCompressionCodec == ParquetCompression.COMPRESSION_ZSTD ? 9 : 0;
         this.partitionEncoderParquetCompressionLevel = getInt(properties, env, PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_COMPRESSION_LEVEL, defaultCompressionLevel);
         this.partitionEncoderParquetRowGroupSize = Math.max(4, getInt(properties, env, PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 262_144));
@@ -6950,6 +6952,11 @@ public class PropServerConfiguration implements ServerConfiguration {
         @Override
         public boolean isParquetExportStatisticsEnabled() {
             return parquetExportStatisticsEnabled;
+        }
+
+        @Override
+        public boolean isPartitionEncoderParquetByteStreamSplitEnabled() {
+            return partitionEncoderParquetByteStreamSplitEnabled;
         }
 
         @Override

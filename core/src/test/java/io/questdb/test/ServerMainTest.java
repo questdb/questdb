@@ -1535,6 +1535,7 @@ public class ServerMainTest extends AbstractBootstrapTest {
                                             "cairo.partition.encoder.parquet.bloom.filter.fpp\tQDB_CAIRO_PARTITION_ENCODER_PARQUET_BLOOM_FILTER_FPP\t0.01\tdefault\tfalse\tfalse\n" +
                                             "cairo.partition.encoder.parquet.statistics.enabled\tQDB_CAIRO_PARTITION_ENCODER_PARQUET_STATISTICS_ENABLED\ttrue\tdefault\tfalse\tfalse\n" +
                                             "cairo.partition.encoder.parquet.raw.array.encoding.enabled\tQDB_CAIRO_PARTITION_ENCODER_PARQUET_RAW_ARRAY_ENCODING_ENABLED\ttrue\tdefault\tfalse\tfalse\n" +
+                                            "cairo.partition.encoder.parquet.byte.stream.split.enabled\tQDB_CAIRO_PARTITION_ENCODER_PARQUET_BYTE_STREAM_SPLIT_ENABLED\tfalse\tdefault\tfalse\tfalse\n" +
                                             "cairo.partition.encoder.parquet.version\tQDB_CAIRO_PARTITION_ENCODER_PARQUET_VERSION\t1\tdefault\tfalse\tfalse\n" +
                                             "cairo.partition.encoder.parquet.row.group.size\tQDB_CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE\t262144\tdefault\tfalse\tfalse\n" +
                                             "cairo.partition.encoder.parquet.row.group.max.bytes\tQDB_CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_MAX_BYTES\t268435456\tdefault\tfalse\tfalse\n" +

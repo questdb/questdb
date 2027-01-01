@@ -3593,6 +3593,28 @@ impl DirectParquetSink {
         opts: DirectEncodeOptions,
         window_rgs: usize,
     ) -> ParquetResult<Box<PartitionEncodeSession>> {
+        self.open_encode_session_with_bss(
+            part_idx,
+            dest_path,
+            parquet_meta_fd,
+            symbol_descs,
+            opts,
+            window_rgs,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_encode_session_with_bss(
+        &self,
+        part_idx: usize,
+        dest_path: &str,
+        parquet_meta_fd: i32,
+        symbol_descs: &[SymbolEncodeDesc],
+        opts: DirectEncodeOptions,
+        window_rgs: usize,
+        byte_stream_split_enabled: bool,
+    ) -> ParquetResult<Box<PartitionEncodeSession>> {
         if self.has_spilled {
             return Err(fmt_err!(
                 InvalidLayout,
@@ -3623,6 +3645,7 @@ impl DirectParquetSink {
             symbol_descs,
             opts,
             window_rgs,
+            byte_stream_split_enabled,
         )
     }
 
@@ -3645,6 +3668,30 @@ impl DirectParquetSink {
         opts: DirectEncodeOptions,
         window_rgs: usize,
         cancel_flag: Option<&AtomicBool>,
+    ) -> ParquetResult<Box<StreamFlushContext>> {
+        self.prepare_stream_flush_with_bss(
+            part_idx,
+            dest_path,
+            parquet_meta_fd,
+            symbol_descs,
+            opts,
+            window_rgs,
+            cancel_flag,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_stream_flush_with_bss(
+        &mut self,
+        part_idx: usize,
+        dest_path: &str,
+        parquet_meta_fd: i32,
+        symbol_descs: &[SymbolEncodeDesc],
+        opts: DirectEncodeOptions,
+        window_rgs: usize,
+        cancel_flag: Option<&AtomicBool>,
+        byte_stream_split_enabled: bool,
     ) -> ParquetResult<Box<StreamFlushContext>> {
         if part_idx >= self.partitions.len() {
             return Err(fmt_err!(
@@ -3819,6 +3866,7 @@ impl DirectParquetSink {
                 version,
                 &bloom_filter_cols,
                 opts,
+                byte_stream_split_enabled,
             )?;
             ctx.stream_writer = Some(sw);
         }
@@ -3936,6 +3984,17 @@ impl DirectParquetSink {
         opts: DirectEncodeOptions,
         cancel_flag: Option<&AtomicBool>,
     ) -> ParquetResult<Vec<PartitionEncodeResult>> {
+        self.encode_all_partitions_with_bss(targets, symbol_descs, opts, cancel_flag, false)
+    }
+
+    pub fn encode_all_partitions_with_bss(
+        &mut self,
+        targets: &[PartitionEncodeTarget],
+        symbol_descs: &[SymbolEncodeDesc],
+        opts: DirectEncodeOptions,
+        cancel_flag: Option<&AtomicBool>,
+        byte_stream_split_enabled: bool,
+    ) -> ParquetResult<Vec<PartitionEncodeResult>> {
         if targets.len() != self.partitions.len() {
             return Err(fmt_err!(
                 InvalidLayout,
@@ -4032,8 +4091,15 @@ impl DirectParquetSink {
                 self.finish_sort(p_idx)?;
             }
 
-            let mut session =
-                self.open_encode_session(p_idx, &dest_path, meta_fd, symbol_descs, opts, 1)?;
+            let mut session = self.open_encode_session_with_bss(
+                p_idx,
+                &dest_path,
+                meta_fd,
+                symbol_descs,
+                opts,
+                1,
+                byte_stream_split_enabled,
+            )?;
             let rg_count = session.rg_count();
             for rg_idx in 0..rg_count {
                 for col_idx in 0..num_cols {
@@ -4240,6 +4306,7 @@ impl PartitionEncodeSession {
         symbol_descs: &[SymbolEncodeDesc],
         opts: DirectEncodeOptions,
         window_rgs: usize,
+        byte_stream_split_enabled: bool,
     ) -> ParquetResult<Box<Self>> {
         if parquet_meta_fd < META_FD_CREATE_BESIDE_DATA {
             return Err(fmt_err!(
@@ -4317,7 +4384,8 @@ impl PartitionEncodeSession {
             .with_bloom_filter_fpp(opts.bloom_filter_fpp)
             .with_min_compression_ratio(opts.min_compression_ratio)
             .with_squash_tracker(-1)
-            .with_seq_txn(seq_txn);
+            .with_seq_txn(seq_txn)
+            .with_adaptive_byte_stream_split(byte_stream_split_enabled);
 
         let (schema, additional_meta) =
             to_parquet_schema(&partition, opts.raw_array_encoding, -1, seq_txn)?;
@@ -5137,6 +5205,28 @@ impl PartitionMergePlan {
         opts: DirectEncodeOptions,
         window_rgs: usize,
     ) -> ParquetResult<Box<PartitionEncodeSession>> {
+        self.open_encode_session_with_bss(
+            part_idx,
+            dest_path,
+            parquet_meta_fd,
+            symbol_descs,
+            opts,
+            window_rgs,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_encode_session_with_bss(
+        &self,
+        part_idx: usize,
+        dest_path: &str,
+        parquet_meta_fd: i32,
+        symbol_descs: &[SymbolEncodeDesc],
+        opts: DirectEncodeOptions,
+        window_rgs: usize,
+        byte_stream_split_enabled: bool,
+    ) -> ParquetResult<Box<PartitionEncodeSession>> {
         let cell = self.merged.get(part_idx).ok_or_else(|| {
             fmt_err!(
                 InvalidLayout,
@@ -5163,6 +5253,7 @@ impl PartitionMergePlan {
             symbol_descs,
             opts,
             window_rgs,
+            byte_stream_split_enabled,
         )
     }
 
@@ -5642,6 +5733,7 @@ pub struct SpilledParquetPartitionMerger {
     dest_path: String,
     parquet_meta_fd: i32,
     opts: DirectEncodeOptions,
+    byte_stream_split_enabled: bool,
     compression: WriterCompression,
     version: parquet2::write::Version,
     bloom_filter_cols: HashSet<usize>,
@@ -5690,6 +5782,29 @@ impl SpilledParquetPartitionMerger {
         symbol_descs: &[SymbolEncodeDesc],
         opts: DirectEncodeOptions,
         cancel_flag: Option<&AtomicBool>,
+    ) -> ParquetResult<Box<Self>> {
+        Self::open_with_bss(
+            run_set,
+            part_ts,
+            dest_path,
+            parquet_meta_fd,
+            symbol_descs,
+            opts,
+            cancel_flag,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_with_bss(
+        run_set: &SpillRunSet,
+        part_ts: i64,
+        dest_path: &str,
+        parquet_meta_fd: i32,
+        symbol_descs: &[SymbolEncodeDesc],
+        opts: DirectEncodeOptions,
+        cancel_flag: Option<&AtomicBool>,
+        byte_stream_split_enabled: bool,
     ) -> ParquetResult<Box<Self>> {
         check_cancelled(cancel_flag, "direct parquet spill encode cancelled")?;
         if parquet_meta_fd < META_FD_CREATE_BESIDE_DATA {
@@ -5774,6 +5889,7 @@ impl SpilledParquetPartitionMerger {
             dest_path: dest_path.to_string(),
             parquet_meta_fd,
             opts,
+            byte_stream_split_enabled,
             compression,
             version,
             bloom_filter_cols,
@@ -5966,6 +6082,7 @@ impl SpilledParquetPartitionMerger {
                 self.version,
                 &self.bloom_filter_cols,
                 self.opts,
+                self.byte_stream_split_enabled,
             )?;
             self.col_cfg = Some(sw.chunked.column_encode_config());
             self.sw_opt = Some(sw);
@@ -7075,6 +7192,7 @@ fn open_streamed_partition_writer(
     version: parquet2::write::Version,
     bloom_filter_cols: &HashSet<usize>,
     opts: DirectEncodeOptions,
+    byte_stream_split_enabled: bool,
 ) -> ParquetResult<StreamedPartitionWriter> {
     let path = Path::new(dest_path);
     let file = File::create(path)
@@ -7097,7 +7215,8 @@ fn open_streamed_partition_writer(
         .with_bloom_filter_fpp(opts.bloom_filter_fpp)
         .with_min_compression_ratio(opts.min_compression_ratio)
         .with_squash_tracker(-1)
-        .with_seq_txn(seq_txn);
+        .with_seq_txn(seq_txn)
+        .with_adaptive_byte_stream_split(byte_stream_split_enabled);
 
     let (schema, additional_meta) =
         to_parquet_schema(partition, opts.raw_array_encoding, -1, seq_txn)?;
@@ -8148,6 +8267,7 @@ mod jni_bridge {
         min_compression_ratio: jdouble,
         seq_txn: jlong,
         window_rgs: jint,
+        byte_stream_split_enabled: jboolean,
     ) -> *mut PartitionEncodeSession {
         let env = &mut env;
         match catch_unwind(AssertUnwindSafe(
@@ -8186,13 +8306,14 @@ mod jni_bridge {
                     seq_txn,
                 )?;
                 let sink = unsafe { &*sink_ptr };
-                let session = sink.open_encode_session(
+                let session = sink.open_encode_session_with_bss(
                     part_idx as usize,
                     dest_path,
                     parquet_meta_fd,
                     sym_descs,
                     opts,
                     window_rgs.max(1) as usize,
+                    byte_stream_split_enabled != 0,
                 )?;
                 Ok(Box::into_raw(session))
             },
@@ -8390,6 +8511,7 @@ mod jni_bridge {
         seq_txn: jlong,
         window_rgs: jint,
         cancel_flag_addr: jlong,
+        byte_stream_split_enabled: jboolean,
     ) -> *mut StreamFlushContext {
         let env = &mut env;
         match catch_unwind(AssertUnwindSafe(
@@ -8429,7 +8551,7 @@ mod jni_bridge {
                 )?;
                 let sink = unsafe { &mut *sink_ptr };
                 let cancel_flag = unsafe { cancel_flag_from_addr(cancel_flag_addr as usize) };
-                let ctx = sink.prepare_stream_flush(
+                let ctx = sink.prepare_stream_flush_with_bss(
                     part_idx as usize,
                     dest_path,
                     parquet_meta_fd,
@@ -8437,6 +8559,7 @@ mod jni_bridge {
                     opts,
                     window_rgs.max(0) as usize,
                     cancel_flag,
+                    byte_stream_split_enabled != 0,
                 )?;
                 Ok(Box::into_raw(ctx))
             },
@@ -9066,6 +9189,7 @@ mod jni_bridge {
         min_compression_ratio: jdouble,
         seq_txn: jlong,
         window_rgs: jint,
+        byte_stream_split_enabled: jboolean,
     ) -> *mut PartitionEncodeSession {
         let env = &mut env;
         match catch_unwind(AssertUnwindSafe(
@@ -9104,13 +9228,14 @@ mod jni_bridge {
                     seq_txn,
                 )?;
                 let plan = unsafe { &*plan_ptr };
-                let session = plan.open_encode_session(
+                let session = plan.open_encode_session_with_bss(
                     part_idx as usize,
                     dest_path,
                     parquet_meta_fd,
                     sym_descs,
                     opts,
                     window_rgs.max(1) as usize,
+                    byte_stream_split_enabled != 0,
                 )?;
                 Ok(Box::into_raw(session))
             },
@@ -9349,6 +9474,7 @@ mod jni_bridge {
         min_compression_ratio: jdouble,
         seq_txn: jlong,
         cancel_flag_addr: jlong,
+        byte_stream_split_enabled: jboolean,
     ) -> *mut SpilledParquetPartitionMerger {
         let env = &mut env;
         match catch_unwind(AssertUnwindSafe(
@@ -9387,7 +9513,7 @@ mod jni_bridge {
                 )?;
                 let run_set = unsafe { &*run_set_ptr };
                 let cancel_flag = unsafe { cancel_flag_from_addr(cancel_flag_addr as usize) };
-                let merger = SpilledParquetPartitionMerger::open(
+                let merger = SpilledParquetPartitionMerger::open_with_bss(
                     run_set,
                     part_ts,
                     dest_path,
@@ -9395,6 +9521,7 @@ mod jni_bridge {
                     sym_descs,
                     opts,
                     cancel_flag,
+                    byte_stream_split_enabled != 0,
                 )?;
                 Ok(Box::into_raw(merger))
             },
@@ -12401,7 +12528,7 @@ mod tests {
                 _pad: 0,
             };
             let res = sink
-                .encode_all_partitions(&[target], &[], opts_auto, None)
+                .encode_all_partitions_with_bss(&[target], &[], opts_auto, None, true)
                 .unwrap();
             assert_eq!(res[0].row_count, n as i64);
 
@@ -12415,7 +12542,45 @@ mod tests {
             let dbl_encs = &cols[1].column_chunk().meta_data.as_ref().unwrap().encodings;
             assert!(
                 dbl_encs.contains(&parquet2::encoding::Encoding::ByteStreamSplit.into()),
-                "smooth_dbl must use BYTE_STREAM_SPLIT in direct_sink under AUTO"
+                "smooth_dbl must use BYTE_STREAM_SPLIT in direct_sink under AUTO when enabled"
+            );
+        }
+
+        // 1b. Same smooth_dbl with byte_stream_split_enabled=false must stay rollback-safe (no BSS).
+        {
+            let mut sink = DirectParquetSink::new(
+                alloc.clone(),
+                "auto_direct_no_bss".into(),
+                specs.clone(),
+                0,
+                PARTITION_BY_DAY,
+                false,
+                TS_SCALE_IDENTITY,
+                HashSet::new(),
+            )
+            .unwrap();
+            assert_eq!(sink.append_batch(&descs, n).unwrap(), APPEND_OK);
+            let out_path = tmp.path().join("auto_no_bss.parquet");
+            let out_str = out_path.to_string_lossy().into_owned();
+            let target = PartitionEncodeTarget {
+                partition_idx: 0,
+                parquet_meta_fd: -1,
+                dest_path_ptr: out_str.as_ptr() as u64,
+                dest_path_len: out_str.len() as i32,
+                _pad: 0,
+            };
+            let res = sink
+                .encode_all_partitions_with_bss(&[target], &[], opts_auto, None, false)
+                .unwrap();
+            assert_eq!(res[0].row_count, n as i64);
+
+            let bytes = std::fs::read(&out_path).unwrap();
+            let meta = parquet2::read::read_metadata(&mut std::io::Cursor::new(&bytes)).unwrap();
+            let cols = meta.row_groups[0].columns();
+            let dbl_encs = &cols[1].column_chunk().meta_data.as_ref().unwrap().encodings;
+            assert!(
+                !dbl_encs.contains(&parquet2::encoding::Encoding::ByteStreamSplit.into()),
+                "smooth_dbl must NOT use BYTE_STREAM_SPLIT when byte_stream_split_enabled=false"
             );
         }
 

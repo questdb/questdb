@@ -30,6 +30,8 @@ import io.questdb.std.str.StringSink;
 import io.questdb.test.griffin.fuzz.types.BooleanType;
 import io.questdb.test.griffin.fuzz.types.ColumnKind;
 import io.questdb.test.griffin.fuzz.types.LongType;
+import io.questdb.test.griffin.fuzz.types.SymbolType;
+import io.questdb.test.griffin.fuzz.types.VarcharType;
 
 /**
  * A FROM-clause source: what the clause plugs in after {@code FROM }.
@@ -141,6 +143,25 @@ public final class FuzzSource {
     }
 
     /**
+     * External Parquet file source backed by {@code read_parquet('<file>')}.
+     * Matches {@code read_parquet()}'s schema: SYMBOL columns read as VARCHAR,
+     * no indexes, and no designated timestamp.
+     */
+    public static FuzzSource readParquet(FuzzTable table) {
+        final ObjList<FuzzColumn> srcCols = table.getColumns();
+        final ObjList<FuzzColumn> pqCols = new ObjList<>(srcCols.size());
+        for (int i = 0, n = srcCols.size(); i < n; i++) {
+            final FuzzColumn c = srcCols.getQuick(i);
+            pqCols.add(new FuzzColumn(
+                    c.getName(),
+                    c.getType() == SymbolType.INSTANCE ? VarcharType.INSTANCE : c.getType()
+            ));
+        }
+        final FuzzTable virt = new FuzzTable(table.getName(), pqCols, null);
+        return new FuzzSource("", "read_parquet('" + table.getParquetFilePath() + "')", virt, false, true, IndexOrder.NONE);
+    }
+
+    /**
      * A side of SPLICE JOIN or the left-hand side of HORIZON JOIN, which those
      * joins read by row id when they run single-threaded: the table itself or,
      * one time in five, a WINDOW JOIN of it with the other table (see
@@ -227,10 +248,23 @@ public final class FuzzSource {
         if (key == null) {
             return star(base);
         }
-        String sql = "SELECT " + key.getName() + " AS k, count() AS cnt FROM " + base.getFromSql();
+        // Occasionally reuse another base column's name as the aggregate alias to exercise outer/inner name shadowing.
+        String keyAlias = "k";
+        String cntAlias = "cnt";
+        if (baseCols.size() >= 2 && rnd.nextInt(4) == 0) {
+            keyAlias = key.getName();
+            for (int i = 0, n = baseCols.size(); i < n; i++) {
+                final String cand = baseCols.getQuick(i).getName();
+                if (!cand.equals(keyAlias)) {
+                    cntAlias = cand;
+                    break;
+                }
+            }
+        }
+        String sql = "SELECT " + key.getName() + " AS " + keyAlias + ", count() AS " + cntAlias + " FROM " + base.getFromSql();
         ObjList<FuzzColumn> cols = new ObjList<>();
-        cols.add(new FuzzColumn("k", key.getType()));
-        cols.add(new FuzzColumn("cnt", LongType.INSTANCE));
+        cols.add(new FuzzColumn(keyAlias, key.getType()));
+        cols.add(new FuzzColumn(cntAlias, LongType.INSTANCE));
         // No ts: aggregated output doesn't carry the bucket timestamp.
         FuzzTable newTable = new FuzzTable(base.getTable().getName(), cols, null);
         // GROUP BY iterates a hash map, so the row order is implementation-defined.
@@ -288,13 +322,9 @@ public final class FuzzSource {
         ObjList<FuzzColumn> baseCols = base.getTable().getColumns();
         String origTsColName = base.getTable().getTsColumnName();
 
-        ObjList<FuzzColumn> renamedCols = new ObjList<>();
+        ObjList<FuzzColumn> keptCols = new ObjList<>();
+        ObjList<Boolean> keptComputed = new ObjList<>();
         IndexOrder indexOrder = IndexOrder.NONE;
-        StringSink sb = new StringSink();
-        sb.put("SELECT ");
-        String newTsColName = null;
-        int aliasIdx = 0;
-        boolean first = true;
         for (int i = 0, n = baseCols.size(); i < n; i++) {
             FuzzColumn c = baseCols.getQuick(i);
             boolean isTs = c.getName().equals(origTsColName);
@@ -303,29 +333,64 @@ public final class FuzzSource {
             if (!isTs && rnd.nextInt(3) == 0) {
                 continue;
             }
-            if (!first) {
+            boolean isComputed = !isTs && rnd.nextInt(COMPUTED_COLUMN_ODDS) == 0;
+            keptCols.add(c);
+            keptComputed.add(isComputed);
+            if (!isComputed && isIndexed(base.getTable(), i)) {
+                indexOrder = IndexOrder.FILTERABLE;
+            }
+        }
+        if (keptCols.size() == 0) {
+            // Shouldn't happen (ts is always kept) but fall back safely.
+            return star(base);
+        }
+
+        // Reuse rotated outer/base column names ~25% of the time so subqueries shadow outer names
+        // (while keeping "r0, r1, ..." on the majority of subqueries).
+        final ObjList<String> nonTsNames = new ObjList<>();
+        for (int i = 0, n = keptCols.size(); i < n; i++) {
+            final String name = keptCols.getQuick(i).getName();
+            if (!name.equals(origTsColName)) {
+                nonTsNames.add(name);
+            }
+        }
+        final boolean reuseOuterNames = nonTsNames.size() >= 2 && rnd.nextInt(4) == 0;
+
+        ObjList<FuzzColumn> renamedCols = new ObjList<>();
+        StringSink sb = new StringSink();
+        sb.put("SELECT ");
+        String newTsColName = null;
+        int aliasIdx = 0;
+        int nonTsIdx = 0;
+        for (int i = 0, n = keptCols.size(); i < n; i++) {
+            if (i > 0) {
                 sb.put(", ");
             }
-            first = false;
-            String alias = "r" + (aliasIdx++);
+            final FuzzColumn c = keptCols.getQuick(i);
+            final boolean isTs = c.getName().equals(origTsColName);
+            final boolean isComputed = keptComputed.getQuick(i);
+            final String alias;
+            if (reuseOuterNames) {
+                if (isTs) {
+                    alias = origTsColName;
+                } else {
+                    alias = nonTsNames.getQuick((nonTsIdx + 1) % nonTsNames.size());
+                    nonTsIdx++;
+                }
+            } else {
+                alias = "r" + (aliasIdx++);
+            }
             // A computed column, which an outer count or a projection of other columns leaves unread.
-            if (!isTs && rnd.nextInt(COMPUTED_COLUMN_ODDS) == 0) {
+            if (isComputed) {
                 sb.put('(').put(c.getName()).put(" IS NULL) AS ").put(alias);
                 renamedCols.add(new FuzzColumn(alias, BooleanType.INSTANCE));
                 continue;
             }
             sb.put(c.getName()).put(" AS ").put(alias);
             renamedCols.add(new FuzzColumn(alias, c.getType()));
-            if (isIndexed(base.getTable(), i)) {
-                indexOrder = IndexOrder.FILTERABLE;
-            }
             if (isTs) {
                 newTsColName = alias;
             }
-        }
-        if (first) {
-            // Shouldn't happen (ts is always kept) but fall back safely.
-            return star(base);
         }
         sb.put(" FROM ").put(base.getFromSql());
         FuzzTable newTable = new FuzzTable(base.getTable().getName(), renamedCols, newTsColName);

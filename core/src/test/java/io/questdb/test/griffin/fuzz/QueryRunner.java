@@ -51,7 +51,15 @@ import io.questdb.griffin.batch.BatchRuntime;
 import io.questdb.griffin.batch.PlanAnalysis;
 import io.questdb.griffin.batch.PlanAnalysis.Metric;
 import io.questdb.griffin.batch.ResultBatch;
+import io.questdb.griffin.batch.agg.BatchAggregateCompiler;
 import io.questdb.griffin.batch.plan.ExplainNode;
+import io.questdb.griffin.plan.logical.AggregatePlan;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ColumnExpression;
+import io.questdb.griffin.plan.logical.DistinctPlan;
+import io.questdb.griffin.plan.logical.LimitPlan;
+import io.questdb.griffin.plan.logical.LogicalPlan;
+import io.questdb.griffin.plan.logical.ProjectPlan;
 import io.questdb.test.griffin.batch.BatchMetrics;
 import io.questdb.griffin.engine.EmptyTableRecordCursorFactory;
 import io.questdb.griffin.engine.LimitRecordCursorFactory;
@@ -1062,6 +1070,62 @@ public class QueryRunner {
     }
 
     /**
+     * LEGACY's windowed {@code avg(DECIMAL, ...)} can overflow intermediate decimal arithmetic while
+     * BATCH computes the exact result without overflow. Verify via the exception message and stack
+     * trace that the overflow came specifically from LEGACY's {@code AvgDecimalWindowFunctionFactory}
+     * (never matching {@code sum(DECIMAL) OVER} or unrelated queries containing the word "over").
+     */
+    private static boolean isLegacyWindowDecimalOverflow(Outcome legacy) {
+        if (legacy.failure == null
+                || !isDecimalAggregationOverflow(legacy.failure)
+                || legacy.exceptionMessage == null
+                || !Chars.containsLowerCase(legacy.exceptionMessage, "avg aggregation failed")) {
+            return false;
+        }
+        final StackTraceElement[] trace = legacy.failure.getStackTrace();
+        for (int i = 0, n = Math.min(trace.length, 8); i < n; i++) {
+            if (trace[i].getClassName().startsWith("io.questdb.griffin.engine.functions.window.AvgDecimalWindowFunctionFactory")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * BATCH's {@code SELECT DISTINCT ... LIMIT N}, key-only {@code GROUP BY ... LIMIT N} (pushed group limit),
+     * and single-group {@code count_distinct(symbol)} stop reading input early once the distinct limit or full
+     * symbol dictionary cardinality is reached. A row-level {@link ImplicitCastException} in a later row that
+     * LEGACY scans is legitimately unread on the early-stopping side ONLY when:
+     * <ul>
+     *     <li>the erroring side compiled cleanly and threw during cursor execution ({@code failedAfterCompile});</li>
+     *     <li>when schemas are compared (engine axis), both sides produced identical output schemas;</li>
+     *     <li>no castable expression/filter sits above the early-stop operator in the logical plan; and</li>
+     *     <li>the succeeding BATCH run actually hit the early stop ({@code rowsRead >= limit} for LIMIT, or
+     *         {@code rowsRead == 1} for verified single-group {@code count_distinct(symbol)}).</li>
+     * </ul>
+     */
+    private static boolean isBatchEarlyStopCastAsymmetry(
+            Outcome erroring,
+            Outcome succeeding,
+            @Nullable CharSequence errorSchema,
+            @Nullable CharSequence succeedSchema
+    ) {
+        if (!(erroring.failure instanceof ImplicitCastException)
+                || !erroring.failedAfterCompile
+                || succeeding.failure != null
+                || !succeeding.isBatchPlan
+                || !succeeding.hasBatchLimitStop) {
+            return false;
+        }
+        if (errorSchema != null || succeedSchema != null) {
+            return errorSchema != null && succeedSchema != null
+                    && errorSchema.length() > 0
+                    && Chars.equals(errorSchema, succeedSchema);
+        }
+        return true;
+    }
+
+    /**
      * Legacy defect W10: a streamed avg(decimal, scale) whose result is a narrower DECIMAL than its argument lacks the
      * getter of the result's width, whose default in {@link WindowFunction} raises UnsupportedOperationException as
      * the cursor reads the result.
@@ -1650,21 +1714,176 @@ public class QueryRunner {
     }
 
     /**
+     * Parses a positive constant row limit from a batch EXPLAIN {@code limit: ...} detail line:
+     * {@code "limit: 5"} -> {@code 5}, {@code "limit: 2, 5"} -> {@code 3}. Returns {@code -1} for
+     * negative, zero, or non-constant limits (which cannot stop early at a fixed row count).
+     */
+    private static long parsePositiveLimitRowCount(@Nullable String detailText) {
+        if (detailText == null || !detailText.startsWith("limit: ")) {
+            return -1L;
+        }
+        final String body = detailText.substring("limit: ".length()).trim();
+        final int comma = body.indexOf(',');
+        try {
+            if (comma < 0) {
+                final long lo = Long.parseLong(body);
+                return lo > 0 ? lo : -1L;
+            }
+            final long lo = Long.parseLong(body.substring(0, comma).trim());
+            final long hi = Long.parseLong(body.substring(comma + 1).trim());
+            return lo >= 0 && hi > lo ? (hi - lo) : -1L;
+        } catch (NumberFormatException ignored) {
+            return -1L;
+        }
+    }
+
+    private static boolean isPurePassThroughProject(ProjectPlan project) {
+        final ObjList<BoundExpression> exprs = project.getExpressions();
+        for (int i = 0, n = exprs.size(); i < n; i++) {
+            final BoundExpression expr = exprs.getQuick(i);
+            if (!(expr instanceof ColumnExpression ref) || ref.isCast()) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean hasSymbolCountDistinctOnly(@Nullable LogicalPlan node) {
+        if (node == null) {
+            return false;
+        }
+        if (node instanceof AggregatePlan agg && BatchAggregateCompiler.isSymbolDistinctCountOnly(agg)) {
+            return true;
+        }
+        for (int i = 0, n = node.inputCount(); i < n; i++) {
+            if (hasSymbolCountDistinctOnly(node.inputAt(i))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Whether a completed BATCH execution actually early-stopped on {@code SELECT DISTINCT ... LIMIT N},
+     * key-only {@code GROUP BY ... LIMIT N} (pushed {@code limit:}), or single-group {@code count_distinct(symbol)}
+     * with NO castable expression or filter sitting above the early-stop operator in {@code logicalPlan}.
+     * Requires {@code rowsRead >= N} for limit-based early-stops (or {@code rowsRead == 1} for single-group
+     * {@code count_distinct(symbol)}), so a query that scanned all rows without hitting the limit is never
+     * treated as early-stopped.
+     */
+    static boolean batchPlanActuallyEarlyStopped(TextPlanSink plan, @Nullable LogicalPlan logicalPlan, int rowsRead) {
+        if (logicalPlan == null || rowsRead <= 0) {
+            return false;
+        }
+        // Walk from root through ONLY pure pass-through ProjectPlans and LimitPlans so any cast/filter/window
+        // above the early-stop operator immediately rejects early-stop cast asymmetry.
+        boolean sawLimitPlan = false;
+        LogicalPlan cur = logicalPlan;
+        while (true) {
+            if (cur instanceof ProjectPlan project) {
+                if (!isPurePassThroughProject(project)) {
+                    return false;
+                }
+                cur = project.inputAt(0);
+            } else if (cur instanceof LimitPlan) {
+                sawLimitPlan = true;
+                cur = cur.inputAt(0);
+            } else {
+                break;
+            }
+        }
+        if (cur instanceof AggregatePlan agg && BatchAggregateCompiler.isSymbolDistinctCountOnly(agg)) {
+            return rowsRead == 1;
+        }
+        final boolean isDistinctOrKeyOnlyAgg = cur instanceof DistinctPlan
+                || (cur instanceof AggregatePlan agg && agg.getAggregates().size() == 0 && !agg.hasGroupingSets());
+        if (!isDistinctOrKeyOnlyAgg) {
+            return false;
+        }
+
+        // Verify the physical batch plan actually pushed limit into Group By or placed Distinct under Limit,
+        // and confirm the execution returned at least the constant positive limit row count.
+        final IntList indents = new IntList();
+        final IntList parents = new IntList();
+        final ObjList<String> operations = new ObjList<>();
+        final ObjList<String> limitDetails = new ObjList<>();
+        final IntList path = new IntList();
+        for (int i = 1, n = plan.getLineCount(); i <= n; i++) {
+            final CharSequence line = plan.getLine(i);
+            int indent = 0;
+            while (indent < line.length() && line.charAt(indent) == ' ') {
+                indent++;
+            }
+            final String text = line.subSequence(indent, line.length()).toString();
+            if (BATCH_PLAN_DETAIL.matcher(text).lookingAt()) {
+                if (operations.size() > 0 && text.startsWith("limit: ")) {
+                    limitDetails.setQuick(operations.size() - 1, text);
+                }
+                continue;
+            }
+            while (path.size() > 0 && indents.getQuick(path.getLast()) >= indent) {
+                path.removeIndex(path.size() - 1);
+            }
+            parents.add(path.size() > 0 ? path.getLast() : -1);
+            indents.add(indent);
+            operations.add(text);
+            limitDetails.add(null);
+            path.add(operations.size() - 1);
+        }
+        for (int i = 0, n = operations.size(); i < n; i++) {
+            final String op = operations.getQuick(i);
+            if (op.startsWith("Group By")) {
+                final long limitRows = parsePositiveLimitRowCount(limitDetails.getQuick(i));
+                if (limitRows > 0 && rowsRead >= limitRows) {
+                    return true;
+                }
+            }
+            if (sawLimitPlan && op.startsWith("Distinct")) {
+                for (int p = parents.getQuick(i); p >= 0; p = parents.getQuick(p)) {
+                    final String parentOp = operations.getQuick(p);
+                    if (parentOp.equals("Limit") || parentOp.startsWith("Limit ")) {
+                        final long limitRows = parsePositiveLimitRowCount(limitDetails.getQuick(p));
+                        if (limitRows > 0 && rowsRead >= limitRows) {
+                            return true;
+                        }
+                        break;
+                    }
+                    if (BATCH_BLOCKING_OPERATION.matcher(parentOp).lookingAt()) {
+                        break;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    /**
      * Whether a LIMIT of the batch plan in {@code plan} stops the rows that an evaluation of {@code test_fault()} reads:
      * on the way from an operation that evaluates it up to the root, a LIMIT comes before any operation that reads all
      * of its input before it emits a row. A LIMIT over {@code count()}, {@code GROUP BY}, {@code SAMPLE BY} or
      * {@code ORDER BY}, or over the build of a hash join, stops none of the rows the evaluation below reads, so the
-     * fault of any of them must surface. A Top K stops as a LIMIT does where the execution of {@code factory}, whose
-     * cursor is open and read, reports a sort that stopped reading its input before it ended: over the order of its
-     * first key, it stops once a row past its LIMIT starts a new value of that key. The plan lists each operation on a
-     * line of its own, its details on the lines that follow it, and its inputs indented below it.
+     * fault of any of them must surface. Two exceptions stop reading their input early even though they render as
+     * {@code Group By}: key-only {@code SELECT DISTINCT ... LIMIT N} / {@code GROUP BY k LIMIT N} with a pushed
+     * positive {@code limit:} detail line, and verified single-group {@code count_distinct(symbol)} over static
+     * SYMBOL columns (via {@link BatchAggregateCompiler#isSymbolDistinctCountOnly}). A Top K stops as a LIMIT does
+     * where the execution of {@code factory}, whose cursor is open and read, reports a sort that stopped reading its
+     * input before it ended: over the order of its first key, it stops once a row past its LIMIT starts a new value of
+     * that key. The plan lists each operation on a line of its own, its details on the lines that follow it, and its
+     * inputs indented below it.
      */
     static boolean batchPlanStopsFaultAtLimit(TextPlanSink plan, PlanAnalysis metrics) {
+        return batchPlanStopsFaultAtLimit(plan, metrics, null);
+    }
+
+    static boolean batchPlanStopsFaultAtLimit(TextPlanSink plan, PlanAnalysis metrics, @Nullable LogicalPlan logicalPlan) {
         final boolean hasEarlyStoppedSort = metrics.getMetric(Metric.EARLY_STOPPED_SORTS) > 0;
+        final boolean planHasSymbolCountDistinct = hasSymbolCountDistinctOnly(logicalPlan);
         final IntList indents = new IntList();
         final IntList parents = new IntList();
         final ObjList<String> operations = new ObjList<>();
+        final ObjList<String> limitDetails = new ObjList<>();
         final IntList evaluations = new IntList();
+        final io.questdb.std.BitSet hasKeysDetail = new io.questdb.std.BitSet();
         // the operations from the root down to the last one read
         final IntList path = new IntList();
         for (int i = 1, n = plan.getLineCount(); i <= n; i++) {
@@ -1675,8 +1894,16 @@ public class QueryRunner {
             }
             final String text = line.subSequence(indent, line.length()).toString();
             if (BATCH_PLAN_DETAIL.matcher(text).lookingAt()) {
-                if (operations.size() > 0 && text.contains("test_fault(")) {
-                    evaluations.add(operations.size() - 1);
+                if (operations.size() > 0) {
+                    final int opIdx = operations.size() - 1;
+                    if (text.contains("test_fault(")) {
+                        evaluations.add(opIdx);
+                    }
+                    if (text.startsWith("limit: ")) {
+                        limitDetails.setQuick(opIdx, text);
+                    } else if (text.startsWith("keys: ") || text.startsWith("grouping sets: ")) {
+                        hasKeysDetail.set(opIdx);
+                    }
                 }
                 continue;
             }
@@ -1686,6 +1913,7 @@ public class QueryRunner {
             parents.add(path.size() > 0 ? path.getLast() : -1);
             indents.add(indent);
             operations.add(text);
+            limitDetails.add(null);
             path.add(operations.size() - 1);
             if (text.contains("test_fault(")) {
                 evaluations.add(operations.size() - 1);
@@ -1694,13 +1922,19 @@ public class QueryRunner {
         for (int i = 0, n = evaluations.size(); i < n; i++) {
             for (int operation = evaluations.getQuick(i); operation >= 0; operation = parents.getQuick(operation)) {
                 final String text = operations.getQuick(operation);
+                if (text.startsWith("Group By") && parsePositiveLimitRowCount(limitDetails.getQuick(operation)) > 0) {
+                    return true;
+                }
+                if (planHasSymbolCountDistinct && !hasKeysDetail.get(operation) && text.startsWith("Group By")) {
+                    return true;
+                }
                 if (hasEarlyStoppedSort && BATCH_TOP_K.matcher(text).lookingAt()) {
                     return true;
                 }
                 if (BATCH_BLOCKING_OPERATION.matcher(text).lookingAt()) {
                     break;
                 }
-                if (text.startsWith("Limit ")) {
+                if (text.equals("Limit") || text.startsWith("Limit ")) {
                     return true;
                 }
             }
@@ -2449,6 +2683,10 @@ public class QueryRunner {
                         && floating[floating.length - 1] && matchesMomentOperands(query, encodedA, encodedB)) {
                     return Result.ok();
                 }
+                if (encodedA != null && encodedB != null && Chars.containsLowerCase(sql, "mode(")
+                        && matchesModeTies(sql, encodedA, encodedB)) {
+                    return Result.ok();
+                }
             }
             return Result.failed(sql, divergence(diffName, a, b, rowsA, rowsB, labelA, labelB));
         }
@@ -2532,6 +2770,11 @@ public class QueryRunner {
         // see isPerRowRuntimeError.
         if (isWindowJoinLimitOverflowAsymmetry(a, b) || isWindowJoinLimitOverflowAsymmetry(b, a)) {
             return Result.skipped("window join limit overflow " + exceptionClass);
+        }
+        // One side ran an early-stopping BATCH plan (SELECT DISTINCT ... LIMIT N, key-only GROUP BY ... LIMIT N,
+        // or single-group count_distinct(symbol)) and stopped before reaching a row whose cast threw on the other side.
+        if (isBatchEarlyStopCastAsymmetry(a, b, null, null) || isBatchEarlyStopCastAsymmetry(b, a, null, null)) {
+            return Result.skipped("batch early-stop " + exceptionClass);
         }
         // One side returned an empty result, the other threw an allowlisted
         // cast error. The succeeding side's WHERE was statically
@@ -2902,10 +3145,13 @@ public class QueryRunner {
         boolean hasFusedHashJoin = false;
         // Set before the cursor opens, so that the catch below can place an overflow the run throws.
         boolean isLimitOverAsyncWindowJoin = false;
+        boolean compiled = false;
+        final boolean needLogicalPlan = schema != null || executionContext.getQueryEngine() == QueryEngine.BATCH;
         try (
-                SqlCompiler compiler = schema == null ? engine.getSqlCompiler() : new SqlCompilerImpl(engine);
+                SqlCompiler compiler = needLogicalPlan ? new SqlCompilerImpl(engine) : engine.getSqlCompiler();
                 RecordCursorFactory factory = engine.select(compiler, sql, executionContext)
         ) {
+            compiled = true;
             hasFusedHashJoin = factoryHasFusedHashJoin(factory);
             int rowsRead;
             boolean[] fpColumnMask;
@@ -2992,10 +3238,14 @@ public class QueryRunner {
             }
             isQueryReadExplicitly |= Chars.indexOf(plan, 0, plan.length(), "read: io") >= 0
                     || Chars.indexOf(plan, 0, plan.length(), "read: direct_io") >= 0;
+            final boolean isBatchPlan = factory instanceof BatchRecordCursorFactory;
+            final LogicalPlan logicalPlan = compiler instanceof SqlCompilerImpl impl ? impl.getPlanForTesting() : null;
+            final boolean hasBatchEarlyStop = isBatchPlan && batchPlanActuallyEarlyStopped(planSink, logicalPlan, rowsRead);
             final boolean hasEmptyTable = Chars.indexOf(plan, 0, plan.length(), "Empty table") >= 0
                     || Chars.indexOf(plan, 0, plan.length(), "Empty Scan") >= 0;
             return Outcome.ok(rowsRead, hasEmptyTable,
-                    factoryAggregateRowsOverEmptyTable(factory), planUsesIndex(plan), usesParquet, isFusedHashJoinPlan(plan),
+                    factoryAggregateRowsOverEmptyTable(factory), planUsesIndex(plan), isBatchPlan, hasBatchEarlyStop,
+                    usesParquet, isFusedHashJoinPlan(plan),
                     hasFusedEmptyInnerBuild,
                     Chars.indexOf(plan, 0, plan.length(), "Stream Group By") >= 0,
                     Chars.indexOf(plan, 0, plan.length(), "Hash Full Outer Join") >= 0,
@@ -3006,7 +3256,7 @@ public class QueryRunner {
             // Snapshot the flyweight message now: the thread-local instance is
             // reused and cleared, so it is unreadable by the time the oracle
             // renders the failure.
-            return Outcome.error(e, ((FlyweightMessageContainer) e).getFlyweightMessage().toString(), usesParquet, hasFusedHashJoin, false);
+            return Outcome.error(e, ((FlyweightMessageContainer) e).getFlyweightMessage().toString(), usesParquet, hasFusedHashJoin, false, compiled);
         } catch (Exception t) {
             // Errors (OOME, StackOverflow, AssertionError, VirtualMachineError) deliberately
             // propagate: catching them would let the fuzzer keep iterating in a degraded JVM.
@@ -3014,7 +3264,7 @@ public class QueryRunner {
             // The factory has closed, so the serial run can compile its own; its plan has no async WINDOW JOIN.
             final boolean isOverflowPastLimit = isLimitOverAsyncWindowJoin && isReduceTimeDecimalOverflow(t)
                     && isCleanWithSerialWindowJoin(sql, usesParquet, deterministic);
-            return Outcome.error(t, msg == null ? "" : msg, usesParquet, hasFusedHashJoin, isOverflowPastLimit);
+            return Outcome.error(t, msg == null ? "" : msg, usesParquet, hasFusedHashJoin, isOverflowPastLimit, compiled);
         }
     }
 
@@ -3139,7 +3389,13 @@ public class QueryRunner {
             }
             if (primaryOutcome.failure == null && other.failure == null) {
                 if (primaryOutcome.comparedCut != other.comparedCut) {
-                    return Result.failed(query.sql(), new AssertionError("engines disagreed on the input order contract"));
+                    // When one engine's plan was classified as CUT and the other as SEQUENCE (e.g. an index scan
+                    // vs a sequential scan), identical row output means both engines agree completely; otherwise
+                    // compare under the plan order contract so real divergences still fail.
+                    if (Chars.equals(pivotRows, variantRows)) {
+                        return Result.ok();
+                    }
+                    return compareEngineOrder(query, primary, primaryOutcome, peer, other);
                 }
                 return primaryOutcome.comparedCut ? Result.ok() : compareEngineOrder(query, primary, primaryOutcome, peer, other);
             }
@@ -3148,6 +3404,35 @@ public class QueryRunner {
             final Outcome legacy = legacyPrimary ? primaryOutcome : other;
             if (batch.failure == null && isLegacyUnsupportedBatchWindowFrame(legacy)) {
                 return Result.skipped("batch-only window frame: " + legacy.exceptionMessage);
+            }
+            if (batch.failure == null && isLegacyWindowDecimalOverflow(legacy)) {
+                if (query.referenceSql() != null) {
+                    executionContext.setQueryEngine(QueryEngine.LEGACY);
+                    final RowSetDigest batchDigest = legacyPrimary ? rowsC : rowsB;
+                    final CharSequence batchRows = legacyPrimary ? variantRows : pivotRows;
+                    try {
+                        final Outcome reference = runOnce(query.referenceSql(), rowsG, alternateRows, primaryHasAnyParquet, query.deterministic(), null);
+                        if (reference.failure == null) {
+                            return reconcilePair(query, reference, batch, rowsG, batchDigest, alternateRows, batchRows,
+                                    "cached window reference divergence", "legacy cached", "batch");
+                        }
+                        if (!isLegacyWindowDecimalOverflow(reference)) {
+                            return Result.failed(query.sql(), divergence("cached window reference divergence", reference, batch, rowsG, batchDigest,
+                                    "legacy cached", "batch"));
+                        }
+                    } finally {
+                        rowsG.clear();
+                    }
+                }
+                return Result.skipped("legacy window decimal avg overflow while batch succeeded: " + legacy.exceptionMessage);
+            }
+            if (isBatchEarlyStopCastAsymmetry(
+                    legacy,
+                    batch,
+                    legacyPrimary ? primarySchema : peerSchema,
+                    legacyPrimary ? peerSchema : primarySchema
+            )) {
+                return Result.ok();
             }
             if (batch.failure == null && legacy.failure instanceof ImplicitCastException cast && Chars.equals(primarySchema, peerSchema)) {
                 final CharSequence batchRows = legacyPrimary ? variantRows : pivotRows;
@@ -3218,6 +3503,9 @@ public class QueryRunner {
                 return Result.ok();
             }
             if (e instanceof AssertionError && executionContext.isParallelGroupByEnabled() && matchesSerialLegacy(sql, batchRows)) {
+                return Result.ok();
+            }
+            if (e instanceof AssertionError && Chars.containsLowerCase(sql, "mode(") && matchesModeTies(sql, legacyRows, batchRows)) {
                 return Result.ok();
             }
             return Result.failed(sql, e);
@@ -3331,6 +3619,18 @@ public class QueryRunner {
         }
     }
 
+    private boolean matchesModeTies(String sql, CharSequence firstRows, CharSequence secondRows) {
+        try {
+            if (new PlanOrderOracle(engine, executionContext).matchesModeTies(sql, firstRows, secondRows)) {
+                LOG.info().$("verified mode() tie against exact group frequencies [sql=").$safe(sql).I$();
+                return true;
+            }
+        } catch (Exception | AssertionError e) {
+            LOG.info().$("mode() tie check did not explain the difference [sql=").$safe(sql).$(", error=").$(e.getMessage()).I$();
+        }
+        return false;
+    }
+
     /**
      * Whether the batch rows of {@code sql} equal legacy's serial plan, whose aggregates compute a function whose value
      * follows the order of its input, which legacy's parallel plan feeds in the split of its workers, see
@@ -3373,7 +3673,8 @@ public class QueryRunner {
                 final Result result = compareEngines(query, bJ);
                 // A failing legacy pivot supplies no rows for the remaining axes. The engine
                 // comparison above has already checked the batch rows against the window reference.
-                if (result.isFailed() || (executionContext.getQueryEngine() == QueryEngine.LEGACY && isLegacyNarrowedWindowAverage(query, bJ.failure))) {
+                if (result.isFailed() || (executionContext.getQueryEngine() == QueryEngine.LEGACY
+                        && (isLegacyNarrowedWindowAverage(query, bJ.failure) || isLegacyWindowDecimalOverflow(bJ)))) {
                     return result;
                 }
             }
@@ -3528,7 +3829,10 @@ public class QueryRunner {
      */
     private Outcome runRaw(String sql, RowSetDigest rows) {
         rows.clear();
-        try (RecordCursorFactory factory = engine.select(sql, executionContext)) {
+        try (
+                SqlCompilerImpl compiler = new SqlCompilerImpl(engine);
+                RecordCursorFactory factory = engine.select(compiler, sql, executionContext)
+        ) {
             // Render the plan before opening the cursor: the marker is read by the
             // swallow check in runFault, and rendering early keeps it out of the
             // armed-fault window (it walks the factory tree without doing file I/O,
@@ -3539,12 +3843,13 @@ public class QueryRunner {
             boolean hasBlockingAggregation = factoryHasBlockingAggregation(factory);
             final RecordCursorFactory base = factory instanceof QueryProgress progress ? progress.getBaseFactory() : factory;
             boolean isBatchPlan = base instanceof BatchRecordCursorFactory;
+            final LogicalPlan logicalPlan = compiler.getPlanForTesting();
             int rowsRead;
             boolean hasBatchLimitStop;
             try (BatchMetrics metrics = BatchMetrics.open(); RecordCursor cursor = factory.getCursor(executionContext)) {
                 RecordMetadata metadata = factory.getMetadata();
                 rowsRead = materialize(cursor, metadata, metadata.getColumnCount(), rows, null);
-                hasBatchLimitStop = isBatchPlan && batchPlanStopsFaultAtLimit(planSink, metrics.metrics());
+                hasBatchLimitStop = isBatchPlan && batchPlanStopsFaultAtLimit(planSink, metrics.metrics(), logicalPlan);
             }
             return Outcome.ok(rowsRead, hasPushedLimit, hasEarlyExitGroupBy, hasBlockingAggregation, isBatchPlan, hasBatchLimitStop);
         } catch (SqlException e) {
@@ -3576,7 +3881,10 @@ public class QueryRunner {
      */
     private Outcome runRawMallocFault(String sql, RowSetDigest rows, long slack) {
         rows.clear();
-        try (RecordCursorFactory factory = engine.select(sql, executionContext)) {
+        try (
+                SqlCompilerImpl compiler = new SqlCompilerImpl(engine);
+                RecordCursorFactory factory = engine.select(compiler, sql, executionContext)
+        ) {
             // Render the plan before arming the RSS limit so the swallow check's
             // marker is captured outside the fault window (see runRaw).
             planSink.of(factory, executionContext);
@@ -3585,13 +3893,14 @@ public class QueryRunner {
             boolean hasBlockingAggregation = factoryHasBlockingAggregation(factory);
             final RecordCursorFactory base = factory instanceof QueryProgress progress ? progress.getBaseFactory() : factory;
             boolean isBatchPlan = base instanceof BatchRecordCursorFactory;
+            final LogicalPlan logicalPlan = compiler.getPlanForTesting();
             Unsafe.setRssMemLimit(Unsafe.getRssMemUsed() + slack);
             int rowsRead;
             boolean hasBatchLimitStop;
             try (BatchMetrics metrics = BatchMetrics.open(); RecordCursor cursor = factory.getCursor(executionContext)) {
                 RecordMetadata metadata = factory.getMetadata();
                 rowsRead = materialize(cursor, metadata, metadata.getColumnCount(), rows, null);
-                hasBatchLimitStop = isBatchPlan && batchPlanStopsFaultAtLimit(planSink, metrics.metrics());
+                hasBatchLimitStop = isBatchPlan && batchPlanStopsFaultAtLimit(planSink, metrics.metrics(), logicalPlan);
             }
             return Outcome.ok(rowsRead, hasPushedLimit, hasEarlyExitGroupBy, hasBlockingAggregation, isBatchPlan, hasBatchLimitStop);
         } catch (SqlException e) {
@@ -3834,6 +4143,7 @@ public class QueryRunner {
             boolean hasFullHashJoin,
             boolean isOverflowPastLimit,
             boolean comparedCut,
+            boolean failedAfterCompile,
             boolean[] fpColumnMask,
             Throwable failure,
             String exceptionClass,
@@ -3841,11 +4151,15 @@ public class QueryRunner {
     ) {
 
         static Outcome error(Throwable t, String message, boolean usesParquet) {
-            return error(t, message, usesParquet, false, false);
+            return error(t, message, usesParquet, false, false, false);
         }
 
         static Outcome error(Throwable t, String message, boolean usesParquet, boolean hasFusedHashJoin, boolean isOverflowPastLimit) {
-            return new Outcome(0, false, -1, false, false, false, false, false, false, usesParquet, hasFusedHashJoin, false, false, false, isOverflowPastLimit, false, EMPTY_FP_MASK, t, t.getClass().getSimpleName(), message);
+            return error(t, message, usesParquet, hasFusedHashJoin, isOverflowPastLimit, false);
+        }
+
+        static Outcome error(Throwable t, String message, boolean usesParquet, boolean hasFusedHashJoin, boolean isOverflowPastLimit, boolean failedAfterCompile) {
+            return new Outcome(0, false, -1, false, false, false, false, false, false, usesParquet, hasFusedHashJoin, false, false, false, isOverflowPastLimit, false, failedAfterCompile, EMPTY_FP_MASK, t, t.getClass().getSimpleName(), message);
         }
 
         static Outcome ok(
@@ -3856,11 +4170,11 @@ public class QueryRunner {
                 boolean isBatchPlan,
                 boolean hasBatchLimitStop
         ) {
-            return new Outcome(rowsRead, false, -1, false, hasPushedLimit, hasEarlyExitGroupBy, hasBlockingAggregation, isBatchPlan, hasBatchLimitStop, false, false, false, false, false, false, false, EMPTY_FP_MASK, null, null, null);
+            return new Outcome(rowsRead, false, -1, false, hasPushedLimit, hasEarlyExitGroupBy, hasBlockingAggregation, isBatchPlan, hasBatchLimitStop, false, false, false, false, false, false, false, false, EMPTY_FP_MASK, null, null, null);
         }
 
         static Outcome ok(int rowsRead, boolean hasIndex, boolean usesParquet, boolean hasFusedHashJoin, boolean[] fpColumnMask, boolean comparedCut) {
-            return new Outcome(rowsRead, false, -1, hasIndex, false, false, false, false, false, usesParquet, hasFusedHashJoin, false, false, false, false, comparedCut, fpColumnMask, null, null, null);
+            return new Outcome(rowsRead, false, -1, hasIndex, false, false, false, false, false, usesParquet, hasFusedHashJoin, false, false, false, false, comparedCut, false, fpColumnMask, null, null, null);
         }
 
         static Outcome ok(int rowsRead, boolean hasEmptyTable, int aggregateRowsOverEmptyTable, boolean hasIndex, boolean usesParquet, boolean hasFusedHashJoin, boolean hasFusedEmptyInnerBuild, boolean hasStreamGroupBy, boolean hasFullHashJoin, boolean[] fpColumnMask) {
@@ -3868,7 +4182,11 @@ public class QueryRunner {
         }
 
         static Outcome ok(int rowsRead, boolean hasEmptyTable, int aggregateRowsOverEmptyTable, boolean hasIndex, boolean usesParquet, boolean hasFusedHashJoin, boolean hasFusedEmptyInnerBuild, boolean hasStreamGroupBy, boolean hasFullHashJoin, boolean comparedCut, boolean[] fpColumnMask) {
-            return new Outcome(rowsRead, hasEmptyTable, aggregateRowsOverEmptyTable, hasIndex, false, false, false, false, false, usesParquet, hasFusedHashJoin, hasFusedEmptyInnerBuild, hasStreamGroupBy, hasFullHashJoin, false, comparedCut, fpColumnMask, null, null, null);
+            return ok(rowsRead, hasEmptyTable, aggregateRowsOverEmptyTable, hasIndex, false, false, usesParquet, hasFusedHashJoin, hasFusedEmptyInnerBuild, hasStreamGroupBy, hasFullHashJoin, comparedCut, fpColumnMask);
+        }
+
+        static Outcome ok(int rowsRead, boolean hasEmptyTable, int aggregateRowsOverEmptyTable, boolean hasIndex, boolean isBatchPlan, boolean hasBatchLimitStop, boolean usesParquet, boolean hasFusedHashJoin, boolean hasFusedEmptyInnerBuild, boolean hasStreamGroupBy, boolean hasFullHashJoin, boolean comparedCut, boolean[] fpColumnMask) {
+            return new Outcome(rowsRead, hasEmptyTable, aggregateRowsOverEmptyTable, hasIndex, false, false, false, isBatchPlan, hasBatchLimitStop, usesParquet, hasFusedHashJoin, hasFusedEmptyInnerBuild, hasStreamGroupBy, hasFullHashJoin, false, comparedCut, false, fpColumnMask, null, null, null);
         }
 
         /**
@@ -3876,7 +4194,7 @@ public class QueryRunner {
          */
         Outcome comparedAboveCut() {
             return new Outcome(rowsRead, hasEmptyTable, aggregateRowsOverEmptyTable, hasIndex, hasPushedLimit, hasEarlyExitGroupBy, hasBlockingAggregation, isBatchPlan, hasBatchLimitStop,
-                    usesParquet, hasFusedHashJoin, hasFusedEmptyInnerBuild, hasStreamGroupBy, hasFullHashJoin, isOverflowPastLimit, true, fpColumnMask, failure, exceptionClass, exceptionMessage);
+                    usesParquet, hasFusedHashJoin, hasFusedEmptyInnerBuild, hasStreamGroupBy, hasFullHashJoin, isOverflowPastLimit, true, failedAfterCompile, fpColumnMask, failure, exceptionClass, exceptionMessage);
         }
     }
 

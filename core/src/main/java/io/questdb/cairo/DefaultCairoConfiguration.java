@@ -2118,6 +2118,11 @@ public class DefaultCairoConfiguration implements CairoConfiguration {
     }
 
     @Override
+    public boolean isPartitionEncoderParquetByteStreamSplitEnabled() {
+        return false;
+    }
+
+    @Override
     public boolean isPartitionEncoderParquetRawArrayEncoding() {
         return true;
     }

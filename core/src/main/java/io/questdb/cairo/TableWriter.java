@@ -2580,9 +2580,11 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                 return false;
             }
         }
-        final ObjList<TableToken> depViews = new ObjList<>(0);
-        engine.getDependentViewGraph().getDependentViews(tableToken, depViews);
-        if (depViews.size() > 0) {
+        if (engine.getDependentViewGraph().hasDependentViews(
+                tableToken,
+                engine.getMatViewStateStore(),
+                engine.getLiveViewRegistry()
+        )) {
             return false;
         }
         for (int i = 0, n = metadata.getColumnCount(); i < n; i++) {
@@ -2801,7 +2803,12 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         }
         try {
             final ObjList<TableToken> postDepViews = new ObjList<>(0);
-            engine.getDependentViewGraph().getDependentViews(tableToken, postDepViews);
+            engine.getDependentViewGraph().getDependentViewsByNameOrBaseTableId(
+                    tableToken,
+                    engine.getMatViewStateStore(),
+                    engine.getLiveViewRegistry(),
+                    postDepViews
+            );
             if (postDepViews.size() > 0) {
                 final long committedSeqTxn = txWriter.getSeqTxn();
                 for (int i = 0, n = postDepViews.size(); i < n; i++) {

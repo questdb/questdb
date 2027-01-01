@@ -94,11 +94,13 @@ pub(crate) fn encode_column_chunk_checking_ascii(
         bloom_set,
         check_ascii,
         false,
+        false,
     )
 }
 
 /// [`encode_column_chunk_checking_ascii`] with optional whole-row-group adaptive
-/// `RleDictionary` selection for columns using default encoding.
+/// `RleDictionary` / `DeltaBinaryPacked` / `ByteStreamSplit` selection for columns
+/// using default encoding.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_column_chunk_adaptive_checking_ascii(
     encoding: Encoding,
@@ -110,6 +112,7 @@ pub(crate) fn encode_column_chunk_adaptive_checking_ascii(
     bloom_set: Option<Arc<Mutex<BloomFilterBuilder>>>,
     check_ascii: bool,
     adaptive: bool,
+    adaptive_byte_stream_split: bool,
 ) -> ParquetResult<(Vec<Page>, bool)> {
     encode_column_chunk_inner(
         encoding,
@@ -121,6 +124,7 @@ pub(crate) fn encode_column_chunk_adaptive_checking_ascii(
         bloom_set,
         check_ascii,
         adaptive,
+        adaptive_byte_stream_split,
     )
 }
 
@@ -135,6 +139,7 @@ fn encode_column_chunk_inner(
     bloom_set: Option<Arc<Mutex<BloomFilterBuilder>>>,
     check_ascii: bool,
     adaptive: bool,
+    adaptive_byte_stream_split: bool,
 ) -> ParquetResult<(Vec<Page>, bool)> {
     if columns.is_empty() {
         return Err(fmt_err!(
@@ -175,6 +180,7 @@ fn encode_column_chunk_inner(
                     total_rows,
                     options.compression,
                     options.min_compression_ratio,
+                    adaptive_byte_stream_split,
                 ) {
                     encoding = selected;
                 }

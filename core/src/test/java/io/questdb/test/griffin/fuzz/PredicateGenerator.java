@@ -31,6 +31,7 @@ import io.questdb.std.str.StringSink;
 import io.questdb.test.griffin.fuzz.expr.BindContext;
 import io.questdb.test.griffin.fuzz.expr.ColumnRefExpr;
 import io.questdb.test.griffin.fuzz.expr.ExpressionGenerator;
+import io.questdb.test.griffin.fuzz.expr.FuzzConstant;
 import io.questdb.test.griffin.fuzz.types.CharType;
 import io.questdb.test.griffin.fuzz.types.ColumnKind;
 import io.questdb.test.griffin.fuzz.types.SymbolType;
@@ -139,6 +140,59 @@ public final class PredicateGenerator {
      */
     private static boolean acceptsUnquotedNumber(FuzzColumn column) {
         return column.getType() == SymbolType.INSTANCE || column.getType() == CharType.INSTANCE;
+    }
+
+    /**
+     * Numeric and temporal types that accept untyped text bind variables (via {@code setStr}
+     * without an explicit {@code ::TYPE} cast) in {@code BETWEEN} and comparison predicates.
+     */
+    private static boolean isTextBindCompatible(FuzzColumn column) {
+        return switch (column.getType().getDdl()) {
+            case "BYTE", "SHORT", "INT", "LONG", "FLOAT", "DOUBLE", "TIMESTAMP", "DATE" -> true;
+            default -> false;
+        };
+    }
+
+    /**
+     * Emits {@code col BETWEEN lo AND hi} over a numeric or temporal column. On the bind axis,
+     * emits untyped text bind placeholders ({@code :b0} / {@code :b1} without {@code ::TYPE})
+     * so string-to-numeric/temporal bind coercion in BETWEEN is exercised directly.
+     */
+    private void appendBetweenPredicate(StringSink sink, FuzzColumn anchor, String qualifier, BindContext ctx) {
+        final ColumnRefExpr col = new ColumnRefExpr(rnd, anchor, qualifier);
+        final FuzzConstant lo = anchor.getType().generateConstant(rnd);
+        final FuzzConstant hi = anchor.getType().generateConstant(rnd);
+        final boolean isNot = rnd.nextInt(4) == 0;
+        col.appendSql(sink, ctx);
+        sink.put(isNot ? " NOT BETWEEN " : " BETWEEN ");
+        if (ctx != null && lo.isBindable() && ctx.shouldBind()) {
+            sink.put(':').put(ctx.addBinding(lo.bindValue()));
+        } else {
+            sink.put(lo.literal());
+        }
+        sink.put(" AND ");
+        if (ctx != null && hi.isBindable() && ctx.shouldBind()) {
+            sink.put(':').put(ctx.addBinding(hi.bindValue()));
+        } else {
+            sink.put(hi.literal());
+        }
+    }
+
+    /**
+     * Emits {@code col <op> val} over a numeric or temporal column where the bind axis emits a
+     * bare untyped text bind ({@code :bN} without {@code ::TYPE}).
+     */
+    private void appendTextBindComparisonPredicate(StringSink sink, FuzzColumn anchor, String qualifier, BindContext ctx) {
+        final ColumnRefExpr col = new ColumnRefExpr(rnd, anchor, qualifier);
+        final String op = COMPARISON_OPS[rnd.nextInt(COMPARISON_OPS.length)];
+        final FuzzConstant val = anchor.getType().generateConstant(rnd);
+        col.appendSql(sink, ctx);
+        sink.put(' ').put(op).put(' ');
+        if (ctx != null && val.isBindable() && ctx.shouldBind()) {
+            sink.put(':').put(ctx.addBinding(val.bindValue()));
+        } else {
+            sink.put(val.literal());
+        }
     }
 
     private static void appendDay(StringSink sink, int month, int day) {
@@ -339,6 +393,14 @@ public final class PredicateGenerator {
             // for each inner comparison, so the guard doubles as its
             // precondition.
             appendNestedComparisonPredicate(sink, columns, exprGen, ctx);
+            return;
+        }
+        if (choice == 6 && isTextBindCompatible(anchor)) {
+            appendBetweenPredicate(sink, anchor, qualifier, ctx);
+            return;
+        }
+        if (choice == 7 && isTextBindCompatible(anchor)) {
+            appendTextBindComparisonPredicate(sink, anchor, qualifier, ctx);
             return;
         }
 

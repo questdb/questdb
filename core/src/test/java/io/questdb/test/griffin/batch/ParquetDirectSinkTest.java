@@ -95,6 +95,8 @@ import org.junit.Test;
 
 import java.io.File;
 import java.io.FileOutputStream;
+import java.lang.management.ManagementFactory;
+import java.lang.management.ThreadMXBean;
 import java.nio.charset.StandardCharsets;
 import java.util.Properties;
 import java.util.concurrent.CountDownLatch;
@@ -128,6 +130,7 @@ public class ParquetDirectSinkTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             ParquetPartitionSink.setMinInsertRowsForTesting(1);
             setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_COMPRESSION_CODEC, "lz4_raw");
+            setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_BYTE_STREAM_SPLIT_ENABLED, "true");
             execute("""
                     CREATE TABLE ds_adapt_src AS (
                         SELECT
@@ -3370,6 +3373,7 @@ public class ParquetDirectSinkTest extends AbstractCairoTest {
             try {
                 // Default codec is now AUTO; also enable min_compression_ratio=1.2 to exercise Page-0 short-circuit.
                 setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_MIN_COMPRESSION_RATIO, "1.2");
+                setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_BYTE_STREAM_SPLIT_ENABLED, "true");
                 Assert.assertEquals(
                         ParquetCompression.COMPRESSION_AUTO,
                         configuration.getPartitionEncoderParquetCompressionCodec()
@@ -3435,9 +3439,526 @@ public class ParquetDirectSinkTest extends AbstractCairoTest {
                 ParquetTestUtils.assertColumnsUseEncoding(autoPq.toString(), ff, ParquetEncoding.ENCODING_BYTE_STREAM_SPLIT, 3, 4);
                 ParquetTestUtils.assertColumnsUseEncoding(autoPq.toString(), ff, ParquetEncoding.ENCODING_PLAIN, 5, 6);
             } finally {
+                setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_BYTE_STREAM_SPLIT_ENABLED, "false");
                 ParquetPartitionSink.setMinInsertRowsForTesting(ParquetPartitionSink.DEFAULT_MIN_INSERT_ROWS);
             }
         });
+    }
+
+    /**
+     * P1-85: Direct Parquet sink skips adaptive BYTE_STREAM_SPLIT by default for rollback
+     * compatibility while honoring explicit {@code PARQUET(BYTE_STREAM_SPLIT)} column hints,
+     * and enables adaptive BSS when {@code cairo.partition.encoder.parquet.byte.stream.split.enabled=true}.
+     */
+    @Test
+    public void testDirectSinkByteStreamSplitDisabledByDefaultAndExplicitOverride() throws Exception {
+        assertMemoryLeak(() -> {
+            Assert.assertFalse(
+                    "BYTE_STREAM_SPLIT must default to disabled",
+                    configuration.isPartitionEncoderParquetByteStreamSplitEnabled()
+            );
+            ParquetPartitionSink.setMinInsertRowsForTesting(1);
+            try {
+                setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_COMPRESSION_CODEC, "lz4_raw");
+                execute("""
+                        CREATE TABLE ds_bss_src AS (
+                            SELECT
+                                x AS id,
+                                cast(100.0 + x * 0.0025 as DOUBLE) AS smooth_dbl,
+                                cast(50.0 + x * 0.01 as FLOAT) AS smooth_flt,
+                                rnd_double(0) * 1e6 AS explicit_bss_dbl,
+                                cast(rnd_float(0) * 1e4 as FLOAT) AS explicit_bss_flt,
+                                timestamp_sequence('2024-08-01T00:00:00.000000Z', 1_000_000L) AS ts
+                            FROM long_sequence(2_000)
+                        ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL""");
+
+                final String dstDdl = """
+                        CREATE TABLE %s (
+                            id LONG,
+                            smooth_dbl DOUBLE,
+                            smooth_flt FLOAT,
+                            explicit_bss_dbl DOUBLE PARQUET(BYTE_STREAM_SPLIT),
+                            explicit_bss_flt FLOAT PARQUET(BYTE_STREAM_SPLIT),
+                            ts TIMESTAMP
+                        ) TIMESTAMP(ts) PARTITION BY DAY WAL FORMAT PARQUET""";
+                execute(String.format(dstDdl, "ds_bss_default"));
+                execute(String.format(dstDdl, "ds_bss_enabled"));
+                TestUtils.assertEquals(
+                        dumpBatchQuery("SELECT \"column\", type FROM table_columns('ds_bss_default')"),
+                        dumpBatchQuery("SELECT \"column\", type FROM table_columns('ds_bss_src')")
+                );
+
+                // Default (false): smooth_dbl(1), smooth_flt(2) use PLAIN; explicit(3, 4) use BYTE_STREAM_SPLIT.
+                executeWithEngine(QueryEngine.BATCH, "INSERT INTO ds_bss_default SELECT * FROM ds_bss_src");
+                assertZeroWalTransactions("ds_bss_default");
+                assertAllPartitionsParquet("ds_bss_default", 1);
+
+                final FilesFacade ff = engine.getConfiguration().getFilesFacade();
+                final java.nio.file.Path defaultPq = findFirstParquetFile("ds_bss_default");
+                ParquetTestUtils.assertColumnsUseEncoding(defaultPq.toString(), ff, ParquetEncoding.ENCODING_PLAIN, 1, 2);
+                ParquetTestUtils.assertColumnsUseEncoding(defaultPq.toString(), ff, ParquetEncoding.ENCODING_BYTE_STREAM_SPLIT, 3, 4);
+
+                // Enabled (true): all four FLOAT/DOUBLE columns use BYTE_STREAM_SPLIT.
+                setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_BYTE_STREAM_SPLIT_ENABLED, "true");
+                executeWithEngine(QueryEngine.BATCH, "INSERT INTO ds_bss_enabled SELECT * FROM ds_bss_src");
+                assertZeroWalTransactions("ds_bss_enabled");
+                assertAllPartitionsParquet("ds_bss_enabled", 1);
+
+                final java.nio.file.Path enabledPq = findFirstParquetFile("ds_bss_enabled");
+                ParquetTestUtils.assertColumnsUseEncoding(enabledPq.toString(), ff, ParquetEncoding.ENCODING_BYTE_STREAM_SPLIT, 1, 2, 3, 4);
+
+                assertTableParity("ds_bss_default", "ds_bss_enabled");
+                assertNoStagingDirsUnderDbRoot();
+            } finally {
+                setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_BYTE_STREAM_SPLIT_ENABLED, "false");
+                ParquetPartitionSink.setMinInsertRowsForTesting(ParquetPartitionSink.DEFAULT_MIN_INSERT_ROWS);
+            }
+        });
+    }
+
+    /**
+     * P1-68: Direct Parquet sink must not bypass WAL when a materialized view depends on the
+     * target table by stable {@code baseTableId}, even while the base table is temporarily renamed
+     * ({@code RENAME TABLE t TO t2; INSERT INTO t2 SELECT ...; RENAME TABLE t2 TO t; REFRESH MATERIALIZED VIEW v RESUME}).
+     */
+    @Test
+    public void testDirectSinkMatViewRefreshAcrossBaseTableRename() throws Exception {
+        assertMemoryLeak(() -> {
+            ParquetPartitionSink.setMinInsertRowsForTesting(1);
+            try {
+                // Materialize source tables with exact matching schema so INSERT INTO ... SELECT *
+                // qualifies for direct Parquet commit whenever the target has no dependent views.
+                execute("""
+                        CREATE TABLE mv_ren_src1 AS (
+                            SELECT
+                                x AS id,
+                                ('S_' || (x % 8))::SYMBOL AS sym,
+                                (x * 1.5)::DOUBLE AS v,
+                                timestamp_sequence('2024-08-01T00:00:00.000000Z', 1_000_000L) AS ts
+                            FROM long_sequence(1_000)
+                        ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL""");
+                execute("""
+                        CREATE TABLE mv_ren_src2 AS (
+                            SELECT
+                                1_000 + x AS id,
+                                ('S_' || (x % 8))::SYMBOL AS sym,
+                                (x * 2.0)::DOUBLE AS v,
+                                timestamp_sequence('2024-08-02T00:00:00.000000Z', 1_000_000L) AS ts
+                            FROM long_sequence(2_000)
+                        ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL""");
+
+                execute("""
+                        CREATE TABLE mv_ren_t (
+                            id LONG,
+                            sym SYMBOL,
+                            v DOUBLE,
+                            ts TIMESTAMP
+                        ) TIMESTAMP(ts) PARTITION BY DAY WAL FORMAT PARQUET""");
+                executeWithDirectSinkDisabled("INSERT INTO mv_ren_t SELECT * FROM mv_ren_src1");
+                drainWalQueue();
+
+                execute("""
+                        CREATE MATERIALIZED VIEW mv_ren_imm AS (
+                            SELECT ts, count() AS cnt, sum(v) AS sv
+                            FROM mv_ren_t
+                            SAMPLE BY 1d
+                        ) PARTITION BY DAY""");
+                execute("""
+                        CREATE MATERIALIZED VIEW mv_ren_man WITH BASE mv_ren_t REFRESH MANUAL AS (
+                            SELECT ts, count() AS cnt, sum(v) AS sv
+                            FROM mv_ren_t
+                            SAMPLE BY 1d
+                        ) PARTITION BY DAY""");
+                drainMatViewQueue(engine);
+                drainWalQueue();
+                drainMatViewQueue(engine);
+                drainWalQueue();
+
+                assertQuery("SELECT view_status, invalidation_reason FROM materialized_views() WHERE view_name = 'mv_ren_imm'")
+                        .noLeakCheck().noRandomAccess().returns("view_status\tinvalidation_reason\nvalid\t\n");
+                assertQuery("SELECT sum(cnt) FROM mv_ren_imm")
+                        .noLeakCheck().noRandomAccess().expectSize().returns("sum\n1000\n");
+                assertQuery("SELECT sum(cnt) FROM mv_ren_man")
+                        .noLeakCheck().noRandomAccess().expectSize().returns("sum\n1000\n");
+
+                // Rename away -> drain MV invalidation -> INSERT on a brand new day (would otherwise
+                // qualify for direct Parquet commit if checked by current table name only!) ->
+                // rename back -> REFRESH MATERIALIZED VIEW ... RESUME.
+                execute("RENAME TABLE mv_ren_t TO mv_ren_t2");
+                drainWalQueue();
+                drainMatViewQueue(engine);
+                drainWalQueue();
+
+                executeWithEngine(QueryEngine.BATCH, "INSERT INTO mv_ren_t2 SELECT * FROM mv_ren_src2");
+                drainWalQueue();
+
+                execute("RENAME TABLE mv_ren_t2 TO mv_ren_t");
+                drainWalQueue();
+
+                execute("REFRESH MATERIALIZED VIEW mv_ren_imm RESUME");
+                execute("REFRESH MATERIALIZED VIEW mv_ren_man RESUME");
+                drainMatViewQueue(engine);
+                drainWalQueue();
+                execute("REFRESH MATERIALIZED VIEW mv_ren_man INCREMENTAL");
+                drainMatViewQueue(engine);
+                drainWalQueue();
+                drainMatViewQueue(engine);
+                drainWalQueue();
+
+                assertQuery("SELECT view_status, invalidation_reason FROM materialized_views() WHERE view_name = 'mv_ren_imm'")
+                        .noLeakCheck().noRandomAccess().returns("view_status\tinvalidation_reason\nvalid\t\n");
+                assertQuery("SELECT view_status, invalidation_reason FROM materialized_views() WHERE view_name = 'mv_ren_man'")
+                        .noLeakCheck().noRandomAccess().returns("view_status\tinvalidation_reason\nvalid\t\n");
+
+                final String expectedByDay = """
+                        ts\tcnt\tsv
+                        2024-08-01T00:00:00.000000Z\t1000\t750750.0
+                        2024-08-02T00:00:00.000000Z\t2000\t4002000.0
+                        """;
+                TestUtils.assertEquals(expectedByDay, dumpBatchQuery("SELECT ts, cnt, sv FROM mv_ren_imm ORDER BY ts"));
+                TestUtils.assertEquals(expectedByDay, dumpBatchQuery("SELECT ts, cnt, sv FROM mv_ren_man ORDER BY ts"));
+                assertQuery("SELECT count(), sum(cnt), sum(sv) FROM mv_ren_imm")
+                        .noLeakCheck().noRandomAccess().expectSize().returns("count\tsum\tsum1\n2\t3000\t4752750.0\n");
+                assertQuery("SELECT count(), sum(cnt), sum(sv) FROM mv_ren_man")
+                        .noLeakCheck().noRandomAccess().expectSize().returns("count\tsum\tsum1\n2\t3000\t4752750.0\n");
+
+                // An unrelated table with no dependent views running the exact same INSERT must still
+                // use direct Parquet commit (0 WAL txns).
+                execute("""
+                        CREATE TABLE mv_ren_unrelated (
+                            id LONG,
+                            sym SYMBOL,
+                            v DOUBLE,
+                            ts TIMESTAMP
+                        ) TIMESTAMP(ts) PARTITION BY DAY WAL FORMAT PARQUET""");
+                executeWithEngine(QueryEngine.BATCH, "INSERT INTO mv_ren_unrelated SELECT * FROM mv_ren_src2");
+                assertZeroWalTransactions("mv_ren_unrelated");
+                assertAllPartitionsParquet("mv_ren_unrelated", 1);
+                assertNoStagingDirsUnderDbRoot();
+            } finally {
+                ParquetPartitionSink.setMinInsertRowsForTesting(ParquetPartitionSink.DEFAULT_MIN_INSERT_ROWS);
+            }
+        });
+    }
+
+    /**
+     * P1-69: Direct Parquet sink must skip unreferenced SYMBOL columns and resolve only distinct
+     * symbols encountered in the load via read-only {@code SymbolMapReaderImpl.keyOf()}, avoiding
+     * full existing symbol table materialization on high-cardinality tables.
+     */
+    @Test
+    public void testDirectSinkLoadOnlySymbolLookupLargeExistingTable() throws Exception {
+        assertMemoryLeak(() -> {
+            ParquetPartitionSink.setMinInsertRowsForTesting(1);
+            try {
+                // Materialize source tables so SYMBOL columns carry static symbol tables required by direct sink.
+                execute("""
+                        CREATE TABLE sym_seed_src AS (
+                            SELECT
+                                x AS id,
+                                ('used_sym_' || x)::SYMBOL AS sym_used,
+                                ('omit_sym_' || x)::SYMBOL AS sym_omitted,
+                                timestamp_sequence('2024-05-01T00:00:00.000000Z', 100L) AS ts
+                            FROM long_sequence(100_000)
+                        ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL""");
+                execute("""
+                        CREATE TABLE sym_b1_src AS (
+                            SELECT
+                                100_000 + x AS id,
+                                ('used_sym_' || (1 + (x % 500)))::SYMBOL AS sym_used,
+                                timestamp_sequence('2024-05-02T00:00:00.000000Z', 1_000L) AS ts
+                            FROM long_sequence(2_000)
+                        ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL""");
+                execute("""
+                        CREATE TABLE sym_b2_src AS (
+                            SELECT
+                                200_000 + x AS id,
+                                CASE
+                                    WHEN x % 10 = 0 THEN NULL
+                                    WHEN x % 3 = 0 THEN 'brand_new_sym_' || (x % 40)
+                                    ELSE 'used_sym_' || (1 + (x % 500))
+                                END::SYMBOL AS sym_used,
+                                timestamp_sequence('2024-05-03T00:00:00.000000Z', 1_000L) AS ts
+                            FROM long_sequence(2_000)
+                        ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL""");
+                execute("""
+                        CREATE TABLE sym_b3_src AS (
+                            SELECT
+                                300_000 + x AS id,
+                                CASE
+                                    WHEN x % 11 = 0 THEN NULL
+                                    WHEN x % 4 = 0 THEN 'spilled_new_sym_' || (x % 30)
+                                    ELSE 'used_sym_' || (1 + (x % 300))
+                                END::SYMBOL AS sym_used,
+                                dateadd('d', (x % 2)::INT, '2024-05-04T00:00:00.000000Z'::TIMESTAMP) + ((2_000 - x) * 1_000L) AS ts
+                            FROM long_sequence(2_000)
+                        )""");
+
+                final String ddl = """
+                        CREATE TABLE %s (
+                            id LONG,
+                            sym_used SYMBOL CAPACITY 131072,
+                            sym_omitted SYMBOL CAPACITY 131072,
+                            ts TIMESTAMP
+                        ) TIMESTAMP(ts) PARTITION BY DAY WAL FORMAT PARQUET""";
+                execute(String.format(ddl, "sym_large_dst"));
+                execute(String.format(ddl, "sym_large_ref"));
+
+                // Seed 100,000 distinct symbols in both sym_used and sym_omitted on 2024-05-01.
+                executeWithDirectSinkDisabled("INSERT INTO sym_large_ref SELECT * FROM sym_seed_src");
+                drainWalQueue();
+                executeWithEngine(QueryEngine.BATCH, "INSERT INTO sym_large_dst SELECT * FROM sym_seed_src");
+                assertZeroWalTransactions("sym_large_dst");
+
+                // 1. Existing-symbols-only direct INSERT omitting sym_omitted (zero-copy mmap symbol table path).
+                executeWithDirectSinkDisabled("INSERT INTO sym_large_ref (id, sym_used, ts) SELECT * FROM sym_b1_src");
+                drainWalQueue();
+
+                final ThreadMXBean rawTmx = ManagementFactory.getThreadMXBean();
+                final com.sun.management.ThreadMXBean allocTmx =
+                        (rawTmx instanceof com.sun.management.ThreadMXBean t && t.isThreadAllocatedMemorySupported()) ? t : null;
+                final long allocBefore = allocTmx != null ? allocTmx.getCurrentThreadAllocatedBytes() : -1L;
+                executeWithEngine(QueryEngine.BATCH, "INSERT INTO sym_large_dst (id, sym_used, ts) SELECT * FROM sym_b1_src");
+                final long allocDelta = allocTmx != null ? allocTmx.getCurrentThreadAllocatedBytes() - allocBefore : -1L;
+                if (allocDelta >= 0L) {
+                    // Materializing 200,000 existing symbols into Java Strings + CharSequenceIntHashMap
+                    // allocates >25 MiB; load-only mmap lookup stays well below 12 MiB.
+                    Assert.assertTrue(
+                            "expected bounded load-only Java heap allocation (< 12 MiB), got " + allocDelta + " bytes",
+                            allocDelta < 12L * 1024L * 1024L
+                    );
+                }
+
+                // 2. Mix of existing + brand-new symbols + NULLs (load-only owned projected symbol table path).
+                executeWithDirectSinkDisabled("INSERT INTO sym_large_ref (id, sym_used, ts) SELECT * FROM sym_b2_src");
+                drainWalQueue();
+                executeWithEngine(QueryEngine.BATCH, "INSERT INTO sym_large_dst (id, sym_used, ts) SELECT * FROM sym_b2_src");
+
+                // 3. Unsorted spilled Mode-3 direct INSERT omitting sym_omitted with existing + new symbols + NULLs.
+                executeWithDirectSinkDisabled("INSERT INTO sym_large_ref (id, sym_used, ts) SELECT * FROM sym_b3_src");
+                drainWalQueue();
+                ParquetPartitionSink.setSpillThresholdBytesForTesting(64L * 1024L);
+                try {
+                    executeWithEngine(QueryEngine.BATCH, "INSERT INTO sym_large_dst (id, sym_used, ts) SELECT * FROM sym_b3_src");
+                } finally {
+                    ParquetPartitionSink.setSpillThresholdBytesForTesting(-1L);
+                }
+
+                // All 4 loads committed directly with zero WAL transactions and zero leaked pooled TableReaders!
+                assertZeroWalTransactions("sym_large_dst");
+                assertAllPartitionsParquet("sym_large_dst", 5);
+                assertNoStagingDirsUnderDbRoot();
+                Assert.assertEquals("pooled TableReader must be released after direct commit", 0, engine.getBusyReaderCount());
+
+                // 4. Fallback drainToWriter path after staging with pooled symbol TableReader must also release the reader.
+                final AtomicBoolean injectedConcurrent = new AtomicBoolean(false);
+                ParquetPartitionSink.setAfterStageBeforePublishHookForTesting(() -> {
+                    if (injectedConcurrent.compareAndSet(false, true)) {
+                        final TableToken tok = engine.verifyTableName("sym_large_dst");
+                        try (TableWriterAPI ww = engine.getWalWriter(tok)) {
+                            final TableWriter.Row row = ww.newRow(1_715_299_200_000_000L); // 2024-05-10
+                            row.putLong(0, 999_999L);
+                            row.putSym(1, "used_sym_1");
+                            row.append();
+                            ww.commit();
+                        }
+                    }
+                });
+                try {
+                    executeWithEngine(
+                            QueryEngine.BATCH,
+                            "INSERT INTO sym_large_dst (id, sym_used, ts) SELECT id + 400_000, sym_used, dateadd('d', 7, ts) FROM sym_b1_src"
+                    );
+                } finally {
+                    ParquetPartitionSink.setAfterStageBeforePublishHookForTesting(null);
+                }
+                drainWalQueue();
+                Assert.assertTrue("fallback hook must have fired", injectedConcurrent.get());
+                Assert.assertEquals("pooled TableReader must be released after fallback drain", 0, engine.getBusyReaderCount());
+                assertNoStagingDirsUnderDbRoot();
+
+                // Verify exact aggregate parity across days 1..5 and omitted column stays NULL on days 2..5.
+                final String aggSql = """
+                        SELECT
+                            timestamp_floor('d', ts) AS d,
+                            count() AS c,
+                            count(sym_used) AS c_used,
+                            count_distinct(sym_used) AS cd_used,
+                            count(sym_omitted) AS c_omit,
+                            count_distinct(sym_omitted) AS cd_omit
+                        FROM %s
+                        WHERE ts < '2024-05-06'
+                        GROUP BY d
+                        ORDER BY d""";
+                Assert.assertEquals(
+                        dumpBatchQuery(String.format(aggSql, "sym_large_ref")),
+                        dumpBatchQuery(String.format(aggSql, "sym_large_dst"))
+                );
+                // Row-level parity on the 3 incremental days (6,000 rows).
+                final String detailSql = "SELECT id, sym_used, sym_omitted, ts FROM %s WHERE ts >= '2024-05-02' AND ts < '2024-05-06' ORDER BY ts, id";
+                Assert.assertEquals(
+                        dumpBatchQuery(String.format(detailSql, "sym_large_ref")),
+                        dumpBatchQuery(String.format(detailSql, "sym_large_dst"))
+                );
+                assertQuery("SELECT count() FROM sym_large_dst WHERE ts >= '2024-05-09'")
+                        .noLeakCheck().noRandomAccess().expectSize().returns("count\n2001\n");
+            } finally {
+                ParquetPartitionSink.setSpillThresholdBytesForTesting(-1L);
+                ParquetPartitionSink.setMinInsertRowsForTesting(ParquetPartitionSink.DEFAULT_MIN_INSERT_ROWS);
+            }
+        });
+    }
+
+    /**
+     * P1-70: Tight {@code cairo.query.memory.limit.bytes} (16-32 MiB) on random-order multi-day
+     * direct Parquet loads (both narrow/long-VARCHAR and wide multi-column tables) must spill cleanly
+     * without exceeding the query memory tracker limit and commit directly with exact WAL parity.
+     */
+    @Test
+    public void testDirectSinkTightQueryMemoryLimitRandomOrderWideAndLongText() throws Exception {
+        assertMemoryLeak(() -> {
+            ParquetPartitionSink.setMinInsertRowsForTesting(1);
+            try {
+                // Case A: Random-order 30,000 rows across 4 days (~10 MiB raw VARCHAR) under 16 MiB real query limit.
+                execute("""
+                        CREATE TABLE tight_narrow_src AS (
+                            SELECT
+                                x AS id,
+                                dateadd('d', (rnd_int(0, 3, 0))::INT, '2024-08-01T00:00:00.000000Z'::TIMESTAMP)
+                                    + rnd_long(0, 86_000_000_000L, 0) AS ts,
+                                ('S_' || (x % 32))::SYMBOL AS sym,
+                                ('payload_' || lpad(x::VARCHAR, 280, 'v'))::VARCHAR AS vc
+                            FROM long_sequence(30_000)
+                        )""");
+                execute("CREATE TABLE tight_narrow_ref (id LONG, ts TIMESTAMP, sym SYMBOL, vc VARCHAR) TIMESTAMP(ts) PARTITION BY DAY WAL FORMAT PARQUET");
+                execute("CREATE TABLE tight_narrow_dst (id LONG, ts TIMESTAMP, sym SYMBOL, vc VARCHAR) TIMESTAMP(ts) PARTITION BY DAY WAL FORMAT PARQUET");
+                executeWithDirectSinkDisabled("INSERT INTO tight_narrow_ref SELECT * FROM tight_narrow_src");
+                drainWalQueue();
+
+                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 16L * 1024L * 1024L);
+                try {
+                    executeWithEngine(QueryEngine.BATCH, "INSERT INTO tight_narrow_dst SELECT * FROM tight_narrow_src");
+                } finally {
+                    setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0L);
+                }
+
+                assertZeroWalTransactions("tight_narrow_dst");
+                assertAllPartitionsParquet("tight_narrow_dst", 4);
+                final String narrowCheck = "SELECT timestamp_floor('d', ts) AS d, count(), sum(id), count_distinct(sym), min(vc), max(vc) FROM %s GROUP BY d ORDER BY d";
+                Assert.assertEquals(
+                        dumpBatchQuery(String.format(narrowCheck, "tight_narrow_ref")),
+                        dumpBatchQuery(String.format(narrowCheck, "tight_narrow_dst"))
+                );
+
+                // Case B: Random-order wide 32-column table with 600B VARCHARs under 32 MiB real query limit.
+                final StringBuilder srcCols = new StringBuilder();
+                final StringBuilder dstCols = new StringBuilder();
+                srcCols.append("x AS id, ");
+                srcCols.append("dateadd('d', (rnd_int(0, 2, 0))::INT, '2024-09-01T00:00:00.000000Z'::TIMESTAMP) + rnd_long(0, 86_000_000_000L, 0) AS ts, ");
+                srcCols.append("('W_' || (x % 24))::SYMBOL AS sym, ");
+                srcCols.append("('a_' || lpad(x::VARCHAR, 580, 'a'))::VARCHAR AS vc1, ");
+                srcCols.append("('b_' || lpad(x::VARCHAR, 580, 'b'))::VARCHAR AS vc2");
+                dstCols.append("id LONG, ts TIMESTAMP, sym SYMBOL, vc1 VARCHAR, vc2 VARCHAR");
+                for (int i = 0; i < 27; i++) {
+                    if (i % 3 == 0) {
+                        srcCols.append(", (x + ").append(i).append(") AS l").append(i);
+                        dstCols.append(", l").append(i).append(" LONG");
+                    } else if (i % 3 == 1) {
+                        srcCols.append(", (x * 0.125 + ").append(i).append(") AS d").append(i);
+                        dstCols.append(", d").append(i).append(" DOUBLE");
+                    } else {
+                        srcCols.append(", ((x + ").append(i).append(") % 1000)::INT AS i").append(i);
+                        dstCols.append(", i").append(i).append(" INT");
+                    }
+                }
+                execute("CREATE TABLE tight_wide_src AS (SELECT " + srcCols + " FROM long_sequence(10_000))");
+                execute("CREATE TABLE tight_wide_ref (" + dstCols + ") TIMESTAMP(ts) PARTITION BY DAY WAL FORMAT PARQUET");
+                execute("CREATE TABLE tight_wide_dst (" + dstCols + ") TIMESTAMP(ts) PARTITION BY DAY WAL FORMAT PARQUET");
+                executeWithDirectSinkDisabled("INSERT INTO tight_wide_ref SELECT * FROM tight_wide_src");
+                drainWalQueue();
+
+                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 32L * 1024L * 1024L);
+                try {
+                    executeWithEngine(QueryEngine.BATCH, "INSERT INTO tight_wide_dst SELECT * FROM tight_wide_src");
+                } finally {
+                    setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0L);
+                }
+
+                assertZeroWalTransactions("tight_wide_dst");
+                assertAllPartitionsParquet("tight_wide_dst", 3);
+                final String wideCheck = "SELECT timestamp_floor('d', ts) AS d, count(), sum(id), sum(l0), round(sum(d1), 2), sum(i2), min(vc1), max(vc2) FROM %s GROUP BY d ORDER BY d";
+                Assert.assertEquals(
+                        dumpBatchQuery(String.format(wideCheck, "tight_wide_ref")),
+                        dumpBatchQuery(String.format(wideCheck, "tight_wide_dst"))
+                );
+                assertNoStagingDirsUnderDbRoot();
+            } finally {
+                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0L);
+                ParquetPartitionSink.setMinInsertRowsForTesting(ParquetPartitionSink.DEFAULT_MIN_INSERT_ROWS);
+            }
+        });
+    }
+
+    /**
+     * P1-70 & P1-72: Verify dynamic hard memory cap scales above the legacy 128 MiB cap when RAM
+     * allows, clamps under tight query memory limits, and disables RAM spill pool under tight limits.
+     */
+    @Test
+    public void testDirectSinkDynamicHardMemCapAndRamSpillBudget() {
+        final long mib = 1024L * 1024L;
+        final long gib = 1024L * mib;
+        try {
+            // Sub-1MiB limit returns Long.MAX_VALUE so tiny-limit OOM enforcement tests hit MemoryTracker directly.
+            Assert.assertEquals(Long.MAX_VALUE, ParquetPartitionSink.resolveHardMemCapBytesForTesting(512L * 1024L));
+            // Tight 32 MiB limit clamps hard cap to 1/4 = 8 MiB.
+            Assert.assertEquals(8L * mib, ParquetPartitionSink.resolveHardMemCapBytesForTesting(32L * mib));
+            // 2 MiB limit clamps to 2 MiB / 4 = 512 KiB (MIN_STREAM_FLUSH_BYTES floor).
+            Assert.assertEquals(512L * 1024L, ParquetPartitionSink.resolveHardMemCapBytesForTesting(2L * mib));
+            // 1 MiB limit also clamps to floor of 512 KiB.
+            Assert.assertEquals(512L * 1024L, ParquetPartitionSink.resolveHardMemCapBytesForTesting(mib));
+
+            // Unlimited / large limit scales dynamically within [128 MiB, 2 GiB].
+            final long unlimitedCap = ParquetPartitionSink.resolveHardMemCapBytesForTesting(0L);
+            Assert.assertTrue(
+                    "unlimited hard cap must be within [128 MiB, 2 GiB], got " + unlimitedCap,
+                    unlimitedCap >= 128L * mib && unlimitedCap <= 2L * gib
+            );
+            final long largeLimitCap = ParquetPartitionSink.resolveHardMemCapBytesForTesting(16L * gib);
+            Assert.assertEquals(unlimitedCap, largeLimitCap);
+
+            // Explicit test override still wins over dynamic cap.
+            ParquetPartitionSink.setSpillThresholdBytesForTesting(256L * 1024L);
+            Assert.assertEquals(256L * 1024L, ParquetPartitionSink.resolveHardMemCapBytesForTesting(0L));
+            Assert.assertEquals(256L * 1024L, ParquetPartitionSink.resolveHardMemCapBytesForTesting(32L * mib));
+            ParquetPartitionSink.setSpillThresholdBytesForTesting(-1L);
+
+            // P1-70 RAM spill pool budget: disabled (0) under tight (< 128 MiB) query memory limits,
+            // bounded to <= (limit - 2 * rawSpillBudget) / 4 under moderate limits, and overflow-safe at Long.MAX_VALUE.
+            Assert.assertEquals(0L, ParquetPartitionSink.resolveRamSpillBudgetBytesForTesting(4L * mib, 16L * mib));
+            Assert.assertEquals(0L, ParquetPartitionSink.resolveRamSpillBudgetBytesForTesting(4L * mib, 64L * mib));
+            final long modRamBudget = ParquetPartitionSink.resolveRamSpillBudgetBytesForTesting(16L * mib, 256L * mib);
+            Assert.assertTrue(
+                    "moderate-limit RAM spill budget must be in [0, 56 MiB], got " + modRamBudget,
+                    modRamBudget >= 0L && modRamBudget <= 56L * mib
+            );
+            final long maxLimitRamBudget = ParquetPartitionSink.resolveRamSpillBudgetBytesForTesting(16L * mib, Long.MAX_VALUE);
+            Assert.assertTrue(
+                    "Long.MAX_VALUE query limit must not overflow RAM spill budget, got " + maxLimitRamBudget,
+                    maxLimitRamBudget >= 0L
+            );
+            Assert.assertEquals(
+                    "rawSpillBudgetBytes >= remaining/2 must not overflow and must return 0",
+                    0L,
+                    ParquetPartitionSink.resolveRamSpillBudgetBytesForTesting((Long.MAX_VALUE >>> 1) + 1L, Long.MAX_VALUE)
+            );
+            final long maxHardCap = ParquetPartitionSink.resolveHardMemCapBytesForTesting(Long.MAX_VALUE);
+            Assert.assertTrue(
+                    "Long.MAX_VALUE query limit must yield valid hard mem cap, got " + maxHardCap,
+                    maxHardCap >= 128L * mib && maxHardCap <= 2L * gib
+            );
+        } finally {
+            ParquetPartitionSink.setSpillThresholdBytesForTesting(-1L);
+        }
     }
 
     private java.nio.file.Path findFirstParquetFile(String tableName) throws Exception {

@@ -3491,6 +3491,7 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
             }
             final boolean hasSchemaChange = hasMissingColumns || mappedParquetColumns < parquetColumnCount || hasTypeConvertedColumns;
             final boolean rawArrayEncoding = configuration.isPartitionEncoderParquetRawArrayEncoding();
+            final boolean byteStreamSplitEnabled = configuration.isPartitionEncoderParquetByteStreamSplitEnabled();
             final boolean forceFullReencode = hasLegacyRequiredNoSentinelColumn(parquetMeta, parquetColumnCount)
                     || (hasSchemaChange && hasMismatchedArrayEncoding(parquetMeta, metadata, tableToParquetIdx, rawArrayEncoding));
             final boolean isFullyMaterialized = hasSchemaChange || forceFullReencode;
@@ -3560,7 +3561,8 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                     0L,
                     parquetMetaReader.getFileSize(),
                     parquetFileSize,
-                    seqTxn
+                    seqTxn,
+                    byteStreamSplitEnabled
             );
             partitionUpdater.setSourceParquetMeta(parquetMetaReader.getAddr(), parquetMetaReader.getResolvedFileSize());
             // compaction moves no row: the output keeps every column top, as the source has it
@@ -7062,7 +7064,8 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                 updaterParquetMetaFileSize, // parse anchor (committed head from _txn)
                 parquetMetaReader.getFileSize(), // append base (_pm header at offset 0)
                 parquetFileSize, // existing parquet data-file size (gates first-time vs incremental)
-                seqTxn
+                seqTxn,
+                cairoConfiguration.isPartitionEncoderParquetByteStreamSplitEnabled()
         );
         // a row group written with a dedup sort claim records the keys of its first and last rows
         TableUtils.collectDedupKeyIds(tableWriter.getMetadata(), ctx.getDedupKeyIds());
@@ -8893,6 +8896,7 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
             final int dataPageSize = configuration.getPartitionEncoderParquetDataPageSize();
             final boolean statisticsEnabled = configuration.isPartitionEncoderParquetStatisticsEnabled();
             final boolean rawArrayEncoding = configuration.isPartitionEncoderParquetRawArrayEncoding();
+            final boolean byteStreamSplitEnabled = configuration.isPartitionEncoderParquetByteStreamSplitEnabled();
             final int parquetVersion = configuration.getPartitionEncoderParquetVersion();
             final double minCompressionRatio = configuration.getPartitionEncoderParquetMinCompressionRatio();
 
@@ -8935,7 +8939,8 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                     dedupSortVersion,
                     dedupKeyIds.getAddress(),
                     (int) dedupKeyIds.size(),
-                    false
+                    false,
+                    byteStreamSplitEnabled
             );
 
             parquetFileSize = ff.length(parquetPath.$());
