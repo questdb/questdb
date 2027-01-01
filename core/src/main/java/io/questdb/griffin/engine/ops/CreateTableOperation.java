@@ -73,6 +73,10 @@ public interface CreateTableOperation extends TableStructure, Operation {
 
     boolean ignoreIfExists();
 
+    default boolean isBatchExplicit() {
+        return false;
+    }
+
     /**
      * Whether the table requires the designated timestamp of its SELECT: it has no TIMESTAMP clause of its own and
      * is not an unpartitioned parquet export table.

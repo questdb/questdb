@@ -212,6 +212,10 @@ public abstract class RebuildColumnBase implements Closeable, Mutable {
         path.trimTo(rootLen).concat(TableUtils.META_FILE_NAME);
         try (TableReaderMetadata metadata = new TableReaderMetadata(configuration)) {
             metadata.loadMetadata(path.$());
+            if (metadata.getWriteMode() == TableWriteMode.DELTA_RUNS) {
+                throw CairoException.nonCritical()
+                        .put("cannot reindex Delta table [path=").put(path.trimTo(rootLen)).put(']');
+            }
             // Resolve column id if the column name specified
             final int columnIndex;
             if (columnName != null) {

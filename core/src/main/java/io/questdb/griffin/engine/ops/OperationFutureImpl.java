@@ -95,9 +95,9 @@ class OperationFutureImpl extends AbstractSelfReturningObject<OperationFutureImp
         if (eventSubSeq != null) {
             engine.getMessageBus().getTableWriterEventFanOut().remove(eventSubSeq);
             eventSubSeq = null;
-            correlationId = -1;
-            tableToken = null;
         }
+        correlationId = -1;
+        tableToken = null;
         asyncWriterCommand = Misc.free(asyncWriterCommand);
 
         if (!closing) {

@@ -109,6 +109,26 @@ public final class QwpSymbolColumnCursor implements QwpColumnCursor {
         resetRowPosition();
     }
 
+    public int getDecodedIndex(int valueIndex) {
+        return decodedIndices.getQuick(valueIndex);
+    }
+
+    public int getDictionarySize() {
+        return dictionarySize;
+    }
+
+    public DirectUtf8Sequence getDictionaryUtf8(int index) {
+        return dictionaryUtf8.getQuick(index);
+    }
+
+    public long getNullBitmapAddress() {
+        return nullBitmapAddress;
+    }
+
+    public int getValueCount() {
+        return valueCount;
+    }
+
     @TestOnly
     public int getDecodedIndexCacheCapacity() {
         return decodedIndices.capacity();

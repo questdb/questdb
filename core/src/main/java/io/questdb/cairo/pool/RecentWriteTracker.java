@@ -600,8 +600,8 @@ public class RecentWriteTracker {
         TXN,
         DELTA;
 
-        public static RowCountSource of(TxReader reader) {
-            return reader.hasAnyDelta() ? DELTA : TXN;
+        public static RowCountSource of(@NotNull TableToken tableToken, @NotNull TxReader reader) {
+            return reader.hasAnyDelta() || (tableToken.isDelta() && reader.getPartitionCount() > 0) ? DELTA : TXN;
         }
     }
 

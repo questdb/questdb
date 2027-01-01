@@ -126,6 +126,17 @@ public class Utf8SequenceIntHashMap extends AbstractUtf8SequenceHashSet {
         }
     }
 
+    /**
+     * Keeps the first {@code size} keys in the order they were added and removes the later ones. The cost depends on
+     * the number of removed keys only.
+     */
+    public void truncate(int size) {
+        for (int i = list.size() - 1; i >= size; i--) {
+            super.removeAt(keyIndex(list.getQuick(i)));
+            list.remove(i);
+        }
+    }
+
     public int valueAt(int index) {
         return index < 0 ? valueAtQuick(index) : noEntryValue;
     }

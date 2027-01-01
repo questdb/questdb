@@ -118,6 +118,7 @@ public class TableSnapshotRestore implements QuietCloseable {
     private MemoryCMARW memFile = Vm.getCMARWInstance();
     private Path partitionCleanPath;
     private DateFormat partitionDirFmt;
+    private long partitionKeepTxnLimit;
     private int pathTableLen;
     private TableReaderMetadata tableMetadata;
     private TxWriter txWriter;
@@ -439,6 +440,21 @@ public class TableSnapshotRestore implements QuietCloseable {
             boolean rebuildPartitionColumnIndexes,
             boolean isRemoteCleared
     ) {
+        rebuildTableFiles(tablePath, recoveredSymbolFiles, rebuildPartitionColumnIndexes, isRemoteCleared, false);
+    }
+
+    /**
+     * Like {@link #rebuildTableFiles(Path, AtomicInteger, boolean, boolean)}. {@code isDeltaHistoryKept} keeps the
+     * partition versions that a {@link TableWriteMode#DELTA_RUNS} table removed before the snapshot: their
+     * transactions can still be needed. The next write to the table purges them once they are not.
+     */
+    public void rebuildTableFiles(
+            Path tablePath,
+            AtomicInteger recoveredSymbolFiles,
+            boolean rebuildPartitionColumnIndexes,
+            boolean isRemoteCleared,
+            boolean isDeltaHistoryKept
+    ) {
         pathTableLen = tablePath.size();
         try {
             if (tableMetadata == null) {
@@ -540,6 +556,10 @@ public class TableSnapshotRestore implements QuietCloseable {
                 // Remove non-attached partitions
                 LOG.debug().$("purging non attached partitions [path=").$(tablePath.$()).I$();
                 partitionCleanPath = tablePath; // parameter for `removePartitionDirsNotAttached`
+                // A version named at or above the restored txn was created after the snapshot, so it always goes.
+                partitionKeepTxnLimit = isDeltaHistoryKept && tableMetadata.getWriteMode() == TableWriteMode.DELTA_RUNS
+                        ? txWriter.getTxn()
+                        : Long.MIN_VALUE;
                 this.partitionDirFmt = PartitionBy.getPartitionDirFormatMethod(
                         tableMetadata.getTimestampType(),
                         tableMetadata.getPartitionBy()
@@ -627,7 +647,7 @@ public class TableSnapshotRestore implements QuietCloseable {
             TableUtils.resetTodoLog(ff, dstPath, dstPathLen, memFile);
 
             // Rebuild symbol files and other table-specific processing
-            rebuildTableFiles(dstPath.trimTo(dstPathLen), symbolFilesCount, rebuildPartitionColumnIndexes);
+            rebuildTableFiles(dstPath.trimTo(dstPathLen), symbolFilesCount, rebuildPartitionColumnIndexes, false, true);
         }
 
         // Handle WAL-specific processing
@@ -2084,7 +2104,7 @@ public class TableSnapshotRestore implements QuietCloseable {
                     txn = Numbers.parseLong(utf8Sink, txnSep + 1, utf8Sink.size());
                 }
                 long dirTimestamp = partitionDirFmt.parse(utf8Sink.asAsciiCharSequence(), 0, txnSep, EN_LOCALE);
-                if (txWriter.getPartitionNameTxnByPartitionTimestamp(dirTimestamp) == txn) {
+                if (txn < partitionKeepTxnLimit || txWriter.getPartitionNameTxnByPartitionTimestamp(dirTimestamp) == txn) {
                     return;
                 }
                 if (!ff.unlinkOrRemove(partitionCleanPath, LOG)) {

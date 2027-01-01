@@ -288,7 +288,9 @@ public class ShowPartitionsRecordCursorFactory extends AbstractRecordCursorFacto
          */
         private boolean isDeltaParquetBase() {
             final int kind = deltaStats.getBaseSource().getKind();
-            return kind == PartitionFrameSource.PARQUET || kind == PartitionFrameSource.REMOTE_PARQUET;
+            return kind == PartitionFrameSource.PARQUET
+                    || kind == PartitionFrameSource.REMOTE_PARQUET
+                    || kind == PartitionFrameSource.BASE_LOCAL_PARQUET;
         }
 
         /**
@@ -346,7 +348,10 @@ public class ShowPartitionsRecordCursorFactory extends AbstractRecordCursorFacto
                 final long partitionNameTxn = tableTxReader.getPartitionNameTxn(partitionIndex);
                 if (isDeltaParquet) {
                     // A Delta base replacement updates neither _txn nor _pm, so read the catalog's base.
-                    TableUtils.setPathForNativePartition(path, timestampType, partitionBy, timestamp, deltaStats.getBaseSource().getPartitionNameTxn());
+                    final long sourceNameTxn = deltaStats.getBaseSource().getKind() == PartitionFrameSource.BASE_LOCAL_PARQUET
+                            ? partitionNameTxn
+                            : deltaStats.getBaseSource().getPartitionNameTxn();
+                    TableUtils.setPathForNativePartition(path, timestampType, partitionBy, timestamp, sourceNameTxn);
                     openDeltaParquetMeta(path);
                     path.trimTo(rootLen);
                     TableUtils.setPathForNativePartition(path, timestampType, partitionBy, timestamp, partitionNameTxn);
@@ -451,10 +456,14 @@ public class ShowPartitionsRecordCursorFactory extends AbstractRecordCursorFacto
             }
 
             final long baseRows = numRows;
+            // A Delta table counts no base rows in _txn. An unreadable base may hold rows.
+            final boolean hasBaseRows = isDeltaParquet
+                    ? parquetMetaReader == null || !parquetMetaReader.isOpen() || parquetMetaReader.getRowGroupCount() > 0
+                    : baseRows > 0L;
             partitionSize = ff.getDirSize(path);
             partitionSizeSink.clear();
             SizePrettyFunctionFactory.toSizePretty(partitionSizeSink, partitionSize);
-            if (PartitionBy.isPartitioned(partitionBy) && baseRows > 0L) {
+            if (PartitionBy.isPartitioned(partitionBy) && hasBaseRows) {
                 if ((isParquet || isDeltaParquet) && parquetMetaReader != null && parquetMetaReader.isOpen()) {
                     int tsIndex = parquetMetaReader.getDesignatedTimestampColumnIndex();
                     int rowGroupCount = parquetMetaReader.getRowGroupCount();
@@ -496,7 +505,7 @@ public class ShowPartitionsRecordCursorFactory extends AbstractRecordCursorFacto
             if (hasDelta) {
                 numRows = deltaStats.getRowCount();
                 // Preserve unknown base bounds when its timestamp source is unavailable.
-                if (baseRows == 0) {
+                if (!hasBaseRows) {
                     if (deltaStats.getMinTimestamp() != Long.MAX_VALUE) {
                         minTimestamp = deltaStats.getMinTimestamp();
                         maxTimestamp = deltaStats.getMaxTimestamp();
@@ -517,12 +526,13 @@ public class ShowPartitionsRecordCursorFactory extends AbstractRecordCursorFacto
             final PartitionFrameSource source = deltaStats.getBaseSource();
             final long committedBytes = source.getMetadataCommittedBytes();
             final int dirLen = partitionDirPath.size();
+            source.appendBasePath(partitionDirPath);
             partitionDirPath.concat(source.getMetadataSlot() == 0 ? TableUtils.PARQUET_METADATA_FILE_NAME : TableUtils.PARQUET_METADATA_B_FILE_NAME).$();
             try {
                 if (parquetMetaReader == null) {
                     parquetMetaReader = new ParquetMetaFileReader();
                 }
-                final long fd = TableUtils.openRO(ff, partitionDirPath.$(), LOG);
+                final long fd = TableUtils.openRONoCache(ff, partitionDirPath.$(), LOG);
                 try {
                     final long available = ff.length(fd);
                     if (committedBytes <= 0 || available < committedBytes) {

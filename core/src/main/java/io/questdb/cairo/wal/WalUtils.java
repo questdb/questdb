@@ -135,6 +135,22 @@ public class WalUtils {
     // maxBaseSeqTxn (>= 0) and from the not-found / unreadable result (-1).
     private static final long LV_SCAN_CONTINUE = Long.MIN_VALUE;
 
+    public static void checkWalId(int walId) {
+        if (walId == 0 || walId < MIN_WAL_ID) {
+            throw CairoException.critical(0).put("unsupported sequencer transaction kind [walId=").put(walId).put(']');
+        }
+    }
+
+    public static void checkWalId(int walId, TableToken tableToken, long seqTxn) {
+        if (walId == 0 || walId < MIN_WAL_ID) {
+            throw CairoException.critical(0)
+                    .put("unsupported sequencer transaction kind [table=").put(tableToken)
+                    .put(", seqTxn=").put(seqTxn)
+                    .put(", walId=").put(walId)
+                    .put(']');
+        }
+    }
+
     /**
      * Builds a complete rebased table in the staging directory {@code dstDir} for
      * {@code ALTER TABLE ... REBASE WAL}: clones the source table's data (hard-links the immutable

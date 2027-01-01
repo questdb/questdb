@@ -26,6 +26,7 @@ package io.questdb.test.griffin;
 
 import io.questdb.cairo.MapWriter;
 import io.questdb.cairo.SymbolMapWriter;
+import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableWriter;
 import io.questdb.griffin.SqlException;
 import io.questdb.std.MemoryTag;
@@ -50,6 +51,39 @@ public class AlterTableAlterSymbolColumnCacheFlagTest extends AbstractCairoTest 
     @Test
     public void testAlterFlagInNonSymbolColumn() throws Exception {
         assertFailure("alter table x alter column b cache", 27, "cache is only supported for symbol type");
+    }
+
+    @Test
+    public void testAlterSymbolCacheFlagRepairsStaleMeta() throws Exception {
+        assertMemoryLeak(() -> {
+            int idx = 0;
+            for (String wal : new String[]{"BYPASS WAL", "WAL"}) {
+                for (boolean target : new boolean[]{true, false}) {
+                    final String table = "repair_cache_" + idx++;
+                    execute("CREATE TABLE " + table + " (s SYMBOL " + (target ? "NOCACHE" : "CACHE")
+                            + ", v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY " + wal);
+                    execute("INSERT INTO " + table + " VALUES ('a', 1, '2024-01-01'), ('b', 2, '2024-01-01')");
+                    drainWalQueue();
+
+                    // Simulate a crash that updated the symbol map header before the _meta swap completed.
+                    try (TableWriter writer = getWriter(table)) {
+                        writer.getSymbolMapWriter(0).updateCacheFlag(target);
+                    }
+                    engine.releaseAllWriters();
+                    engine.releaseAllReaders();
+
+                    execute("ALTER TABLE " + table + " ALTER COLUMN s " + (target ? "CACHE" : "NOCACHE"));
+                    drainWalQueue();
+                    engine.releaseAllWriters();
+                    engine.releaseAllReaders();
+
+                    try (TableReader reader = getReader(table)) {
+                        Assert.assertEquals(target, reader.getSymbolMapReader(0).isCached());
+                        Assert.assertEquals(target, reader.getMetadata().getColumnMetadata(0).isSymbolCacheFlag());
+                    }
+                }
+            }
+        });
     }
 
     @Test

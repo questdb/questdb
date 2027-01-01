@@ -33,9 +33,34 @@ import io.questdb.std.str.Path;
 public interface PartitionDeltaWriter extends QuietCloseable {
 
     /**
-     * Stops background work on a removed partition version while old readers finish.
+     * Builds the index on {@code columnIndex}, as table metadata now defines it, in every partition's catalog over
+     * every row the catalog holds, and makes it visible from {@code seqTxn}. A replay of the same {@code seqTxn} finds
+     * it and returns. {@code isNewColumn} says that the column was added at {@code seqTxn}, so no row holds a value yet.
      */
-    default void cancel(Path partitionDir) {
+    default void addIndex(
+            TableWriter writer,
+            int columnIndex,
+            long seqTxn,
+            boolean isNewColumn
+    ) {
+        throw CairoException.critical(0).put("Delta index creation is not supported [table=").put(writer.getTableToken()).put(']');
+    }
+
+    /**
+     * Stops background work on a removed partition version while old readers finish. Like {@link #purge},
+     * it leaves a version alone while a replicating primary still has to upload the transactions it holds.
+     */
+    default void cancel(CairoEngine engine, TableToken tableToken, Path partitionDir) {
+    }
+
+    /**
+     * Variant of {@link #cancel(CairoEngine, TableToken, Path)} that tells the Delta writer when
+     * {@code partitionDir} is a rollback orphan ({@code txn >= lastCommittedTxn}) that was never
+     * committed to {@code _txn} (or accepted by the sequencer after Delta recovery), so no uploader
+     * can depend on it.
+     */
+    default void cancel(CairoEngine engine, TableToken tableToken, Path partitionDir, boolean isRollbackOrphan) {
+        cancel(engine, tableToken, partitionDir);
     }
 
     @Override
@@ -75,9 +100,19 @@ public interface PartitionDeltaWriter extends QuietCloseable {
 
     /**
      * Releases the Delta state of a removed partition version before its directory is deleted.
-     * Returns false to keep the directory for the next purge pass.
+     * Returns false to keep the directory for the next purge pass, e.g. while a replicating
+     * primary still has to upload the transactions it holds.
      */
-    boolean purge(Path partitionDir);
+    boolean purge(CairoEngine engine, TableToken tableToken, Path partitionDir);
+
+    /**
+     * Variant of {@link #purge(CairoEngine, TableToken, Path)} that skips the uploader retention
+     * check for rollback orphans ({@code txn >= lastCommittedTxn}) that were never committed to
+     * {@code _txn} or accepted by the sequencer.
+     */
+    default boolean purge(CairoEngine engine, TableToken tableToken, Path partitionDir, boolean isRollbackOrphan) {
+        return purge(engine, tableToken, partitionDir);
+    }
 
     /**
      * Writes the physical base the catalog selects at the writer's current sequence transaction.

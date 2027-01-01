@@ -158,6 +158,9 @@ public final class TableUtils {
     public static final short META_FORMAT_MINOR_VERSION_SYMBOL_CAPACITY = 1;
     public static final short META_FORMAT_MINOR_VERSION_TABLE_FORMAT = 2;
     public static final short META_FORMAT_MINOR_VERSION_TTL = 1;
+    // A Delta-mode table keeps this _meta version for life. It is above ColumnType.MAX_STORAGE_VERSION, so builds
+    // without Delta tables refuse to open one.
+    public static final int META_FORMAT_VERSION_DELTA = 435;
     /**
      * Marks a whole LOGICAL partition's merge - every folder of one period, the main directory and all its splits,
      * copied into one - staged next to the source directories before the writer has agreed to swap it in. Named
@@ -185,6 +188,7 @@ public final class TableUtils {
     public static final long META_OFFSET_TTL_HOURS_OR_MONTHS = META_OFFSET_META_FORMAT_MINOR_VERSION + 4; // INT
     public static final long META_OFFSET_TABLE_FORMAT = META_OFFSET_TTL_HOURS_OR_MONTHS + 4; // INT
     public static final long META_OFFSET_DEDUP_MODE = META_OFFSET_TABLE_FORMAT + 4; // INT
+    public static final long META_OFFSET_WRITE_MODE = META_OFFSET_DEDUP_MODE + 4; // INT; present only in the Delta metadata format
     public static final String META_PREV_FILE_NAME = "_meta.prev";
     public static final String META_SWAP_FILE_NAME = "_meta.swp";
     public static final int MIN_INDEX_VALUE_BLOCK_SIZE = Numbers.ceilPow2(2);
@@ -309,6 +313,10 @@ public final class TableUtils {
     public static final long CV_CHECKSUM_MAGIC = 0x4D534B4843564320L;
     public static final int CV_CHECKSUM_TRAILER_SIZE = 2 * Long.BYTES;
     public static final String UPGRADE_FILE_NAME = "_upgrade.d";
+    public static final String DELTA_PUBLICATION_WRITE_REASON = "Delta publication";
+    public static final String ILP_HTTP_WRITE_REASON = "ilpHttp";
+    public static final String ILP_TCP_WRITE_REASON = "ilpTcp";
+    public static final String QWP_WRITE_REASON = "qwp";
     public static final String WAL_2_TABLE_RESUME_REASON = "Resume WAL Data Application";
     public static final String WAL_2_TABLE_WRITE_REASON = "WAL Data Application";
     static final int COLUMN_VERSION_FILE_HEADER_SIZE = 40;
@@ -1726,6 +1734,13 @@ public final class TableUtils {
         return structure.getColumnType(timestampIndex);
     }
 
+    public static int getWriteMode(MemoryR metaMem) {
+        // Reserved bytes in older table metadata were not initialized by all producers.
+        return metaMem.getInt(META_OFFSET_VERSION) == META_FORMAT_VERSION_DELTA
+                ? metaMem.getInt(META_OFFSET_WRITE_MODE)
+                : TableWriteMode.WAL_SEGMENTS;
+    }
+
     public static void handleMetadataLoadException(
             TableToken tableToken,
             long deadline,
@@ -1986,6 +2001,7 @@ public final class TableUtils {
     public static boolean isUnsolicitedTableLock(String lockReason) {
         return !WAL_2_TABLE_WRITE_REASON.equals(lockReason)
                 && !WAL_2_TABLE_RESUME_REASON.equals(lockReason)
+                && !DELTA_PUBLICATION_WRITE_REASON.equals(lockReason)
                 && !getCommandName(CMD_STORAGE_POLICY).equals(lockReason)
                 // The compaction sweep holds the writer to land its swap the same way STORAGE POLICY does.
                 && !getCommandName(CMD_COMPOSITE_PARTITION_SWAP).equals(lockReason)
@@ -3567,7 +3583,16 @@ public final class TableUtils {
     ) {
         try {
             final long memSize = checkMemSize(metaMem, META_OFFSET_COLUMN_TYPES);
-            validateMetaVersion(metaPath, metaMem, META_OFFSET_VERSION, expectedVersion, ColumnType.MAX_STORAGE_VERSION);
+            if (metaMem.getInt(META_OFFSET_VERSION) == META_FORMAT_VERSION_DELTA) {
+                if (metaMem.getInt(META_OFFSET_WRITE_MODE) != TableWriteMode.DELTA_RUNS
+                        || !metaMem.getBool(META_OFFSET_WAL_ENABLED)
+                        || !PartitionBy.isPartitioned(metaMem.getInt(META_OFFSET_PARTITION_BY))
+                        || metaMem.getInt(META_OFFSET_TIMESTAMP_INDEX) < 0) {
+                    throw validationException().put("invalid Delta table metadata [path=").put(metaPath).put(']');
+                }
+            } else {
+                validateMetaVersion(metaPath, metaMem, META_OFFSET_VERSION, expectedVersion, ColumnType.MAX_STORAGE_VERSION);
+            }
             final int columnCount = getColumnCount(metaPath, metaMem, META_OFFSET_COUNT);
 
             long offset = getColumnNameOffset(columnCount);
@@ -3759,7 +3784,7 @@ public final class TableUtils {
                 (timestampIndex >= 0 && timestampIndex < count && ColumnType.isTimestamp(tableStruct.getColumnType(timestampIndex)))
                 : String.format("timestampIndex %d count %d columnType %d", timestampIndex, count, tableStruct.getColumnType(timestampIndex));
         mem.putInt(timestampIndex);
-        mem.putInt(tableVersion);
+        mem.putInt(tableStruct.getWriteMode() == TableWriteMode.DELTA_RUNS ? META_FORMAT_VERSION_DELTA : tableVersion);
         mem.putInt(tableId);
         mem.putInt(tableStruct.getMaxUncommittedRows());
         mem.putLong(tableStruct.getO3MaxLag());
@@ -3769,6 +3794,7 @@ public final class TableUtils {
         mem.putInt(tableStruct.getTtlHoursOrMonths());
         mem.putInt(tableStruct.getTableFormat());
         mem.putInt(tableStruct.getDedupMode());
+        mem.putInt(tableStruct.getWriteMode());
         mem.jumpTo(META_OFFSET_DEDUP_VERSION);
         mem.putLong(0);
 

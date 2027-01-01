@@ -34,11 +34,13 @@ import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.ColumnTypeDriver;
 import io.questdb.cairo.ColumnVersionReader;
+import io.questdb.cairo.ColumnarRowAppender;
 import io.questdb.cairo.CommitMode;
 import io.questdb.cairo.DdlListener;
 import io.questdb.cairo.EmptySymbolMapReader;
 import io.questdb.cairo.GeoHashes;
 import io.questdb.cairo.IndexType;
+import io.questdb.cairo.NativeWriterRow;
 import io.questdb.cairo.PartitionBy;
 import io.questdb.cairo.SecurityContext;
 import io.questdb.cairo.SymbolMapReader;
@@ -49,9 +51,6 @@ import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.TableWriterAPI;
 import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.TxReader;
-import io.questdb.cairo.VarcharTypeDriver;
-import io.questdb.cairo.arr.ArrayTypeDriver;
-import io.questdb.cairo.arr.ArrayView;
 import io.questdb.cairo.idx.IndexFactory;
 import io.questdb.cairo.mv.MatViewState;
 import io.questdb.cairo.pool.RecentWriteTracker;
@@ -65,7 +64,6 @@ import io.questdb.cairo.wal.seq.MetadataServiceStub;
 import io.questdb.cairo.wal.seq.TableMetadataChange;
 import io.questdb.cairo.wal.seq.TableMetadataChangeLog;
 import io.questdb.cairo.wal.seq.TableSequencerAPI;
-import io.questdb.griffin.SqlUtil;
 import io.questdb.griffin.SymbolMapWriterLite;
 import io.questdb.griffin.engine.ops.AbstractOperation;
 import io.questdb.griffin.engine.ops.AlterOperation;
@@ -74,15 +72,12 @@ import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.log.LogRecord;
 import io.questdb.std.AtomicIntList;
-import io.questdb.std.BinarySequence;
 import io.questdb.std.BoolList;
 import io.questdb.std.Chars;
-import io.questdb.std.Decimal256;
 import io.questdb.std.Decimals;
 import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.IntList;
-import io.questdb.std.Long256;
 import io.questdb.std.LongList;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
@@ -90,16 +85,12 @@ import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.Os;
 import io.questdb.std.Utf8StringIntHashMap;
-import io.questdb.std.Uuid;
 import io.questdb.std.datetime.millitime.MillisecondClock;
 import io.questdb.std.str.DirectUtf8Sequence;
 import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Path;
 import io.questdb.std.str.SingleCharCharSequence;
-import io.questdb.std.str.StringSink;
-import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8String;
-import io.questdb.std.str.Utf8StringSink;
 import io.questdb.std.str.Utf8s;
 import io.questdb.tasks.TelemetryWalTask;
 import org.jetbrains.annotations.NotNull;
@@ -154,7 +145,6 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
     private final TimestampDriver timestampDriver;
     private final int timestampIndex;
     private final ObjList<Utf8StringIntHashMap> utf8SymbolMaps = new ObjList<>();
-    private final Uuid uuid = new Uuid();
     private final boolean walTelemetryEnabled;
     private long avgRecordSize;
     private SegmentColumnRollSink columnConversionSink;
@@ -326,7 +316,7 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
             // before the shared sequencer records it, then join the pending batch (W>0) so the
             // sequencer's pin is released by this writer's flush, or publish the durable txn (W=0).
             final int syncedMode = syncAdaptiveEventsBeforeSequencing();
-            final long seqTxn = getSequencerTxn();
+            final long seqTxn = getSequencerTxn(Long.MAX_VALUE, ANY_STRUCTURE_VERSION, true);
             if (syncedMode == CommitMode.ADAPTIVE) {
                 if (isDeviceFlushDeferred()) {
                     recordPendingDurable(seqTxn);
@@ -634,6 +624,7 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
      *
      * @return the columnar row appender for this writer
      */
+    @Override
     public ColumnarRowAppender getColumnarRowAppender() {
         if (columnarAppender == null) {
             columnarAppender = new WalColumnarRowAppender(this);
@@ -647,6 +638,11 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
     MemoryMA getDataColumn(int column) {
         assert column < columnCount : "Column index is out of bounds: " + column + " >= " + columnCount;
         return columns.getQuick(getDataColumnOffset(column));
+    }
+
+    @Override
+    public long getLastSeqTxn() {
+        return lastSeqTxn;
     }
 
     @Override
@@ -849,6 +845,12 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
         }
     }
 
+    @Override
+    public boolean refreshMetadata() {
+        goActive();
+        return true;
+    }
+
     public long renameTable(@NotNull CharSequence oldName, String newTableName, SecurityContext securityContext) {
         if (!Chars.equalsIgnoreCaseNc(oldName, tableToken.getTableName())) {
             throw CairoException.tableDoesNotExist(oldName);
@@ -988,7 +990,7 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
                     matViewBacklogLostReason
             );
             final int syncedMode = syncAdaptiveEventsBeforeSequencing();
-            final long seqTxn = getSequencerTxn();
+            final long seqTxn = getSequencerTxn(Long.MAX_VALUE, ANY_STRUCTURE_VERSION, true);
             // W>0: the private events are already durable. Record the deferred sequencer flush as pending, so
             // the next commit or the background flusher runs it within W even if commits stop.
             if (syncedMode == CommitMode.ADAPTIVE && isDeviceFlushDeferred()) {
@@ -1322,7 +1324,7 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
         try {
             lastSegmentTxn = events.truncate();
             final int syncedMode = syncAdaptiveEventsBeforeSequencing();
-            final long seqTxn = getSequencerTxn();
+            final long seqTxn = getSequencerTxn(Long.MAX_VALUE, ANY_STRUCTURE_VERSION, true);
             // W>0: private events are durable; record the remaining shared-sequencer barrier pending.
             if (syncedMode == CommitMode.ADAPTIVE && isDeviceFlushDeferred()) {
                 recordPendingDurable(seqTxn);
@@ -1518,7 +1520,7 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
             // The check above passes against this writer's own structure version. Another WAL writer can commit a
             // structural change after it, which this writer takes while sequencing, so an operation compiled
             // against the structure has to be checked again there.
-            final long seqTxn = getSequencerTxn(Long.MAX_VALUE, verifyStructureVersion ? op.getTableVersion() : ANY_STRUCTURE_VERSION);
+            final long seqTxn = getSequencerTxn(Long.MAX_VALUE, verifyStructureVersion ? op.getTableVersion() : ANY_STRUCTURE_VERSION, true);
             if (seqTxn != NO_TXN) {
                 // W>0: start a pending batch for this txn, as commit0 does. The callers, apply(AlterOperation) and
                 // apply(UpdateOperation), have already flushed earlier pending data commits. Without the batch, the
@@ -2377,11 +2379,11 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
     }
 
     private long getSequencerTxn() {
-        return getSequencerTxn(Long.MAX_VALUE, ANY_STRUCTURE_VERSION);
+        return getSequencerTxn(Long.MAX_VALUE, ANY_STRUCTURE_VERSION, false);
     }
 
     private long getSequencerTxn(long expectedSeqTxn) {
-        return getSequencerTxn(expectedSeqTxn, ANY_STRUCTURE_VERSION);
+        return getSequencerTxn(expectedSeqTxn, ANY_STRUCTURE_VERSION, false);
     }
 
     /**
@@ -2394,11 +2396,11 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
      * transaction depends on: once the writer has moved past it, the transaction stays unsequenced and the method
      * returns {@code NO_TXN}.
      */
-    private long getSequencerTxn(long expectedSeqTxn, long requiredStructureVersion) {
+    private long getSequencerTxn(long expectedSeqTxn, long requiredStructureVersion, boolean isNonStructural) {
         try {
             long seqTxn;
             do {
-                final long txnRowCount = segmentRowCount - currentTxnStartRowNum;
+                final long txnRowCount = isNonStructural ? 0L : segmentRowCount - currentTxnStartRowNum;
                 seqTxn = expectedSeqTxn == Long.MAX_VALUE
                         ? nextSeqTxn(getColumnStructureVersion(), txnMinTimestamp, txnMaxTimestamp, txnRowCount)
                         : nextSeqTxnIfLastTxn(expectedSeqTxn, getColumnStructureVersion(), txnMinTimestamp, txnMaxTimestamp, txnRowCount);
@@ -3694,7 +3696,6 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
         }
     }
 
-
     private static class ConversionSymbolTable implements SymbolTable {
         private final IntList symbols = new IntList();
         private int symbolCountWatermark;
@@ -3772,14 +3773,14 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
                 SecurityContext securityContext
         ) {
             validateNewColumnName(columnName);
-            validateNewColumnType(columnType);
+            AlterOperation.validateNewColumnType(columnType);
             structureVersion++;
         }
 
         @Override
         public void changeColumnType(CharSequence columnName, int newType, int symbolCapacity, boolean symbolCacheFlag, byte indexType, int indexValueBlockCapacity, boolean isSequential, SecurityContext securityContext) {
             int columnIndex = validateExistingColumnName(columnName, "cannot change type");
-            validateNewColumnType(newType);
+            AlterOperation.validateNewColumnType(newType);
             int existingType = metadata.getColumnType(columnIndex);
             if (existingType == newType) {
                 throw CairoException.nonCritical().put("column '").put(columnName)
@@ -3875,12 +3876,6 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
             }
             if (metadata.getColumnIndexQuiet(columnName) > -1) {
                 throw CairoException.duplicateColumn(columnName);
-            }
-        }
-
-        private void validateNewColumnType(int columnType) {
-            if (columnType <= 0) {
-                throw CairoException.nonCritical().put("invalid column type: ").put(columnType);
             }
         }
     }
@@ -4255,10 +4250,7 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
         }
     }
 
-    private class RowImpl implements TableWriter.Row {
-        private final Decimal256 decimal256Sink = new Decimal256();
-        private final StringSink tempSink = new StringSink();
-        private final Utf8StringSink tempUtf8Sink = new Utf8StringSink();
+    private class RowImpl extends NativeWriterRow {
         private long timestamp;
 
         @Override
@@ -4269,231 +4261,6 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
         @Override
         public void cancel() {
             setAppendPosition(segmentRowCount);
-        }
-
-        @Override
-        public void putArray(int columnIndex, @NotNull ArrayView arrayView) {
-            ArrayTypeDriver.appendValue(
-                    getSecondaryColumn(columnIndex),
-                    getPrimaryColumn(columnIndex),
-                    arrayView
-            );
-            setRowValueNotNull(columnIndex);
-        }
-
-        @Override
-        public void putBin(int columnIndex, long address, long len) {
-            getSecondaryColumn(columnIndex).putLong(getPrimaryColumn(columnIndex).putBin(address, len));
-            setRowValueNotNull(columnIndex);
-        }
-
-        @Override
-        public void putBin(int columnIndex, BinarySequence sequence) {
-            getSecondaryColumn(columnIndex).putLong(getPrimaryColumn(columnIndex).putBin(sequence));
-            setRowValueNotNull(columnIndex);
-        }
-
-        @Override
-        public void putBool(int columnIndex, boolean value) {
-            getPrimaryColumn(columnIndex).putBool(value);
-            setRowValueNotNull(columnIndex);
-        }
-
-        @Override
-        public void putByte(int columnIndex, byte value) {
-            getPrimaryColumn(columnIndex).putByte(value);
-            setRowValueNotNull(columnIndex);
-        }
-
-        @Override
-        public void putChar(int columnIndex, char value) {
-            getPrimaryColumn(columnIndex).putChar(value);
-            setRowValueNotNull(columnIndex);
-        }
-
-        @Override
-        public void putDate(int columnIndex, long value) {
-            putLong(columnIndex, value);
-        }
-
-        @Override
-        public void putDecimal(int columnIndex, Decimal256 value) {
-            int type = metadata.getColumnType(columnIndex);
-            WriterRowUtils.putDecimal(columnIndex, value, type, this);
-        }
-
-        @Override
-        public void putDecimal128(int columnIndex, long high, long low) {
-            getPrimaryColumn(columnIndex).putDecimal128(high, low);
-            setRowValueNotNull(columnIndex);
-        }
-
-        @Override
-        public void putDecimal256(int columnIndex, long hh, long hl, long lh, long ll) {
-            getPrimaryColumn(columnIndex).putDecimal256(hh, hl, lh, ll);
-            setRowValueNotNull(columnIndex);
-        }
-
-        @Override
-        public void putDecimalChar(int columnIndex, char decimalValue) {
-            int columnType = metadata.getColumnType(columnIndex);
-            WriterRowUtils.putDecimalChar(columnIndex, decimal256Sink, decimalValue, columnType, this);
-        }
-
-        @Override
-        public void putDecimalStr(int columnIndex, CharSequence decimalValue) {
-            int columnType = metadata.getColumnType(columnIndex);
-            WriterRowUtils.putDecimalStr(columnIndex, decimal256Sink, decimalValue, columnType, this);
-        }
-
-        @Override
-        public void putDecimalVarchar(int columnIndex, Utf8Sequence decimalValue) {
-            int columnType = metadata.getColumnType(columnIndex);
-            WriterRowUtils.putDecimalVarchar(columnIndex, decimal256Sink, decimalValue, columnType, this);
-        }
-
-        @Override
-        public void putDouble(int columnIndex, double value) {
-            getPrimaryColumn(columnIndex).putDouble(value);
-            setRowValueNotNull(columnIndex);
-        }
-
-        @Override
-        public void putFloat(int columnIndex, float value) {
-            getPrimaryColumn(columnIndex).putFloat(value);
-            setRowValueNotNull(columnIndex);
-        }
-
-        @Override
-        public void putGeoHash(int columnIndex, long value) {
-            int type = metadata.getColumnType(columnIndex);
-            WriterRowUtils.putGeoHash(columnIndex, value, type, this);
-        }
-
-        @Override
-        public void putGeoHashDeg(int columnIndex, double lat, double lon) {
-            final int type = metadata.getColumnType(columnIndex);
-            WriterRowUtils.putGeoHash(columnIndex, GeoHashes.fromCoordinatesDegUnsafe(lat, lon, ColumnType.getGeoHashBits(type)), type, this);
-        }
-
-        @Override
-        public void putGeoStr(int columnIndex, CharSequence hash) {
-            final int type = metadata.getColumnType(columnIndex);
-            WriterRowUtils.putGeoStr(columnIndex, hash, type, this);
-        }
-
-        @Override
-        public void putGeoVarchar(int columnIndex, Utf8Sequence hash) {
-            final int type = metadata.getColumnType(columnIndex);
-            WriterRowUtils.putGeoVarchar(columnIndex, hash, type, this);
-        }
-
-        @Override
-        public void putIPv4(int columnIndex, int value) {
-            putInt(columnIndex, value);
-        }
-
-        @Override
-        public void putInt(int columnIndex, int value) {
-            getPrimaryColumn(columnIndex).putInt(value);
-            setRowValueNotNull(columnIndex);
-        }
-
-        @Override
-        public void putLong(int columnIndex, long value) {
-            getPrimaryColumn(columnIndex).putLong(value);
-            setRowValueNotNull(columnIndex);
-        }
-
-        @Override
-        public void putLong128(int columnIndex, long lo, long hi) {
-            MemoryMA primaryColumn = getPrimaryColumn(columnIndex);
-            primaryColumn.putLong(lo);
-            primaryColumn.putLong(hi);
-            setRowValueNotNull(columnIndex);
-        }
-
-        @Override
-        public void putLong256(int columnIndex, long l0, long l1, long l2, long l3) {
-            getPrimaryColumn(columnIndex).putLong256(l0, l1, l2, l3);
-            setRowValueNotNull(columnIndex);
-        }
-
-        @Override
-        public void putLong256(int columnIndex, Long256 value) {
-            getPrimaryColumn(columnIndex).putLong256(value.getLong0(), value.getLong1(), value.getLong2(), value.getLong3());
-            setRowValueNotNull(columnIndex);
-        }
-
-        @Override
-        public void putLong256(int columnIndex, CharSequence hexString) {
-            getPrimaryColumn(columnIndex).putLong256(hexString);
-            setRowValueNotNull(columnIndex);
-        }
-
-        @Override
-        public void putLong256(int columnIndex, @NotNull CharSequence hexString, int start, int end) {
-            getPrimaryColumn(columnIndex).putLong256(hexString, start, end);
-            setRowValueNotNull(columnIndex);
-        }
-
-        @Override
-        public void putLong256Utf8(int columnIndex, DirectUtf8Sequence hexString) {
-            getPrimaryColumn(columnIndex).putLong256Utf8(hexString);
-            setRowValueNotNull(columnIndex);
-        }
-
-        @Override
-        public void putLong256Utf8(int columnIndex, Utf8Sequence hexString) {
-            if (hexString == null) {
-                putLong256(columnIndex, (CharSequence) null);
-                return;
-            }
-            if (hexString instanceof DirectUtf8Sequence) {
-                putLong256Utf8(columnIndex, (DirectUtf8Sequence) hexString);
-                return;
-            }
-            // Long256 hex strings are always ASCII
-            putLong256(columnIndex, hexString.asAsciiCharSequence());
-        }
-
-        @Override
-        public void putShort(int columnIndex, short value) {
-            getPrimaryColumn(columnIndex).putShort(value);
-            setRowValueNotNull(columnIndex);
-        }
-
-        @Override
-        public void putStr(int columnIndex, CharSequence value) {
-            getSecondaryColumn(columnIndex).putLong(getPrimaryColumn(columnIndex).putStr(value));
-            setRowValueNotNull(columnIndex);
-        }
-
-        @Override
-        public void putStr(int columnIndex, char value) {
-            getSecondaryColumn(columnIndex).putLong(getPrimaryColumn(columnIndex).putStr(value));
-            setRowValueNotNull(columnIndex);
-        }
-
-        @Override
-        public void putStr(int columnIndex, CharSequence value, int pos, int len) {
-            getSecondaryColumn(columnIndex).putLong(getPrimaryColumn(columnIndex).putStr(value, pos, len));
-            setRowValueNotNull(columnIndex);
-        }
-
-        @Override
-        public void putStrUtf8(int columnIndex, DirectUtf8Sequence value) {
-            getSecondaryColumn(columnIndex).putLong(getPrimaryColumn(columnIndex).putStrUtf8(value));
-            setRowValueNotNull(columnIndex);
-        }
-
-        @Override
-        public void putStrUtf8(int columnIndex, Utf8Sequence value) {
-            if (value instanceof DirectUtf8Sequence directValue) {
-                putStrUtf8(columnIndex, directValue);
-                return;
-            }
-            putStr(columnIndex, value != null ? Utf8s.utf8ToUtf16OrThrow(value, tempSink) : null);
         }
 
         @Override
@@ -4551,43 +4318,23 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
         }
 
         @Override
-        public void putUuid(int columnIndex, CharSequence uuidStr) {
-            SqlUtil.implicitCastStrAsUuid(uuidStr, uuid);
-            putLong128(columnIndex, uuid.getLo(), uuid.getHi());
+        protected int getColumnType(int columnIndex) {
+            return metadata.getColumnType(columnIndex);
         }
 
         @Override
-        public void putUuidUtf8(int columnIndex, Utf8Sequence uuidStr) {
-            SqlUtil.implicitCastStrAsUuid(uuidStr, uuid);
-            putLong128(columnIndex, uuid.getLo(), uuid.getHi());
-        }
-
-        @Override
-        public void putVarchar(int columnIndex, char value) {
-            tempUtf8Sink.clear();
-            tempUtf8Sink.put(value);
-            VarcharTypeDriver.appendValue(
-                    getSecondaryColumn(columnIndex), getPrimaryColumn(columnIndex),
-                    tempUtf8Sink
-            );
-            setRowValueNotNull(columnIndex);
-        }
-
-        @Override
-        public void putVarchar(int columnIndex, Utf8Sequence value) {
-            VarcharTypeDriver.appendValue(
-                    getSecondaryColumn(columnIndex), getPrimaryColumn(columnIndex),
-                    value
-            );
-            setRowValueNotNull(columnIndex);
-        }
-
-        private MemoryMA getPrimaryColumn(int columnIndex) {
+        protected MemoryMA getPrimaryColumn(int columnIndex) {
             return columns.getQuick(getDataColumnOffset(columnIndex));
         }
 
-        private MemoryMA getSecondaryColumn(int columnIndex) {
+        @Override
+        protected MemoryMA getSecondaryColumn(int columnIndex) {
             return columns.getQuick(getAuxColumnOffset(columnIndex));
+        }
+
+        @Override
+        protected void setRowValueNotNull(int columnIndex) {
+            WalWriter.this.setRowValueNotNull(columnIndex);
         }
 
         private int putSym0(int columnIndex, CharSequence utf16Value, SymbolMapReader symbolMapReader) {

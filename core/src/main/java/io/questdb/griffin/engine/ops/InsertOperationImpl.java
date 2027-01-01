@@ -41,8 +41,6 @@ import io.questdb.std.Chars;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 
-import java.util.concurrent.locks.Lock;
-
 public class InsertOperationImpl implements InsertOperation {
     private final InsertOperationFuture doneFuture = new InsertOperationFuture();
     private final CairoEngine engine;
@@ -85,7 +83,7 @@ public class InsertOperationImpl implements InsertOperation {
                             // used "old" table name in SQL text
                             || !Chars.equals(tableToken.getTableName(), writer.getTableToken().getTableName())
             ) {
-                writer.close();
+                writerSource.releaseWriter(writer);
                 throw TableReferenceOutOfDateException.of(tableToken.getTableName());
             }
             insertMethod.writer = writer;
@@ -132,26 +130,15 @@ public class InsertOperationImpl implements InsertOperation {
             // A PRIMARY->REPLICA flip anywhere between the gate read and this commit would otherwise
             // append a local txn on the already-demoting node and acknowledge an HTTP 200 for a write
             // no uploader will ever replicate. The append pump buffers everything; commit() is the
-            // sole externalization point, so the in-lock re-check here closes the whole window.
-            if (engine.isReadOnlyMode()) {
-                writer.rollback();
-                throw CairoException.readOnlyAccess();
-            }
-            final Lock lock = engine.getRoleSwitchReadLock();
-            lock.lock();
+            // sole externalization point, so commitWithRoleFence()'s in-lock re-check closes the whole
+            // window.
             try {
-                // Authoritative in-lock re-check against the role flip, which holds the WRITE side of
-                // this lock around the REPLICA flag publish. Either the flip ran first (we see REPLICA
-                // and refuse without committing) or we run first (we commit as PRIMARY and the flip's
-                // write acquire waits for this read hold to release). Concurrent commits on other
-                // tables/protocols share the read side and never serialize against each other.
-                if (engine.isReadOnlyMode()) {
+                writer.commitWithRoleFence(engine, false);
+            } catch (CairoException e) {
+                if (e.isReadOnlyAccessRefusal()) {
                     writer.rollback();
-                    throw CairoException.readOnlyAccess();
                 }
-                writer.commit();
-            } finally {
-                lock.unlock();
+                throw e;
             }
         }
 

@@ -25,6 +25,7 @@
 package io.questdb.test.cairo.wal;
 
 import io.questdb.PropertyKey;
+import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.PartitionDeltaWriter;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
@@ -79,7 +80,7 @@ public class WalApplyDeltaStopTest extends AbstractCairoTest {
                     }
 
                     @Override
-                    public boolean purge(Path partitionDir) {
+                    public boolean purge(CairoEngine engine, TableToken tableToken, Path partitionDir) {
                         return true;
                     }
 

@@ -28,6 +28,7 @@ import io.questdb.cairo.AlterTableContextException;
 import io.questdb.cairo.AttachDetachStatus;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.EntryUnavailableException;
 import io.questdb.cairo.IndexType;
 import io.questdb.cairo.PartitionBy;
@@ -173,6 +174,16 @@ public class AlterOperation extends AbstractOperation implements Mutable {
             flags |= BIT_DEDUP_KEY;
         }
         return flags;
+    }
+
+    /**
+     * Refuses a new column that no table can store. The type may come from an ILP value: an empty value or a null
+     * array does not tell one.
+     */
+    public static void validateNewColumnType(int columnType) {
+        if (columnType <= 0 || !ColumnType.isPersisted(ColumnType.tagOf(columnType))) {
+            throw CairoException.nonCritical().put("invalid column type: ").put(columnType);
+        }
     }
 
     // todo: supply bitset to indicate which ops are supported and which arent
@@ -359,6 +370,35 @@ public class AlterOperation extends AbstractOperation implements Mutable {
         return command;
     }
 
+    public CharSequence getColumnNameArgument(int index) {
+        return activeExtraStrInfo.getStrA(index);
+    }
+
+    /**
+     * The INCLUDE column count of an ADD INDEX. Their names follow the indexed column's in
+     * {@link #getColumnNameArgument}.
+     */
+    public int getIndexCoverCount() {
+        assert command == ADD_INDEX;
+        return extraInfo.size() > 2 ? (int) extraInfo.get(2) : 0;
+    }
+
+    /**
+     * The index type of an ADD INDEX.
+     */
+    public byte getIndexType() {
+        assert command == ADD_INDEX;
+        return extraInfo.size() > 1 ? (byte) extraInfo.get(1) : IndexType.BITMAP;
+    }
+
+    /**
+     * The index value block size of an ADD INDEX.
+     */
+    public int getIndexValueBlockSize() {
+        assert command == ADD_INDEX;
+        return (int) extraInfo.get(0);
+    }
+
     /**
      * The state of the materialized view that this ALTER MATERIALIZED VIEW ... SET REFRESH LIMIT gives a non-zero limit,
      * in which the view's WAL writer records the ALTER as it sequences it, see
@@ -393,6 +433,14 @@ public class AlterOperation extends AbstractOperation implements Mutable {
             }
         }
         return false;
+    }
+
+    public boolean isSingleColumnStructureChange() {
+        return switch (command) {
+            case ADD_COLUMN, DROP_COLUMN -> activeExtraStrInfo.size() == 1;
+            case RENAME_COLUMN -> activeExtraStrInfo.size() == 2;
+            default -> false;
+        };
     }
 
     @Override
@@ -546,6 +594,77 @@ public class AlterOperation extends AbstractOperation implements Mutable {
     }
 
     /**
+     * Refuses an ADD COLUMN that can never apply. A Delta table calls it before it accepts the command.
+     */
+    public void validateAddColumn() {
+        assert command == ADD_COLUMN;
+        for (int i = 0, n = extraInfo.size(); i < n; i += ADD_COLUMN_PARAM_COUNT) {
+            validateNewColumnType((int) extraInfo.getQuick(i));
+            if (decodeIndexType(extraInfo.getQuick(i + ADD_COLUMN_FLAGS_OFFSET)) != IndexType.NONE) {
+                validateIndexCapacity(extraInfo.getQuick(i + ADD_COLUMN_FLAGS_OFFSET + 1));
+            }
+        }
+    }
+
+    /**
+     * Refuses an ADD INDEX that can never apply. A Delta table calls it before it accepts the command.
+     */
+    public void validateAddIndex() {
+        assert command == ADD_INDEX;
+        validateIndexCapacity(extraInfo.getQuick(0));
+    }
+
+    public void validateDedupEnable(TableRecordMetadata metadata) {
+        final boolean hasMode = command == SET_DEDUP_ENABLE_WITH_MODE;
+        final int keyColumnIndexesLo = hasMode ? 1 : 0;
+        if (extraInfo.size() <= keyColumnIndexesLo) {
+            throw CairoException.nonCritical().put("invalid dedup enable statement, no dedup keys [table=")
+                    .put(tableToken.getTableName()).put(']');
+        }
+        final int dedupMode = hasMode ? (int) extraInfo.getQuick(0) : TableUtils.DEDUP_MODE_UPSERT;
+        if (dedupMode != TableUtils.DEDUP_MODE_UPSERT && dedupMode != TableUtils.DEDUP_MODE_SKIP) {
+            throw CairoException.nonCritical().put("invalid dedup mode [table=").put(tableToken.getTableName())
+                    .put(", mode=").put(dedupMode).put(']');
+        }
+        dedupKeyColumnIndexes.clear();
+        boolean hasTimestamp = false;
+        final int tsIndex = metadata.getTimestampIndex();
+        final int columnCount = metadata.getColumnCount();
+        for (int i = keyColumnIndexesLo, n = extraInfo.size(); i < n; i++) {
+            final long rawIndex = extraInfo.getQuick(i);
+            if (rawIndex < 0 || rawIndex >= columnCount) {
+                throw CairoException.nonCritical().put("invalid column index to make a dedup key [table=")
+                        .put(tableToken.getTableName()).put(", columnIndex=").put(rawIndex).put(']');
+            }
+            final int colIndex = (int) rawIndex;
+            final int columnType = metadata.getColumnType(colIndex);
+            if (columnType < 0) {
+                throw CairoException.nonCritical().put("invalid column used as deduplicate key, column is dropped [table=")
+                        .put(tableToken.getTableName()).put(", columnIndex=").put(colIndex).put(']');
+            }
+            if (ColumnType.isArray(columnType)) {
+                throw CairoException.nonCritical().put("deduplicate key column cannot be of ARRAY type [table=")
+                        .put(tableToken.getTableName()).put(", column=").put(metadata.getColumnName(colIndex)).put(']');
+            }
+            if (colIndex == tsIndex) {
+                hasTimestamp = true;
+            }
+            dedupKeyColumnIndexes.add(colIndex);
+        }
+        if (!hasTimestamp) {
+            throw CairoException.nonCritical().put("deduplicate key list must include dedicated timestamp column [table=")
+                    .put(tableToken.getTableName()).put(']');
+        }
+        dedupKeyColumnIndexes.sort();
+        for (int i = 1, n = dedupKeyColumnIndexes.size(); i < n; i++) {
+            if (dedupKeyColumnIndexes.getQuick(i) == dedupKeyColumnIndexes.getQuick(i - 1)) {
+                throw CairoException.nonCritical().put("duplicate column in deduplicate key list [table=")
+                        .put(tableToken.getTableName()).put(']');
+            }
+        }
+    }
+
+    /**
      * Throws {@link TableReferenceOutOfDateException} when the materialized view state that the compiler checked
      * this operation against has changed since. A caller that runs a compiled operation again, as pg-wire does for a
      * prepared statement, then compiles the statement again and gets the checks and the refusal of a fresh compile.
@@ -610,6 +729,13 @@ public class AlterOperation extends AbstractOperation implements Mutable {
         isMatViewColumnChange = true;
         compiledMatViewColumnMapping = compiledColumnMapping;
         compiledMatViewDefinitionSeqTxn = definitionSeqTxn;
+    }
+
+    private static void validateIndexCapacity(long capacity) {
+        if (capacity < TableUtils.MIN_INDEX_VALUE_BLOCK_SIZE) {
+            throw CairoException.nonCritical().put("index block capacity is too small [capacity=").put(capacity)
+                    .put(", min=").put(TableUtils.MIN_INDEX_VALUE_BLOCK_SIZE).put(']');
+        }
     }
 
     private void applyAddColumn(MetadataService svc) {

@@ -28,8 +28,10 @@ import io.questdb.cairo.view.ViewDefinition;
 import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryCMR;
 import io.questdb.cairo.vm.api.MemoryMR;
+import io.questdb.cairo.wal.seq.TableTransactionLogFile;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
+import io.questdb.std.CharSequenceIntHashMap;
 import io.questdb.std.Chars;
 import io.questdb.std.ConcurrentHashMap;
 import io.questdb.std.Files;
@@ -53,9 +55,12 @@ import java.util.Map;
 import static io.questdb.cairo.TableUtils.*;
 import static io.questdb.cairo.wal.WalUtils.*;
 import static io.questdb.std.Files.DT_FILE;
+import static io.questdb.std.Files.DT_UNKNOWN;
 
 public class TableNameRegistryStore extends GrowOnlyTableNameRegistryStore {
     private static final Log LOG = LogFactory.getLog(TableNameRegistryStore.class);
+    private static final long TABLE_ID_FLAG_DELTA = 1L << 33;
+    private static final long TABLE_ID_FLAG_WAL = 1L << 32;
     private final CairoConfiguration configuration;
     private final StringSink nameSink = new StringSink();
     private final TableFlagResolver tableFlagResolver;
@@ -74,15 +79,20 @@ public class TableNameRegistryStore extends GrowOnlyTableNameRegistryStore {
         if (findPtr == 0) {
             throw CairoException.critical(0).put("database root directory does not exist at ").put(path);
         }
+        final int plimit = path.size();
         try {
             int lastVersion = 0;
             do {
                 long pUtf8NameZ = ff.findName(findPtr);
-                if (ff.findType(findPtr) == DT_FILE) {
+                int type = ff.findType(findPtr);
+                if (type == DT_FILE || type == DT_UNKNOWN) {
                     nameSink.clear();
                     boolean validUtf8 = Utf8s.utf8ToUtf16Z(pUtf8NameZ, nameSink);
                     assert validUtf8 : "invalid UTF-8 in file name";
                     if (Chars.startsWith(nameSink, TABLE_REGISTRY_NAME_FILE) && nameSink.length() > TABLE_REGISTRY_NAME_FILE.length() + 1) {
+                        if (type == DT_UNKNOWN && ff.isDirOrSoftLinkDir(path.trimTo(plimit).concat(nameSink).$())) {
+                            continue;
+                        }
                         try {
                             int version = Numbers.parseInt(nameSink, TABLE_REGISTRY_NAME_FILE.length() + 1, nameSink.length());
                             if (version > lastVersion) {
@@ -97,6 +107,7 @@ public class TableNameRegistryStore extends GrowOnlyTableNameRegistryStore {
             return lastVersion;
         } finally {
             ff.findClose(findPtr);
+            path.trimTo(plimit);
         }
     }
 
@@ -151,6 +162,7 @@ public class TableNameRegistryStore extends GrowOnlyTableNameRegistryStore {
         configuration.getFilesFacade().remove(path);
 
         tableNameMemory.smallFile(configuration.getFilesFacade(), path, MemoryTag.MMAP_DEFAULT);
+        tableNameMemory.putLong(Long.BYTES);
     }
 
     @Override
@@ -212,24 +224,21 @@ public class TableNameRegistryStore extends GrowOnlyTableNameRegistryStore {
         dirNameToTableTokenMap.clear();
     }
 
-    private void compactTableNameFile(
+    private boolean compactTableNameFile(
             Map<CharSequence, TableToken> nameTableTokenMap,
             Map<CharSequence, ReverseTableMapItem> reverseNameMap,
             int lastFileVersion,
             FilesFacade ff,
             Path path
     ) {
-        // compact the memory, remove deleted entries.
-        // write to the tmp file.
-        int pathRootLen = path.size();
-        path.concat(TABLE_REGISTRY_NAME_FILE).putAscii(".tmp");
-        long currentOffset;
-
-        tableNameMemory.close(false);
-        tableNameMemory.smallFile(ff, path.$(), MemoryTag.MMAP_DEFAULT);
-        final long newAppendOffset;
+        final int pathRootLen = path.size();
+        long currentOffset = tableNameMemory.getAppendOffset();
         try {
-            tableNameMemory.putLong(0L);
+            path.concat(TABLE_REGISTRY_NAME_FILE).putAscii(".tmp");
+            tableNameMemory.close(false);
+            tableNameMemory.smallFile(ff, path.$(), MemoryTag.MMAP_DEFAULT);
+            tableNameMemory.jumpTo(0);
+            tableNameMemory.putLong(Long.BYTES);
 
             // Save tables not fully deleted yet to complete the deletion.
             for (ReverseTableMapItem reverseMapItem : reverseNameMap.values()) {
@@ -244,46 +253,43 @@ public class TableNameRegistryStore extends GrowOnlyTableNameRegistryStore {
             }
 
             tableNameMemory.sync(false);
-            newAppendOffset = tableNameMemory.getAppendOffset();
-        } finally {
-            // A failed flush must not leave the temporary file open, nor the registry appending to it.
+            final long newAppendOffset = tableNameMemory.getAppendOffset();
             tableNameMemory.close();
-        }
 
-        // rename tmp to next version file, everyone will automatically switch to new file
-        LPSZ path2 = Path.getThreadLocal2(configuration.getDbRoot())
-                .concat(TABLE_REGISTRY_NAME_FILE).put('.').put(lastFileVersion + 1).$();
-        // renameDurable, not rename: the fsyncDirDurable below is what publishes this new name, and it is a
-        // no-op on a restricted (Windows) file system, where the durable rename is the barrier.
-        if (ff.renameDurable(path.$(), path2) == Files.FILES_RENAME_OK) {
-            LOG.info().$("compacted tables file [path=").$(path2).I$();
-            lastFileVersion++;
-            currentOffset = newAppendOffset;
-            // The rename above and the unlink below are two namespace changes in one directory, and neither is
-            // durable until the directory is fsynced, so a power loss between them may persist the unlink and
-            // lose the new version's entry, leaving no registry file. Every name resolves through the registry,
-            // and the directory-scan fallback cannot tell a dropped but unpurged table from a live one, so
-            // dropped tables would come back. Fsync the db root first, so at least one version is durable.
-            // Fail-stop (see TableUtils.fsyncDirDurable): without this barrier the unlink must not run.
-            TableUtils.fsyncDirDurable(ff, path.trimTo(pathRootLen).$());
-            // best effort to remove old files, but we don't care if it fails
-            path.trimTo(pathRootLen).concat(TABLE_REGISTRY_NAME_FILE).putAscii('.').put(lastFileVersion - 1);
-            ff.removeQuiet(path.$());
-
-            path.trimTo(pathRootLen).concat(TABLE_REGISTRY_NAME_FILE).putAscii('.').put(lastFileVersion);
-            tableNameMemory.smallFile(ff, path.$(), MemoryTag.MMAP_DEFAULT);
-            tableNameMemory.jumpTo(currentOffset);
-        } else {
+            // Readers switch to the next version as soon as the rename succeeds.
+            LPSZ path2 = Path.getThreadLocal2(configuration.getDbRoot())
+                    .concat(TABLE_REGISTRY_NAME_FILE).put('.').put(lastFileVersion + 1).$();
+            // renameDurable, not rename: the fsyncDirDurable below is what publishes this new name, and it is a
+            // no-op on a restricted (Windows) file system, where the durable rename is the barrier.
+            if (ff.renameDurable(path.$(), path2) == Files.FILES_RENAME_OK) {
+                lastFileVersion++;
+                currentOffset = newAppendOffset;
+                LOG.info().$("compacted tables file [path=").$(path2).I$();
+                // The rename above and the unlink below are two namespace changes in one directory, and neither is
+                // durable until the directory is fsynced, so a power loss between them may persist the unlink and
+                // lose the new version's entry, leaving no registry file. Every name resolves through the registry,
+                // and the directory-scan fallback cannot tell a dropped but unpurged table from a live one, so
+                // dropped tables would come back. Fsync the db root first, so at least one version is durable.
+                // Fail-stop (see TableUtils.fsyncDirDurable): without this barrier the unlink must not run.
+                TableUtils.fsyncDirDurable(ff, path.trimTo(pathRootLen).$());
+                // best effort to remove old files, but we don't care if it fails
+                path.trimTo(pathRootLen).concat(TABLE_REGISTRY_NAME_FILE).putAscii('.').put(lastFileVersion - 1);
+                ff.removeQuiet(path.$());
+                return true;
+            }
             // Not critical, if rename fails, compaction will be done next time
-            // Reopen the existing, non-compacted file
-            path2 = Path.getThreadLocal2(configuration.getDbRoot())
-                    .concat(TABLE_REGISTRY_NAME_FILE).put('.').put(lastFileVersion).$();
-            tableNameMemory.smallFile(ff, path2, MemoryTag.MMAP_DEFAULT);
-            long appendOffset = tableNameMemory.getLong(0);
-            tableNameMemory.jumpTo(appendOffset);
-
             LOG.error().$("could not rename tables file, tables file will not be compacted [from=").$(path)
                     .$(", to=").$(path2).I$();
+            return false;
+        } finally {
+            // A failed write or sync must never leave subsequent DDL appending to .tmp.
+            try {
+                tableNameMemory.close(false);
+            } finally {
+                path.trimTo(pathRootLen).concat(TABLE_REGISTRY_NAME_FILE).putAscii('.').put(lastFileVersion);
+                tableNameMemory.smallFile(ff, path.$(), MemoryTag.MMAP_DEFAULT);
+                tableNameMemory.jumpTo(currentOffset);
+            }
         }
     }
 
@@ -325,7 +331,23 @@ public class TableNameRegistryStore extends GrowOnlyTableNameRegistryStore {
         return findLastTablesFileVersion(ff, path, nameSink);
     }
 
-    private int readTableId(Path path, CharSequence dirName, FilesFacade ff) {
+    private boolean isDroppedDeltaTable(Path path, int plimit, CharSequence dirName, FilesFacade ff) {
+        final LPSZ txnLogPath = path.trimTo(plimit).concat(dirName).concat(SEQ_DIR).concat(TXNLOG_FILE_NAME).$();
+        final long fd = configuration.getBypassWalFdCache()
+                ? ff.openRONoCache(txnLogPath)
+                : ff.openRO(txnLogPath);
+        if (fd < 0) {
+            return false;
+        }
+        try {
+            return ff.readNonNegativeLong(fd, TableTransactionLogFile.PACK_START_TXN_OFFSET_64) > 0;
+        } finally {
+            ff.close(fd);
+        }
+    }
+
+    // The low 32 bits hold the table ID; the high bits hold WAL and Delta flags.
+    private long readTableIdAndFlags(Path path, CharSequence dirName, FilesFacade ff) {
         path.of(configuration.getDbRoot()).concat(dirName);
         int pathLen = path.size();
         path.concat(META_FILE_NAME);
@@ -334,9 +356,7 @@ public class TableNameRegistryStore extends GrowOnlyTableNameRegistryStore {
             // check if it is a view
             path.trimTo(pathLen).concat(ViewDefinition.VIEW_DEFINITION_FILE_NAME);
             if (ff.exists(path.$())) {
-                // negative table id means WAL table,
-                // views are considered to be WAL tables
-                return -getTableIdFromTableDir(dirName);
+                return Integer.toUnsignedLong(getTableIdFromTableDir(dirName)) | TABLE_ID_FLAG_WAL;
             }
             return 0;
         }
@@ -348,7 +368,21 @@ public class TableNameRegistryStore extends GrowOnlyTableNameRegistryStore {
                 return 0;
             }
             byte isWal = (byte) (ff.readNonNegativeInt(fd, TableUtils.META_OFFSET_WAL_ENABLED) & 0xFF);
-            return isWal == 0 ? tableId : -tableId;
+            int version = ff.readNonNegativeInt(fd, TableUtils.META_OFFSET_VERSION);
+            boolean isDelta = version == META_FORMAT_VERSION_DELTA;
+            if (isDelta) {
+                if (ff.readNonNegativeInt(fd, META_OFFSET_WRITE_MODE) != TableWriteMode.DELTA_RUNS
+                        || isWal == 0
+                        || !PartitionBy.isPartitioned(ff.readNonNegativeInt(fd, META_OFFSET_PARTITION_BY))
+                        || ff.readNonNegativeInt(fd, META_OFFSET_TIMESTAMP_INDEX) < 0) {
+                    LOG.advisoryW().$("invalid Delta table metadata during registry scan, deferring refusal to table open [path=").$(path).I$();
+                    isDelta = false;
+                }
+            } else if (version > ColumnType.MAX_STORAGE_VERSION || version < 0) {
+                LOG.advisoryW().$("unknown metadata version during registry scan, deferring refusal to table open [path=").$(path)
+                        .$(", version=").$(version).I$();
+            }
+            return tableId | (isWal != 0 ? TABLE_ID_FLAG_WAL : 0) | (isDelta ? TABLE_ID_FLAG_DELTA : 0);
         } finally {
             ff.close(fd);
         }
@@ -373,12 +407,14 @@ public class TableNameRegistryStore extends GrowOnlyTableNameRegistryStore {
                     ) {
                         int tableId;
                         boolean isWalTable;
+                        boolean isDeltaTable;
                         String tableName;
 
                         try {
-                            tableId = readTableId(path, dirName, ff);
-                            isWalTable = tableId < 0;
-                            tableId = Math.abs(tableId);
+                            long tableIdAndFlags = readTableIdAndFlags(path, dirName, ff);
+                            tableId = (int) tableIdAndFlags;
+                            isWalTable = (tableIdAndFlags & TABLE_ID_FLAG_WAL) != 0;
+                            isDeltaTable = (tableIdAndFlags & TABLE_ID_FLAG_DELTA) != 0;
                             tableName = TableUtils.readTableName(path.of(configuration.getDbRoot()).concat(dirNameSink), plimit, tableNameRoMemory, ff);
                         } catch (CairoException e) {
                             if (e.isFileCannotRead()) {
@@ -407,6 +443,15 @@ public class TableNameRegistryStore extends GrowOnlyTableNameRegistryStore {
                             boolean isWal = isWalTable || type.isImplicitlyWal();
                             String dbLogName = configuration.getDbLogName();
                             TableToken token = new TableToken(tableName, dirName, dbLogName, tableId, type, isWal, isSystem, isProtected, isPublic);
+                            if (isDeltaTable) {
+                                if (type == TableToken.Type.TABLE && isWal) {
+                                    token = token.withDelta();
+                                } else {
+                                    LOG.advisoryW().$("ignoring delta write mode on non-WAL or non-table entry [dirName=").$(dirNameSink)
+                                            .$(", type=").$(type)
+                                            .$(", isWal=").$(isWal).I$();
+                                }
+                            }
                             TableToken existingTableToken = tableNameToTableTokenMap.get(tableName);
 
                             if (existingTableToken != null) {
@@ -486,6 +531,9 @@ public class TableNameRegistryStore extends GrowOnlyTableNameRegistryStore {
         int forceCompact = Integer.MAX_VALUE / 2;
 
         int tableToCompact = 0;
+        ObjList<TableToken> legacyWalTokens = new ObjList<>();
+        // Per-dirName mode seen in non-zero ADD flags: -1 (absent) unknown, 0 non-delta, 1 delta.
+        CharSequenceIntHashMap tableModeByDirName = new CharSequenceIntHashMap();
         while (currentOffset < mapMem) {
             int operation = memory.getInt(currentOffset);
             currentOffset += Integer.BYTES;
@@ -528,10 +576,28 @@ public class TableNameRegistryStore extends GrowOnlyTableNameRegistryStore {
                         String dbLogName = configuration.getDbLogName();
                         token = new TableToken(tableName, dirName, dbLogName, tableId, type, isWal, isSystem, isProtected, isPublic);
                     }
+                    final int recordedMode = tableModeByDirName.get(dirName);
+                    if (tableType == TABLE_TYPE_WAL
+                            && token.isWal()
+                            && token.getType() == TableToken.Type.TABLE
+                            && !token.isDelta()
+                            && (recordedMode == 1
+                            || (recordedMode == CharSequenceIntHashMap.NO_ENTRY_VALUE && isDroppedDeltaTable(path, plimit, dirName, ff)))) {
+                        token = token.withDelta();
+                    }
                     dirNameToTableTokenMap.put(dirName, ReverseTableMapItem.ofDropped(token));
                 }
             } else {
                 assert operation == OPERATION_ADD;
+                long flags = memory.getLong(currentOffset);
+                if (flags != 0 && ((flags & ~TABLE_NAME_ENTRY_FLAG_DELTA) != TABLE_NAME_ENTRY_FLAGS_VERSION
+                        || ((flags & TABLE_NAME_ENTRY_FLAG_DELTA) != 0 && tableType != TABLE_TYPE_WAL))) {
+                    throw CairoException.critical(0).put("invalid table registry flags [table=").put(tableName).put(", flags=").put(flags).put(']');
+                }
+                final boolean isDelta = (flags & TABLE_NAME_ENTRY_FLAG_DELTA) != 0;
+                if (flags != 0) {
+                    tableModeByDirName.put(dirName, isDelta ? 1 : 0);
+                }
                 if (TableUtils.exists(ff, path, configuration.getDbRoot(), dirName) != TABLE_EXISTS) {
                     // This can be BAU, remove record will follow
                     tableToCompact++;
@@ -555,7 +621,16 @@ public class TableNameRegistryStore extends GrowOnlyTableNameRegistryStore {
                     TableToken.Type type = tableTypeOf(tableType);
                     boolean isWal = tableType == TABLE_TYPE_WAL || type.isImplicitlyWal();
                     String dbLogName = configuration.getDbLogName();
-                    final TableToken token = new TableToken(tableName, dirName, dbLogName, tableId, type, isWal, isSystem, isProtected, isPublic);
+                    TableToken token = new TableToken(tableName, dirName, dbLogName, tableId, type, isWal, isSystem, isProtected, isPublic);
+                    if (flags == 0) {
+                        if (tableType == TABLE_TYPE_WAL) {
+                            legacyWalTokens.add(token);
+                        }
+                        tableToCompact = forceCompact;
+                    }
+                    if (isDelta) {
+                        token = token.withDelta();
+                    }
                     tableNameToTableTokenMap.put(tableName, token);
                     if (!Chars.startsWith(token.getDirName(), token.getTableName())) {
                         // This table is renamed, log system to real table name mapping
@@ -599,7 +674,49 @@ public class TableNameRegistryStore extends GrowOnlyTableNameRegistryStore {
                     tableToCompact = forceCompact;
                 }
             }
+        }
 
+        // Legacy entries (including files compacted by older binaries) have no write mode.
+        // Rebuild only live entries after replay: historical DROP records may have no _meta left.
+        for (int i = 0, n = legacyWalTokens.size(); i < n; i++) {
+            TableToken token = legacyWalTokens.getQuick(i);
+            if (tableNameToTableTokenMap.get(token.getTableName()) == token) {
+                final long tableIdAndFlags;
+                try {
+                    tableIdAndFlags = readTableIdAndFlags(path, token.getDirName(), ff);
+                } catch (CairoException e) {
+                    // Unreadable or unknown-version _meta on a legacy entry must not take the whole
+                    // server down on upgrade; keep the WAL token so startup/writer repair can handle it.
+                    LOG.advisoryW().$("cannot inspect legacy table metadata during registry reload, keeping WAL token [table=")
+                            .$safe(token.getTableName()).$(", dirName=").$safe(token.getDirName())
+                            .$(", error=").$safe(e.getFlyweightMessage()).I$();
+                    continue;
+                }
+                final int tableId = (int) tableIdAndFlags;
+                if (tableId <= 0) {
+                    // Missing, short, or zeroed _meta (e.g. crash during _meta swap or NOSYNC power loss):
+                    // keep the legacy WAL token so startup/writer repair can recover the table.
+                    LOG.advisoryW().$("missing or unreadable legacy table metadata during registry reload, keeping WAL token [table=")
+                            .$safe(token.getTableName()).$(", dirName=").$safe(token.getDirName()).I$();
+                    continue;
+                }
+                if (tableId != token.getTableId()) {
+                    LOG.advisoryW().$("legacy table metadata table id mismatch during registry reload, keeping WAL token [table=")
+                            .$safe(token.getTableName()).$(", dirName=").$safe(token.getDirName())
+                            .$(", registryTableId=").$(token.getTableId()).$(", metaTableId=").$(tableId).I$();
+                    continue;
+                }
+                // A legacy WAL-to-BYPASS conversion may already have changed the WAL bit;
+                // TableConverter reconciles that separately. Only recover the Delta mode here.
+                if ((tableIdAndFlags & TABLE_ID_FLAG_DELTA) != 0) {
+                    token = token.withDelta();
+                    tableNameToTableTokenMap.put(token.getTableName(), token);
+                    dirNameToTableTokenMap.put(token.getDirName(), ReverseTableMapItem.of(token));
+                }
+            }
+        }
+
+        if (isLocked()) {
             final int tableRegistryCompactionThreshold = configuration.getTableRegistryCompactionThreshold();
             if ((tableRegistryCompactionThreshold > -1 && tableToCompact > tableRegistryCompactionThreshold) || tableToCompact >= forceCompact) {
                 path.trimTo(plimit);

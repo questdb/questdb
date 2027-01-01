@@ -360,7 +360,7 @@ final class PartitionFrameWindowContext implements QuietCloseable {
             PageFrameAddressCache addressCache,
             int frameIndex,
             RowGroupBuffers targetBuffers,
-            int rowLo,
+            long rowLo,
             int maxRows
     ) {
         if (!tryPrepareWindowTrailing(addressCache, frameIndex, targetBuffers, rowLo, maxRows)) {
@@ -384,7 +384,7 @@ final class PartitionFrameWindowContext implements QuietCloseable {
             PageFrameAddressCache addressCache,
             int frameIndex,
             RowGroupBuffers targetBuffers,
-            int rowLo,
+            long rowLo,
             int maxRows
     ) {
         final long frameState = addressCache.getPartitionFrameState(frameIndex);

@@ -25,6 +25,7 @@
 package io.questdb.cairo.mv;
 
 import io.questdb.cairo.CairoEngine;
+import io.questdb.cairo.DeltaTableCoordinator;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.wal.WalWriter;
@@ -38,6 +39,8 @@ import io.questdb.std.Chars;
 import io.questdb.std.ObjHashSet;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
+
+import java.util.concurrent.locks.Lock;
 
 /**
  * {@code ALTER MATERIALIZED VIEW v [WITH BASE b] AS (<select>)}, once the statement has validated the new SQL: it
@@ -299,30 +302,36 @@ public final class MatViewAlter {
             if (viewState.isDropped()) {
                 throw SqlException.matViewDoesNotExist(viewNamePosition, viewToken.getTableName());
             }
+            DeltaTableCoordinator.checkSupportedViewBase(engine.getTableTokenIfExists(baseTableName));
             try (WalWriter walWriter = engine.getWalWriter(viewToken)) {
                 // The view's backlog belongs to the old base table, so a view that has completed a refresh needs RESUME
                 // SKIP BACKLOG, also when the new base is the old one renamed, with the same table id. A view that never
                 // completed a refresh has no backlog, and its next refresh does the initial build.
                 final boolean hasRefreshed = viewState.getLastRefreshBaseTxn() != -1;
                 final String backlogLostReason = hasRefreshed ? MatViewBacklog.LOST_BASE_TABLE_CHANGED : viewState.getBacklogLostReason();
-                MatViewCommitFence.resetMatViewState(
-                        engine,
-                        walWriter,
-                        viewState.getLastRefreshBaseTxn(),
-                        viewState.getLastRefreshFinishTimestampUs(),
-                        true,
-                        MatViewBacklog.LOST_BASE_TABLE_CHANGED,
-                        viewState.getLastPeriodHi(),
-                        viewState.getRefreshIntervals(),
-                        viewState.getRefreshIntervalsBaseTxn(),
-                        viewState.getBaseTableId(),
-                        backlogLostReason
-                );
-                viewState.markAsInvalid(MatViewBacklog.LOST_BASE_TABLE_CHANGED);
-                if (hasRefreshed) {
-                    viewState.markBacklogLost(MatViewBacklog.LOST_BASE_TABLE_CHANGED);
+                final long seqTxn;
+                final Lock roleLock = MatViewCommitFence.acquire(engine);
+                try {
+                    DeltaTableCoordinator.checkSupportedViewBase(engine.getTableTokenIfExists(baseTableName));
+                    walWriter.resetMatViewState(
+                            viewState.getLastRefreshBaseTxn(),
+                            viewState.getLastRefreshFinishTimestampUs(),
+                            true,
+                            MatViewBacklog.LOST_BASE_TABLE_CHANGED,
+                            viewState.getLastPeriodHi(),
+                            viewState.getRefreshIntervals(),
+                            viewState.getRefreshIntervalsBaseTxn(),
+                            viewState.getBaseTableId(),
+                            backlogLostReason
+                    );
+                    viewState.markAsInvalid(MatViewBacklog.LOST_BASE_TABLE_CHANGED);
+                    if (hasRefreshed) {
+                        viewState.markBacklogLost(MatViewBacklog.LOST_BASE_TABLE_CHANGED);
+                    }
+                    seqTxn = walWriter.appendMatViewDefinition(baseTableName, matViewSql, true, baseTableId, baseStructureVersion);
+                } finally {
+                    roleLock.unlock();
                 }
-                final long seqTxn = MatViewCommitFence.appendMatViewDefinition(engine, walWriter, baseTableName, matViewSql, true, baseTableId, baseStructureVersion);
                 final MatViewColumnMapping.Summary publishedSummary = publishAlterColumnMapping(
                         engine,
                         viewState,

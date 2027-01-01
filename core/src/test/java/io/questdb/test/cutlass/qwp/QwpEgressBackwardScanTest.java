@@ -441,8 +441,9 @@ public class QwpEgressBackwardScanTest extends AbstractReusedServerQwpEgressTest
                     serverMain.awaitTable(table);
                     final QwpEgressMetrics metrics = serverMain.getEngine().getMetrics().qwpEgressMetrics();
                     // x: 8 bytes; v: a 16-byte aux entry and 8,192 bytes of data; s: an 8-byte aux
-                    // entry, a 4-byte length and 100 UTF-16 chars
-                    final long frameBytes = 2_100 * (8 + 16 + 8_192 + 8 + 4 + 200L);
+                    // entry, a 4-byte length and 100 UTF-16 chars, plus the aux entry that ends the
+                    // frame's last value
+                    final long frameBytes = 2_100 * (8 + 16 + 8_192 + 8 + 4 + 200L) + 8;
                     final String desc = "SELECT x, v, s FROM " + table + " ORDER BY ts DESC";
                     try (QwpQueryClient client = connect("")) {
                         assertReadAhead(ff, metrics, isWillNeed, frameBytes, () -> Assert.assertEquals(descendingLongs(2_100, 1), column(qwpRows(client, desc), 0)));

@@ -48,6 +48,7 @@ import io.questdb.std.Utf8StringObjHashMap;
 import io.questdb.std.datetime.millitime.MillisecondClock;
 import io.questdb.std.str.DirectUtf8Sequence;
 import io.questdb.std.str.DirectUtf8String;
+import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8String;
 
 public class LineTcpConnectionContext extends IOContext<LineTcpConnectionContext> {
@@ -75,8 +76,10 @@ public class LineTcpConnectionContext extends IOContext<LineTcpConnectionContext
     protected SecurityContext securityContext = DenyAllSecurityContext.INSTANCE;
     private boolean goodMeasurement;
     private long lastQueueFullLogMillis = 0;
+    private long lastTableBusyLogMillis = 0;
     private long nextCheckIdleTime;
     private long nextCommitTime;
+    private long tableBusyRetryAfterMillis;
 
     public LineTcpConnectionContext(LineTcpReceiverConfiguration configuration, LineTcpMeasurementScheduler scheduler) {
         super(
@@ -114,8 +117,14 @@ public class LineTcpConnectionContext extends IOContext<LineTcpConnectionContext
             final Utf8String tableNameUtf8 = tableUpdateDetailsUtf8.keys().get(n);
             final TableUpdateDetails tud = tableUpdateDetailsUtf8.get(tableNameUtf8);
             if (millis - tud.getLastMeasurementMillis() >= idleTimeout) {
+                final int action = scheduler.prepareWalTudForClose(tud, false);
+                if (action == LineTcpMeasurementScheduler.CLOSE_TUD_KEEP) {
+                    continue;
+                }
                 tableUpdateDetailsUtf8.remove(tableNameUtf8);
-                tud.close();
+                if (action == LineTcpMeasurementScheduler.CLOSE_TUD_NOW) {
+                    tud.close();
+                }
             }
         }
     }
@@ -128,12 +137,17 @@ public class LineTcpConnectionContext extends IOContext<LineTcpConnectionContext
         Misc.free(recvBuffer);
         peerDisconnected = false;
         goodMeasurement = true;
+        tableBusyRetryAfterMillis = 0;
+        lastTableBusyLogMillis = 0;
         ObjList<Utf8String> keys = tableUpdateDetailsUtf8.keys();
         for (int n = keys.size() - 1; n >= 0; --n) {
             final Utf8String tableNameUtf8 = keys.get(n);
             final TableUpdateDetails tud = tableUpdateDetailsUtf8.get(tableNameUtf8);
-            tud.close();
+            final int action = scheduler.prepareWalTudForClose(tud, true);
             tableUpdateDetailsUtf8.remove(tableNameUtf8);
+            if (action == LineTcpMeasurementScheduler.CLOSE_TUD_NOW) {
+                tud.close();
+            }
         }
     }
 
@@ -146,9 +160,9 @@ public class LineTcpConnectionContext extends IOContext<LineTcpConnectionContext
 
     public long commitWalTables(long wallClockMillis) {
         long minTableNextCommitTime = Long.MAX_VALUE;
-        for (int n = 0, sz = tableUpdateDetailsUtf8.size(); n < sz; n++) {
+        for (int n = tableUpdateDetailsUtf8.size() - 1; n >= 0; n--) {
             final Utf8String tableNameUtf8 = tableUpdateDetailsUtf8.keys().get(n);
-            final TableUpdateDetails tud = tableUpdateDetailsUtf8.get(tableNameUtf8);
+            TableUpdateDetails tud = tableUpdateDetailsUtf8.get(tableNameUtf8);
 
             if (tud.isWal()) {
                 final MillisecondClock millisecondClock = tud.getMillisecondClock();
@@ -182,6 +196,12 @@ public class LineTcpConnectionContext extends IOContext<LineTcpConnectionContext
         }
         // if no tables, just use the default commit interval
         return minTableNextCommitTime != Long.MAX_VALUE ? minTableNextCommitTime : wallClockMillis + commitInterval;
+    }
+
+    void scheduleEarlyCommit(long commitAtMillis) {
+        if (commitAtMillis < nextCommitTime) {
+            nextCommitTime = commitAtMillis;
+        }
     }
 
     public void doMaintenance(long now) {
@@ -365,7 +385,14 @@ public class LineTcpConnectionContext extends IOContext<LineTcpConnectionContext
                 switch (rc) {
                     case MEASUREMENT_COMPLETE: {
                         if (goodMeasurement) {
-                            if (scheduler.scheduleEvent(getSecurityContext(), netIoJob, this, parser)) {
+                            final int scheduled = scheduler.scheduleEvent(getSecurityContext(), netIoJob, this, parser);
+                            if (scheduled == LineTcpMeasurementScheduler.SCHEDULE_TABLE_BUSY) {
+                                if (checkQueueFullLogHysteresis()) {
+                                    LOG.debug().$('[').$(getFd()).$("] table busy").$();
+                                }
+                                return IOContextResult.TABLE_BUSY;
+                            }
+                            if (scheduled == LineTcpMeasurementScheduler.SCHEDULE_QUEUE_FULL) {
                                 // Waiting for writer threads to drain queue, request callback as soon as possible
                                 if (checkQueueFullLogHysteresis()) {
                                     LOG.debug().$('[').$(getFd()).$("] queue full").$();
@@ -446,8 +473,23 @@ public class LineTcpConnectionContext extends IOContext<LineTcpConnectionContext
         return !peerDisconnected;
     }
 
-    TableUpdateDetails removeTableUpdateDetails(DirectUtf8Sequence tableNameUtf8) {
-        final int keyIndex = tableUpdateDetailsUtf8.keyIndex(tableNameUtf8);
+    boolean checkTableBusyLogHysteresis() {
+        long millis = milliClock.getTicks();
+        if ((millis - lastTableBusyLogMillis) >= QUEUE_FULL_LOG_HYSTERESIS_IN_MS) {
+            lastTableBusyLogMillis = millis;
+            return true;
+        }
+        return false;
+    }
+
+    long getTableBusyRetryAfterMillis() {
+        return tableBusyRetryAfterMillis;
+    }
+
+    TableUpdateDetails removeTableUpdateDetails(Utf8Sequence tableNameUtf8) {
+        final int keyIndex = tableNameUtf8 instanceof Utf8String s
+                ? tableUpdateDetailsUtf8.keyIndex(s)
+                : tableUpdateDetailsUtf8.keyIndex((DirectUtf8Sequence) tableNameUtf8);
         if (keyIndex < 0) {
             TableUpdateDetails tud = tableUpdateDetailsUtf8.valueAtQuick(keyIndex);
             tableUpdateDetailsUtf8.removeAt(keyIndex);
@@ -456,8 +498,12 @@ public class LineTcpConnectionContext extends IOContext<LineTcpConnectionContext
         return null;
     }
 
+    void setTableBusyRetryAfterMillis(long tableBusyRetryAfterMillis) {
+        this.tableBusyRetryAfterMillis = tableBusyRetryAfterMillis;
+    }
+
     public enum IOContextResult {
-        NEEDS_READ, NEEDS_WRITE, QUEUE_FULL, NEEDS_DISCONNECT
+        NEEDS_READ, NEEDS_WRITE, QUEUE_FULL, TABLE_BUSY, NEEDS_DISCONNECT
     }
 
     private static class DummyPrincipalContext implements PrincipalContext {

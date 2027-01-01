@@ -331,8 +331,8 @@ public final class MatViewBacklog {
         }
     }
 
-    // A base table the view cannot refresh from: not a WAL table, or a regular or live view.
+    // A base table the view cannot refresh from: not a WAL table, a Delta table, or a regular or live view.
     static boolean isUnusableBase(TableToken baseTableToken) {
-        return !baseTableToken.isWal() || baseTableToken.isView() || baseTableToken.isLiveView();
+        return !baseTableToken.isWal() || baseTableToken.isDelta() || baseTableToken.isView() || baseTableToken.isLiveView();
     }
 }

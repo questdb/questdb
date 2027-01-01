@@ -135,20 +135,28 @@ public class WalTxnDetails implements QuietCloseable {
         long max = Long.MIN_VALUE, min = Long.MAX_VALUE;
         int txn = 0;
         for (; txn < txnCount && transactionLogCursor.hasNext(); txn++) {
-            long long1 = Numbers.encodeLowHighInts(transactionLogCursor.getSegmentId(), transactionLogCursor.getWalId() - MIN_WAL_ID);
+            // An unknown control kind is a zero-row barrier here so intact transactions before it apply first;
+            // the apply loop validates walId once the record reaches the head of the queue.
+            int walId = transactionLogCursor.getWalId();
+            if (transactionLogCursor.isPacked()) {
+                throw CairoException.nonCritical().put("event pack replay is not enabled");
+            }
+            long long1 = Numbers.encodeLowHighInts(transactionLogCursor.getSegmentId(), walId - MIN_WAL_ID);
             max = Math.max(max, long1);
             min = Math.min(min, long1);
             txnList.add(long1);
             txnList.add(Numbers.encodeLowHighInts(transactionLogCursor.getSegmentTxn(), txn));
         }
         assert txn > 0;
-        Vect.radixSortLongIndexAscChecked(
-                txnList.getAddress(),
-                txn,
-                txnList.getAddress() + txn * 2L * Long.BYTES,
-                min,
-                max
-        );
+        final long address = txnList.getAddress();
+        final long scratch = address + txn * 2L * Long.BYTES;
+        if (min < 0) {
+            // The largest WAL IDs set the packed key's sign bit. Sort their full
+            // unsigned keys without computing a potentially overflowing signed range.
+            Vect.radixSortLongIndexAscInPlace(address, txn, scratch);
+        } else {
+            Vect.radixSortLongIndexAscChecked(address, txn, scratch, min, max);
+        }
         return txn;
     }
 
@@ -929,11 +937,17 @@ public class WalTxnDetails implements QuietCloseable {
                             continue;
                         }
                     } else {
-                        // loadTxns() sorts walId <= 0 strictly ahead of walId > 0 via (walId - MIN_WAL_ID).
-                        assert lastDataTxnMetaOffset == -1;
+                        // loadTxns() sorts MIN_WAL_ID <= walId <= 0 strictly ahead of walId > 0 via (walId - MIN_WAL_ID),
+                        // while unknown walId < MIN_WAL_ID wrap negative and sort unsigned after walId > 0.
+                        assert walId < MIN_WAL_ID || lastDataTxnMetaOffset == -1;
+                        if (lastDataTxnMetaOffset > -1) {
+                            markLastSegmentUsage(lastDataTxnMetaOffset);
+                            lastDataTxnMetaOffset = -1;
+                        }
                         walTxnType = NONE;
                     }
-                    // If there is ALTER or UPDATE, we have to flush everything without keeping anything in the lag.
+                    // ALTER, UPDATE and sequencer control records must
+                    // flush everything before this transaction without keeping anything in the lag.
                     transactionMeta.set(txnMetaOffset + SEQ_TXN_OFFSET, seqTxn);
                     transactionMeta.set(txnMetaOffset + COMMIT_TO_TIMESTAMP_OFFSET, FORCE_FULL_COMMIT); // commit to timestamp
                     transactionMeta.set(txnMetaOffset + WAL_TXN_ID_WAL_SEG_ID_OFFSET, Numbers.encodeLowHighInts(segmentId, walId));
