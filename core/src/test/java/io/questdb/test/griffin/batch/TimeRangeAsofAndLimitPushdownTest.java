@@ -670,6 +670,51 @@ public class TimeRangeAsofAndLimitPushdownTest extends AbstractBatchEngineTest {
                     "SELECT a.ts, b.rv, rnd_long() r FROM lp_a a ASOF JOIN lp_b b ON (k) LIMIT 5"
             );
             Assert.assertTrue("Limit must stay above volatile projection:\n" + planVolatile, planVolatile.indexOf("Limit") < planVolatile.indexOf("Asof"));
+
+            // Streaming (non-table, non-sort) master under WINDOW JOIN: positive no-offset LIMIT stays
+            // above Window Join so it does not split into an extra parallel segment, whereas negative LIMIT
+            // and Sort-backed master still push down.
+            engine.execute("CREATE TABLE lp_dim AS (SELECT ('k' || (x % 8))::SYMBOL k, x * 10 d FROM long_sequence(8))", context);
+            final String qWindowStreamingPos = """
+                    SELECT l.ts, l.lv, count() c
+                    FROM (SELECT a.ts, a.k, a.lv FROM lp_a a JOIN lp_dim d ON a.k = d.k) l
+                    WINDOW JOIN lp_b r ON (k) RANGE BETWEEN 2 seconds PRECEDING AND 2 seconds FOLLOWING
+                    LIMIT 10""";
+            final String qWindowStreamingNeg = """
+                    SELECT l.ts, l.lv, count() c
+                    FROM (SELECT a.ts, a.k, a.lv FROM lp_a a JOIN lp_dim d ON a.k = d.k) l
+                    WINDOW JOIN lp_b r ON (k) RANGE BETWEEN 2 seconds PRECEDING AND 2 seconds FOLLOWING
+                    LIMIT -10""";
+            final String qWindowSortPos = """
+                    SELECT l.ts, l.lv, count() c
+                    FROM (
+                        SELECT ts, k, lv FROM (
+                            SELECT ts, k, lv FROM lp_a
+                            UNION ALL
+                            SELECT ts, k, cv lv FROM lp_c
+                        ) ORDER BY ts
+                    ) l
+                    WINDOW JOIN lp_b r ON (k) RANGE BETWEEN 2 seconds PRECEDING AND 2 seconds FOLLOWING
+                    LIMIT 10""";
+            assertMatchesLegacyTwice(compiler, context, qWindowStreamingPos);
+            assertMatchesLegacyTwice(compiler, context, qWindowStreamingNeg);
+            assertMatchesLegacyTwice(compiler, context, qWindowSortPos);
+            final String planWinStreamPos = explainBatch(compiler, context, qWindowStreamingPos);
+            Assert.assertTrue(
+                    "positive no-offset LIMIT over streaming HashJoin master must stay above Window Join:\n" + planWinStreamPos,
+                    planWinStreamPos.indexOf("Limit") < planWinStreamPos.indexOf("Window Join")
+            );
+            final String planWinStreamNeg = explainBatch(compiler, context, qWindowStreamingNeg);
+            Assert.assertTrue(
+                    "negative LIMIT over streaming master should push below Window Join:\n" + planWinStreamNeg,
+                    planWinStreamNeg.indexOf("Window Join") < planWinStreamNeg.indexOf("Limit")
+            );
+            final String planWinSortPos = explainBatch(compiler, context, qWindowSortPos);
+            Assert.assertTrue(
+                    "positive LIMIT over Sort-backed master should push below Window Join:\n" + planWinSortPos,
+                    planWinSortPos.indexOf("Window Join") < planWinSortPos.indexOf("Limit")
+                            || planWinSortPos.indexOf("Window Join") < planWinSortPos.indexOf("Top N")
+            );
         });
     }
 
@@ -1166,5 +1211,83 @@ public class TimeRangeAsofAndLimitPushdownTest extends AbstractBatchEngineTest {
                 setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
             }
         });
+    }
+
+    /**
+     * Multi-FrameReader decode-page admission under tight memory limits across OrderedGather, LocalSinks
+     * (Headless), and 1-driver / 4-driver execution for two-table Parquet ASOF, SPLICE, ParallelMerge
+     * (UNION ALL ORDER BY ts), and Parquet scan + Parquet lookup pipelines.
+     */
+    @Test
+    public void testMultiLookupParquetFrameAdmissionUnderTightMemoryLimit() throws Exception {
+        for (int workers : new int[]{1, 4}) {
+            final String tblL = "mf_l_" + workers;
+            final String tblR = "mf_r_" + workers;
+            runParallel(workers, (engine, compiler, context) -> {
+                engine.execute(
+                        "CREATE TABLE " + tblL + " (id LONG, vk VARCHAR PARQUET(DELTA_LENGTH_BYTE_ARRAY), ts TIMESTAMP) "
+                                + "TIMESTAMP(ts) PARTITION BY HOUR",
+                        context
+                );
+                engine.execute(
+                        "INSERT INTO " + tblL
+                                + " SELECT x id, rpad((x * 7 % 500)::VARCHAR, 64, 'k')::VARCHAR vk, "
+                                + "timestamp_sequence('2024-01-01T00:00:05', 1_000_000) ts FROM long_sequence(25_000)",
+                        context
+                );
+                engine.execute(
+                        "CREATE TABLE " + tblR + " (id LONG, vk VARCHAR PARQUET(DELTA_LENGTH_BYTE_ARRAY), ts TIMESTAMP) "
+                                + "TIMESTAMP(ts) PARTITION BY HOUR",
+                        context
+                );
+                engine.execute(
+                        "INSERT INTO " + tblR
+                                + " SELECT x id, rpad((x % 500)::VARCHAR, 64, 'k')::VARCHAR vk, "
+                                + "timestamp_sequence('2024-01-01', 250_000) ts FROM long_sequence(100_000)",
+                        context
+                );
+                engine.execute("ALTER TABLE " + tblL + " CONVERT PARTITION TO PARQUET WHERE ts >= 0", context);
+                engine.execute("ALTER TABLE " + tblR + " CONVERT PARTITION TO PARQUET WHERE ts >= 0", context);
+
+                final String[] queries = {
+                        // AsofRangeInput: two Parquet FrameReaders under OrderedGather
+                        "SELECT l.id, r.id FROM " + tblL + " l ASOF JOIN " + tblR + " r ON (vk)",
+                        // AsofRangeInput: two Parquet FrameReaders under LocalSinks (Headless)
+                        "SELECT count(), sum(l.id + coalesce(r.id, 0)) FROM " + tblL + " l ASOF JOIN " + tblR + " r ON (vk)",
+                        // SpliceInput: two Parquet FrameReaders under OrderedGather and LocalSinks
+                        "SELECT l.id, r.id FROM " + tblL + " l SPLICE JOIN " + tblR + " r ON (vk)",
+                        "SELECT count(), sum(coalesce(l.id, 0) + coalesce(r.id, 0)) FROM " + tblL + " l SPLICE JOIN " + tblR + " r ON (vk)",
+                        // ParallelMergeInput: two Parquet FrameReaders under OrderedGather
+                        "SELECT id, ts FROM (SELECT id, ts FROM " + tblL + " UNION ALL SELECT id, ts FROM " + tblR + ") ORDER BY ts",
+                        // Parquet TableScan (reservedPageBytes > 0) + Parquet FrameReader lookup under LocalSinks
+                        "SELECT count(), sum(l.id + coalesce(r.id, 0)) FROM (SELECT id, vk, ts FROM " + tblL + " WHERE id > 0) l ASOF JOIN " + tblR + " r ON (vk)"
+                };
+
+                final String[] expected = new String[queries.length];
+                for (int i = 0; i < queries.length; i++) {
+                    expected[i] = runEngine(compiler, context, QueryEngine.LEGACY, queries[i], false);
+                }
+
+                // 12 MiB forces frame-page admission, unmeasured-lookup gating, and bounded FRAME_PAGE_BYTES
+                // across both 1-driver (Task mode via looksUpFrames()) and 4-driver parallel execution.
+                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 12L << 20);
+                try {
+                    for (int i = 0; i < queries.length; i++) {
+                        final PlanAnalysis metrics = runBatchWithMetrics(compiler, context, queries[i], expected[i]);
+                        final long framePageBytes = metrics.getMetric(PlanAnalysis.Metric.FRAME_PAGE_BYTES);
+                        Assert.assertTrue(
+                                "expected frame admission reservation > 0 [workers=" + workers + ", sql=" + queries[i] + "]",
+                                framePageBytes > 0
+                        );
+                        Assert.assertTrue(
+                                "expected frame admission reservation within limit [workers=" + workers + ", bytes=" + framePageBytes + "]",
+                                framePageBytes <= (12L << 20)
+                        );
+                    }
+                } finally {
+                    setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
+                }
+            });
+        }
     }
 }

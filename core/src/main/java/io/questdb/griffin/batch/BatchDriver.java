@@ -105,6 +105,10 @@ public final class BatchDriver extends BatchDriverRhsPadding implements QueryBud
     private volatile Task task;
     // the base window byte limit from delivery.decodeWindowBytes(), narrowed while large pages stay reserved
     private long baseWindowBytes;
+    // the portion of framePageBytes currently assigned to lookups in frameHolders
+    private long assignedFrameBytes;
+    // the number of lookups in frameHolders admitted unmeasured that have not yet finished their first measureFrames
+    private int unmeasuredFrameHolders;
     private SqlExecutionCircuitBreakerWrapper circuitBreaker;
     // the decompressed pages of the frames the lookups of the driver's pipeline decode in its morsel, see admitFrames
     private long framePageBytes;
@@ -430,12 +434,13 @@ public final class BatchDriver extends BatchDriverRhsPadding implements QueryBud
      * {@link FrameReader#getDecodePageBytes()}, and the bytes the decoded frames of a lookup of its table took at once
      * in this execution, see {@link FrameReader#getFrameBytes()}, and keeps decoded no more than those beside the frames
      * it reads, see {@link FrameReader#capFrames}; what they take past that its steps measure, see
-     * {@link #measureFrames}. The first lookup of a morsel reserves through the delivery, so fewer drivers hold whole
-     * decoded frames at once: the head of an ordered gather always may, as does the one driver of an execution, and,
-     * until a lookup of the table measured its frames, only those. False when the delivery did not admit them: the
-     * lookup then returns with saved state, holding no frame, and the driver waits for the pages before it runs the
-     * step again, see {@link #awaitFramePages}. A further lookup of the morsel adds its pages to the driver's, which the
-     * gate admitted.
+     * {@link #measureFrames}. Every lookup of a morsel reserves through the delivery whenever its pages exceed the
+     * driver's unassigned frame reservation or remain unmeasured, so multiple lookups on one driver (such as two-table
+     * Parquet joins) stay bounded within the decode-page share: the head of an ordered gather always may, as does the
+     * one driver of an execution, and, until a lookup of the table measured its frames, only those. False when the
+     * delivery did not admit them: the lookup then returns with saved state, holding no frame, and the driver releases
+     * its pages and waits for the combined frame reservation before it runs the step again, see
+     * {@link #awaitFramePages}.
      */
     private boolean admitFrames(FrameReader lookup) {
         if (pageAccount.getBudget() == null || memoryTracker.getEffectiveLimit() == 0 || frameHolders.indexOf(lookup) >= 0) {
@@ -448,26 +453,30 @@ public final class BatchDriver extends BatchDriverRhsPadding implements QueryBud
         }
         final long frames = lookup.getFrameBytes();
         final long bytes = pages + frames;
-        if (frameHolders.size() > 0) {
-            // the reservation of a driver that the gate admitted for its morsel goes as far as its lookups need
-            memoryTracker.getBudget().reserveDecodePages(pageAccount, reservedPageBytes + framePageBytes + bytes, true, true, true, null);
-            framePageBytes += bytes;
-            updateWindowByteLimit();
-        } else if (framePageBytes < bytes) {
-            if (!segment.getDelivery().admitPages(ordinal, this, reservedPageBytes + bytes, frames > 0, false)) {
-                framePageRequest = bytes;
-                isFramePageRequestMeasured = frames > 0;
+        final long needed = assignedFrameBytes + bytes;
+        final boolean isLookupMeasured = frames > 0;
+        final boolean isStepMeasured = isLookupMeasured && unmeasuredFrameHolders == 0;
+        if (framePageBytes < needed || (!isStepMeasured && !pageAccount.isUnmeasured())) {
+            final long target = Math.max(framePageBytes, needed);
+            if (!segment.getDelivery().admitPages(ordinal, this, reservedPageBytes + target, isStepMeasured, false)) {
+                framePageRequest = needed;
+                isFramePageRequestMeasured = isStepMeasured;
                 return false;
             }
-            framePageBytes = bytes;
+            framePageBytes = target;
             updateWindowByteLimit();
         }
-        // the first lookup of the morsel holds what the driver waited for, which may be more than it asks for now
-        final long cap = (frameHolders.size() == 0 ? framePageBytes : bytes) - pages;
+        assignedFrameBytes += bytes;
         frameHolders.add(lookup);
-        frameHolderCaps.add(cap);
-        // frames no lookup measured yet the step keeps as it reads them, so it decodes none twice, and measures them
-        lookup.capFrames(cap > 0 ? cap : Long.MAX_VALUE);
+        if (isLookupMeasured) {
+            frameHolderCaps.add(frames);
+            lookup.capFrames(frames);
+        } else {
+            frameHolderCaps.add(-1L);
+            unmeasuredFrameHolders++;
+            // frames no lookup measured yet the step keeps as it reads them, so it decodes none twice, and measures them
+            lookup.capFrames(Long.MAX_VALUE);
+        }
         if (metrics != null) {
             metrics.maxMetric(PlanAnalysis.Metric.FRAME_PAGE_BYTES, framePageBytes);
         }
@@ -554,7 +563,7 @@ public final class BatchDriver extends BatchDriverRhsPadding implements QueryBud
             // the frames of the lookups stay with the driver until it leaves the morsel, so a driver that holds them
             // goes on as the head does rather than keep others waiting for its morsel, as does one that the consumer
             // runs, which has no task that could park
-            memoryTracker.getBudget().reserveDecodePages(pageAccount, wanted + framePageBytes, true, true, true, null);
+            memoryTracker.getBudget().reserveDecodePages(pageAccount, wanted + framePageBytes, true, true, !pageAccount.isUnmeasured(), null);
             holdPages(wanted);
             return true;
         }
@@ -781,6 +790,11 @@ public final class BatchDriver extends BatchDriverRhsPadding implements QueryBud
             } catch (Throwable th) {
                 failure = Misc.foldCleanupFailure(failure, th);
             }
+        } else if (hasFramePages() && unmeasuredFrameHolders == 0 && pageAccount.isUnmeasured() && memoryTracker != null) {
+            final QueryBudget budget = pageAccount.getBudget();
+            if (budget != null && budget.markDecodeMeasured(pageAccount)) {
+                budget.wakeCapacityWaiters();
+            }
         }
         try {
             releasePages(held);
@@ -945,6 +959,8 @@ public final class BatchDriver extends BatchDriverRhsPadding implements QueryBud
         } finally {
             frameHolders.clear();
             frameHolderCaps.clear();
+            assignedFrameBytes = 0;
+            unmeasuredFrameHolders = 0;
         }
         final long held = framePageBytes;
         framePageBytes = 0;
@@ -982,27 +998,57 @@ public final class BatchDriver extends BatchDriverRhsPadding implements QueryBud
         if (metrics != null) {
             metrics.maxMetric(PlanAnalysis.Metric.FRAME_BYTES, frames);
         }
-        final long reserved = frameHolderCaps.getQuick(index);
+        final long rawReserved = frameHolderCaps.getQuick(index);
+        final boolean isFirstMeasure = rawReserved < 0;
+        if (isFirstMeasure) {
+            unmeasuredFrameHolders--;
+            assert unmeasuredFrameHolders >= 0;
+        }
+        final long reserved = isFirstMeasure ? 0L : rawReserved;
         final long extra = frames - reserved;
         if (extra > 0) {
-            final QueryBudget budget = memoryTracker.getBudget();
-            budget.reserveDecodePages(pageAccount, reservedPageBytes + framePageBytes + extra, true, true, true, null);
-            framePageBytes += extra;
-            if (metrics != null) {
-                metrics.maxMetric(PlanAnalysis.Metric.FRAME_PAGE_BYTES, framePageBytes);
-            }
-            updateWindowByteLimit();
+            assignedFrameBytes += extra;
             frameHolderCaps.setQuick(index, frames);
             lookup.capFrames(frames);
-            if (reserved == 0) {
+            final QueryBudget budget = memoryTracker.getBudget();
+            final boolean isAllMeasured = unmeasuredFrameHolders == 0;
+            if (assignedFrameBytes > framePageBytes) {
+                budget.reserveDecodePages(pageAccount, reservedPageBytes + assignedFrameBytes, true, true, isAllMeasured, null);
+                framePageBytes = assignedFrameBytes;
+                if (metrics != null) {
+                    metrics.maxMetric(PlanAnalysis.Metric.FRAME_PAGE_BYTES, framePageBytes);
+                }
+                updateWindowByteLimit();
+                if (reserved == 0 && isAllMeasured) {
+                    budget.wakeCapacityWaiters();
+                }
+            } else if (reserved == 0 && isAllMeasured) {
+                budget.reserveDecodePages(pageAccount, reservedPageBytes + framePageBytes, true, true, true, null);
                 budget.wakeCapacityWaiters();
             }
-        } else if (reserved == 0) {
-            final QueryBudget budget = memoryTracker.getBudget();
-            if (budget.markDecodeMeasured(pageAccount)) {
-                budget.wakeCapacityWaiters();
+        } else {
+            if (isFirstMeasure) {
+                frameHolderCaps.setQuick(index, 0L);
+            }
+            if (isFirstMeasure && unmeasuredFrameHolders == 0) {
+                final QueryBudget budget = memoryTracker.getBudget();
+                if (hasMeasuredFrameCap()) {
+                    budget.reserveDecodePages(pageAccount, reservedPageBytes + framePageBytes, true, true, true, null);
+                    budget.wakeCapacityWaiters();
+                } else if (budget.markDecodeMeasured(pageAccount)) {
+                    budget.wakeCapacityWaiters();
+                }
             }
         }
+    }
+
+    private boolean hasMeasuredFrameCap() {
+        for (int i = 0, n = frameHolderCaps.size(); i < n; i++) {
+            if (frameHolderCaps.getQuick(i) > 0) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**

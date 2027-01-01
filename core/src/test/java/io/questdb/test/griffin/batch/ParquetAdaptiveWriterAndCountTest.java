@@ -27,6 +27,7 @@ package io.questdb.test.griffin.batch;
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CursorPrinter;
+import io.questdb.cairo.read.ScanReadMode;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.sql.RecordCursor;
@@ -349,9 +350,26 @@ public class ParquetAdaptiveWriterAndCountTest extends AbstractBatchEngineTest {
                             + "ORDER BY watch_id DESC LIMIT 5",
                     expectedTopKUrl
             );
-            Assert.assertTrue("expected Top-K late fetch to decompress far fewer pages than full URL scan [topK="
-                            + topKUrlEv.getMetric(PlanAnalysis.Metric.DECOMPRESSED_PAGES) + ", fullUrl=" + fullUrlPages + ']',
-                    topKUrlEv.getMetric(PlanAnalysis.Metric.DECOMPRESSED_PAGES) < fullUrlPages);
+            // In io mode over a table, IoRetainedRows gates late materialization on compressed chunk size >= 64B/row
+            // (and LZ4 compresses the repeated 'x' URL padding below 64B/row), whereas mmap ScanRows and read_parquet
+            // ParquetFileRetainedRows always late-fetch non-early Top-K columns.
+            if (engine.getConfiguration().getBatchReadMode() != ScanReadMode.IO) {
+                Assert.assertTrue("expected Top-K late fetch to decompress far fewer pages than full URL scan [topK="
+                                + topKUrlEv.getMetric(PlanAnalysis.Metric.DECOMPRESSED_PAGES) + ", fullUrl=" + fullUrlPages + ']',
+                        topKUrlEv.getMetric(PlanAnalysis.Metric.DECOMPRESSED_PAGES) < fullUrlPages);
+            }
+            final String relPqPath = Path.of(root).relativize(Path.of(pqPath)).toString().replace('\\', '/');
+            final PlanAnalysis topKReadParquetEv = assertBatchResultWithMetrics(
+                    compiler,
+                    context,
+                    "SELECT ts, adv_engine_id, region_id, url FROM read_parquet('" + relPqPath + "') "
+                            + "WHERE region_id = 123 AND counter_id = 123 "
+                            + "ORDER BY watch_id DESC LIMIT 5",
+                    expectedTopKUrl
+            );
+            Assert.assertTrue("expected read_parquet Top-K late fetch to decompress far fewer pages than full URL scan [topK="
+                            + topKReadParquetEv.getMetric(PlanAnalysis.Metric.DECOMPRESSED_PAGES) + ", fullUrl=" + fullUrlPages + ']',
+                    topKReadParquetEv.getMetric(PlanAnalysis.Metric.DECOMPRESSED_PAGES) < fullUrlPages);
 
             // Explicit data_page_size = 1 MiB is strictly respected on varlen ByteArray columns (~10 pages on 9.5 MiB URL).
             setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_DATA_PAGE_SIZE, 1_048_576);

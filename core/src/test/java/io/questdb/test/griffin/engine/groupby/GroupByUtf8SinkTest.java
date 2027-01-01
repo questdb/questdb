@@ -255,7 +255,11 @@ public class GroupByUtf8SinkTest extends AbstractCairoTest {
                 for (int i = 0; i < queries.length; i++) {
                     for (QueryEngine mode : new QueryEngine[]{QueryEngine.LEGACY, QueryEngine.BATCH}) {
                         sqlExecutionContext.setQueryEngine(mode);
-                        assertQuery(queries[i]).returns(expected[i]);
+                        if (mode == QueryEngine.BATCH) {
+                            assertQuery(queries[i]).noRandomAccess().returns(expected[i]);
+                        } else {
+                            assertQuery(queries[i]).returns(expected[i]);
+                        }
                     }
                 }
                 // Multi-byte UTF-8 and empty string values through max(v) / min(v) / string_agg(v, ',').
@@ -263,10 +267,19 @@ public class GroupByUtf8SinkTest extends AbstractCairoTest {
                 execute("INSERT INTO w VALUES (''), ('żółw')");
                 for (QueryEngine mode : new QueryEngine[]{QueryEngine.LEGACY, QueryEngine.BATCH}) {
                     sqlExecutionContext.setQueryEngine(mode);
-                    assertQuery("SELECT x FROM (SELECT x, s FROM t UNION ALL SELECT x, s FROM t) WHERE s IN (SELECT max(v) FROM w) ORDER BY x")
-                            .returns("x\n3\n3\n");
-                    assertQuery("SELECT x FROM (SELECT x, s FROM t UNION ALL SELECT x, s FROM t) WHERE s IN (SELECT min(v) FROM w) ORDER BY x")
-                            .returns("x\n5\n5\n");
+                    if (mode == QueryEngine.BATCH) {
+                        assertQuery("SELECT x FROM (SELECT x, s FROM t UNION ALL SELECT x, s FROM t) WHERE s IN (SELECT max(v) FROM w) ORDER BY x")
+                                .noRandomAccess()
+                                .returns("x\n3\n3\n");
+                        assertQuery("SELECT x FROM (SELECT x, s FROM t UNION ALL SELECT x, s FROM t) WHERE s IN (SELECT min(v) FROM w) ORDER BY x")
+                                .noRandomAccess()
+                                .returns("x\n5\n5\n");
+                    } else {
+                        assertQuery("SELECT x FROM (SELECT x, s FROM t UNION ALL SELECT x, s FROM t) WHERE s IN (SELECT max(v) FROM w) ORDER BY x")
+                                .returns("x\n3\n3\n");
+                        assertQuery("SELECT x FROM (SELECT x, s FROM t UNION ALL SELECT x, s FROM t) WHERE s IN (SELECT min(v) FROM w) ORDER BY x")
+                                .returns("x\n5\n5\n");
+                    }
                 }
             } finally {
                 sqlExecutionContext.setQueryEngine(previous);

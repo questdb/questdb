@@ -1637,6 +1637,11 @@ final class SpliceInput implements ExecutionMemory.Kept, SegmentInput {
         }
 
         @Override
+        public boolean looksUpFrames() {
+            return left != null || right != null;
+        }
+
+        @Override
         public @Nullable Throwable leaveMorsel(@Nullable Throwable failure) {
             if (left != null) {
                 left.getPipeline().resetStages();

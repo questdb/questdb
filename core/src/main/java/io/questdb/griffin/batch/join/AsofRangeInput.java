@@ -1249,6 +1249,11 @@ final class AsofRangeInput implements ExecutionMemory.Kept, SegmentInput {
         }
 
         @Override
+        public boolean looksUpFrames() {
+            return true;
+        }
+
+        @Override
         public @Nullable Throwable leaveMorsel(@Nullable Throwable failure) {
             if (rangeDriver != 0) {
                 NativeTimeJoins.rangeCloseFrame(rangeDriver);

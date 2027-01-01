@@ -420,7 +420,8 @@ public final class QueryBudget {
                 decodePageUnit = Math.max(decodePageUnit, wanted);
             }
             final long held = driver.bytes;
-            if (wanted > held && !isHead && !isWithinDecodeShare(driver, held, wanted, isSoleAllowed, isMeasured)) {
+            final boolean needsUnmeasured = !isMeasured && !driver.isUnmeasured;
+            if ((wanted > held || needsUnmeasured) && !isHead && !isWithinDecodeShare(driver, held, wanted, isSoleAllowed, isMeasured)) {
                 enqueueWaiter(waiter, true);
                 return false;
             }
@@ -770,7 +771,7 @@ public final class QueryBudget {
         private final @Nullable PageEvictor pageEvictor;
         private volatile @Nullable QueryBudget budget;
         private volatile long bytes;
-        private boolean isUnmeasured;
+        private volatile boolean isUnmeasured;
         private boolean isWriting;
         private int writers;
 
@@ -798,6 +799,10 @@ public final class QueryBudget {
 
         public long getBytes() {
             return bytes;
+        }
+
+        public boolean isUnmeasured() {
+            return isUnmeasured;
         }
 
         public Handle withWriters(int writers) {

@@ -264,6 +264,13 @@ final class LimitPushdown implements OptimiserPass {
             if (master == null) {
                 return limit;
             }
+            // For a positive non-offset LIMIT over a streaming (non-table, non-sort) master, the outer
+            // Limit already stops streaming early without splitting Window Join into an extra segment.
+            if (!isTable(master)
+                    && !(LogicalPlans.skipProjects(master) instanceof SortPlan)
+                    && isPositiveNoOffsetLimit(lo, hi)) {
+                return limit;
+            }
             limit.of(master, lo, hi, limit.getPosition());
             limit.deriveOutput();
             windowJoin.replaceInput(0, limit);
