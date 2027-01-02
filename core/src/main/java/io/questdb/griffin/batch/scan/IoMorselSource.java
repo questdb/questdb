@@ -773,7 +773,7 @@ final class IoMorselSource extends MorselReaderBase implements FileWindow.Listen
      * gave up are the next to read. Whether the window holds its rows.
      */
     private boolean advanceAhead() {
-        final boolean isReady = advanceOversizedWindow(ahead, current == null);
+        final boolean isReady = advanceOversizedWindow(ahead, current == null || served == current.window.getRowCount());
         if (ahead2 == null) {
             if (scan.isBackward()) {
                 readHi = ahead.window.getRowLo();
@@ -792,9 +792,11 @@ final class IoMorselSource extends MorselReaderBase implements FileWindow.Listen
                 if (gen < 0) {
                     return false;
                 }
-                storage.oversizedBytes = oversized;
-                storage.oversizedOrder = activeClaimOrder;
-                storage.oversizedGen = gen;
+                if (gen > 0) {
+                    storage.oversizedBytes = oversized;
+                    storage.oversizedOrder = activeClaimOrder;
+                    storage.oversizedGen = gen;
+                }
             }
         }
         return storage.window.advance();
@@ -1375,7 +1377,7 @@ final class IoMorselSource extends MorselReaderBase implements FileWindow.Listen
         final long byteLimit = nextWindowBytes(isPrefilter ? 0 : rows);
         final boolean isLate = !isPrefilter && (current != null ? isFollowingLate : isNextWindowLate());
         ColumnWindow before = current != null ? current.window : null;
-        if (before != null && served == before.getRowCount() && !hasRoomAhead()) {
+        if (before != null && served == before.getRowCount() && (!hasRoomAhead() || current.oversizedBytes > 0)) {
             // the window takes the memory of the one the source served, as the budget does not hold both
             rest.of(scan.getIoReader(), scan.getQueue(), tracker, this, scan.isBackward(), 0, 0);
             rest.keepRest(before);

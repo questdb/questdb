@@ -1547,7 +1547,7 @@ public final class IndexScan implements QuietCloseable {
                     final long remainingRowBudget = sampledProbeCost >= sampledRows
                             ? 0L
                             : Math.max(1L, (sampledRows - sampledProbeCost) / divisor - sampledMatches);
-                    final long maxMatches = isIndexForced
+                    final long maxMatches = isIndexForced || (isAdaptiveLiteralCovering && sampledRows < BatchRuntime.BATCH_ROW_COUNT)
                             ? Long.MAX_VALUE
                             : isSampledKeys
                               ? Math.max(1L, (long) Math.ceil((double) remainingRowBudget * probeKeyCount / keyCount)) + 1L

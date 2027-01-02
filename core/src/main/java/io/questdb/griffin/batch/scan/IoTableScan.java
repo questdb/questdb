@@ -198,7 +198,7 @@ final class IoTableScan extends AbstractTableScan implements SymbolTableSource, 
     private final AtomicInteger waitingClaims = new AtomicInteger();
     // the readers that the execution opened
     private volatile int openReaderCount;
-    private int oversizedGeneration;
+    private int oversizedGeneration = 1;
     private volatile int oversizedWaiters;
     // the search of the rows of the interval in the partition of the next range, which the claim waits for, or null
     private @Nullable FileTask search;
@@ -2161,7 +2161,7 @@ final class IoTableScan extends AbstractTableScan implements SymbolTableSource, 
 
     private void resetOversizedState() {
         synchronized (oversizedLock) {
-            oversizedGeneration++;
+            oversizedGeneration = oversizedGeneration == Integer.MAX_VALUE ? 1 : oversizedGeneration + 1;
             claimOrderCounter = 0;
             heldOversizedBytes = 0;
             heldOversizedOrders.clear();
@@ -2552,7 +2552,6 @@ final class IoTableScan extends AbstractTableScan implements SymbolTableSource, 
         for (int i = 0, n = readers.size(); i < n; i++) {
             readers.get(i).setWaitingRowGroupMemory(false);
         }
-        resetOversizedState();
         if (retainer != null) {
             // the read-back lets go of its partitions before the reader of the scan forgets the snapshot and the queue
             // closes

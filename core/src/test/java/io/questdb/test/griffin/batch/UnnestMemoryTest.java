@@ -153,6 +153,52 @@ public class UnnestMemoryTest extends AbstractCairoTest {
         }, configuration, LOG));
     }
 
+    @Test
+    public void testSmallRowsFollowedByOversizedRowUnderMemoryLimit() throws Exception {
+        // Explicit-IO regression: when Window 0 holds small rows so current stays non-null while ahead starts,
+        // Window 1 hitting an oversized row (> 64 KiB and > limit/16) must admit once current is drained
+        // instead of deadlocking on 1 or multiple drivers, forward or backward, or under late filtering.
+        setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "io");
+        for (int workers : new int[]{1, 4}) {
+            final String table = "t_mixed_" + workers;
+            assertMemoryLeak(() -> TestUtils.execute(new TestWorkerPool("oversized-io-" + workers, workers, Metrics.DISABLED, WorkerPoolMode.FIBER_HOST), (engine, compiler, context) -> {
+                engine.execute(
+                        "CREATE TABLE " + table + " AS (" +
+                                "SELECT x id, " +
+                                "CASE WHEN x = 1025 OR x = 2050 THEN rpad('', 600_000, 'x')::VARCHAR ELSE 'a'::VARCHAR END s, " +
+                                "timestamp_sequence('2024-01-01', 60_000_000L) ts " +
+                                "FROM long_sequence(2050)" +
+                                ") TIMESTAMP(ts) PARTITION BY DAY",
+                        context
+                );
+                // Forward full scan across small -> oversized -> small -> oversized transitions
+                assertRows(
+                        compiler,
+                        context,
+                        "SELECT count(*) c, sum(length(s)) tot FROM " + table,
+                        "2050\t" + (2048L + 2L * 600_000L) + "\n",
+                        ONE_DRIVER_BYTES
+                );
+                // Backward scan (LIMIT -3) ending on an oversized row
+                assertRows(
+                        compiler,
+                        context,
+                        "SELECT id, length(s) len FROM " + table + " LIMIT -3",
+                        "2048\t1\n2049\t1\n2050\t600000\n",
+                        ONE_DRIVER_BYTES
+                );
+                // Late-filter payload path selecting small + oversized rows
+                assertRows(
+                        compiler,
+                        context,
+                        "SELECT id, length(s) len FROM " + table + " WHERE id >= 1023 AND id <= 1026 ORDER BY id",
+                        "1023\t1\n1024\t1\n1025\t600000\n1026\t1\n",
+                        ONE_DRIVER_BYTES
+                );
+            }, configuration, LOG));
+        }
+    }
+
     private static void assertRows(SqlCompiler compiler, SqlExecutionContext context, String sql, CharSequence expected) throws SqlException {
         assertRows(compiler, context, sql, expected, ONE_DRIVER_BYTES);
     }

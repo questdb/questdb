@@ -149,8 +149,6 @@ final class DriverJoinPlanner {
                 && !isDrivingSerial(steps, position)
                 && plannedSide != BuildSide.SMALLER
                 && !(plannedProbe instanceof DriverRows probeRows && probeRows.hasPartitioning())
-                && !(master instanceof DriverRows masterRows && masterRows.isShared())
-                && !(slave instanceof DriverRows slaveRows && slaveRows.isShared())
                 && !(plannedProbe instanceof DriverRows probeRows && !probeRows.isBareScan()
                 && plannedBuild instanceof DriverRows buildRows && buildRows.isBareScan())
                 && JoinStepRules.canRederiveBuildSide(steps, position, state.observedDrivingPlans)
