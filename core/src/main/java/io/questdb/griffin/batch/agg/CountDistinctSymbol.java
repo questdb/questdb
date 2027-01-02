@@ -523,8 +523,8 @@ final class CountDistinctSymbol implements BatchOperator {
             long[] page = pages[pageIdx];
             if (page == null) {
                 page = pagePool.size() > 0 ? pagePool.popLast() : new long[PAGE_WORDS];
-                pages[pageIdx] = page;
                 touchedPages.add(pageIdx);
+                pages[pageIdx] = page;
             }
             return page;
         }
@@ -666,8 +666,9 @@ final class CountDistinctSymbol implements BatchOperator {
             mergeTaskLengths.clear();
 
             for (int c = 0; c < columnCount; c++) {
-                if (columnDone.get(c) != 0) {
-                    finalCounts[c] = knownCounts.get(c);
+                final int known = knownCounts.get(c);
+                if (columnDone.get(c) != 0 && known >= 0) {
+                    finalCounts[c] = known;
                     continue;
                 }
                 if (pushedDrivers == 0) {
@@ -811,6 +812,7 @@ final class CountDistinctSymbol implements BatchOperator {
             assert mergeTaskResults != null;
             long total = 0;
             for (int i = from; i < to; i++) {
+                circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
                 total += mergePage(col, mergePages.getQuick(i), scratch);
             }
             mergeTaskResults[part * MERGE_RESULT_STRIDE] = total;
@@ -847,8 +849,11 @@ final class CountDistinctSymbol implements BatchOperator {
                         known = UNKNOWN_SYMBOL_COUNT;
                     }
                 }
-                final boolean hasReachedAll = ds.cols.getQuick(c).addBatch(view, rowCount, known);
-                if (hasReachedAll && columnDone.compareAndSet(c, 0, 1)) {
+                final ColumnState cs = ds.cols.getQuick(c);
+                final boolean hasReachedAll = cs.addBatch(view, rowCount, known);
+                if (cs.hasOutOfBoundsKey) {
+                    knownCounts.set(c, UNKNOWN_SYMBOL_COUNT);
+                } else if (hasReachedAll && columnDone.compareAndSet(c, 0, 1)) {
                     if (remainingColumns.decrementAndGet() == 0) {
                         if (segment != null) {
                             segment.endInput();
