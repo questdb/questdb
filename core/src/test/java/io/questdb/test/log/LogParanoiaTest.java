@@ -196,7 +196,10 @@ public class LogParanoiaTest {
             }
         };
         LOG.info().$("oversized=").$safe(oversized).$();
-        Assert.assertTrue("expected bounded reads through AsyncLogRecord.$safe, got " + byteAtCalls[0], byteAtCalls[0] < 100_000);
+        Assert.assertTrue(
+                "expected bounded positive reads through AsyncLogRecord.$safe, got " + byteAtCalls[0],
+                byteAtCalls[0] > 0 && byteAtCalls[0] < 100_000
+        );
     }
 
     @Test

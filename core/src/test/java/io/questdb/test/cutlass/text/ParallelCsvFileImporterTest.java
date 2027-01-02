@@ -146,11 +146,13 @@ public class ParallelCsvFileImporterTest extends AbstractCairoTest {
         executeWithPool(4, 8, (CairoEngine engine, SqlCompiler compiler, SqlExecutionContext sqlExecutionContext) -> {
             execute(compiler, "CREATE TABLE tab (id INT, val INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL", sqlExecutionContext);
             final LogCapture capture = new LogCapture();
-            capture.start();
-            try (ParallelCsvFileImporter importer = new ParallelCsvFileImporter(engine, 4)) {
-                importer.of("tab", fileName, 1, PartitionBy.DAY, (byte) ',', "ts", null, true, null, Atomicity.SKIP_COL);
-                importer.process(AllowAllSecurityContext.INSTANCE);
-                capture.waitFor(", value='bad\\xE9\\xC3']");
+            try {
+                capture.start();
+                try (ParallelCsvFileImporter importer = new ParallelCsvFileImporter(engine, 4)) {
+                    importer.of("tab", fileName, 1, PartitionBy.DAY, (byte) ',', "ts", null, true, null, Atomicity.SKIP_COL);
+                    importer.process(AllowAllSecurityContext.INSTANCE);
+                    capture.waitFor(", value='bad\\xE9\\xC3']");
+                }
             } finally {
                 capture.stop();
             }

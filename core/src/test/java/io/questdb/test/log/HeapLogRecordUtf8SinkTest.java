@@ -271,9 +271,10 @@ public class HeapLogRecordUtf8SinkTest {
                     heap.of(cap);
                     heap.putSafe(oversized);
                     Assert.assertTrue(
-                            "expected <= " + maxAllowedReads[fIdx] + " reads for fill=" + fillByte + ", got " + byteAtCalls[0],
-                            byteAtCalls[0] <= maxAllowedReads[fIdx]
+                            "expected 1.." + maxAllowedReads[fIdx] + " reads for fill=" + fillByte + ", got " + byteAtCalls[0],
+                            byteAtCalls[0] > 0 && byteAtCalls[0] <= maxAllowedReads[fIdx]
                     );
+                    Assert.assertTrue("expected non-empty staged output", heap.size() > 0);
                     Assert.assertTrue(Utf8s.validateUtf8(heap) > -1);
 
                     // Once isDone has latched, a subsequent putSafe must perform zero reads.

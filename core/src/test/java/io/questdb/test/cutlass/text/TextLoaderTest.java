@@ -147,8 +147,8 @@ public class TextLoaderTest extends AbstractCairoTest {
                     4,4.5,tsX
                     """;
             final LogCapture capture = new LogCapture();
-            capture.start();
             try {
+                capture.start();
                 playText0(textLoader, csv, 1024, bytes -> {
                     for (int i = 0; i < bytes.length; i++) {
                         if (bytes[i] == 'X') {

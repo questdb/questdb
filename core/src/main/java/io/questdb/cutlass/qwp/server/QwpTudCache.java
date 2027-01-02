@@ -808,7 +808,7 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
                     // releasing the remaining entries and keeps the failure from
                     // tearing down the connection through handlePing(), as reset()
                     // swallows the same failure at disconnect.
-                    LOG.error().$("could not close idle writer [table=").$(releasedName)
+                    LOG.error().$("could not close idle writer [table=").$safe(releasedName)
                             .$(", e=").$safe(th.getMessage()).I$();
                 }
             } else {
