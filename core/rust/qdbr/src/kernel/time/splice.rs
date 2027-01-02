@@ -147,6 +147,7 @@ impl Renew for Splice {
 }
 
 impl Splice {
+    #[cfg(test)]
     pub fn new(
         keys: &[KeyPart],
         left: SideParts,

@@ -75,6 +75,18 @@ impl Clocks {
         !self.is_left_coarse && !self.is_right_coarse
     }
 
+    /// Whether the left side is microseconds while the right side is nanoseconds.
+    #[inline(always)]
+    pub fn is_left_coarse(self) -> bool {
+        self.is_left_coarse
+    }
+
+    /// Whether the right side is microseconds while the left side is nanoseconds.
+    #[inline(always)]
+    pub fn is_right_coarse(self) -> bool {
+        self.is_right_coarse
+    }
+
     /// Scales a non-NULL left-unit timestamp or bound into the finer unit in `i128` without
     /// overflow.
     #[inline(always)]

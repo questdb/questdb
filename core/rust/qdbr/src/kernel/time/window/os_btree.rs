@@ -34,6 +34,9 @@
 use crate::allocator::{AcVec, QdbAllocator};
 use crate::kernel::error::{KernelError, KernelResult};
 use crate::kernel::lists::{renew_all, Excess, Renew};
+use crate::kernel::simd::{dispatch, Simd, SimdTask, Tier};
+use std::simd::cmp::SimdPartialOrd;
+use std::simd::u64x8;
 
 /// Maximum entries per leaf and maximum children per internal node.
 const MAX_LEN: usize = 16;
@@ -104,6 +107,138 @@ impl Internal {
     }
 }
 
+/// Returns the index of the first key in `keys[..len]` that is `>= key`, or `len` if all keys
+/// are strictly less than `key`.
+///
+/// Must only be called from inside a [`SimdTask::run`].
+#[inline(always)]
+fn lower_bound_16_simd(keys: &[u64; MAX_LEN], len: usize, key: u64) -> usize {
+    let target = u64x8::splat(key);
+    let lo = u64x8::from_slice(&keys[0..8]).simd_lt(target).to_bitmask() as u32;
+    let hi = u64x8::from_slice(&keys[8..16]).simd_lt(target).to_bitmask() as u32;
+    let valid_mask = (1u32 << len) - 1;
+    ((lo | (hi << 8)) & valid_mask).count_ones() as usize
+}
+
+struct CountLessThan<'a> {
+    leaves: &'a [Leaf],
+    internals: &'a [Internal],
+    root: u32,
+    height: u8,
+    key: u64,
+}
+
+impl SimdTask for CountLessThan<'_> {
+    type Output = u64;
+
+    #[inline(always)]
+    fn run<S: Simd>(self, _simd: S) -> u64 {
+        let Self { leaves, internals, mut root, height, key } = self;
+        let mut acc = 0u64;
+        for _ in 0..height {
+            let internal = &internals[root as usize];
+            let len = internal.len as usize;
+            let idx = lower_bound_16_simd(&internal.max_keys, len, key);
+            for &t in &internal.totals[..idx] {
+                acc += t;
+            }
+            if idx == len {
+                return acc;
+            }
+            root = internal.children[idx];
+        }
+        let leaf = &leaves[root as usize];
+        let len = leaf.len as usize;
+        let idx = lower_bound_16_simd(&leaf.keys, len, key);
+        for &c in &leaf.counts[..idx] {
+            acc += c;
+        }
+        acc
+    }
+}
+
+struct InsertPath {
+    path: [(u32, usize); MAX_HEIGHT],
+    leaf_idx: u32,
+    len: usize,
+    pos: usize,
+    is_existing: bool,
+}
+
+struct FindInsertPath<'a> {
+    leaves: &'a [Leaf],
+    internals: &'a [Internal],
+    root: u32,
+    height: usize,
+    key: u64,
+}
+
+impl SimdTask for FindInsertPath<'_> {
+    type Output = InsertPath;
+
+    #[inline(always)]
+    fn run<S: Simd>(self, _simd: S) -> InsertPath {
+        let Self { leaves, internals, root, height, key } = self;
+        let mut path = [(0u32, 0usize); MAX_HEIGHT];
+        let mut node = root;
+        for level in (0..height).rev() {
+            let internal = &internals[node as usize];
+            let len = internal.len as usize;
+            let idx = lower_bound_16_simd(&internal.max_keys, len, key);
+            let slot = idx.min(len - 1);
+            path[level] = (node, slot);
+            node = internal.children[slot];
+        }
+        let leaf = &leaves[node as usize];
+        let len = leaf.len as usize;
+        let pos = lower_bound_16_simd(&leaf.keys, len, key);
+        let is_existing = pos < len && leaf.keys[pos] == key;
+        InsertPath { path, leaf_idx: node, len, pos, is_existing }
+    }
+}
+
+struct RemovePath {
+    path: [(u32, usize); MAX_HEIGHT],
+    leaf_idx: u32,
+    pos: usize,
+}
+
+struct FindRemovePath<'a> {
+    leaves: &'a [Leaf],
+    internals: &'a [Internal],
+    root: u32,
+    height: usize,
+    key: u64,
+}
+
+impl SimdTask for FindRemovePath<'_> {
+    type Output = Option<RemovePath>;
+
+    #[inline(always)]
+    fn run<S: Simd>(self, _simd: S) -> Option<RemovePath> {
+        let Self { leaves, internals, root, height, key } = self;
+        let mut path = [(0u32, 0usize); MAX_HEIGHT];
+        let mut node = root;
+        for level in (0..height).rev() {
+            let internal = &internals[node as usize];
+            let len = internal.len as usize;
+            let slot = lower_bound_16_simd(&internal.max_keys, len, key);
+            if slot == len {
+                return None;
+            }
+            path[level] = (node, slot);
+            node = internal.children[slot];
+        }
+        let leaf = &leaves[node as usize];
+        let len = leaf.len as usize;
+        let pos = lower_bound_16_simd(&leaf.keys, len, key);
+        if pos == len || leaf.keys[pos] != key {
+            return None;
+        }
+        Some(RemovePath { path, leaf_idx: node, pos })
+    }
+}
+
 /// Dynamic multiset of `u64` keys supporting `O(log K)` insert, remove, `min_key`, `max_key`,
 /// `kth`, and `count_less_than` queries.
 pub(crate) struct OsBTree {
@@ -115,6 +250,7 @@ pub(crate) struct OsBTree {
     height: u8,
     total: u64,
     distinct: usize,
+    tier: Tier,
 }
 
 impl Renew for OsBTree {
@@ -136,7 +272,13 @@ impl OsBTree {
             height: 0,
             total: 0,
             distinct: 0,
+            tier: Tier::detect(),
         }
+    }
+
+    #[cfg(test)]
+    pub fn with_tier(allocator: &QdbAllocator, tier: Tier) -> Self {
+        Self { tier, ..Self::new(allocator) }
     }
 
     #[inline(always)]
@@ -255,35 +397,16 @@ impl OsBTree {
         if self.root == NONE {
             return 0;
         }
-        let mut acc = 0u64;
-        let mut node = self.root;
-        for _ in 0..self.height {
-            let internal = &self.internals[node as usize];
-            let len = internal.len as usize;
-            let mut next = None;
-            for i in 0..len {
-                if internal.max_keys[i] < key {
-                    acc += internal.totals[i];
-                } else {
-                    next = Some(internal.children[i]);
-                    break;
-                }
-            }
-            match next {
-                Some(child) => node = child,
-                None => return acc,
-            }
-        }
-        let leaf = &self.leaves[node as usize];
-        let len = leaf.len as usize;
-        for i in 0..len {
-            if leaf.keys[i] < key {
-                acc += leaf.counts[i];
-            } else {
-                break;
-            }
-        }
-        acc
+        dispatch(
+            self.tier,
+            CountLessThan {
+                leaves: &self.leaves,
+                internals: &self.internals,
+                root: self.root,
+                height: self.height,
+                key,
+            },
+        )
     }
 
     /// Returns the element at 0-based `rank` in the virtual multiset `self union extra` without
@@ -334,37 +457,18 @@ impl OsBTree {
             return Err(KernelError::invalid("order-statistic tree height exceeded"));
         }
 
-        // Descend read-only first so duplicate increments and non-splitting inserts perform zero
-        // reservations and zero free-list walks (avoiding spurious OOM near memory limits).
-        let mut path = [(0u32, 0usize); MAX_HEIGHT];
-        let mut node = self.root;
-        for level in (0..h).rev() {
-            let internal = &self.internals[node as usize];
-            let len = internal.len as usize;
-            let mut slot = len - 1;
-            for (i, &mk) in internal.max_keys[..len].iter().enumerate() {
-                if key <= mk {
-                    slot = i;
-                    break;
-                }
-            }
-            path[level] = (node, slot);
-            node = internal.children[slot];
-        }
-
-        let leaf_idx = node;
-        let (len, pos, is_existing) = {
-            let leaf = &self.leaves[leaf_idx as usize];
-            let len = leaf.len as usize;
-            let mut pos = len;
-            for (i, &k) in leaf.keys[..len].iter().enumerate() {
-                if key <= k {
-                    pos = i;
-                    break;
-                }
-            }
-            (len, pos, pos < len && leaf.keys[pos] == key)
-        };
+        // Descend read-only first via SIMD 16-wide node search so duplicate increments and
+        // non-splitting inserts perform zero reservations and zero free-list walks.
+        let InsertPath { path, leaf_idx, len, pos, is_existing } = dispatch(
+            self.tier,
+            FindInsertPath {
+                leaves: &self.leaves,
+                internals: &self.internals,
+                root: self.root,
+                height: h,
+                key,
+            },
+        );
         if is_existing {
             self.leaves[leaf_idx as usize].counts[pos] += 1;
             self.total += 1;
@@ -533,41 +637,20 @@ impl OsBTree {
             return false;
         }
         let h = self.height as usize;
-        let mut path = [(0u32, 0usize); MAX_HEIGHT];
-        let mut node = self.root;
-        for level in (0..h).rev() {
-            let internal = &self.internals[node as usize];
-            let len = internal.len as usize;
-            let mut found = None;
-            for (i, &mk) in internal.max_keys[..len].iter().enumerate() {
-                if key <= mk {
-                    found = Some(i);
-                    break;
-                }
-            }
-            let Some(slot) = found else {
-                return false;
-            };
-            path[level] = (node, slot);
-            node = internal.children[slot];
-        }
-
-        let leaf_idx = node;
-        let leaf = &mut self.leaves[leaf_idx as usize];
-        let len = leaf.len as usize;
-        let mut pos = None;
-        for (i, &k) in leaf.keys[..len].iter().enumerate() {
-            if k == key {
-                pos = Some(i);
-                break;
-            }
-            if k > key {
-                return false;
-            }
-        }
-        let Some(pos) = pos else {
+        let Some(RemovePath { path, leaf_idx, pos }) = dispatch(
+            self.tier,
+            FindRemovePath {
+                leaves: &self.leaves,
+                internals: &self.internals,
+                root: self.root,
+                height: h,
+                key,
+            },
+        ) else {
             return false;
         };
+        let leaf = &mut self.leaves[leaf_idx as usize];
+        let len = leaf.len as usize;
 
         leaf.counts[pos] -= 1;
         self.total -= 1;
@@ -1159,5 +1242,103 @@ mod tests {
         drop(tree);
         assert_eq!(tas.rss_mem_used(), 0);
         assert_eq!(tas.tracker_used(), 0);
+    }
+
+    #[test]
+    fn os_btree_simd_node_search_matches_oracle_across_all_tiers_and_boundaries() {
+        use crate::kernel::simd::Isa;
+
+        struct ProbeLowerBound<'a> {
+            keys: &'a [u64; MAX_LEN],
+            len: usize,
+            key: u64,
+        }
+        impl SimdTask for ProbeLowerBound<'_> {
+            type Output = usize;
+            #[inline(always)]
+            fn run<S: Simd>(self, _simd: S) -> usize {
+                lower_bound_16_simd(self.keys, self.len, self.key)
+            }
+        }
+
+        for tier in Isa::ALL.iter().filter_map(|&isa| Tier::new(isa).ok()) {
+            // 1. Exhaustive 16-wide lower_bound across all lengths 0..=16, stale trailing slots
+            //    (both 0 and u64::MAX), and extreme u64 endpoints.
+            for &stale in &[0u64, u64::MAX, 42] {
+                for len in 0..=MAX_LEN {
+                    let mut keys = [stale; MAX_LEN];
+                    for (i, slot) in keys[..len].iter_mut().enumerate() {
+                        *slot = match i {
+                            0 if len >= 2 => 0,
+                            _ if i + 1 == len && len >= 3 => u64::MAX,
+                            _ => (i as u64 + 1) * 100,
+                        };
+                    }
+                    keys[..len].sort_unstable();
+                    let mut probes =
+                        vec![0u64, 1, 99, 100, 101, 800, 1_500, u64::MAX - 1, u64::MAX];
+                    probes.extend_from_slice(&keys[..len]);
+                    for &q in &probes {
+                        let expected = keys[..len].partition_point(|&k| k < q);
+                        let actual = dispatch(tier, ProbeLowerBound { keys: &keys, len, key: q });
+                        assert_eq!(
+                            actual,
+                            expected,
+                            "tier={} len={len} stale={stale} q={q}",
+                            tier.isa().name()
+                        );
+                    }
+                }
+            }
+
+            // 2. Full OsBTree insert/remove/count_less_than/kth parity with BTreeMap on each tier.
+            let tas = TestAllocatorState::new();
+            {
+                let alloc = tas.allocator();
+                let mut tree = OsBTree::with_tier(&alloc, tier);
+                let mut ref_map: BTreeMap<u64, u64> = BTreeMap::new();
+                let mut rng = StdRng::seed_from_u64(0x51AD_B7EE);
+                let extremes = [0u64, 1, 2, u64::MAX - 1, u64::MAX];
+                for &k in &extremes {
+                    tree.insert(k).unwrap();
+                    *ref_map.entry(k).or_insert(0) += 1;
+                }
+                for _ in 0..1_200 {
+                    let k = if rng.random_ratio(1, 10) {
+                        extremes[rng.random_range(0..extremes.len())]
+                    } else {
+                        rng.random_range(0..600u64) * 3
+                    };
+                    if rng.random_ratio(3, 5) {
+                        tree.insert(k).unwrap();
+                        *ref_map.entry(k).or_insert(0) += 1;
+                    } else {
+                        let removed = tree.remove(k);
+                        let exp_removed = match ref_map.get_mut(&k) {
+                            Some(c) => {
+                                *c -= 1;
+                                if *c == 0 {
+                                    ref_map.remove(&k);
+                                }
+                                true
+                            }
+                            None => false,
+                        };
+                        assert_eq!(removed, exp_removed);
+                    }
+                }
+                tree.assert_invariants();
+                for &q in &[0u64, 1, 2, 3, 150, 900, 1_800, u64::MAX - 1, u64::MAX] {
+                    let exp: u64 = ref_map.range(..q).map(|(_, &c)| c).sum();
+                    assert_eq!(
+                        tree.count_less_than(q),
+                        exp,
+                        "count_less_than mismatch tier={} q={q}",
+                        tier.isa().name()
+                    );
+                }
+            }
+            assert_eq!(tas.rss_mem_used(), 0);
+        }
     }
 }

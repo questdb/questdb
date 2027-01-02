@@ -51,9 +51,15 @@ use crate::kernel::expr::vector::OwnedVector;
 use crate::kernel::expr::view::View;
 use crate::kernel::lists::{Excess, Renew};
 use crate::kernel::row_store::Block;
+use crate::kernel::simd::{dispatch, Simd, SimdTask, Tier};
 use crate::kernel::time::positions::{Arrays, Positions};
 use crate::kernel::time::window::prevailing::PrevailingRows;
 use std::ops::Range;
+use std::simd::cmp::{SimdPartialEq, SimdPartialOrd};
+use std::simd::num::{SimdInt, SimdUint};
+use std::simd::{
+    f64x8, i16x8, i32x8, i64x8, i8x8, mask64x8, simd_swizzle, u16x8, u32x8, u64x8, u8x8, Select,
+};
 
 /// Minimum longest-key row count before allocating prefix arrays; shorter keys cost less to scan
 /// directly in L1 cache than to build and store prefix arrays over all keys.
@@ -415,6 +421,7 @@ fn ensure_block(block: &mut Block, needed: usize, allocator: &QdbAllocator) -> K
 pub(crate) struct Prefixes {
     positions: usize,
     entries: AcVec<EntryBuffers>,
+    tier: Tier,
 }
 
 // SAFETY: `EntryBuffers` owns 64-byte aligned `Block`s; parallel build tasks write disjoint
@@ -437,13 +444,14 @@ impl Prefixes {
         for &spec in plan.entries() {
             entries.push(EntryBuffers::new(spec, allocator))?;
         }
-        Ok(Self { positions: 0, entries })
+        Ok(Self { positions: 0, entries, tier: Tier::detect() })
     }
 
     pub(crate) fn empty(allocator: &QdbAllocator) -> Self {
         Self {
             positions: 0,
             entries: AcVec::new_in(allocator.clone()),
+            tier: Tier::detect(),
         }
     }
 
@@ -506,7 +514,7 @@ impl Prefixes {
                     std::slice::from_raw_parts_mut(entry.counts.ptr() as *mut u32, len + 1)
                 };
                 // SAFETY: `ptr` has `len` dense values of type `ty`.
-                unsafe { fill_count_prefix(ty, ptr, len, out)? };
+                unsafe { fill_count_prefix(self.tier, ty, ptr, len, out)? };
             }
             EntrySpec::AvgBool { col } => {
                 let ptr = rows.column(col as usize)?.values;
@@ -517,12 +525,7 @@ impl Prefixes {
                         std::slice::from_raw_parts_mut(entry.sums.ptr() as *mut i64, len + 1),
                     )
                 };
-                let mut acc = 0i64;
-                out[0] = 0;
-                for (i, &b) in vals.iter().enumerate() {
-                    acc += (b == 1) as i64;
-                    out[i + 1] = acc;
-                }
+                dispatch(self.tier, BuildAvgBool { vals, out });
             }
             EntrySpec::SumShort { col } => {
                 let ptr = rows.column(col as usize)?.values as *const i16;
@@ -533,12 +536,7 @@ impl Prefixes {
                         std::slice::from_raw_parts_mut(entry.sums.ptr() as *mut i64, len + 1),
                     )
                 };
-                let mut acc = 0i64;
-                out[0] = 0;
-                for (i, &v) in vals.iter().enumerate() {
-                    acc = acc.wrapping_add(v as i64);
-                    out[i + 1] = acc;
-                }
+                dispatch(self.tier, BuildSumShort { vals, out });
             }
             EntrySpec::SumCountInt { col } => {
                 let ptr = rows.column(col as usize)?.values as *const i32;
@@ -550,16 +548,7 @@ impl Prefixes {
                         std::slice::from_raw_parts_mut(entry.sums.ptr() as *mut i64, len + 1),
                     )
                 };
-                let (mut cnt, mut sum) = (0u32, 0i64);
-                counts[0] = 0;
-                sums[0] = 0;
-                for (i, &v) in vals.iter().enumerate() {
-                    let is_val = v != i32::MIN;
-                    cnt += is_val as u32;
-                    sum = sum.wrapping_add(if is_val { v as i64 } else { 0 });
-                    counts[i + 1] = cnt;
-                    sums[i + 1] = sum;
-                }
+                dispatch(self.tier, BuildSumCountInt { vals, counts, sums });
             }
             EntrySpec::SumCountLong { col } => {
                 let ptr = rows.column(col as usize)?.values as *const i64;
@@ -571,16 +560,7 @@ impl Prefixes {
                         std::slice::from_raw_parts_mut(entry.sums.ptr() as *mut i64, len + 1),
                     )
                 };
-                let (mut cnt, mut sum) = (0u32, 0i64);
-                counts[0] = 0;
-                sums[0] = 0;
-                for (i, &v) in vals.iter().enumerate() {
-                    let is_val = v != LONG_NULL;
-                    cnt += is_val as u32;
-                    sum = sum.wrapping_add(if is_val { v } else { 0 });
-                    counts[i + 1] = cnt;
-                    sums[i + 1] = sum;
-                }
+                dispatch(self.tier, BuildSumCountLong { vals, counts, sums });
             }
             EntrySpec::Sum128CountLong { col } => {
                 let ptr = rows.column(col as usize)?.values as *const i64;
@@ -621,12 +601,7 @@ impl Prefixes {
             PrefixKind::CountNonNull { col, ty, entry } => {
                 let counts = self.entries[entry].counts_slice(self.positions);
                 let dst = out.dense::<i64>(rows)?;
-                for (row, slot) in dst.iter_mut().enumerate() {
-                    *slot = match windows.get(row) {
-                        Some(w) if !w.is_empty() => (counts[w.end] - counts[w.start]) as i64,
-                        _ => 0,
-                    };
-                }
+                dispatch(self.tier, EvalCountNonNull { counts, windows, dst });
                 if let Some(prev) = prevailing {
                     let ptr = prev.column(col as usize)?.values;
                     for &row in prev.rows() {
@@ -644,12 +619,7 @@ impl Prefixes {
             PrefixKind::SumShort { col, entry } => {
                 let sums = self.entries[entry].sums_i64_slice(self.positions);
                 let dst = out.dense::<i64>(rows)?;
-                for (row, slot) in dst.iter_mut().enumerate() {
-                    *slot = match windows.get(row) {
-                        Some(w) if !w.is_empty() => sums[w.end].wrapping_sub(sums[w.start]),
-                        _ => LONG_NULL,
-                    };
-                }
+                dispatch(self.tier, EvalSumShort { sums, windows, dst });
                 if let Some(prev) = prevailing {
                     let ptr = prev.column(col as usize)?.values as *const i16;
                     for &row in prev.rows() {
@@ -673,14 +643,7 @@ impl Prefixes {
                 let counts = entry_buf.counts_slice(self.positions);
                 let sums = entry_buf.sums_i64_slice(self.positions);
                 let dst = out.dense::<i64>(rows)?;
-                for (row, slot) in dst.iter_mut().enumerate() {
-                    *slot = match windows.get(row) {
-                        Some(w) if !w.is_empty() && counts[w.end] > counts[w.start] => {
-                            sums[w.end].wrapping_sub(sums[w.start])
-                        }
-                        _ => LONG_NULL,
-                    };
-                }
+                dispatch(self.tier, EvalSumNullable { counts, sums, windows, dst });
                 if let Some(prev) = prevailing {
                     let ptr = prev.column(col as usize)?.values as *const i32;
                     for &row in prev.rows() {
@@ -707,14 +670,7 @@ impl Prefixes {
                 match entry_buf.spec {
                     EntrySpec::SumCountLong { .. } => {
                         let sums = entry_buf.sums_i64_slice(self.positions);
-                        for (row, slot) in dst.iter_mut().enumerate() {
-                            *slot = match windows.get(row) {
-                                Some(w) if !w.is_empty() && counts[w.end] > counts[w.start] => {
-                                    sums[w.end].wrapping_sub(sums[w.start])
-                                }
-                                _ => LONG_NULL,
-                            };
-                        }
+                        dispatch(self.tier, EvalSumNullable { counts, sums, windows, dst });
                     }
                     EntrySpec::Sum128CountLong { .. } => {
                         let sums = entry_buf.sums_i128_slice(self.positions);
@@ -755,15 +711,7 @@ impl Prefixes {
             PrefixKind::AvgBool { col, entry } => {
                 let sums = self.entries[entry].sums_i64_slice(self.positions);
                 let dst = out.dense::<f64>(rows)?;
-                for (row, slot) in dst.iter_mut().enumerate() {
-                    *slot = match windows.get(row) {
-                        Some(w) if !w.is_empty() => {
-                            let s = sums[w.end] - sums[w.start];
-                            s as f64 / w.len() as f64
-                        }
-                        _ => f64::NAN,
-                    };
-                }
+                dispatch(self.tier, EvalAvgDense { sums, windows, dst });
                 if let Some(prev) = prevailing {
                     let ptr = prev.column(col as usize)?.values;
                     for &row in prev.rows() {
@@ -786,15 +734,7 @@ impl Prefixes {
             PrefixKind::AvgShort { col, entry } => {
                 let sums = self.entries[entry].sums_i64_slice(self.positions);
                 let dst = out.dense::<f64>(rows)?;
-                for (row, slot) in dst.iter_mut().enumerate() {
-                    *slot = match windows.get(row) {
-                        Some(w) if !w.is_empty() => {
-                            let s = sums[w.end].wrapping_sub(sums[w.start]);
-                            s as f64 / w.len() as f64
-                        }
-                        _ => f64::NAN,
-                    };
-                }
+                dispatch(self.tier, EvalAvgDense { sums, windows, dst });
                 if let Some(prev) = prevailing {
                     let ptr = prev.column(col as usize)?.values as *const i16;
                     for &row in prev.rows() {
@@ -820,19 +760,7 @@ impl Prefixes {
                 let counts = entry_buf.counts_slice(self.positions);
                 let sums = entry_buf.sums_i64_slice(self.positions);
                 let dst = out.dense::<f64>(rows)?;
-                for (row, slot) in dst.iter_mut().enumerate() {
-                    *slot = match windows.get(row) {
-                        Some(w) if !w.is_empty() => {
-                            let c = (counts[w.end] - counts[w.start]) as i64;
-                            if c > 0 {
-                                sums[w.end].wrapping_sub(sums[w.start]) as f64 / c as f64
-                            } else {
-                                f64::NAN
-                            }
-                        }
-                        _ => f64::NAN,
-                    };
-                }
+                dispatch(self.tier, EvalAvgInt { counts, sums, windows, dst });
                 if let Some(prev) = prevailing {
                     let ptr = prev.column(col as usize)?.values as *const i32;
                     for &row in prev.rows() {
@@ -901,6 +829,573 @@ impl Prefixes {
     }
 }
 
+/// 8-lane Hillis-Steele inclusive prefix sum on `u32x8`.
+/// Must only be called from inside a [`SimdTask::run`].
+#[inline(always)]
+fn prefix_sum_u32x8(mut v: u32x8) -> u32x8 {
+    let z = u32x8::splat(0);
+    v += simd_swizzle!(z, v, [0, 8, 9, 10, 11, 12, 13, 14]);
+    v += simd_swizzle!(z, v, [0, 0, 8, 9, 10, 11, 12, 13]);
+    v += simd_swizzle!(z, v, [0, 0, 0, 0, 8, 9, 10, 11]);
+    v
+}
+
+/// 8-lane Hillis-Steele inclusive prefix sum on `i64x8`.
+/// Must only be called from inside a [`SimdTask::run`].
+#[inline(always)]
+fn prefix_sum_i64x8(mut v: i64x8) -> i64x8 {
+    let z = i64x8::splat(0);
+    v += simd_swizzle!(z, v, [0, 8, 9, 10, 11, 12, 13, 14]);
+    v += simd_swizzle!(z, v, [0, 0, 8, 9, 10, 11, 12, 13]);
+    v += simd_swizzle!(z, v, [0, 0, 0, 0, 8, 9, 10, 11]);
+    v
+}
+
+struct BuildAvgBool<'a> {
+    vals: &'a [u8],
+    out: &'a mut [i64],
+}
+
+impl SimdTask for BuildAvgBool<'_> {
+    type Output = ();
+
+    #[inline(always)]
+    fn run<S: Simd>(self, _simd: S) {
+        let Self { vals, out } = self;
+        out[0] = 0;
+        let mut acc = 0i64;
+        let ones = i64x8::splat(1);
+        let zeros = i64x8::splat(0);
+        let one_b = u8x8::splat(1);
+        let (v_chunks, v_tail) = vals.as_chunks::<8>();
+        let (o_chunks, o_tail) = out[1..].as_chunks_mut::<8>();
+        for (src, dst) in v_chunks.iter().zip(o_chunks.iter_mut()) {
+            let inc = u8x8::from_array(*src)
+                .simd_eq(one_b)
+                .cast::<i64>()
+                .select(ones, zeros);
+            let scanned = prefix_sum_i64x8(inc) + i64x8::splat(acc);
+            *dst = scanned.to_array();
+            acc = scanned[7];
+        }
+        for (&b, dst) in v_tail.iter().zip(o_tail.iter_mut()) {
+            acc += (b == 1) as i64;
+            *dst = acc;
+        }
+    }
+}
+
+struct BuildSumShort<'a> {
+    vals: &'a [i16],
+    out: &'a mut [i64],
+}
+
+impl SimdTask for BuildSumShort<'_> {
+    type Output = ();
+
+    #[inline(always)]
+    fn run<S: Simd>(self, _simd: S) {
+        let Self { vals, out } = self;
+        out[0] = 0;
+        let mut acc = 0i64;
+        let (v_chunks, v_tail) = vals.as_chunks::<8>();
+        let (o_chunks, o_tail) = out[1..].as_chunks_mut::<8>();
+        for (src, dst) in v_chunks.iter().zip(o_chunks.iter_mut()) {
+            let v = i16x8::from_array(*src).cast::<i64>();
+            let scanned = prefix_sum_i64x8(v) + i64x8::splat(acc);
+            *dst = scanned.to_array();
+            acc = scanned[7];
+        }
+        for (&v, dst) in v_tail.iter().zip(o_tail.iter_mut()) {
+            acc = acc.wrapping_add(v as i64);
+            *dst = acc;
+        }
+    }
+}
+
+struct BuildSumCountInt<'a> {
+    vals: &'a [i32],
+    counts: &'a mut [u32],
+    sums: &'a mut [i64],
+}
+
+impl SimdTask for BuildSumCountInt<'_> {
+    type Output = ();
+
+    #[inline(always)]
+    fn run<S: Simd>(self, _simd: S) {
+        let Self { vals, counts, sums } = self;
+        counts[0] = 0;
+        sums[0] = 0;
+        let (mut cnt, mut sum) = (0u32, 0i64);
+        let null_v = i32x8::splat(i32::MIN);
+        let zero_i = i32x8::splat(0);
+        let one_u = u32x8::splat(1);
+        let zero_u = u32x8::splat(0);
+        let (v_chunks, v_tail) = vals.as_chunks::<8>();
+        let (c_chunks, c_tail) = counts[1..].as_chunks_mut::<8>();
+        let (s_chunks, s_tail) = sums[1..].as_chunks_mut::<8>();
+        for ((src, c_dst), s_dst) in v_chunks
+            .iter()
+            .zip(c_chunks.iter_mut())
+            .zip(s_chunks.iter_mut())
+        {
+            let v = i32x8::from_array(*src);
+            let is_val = v.simd_ne(null_v);
+            let c_inc = is_val.select(one_u, zero_u);
+            let s_inc = is_val.select(v, zero_i).cast::<i64>();
+            let c_out = prefix_sum_u32x8(c_inc) + u32x8::splat(cnt);
+            let s_out = prefix_sum_i64x8(s_inc) + i64x8::splat(sum);
+            *c_dst = c_out.to_array();
+            *s_dst = s_out.to_array();
+            cnt = c_out[7];
+            sum = s_out[7];
+        }
+        for ((&v, c_dst), s_dst) in v_tail.iter().zip(c_tail.iter_mut()).zip(s_tail.iter_mut()) {
+            let is_val = v != i32::MIN;
+            cnt += is_val as u32;
+            sum = sum.wrapping_add(if is_val { v as i64 } else { 0 });
+            *c_dst = cnt;
+            *s_dst = sum;
+        }
+    }
+}
+
+struct BuildSumCountLong<'a> {
+    vals: &'a [i64],
+    counts: &'a mut [u32],
+    sums: &'a mut [i64],
+}
+
+impl SimdTask for BuildSumCountLong<'_> {
+    type Output = ();
+
+    #[inline(always)]
+    fn run<S: Simd>(self, _simd: S) {
+        let Self { vals, counts, sums } = self;
+        counts[0] = 0;
+        sums[0] = 0;
+        let (mut cnt, mut sum) = (0u32, 0i64);
+        let null_v = i64x8::splat(LONG_NULL);
+        let zero_i = i64x8::splat(0);
+        let one_u = u32x8::splat(1);
+        let zero_u = u32x8::splat(0);
+        let (v_chunks, v_tail) = vals.as_chunks::<8>();
+        let (c_chunks, c_tail) = counts[1..].as_chunks_mut::<8>();
+        let (s_chunks, s_tail) = sums[1..].as_chunks_mut::<8>();
+        for ((src, c_dst), s_dst) in v_chunks
+            .iter()
+            .zip(c_chunks.iter_mut())
+            .zip(s_chunks.iter_mut())
+        {
+            let v = i64x8::from_array(*src);
+            let is_val = v.simd_ne(null_v);
+            let c_inc = is_val.cast::<i32>().select(one_u, zero_u);
+            let s_inc = is_val.select(v, zero_i);
+            let c_out = prefix_sum_u32x8(c_inc) + u32x8::splat(cnt);
+            let s_out = prefix_sum_i64x8(s_inc) + i64x8::splat(sum);
+            *c_dst = c_out.to_array();
+            *s_dst = s_out.to_array();
+            cnt = c_out[7];
+            sum = s_out[7];
+        }
+        for ((&v, c_dst), s_dst) in v_tail.iter().zip(c_tail.iter_mut()).zip(s_tail.iter_mut()) {
+            let is_val = v != LONG_NULL;
+            cnt += is_val as u32;
+            sum = sum.wrapping_add(if is_val { v } else { 0 });
+            *c_dst = cnt;
+            *s_dst = sum;
+        }
+    }
+}
+
+#[derive(Copy, Clone)]
+enum CountFixedKind {
+    I8NullMin,
+    I8NullNeg1,
+    U16Null0,
+    I16NullMin,
+    I16NullNeg1,
+    I32NullMin,
+    I32NullNeg1,
+    U32Null0,
+    I64NullMin,
+    I64NullNeg1,
+    F32,
+    F64,
+}
+
+struct BuildCountFixed<'a> {
+    kind: CountFixedKind,
+    values: *const u8,
+    len: usize,
+    out: &'a mut [u32],
+}
+
+impl SimdTask for BuildCountFixed<'_> {
+    type Output = ();
+
+    #[inline(always)]
+    fn run<S: Simd>(self, _simd: S) {
+        let Self { kind, values, len, out } = self;
+        out[0] = 0;
+        let mut acc = 0u32;
+        let one_u = u32x8::splat(1);
+        let zero_u = u32x8::splat(0);
+        let (o_chunks, o_tail) = out[1..=len].as_chunks_mut::<8>();
+        let chunks = o_chunks.len();
+
+        macro_rules! scan_ne {
+            ($T:ty, $V:ty, $null:expr) => {{
+                let ptr = values as *const $T;
+                let null_v = <$V>::splat($null);
+                for (c_idx, dst) in o_chunks.iter_mut().enumerate() {
+                    // SAFETY: caller guarantees `len` elements at `values`.
+                    let raw = unsafe { ptr.add(c_idx * 8).cast::<[$T; 8]>().read_unaligned() };
+                    let inc = <$V>::from_array(raw)
+                        .simd_ne(null_v)
+                        .cast::<i32>()
+                        .select(one_u, zero_u);
+                    let scanned = prefix_sum_u32x8(inc) + u32x8::splat(acc);
+                    *dst = scanned.to_array();
+                    acc = scanned[7];
+                }
+                let base = chunks * 8;
+                for (i, dst) in o_tail.iter_mut().enumerate() {
+                    // SAFETY: caller guarantees `len` elements at `values`.
+                    let v = unsafe { ptr.add(base + i).read_unaligned() };
+                    acc += (v != $null) as u32;
+                    *dst = acc;
+                }
+            }};
+        }
+
+        match kind {
+            CountFixedKind::I8NullMin => scan_ne!(i8, i8x8, i8::MIN),
+            CountFixedKind::I8NullNeg1 => scan_ne!(i8, i8x8, -1i8),
+            CountFixedKind::U16Null0 => scan_ne!(u16, u16x8, 0u16),
+            CountFixedKind::I16NullMin => scan_ne!(i16, i16x8, i16::MIN),
+            CountFixedKind::I16NullNeg1 => scan_ne!(i16, i16x8, -1i16),
+            CountFixedKind::I32NullMin => scan_ne!(i32, i32x8, i32::MIN),
+            CountFixedKind::I32NullNeg1 => scan_ne!(i32, i32x8, -1i32),
+            CountFixedKind::U32Null0 => scan_ne!(u32, u32x8, 0u32),
+            CountFixedKind::I64NullMin => scan_ne!(i64, i64x8, i64::MIN),
+            CountFixedKind::I64NullNeg1 => scan_ne!(i64, i64x8, -1i64),
+            CountFixedKind::F32 => {
+                // QuestDB treats both NaN and +/-Infinity as NULL (`!is_finite()`).
+                let ptr = values as *const u32;
+                let exp_mask = u32x8::splat(0x7F80_0000);
+                for (c_idx, dst) in o_chunks.iter_mut().enumerate() {
+                    // SAFETY: caller guarantees `len` f32 elements at `values`.
+                    let raw = unsafe { ptr.add(c_idx * 8).cast::<[u32; 8]>().read_unaligned() };
+                    let inc = (u32x8::from_array(raw) & exp_mask)
+                        .simd_ne(exp_mask)
+                        .select(one_u, zero_u);
+                    let scanned = prefix_sum_u32x8(inc) + u32x8::splat(acc);
+                    *dst = scanned.to_array();
+                    acc = scanned[7];
+                }
+                let base = chunks * 8;
+                for (i, dst) in o_tail.iter_mut().enumerate() {
+                    // SAFETY: caller guarantees `len` f32 elements at `values`.
+                    let bits = unsafe { ptr.add(base + i).read_unaligned() };
+                    acc += ((bits & 0x7F80_0000) != 0x7F80_0000) as u32;
+                    *dst = acc;
+                }
+            }
+            CountFixedKind::F64 => {
+                // QuestDB treats both NaN and +/-Infinity as NULL (`!is_finite()`).
+                let ptr = values as *const u64;
+                let exp_mask = u64x8::splat(0x7FF0_0000_0000_0000);
+                for (c_idx, dst) in o_chunks.iter_mut().enumerate() {
+                    // SAFETY: caller guarantees `len` f64 elements at `values`.
+                    let raw = unsafe { ptr.add(c_idx * 8).cast::<[u64; 8]>().read_unaligned() };
+                    let inc = (u64x8::from_array(raw) & exp_mask)
+                        .simd_ne(exp_mask)
+                        .cast::<i32>()
+                        .select(one_u, zero_u);
+                    let scanned = prefix_sum_u32x8(inc) + u32x8::splat(acc);
+                    *dst = scanned.to_array();
+                    acc = scanned[7];
+                }
+                let base = chunks * 8;
+                for (i, dst) in o_tail.iter_mut().enumerate() {
+                    // SAFETY: caller guarantees `len` f64 elements at `values`.
+                    let bits = unsafe { ptr.add(base + i).read_unaligned() };
+                    acc += ((bits & 0x7FF0_0000_0000_0000) != 0x7FF0_0000_0000_0000) as u32;
+                    *dst = acc;
+                }
+            }
+        }
+    }
+}
+
+struct EvalCountAll<'a> {
+    windows: &'a [Range<usize>],
+    dst: &'a mut [i64],
+}
+
+impl SimdTask for EvalCountAll<'_> {
+    type Output = ();
+
+    #[inline(always)]
+    fn run<S: Simd>(self, _simd: S) {
+        let Self { windows, dst } = self;
+        let n = dst.len().min(windows.len());
+        let zero = u64x8::splat(0);
+        let (w_chunks, w_tail) = windows[..n].as_chunks::<8>();
+        let (d_chunks, d_tail) = dst[..n].as_chunks_mut::<8>();
+        for (ws, out) in w_chunks.iter().zip(d_chunks.iter_mut()) {
+            let mut starts = [0u64; 8];
+            let mut ends = [0u64; 8];
+            for k in 0..8 {
+                starts[k] = ws[k].start as u64;
+                ends[k] = ws[k].end as u64;
+            }
+            let sv = u64x8::from_array(starts);
+            let ev = u64x8::from_array(ends);
+            let len_v = ev.simd_gt(sv).select(ev - sv, zero);
+            *out = len_v.cast::<i64>().to_array();
+        }
+        for (w, out) in w_tail.iter().zip(d_tail.iter_mut()) {
+            *out = w.len() as i64;
+        }
+        dst[n..].fill(0);
+    }
+}
+
+struct EvalCountNonNull<'a> {
+    counts: &'a [u32],
+    windows: &'a [Range<usize>],
+    dst: &'a mut [i64],
+}
+
+impl SimdTask for EvalCountNonNull<'_> {
+    type Output = ();
+
+    #[inline(always)]
+    fn run<S: Simd>(self, _simd: S) {
+        let Self { counts, windows, dst } = self;
+        let n = dst.len().min(windows.len());
+        let (w_chunks, w_tail) = windows[..n].as_chunks::<8>();
+        let (d_chunks, d_tail) = dst[..n].as_chunks_mut::<8>();
+        for (ws, out) in w_chunks.iter().zip(d_chunks.iter_mut()) {
+            let mut cs = [0u32; 8];
+            let mut ce = [0u32; 8];
+            for k in 0..8 {
+                let w = &ws[k];
+                if w.start < w.end {
+                    cs[k] = counts[w.start];
+                    ce[k] = counts[w.end];
+                }
+            }
+            *out = (u32x8::from_array(ce) - u32x8::from_array(cs))
+                .cast::<i64>()
+                .to_array();
+        }
+        for (w, out) in w_tail.iter().zip(d_tail.iter_mut()) {
+            *out = if !w.is_empty() {
+                (counts[w.end] - counts[w.start]) as i64
+            } else {
+                0
+            };
+        }
+        dst[n..].fill(0);
+    }
+}
+
+struct EvalSumShort<'a> {
+    sums: &'a [i64],
+    windows: &'a [Range<usize>],
+    dst: &'a mut [i64],
+}
+
+impl SimdTask for EvalSumShort<'_> {
+    type Output = ();
+
+    #[inline(always)]
+    fn run<S: Simd>(self, _simd: S) {
+        let Self { sums, windows, dst } = self;
+        let n = dst.len().min(windows.len());
+        let null_v = i64x8::splat(LONG_NULL);
+        let (w_chunks, w_tail) = windows[..n].as_chunks::<8>();
+        let (d_chunks, d_tail) = dst[..n].as_chunks_mut::<8>();
+        for (ws, out) in w_chunks.iter().zip(d_chunks.iter_mut()) {
+            let mut ss = [0i64; 8];
+            let mut se = [0i64; 8];
+            let mut non_empty = [false; 8];
+            for k in 0..8 {
+                let w = &ws[k];
+                if w.start < w.end {
+                    ss[k] = sums[w.start];
+                    se[k] = sums[w.end];
+                    non_empty[k] = true;
+                }
+            }
+            let diff = i64x8::from_array(se) - i64x8::from_array(ss);
+            *out = mask64x8::from_array(non_empty)
+                .select(diff, null_v)
+                .to_array();
+        }
+        for (w, out) in w_tail.iter().zip(d_tail.iter_mut()) {
+            *out = if !w.is_empty() {
+                sums[w.end].wrapping_sub(sums[w.start])
+            } else {
+                LONG_NULL
+            };
+        }
+        dst[n..].fill(LONG_NULL);
+    }
+}
+
+struct EvalSumNullable<'a> {
+    counts: &'a [u32],
+    sums: &'a [i64],
+    windows: &'a [Range<usize>],
+    dst: &'a mut [i64],
+}
+
+impl SimdTask for EvalSumNullable<'_> {
+    type Output = ();
+
+    #[inline(always)]
+    fn run<S: Simd>(self, _simd: S) {
+        let Self { counts, sums, windows, dst } = self;
+        let n = dst.len().min(windows.len());
+        let null_v = i64x8::splat(LONG_NULL);
+        let (w_chunks, w_tail) = windows[..n].as_chunks::<8>();
+        let (d_chunks, d_tail) = dst[..n].as_chunks_mut::<8>();
+        for (ws, out) in w_chunks.iter().zip(d_chunks.iter_mut()) {
+            let mut cs = [0u32; 8];
+            let mut ce = [0u32; 8];
+            let mut ss = [0i64; 8];
+            let mut se = [0i64; 8];
+            for k in 0..8 {
+                let w = &ws[k];
+                if w.start < w.end {
+                    cs[k] = counts[w.start];
+                    ce[k] = counts[w.end];
+                    ss[k] = sums[w.start];
+                    se[k] = sums[w.end];
+                }
+            }
+            let has_val = u32x8::from_array(ce).simd_gt(u32x8::from_array(cs));
+            let diff = i64x8::from_array(se) - i64x8::from_array(ss);
+            *out = has_val.cast::<i64>().select(diff, null_v).to_array();
+        }
+        for (w, out) in w_tail.iter().zip(d_tail.iter_mut()) {
+            *out = if !w.is_empty() && counts[w.end] > counts[w.start] {
+                sums[w.end].wrapping_sub(sums[w.start])
+            } else {
+                LONG_NULL
+            };
+        }
+        dst[n..].fill(LONG_NULL);
+    }
+}
+
+struct EvalAvgDense<'a> {
+    sums: &'a [i64],
+    windows: &'a [Range<usize>],
+    dst: &'a mut [f64],
+}
+
+impl SimdTask for EvalAvgDense<'_> {
+    type Output = ();
+
+    #[inline(always)]
+    fn run<S: Simd>(self, _simd: S) {
+        let Self { sums, windows, dst } = self;
+        let n = dst.len().min(windows.len());
+        let nan_v = f64x8::splat(f64::NAN);
+        let zero_i = i64x8::splat(0);
+        let (w_chunks, w_tail) = windows[..n].as_chunks::<8>();
+        let (d_chunks, d_tail) = dst[..n].as_chunks_mut::<8>();
+        for (ws, out) in w_chunks.iter().zip(d_chunks.iter_mut()) {
+            let mut ss = [0i64; 8];
+            let mut se = [0i64; 8];
+            let mut lens = [0i64; 8];
+            for k in 0..8 {
+                let w = &ws[k];
+                if w.start < w.end {
+                    ss[k] = sums[w.start];
+                    se[k] = sums[w.end];
+                    lens[k] = (w.end - w.start) as i64;
+                }
+            }
+            let len_v = i64x8::from_array(lens);
+            let diff = (i64x8::from_array(se) - i64x8::from_array(ss)).cast::<f64>();
+            let avg = diff / len_v.cast::<f64>();
+            *out = len_v.simd_gt(zero_i).select(avg, nan_v).to_array();
+        }
+        for (w, out) in w_tail.iter().zip(d_tail.iter_mut()) {
+            *out = if !w.is_empty() {
+                sums[w.end].wrapping_sub(sums[w.start]) as f64 / w.len() as f64
+            } else {
+                f64::NAN
+            };
+        }
+        dst[n..].fill(f64::NAN);
+    }
+}
+
+struct EvalAvgInt<'a> {
+    counts: &'a [u32],
+    sums: &'a [i64],
+    windows: &'a [Range<usize>],
+    dst: &'a mut [f64],
+}
+
+impl SimdTask for EvalAvgInt<'_> {
+    type Output = ();
+
+    #[inline(always)]
+    fn run<S: Simd>(self, _simd: S) {
+        let Self { counts, sums, windows, dst } = self;
+        let n = dst.len().min(windows.len());
+        let nan_v = f64x8::splat(f64::NAN);
+        let zero_u = u32x8::splat(0);
+        let (w_chunks, w_tail) = windows[..n].as_chunks::<8>();
+        let (d_chunks, d_tail) = dst[..n].as_chunks_mut::<8>();
+        for (ws, out) in w_chunks.iter().zip(d_chunks.iter_mut()) {
+            let mut cs = [0u32; 8];
+            let mut ce = [0u32; 8];
+            let mut ss = [0i64; 8];
+            let mut se = [0i64; 8];
+            for k in 0..8 {
+                let w = &ws[k];
+                if w.start < w.end {
+                    cs[k] = counts[w.start];
+                    ce[k] = counts[w.end];
+                    ss[k] = sums[w.start];
+                    se[k] = sums[w.end];
+                }
+            }
+            let c_v = u32x8::from_array(ce) - u32x8::from_array(cs);
+            let diff = (i64x8::from_array(se) - i64x8::from_array(ss)).cast::<f64>();
+            let avg = diff / c_v.cast::<f64>();
+            *out = c_v
+                .simd_gt(zero_u)
+                .cast::<i64>()
+                .select(avg, nan_v)
+                .to_array();
+        }
+        for (w, out) in w_tail.iter().zip(d_tail.iter_mut()) {
+            *out = if !w.is_empty() {
+                let c = (counts[w.end] - counts[w.start]) as i64;
+                if c > 0 {
+                    sums[w.end].wrapping_sub(sums[w.start]) as f64 / c as f64
+                } else {
+                    f64::NAN
+                }
+            } else {
+                f64::NAN
+            };
+        }
+        dst[n..].fill(f64::NAN);
+    }
+}
+
 /// Evaluates `COUNT(*)` / `COUNT(non-nullable)` in `O(1)` per left row with zero prefix memory.
 pub(crate) fn eval_count_all(
     windows: &[Range<usize>],
@@ -909,9 +1404,7 @@ pub(crate) fn eval_count_all(
     out: &mut OwnedVector,
 ) -> KernelResult<()> {
     let dst = out.dense::<i64>(rows)?;
-    for (row, slot) in dst.iter_mut().enumerate() {
-        *slot = windows.get(row).map_or(0, Range::len) as i64;
-    }
+    dispatch(Tier::detect(), EvalCountAll { windows, dst });
     if let Some(prev) = prevailing {
         for &row in prev.rows() {
             if let Some(slot) = dst.get_mut(row as usize) {
@@ -938,34 +1431,40 @@ unsafe fn fill_count_typed<T: Nullable>(values: *const u8, len: usize, out: &mut
     }
 }
 
-/// Dispatches [`fill_count_typed`] for every nullable SQL type supported by `COUNT(col)`.
+/// Dispatches SIMD [`BuildCountFixed`] for fixed-width nullable types or [`fill_count_typed`] for
+/// wide/variable SQL types supported by `COUNT(col)`.
 ///
 /// # Safety
 /// As for [`fill_count_typed`].
 unsafe fn fill_count_prefix(
+    tier: Tier,
     ty: SqlType,
     values: *const u8,
     len: usize,
     out: &mut [u32],
 ) -> KernelResult<()> {
-    use crate::kernel::agg::types::Char;
+    let fixed = match ty.tag() {
+        tag::CHAR => Some(CountFixedKind::U16Null0),
+        tag::INT | tag::SYMBOL | tag::DECIMAL32 => Some(CountFixedKind::I32NullMin),
+        tag::LONG | tag::DATE | tag::TIMESTAMP | tag::DECIMAL64 => Some(CountFixedKind::I64NullMin),
+        tag::FLOAT => Some(CountFixedKind::F32),
+        tag::DOUBLE => Some(CountFixedKind::F64),
+        tag::GEOBYTE => Some(CountFixedKind::I8NullNeg1),
+        tag::GEOSHORT => Some(CountFixedKind::I16NullNeg1),
+        tag::GEOINT => Some(CountFixedKind::I32NullNeg1),
+        tag::GEOLONG => Some(CountFixedKind::I64NullNeg1),
+        tag::IPV4 => Some(CountFixedKind::U32Null0),
+        tag::DECIMAL8 => Some(CountFixedKind::I8NullMin),
+        tag::DECIMAL16 => Some(CountFixedKind::I16NullMin),
+        _ => None,
+    };
+    if let Some(kind) = fixed {
+        dispatch(tier, BuildCountFixed { kind, values, len, out });
+        return Ok(());
+    }
     // SAFETY: forwarded to the caller in every arm.
     unsafe {
         match ty.tag() {
-            tag::CHAR => fill_count_typed::<Char>(values, len, out),
-            tag::INT | tag::SYMBOL | tag::DECIMAL32 => fill_count_typed::<i32>(values, len, out),
-            tag::LONG | tag::DATE | tag::TIMESTAMP | tag::DECIMAL64 => {
-                fill_count_typed::<i64>(values, len, out)
-            }
-            tag::FLOAT => fill_count_typed::<f32>(values, len, out),
-            tag::DOUBLE => fill_count_typed::<f64>(values, len, out),
-            tag::GEOBYTE => fill_count_typed::<GeoByte>(values, len, out),
-            tag::GEOSHORT => fill_count_typed::<GeoShort>(values, len, out),
-            tag::GEOINT => fill_count_typed::<GeoInt>(values, len, out),
-            tag::GEOLONG => fill_count_typed::<GeoLong>(values, len, out),
-            tag::IPV4 => fill_count_typed::<Ipv4>(values, len, out),
-            tag::DECIMAL8 => fill_count_typed::<i8>(values, len, out),
-            tag::DECIMAL16 => fill_count_typed::<i16>(values, len, out),
             tag::UUID => fill_count_typed::<Uuid>(values, len, out),
             tag::DECIMAL128 => fill_count_typed::<Decimal128>(values, len, out),
             tag::LONG256 => fill_count_typed::<Long256>(values, len, out),
@@ -2262,6 +2761,321 @@ mod tests {
                 drv.next(Some(&side_err), &mut out3).unwrap(),
                 Progress::Failed
             );
+        }
+    }
+
+    #[test]
+    fn prefix_simd_build_and_eval_match_scalar_oracle_across_tiers() {
+        use crate::kernel::simd::Isa;
+
+        for tier in Isa::ALL.iter().filter_map(|&isa| Tier::new(isa).ok()) {
+            for len in [0usize, 1, 7, 8, 9, 15, 16, 17, 63, 64, 67] {
+                // 1. SumCountInt
+                let ints: Vec<i32> = (0..len)
+                    .map(|i| match i % 5 {
+                        0 => i32::MIN,
+                        1 => i32::MIN + 1,
+                        2 => i32::MAX,
+                        3 => -((i as i32) * 13),
+                        _ => (i as i32) * 7,
+                    })
+                    .collect();
+                let mut c_int = vec![0u32; len + 1];
+                let mut s_int = vec![0i64; len + 1];
+                dispatch(
+                    tier,
+                    BuildSumCountInt { vals: &ints, counts: &mut c_int, sums: &mut s_int },
+                );
+                let (mut ec, mut es) = (0u32, 0i64);
+                assert_eq!((c_int[0], s_int[0]), (0, 0));
+                for (i, &v) in ints.iter().enumerate() {
+                    if v != i32::MIN {
+                        ec += 1;
+                        es = es.wrapping_add(v as i64);
+                    }
+                    assert_eq!(
+                        (c_int[i + 1], s_int[i + 1]),
+                        (ec, es),
+                        "int len={len} i={i}"
+                    );
+                }
+
+                // 2. SumCountLong (including wrapping i64::MAX + i64::MAX and LONG_NULL)
+                let longs: Vec<i64> = (0..len)
+                    .map(|i| match i % 5 {
+                        0 => LONG_NULL,
+                        1 => i64::MAX,
+                        2 => i64::MIN + 1,
+                        3 => -((i as i64) * 1_000_003),
+                        _ => (i as i64) * 999_983,
+                    })
+                    .collect();
+                let mut c_long = vec![0u32; len + 1];
+                let mut s_long = vec![0i64; len + 1];
+                dispatch(
+                    tier,
+                    BuildSumCountLong {
+                        vals: &longs,
+                        counts: &mut c_long,
+                        sums: &mut s_long,
+                    },
+                );
+                let (mut ec, mut es) = (0u32, 0i64);
+                for (i, &v) in longs.iter().enumerate() {
+                    if v != LONG_NULL {
+                        ec += 1;
+                        es = es.wrapping_add(v);
+                    }
+                    assert_eq!(
+                        (c_long[i + 1], s_long[i + 1]),
+                        (ec, es),
+                        "long len={len} i={i}"
+                    );
+                }
+
+                // 3. SumShort & AvgBool
+                let shorts: Vec<i16> = (0..len)
+                    .map(|i| {
+                        if i.is_multiple_of(3) {
+                            i16::MIN
+                        } else {
+                            (i as i16).wrapping_mul(17)
+                        }
+                    })
+                    .collect();
+                let mut s_short = vec![0i64; len + 1];
+                dispatch(tier, BuildSumShort { vals: &shorts, out: &mut s_short });
+                let mut es = 0i64;
+                for (i, &v) in shorts.iter().enumerate() {
+                    es = es.wrapping_add(v as i64);
+                    assert_eq!(s_short[i + 1], es, "short len={len} i={i}");
+                }
+
+                let bools: Vec<u8> = (0..len).map(|i| (i % 3 == 1) as u8).collect();
+                let mut s_bool = vec![0i64; len + 1];
+                dispatch(tier, BuildAvgBool { vals: &bools, out: &mut s_bool });
+                let mut eb = 0i64;
+                for (i, &b) in bools.iter().enumerate() {
+                    eb += (b == 1) as i64;
+                    assert_eq!(s_bool[i + 1], eb, "bool len={len} i={i}");
+                }
+
+                // 4. fill_count_prefix for FLOAT & DOUBLE (verifies +/-Inf and NaN are NULL!)
+                let floats: Vec<f32> = (0..len)
+                    .map(|i| match i % 6 {
+                        0 => f32::NAN,
+                        1 => f32::INFINITY,
+                        2 => f32::NEG_INFINITY,
+                        3 => -0.0,
+                        4 => f32::MIN_POSITIVE,
+                        _ => i as f32,
+                    })
+                    .collect();
+                let mut c_f32 = vec![0u32; len + 1];
+                unsafe {
+                    fill_count_prefix(
+                        tier,
+                        SqlType::FLOAT,
+                        floats.as_ptr() as *const u8,
+                        len,
+                        &mut c_f32,
+                    )
+                    .unwrap();
+                }
+                let mut ef = 0u32;
+                for (i, &v) in floats.iter().enumerate() {
+                    ef += v.is_finite() as u32;
+                    assert_eq!(c_f32[i + 1], ef, "f32 len={len} i={i}");
+                }
+
+                let doubles: Vec<f64> = (0..len)
+                    .map(|i| match i % 6 {
+                        0 => f64::NAN,
+                        1 => f64::INFINITY,
+                        2 => f64::NEG_INFINITY,
+                        3 => -0.0,
+                        4 => f64::MIN_POSITIVE,
+                        _ => -(i as f64),
+                    })
+                    .collect();
+                let mut c_f64 = vec![0u32; len + 1];
+                unsafe {
+                    fill_count_prefix(
+                        tier,
+                        SqlType::DOUBLE,
+                        doubles.as_ptr() as *const u8,
+                        len,
+                        &mut c_f64,
+                    )
+                    .unwrap();
+                }
+                let mut ed = 0u32;
+                for (i, &v) in doubles.iter().enumerate() {
+                    ed += v.is_finite() as u32;
+                    assert_eq!(c_f64[i + 1], ed, "f64 len={len} i={i}");
+                }
+
+                // 5. fill_count_prefix for CHAR, IPV4, GEOBYTE, DECIMAL8
+                let chars: Vec<u16> = (0..len)
+                    .map(|i| {
+                        if i.is_multiple_of(4) {
+                            0
+                        } else {
+                            65 + i as u16
+                        }
+                    })
+                    .collect();
+                let mut c_char = vec![0u32; len + 1];
+                unsafe {
+                    fill_count_prefix(
+                        tier,
+                        SqlType::CHAR,
+                        chars.as_ptr() as *const u8,
+                        len,
+                        &mut c_char,
+                    )
+                    .unwrap();
+                }
+                let mut ec = 0u32;
+                for (i, &v) in chars.iter().enumerate() {
+                    ec += (v != 0) as u32;
+                    assert_eq!(c_char[i + 1], ec);
+                }
+
+                let geos: Vec<i8> = (0..len)
+                    .map(|i| if i.is_multiple_of(3) { -1 } else { i as i8 })
+                    .collect();
+                let mut c_geo = vec![0u32; len + 1];
+                unsafe {
+                    fill_count_prefix(
+                        tier,
+                        SqlType::geohash(5),
+                        geos.as_ptr() as *const u8,
+                        len,
+                        &mut c_geo,
+                    )
+                    .unwrap();
+                }
+                let mut eg = 0u32;
+                for (i, &v) in geos.iter().enumerate() {
+                    eg += (v != -1) as u32;
+                    assert_eq!(c_geo[i + 1], eg);
+                }
+
+                // 6. Eval tasks (CountAll, CountNonNull, SumShort, SumNullable, AvgDense, AvgInt)
+                //    with empty, single-element, full, all-null, and extra tail rows (> windows.len()).
+                let windows: Vec<Range<usize>> = (0..21)
+                    .map(|k| match k % 5 {
+                        0 => 0..0,
+                        1 => usize::MAX..usize::MAX, // empty sentinel must never index arrays!
+                        2 => 0..len,
+                        3 if len >= 2 => (k % len)..((k % len) + 1).min(len),
+                        _ => (len / 3)..len.min((len / 3) + 5),
+                    })
+                    .collect();
+                let out_rows = windows.len() + 3;
+
+                let mut got_all = vec![-1i64; out_rows];
+                dispatch(tier, EvalCountAll { windows: &windows, dst: &mut got_all });
+                for (r, &v) in got_all.iter().enumerate() {
+                    let exp = windows.get(r).map_or(0, Range::len) as i64;
+                    assert_eq!(v, exp, "EvalCountAll len={len} r={r}");
+                }
+
+                let mut got_nn = vec![-1i64; out_rows];
+                dispatch(
+                    tier,
+                    EvalCountNonNull {
+                        counts: &c_int,
+                        windows: &windows,
+                        dst: &mut got_nn,
+                    },
+                );
+                for (r, &v) in got_nn.iter().enumerate() {
+                    let exp = match windows.get(r) {
+                        Some(w) if !w.is_empty() => (c_int[w.end] - c_int[w.start]) as i64,
+                        _ => 0,
+                    };
+                    assert_eq!(v, exp, "EvalCountNonNull len={len} r={r}");
+                }
+
+                let mut got_ss = vec![0i64; out_rows];
+                dispatch(
+                    tier,
+                    EvalSumShort {
+                        sums: &s_short,
+                        windows: &windows,
+                        dst: &mut got_ss,
+                    },
+                );
+                for (r, &v) in got_ss.iter().enumerate() {
+                    let exp = match windows.get(r) {
+                        Some(w) if !w.is_empty() => s_short[w.end].wrapping_sub(s_short[w.start]),
+                        _ => LONG_NULL,
+                    };
+                    assert_eq!(v, exp, "EvalSumShort len={len} r={r}");
+                }
+
+                let mut got_si = vec![0i64; out_rows];
+                dispatch(
+                    tier,
+                    EvalSumNullable {
+                        counts: &c_int,
+                        sums: &s_int,
+                        windows: &windows,
+                        dst: &mut got_si,
+                    },
+                );
+                for (r, &v) in got_si.iter().enumerate() {
+                    let exp = match windows.get(r) {
+                        Some(w) if !w.is_empty() && c_int[w.end] > c_int[w.start] => {
+                            s_int[w.end].wrapping_sub(s_int[w.start])
+                        }
+                        _ => LONG_NULL,
+                    };
+                    assert_eq!(v, exp, "EvalSumNullable len={len} r={r}");
+                }
+
+                let mut got_ad = vec![0.0f64; out_rows];
+                dispatch(
+                    tier,
+                    EvalAvgDense {
+                        sums: &s_short,
+                        windows: &windows,
+                        dst: &mut got_ad,
+                    },
+                );
+                for (r, &v) in got_ad.iter().enumerate() {
+                    let exp = match windows.get(r) {
+                        Some(w) if !w.is_empty() => {
+                            s_short[w.end].wrapping_sub(s_short[w.start]) as f64 / w.len() as f64
+                        }
+                        _ => f64::NAN,
+                    };
+                    assert_eq!(v.to_bits(), exp.to_bits(), "EvalAvgDense len={len} r={r}");
+                }
+
+                let mut got_ai = vec![0.0f64; out_rows];
+                dispatch(
+                    tier,
+                    EvalAvgInt {
+                        counts: &c_int,
+                        sums: &s_int,
+                        windows: &windows,
+                        dst: &mut got_ai,
+                    },
+                );
+                for (r, &v) in got_ai.iter().enumerate() {
+                    let exp = match windows.get(r) {
+                        Some(w) if !w.is_empty() && c_int[w.end] > c_int[w.start] => {
+                            s_int[w.end].wrapping_sub(s_int[w.start]) as f64
+                                / (c_int[w.end] - c_int[w.start]) as f64
+                        }
+                        _ => f64::NAN,
+                    };
+                    assert_eq!(v.to_bits(), exp.to_bits(), "EvalAvgInt len={len} r={r}");
+                }
+            }
         }
     }
 }

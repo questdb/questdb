@@ -101,6 +101,7 @@ pub(super) enum CountedPlan {
 }
 
 /// Result of starting or advancing counted key unification in [`Spreading`](super::execution).
+#[allow(clippy::large_enum_variant)]
 pub(super) enum UnifyOutcome {
     /// Planning completed (ready to enter evaluation or spill).
     Ready(CountedPlan),
@@ -624,10 +625,13 @@ impl CountedUnify {
 pub(super) struct Counted {
     rows: usize,
     keys: usize,
+    /// Per-chunk row stride in `hists` (`keys.next_multiple_of(PREFIX_SLICE_ALIGN)` when parallel
+    /// prefix sum uses `> 1` slices so slice boundaries stay cache-line-aligned on every row `c`).
+    hist_stride: usize,
     chunks: usize,
     /// By driver: mapping from driver-local key ID to global key ID, or `None` when identity.
     remaps: AcVec<Option<Shared<u32>>>,
-    /// Per-chunk histograms before prefix sum; per-chunk disjoint write cursors after (`chunks * keys`).
+    /// Per-chunk histograms before prefix sum; per-chunk disjoint write cursors after (`chunks * hist_stride`).
     hists: Shared<u32>,
     /// By global input row index: sorted destination position in `Table` (`rows` entries).
     places: Shared<u32>,
@@ -1116,6 +1120,16 @@ impl Counted {
             release_local_keys(collected);
             return Ok(CountedPlan::SinglePartition);
         }
+        let slice_ranges = match build_prefix_slices(global_keys, workers, allocator) {
+            Ok(ranges) => ranges,
+            Err(err) if err.is_out_of_memory() => return Ok(CountedPlan::Spill),
+            Err(err) => return Err(err),
+        };
+        let hist_stride = if slice_ranges.len() > 1 {
+            global_keys.next_multiple_of(PREFIX_SLICE_ALIGN)
+        } else {
+            global_keys
+        };
         // For large key counts (> 4K), 1 chunk per worker halves histogram memory, zeroing cost,
         // and prefix-sum memory traffic while keeping equal row ranges per worker.
         let max_chunks = if global_keys > 4_096 {
@@ -1125,17 +1139,12 @@ impl Counted {
         };
         let budget_cap = HIST_BUDGET_CAP.max(workers.saturating_mul(1 << 20));
         let hist_budget = allocator.free_share(8).min(budget_cap);
-        let bytes_per_chunk = global_keys * size_of::<u32>();
+        let bytes_per_chunk = hist_stride * size_of::<u32>();
         let chunks = (hist_budget / bytes_per_chunk).min(max_chunks);
         if chunks == 0 {
             return Ok(CountedPlan::Spill);
         }
 
-        let slice_ranges = match build_prefix_slices(global_keys, workers, allocator) {
-            Ok(ranges) => ranges,
-            Err(err) if err.is_out_of_memory() => return Ok(CountedPlan::Spill),
-            Err(err) => return Err(err),
-        };
         let num_slices = slice_ranges.len();
         let mut slice_starts = AcVec::new_in(allocator.clone());
         if let Err(err) = slice_starts
@@ -1182,7 +1191,7 @@ impl Counted {
 
         // Wait until after all budget checks and buffer allocations succeed before releasing
         // `local_keys` so any fallback to `Spill` still sees intact driver keys.
-        let Ok(hists) = Shared::new(chunks * global_keys, allocator) else {
+        let Ok(hists) = Shared::new(chunks * hist_stride, allocator) else {
             return Ok(CountedPlan::Spill);
         };
         let Ok(places) = Shared::new(total_rows, allocator) else {
@@ -1193,6 +1202,7 @@ impl Counted {
         Ok(CountedPlan::Sort(Self {
             rows: total_rows,
             keys: global_keys,
+            hist_stride,
             chunks,
             remaps,
             hists,
@@ -1233,9 +1243,9 @@ impl Counted {
     /// # Safety
     /// No other call runs `chunk`; all batches in `batches` hold counted local key numbers.
     pub unsafe fn count_hist(&self, batches: &Batches, chunk: usize) -> KernelResult<()> {
-        let g = self.keys;
+        let (g, stride) = (self.keys, self.hist_stride);
         // SAFETY: chunks own disjoint histogram slices in `self.hists`.
-        let hist = unsafe { self.hists.write(chunk * g..(chunk + 1) * g) }?;
+        let hist = unsafe { self.hists.write(chunk * stride..chunk * stride + g) }?;
         hist.fill(0);
         let range = self.chunk_range(chunk);
         if g <= 64 {
@@ -1367,11 +1377,14 @@ impl Counted {
         tier: Tier,
         allocator: &QdbAllocator,
     ) -> KernelResult<Marks> {
-        let (g, p) = (self.keys, self.chunks);
+        let (g, stride, p) = (self.keys, self.hist_stride, self.chunks);
         // SAFETY: exclusive access between `CountHist` and `CountScatter`.
-        let hists = unsafe { self.hists.write(0..p * g) }?;
+        let hists = unsafe { self.hists.write(0..p * stride) }?;
         let mut starts = AcVec::with_capacity_in(g, allocator.clone())?;
-        let cursor = dispatch(tier, PrefixSumTask { hists, g, p, starts: &mut starts })?;
+        let cursor = dispatch(
+            tier,
+            PrefixSumTask { hists, g, stride, p, starts: &mut starts },
+        )?;
         if cursor as usize != self.rows {
             return Err(KernelError::invalid(
                 "counted histogram total disagrees with row count",
@@ -1390,8 +1403,8 @@ impl Counted {
             .get(slice)
             .cloned()
             .ok_or_else(|| KernelError::invalid("counted prefix slice out of bounds"))?;
-        let (g, p) = (self.keys, self.chunks);
-        assert!(key_range.end <= g && p * g <= self.hists.len());
+        let (g, stride, p) = (self.keys, self.hist_stride, self.chunks);
+        assert!(key_range.end <= g && g <= stride && p * stride <= self.hists.len());
         // SAFETY: `CountPrefix` assigns each `slice` exclusively to one task.
         let starts = unsafe { &mut *self.slice_starts[slice].get() };
         starts.clear();
@@ -1399,7 +1412,7 @@ impl Counted {
         let hists_base = self.hists.address() as *mut u32;
         let total = dispatch(
             tier,
-            PrefixSliceTask { hists_base, g, p, key_range, starts },
+            PrefixSliceTask { hists_base, stride, p, key_range, starts },
         )?;
         self.slice_totals[slice].store(total, Relaxed);
         Ok(())
@@ -1436,18 +1449,18 @@ impl Counted {
         chunk: usize,
         tier: Tier,
     ) -> KernelResult<()> {
-        let g = self.keys;
+        let (g, stride) = (self.keys, self.hist_stride);
         let mut stack_off = [0u32; 256];
-        // SAFETY: each `chunk` owns `chunk * g .. (chunk + 1) * g` in `self.hists` exclusively,
-        // and `hists` is dropped immediately after `CountScatter`.
+        // SAFETY: each `chunk` owns `chunk * stride .. chunk * stride + g` in `self.hists`
+        // exclusively, and `hists` is dropped immediately after `CountScatter`.
         let offsets: &mut [u32] = if g <= stack_off.len() {
             let init = unsafe { self.hists.read() }
-                .get(chunk * g..(chunk + 1) * g)
+                .get(chunk * stride..chunk * stride + g)
                 .ok_or_else(|| KernelError::invalid("counted scatter chunk out of bounds"))?;
             stack_off[..g].copy_from_slice(init);
             &mut stack_off[..g]
         } else {
-            unsafe { self.hists.write(chunk * g..(chunk + 1) * g) }?
+            unsafe { self.hists.write(chunk * stride..chunk * stride + g) }?
         };
         if self.slice_ranges.len() > 1 {
             dispatch(
@@ -1535,6 +1548,7 @@ impl Counted {
         let words = unsafe { marks.task_words_mut(task) }?;
         words.fill(0);
         let mut sum_buf = [0u64; SUMMARY_WORDS];
+        let mut task_count = 0u32;
         let mut s = self
             .slice_ends
             .partition_point(|&end| (end as usize) <= positions.start);
@@ -1555,14 +1569,18 @@ impl Counted {
                 }
                 let rel = pos - positions.start;
                 let w = rel / 64;
-                words[w] |= 1u64 << (rel % 64);
+                let bit = 1u64 << (rel % 64);
+                if (words[w] & bit) == 0 {
+                    words[w] |= bit;
+                    task_count += 1;
+                }
                 sum_buf[w / 64] |= 1u64 << (w % 64);
                 idx += 1;
             }
             s += 1;
         }
         // SAFETY: forwarded to the caller.
-        unsafe { marks.finish_task_summary(task, &sum_buf) }
+        unsafe { marks.finish_task_summary(task, &sum_buf, task_count) }
     }
 
     /// Consumes `self`, finalizing parallel [`Marks`] if built during scatter and releasing
@@ -2085,7 +2103,7 @@ impl SimdTask for AddSliceBasesTask<'_> {
 /// 8-key L1-blocked SIMD prefix sum over one disjoint key slice `key_range` across all `p` chunks.
 struct PrefixSliceTask<'a> {
     hists_base: *mut u32,
-    g: usize,
+    stride: usize,
     p: usize,
     key_range: Range<usize>,
     starts: &'a mut AcVec<u32>,
@@ -2096,7 +2114,7 @@ impl SimdTask for PrefixSliceTask<'_> {
 
     #[inline(always)]
     fn run<S: IsaSimd>(self, _simd: S) -> KernelResult<u32> {
-        let Self { hists_base, g, p, key_range, starts } = self;
+        let Self { hists_base, stride, p, key_range, starts } = self;
         let zero = Simd::<u32, 8>::splat(0);
         let mut cursor = 0u32;
         let mut key = key_range.start;
@@ -2104,9 +2122,10 @@ impl SimdTask for PrefixSliceTask<'_> {
         while key + 8 <= end {
             let mut total = zero;
             for c in 0..p {
-                // SAFETY: caller guarantees `key + 8 <= g`, `p * g <= hists.len()`, and this
-                // task owns columns `key_range` across all rows `0..p` exclusively.
-                let slice = unsafe { std::slice::from_raw_parts(hists_base.add(c * g + key), 8) };
+                // SAFETY: caller guarantees `key + 8 <= stride`, `p * stride <= hists.len()`, and
+                // this task owns columns `key_range` across all rows `0..p` exclusively.
+                let slice =
+                    unsafe { std::slice::from_raw_parts(hists_base.add(c * stride + key), 8) };
                 total += Simd::<u32, 8>::from_slice(slice);
             }
             let excl = after(total, 0) - total;
@@ -2128,7 +2147,7 @@ impl SimdTask for PrefixSliceTask<'_> {
             for c in 0..p {
                 // SAFETY: same disjoint column ownership as above.
                 let slice =
-                    unsafe { std::slice::from_raw_parts_mut(hists_base.add(c * g + key), 8) };
+                    unsafe { std::slice::from_raw_parts_mut(hists_base.add(c * stride + key), 8) };
                 let cnt = Simd::<u32, 8>::from_slice(slice);
                 slice.copy_from_slice(&base.to_array());
                 base += cnt;
@@ -2139,7 +2158,7 @@ impl SimdTask for PrefixSliceTask<'_> {
             let start = cursor;
             for c in 0..p {
                 // SAFETY: same disjoint column ownership as above.
-                let slot = unsafe { &mut *hists_base.add(c * g + key) };
+                let slot = unsafe { &mut *hists_base.add(c * stride + key) };
                 let count = *slot;
                 *slot = cursor;
                 cursor += count;
@@ -2157,6 +2176,7 @@ impl SimdTask for PrefixSliceTask<'_> {
 struct PrefixSumTask<'a> {
     hists: &'a mut [u32],
     g: usize,
+    stride: usize,
     p: usize,
     starts: &'a mut AcVec<usize>,
 }
@@ -2166,14 +2186,14 @@ impl SimdTask for PrefixSumTask<'_> {
 
     #[inline(always)]
     fn run<S: IsaSimd>(self, _simd: S) -> KernelResult<u32> {
-        let Self { hists, g, p, starts } = self;
+        let Self { hists, g, stride, p, starts } = self;
         let zero = Simd::<u32, 8>::splat(0);
         let mut cursor = 0u32;
         let mut key = 0usize;
         while key + 8 <= g {
             let mut total = zero;
             for c in 0..p {
-                total += Simd::<u32, 8>::from_slice(&hists[c * g + key..c * g + key + 8]);
+                total += Simd::<u32, 8>::from_slice(&hists[c * stride + key..c * stride + key + 8]);
             }
             let excl = after(total, 0) - total;
             let mut base = excl + Simd::splat(cursor);
@@ -2192,7 +2212,7 @@ impl SimdTask for PrefixSumTask<'_> {
                 }
             }
             for c in 0..p {
-                let slice = &mut hists[c * g + key..c * g + key + 8];
+                let slice = &mut hists[c * stride + key..c * stride + key + 8];
                 let cnt = Simd::<u32, 8>::from_slice(slice);
                 slice.copy_from_slice(&base.to_array());
                 base += cnt;
@@ -2202,7 +2222,7 @@ impl SimdTask for PrefixSumTask<'_> {
         while key < g {
             let start = cursor as usize;
             for c in 0..p {
-                let slot = &mut hists[c * g + key];
+                let slot = &mut hists[c * stride + key];
                 let count = *slot;
                 *slot = cursor;
                 cursor += count;
@@ -2224,7 +2244,7 @@ pub(crate) fn prefix_sum_with_tier(
     p: usize,
     starts: &mut AcVec<usize>,
 ) -> KernelResult<u32> {
-    dispatch(tier, PrefixSumTask { hists, g, p, starts })
+    dispatch(tier, PrefixSumTask { hists, g, stride: g, p, starts })
 }
 
 #[cfg(test)]
@@ -2241,7 +2261,7 @@ pub(crate) fn prefix_slice_with_tier(
         tier,
         PrefixSliceTask {
             hists_base: hists.as_mut_ptr(),
-            g,
+            stride: g,
             p,
             key_range,
             starts,

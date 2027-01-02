@@ -192,9 +192,8 @@ impl Door {
     /// stay.
     #[inline(always)]
     fn accept(&mut self, point: Point, deviation: f64) -> Option<usize> {
-        // the time between two timestamps that ascend may take all 64 bits
-        let is_forward =
-            point.time > self.last.time && point.time.wrapping_sub(self.anchor.time) > 0;
+        // Compare signed timestamps directly so spans exceeding i64::MAX (>292 years) stay forward.
+        let is_forward = point.time > self.last.time && point.time > self.anchor.time;
         let passing = if is_forward {
             slopes(self.anchor, point, deviation)
         } else {
@@ -233,7 +232,10 @@ impl Door {
 /// rounding via `next_down()` / `next_up()`.
 #[inline(always)]
 fn slopes(anchor: Point, point: Point, deviation: f64) -> Option<(f64, f64)> {
-    let time = point.time.wrapping_sub(anchor.time);
+    if point.time <= anchor.time {
+        return None;
+    }
+    let time = point.time.abs_diff(anchor.time);
     let rise = point.value - anchor.value;
     let (lo, hi) = if deviation == 0.0 {
         // points are in line when their slopes are the same double
@@ -251,7 +253,7 @@ fn slopes(anchor: Point, point: Point, deviation: f64) -> Option<(f64, f64)> {
         }
         let top = Simd::from_array([t0.next_down(), t1.next_down()]);
         let w = time as f64;
-        let width = if time > 1 << 53 {
+        let width = if time > (1u64 << 53) {
             let up = w.next_up();
             let down = w.next_down();
             Simd::from_array([
@@ -275,14 +277,14 @@ fn slopes(anchor: Point, point: Point, deviation: f64) -> Option<(f64, f64)> {
 mod tests {
     use super::*;
 
-    fn highest_scalar(rise: f64, time: i64, deviation: f64) -> f64 {
+    fn highest_scalar(rise: f64, time: u64, deviation: f64) -> f64 {
         let top = rise.next_down() + deviation;
         if !rise.is_finite() || !top.is_finite() {
             return f64::NAN;
         }
         let top = top.next_down();
         let mut width = time as f64;
-        if time > 1 << 53 {
+        if time > (1u64 << 53) {
             width = if top >= 0.0 {
                 width.next_up()
             } else {
@@ -293,7 +295,10 @@ mod tests {
     }
 
     fn slopes_scalar(anchor: Point, point: Point, deviation: f64) -> Option<(f64, f64)> {
-        let time = point.time.wrapping_sub(anchor.time);
+        if point.time <= anchor.time {
+            return None;
+        }
+        let time = point.time.abs_diff(anchor.time);
         let rise = point.value - anchor.value;
         let (lo, hi) = if deviation == 0.0 {
             let slope = rise / time as f64;
@@ -348,7 +353,11 @@ mod tests {
             (0, i64::MAX),
             (i64::MIN + 1, i64::MIN + 2),
             (i64::MIN + 1, 0),
+            (i64::MIN + 1, i64::MAX),
+            (i64::MIN / 2, i64::MAX / 2),
             (-1_000_000, i64::MAX - 1_000_000),
+            (10, 10),
+            (10, 5),
         ];
         for &(a_time, p_time) in time_pairs {
             for &a_val in &values {
@@ -389,16 +398,27 @@ mod tests {
                     "non-finite dev={dev} resets anchor to 1"
                 );
             }
-            // Wrapping-sub from anchor 0 (i64::MIN+1) to i64::MAX overflows to -2 <= 0 -> resets to row 2.
+            // Unsigned `abs_diff` handles spans exceeding i64::MAX (>292 years):
+            // `(i64::MIN+1, 0.0)`, `(0, 1.0)`, `(i64::MAX, 2.0)` are collinear so finite dev
+            // drops inner row 1 and keeps anchor 0; non-finite dev resets anchor to row 2.
             let r2 = door.accept(Point { row: 2, time: i64::MAX, value: 2.0 }, dev);
-            assert_eq!(
-                r2, None,
-                "wrapping-sub overflow or non-finite dev must return None (dev={dev})"
-            );
-            assert_eq!(
-                door.anchor.row, 2,
-                "anchor must advance to row 2 (dev={dev})"
-            );
+            if dev.is_finite() {
+                assert_eq!(
+                    r2,
+                    Some(1),
+                    "unsigned >292y collinear span must drop inner row 1 (dev={dev})"
+                );
+                assert_eq!(
+                    door.anchor.row, 0,
+                    "anchor must stay at row 0 across >292y span (dev={dev})"
+                );
+            } else {
+                assert_eq!(r2, None, "non-finite dev must return None (dev={dev})");
+                assert_eq!(
+                    door.anchor.row, 2,
+                    "anchor must advance to row 2 on non-finite dev (dev={dev})"
+                );
+            }
 
             // 3-point collinear series: finite deviations drop inner row 1; non-finite deviations keep it.
             let mut col_door = Door::new(Point { row: 0, time: 0, value: 0.0 });

@@ -47,7 +47,6 @@ struct BlockCase {
     output: Vec<u32>,
     residual: Option<Residual>,
     is_paired: bool,
-    is_marked: bool,
     is_counting: bool,
     is_ordered: bool,
 }
@@ -132,7 +131,6 @@ impl BlockCase {
             output: &self.output,
             residual: residual.as_deref(),
             paired: self.is_paired.then_some(1),
-            is_marked: self.is_marked,
             is_counting: self.is_counting,
             is_ordered: self.is_ordered,
         };
@@ -224,10 +222,7 @@ impl BlockCase {
             let rows = outputs.take();
             returned.count += rows.len() as u64;
             for own in rows {
-                let mut row = [null_probe.clone(), own].concat();
-                if self.is_marked {
-                    row.push(Some(vec![1]));
-                }
+                let row = [null_probe.clone(), own].concat();
                 returned.rows.push(row);
             }
         }
@@ -304,7 +299,6 @@ impl BlockCase {
             output: output
                 .map(|&at| (at as usize, self.build.types[at as usize]))
                 .collect(),
-            is_marked: self.is_marked,
             returns_probe: &|i| keeps_probe || meets_none(i),
             returns_build: &|_| keeps_build,
             fails: &fails,
@@ -376,7 +370,6 @@ fn random_case(
         build: Relation::new(build_types, build, 2, rng),
         residual: residual.filter(|residual| residual.probe.is_some() || residual.build.is_some()),
         is_paired,
-        is_marked: is_pairs && !is_counting && rng.random(),
         is_counting,
         is_ordered: !is_paired && rng.random(),
     }
@@ -520,7 +513,6 @@ fn calls_of(
             .is_some()
             .then_some(&[PairColumn::Probe(0), PairColumn::Build(0)]),
         paired: None,
-        is_marked: false,
         is_counting: false,
         is_ordered,
     };
@@ -654,7 +646,7 @@ fn the_pairs_beside_one_that_fails_come_out() {
             case.build = relation(&[failed(3), long(7), long(4), long(8)], 2);
             case.output = vec![0];
             case.residual = Some(Residual::new(Some(0), Some(0), 0));
-            (case.is_paired, case.is_marked, case.is_counting) = (false, false, false);
+            (case.is_paired, case.is_counting) = (false, false);
             case.is_ordered = is_ordered;
             let way = Way {
                 drivers: 1,
@@ -747,7 +739,6 @@ fn calls_out_of_order_are_errors() {
         output: &[0],
         residual: None,
         paired: None,
-        is_marked: false,
         is_counting: false,
         is_ordered: false,
     };
@@ -860,7 +851,6 @@ fn limited_filter_joins_stop_at_wanted_rows() {
                 output: &[],
                 residual: Some(&[PairColumn::Probe(0), PairColumn::Build(0)]),
                 paired: None,
-                is_marked: false,
                 is_counting: false,
                 is_ordered: true,
             };
@@ -912,7 +902,6 @@ fn limited_filter_joins_stop_at_wanted_rows() {
                 output: &[],
                 residual: Some(&[PairColumn::Probe(0), PairColumn::Build(0)]),
                 paired: None,
-                is_marked: false,
                 is_counting: false,
                 is_ordered: false,
             };
@@ -936,7 +925,6 @@ fn limited_filter_joins_stop_at_wanted_rows() {
             output: &[],
             residual: Some(&[PairColumn::Probe(0), PairColumn::Build(0)]),
             paired: None,
-            is_marked: false,
             is_counting: false,
             is_ordered: true,
         };

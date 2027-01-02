@@ -99,6 +99,28 @@ pub unsafe fn one_by_one_after<F: WindowFold>(
     state
 }
 
+/// As [`one_by_one_after`], writing raw [`Fold::State`] values instead of calling `finish_later`.
+///
+/// # Safety
+/// As for [`one_by_one_after`].
+#[inline(always)]
+pub unsafe fn one_by_one_after_states<F: WindowFold>(
+    fold: F,
+    mut state: F::State,
+    columns: &Columns<F>,
+    first: usize,
+    front: &F::Front,
+    front_start: usize,
+    out: &mut [F::State],
+) -> F::State {
+    for (offset, out) in out.iter_mut().enumerate() {
+        // SAFETY: forwarded to the caller.
+        state = fold.add(state, unsafe { F::Row::get(columns, first + offset) });
+        *out = fold.merge(front.get(front_start + offset), state);
+    }
+    state
+}
+
 /// Adds a row of `columns` for each of the first `len` slots of `states`, the last one first and
 /// that at `first` last, and writes the state after it.
 ///
@@ -151,7 +173,7 @@ fn neighbours<'a, S: IsaSimd, T: Row>(columns: &T::Columns<'a>, rows: Range<usiz
 /// # Safety
 /// As for these functions.
 #[inline(always)]
-unsafe fn eight_by_eight<S: IsaSimd, T: Row + SimdElement, F: Eights<T>>(
+unsafe fn eight_by_eight<S: IsaSimd, T: Row + SimdElement, F: Eights<T>, const FINISH: bool>(
     _simd: S,
     fold: F,
     state: T,
@@ -178,14 +200,17 @@ unsafe fn eight_by_eight<S: IsaSimd, T: Row + SimdElement, F: Eights<T>>(
             Some(front) => F::better(best, Simd::from_array(*front)),
             None => best,
         };
-        *out = F::out(all).to_array();
+        *out = if FINISH { F::out(all) } else { all }.to_array();
     }
     let (state, first, out) = (kept[0], first + done, &mut out[done..]);
     // SAFETY: forwarded to the caller.
     unsafe {
         match front {
-            Some((front, start)) => {
+            Some((front, start)) if FINISH => {
                 one_by_one_after(fold, state, columns, first, front, start + done, out)
+            }
+            Some((front, start)) => {
+                one_by_one_after_states(fold, state, columns, first, front, start + done, out)
             }
             None => one_by_one(fold, state, columns, first, out),
         }
@@ -290,7 +315,7 @@ macro_rules! eight_by_eight {
                 out: &mut [Self::Out],
             ) -> Self::State {
                 // SAFETY: forwarded to the caller.
-                unsafe { eight_by_eight(simd, self, state, columns, first, None, out) }
+                unsafe { eight_by_eight::<_, _, _, true>(simd, self, state, columns, first, None, out) }
             }
 
             #[inline(always)]
@@ -306,7 +331,32 @@ macro_rules! eight_by_eight {
             ) -> Self::State {
                 // SAFETY: forwarded to the caller.
                 unsafe {
-                    eight_by_eight(
+                    eight_by_eight::<_, _, _, true>(
+                        simd,
+                        self,
+                        state,
+                        columns,
+                        first,
+                        Some((front, front_start)),
+                        out,
+                    )
+                }
+            }
+
+            #[inline(always)]
+            unsafe fn sliding_states<S: IsaSimd>(
+                self,
+                simd: S,
+                state: Self::State,
+                columns: &Columns<Self>,
+                first: usize,
+                front: &PlainFront<Self::State>,
+                front_start: usize,
+                out: &mut [Self::State],
+            ) -> Self::State {
+                // SAFETY: forwarded to the caller.
+                unsafe {
+                    eight_by_eight::<_, _, _, false>(
                         simd,
                         self,
                         state,

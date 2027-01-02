@@ -751,6 +751,30 @@ impl OrderBy {
                     Some((range_op(nulls_survive), raw as u32 as u64))
                 }
             }
+            (Kind::Float, tag::FLOAT) => {
+                let encoded = Direction::of(key, 32, 0).value(word >> 32) as u32;
+                if encoded == 0 {
+                    nulls_survive.then_some((FILTER_OP_IS_NULL, 0))
+                } else {
+                    const SIGN_F32: u32 = 1 << 31;
+                    let raw = encoded ^ ((!((encoded as i32) >> 31)) as u32 | SIGN_F32);
+                    f32::from_bits(raw)
+                        .is_finite()
+                        .then_some((range_op(nulls_survive), raw as u64))
+                }
+            }
+            (Kind::Double, tag::DOUBLE) => {
+                let encoded = Direction::of(key, 64, 0).value(word);
+                if encoded == 0 {
+                    nulls_survive.then_some((FILTER_OP_IS_NULL, 0))
+                } else {
+                    const SIGN_F64: u64 = 1 << 63;
+                    let raw = encoded ^ ((!((encoded as i64) >> 63)) as u64 | SIGN_F64);
+                    f64::from_bits(raw)
+                        .is_finite()
+                        .then_some((range_op(nulls_survive), raw))
+                }
+            }
             _ => None,
         }
     }

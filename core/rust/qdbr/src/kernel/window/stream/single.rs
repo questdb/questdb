@@ -426,7 +426,7 @@ impl<F: WindowFold, R: Results<F::Out>, P: Follow<F>> Step for AdaptiveRange<F, 
         if self.single.is_switching_to_slid() {
             let state_addr = match batch.states {
                 States::One(addr) => addr,
-                States::Each(addrs, offset)
+                States::Each(addrs, offset) | States::EachFar(addrs, offset)
                     if !addrs.is_empty() && addrs.iter().all(|&a| a == addrs[0]) =>
                 {
                     addrs[0] as usize + offset

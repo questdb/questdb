@@ -38,8 +38,8 @@ use crate::kernel::time::lookup::{first_error, Latest, Lookup, RowTimes};
 use crate::kernel::time::reach::{Reach, ReachValues, RowReach};
 use crate::kernel::time::right::{Right, RightSpec};
 use std::simd::cmp::{SimdPartialEq, SimdPartialOrd};
-use std::simd::num::SimdInt;
-use std::simd::{i64x8, mask64x8, Select};
+use std::simd::num::{SimdInt, SimdUint};
+use std::simd::{i64x8, mask64x8, u64x8, Select};
 
 /// Which right row a left row takes.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -373,6 +373,52 @@ impl SimdTask for ClampDeltaI128Bounds<'_> {
     }
 }
 
+#[inline(always)]
+fn scaled_const_scalar(
+    clocks: Clocks,
+    nearest: Nearest,
+    length: i64,
+    tol: Option<i128>,
+    time: i64,
+) -> i64 {
+    let fine = if time == NULL_TIME {
+        None
+    } else {
+        let scaled = clocks.scale_left(time as i128 - length as i128);
+        Some(match tol {
+            Some(t) => scaled - t,
+            None => scaled,
+        })
+    };
+    match nearest {
+        Nearest::NotAfter => clocks.through(fine),
+        Nearest::Before => clocks.before(fine),
+    }
+}
+
+/// Exact unsigned division by `1_000` for all `u <= 18_446_744_073_709_550_807` using pure
+/// 32x32->64 SIMD multiplies, shifts, and adds (no division or `u128` needed).
+///
+/// Must only be called from inside a [`SimdTask::run`].
+#[inline(always)]
+fn div_u64x8_by_1000(u: u64x8) -> u64x8 {
+    // 1_000 = 8 * 125; `a = u >> 3 < 2^61`.
+    let a = u >> u64x8::splat(3);
+    // Split `a = hi * 2^30 + lo`, with `2^30 = 8_589_934 * 125 + 74`.
+    let hi = a >> u64x8::splat(30);
+    let lo = a & u64x8::splat((1u64 << 30) - 1);
+    let q0 = hi * u64x8::splat(8_589_934);
+    let r0 = lo + hi * u64x8::splat(74);
+    // `r0 < 1.6e11`: split `r0 = h1 * 2^20 + l1`, with `2^20 = 8_388 * 125 + 76`.
+    let h1 = r0 >> u64x8::splat(20);
+    let l1 = r0 & u64x8::splat((1u64 << 20) - 1);
+    let q1 = h1 * u64x8::splat(8_388);
+    let r1 = l1 + h1 * u64x8::splat(76);
+    // `r1 <= 12_644_275`: `34_359_739 * 125 = 2^32 + 79`, max error term `< 2^32`.
+    let q2 = (r1 * u64x8::splat(34_359_739)) >> u64x8::splat(32);
+    q0 + q1 + q2
+}
+
 struct ScaledConstBounds<'a> {
     clocks: Clocks,
     nearest: Nearest,
@@ -389,20 +435,87 @@ impl SimdTask for ScaledConstBounds<'_> {
     fn run<S: Simd>(self, _simd: S) {
         let Self { clocks, nearest, length, tolerance, times, dst } = self;
         let tol = tolerance.map(|t| t as i128);
+        let before_sub = i128::from(matches!(nearest, Nearest::Before));
+
+        if clocks.is_left_coarse() {
+            // Micro -> Nano: `fine = (time - length) * 1_000 - tol - before_sub`.
+            let const_off = -(length as i128) * 1_000 - tol.unwrap_or(0) - before_sub;
+            if const_off >= (i64::MIN as i128 + 1) && const_off <= i64::MAX as i128 {
+                let min_prod = ((i64::MIN as i128 + 1) - const_off).max(i64::MIN as i128 + 1);
+                let max_prod = (i64::MAX as i128 - const_off).min(i64::MAX as i128);
+                let lo_safe =
+                    min_prod.div_euclid(1_000) + i128::from(min_prod.rem_euclid(1_000) != 0);
+                let hi_safe = max_prod.div_euclid(1_000);
+                if lo_safe <= hi_safe {
+                    let lo_v = i64x8::splat(lo_safe as i64);
+                    let hi_v = i64x8::splat(hi_safe as i64);
+                    let null_v = i64x8::splat(NULL_TIME);
+                    let k1000 = i64x8::splat(1_000);
+                    let off_v = i64x8::splat(const_off as i64);
+                    let (t_chunks, t_tail) = times.as_chunks::<8>();
+                    let (d_chunks, d_tail) = dst.as_chunks_mut::<8>();
+                    for (src, out) in t_chunks.iter().zip(d_chunks) {
+                        let v = i64x8::from_array(*src);
+                        let is_null = v.simd_eq(null_v);
+                        let ok = (v.simd_ge(lo_v) & v.simd_le(hi_v)) | is_null;
+                        if ok.all() {
+                            let res = v * k1000 + off_v;
+                            *out = is_null.select(null_v, res).to_array();
+                        } else {
+                            for (&t, o) in src.iter().zip(out.iter_mut()) {
+                                *o = scaled_const_scalar(clocks, nearest, length, tol, t);
+                            }
+                        }
+                    }
+                    for (&t, out) in t_tail.iter().zip(d_tail) {
+                        *out = scaled_const_scalar(clocks, nearest, length, tol, t);
+                    }
+                    return;
+                }
+            }
+        } else if clocks.is_right_coarse() {
+            // Nano -> Micro: `right = (time - length - tol - before_sub).div_euclid(1_000)`.
+            const BIAS_Q: i64 = 9_223_372_036_854_775;
+            const BIAS: u64 = 9_223_372_036_854_775_000;
+            let const_off = -(length as i128) - tol.unwrap_or(0) - before_sub;
+            if const_off >= (i64::MIN as i128 + 1) && const_off <= i64::MAX as i128 {
+                let lo_safe = (-(BIAS as i128) - const_off).max(i64::MIN as i128 + 1);
+                let hi_safe = (i64::MAX as i128 - const_off).min(i64::MAX as i128);
+                if lo_safe <= hi_safe {
+                    let lo_v = i64x8::splat(lo_safe as i64);
+                    let hi_v = i64x8::splat(hi_safe as i64);
+                    let null_v = i64x8::splat(NULL_TIME);
+                    let off_v = i64x8::splat(const_off as i64);
+                    let bias_v = u64x8::splat(BIAS);
+                    let bias_q_v = i64x8::splat(BIAS_Q);
+                    let (t_chunks, t_tail) = times.as_chunks::<8>();
+                    let (d_chunks, d_tail) = dst.as_chunks_mut::<8>();
+                    for (src, out) in t_chunks.iter().zip(d_chunks) {
+                        let v = i64x8::from_array(*src);
+                        let is_null = v.simd_eq(null_v);
+                        let ok = (v.simd_ge(lo_v) & v.simd_le(hi_v)) | is_null;
+                        if ok.all() {
+                            let fine = v + off_v;
+                            let u = fine.cast::<u64>() + bias_v;
+                            let q = div_u64x8_by_1000(u);
+                            let res = q.cast::<i64>() - bias_q_v;
+                            *out = is_null.select(null_v, res).to_array();
+                        } else {
+                            for (&t, o) in src.iter().zip(out.iter_mut()) {
+                                *o = scaled_const_scalar(clocks, nearest, length, tol, t);
+                            }
+                        }
+                    }
+                    for (&t, out) in t_tail.iter().zip(d_tail) {
+                        *out = scaled_const_scalar(clocks, nearest, length, tol, t);
+                    }
+                    return;
+                }
+            }
+        }
+
         for (&time, out) in times.iter().zip(dst) {
-            let fine = if time == NULL_TIME {
-                None
-            } else {
-                let scaled = clocks.scale_left(time as i128 - length as i128);
-                Some(match tol {
-                    Some(t) => scaled - t,
-                    None => scaled,
-                })
-            };
-            *out = match nearest {
-                Nearest::NotAfter => clocks.through(fine),
-                Nearest::Before => clocks.before(fine),
-            };
+            *out = scaled_const_scalar(clocks, nearest, length, tol, time);
         }
     }
 }
@@ -651,5 +764,101 @@ mod tests {
         }
         drop(bounds);
         assert_eq!(tas.rss_mem_used(), 0);
+    }
+
+    #[test]
+    fn scaled_const_bounds_simd_matches_i128_oracle_across_clocks_and_tiers() {
+        let micro_to_nano = Clocks::new(SqlType::TIMESTAMP_MICRO, SqlType::TIMESTAMP_NANO).unwrap();
+        let nano_to_micro = Clocks::new(SqlType::TIMESTAMP_NANO, SqlType::TIMESTAMP_MICRO).unwrap();
+        let max_safe_us = i64::MAX / 1_000;
+        let edge_times = [
+            NULL_TIME,
+            i64::MIN + 1,
+            i64::MIN + 807,
+            i64::MIN + 808,
+            i64::MIN + 809,
+            -max_safe_us - 1,
+            -max_safe_us,
+            -max_safe_us + 1,
+            -1_700_000_000_000_000,
+            -1_001,
+            -1_000,
+            -999,
+            -1,
+            0,
+            1,
+            999,
+            1_000,
+            1_001,
+            1_700_000_000_000_000,
+            max_safe_us - 1,
+            max_safe_us,
+            max_safe_us + 1,
+            i64::MAX - 1_000,
+            i64::MAX - 1,
+            i64::MAX,
+        ];
+        // Also a pure in-range batch (including NULL_TIME) guaranteed to hit the SIMD fast path.
+        let fast_times: Vec<i64> = (0..35)
+            .map(|i| match i {
+                5 | 16 => NULL_TIME,
+                _ => (i as i64 - 17) * 1_000_000_003 - 501,
+            })
+            .collect();
+
+        let lengths = [
+            0i64,
+            1,
+            -1,
+            1_000,
+            -1_000,
+            1_000_000,
+            i64::MAX / 2,
+            -(i64::MAX / 2),
+        ];
+        let tolerances = [
+            None,
+            Some(0i64),
+            Some(1),
+            Some(999),
+            Some(1_000),
+            Some(1_000_000_000),
+        ];
+
+        for tier in Isa::ALL.iter().filter_map(|&isa| Tier::new(isa).ok()) {
+            for clocks in [micro_to_nano, nano_to_micro] {
+                for nearest in [Nearest::NotAfter, Nearest::Before] {
+                    for &length in &lengths {
+                        for &tolerance in &tolerances {
+                            let tol = tolerance.map(|t| t as i128);
+                            for times in [&edge_times[..], &fast_times[..]] {
+                                let mut actual = vec![0i64; times.len()];
+                                dispatch(
+                                    tier,
+                                    ScaledConstBounds {
+                                        clocks,
+                                        nearest,
+                                        length,
+                                        tolerance,
+                                        times,
+                                        dst: &mut actual,
+                                    },
+                                );
+                                let expected: Vec<i64> = times
+                                    .iter()
+                                    .map(|&t| scaled_const_scalar(clocks, nearest, length, tol, t))
+                                    .collect();
+                                assert_eq!(
+                                    actual,
+                                    expected,
+                                    "tier={} clocks={clocks:?} nearest={nearest:?} len={length} tol={tolerance:?}",
+                                    tier.isa().name()
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

@@ -237,6 +237,7 @@ impl Renew for SliceRows {
 }
 
 impl SliceRows {
+    #[cfg(test)]
     pub fn new(
         spec: &SliceSpec,
         block_size: usize,

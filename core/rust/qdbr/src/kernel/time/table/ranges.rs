@@ -42,7 +42,7 @@
 
 use crate::allocator::{take_last_alloc_error, AcVec, QdbAllocator};
 use crate::kernel::error::{KernelError, KernelResult};
-use crate::kernel::expr::errors::CellError;
+use crate::kernel::expr::errors::{CellError, CellErrors};
 use crate::kernel::expr::input::{layout, ColumnDesc};
 use crate::kernel::expr::pieces::column_from;
 use crate::kernel::expr::symbols::Symbols;
@@ -51,9 +51,11 @@ use crate::kernel::expr::view::View;
 use crate::kernel::key_columns::{KeyPart, SymbolKeys, Translation, Translator};
 use crate::kernel::lists::{copied, renew_all, Excess, Renew};
 use crate::kernel::row_store::{ColumnReader, RowBatch};
-use crate::kernel::simd::Tier;
+use crate::kernel::simd::{dispatch, Simd, SimdTask, Tier};
 use crate::kernel::symbol_map::SymbolMap;
-use crate::kernel::time::asof::{AsofParts, Bounds, Nearest};
+#[cfg(test)]
+use crate::kernel::time::asof::Nearest;
+use crate::kernel::time::asof::{AsofParts, Bounds};
 use crate::kernel::time::clocks::{Clocks, NULL_TIME};
 use crate::kernel::time::kept::{dense_fixed_src, KeptRows, Others, NO_ROW};
 use crate::kernel::time::lookup::{first_error, RowCheck};
@@ -69,6 +71,8 @@ use alloc_checked::claim::Claim;
 use std::cell::UnsafeCell;
 use std::mem::align_of;
 use std::ptr;
+use std::simd::cmp::SimdPartialEq;
+use std::simd::{i64x8, u64x8, Select};
 use std::slice;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
@@ -98,6 +102,7 @@ pub const FOLD_TASK_BASE: usize = 1 << 20;
 const FOLD_IDLE: u8 = 0;
 const FOLD_RUNNING: u8 = 1;
 const FOLD_DONE: u8 = 2;
+const FOLD_FAILED: u8 = 3;
 
 /// Minimum total open requests across predecessor-dependent slots before building the shared
 /// round prefix index (below this, direct predecessor probing finishes in < 1 us).
@@ -1351,6 +1356,9 @@ struct RangeSlot {
     open_keys_bytes: AcVec<u8>,
     open_keys_meta: AcVec<BytesKeyRef>,
     left_failure: Option<CellError>,
+    right_failure: Option<CellError>,
+    right_errors: CellErrors,
+    had_non_null_left: bool,
     is_streaming_range0: bool,
 }
 
@@ -1359,6 +1367,8 @@ impl Renew for RangeSlot {
         self.state.store(SLOT_IDLE, Ordering::Relaxed);
         self.kept_at_last_compact = 0;
         self.left_failure = None;
+        self.right_failure = None;
+        self.had_non_null_left = false;
         self.is_streaming_range0 = false;
         let Self {
             tab,
@@ -1370,6 +1380,7 @@ impl Renew for RangeSlot {
             open_keys_u128,
             open_keys_bytes,
             open_keys_meta,
+            right_errors,
             ..
         } = self;
         renew_all(
@@ -1383,6 +1394,7 @@ impl Renew for RangeSlot {
                 open_keys_u128,
                 open_keys_bytes,
                 open_keys_meta,
+                right_errors,
             ],
             excess,
         );
@@ -1408,6 +1420,9 @@ impl RangeSlot {
             open_keys_bytes: AcVec::new_in(allocator.clone()),
             open_keys_meta: AcVec::new_in(allocator.clone()),
             left_failure: None,
+            right_failure: None,
+            right_errors: CellErrors::new(allocator.clone()),
+            had_non_null_left: false,
             is_streaming_range0: false,
         })
     }
@@ -1430,6 +1445,9 @@ impl RangeSlot {
         self.open_keys_bytes.clear();
         self.open_keys_meta.clear();
         self.left_failure = None;
+        self.right_failure = None;
+        self.right_errors.clear();
+        self.had_non_null_left = false;
         self.is_streaming_range0 = is_streaming_range0;
         Ok(())
     }
@@ -1496,6 +1514,8 @@ pub struct RangeJoin {
     sym_stripe_shift: u32,
     /// Carry-over across multi-round executions, partitioned for parallel fold (`SLOT_CARRY_BASE + p`).
     has_carry: bool,
+    carry_failure: Option<CellError>,
+    carry_errors: CellErrors,
     carry_parts: AcVec<UnsafeCell<CarryPart>>,
     fold_done: AcVec<AtomicU8>,
     /// Cooperative intra-round predecessor slot-mask index built once at the start of Phase 1.
@@ -1512,6 +1532,7 @@ pub struct RangeJoin {
     round_idx_cv: Condvar,
     round_width: usize,
     round_base: usize,
+    tier: Tier,
     allocator: QdbAllocator,
 }
 
@@ -1527,6 +1548,8 @@ unsafe impl Sync for RangeJoin {}
 impl Renew for RangeJoin {
     fn renew(&mut self, excess: &mut Excess) {
         self.has_carry = false;
+        self.carry_failure = None;
+        self.carry_errors.renew(excess);
         self.prefix_end = NULL_TIME;
         self.round_width = 0;
         self.round_base = 0;
@@ -1616,6 +1639,8 @@ impl RangeJoin {
             part_bits: part_count.trailing_zeros(),
             sym_stripe_shift: 0,
             has_carry: false,
+            carry_failure: None,
+            carry_errors: CellErrors::new(allocator.clone()),
             carry_parts,
             fold_done,
             round_parts,
@@ -1629,6 +1654,7 @@ impl RangeJoin {
             round_idx_cv: Condvar::new(),
             round_width: 0,
             round_base: 0,
+            tier: Tier::detect(),
             allocator: allocator.clone(),
         })
     }
@@ -1711,6 +1737,8 @@ impl RangeJoin {
         self.round_width = round_width;
         self.round_base = 0;
         self.has_carry = false;
+        self.carry_failure = None;
+        self.carry_errors.clear();
         self.part_count = fold_part_count(round_width);
         self.part_bits = self.part_count.trailing_zeros();
         while self.carry_parts.len() < self.part_count {
@@ -1833,11 +1861,19 @@ impl RangeJoin {
         if part >= self.part_count {
             return Err(KernelError::invalid("carry fold partition out of bounds"));
         }
-        if self.fold_done[part]
-            .compare_exchange(FOLD_IDLE, FOLD_RUNNING, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return Ok(());
+        match self.fold_done[part].compare_exchange(
+            FOLD_IDLE,
+            FOLD_RUNNING,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => {}
+            Err(FOLD_FAILED) => {
+                return Err(KernelError::invalid(
+                    "carry fold partition previously failed",
+                ));
+            }
+            Err(_) => return Ok(()),
         }
         let has_ts = self.asof.tolerance.is_some();
         let owner_id = SLOT_CARRY_BASE + part as u32;
@@ -1864,14 +1900,14 @@ impl RangeJoin {
                     return Err(KernelError::invalid("folding round with unpublished slot"));
                 }
                 if self.is_store_right {
-                    fold_table_partition(
+                    fold_table_partition_direct(
                         &slot.tab,
                         &mut cp.tab,
                         part,
                         self.part_bits,
                         sym_start,
                         sym_end,
-                        Ok,
+                        self.tier,
                     )?;
                 } else {
                     fold_table_partition_with_kept(
@@ -1884,6 +1920,7 @@ impl RangeJoin {
                         sym_start,
                         sym_end,
                         owner_id,
+                        self.tier,
                         &self.allocator,
                     )?;
                 }
@@ -1899,9 +1936,29 @@ impl RangeJoin {
                 Ok(())
             }
             Err(e) => {
-                self.fold_done[part].store(FOLD_IDLE, Ordering::Release);
+                // Never reset to `FOLD_IDLE` after mutating `cp.tab`/`cp.kept` in place; mark
+                // failed and free partial state so retries cannot corrupt carry state.
+                cp.initialized = false;
+                cp.tab = RangeTable::Empty;
+                cp.kept.renew(&mut Excess::new(usize::MAX));
+                self.fold_done[part].store(FOLD_FAILED, Ordering::Release);
                 Err(e)
             }
+        }
+    }
+
+    /// Releases partially constructed round-index buffers after OOM or panic degradation.
+    ///
+    /// # Safety
+    /// Caller holds `round_idx_init`, all `part_count` build tasks have finished, and
+    /// `round_idx_ready` has not yet been set to `true`.
+    unsafe fn free_round_index_locked(&self) {
+        self.round_sym_mask_ptr
+            .store(ptr::null_mut(), Ordering::Release);
+        let mut free_all = Excess::new(usize::MAX);
+        unsafe { (*self.round_sym_mask.get()).renew(&mut free_all) };
+        for part in self.round_parts.iter() {
+            unsafe { (*part.get()).tab = RangeTable::Empty };
         }
     }
 
@@ -1947,6 +2004,7 @@ impl RangeJoin {
                         mask_vec.clear();
                         if mask_vec.resize(sym_len, 0u64).is_err() {
                             let _ = take_last_alloc_error();
+                            mask_vec.renew(&mut Excess::new(usize::MAX));
                             self.round_idx_failed.store(true, Ordering::Release);
                             self.round_idx_ready.store(true, Ordering::Release);
                             self.round_idx_cv.notify_all();
@@ -1979,6 +2037,8 @@ impl RangeJoin {
                         .round_idx_init
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner);
+                    // SAFETY: all `self.parts` workers completed and `round_idx_ready` is false.
+                    unsafe { self.join.free_round_index_locked() };
                     self.join.round_idx_ready.store(true, Ordering::Release);
                     self.join.round_idx_cv.notify_all();
                 }
@@ -2008,6 +2068,10 @@ impl RangeJoin {
                     .round_idx_init
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
+                if self.round_idx_failed.load(Ordering::Acquire) {
+                    // SAFETY: all `parts` workers completed and `round_idx_ready` is false.
+                    unsafe { self.free_round_index_locked() };
+                }
                 self.round_idx_ready.store(true, Ordering::Release);
                 self.round_idx_cv.notify_all();
             }
@@ -2048,10 +2112,15 @@ impl RangeJoin {
                     let slot = unsafe { &*self.slots[s].get() };
                     if let RangeTable::Symbol(t) = &slot.tab {
                         let tab_end = end.min(t.latest.len());
-                        for code in start..tab_end {
-                            if unsafe { *t.latest.get_unchecked(code) } != LOC_NONE {
-                                slice[code - start] |= bit;
-                            }
+                        if start < tab_end {
+                            dispatch(
+                                self.tier,
+                                OrPresentSymbolBits {
+                                    latest: &t.latest[start..tab_end],
+                                    mask: &mut slice[..tab_end - start],
+                                    bit,
+                                },
+                            );
                         }
                     }
                 }
@@ -2116,13 +2185,36 @@ impl RangeJoin {
             }
         }
         for p in 0..self.part_count {
-            if self.fold_done[p].load(Ordering::Acquire) != FOLD_DONE {
-                // SAFETY: `&mut self` grants exclusive access; all slots verified `SLOT_PUBLISHED`.
-                unsafe { self.fold_carry_partition(p) }?;
+            match self.fold_done[p].load(Ordering::Acquire) {
+                FOLD_DONE => {}
+                FOLD_FAILED => {
+                    return Err(KernelError::invalid("carry fold partition failed"));
+                }
+                _ => {
+                    // SAFETY: `&mut self` grants exclusive access; all slots verified `SLOT_PUBLISHED`.
+                    unsafe { self.fold_carry_partition(p) }?;
+                }
             }
+        }
+        for p in 0..self.part_count {
             self.fold_done[p].store(FOLD_IDLE, Ordering::Relaxed);
         }
+        for s in 0..prev_width {
+            let slot = self.slots[s].get_mut();
+            if self.carry_failure.is_none() {
+                if let Some(err) = slot.right_failure {
+                    // SAFETY: `err.data` is owned by `slot.right_errors` for the duration of this copy.
+                    let owned = unsafe { own_cell_error(&mut self.carry_errors, err)? };
+                    self.carry_failure = Some(owned);
+                }
+            }
+        }
         self.has_carry = true;
+        let mut free_all = Excess::new(usize::MAX);
+        for part in self.round_parts.iter_mut() {
+            part.get_mut().tab = RangeTable::Empty;
+        }
+        self.round_sym_mask.get_mut().renew(&mut free_all);
         self.reset_round_index_state();
         for s in 0..prev_width {
             self.slots[s]
@@ -2164,6 +2256,193 @@ impl RangeJoin {
     }
 }
 
+/// ORs `bit` into `mask[i]` wherever `latest[i] != LOC_NONE` using 8-wide branchless `u64x8` SIMD.
+struct OrPresentSymbolBits<'a> {
+    latest: &'a [u64],
+    mask: &'a mut [u64],
+    bit: u64,
+}
+
+impl SimdTask for OrPresentSymbolBits<'_> {
+    type Output = ();
+
+    #[inline(always)]
+    fn run<S: Simd>(self, _simd: S) {
+        let Self { latest, mask, bit } = self;
+        let none_v = u64x8::splat(LOC_NONE);
+        let bit_v = u64x8::splat(bit);
+        let zero_v = u64x8::splat(0);
+        let (l_chunks, l_tail) = latest.as_chunks::<8>();
+        let (m_chunks, m_tail) = mask.as_chunks_mut::<8>();
+        for (l, m) in l_chunks.iter().zip(m_chunks.iter_mut()) {
+            let present = u64x8::from_array(*l).simd_ne(none_v);
+            let cur = u64x8::from_array(*m);
+            *m = (cur | present.select(bit_v, zero_v)).to_array();
+        }
+        for (&v, m) in l_tail.iter().zip(m_tail.iter_mut()) {
+            if v != LOC_NONE {
+                *m |= bit;
+            }
+        }
+    }
+}
+
+/// Branchlessly folds `src_latest` (and optional `src_ts`) into `dst_latest` (and `dst_ts`)
+/// wherever `src_latest[i] != LOC_NONE` using 8-wide `u64x8`/`i64x8` SIMD, returning the count of
+/// newly populated slots.
+struct FoldSymbolDirect<'a> {
+    src_latest: &'a [u64],
+    src_ts: Option<&'a [i64]>,
+    dst_latest: &'a mut [u64],
+    dst_ts: Option<&'a mut [i64]>,
+}
+
+impl SimdTask for FoldSymbolDirect<'_> {
+    type Output = usize;
+
+    #[inline(always)]
+    fn run<S: Simd>(self, _simd: S) -> usize {
+        let Self { src_latest, src_ts, dst_latest, dst_ts } = self;
+        let none_v = u64x8::splat(LOC_NONE);
+        let mut added = 0usize;
+        match (src_ts, dst_ts) {
+            (Some(sts), Some(dts)) => {
+                let (sl_chunks, sl_tail) = src_latest.as_chunks::<8>();
+                let (dl_chunks, dl_tail) = dst_latest.as_chunks_mut::<8>();
+                let (st_chunks, st_tail) = sts.as_chunks::<8>();
+                let (dt_chunks, dt_tail) = dts.as_chunks_mut::<8>();
+                for (((sl, dl), st), dt) in sl_chunks
+                    .iter()
+                    .zip(dl_chunks.iter_mut())
+                    .zip(st_chunks.iter())
+                    .zip(dt_chunks.iter_mut())
+                {
+                    let sv = u64x8::from_array(*sl);
+                    let dv = u64x8::from_array(*dl);
+                    let present = sv.simd_ne(none_v);
+                    let newly = present & dv.simd_eq(none_v);
+                    added += (newly.to_bitmask() as u32).count_ones() as usize;
+                    *dl = present.select(sv, dv).to_array();
+                    let st_v = i64x8::from_array(*st);
+                    let dt_v = i64x8::from_array(*dt);
+                    *dt = present.select(st_v, dt_v).to_array();
+                }
+                for (((&v, dl), &ts), dt) in sl_tail
+                    .iter()
+                    .zip(dl_tail.iter_mut())
+                    .zip(st_tail.iter())
+                    .zip(dt_tail.iter_mut())
+                {
+                    if v != LOC_NONE {
+                        if *dl == LOC_NONE {
+                            added += 1;
+                        }
+                        *dl = v;
+                        *dt = ts;
+                    }
+                }
+            }
+            _ => {
+                let (sl_chunks, sl_tail) = src_latest.as_chunks::<8>();
+                let (dl_chunks, dl_tail) = dst_latest.as_chunks_mut::<8>();
+                for (sl, dl) in sl_chunks.iter().zip(dl_chunks.iter_mut()) {
+                    let sv = u64x8::from_array(*sl);
+                    let dv = u64x8::from_array(*dl);
+                    let present = sv.simd_ne(none_v);
+                    let newly = present & dv.simd_eq(none_v);
+                    added += (newly.to_bitmask() as u32).count_ones() as usize;
+                    *dl = present.select(sv, dv).to_array();
+                }
+                for (&v, dl) in sl_tail.iter().zip(dl_tail.iter_mut()) {
+                    if v != LOC_NONE {
+                        if *dl == LOC_NONE {
+                            added += 1;
+                        }
+                        *dl = v;
+                    }
+                }
+            }
+        }
+        added
+    }
+}
+
+/// Scans `latest` 8 entries at a time via `u64x8` SIMD and writes each index `i` with
+/// `latest[i] != LOC_NONE` into `out`, returning the number of present entries written.
+struct CollectPresentOffsets<'a> {
+    latest: &'a [u64],
+    out: &'a mut [u32],
+}
+
+impl SimdTask for CollectPresentOffsets<'_> {
+    type Output = usize;
+
+    #[inline(always)]
+    fn run<S: Simd>(self, _simd: S) -> usize {
+        let Self { latest, out } = self;
+        let none_v = u64x8::splat(LOC_NONE);
+        let (chunks, tail) = latest.as_chunks::<8>();
+        let mut written = 0usize;
+        for (c_idx, chunk) in chunks.iter().enumerate() {
+            let mut mask = u64x8::from_array(*chunk).simd_ne(none_v).to_bitmask() as u32;
+            let base = (c_idx * 8) as u32;
+            while mask != 0 {
+                let tz = mask.trailing_zeros();
+                out[written] = base + tz;
+                written += 1;
+                mask &= mask - 1;
+            }
+        }
+        let tail_base = (chunks.len() * 8) as u32;
+        for (i, &v) in tail.iter().enumerate() {
+            if v != LOC_NONE {
+                out[written] = tail_base + i as u32;
+                written += 1;
+            }
+        }
+        written
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fold_table_partition_direct(
+    src: &RangeTable,
+    dst: &mut RangeTable,
+    part: usize,
+    part_bits: u32,
+    sym_start: usize,
+    sym_end: usize,
+    tier: Tier,
+) -> KernelResult<()> {
+    if let (RangeTable::Symbol(s), RangeTable::Symbol(d)) = (src, &mut *dst) {
+        let end = sym_end.min(s.latest.len());
+        if sym_start < end {
+            let len = end - sym_start;
+            let (src_ts, dst_ts) = if s.has_ts && d.has_ts {
+                (Some(&s.ts[sym_start..end]), Some(&mut d.ts[..len]))
+            } else {
+                (None, None)
+            };
+            let added = dispatch(
+                tier,
+                FoldSymbolDirect {
+                    src_latest: &s.latest[sym_start..end],
+                    src_ts,
+                    dst_latest: &mut d.latest[..len],
+                    dst_ts,
+                },
+            );
+            d.live_count += added;
+            if d.track_touched && added > 0 {
+                d.track_touched = false;
+                d.touched.clear();
+            }
+        }
+        return Ok(());
+    }
+    fold_table_partition(src, dst, part, part_bits, sym_start, sym_end, tier, Ok)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn fold_table_partition(
     src: &RangeTable,
@@ -2172,17 +2451,30 @@ fn fold_table_partition(
     part_bits: u32,
     sym_start: usize,
     sym_end: usize,
+    tier: Tier,
     mut remap: impl FnMut(u64) -> KernelResult<u64>,
 ) -> KernelResult<()> {
     match (src, dst) {
         (RangeTable::Symbol(s), RangeTable::Symbol(d)) => {
             let end = sym_end.min(s.latest.len());
-            for c in sym_start..end {
-                let v = s.latest[c];
-                if v != LOC_NONE {
+            let mut offsets = [0u32; 256];
+            let mut base = sym_start;
+            while base < end {
+                let take = (end - base).min(offsets.len());
+                let n = dispatch(
+                    tier,
+                    CollectPresentOffsets {
+                        latest: &s.latest[base..base + take],
+                        out: &mut offsets[..take],
+                    },
+                );
+                for &rel in &offsets[..n] {
+                    let c = base + rel as usize;
+                    let v = s.latest[c];
                     let ts = if s.has_ts { s.ts[c] } else { NULL_TIME };
                     d.put(c - sym_start, remap(v)?, ts)?;
                 }
+                base += take;
             }
         }
         (RangeTable::U64(s), RangeTable::U64(d)) => {
@@ -2216,6 +2508,7 @@ fn fold_table_partition_with_kept(
     sym_start: usize,
     sym_end: usize,
     owner_id: u32,
+    tier: Tier,
     allocator: &QdbAllocator,
 ) -> KernelResult<()> {
     let mut rows = AcVec::new_in(allocator.clone());
@@ -2223,12 +2516,23 @@ fn fold_table_partition_with_kept(
         RangeTable::Empty => return Ok(()),
         RangeTable::Symbol(s) => {
             let end = sym_end.min(s.latest.len());
-            if sym_start < end {
-                for &v in &s.latest[sym_start..end] {
-                    if v != LOC_NONE {
-                        rows.push(unpack_kept(v).1)?;
-                    }
+            let mut offsets = [0u32; 256];
+            let mut base = sym_start;
+            while base < end {
+                let take = (end - base).min(offsets.len());
+                let n = dispatch(
+                    tier,
+                    CollectPresentOffsets {
+                        latest: &s.latest[base..base + take],
+                        out: &mut offsets[..take],
+                    },
+                );
+                rows.reserve(n)?;
+                for &rel in &offsets[..n] {
+                    let v = s.latest[base + rel as usize];
+                    rows.push(unpack_kept(v).1)?;
                 }
+                base += take;
             }
         }
         RangeTable::U64(s) => {
@@ -2278,10 +2582,19 @@ fn fold_table_partition_with_kept(
         chunk_start += take;
     }
 
-    fold_table_partition(src, dst, part, part_bits, sym_start, sym_end, |old_val| {
-        let idx = find_row(&rows, unpack_kept(old_val).1)?;
-        Ok(pack_kept(owner_id, dst_base + idx))
-    })
+    fold_table_partition(
+        src,
+        dst,
+        part,
+        part_bits,
+        sym_start,
+        sym_end,
+        tier,
+        |old_val| {
+            let idx = find_row(&rows, unpack_kept(old_val).1)?;
+            Ok(pack_kept(owner_id, dst_base + idx))
+        },
+    )
 }
 
 fn compact_carry_part_kept(
@@ -2300,6 +2613,7 @@ fn compact_carry_part_kept(
 #[inline(always)]
 fn is_u64_null(ty: SqlType, val: u64) -> bool {
     match ty.tag() {
+        tag::CHAR => val as u16 == 0,
         tag::INT => val as i32 == i32::MIN,
         tag::SYMBOL => val as u32 == NULL_SYMBOL_CODE,
         tag::LONG | tag::DATE | tag::TIMESTAMP => val as i64 == i64::MIN,
@@ -2692,6 +3006,7 @@ pub struct RangeDriver {
     left_rows: usize,
     left_pos: usize,
     left_failure: Option<CellError>,
+    right_errors: CellErrors,
     through: AcVec<i64>,
     after: AcVec<i64>,
     l_u64: AcVec<u64>,
@@ -2709,6 +3024,7 @@ pub struct RangeDriver {
     batch_kept: KeptRows,
     emit_left_rows: AcVec<u32>,
     emit_right_locs: AcVec<u64>,
+    open_left_rows: AcVec<u32>,
     store_locs_scratch: AcVec<u64>,
     direct_frame_rows: AcVec<u32>,
     snap_rows: AcVec<u32>,
@@ -2754,6 +3070,7 @@ impl Renew for RangeDriver {
             store_batch,
             frame,
             left_cols,
+            right_errors,
             through,
             after,
             l_u64,
@@ -2769,6 +3086,7 @@ impl Renew for RangeDriver {
             batch_kept,
             emit_left_rows,
             emit_right_locs,
+            open_left_rows,
             store_locs_scratch,
             direct_frame_rows,
             snap_rows,
@@ -2792,6 +3110,7 @@ impl Renew for RangeDriver {
                 store_batch,
                 frame,
                 left_cols,
+                right_errors,
                 through,
                 after,
                 l_u64,
@@ -2807,6 +3126,7 @@ impl Renew for RangeDriver {
                 batch_kept,
                 emit_left_rows,
                 emit_right_locs,
+                open_left_rows,
                 store_locs_scratch,
                 direct_frame_rows,
                 snap_rows,
@@ -2878,6 +3198,7 @@ impl RangeDriver {
             left_rows: 0,
             left_pos: 0,
             left_failure: None,
+            right_errors: CellErrors::new(allocator.clone()),
             through: AcVec::new_in(allocator.clone()),
             after: AcVec::new_in(allocator.clone()),
             l_u64: AcVec::new_in(allocator.clone()),
@@ -2893,6 +3214,7 @@ impl RangeDriver {
             batch_kept: KeptRows::new(spec.output(), &[], allocator)?,
             emit_left_rows: AcVec::new_in(allocator.clone()),
             emit_right_locs: AcVec::new_in(allocator.clone()),
+            open_left_rows: AcVec::new_in(allocator.clone()),
             store_locs_scratch: AcVec::new_in(allocator.clone()),
             direct_frame_rows: AcVec::new_in(allocator.clone()),
             snap_rows: AcVec::new_in(allocator.clone()),
@@ -3016,10 +3338,12 @@ impl RangeDriver {
         self.left_rows = 0;
         self.left_pos = 0;
         self.left_failure = None;
+        self.right_errors.clear();
         self.batch_kept.renew(&mut Excess::new(0));
         self.others = Others::new(&self.allocator);
         self.emit_left_rows.clear();
         self.emit_right_locs.clear();
+        self.open_left_rows.clear();
 
         let is_streaming_range0 =
             self.is_ordered && join.round_base == 0 && slot_idx == 0 && !self.has_prefix;
@@ -3041,7 +3365,12 @@ impl RangeDriver {
                 self.right_state = RightCursorState::Done;
             } else {
                 let (sc, sr) = if is_first_no_prefix {
-                    store.upper_bound_pub(NULL_TIME)
+                    if store.has_null_time_error() {
+                        let last = store.chunk_count() - 1;
+                        (last, store.chunk_rows(last).len().saturating_sub(1))
+                    } else {
+                        store.upper_bound_pub(NULL_TIME)
+                    }
                 } else {
                     store.upper_bound_pub(right_from_excl)
                 };
@@ -3089,8 +3418,10 @@ impl RangeDriver {
         self.left_rows = rows;
         self.left_pos = 0;
         self.left_failure = None;
+        self.right_errors.clear();
         self.emit_left_rows.clear();
         self.emit_right_locs.clear();
+        self.open_left_rows.clear();
         self.batch_kept.clear()?;
         if rows == 0 {
             return Ok(());
@@ -3175,6 +3506,7 @@ impl RangeDriver {
                 self.left_pos += 1;
                 continue;
             }
+            slot.had_non_null_left = true;
             if let Some(store) = store {
                 unsafe {
                     self.process_batch_store(join, store, slot, is_streaming)?;
@@ -3236,6 +3568,7 @@ impl RangeDriver {
         }
 
         if is_streaming {
+            self.flush_streaming_open_left(slot)?;
             let err = self.left_failure.take();
             let emitted = self.emit_left_rows.len();
             if emitted == 0 && err.is_none() {
@@ -3294,7 +3627,15 @@ impl RangeDriver {
 
         if !self.is_last_range && self.right_state != RightCursorState::Done {
             if let Some(store) = store {
-                unsafe { self.sweep_store_until(join, store, slot, self.right_to_incl)? };
+                if let Some(err) =
+                    unsafe { self.sweep_store_until(join, store, slot, self.right_to_incl)? }
+                {
+                    if slot.right_failure.is_none() {
+                        // SAFETY: `err.data` is owned by `store` or `self.key_readers` during copy.
+                        let owned = unsafe { own_cell_error(&mut slot.right_errors, err)? };
+                        slot.right_failure = Some(owned);
+                    }
+                }
                 self.right_state = RightCursorState::Done;
             } else if let Some(table) = table {
                 loop {
@@ -3441,6 +3782,26 @@ impl RangeDriver {
             match self.p1_state {
                 Phase1State::Idle | Phase1State::Done => return Ok(STEP_DONE),
                 Phase1State::Resolving => {
+                    // If a predecessor range or carry round hit a right-side `CellError`, its
+                    // lookup table is incomplete; report that failure immediately rather than
+                    // emitting rows resolved against partial predecessor state.
+                    let pred_right_failure = if my_slot.had_non_null_left {
+                        if join.has_carry && join.carry_failure.is_some() {
+                            join.carry_failure
+                        } else {
+                            (0..self.slot_idx).find_map(|p| {
+                                // SAFETY: all slots in `0..join.round_width` are `SLOT_PUBLISHED`.
+                                unsafe { (*join.slots[p].get()).right_failure }
+                            })
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(err) = pred_right_failure {
+                        emit_packed_error(batch, join, &err)?;
+                        self.p1_state = Phase1State::Done;
+                        return Ok(STEP_HAS_PACKED_OUTPUT);
+                    }
                     // Cooperatively help build the shared round prefix index BEFORE checking if
                     // our own slot has open requests so all workers contribute equally.
                     let has_round_idx = join.ensure_round_index();
@@ -3477,10 +3838,38 @@ impl RangeDriver {
                     }
                     if !self.p1_active.is_empty() && self.has_prefix && join.prefix_end > NULL_TIME
                     {
-                        self.prepare_prefix_scan(my_slot)?;
+                        self.prepare_prefix_scan(my_slot, join.prefix_end)?;
+                        if self.prefix_remaining == 0 {
+                            if let Some(err) = store
+                                .filter(|s| s.has_null_time_error())
+                                .and_then(|s| s.chunk_count().checked_sub(1).map(|last| (s, last)))
+                                .and_then(|(s, last)| {
+                                    let kept = s.chunk_rows(last);
+                                    let r = kept.len().checked_sub(1)?;
+                                    kept.failed()
+                                        .find(kept.row(r as u32), s.time_field())
+                                        .copied()
+                                })
+                            {
+                                // SAFETY: `err.data` lives in `store`.
+                                let owned = unsafe { own_cell_error(&mut self.right_errors, err)? };
+                                emit_packed_error(batch, join, &owned)?;
+                                self.p1_state = Phase1State::Done;
+                                return Ok(STEP_HAS_PACKED_OUTPUT);
+                            }
+                            self.p1_active.clear();
+                            self.p1_state = Phase1State::Emitting;
+                            continue;
+                        }
                         if let Some(store) = store {
-                            unsafe {
-                                self.scan_store_prefix_backward(join, store, join.prefix_end)?;
+                            if let Some(err) = unsafe {
+                                self.scan_store_prefix_backward(join, store, join.prefix_end)?
+                            } {
+                                // SAFETY: `err.data` lives in `store` or `self.key_readers`.
+                                let owned = unsafe { own_cell_error(&mut self.right_errors, err)? };
+                                emit_packed_error(batch, join, &owned)?;
+                                self.p1_state = Phase1State::Done;
+                                return Ok(STEP_HAS_PACKED_OUTPUT);
                             }
                             self.apply_prefix_results(my_slot);
                             self.p1_state = Phase1State::Emitting;
@@ -3552,15 +3941,7 @@ impl RangeDriver {
                         if let Some(err) = my_slot.left_failure {
                             if self.p1_emit_pos == total_left {
                                 self.p1_emit_pos = total_left + 1;
-                                batch.clear();
-                                for &(_, ty) in join.master_cols.iter().chain(join.spec.output()) {
-                                    batch.add(ColumnDesc {
-                                        layout: layout::ABSENT,
-                                        ty: ty.code(),
-                                        ..ColumnDesc::default()
-                                    })?;
-                                }
-                                batch.end(0, Some(&err))?;
+                                emit_packed_error(batch, join, &err)?;
                                 return Ok(STEP_HAS_PACKED_OUTPUT);
                             }
                         }
@@ -3659,6 +4040,24 @@ impl RangeDriver {
         }
     }
 
+    fn flush_streaming_open_left(&mut self, slot: &mut RangeSlot) -> KernelResult<()> {
+        if self.open_left_rows.is_empty() {
+            return Ok(());
+        }
+        let base = slot.open_left.len() as u32;
+        put_rows_into_kept(
+            &mut slot.open_left,
+            &self.left_cols,
+            &[],
+            &self.open_left_rows,
+            base,
+            &mut self.snap_places,
+            &mut self.snap_selected,
+        )?;
+        self.open_left_rows.clear();
+        Ok(())
+    }
+
     fn record_open_row(
         &mut self,
         slot: &mut RangeSlot,
@@ -3667,19 +4066,7 @@ impl RangeDriver {
     ) -> KernelResult<()> {
         let req_idx = slot.open_reqs.len() as u32;
         if is_streaming {
-            let idx = slot.open_left.len() as u32;
-            let row_u32 = [left_row as u32];
-            let place = [idx];
-            unsafe {
-                slot.open_left.put(
-                    &self.left_cols,
-                    &row_u32,
-                    &mut self.snap_selected,
-                    (&place, idx as usize + 1),
-                    &[],
-                )?;
-            }
-            slot.open_left.keep_texts(std::iter::once(idx))?;
+            self.open_left_rows.push(left_row as u32)?;
         } else {
             slot.buf_right.push(pack_open(req_idx))?;
         }
@@ -3944,10 +4331,7 @@ impl RangeDriver {
                 continue;
             }
             let target = th.min(range_to);
-            let mut stop = pos;
-            while stop < frame_rows && unsafe { *rt.get_unchecked(stop) } <= target {
-                stop += 1;
-            }
+            let stop = pos + count_through_tiered(self.tier, &rt[pos..frame_rows], target, 0);
             if stop > pos {
                 unsafe { self.ingest_frame_slice(join, table, slot, pos, stop)? };
                 self.rows_read += (stop - pos) as u64;
@@ -3978,10 +4362,7 @@ impl RangeDriver {
         let rt = unsafe { self.frame.times() };
         let frame_rows = rt.len();
         let start = self.cur_row;
-        let mut stop = start;
-        while stop < frame_rows && unsafe { *rt.get_unchecked(stop) } <= target_ts {
-            stop += 1;
-        }
+        let stop = start + count_through_tiered(self.tier, &rt[start..frame_rows], target_ts, 0);
         if stop > start {
             unsafe { self.ingest_frame_slice(join, table, slot, start, stop)? };
             self.rows_read += (stop - start) as u64;
@@ -4385,7 +4766,28 @@ impl RangeDriver {
                 continue;
             }
             let target = th.min(range_to);
-            unsafe { self.sweep_store_until(join, store, slot, target)? };
+            if let Some(err) = unsafe { self.sweep_store_until(join, store, slot, target)? } {
+                if is_streaming {
+                    // SAFETY: `err.data` is owned by `store` or `self.key_readers`.
+                    let owned = unsafe { own_cell_error(&mut self.right_errors, err)? };
+                    self.left_failure = Some(owned);
+                    if slot.right_failure.is_none() {
+                        let slot_owned = unsafe { own_cell_error(&mut slot.right_errors, err)? };
+                        slot.right_failure = Some(slot_owned);
+                    }
+                } else if slot.left_failure.is_none() {
+                    // Store owned copy inside `slot.right_errors` so `slot.left_failure` outlives
+                    // driver reuse between Phase 0 and Phase 1.
+                    // SAFETY: `err.data` is owned by `store` or `self.key_readers`.
+                    let slot_owned = unsafe { own_cell_error(&mut slot.right_errors, err)? };
+                    self.left_failure = Some(slot_owned);
+                    if slot.right_failure.is_none() {
+                        slot.right_failure = Some(slot_owned);
+                    }
+                }
+                self.left_rows = i;
+                return Ok(());
+            }
             self.prefetch_left_key(&slot.tab, i + PREFETCH_LEFT);
             self.match_left_row(join, slot, is_streaming, i)?;
             self.left_pos += 1;
@@ -4399,14 +4801,14 @@ impl RangeDriver {
         store: &SpliceStore,
         slot: &mut RangeSlot,
         target_ts: i64,
-    ) -> KernelResult<()> {
+    ) -> KernelResult<Option<CellError>> {
         if self.right_state == RightCursorState::Done {
-            return Ok(());
+            return Ok(None);
         }
         loop {
             if (self.store_chunk, self.store_row) >= (self.store_end_chunk, self.store_end_row) {
                 self.right_state = RightCursorState::Done;
-                return Ok(());
+                return Ok(None);
             }
             let chunk_idx = self.store_chunk;
             let kept = store.chunk_rows(chunk_idx);
@@ -4423,15 +4825,13 @@ impl RangeDriver {
             let times = kept.times();
             let start = self.store_row;
             if times[start] > target_ts {
-                return Ok(());
+                return Ok(None);
             }
-            let mut stop = start;
-            while stop < chunk_end && unsafe { *times.get_unchecked(stop) } <= target_ts {
-                stop += 1;
-            }
+            let stop =
+                start + count_through_tiered(self.tier, &times[start..chunk_end], target_ts, 0);
             if stop > start {
                 let mut dummy_rem = usize::MAX;
-                unsafe {
+                if let Some(err) = unsafe {
                     self.scan_store_chunk::<true>(
                         join,
                         store,
@@ -4440,17 +4840,20 @@ impl RangeDriver {
                         start,
                         stop,
                         &mut dummy_rem,
-                    )?;
+                    )?
+                } {
+                    self.right_state = RightCursorState::Done;
+                    return Ok(Some(err));
                 }
                 self.rows_read += (stop - start) as u64;
                 self.store_row = stop;
             }
             if self.store_row < chunk_end {
-                return Ok(());
+                return Ok(None);
             }
             if chunk_idx == self.store_end_chunk {
                 self.right_state = RightCursorState::Done;
-                return Ok(());
+                return Ok(None);
             }
             self.store_chunk += 1;
             self.store_row = 0;
@@ -4462,9 +4865,9 @@ impl RangeDriver {
         join: &RangeJoin,
         store: &SpliceStore,
         prefix_end: i64,
-    ) -> KernelResult<()> {
+    ) -> KernelResult<Option<CellError>> {
         if store.chunk_count() == 0 || self.prefix_remaining == 0 {
-            return Ok(());
+            return Ok(None);
         }
         let (end_chunk, end_row) = store.upper_bound_pub(prefix_end);
         let mut c = if end_chunk == store.chunk_count() {
@@ -4474,7 +4877,7 @@ impl RangeDriver {
         } else if end_chunk > 0 {
             end_chunk - 1
         } else {
-            return Ok(());
+            return Ok(None);
         };
         let mut cur_end = if end_chunk == store.chunk_count() || end_row == 0 {
             store.chunk_rows(c).len()
@@ -4483,7 +4886,7 @@ impl RangeDriver {
         };
         let mut prefix_tab = std::mem::replace(&mut self.prefix_tab, RangeTable::Empty);
         let mut rem = self.prefix_remaining;
-        let mut res = Ok(());
+        let mut res = Ok(None);
         loop {
             if cur_end > 0 {
                 res = unsafe {
@@ -4497,8 +4900,9 @@ impl RangeDriver {
                         &mut rem,
                     )
                 };
-                if res.is_err() {
-                    break;
+                match res {
+                    Ok(None) => {}
+                    Ok(Some(_)) | Err(_) => break,
                 }
             }
             if c == 0 || rem == 0 {
@@ -4514,6 +4918,9 @@ impl RangeDriver {
 
     /// Unified `SpliceStore` chunk scanner (forward ingest & backward prefix resolution), sharing
     /// exact `TIMESTAMP`/`TIMESTAMP_NS` key conversion across `U64`, `U128`, and `Bytes` modes.
+    ///
+    /// Returns `Ok(Some(err))` when a scanned right row has a timestamp or join-key `CellError`
+    /// recorded in `kept.failed()` (or `key_readers[k].errors()` for `Bytes` keys).
     #[allow(clippy::too_many_arguments)]
     unsafe fn scan_store_chunk<const FORWARD: bool>(
         &mut self,
@@ -4524,22 +4931,38 @@ impl RangeDriver {
         start: usize,
         stop: usize,
         remaining: &mut usize,
-    ) -> KernelResult<()> {
+    ) -> KernelResult<Option<CellError>> {
         let kept = store.chunk_rows(chunk_idx);
         let times = kept.times();
         let layout = kept.layout();
+        let failed = kept.failed();
+        let has_failed = !failed.is_empty();
+        let time_field = store.time_field();
         let key_fields = &join.store_key_fields;
         let key_types = &join.store_key_types;
 
-        if !FORWARD && self.has_tolerance && times[stop - 1] <= self.prefix_min_after {
+        if !FORWARD
+            && self.has_tolerance
+            && times[stop - 1] <= self.prefix_min_after
+            && !(has_failed
+                && failed
+                    .find(kept.row((stop - 1) as u32), time_field)
+                    .is_some())
+        {
             *remaining = 0;
-            return Ok(());
+            return Ok(None);
         }
 
         macro_rules! for_store_rows {
-            ($r:ident, $r_time:ident, $body:block) => {
+            ($r:ident, $r_time:ident, $row_addr:ident, $body:block) => {
                 if FORWARD {
                     for ($r, &$r_time) in (start..stop).zip(&times[start..stop]) {
+                        let $row_addr = kept.row($r as u32);
+                        if has_failed {
+                            if let Some(&err) = failed.find($row_addr, time_field) {
+                                return Ok(Some(err));
+                            }
+                        }
                         if $r_time == NULL_TIME {
                             continue;
                         }
@@ -4548,7 +4971,13 @@ impl RangeDriver {
                 } else {
                     for $r in (start..stop).rev() {
                         let $r_time = times[$r];
+                        let $row_addr = kept.row($r as u32);
                         self.rows_read += 1;
+                        if has_failed {
+                            if let Some(&err) = failed.find($row_addr, time_field) {
+                                return Ok(Some(err));
+                            }
+                        }
                         if self.has_tolerance && $r_time <= self.prefix_min_after {
                             *remaining = 0;
                             break;
@@ -4569,8 +4998,13 @@ impl RangeDriver {
             (KeyMode::Symbol { sym_count, is_null_equal }, RangeTable::Symbol(t)) => {
                 let off = layout.field(key_fields[0] as usize)?.offset;
                 let null_slot = sym_count as usize;
-                for_store_rows!(r, r_time, {
-                    let c = unsafe { *((kept.row(r as u32) as *const u8).add(off) as *const u32) };
+                for_store_rows!(r, r_time, row_addr, {
+                    if has_failed {
+                        if let Some(&err) = failed.find(row_addr, key_fields[0]) {
+                            return Ok(Some(err));
+                        }
+                    }
+                    let c = unsafe { *((row_addr as *const u8).add(off) as *const u32) };
                     let slot_k = if c < sym_count {
                         c as usize
                     } else if is_null_equal && c == NULL_SYMBOL_CODE {
@@ -4589,8 +5023,13 @@ impl RangeDriver {
             (KeyMode::U64Symbol { sym_count, is_null_equal }, RangeTable::U64(t)) => {
                 let off = layout.field(key_fields[0] as usize)?.offset;
                 let null_key = sym_count as u64;
-                for_store_rows!(r, r_time, {
-                    let c = unsafe { *((kept.row(r as u32) as *const u8).add(off) as *const u32) };
+                for_store_rows!(r, r_time, row_addr, {
+                    if has_failed {
+                        if let Some(&err) = failed.find(row_addr, key_fields[0]) {
+                            return Ok(Some(err));
+                        }
+                    }
+                    let c = unsafe { *((row_addr as *const u8).add(off) as *const u32) };
                     let k = if c < sym_count {
                         c as u64
                     } else if is_null_equal && c == NULL_SYMBOL_CODE {
@@ -4609,14 +5048,19 @@ impl RangeDriver {
             (KeyMode::U64 { ty, is_null_equal }, RangeTable::U64(t)) => {
                 let off = layout.field(key_fields[0] as usize)?.offset;
                 let src_ty = key_types[0];
-                for_store_rows!(r, r_time, {
+                for_store_rows!(r, r_time, row_addr, {
+                    if has_failed {
+                        if let Some(&err) = failed.find(row_addr, key_fields[0]) {
+                            return Ok(Some(err));
+                        }
+                    }
                     if FORWARD && r + PREFETCH_RIGHT < stop && src_ty == ty {
                         let pf_ptr = unsafe {
                             (kept.row((r + PREFETCH_RIGHT) as u32) as *const u8).add(off)
                         };
                         t.prefetch(unsafe { read_u64_at(pf_ptr, src_ty) });
                     }
-                    let ptr = unsafe { (kept.row(r as u32) as *const u8).add(off) };
+                    let ptr = unsafe { (row_addr as *const u8).add(off) };
                     let Some(k) = (unsafe { read_store_part(ptr, src_ty, ty, is_null_equal, 0) })
                     else {
                         continue;
@@ -4649,8 +5093,18 @@ impl RangeDriver {
                 };
                 let src_ty0 = key_types[0];
                 let src_ty1 = if is_pair { key_types[1] } else { src_ty0 };
-                for_store_rows!(r, r_time, {
-                    let base = kept.row(r as u32) as *const u8;
+                for_store_rows!(r, r_time, row_addr, {
+                    if has_failed {
+                        if let Some(&err) = failed.find(row_addr, key_fields[0]) {
+                            return Ok(Some(err));
+                        }
+                        if is_pair {
+                            if let Some(&err) = failed.find(row_addr, key_fields[1]) {
+                                return Ok(Some(err));
+                            }
+                        }
+                    }
+                    let base = row_addr as *const u8;
                     let (k0, k1) = if !is_pair {
                         let ptr = unsafe { base.add(off0) as *const u64 };
                         let pair = unsafe { (*ptr, *ptr.add(1)) };
@@ -4703,11 +5157,12 @@ impl RangeDriver {
                             key_fields,
                             &self.addresses,
                             store.dictionaries(),
-                            kept.failed(),
+                            failed,
                             false,
                         )?;
                     }
                     self.store_batch.end(take, None)?;
+                    let mut has_key_err = false;
                     for k in 0..parts.len() {
                         let col = self.store_batch.columns()[k];
                         unsafe {
@@ -4719,13 +5174,36 @@ impl RangeDriver {
                                 self.tier,
                             )?;
                         }
+                        has_key_err |= !self.key_readers[k].errors().is_empty();
                     }
                     if FORWARD {
                         for idx in 0..take {
                             let r = lo + idx;
                             let r_time = times[r];
+                            let row_addr = kept.row(r as u32);
+                            if has_failed {
+                                if let Some(&err) = failed.find(row_addr, time_field) {
+                                    return Ok(Some(err));
+                                }
+                            }
                             if r_time == NULL_TIME {
                                 continue;
+                            }
+                            if has_failed {
+                                for &kf in key_fields.iter() {
+                                    if let Some(&err) = failed.find(row_addr, kf) {
+                                        return Ok(Some(err));
+                                    }
+                                }
+                            }
+                            if has_key_err {
+                                for kr in self.key_readers.iter().take(parts.len()) {
+                                    if let Some(&err) =
+                                        kr.errors().iter().find(|e| e.row == idx as u32)
+                                    {
+                                        return Ok(Some(err));
+                                    }
+                                }
                             }
                             if unsafe {
                                 self.encode_right_bytes_row(
@@ -4743,13 +5221,35 @@ impl RangeDriver {
                         for idx in (0..take).rev() {
                             let r = lo + idx;
                             let r_time = times[r];
+                            let row_addr = kept.row(r as u32);
                             self.rows_read += 1;
+                            if has_failed {
+                                if let Some(&err) = failed.find(row_addr, time_field) {
+                                    return Ok(Some(err));
+                                }
+                            }
                             if self.has_tolerance && r_time <= self.prefix_min_after {
                                 *remaining = 0;
                                 break;
                             }
                             if r_time == NULL_TIME {
                                 continue;
+                            }
+                            if has_failed {
+                                for &kf in key_fields.iter() {
+                                    if let Some(&err) = failed.find(row_addr, kf) {
+                                        return Ok(Some(err));
+                                    }
+                                }
+                            }
+                            if has_key_err {
+                                for kr in self.key_readers.iter().take(parts.len()) {
+                                    if let Some(&err) =
+                                        kr.errors().iter().find(|e| e.row == idx as u32)
+                                    {
+                                        return Ok(Some(err));
+                                    }
+                                }
                             }
                             if unsafe {
                                 self.encode_right_bytes_row(
@@ -4780,7 +5280,7 @@ impl RangeDriver {
             }
             _ => return Err(KernelError::invalid("range table mode mismatch")),
         }
-        Ok(())
+        Ok(None)
     }
 
     // ---- Frame-close snapshotting (ZERO right frame reopens in Phase 1!) ----
@@ -5562,13 +6062,16 @@ impl RangeDriver {
         self.p1_active.truncate(write);
     }
 
-    fn prepare_prefix_scan(&mut self, my_slot: &RangeSlot) -> KernelResult<()> {
+    fn prepare_prefix_scan(&mut self, my_slot: &RangeSlot, prefix_end: i64) -> KernelResult<()> {
         self.prefix_tab
             .reset(self.key_mode, self.has_tolerance, &self.allocator)?;
         self.prefix_remaining = 0;
         self.prefix_min_after = i64::MAX;
         for &req_u32 in self.p1_active.iter() {
             let req = my_slot.open_reqs[req_u32 as usize];
+            if self.has_tolerance && req.after >= prefix_end {
+                continue;
+            }
             if self.has_tolerance && req.after < self.prefix_min_after {
                 self.prefix_min_after = req.after;
             }
@@ -6120,6 +6623,15 @@ fn add_absent_cols(batch: &mut RowBatch, cols: &[(u32, SqlType)]) -> KernelResul
     Ok(())
 }
 
+/// Copies `err` (including any out-of-line payload bytes) into `dst` so its `data` pointer
+/// remains valid independently of the source `ColumnReader` or `SpliceStore`.
+unsafe fn own_cell_error(dst: &mut CellErrors, err: CellError) -> KernelResult<CellError> {
+    dst.clear();
+    // SAFETY: forwarded to caller.
+    unsafe { dst.push(err)? };
+    Ok(dst.records()[0])
+}
+
 fn emit_empty_error(
     batch: &mut RowBatch,
     cols: &[(u32, SqlType)],
@@ -6127,6 +6639,13 @@ fn emit_empty_error(
 ) -> KernelResult<()> {
     batch.clear();
     add_absent_cols(batch, cols)?;
+    batch.end(0, Some(err))
+}
+
+fn emit_packed_error(batch: &mut RowBatch, join: &RangeJoin, err: &CellError) -> KernelResult<()> {
+    batch.clear();
+    add_absent_cols(batch, &join.master_cols)?;
+    add_absent_cols(batch, join.spec.output())?;
     batch.end(0, Some(err))
 }
 
@@ -6151,8 +6670,9 @@ fn put_rows_into_kept(
     kept.keep_texts(places.iter().copied())
 }
 
-/// Helper for tests / Java: converts a left-unit timestamp border into the exact right-unit
+/// Helper for tests: converts a left-unit timestamp border into the exact right-unit
 /// inclusive upper bound for ASOF (`NotAfter`) or LT (`Before`).
+#[cfg(test)]
 #[inline(always)]
 pub fn right_bound_of(clocks: Clocks, nearest: Nearest, left_border: i64) -> i64 {
     let fine = clocks.fine(left_border);
@@ -6748,5 +7268,898 @@ mod scaling_tests {
             );
         }
         assert_eq!(tas_h4.rss_mem_used(), 0);
+    }
+
+    #[test]
+    fn splice_store_propagates_right_timestamp_and_key_cell_errors() {
+        use crate::kernel::expr::errors::ErrorKind;
+        use crate::kernel::expr::tests::layouts::{utf16, Column};
+        use crate::kernel::fixtures::Dictionary;
+        use crate::kernel::time::splice::store::{SpliceStore, SpliceStoreDriver};
+
+        let tas = TestAllocatorState::new();
+        {
+            let alloc = tas.allocator();
+            let make_err = |row: u32, pos: i32| CellError {
+                row,
+                kind: ErrorKind::InconvertibleLong as u16,
+                position: pos,
+                ..CellError::default()
+            };
+            let attach_err = |mut desc: ColumnDesc, errs: &[CellError]| {
+                desc.errors = errs.as_ptr() as u64;
+                desc.error_count = errs.len() as u64;
+                desc
+            };
+
+            // Helper: runs a single-range streaming Phase 0 OR a prefix Phase 1 against `store`.
+            let run_store_expect_err = |store: &SpliceStore,
+                                        keys: &[KeyPart],
+                                        left_keys: &[u32],
+                                        right_keys: &[u32],
+                                        out_col: (u32, SqlType),
+                                        master_cols: &[(u32, SqlType)],
+                                        left_descs: &[ColumnDesc],
+                                        left_rows: usize,
+                                        tolerance: Option<i64>,
+                                        has_prefix: bool,
+                                        prefix_end: i64,
+                                        expected_pos: i32| {
+                let tspec = Arc::try_new_in(
+                    TableSpec::new(
+                        TableParts {
+                            output: &[out_col],
+                            time: (0, MICRO),
+                            keys,
+                            left_keys,
+                            right_keys,
+                            check: None,
+                            is_filtered: false,
+                        },
+                        &alloc,
+                    )
+                    .unwrap(),
+                    alloc.clone(),
+                )
+                .unwrap();
+                let asof = AsofParts {
+                    nearest: Nearest::NotAfter,
+                    time: (0, MICRO),
+                    before: Reach::Constant(0),
+                    tolerance,
+                    check: None,
+                };
+                let mut join =
+                    RangeJoin::new(&tspec, asof, master_cols, 1, true, has_prefix, true, &alloc)
+                        .unwrap();
+                unsafe {
+                    join.reset_store(store, true, has_prefix, prefix_end, 1)
+                        .unwrap();
+                }
+                let mut drv = RangeDriver::new(&join, &alloc).unwrap();
+                let mut out = RowBatch::new(&alloc);
+                let (from_excl, is_first_no_prefix) = if has_prefix {
+                    (prefix_end, false)
+                } else {
+                    (NULL_TIME, true)
+                };
+                drv.begin_phase0(
+                    &join,
+                    None,
+                    Some(store),
+                    0,
+                    from_excl,
+                    i64::MAX,
+                    is_first_no_prefix,
+                    true,
+                )
+                .unwrap();
+                unsafe { drv.begin_batch(&join, None, left_descs, left_rows).unwrap() };
+                let st0 = unsafe { drv.step_batch(&join, None, Some(store), &mut out).unwrap() };
+                if !has_prefix {
+                    assert_eq!(st0, STEP_HAS_DIRECT_OUTPUT);
+                    let err = out
+                        .failure()
+                        .expect("expected direct Phase 0 CellError from SpliceStore");
+                    assert_eq!(err.position, expected_pos);
+                } else {
+                    assert_eq!(st0, STEP_DONE);
+                    let stf = unsafe { drv.finish_phase0(&join, None, Some(store)).unwrap() };
+                    assert_eq!(stf, STEP_DONE);
+                    drv.begin_phase1(&join, 0).unwrap();
+                    let st1 =
+                        unsafe { drv.step_phase1(&join, None, Some(store), &mut out).unwrap() };
+                    assert_eq!(st1, STEP_HAS_PACKED_OUTPUT);
+                    let err = out
+                        .failure()
+                        .expect("expected Phase 1 prefix CellError from SpliceStore");
+                    assert_eq!(err.position, expected_pos);
+                }
+            };
+
+            // 1. Leading failed right timestamp (`times = [NULL_TIME]`) in Phase 0 AND backward prefix
+            //    scan WITH tolerance (previously skipped by `upper_bound(NULL_TIME)` and `<= prefix_min_after`).
+            {
+                let mut store = SpliceStore::new(
+                    &[(0, MICRO), (1, SqlType::LONG), (2, SqlType::LONG)],
+                    (0, MICRO),
+                    3,
+                    &alloc,
+                )
+                .unwrap();
+                let mut sdrv = SpliceStoreDriver::new(&store, &alloc).unwrap();
+                let r_ts = [NULL_TIME];
+                let r_k = [7i64];
+                let r_v = [99i64];
+                let err = [make_err(0, 101)];
+                let r_descs = [
+                    attach_err(dense_col(MICRO, &r_ts), &err),
+                    dense_col(SqlType::LONG, &r_k),
+                    dense_col(SqlType::LONG, &r_v),
+                ];
+                unsafe { sdrv.push(&store, 0, &r_descs, 1).unwrap() };
+                store.finish(&mut sdrv).unwrap();
+                store.finalize(&[]).unwrap();
+
+                let l_ts = [500i64];
+                let l_k = [7i64];
+                let l_descs = [dense_col(MICRO, &l_ts), dense_col(SqlType::LONG, &l_k)];
+                let keys = [KeyPart { ty: SqlType::LONG, is_null_equal: false }];
+                let master = [(0, MICRO), (1, SqlType::LONG)];
+                run_store_expect_err(
+                    &store,
+                    &keys,
+                    &[1],
+                    &[1],
+                    (2, SqlType::LONG),
+                    &master,
+                    &l_descs,
+                    1,
+                    None,
+                    false,
+                    NULL_TIME,
+                    101,
+                );
+                // 1b. Backward prefix scan WITH tolerance where `req.after (150) < prefix_end (200)`:
+                //     exercises `scan_store_chunk::<false>`'s failed-timestamp guard when
+                //     `times[stop-1] == NULL_TIME <= prefix_min_after`.
+                run_store_expect_err(
+                    &store,
+                    &keys,
+                    &[1],
+                    &[1],
+                    (2, SqlType::LONG),
+                    &master,
+                    &l_descs,
+                    1,
+                    Some(350),
+                    true,
+                    200,
+                    101,
+                );
+                // 1c. Backward prefix scan WITH tighter tolerance where `req.after (490) >= prefix_end (200)`:
+                //     `prepare_prefix_scan` prunes valid prefix rows (`prefix_remaining == 0`), yet
+                //     `store.has_null_time_error()` must still propagate the failed right timestamp!
+                run_store_expect_err(
+                    &store,
+                    &keys,
+                    &[1],
+                    &[1],
+                    (2, SqlType::LONG),
+                    &master,
+                    &l_descs,
+                    1,
+                    Some(10),
+                    true,
+                    200,
+                    101,
+                );
+            }
+
+            // 2. Mid-chunk forged `prev_ts` timestamp error (`times = [100, 100(err)]`):
+            //    (a) Phase 0 streaming hits error directly; (b) 2-slot finish_phase0 -> slot 1 Phase 1.
+            {
+                let mut store = SpliceStore::new(
+                    &[(0, MICRO), (1, SqlType::LONG), (2, SqlType::LONG)],
+                    (0, MICRO),
+                    3,
+                    &alloc,
+                )
+                .unwrap();
+                let mut sdrv = SpliceStoreDriver::new(&store, &alloc).unwrap();
+                let r_ts = [100i64, NULL_TIME];
+                let r_k = [1i64, 2];
+                let r_v = [10i64, 20];
+                let err = [make_err(1, 103)];
+                let r_descs = [
+                    attach_err(dense_col(MICRO, &r_ts), &err),
+                    dense_col(SqlType::LONG, &r_k),
+                    dense_col(SqlType::LONG, &r_v),
+                ];
+                unsafe { sdrv.push(&store, 0, &r_descs, 2).unwrap() };
+                store.finish(&mut sdrv).unwrap();
+                store.finalize(&[]).unwrap();
+
+                let l_ts = [100i64];
+                let l_k = [2i64];
+                let l_descs = [dense_col(MICRO, &l_ts), dense_col(SqlType::LONG, &l_k)];
+                let keys = [KeyPart { ty: SqlType::LONG, is_null_equal: false }];
+                let master = [(0, MICRO), (1, SqlType::LONG)];
+                run_store_expect_err(
+                    &store,
+                    &keys,
+                    &[1],
+                    &[1],
+                    (2, SqlType::LONG),
+                    &master,
+                    &l_descs,
+                    1,
+                    None,
+                    false,
+                    NULL_TIME,
+                    103,
+                );
+
+                // Slot 0 has left row at t=50 (before t=100), so finish_phase0 hits t=100 error;
+                // Slot 1 has left row at t=200 and must report slot 0's right_failure in Phase 1.
+                let tspec = Arc::try_new_in(
+                    TableSpec::new(
+                        TableParts {
+                            output: &[(2, SqlType::LONG)],
+                            time: (0, MICRO),
+                            keys: &keys,
+                            left_keys: &[1],
+                            right_keys: &[1],
+                            check: None,
+                            is_filtered: false,
+                        },
+                        &alloc,
+                    )
+                    .unwrap(),
+                    alloc.clone(),
+                )
+                .unwrap();
+                let asof = AsofParts {
+                    nearest: Nearest::NotAfter,
+                    time: (0, MICRO),
+                    before: Reach::Constant(0),
+                    tolerance: None,
+                    check: None,
+                };
+                let mut join =
+                    RangeJoin::new(&tspec, asof, &master, 2, true, false, true, &alloc).unwrap();
+                unsafe { join.reset_store(&store, true, false, NULL_TIME, 2).unwrap() };
+                let mut drv = RangeDriver::new(&join, &alloc).unwrap();
+                let mut out = RowBatch::new(&alloc);
+
+                let l0_ts = [50i64];
+                let l0_k = [1i64];
+                let l0_descs = [dense_col(MICRO, &l0_ts), dense_col(SqlType::LONG, &l0_k)];
+                drv.begin_phase0(&join, None, Some(&store), 0, NULL_TIME, 150, true, false)
+                    .unwrap();
+                unsafe { drv.begin_batch(&join, None, &l0_descs, 1).unwrap() };
+                let st = unsafe { drv.step_batch(&join, None, Some(&store), &mut out).unwrap() };
+                assert_eq!(st, STEP_HAS_DIRECT_OUTPUT);
+                assert!(out.failure().is_none());
+                assert_eq!(
+                    unsafe { drv.finish_phase0(&join, None, Some(&store)).unwrap() },
+                    STEP_DONE
+                );
+
+                let l1_ts = [200i64];
+                let l1_k = [1i64];
+                let l1_descs = [dense_col(MICRO, &l1_ts), dense_col(SqlType::LONG, &l1_k)];
+                drv.begin_phase0(&join, None, Some(&store), 1, 150, 300, false, true)
+                    .unwrap();
+                unsafe { drv.begin_batch(&join, None, &l1_descs, 1).unwrap() };
+                assert_eq!(
+                    unsafe { drv.step_batch(&join, None, Some(&store), &mut out).unwrap() },
+                    STEP_DONE
+                );
+                assert_eq!(
+                    unsafe { drv.finish_phase0(&join, None, Some(&store)).unwrap() },
+                    STEP_DONE
+                );
+                drv.begin_phase1(&join, 1).unwrap();
+                let st1 = unsafe {
+                    drv.step_phase1(&join, None, Some(&store), &mut out)
+                        .unwrap()
+                };
+                assert_eq!(st1, STEP_HAS_PACKED_OUTPUT);
+                assert_eq!(
+                    out.failure().expect("expected pred right failure").position,
+                    103
+                );
+            }
+
+            // 3. Join-key CellError across Symbol, U64, U128 (pair), and Bytes (VARCHAR), both
+            //    forward Phase 0 and backward prefix Phase 1.
+            // 3a. KeyMode::Symbol
+            {
+                let dict = Dictionary::new(vec![utf16("a"), utf16("b")], 11);
+                let mut store = SpliceStore::new(
+                    &[(0, MICRO), (1, SqlType::SYMBOL), (2, SqlType::LONG)],
+                    (0, MICRO),
+                    3,
+                    &alloc,
+                )
+                .unwrap();
+                let mut sdrv = SpliceStoreDriver::new(&store, &alloc).unwrap();
+                let r_ts = [100i64];
+                let r_k = [NULL_SYMBOL_CODE];
+                let r_v = [42i64];
+                let err = [make_err(0, 201)];
+                let mut r_k_desc = attach_err(dense_col(SqlType::SYMBOL, &r_k), &err);
+                r_k_desc.symbols = dict.address();
+                let r_descs = [
+                    dense_col(MICRO, &r_ts),
+                    r_k_desc,
+                    dense_col(SqlType::LONG, &r_v),
+                ];
+                unsafe { sdrv.push(&store, 0, &r_descs, 1).unwrap() };
+                store.finish(&mut sdrv).unwrap();
+                store.finalize(&[0, dict.address(), 0]).unwrap();
+
+                let l_ts = [200i64];
+                let l_k = [0u32];
+                let mut l_k_desc = dense_col(SqlType::SYMBOL, &l_k);
+                l_k_desc.symbols = dict.address();
+                let l_descs = [dense_col(MICRO, &l_ts), l_k_desc];
+                let keys = [KeyPart { ty: SqlType::SYMBOL, is_null_equal: false }];
+                let master = [(0, MICRO), (1, SqlType::SYMBOL)];
+                for has_prefix in [false, true] {
+                    run_store_expect_err(
+                        &store,
+                        &keys,
+                        &[1],
+                        &[1],
+                        (2, SqlType::LONG),
+                        &master,
+                        &l_descs,
+                        1,
+                        None,
+                        has_prefix,
+                        150,
+                        201,
+                    );
+                }
+            }
+
+            // 3b. KeyMode::U64
+            {
+                let mut store = SpliceStore::new(
+                    &[(0, MICRO), (1, SqlType::LONG), (2, SqlType::LONG)],
+                    (0, MICRO),
+                    3,
+                    &alloc,
+                )
+                .unwrap();
+                let mut sdrv = SpliceStoreDriver::new(&store, &alloc).unwrap();
+                let r_ts = [100i64];
+                let r_k = [i64::MIN];
+                let r_v = [42i64];
+                let err = [make_err(0, 202)];
+                let r_descs = [
+                    dense_col(MICRO, &r_ts),
+                    attach_err(dense_col(SqlType::LONG, &r_k), &err),
+                    dense_col(SqlType::LONG, &r_v),
+                ];
+                unsafe { sdrv.push(&store, 0, &r_descs, 1).unwrap() };
+                store.finish(&mut sdrv).unwrap();
+                store.finalize(&[]).unwrap();
+
+                let l_ts = [200i64];
+                let l_k = [5i64];
+                let l_descs = [dense_col(MICRO, &l_ts), dense_col(SqlType::LONG, &l_k)];
+                let keys = [KeyPart { ty: SqlType::LONG, is_null_equal: false }];
+                let master = [(0, MICRO), (1, SqlType::LONG)];
+                for has_prefix in [false, true] {
+                    run_store_expect_err(
+                        &store,
+                        &keys,
+                        &[1],
+                        &[1],
+                        (2, SqlType::LONG),
+                        &master,
+                        &l_descs,
+                        1,
+                        None,
+                        has_prefix,
+                        150,
+                        202,
+                    );
+                }
+            }
+
+            // 3c. KeyMode::U128 (pair, error on second key column)
+            {
+                let mut store = SpliceStore::new(
+                    &[
+                        (0, MICRO),
+                        (1, SqlType::LONG),
+                        (2, SqlType::INT),
+                        (3, SqlType::LONG),
+                    ],
+                    (0, MICRO),
+                    4,
+                    &alloc,
+                )
+                .unwrap();
+                let mut sdrv = SpliceStoreDriver::new(&store, &alloc).unwrap();
+                let r_ts = [100i64];
+                let r_k0 = [5i64];
+                let r_k1 = [i32::MIN];
+                let r_v = [42i64];
+                let err = [make_err(0, 203)];
+                let r_descs = [
+                    dense_col(MICRO, &r_ts),
+                    dense_col(SqlType::LONG, &r_k0),
+                    attach_err(dense_col(SqlType::INT, &r_k1), &err),
+                    dense_col(SqlType::LONG, &r_v),
+                ];
+                unsafe { sdrv.push(&store, 0, &r_descs, 1).unwrap() };
+                store.finish(&mut sdrv).unwrap();
+                store.finalize(&[]).unwrap();
+
+                let l_ts = [200i64];
+                let l_k0 = [5i64];
+                let l_k1 = [9i32];
+                let l_descs = [
+                    dense_col(MICRO, &l_ts),
+                    dense_col(SqlType::LONG, &l_k0),
+                    dense_col(SqlType::INT, &l_k1),
+                ];
+                let keys = [
+                    KeyPart { ty: SqlType::LONG, is_null_equal: false },
+                    KeyPart { ty: SqlType::INT, is_null_equal: false },
+                ];
+                let master = [(0, MICRO), (1, SqlType::LONG), (2, SqlType::INT)];
+                for has_prefix in [false, true] {
+                    run_store_expect_err(
+                        &store,
+                        &keys,
+                        &[1, 2],
+                        &[1, 2],
+                        (3, SqlType::LONG),
+                        &master,
+                        &l_descs,
+                        1,
+                        None,
+                        has_prefix,
+                        150,
+                        203,
+                    );
+                }
+            }
+
+            // 3d. KeyMode::Bytes (VARCHAR key error)
+            {
+                let mut store = SpliceStore::new(
+                    &[(0, MICRO), (1, SqlType::VARCHAR), (2, SqlType::LONG)],
+                    (0, MICRO),
+                    3,
+                    &alloc,
+                )
+                .unwrap();
+                let mut sdrv = SpliceStoreDriver::new(&store, &alloc).unwrap();
+                let r_ts = [100i64];
+                let r_k_col = Column::varchar(&[None]);
+                let r_v = [42i64];
+                let err = [make_err(0, 204)];
+                let r_descs = [
+                    dense_col(MICRO, &r_ts),
+                    attach_err(r_k_col.desc(), &err),
+                    dense_col(SqlType::LONG, &r_v),
+                ];
+                unsafe { sdrv.push(&store, 0, &r_descs, 1).unwrap() };
+                store.finish(&mut sdrv).unwrap();
+                store.finalize(&[]).unwrap();
+
+                let l_ts = [200i64];
+                let l_k_col = Column::varchar(&[Some(b"hello".to_vec())]);
+                let l_descs = [dense_col(MICRO, &l_ts), l_k_col.desc()];
+                let keys = [KeyPart { ty: SqlType::VARCHAR, is_null_equal: false }];
+                let master = [(0, MICRO), (1, SqlType::VARCHAR)];
+                for has_prefix in [false, true] {
+                    run_store_expect_err(
+                        &store,
+                        &keys,
+                        &[1],
+                        &[1],
+                        (2, SqlType::LONG),
+                        &master,
+                        &l_descs,
+                        1,
+                        None,
+                        has_prefix,
+                        150,
+                        204,
+                    );
+                }
+            }
+        }
+        assert_eq!(tas.rss_mem_used(), 0);
+    }
+
+    #[test]
+    fn range_join_bugfixes_char_null_fold_failed_prefix_prune_and_batched_open_left() {
+        use crate::kernel::expr::tests::layouts::Column;
+
+        // 1. CHAR null detection in `is_u64_null`.
+        assert!(is_u64_null(SqlType::CHAR, 0));
+        assert!(!is_u64_null(SqlType::CHAR, 'A' as u64));
+
+        // 2. `prepare_prefix_scan` prunes requests with `req.after >= join.prefix_end`,
+        //    skipping prefix frame open and reads completely.
+        let tas = TestAllocatorState::new();
+        {
+            let alloc = tas.allocator();
+            let frames = [FrameDesc {
+                first_time: 0,
+                last_time: 100,
+                rows: 10,
+                is_exact: 1,
+            }];
+            let table = unsafe { Table::new(&frames, &[], &alloc) }.unwrap();
+            let tspec = Arc::try_new_in(
+                TableSpec::new(
+                    TableParts {
+                        output: &[(2, SqlType::LONG)],
+                        time: (0, MICRO),
+                        keys: &[KeyPart { ty: SqlType::LONG, is_null_equal: false }],
+                        left_keys: &[1],
+                        right_keys: &[1],
+                        check: None,
+                        is_filtered: false,
+                    },
+                    &alloc,
+                )
+                .unwrap(),
+                alloc.clone(),
+            )
+            .unwrap();
+            let asof = AsofParts {
+                nearest: Nearest::NotAfter,
+                time: (0, MICRO),
+                before: Reach::Constant(0),
+                tolerance: Some(10),
+                check: None,
+            };
+            let mut join = RangeJoin::new(
+                &tspec,
+                asof,
+                &[(0, MICRO), (1, SqlType::LONG)],
+                1,
+                true,
+                true,
+                false,
+                &alloc,
+            )
+            .unwrap();
+            join.reset_table(&table, true, true, 100, 1).unwrap();
+            let mut drv = RangeDriver::new(&join, &alloc).unwrap();
+            let mut out = RowBatch::new(&alloc);
+            // Left row at t=500 with tolerance=10 -> after = 490 >= prefix_end (100).
+            let l_ts = [500i64];
+            let l_k = [1i64];
+            let l_descs = [dense_col(MICRO, &l_ts), dense_col(SqlType::LONG, &l_k)];
+            drv.begin_phase0(&join, Some(&table), None, 0, 100, 600, false, true)
+                .unwrap();
+            unsafe { drv.begin_batch(&join, Some(&table), &l_descs, 1).unwrap() };
+            loop {
+                let st = unsafe { drv.step_batch(&join, Some(&table), None, &mut out).unwrap() };
+                if st == STEP_NEED_FRAME {
+                    let r_ts: Vec<i64> = (0..10).map(|i| i * 10).collect();
+                    let r_k = vec![1i64; 10];
+                    let r_v = vec![77i64; 10];
+                    let r_descs = [
+                        dense_col(MICRO, &r_ts),
+                        dense_col(SqlType::LONG, &r_k),
+                        dense_col(SqlType::LONG, &r_v),
+                    ];
+                    let lasting = [1u8; 3];
+                    unsafe {
+                        drv.open_frame(
+                            &join,
+                            &table,
+                            FrameRows {
+                                columns: &r_descs,
+                                rows: 10,
+                                lasting: &lasting,
+                                passing: None,
+                                is_decided: true,
+                            },
+                        )
+                        .unwrap();
+                    }
+                } else {
+                    assert_eq!(st, STEP_DONE);
+                    break;
+                }
+            }
+            assert_eq!(
+                unsafe { drv.finish_phase0(&join, Some(&table), None).unwrap() },
+                STEP_DONE
+            );
+            let reads_before_p1 = drv.rows_read();
+            drv.begin_phase1(&join, 0).unwrap();
+            // Must NOT return STEP_NEED_FRAME for the prefix because `req.after >= prefix_end`!
+            let st1 = unsafe {
+                drv.step_phase1(&join, Some(&table), None, &mut out)
+                    .unwrap()
+            };
+            assert_eq!(st1, STEP_HAS_PACKED_OUTPUT);
+            assert_eq!(drv.rows_read(), reads_before_p1);
+            let c = out.columns()[2];
+            assert_eq!(unsafe { *(c.data as *const i64) }, i64::MIN);
+        }
+        assert_eq!(tas.rss_mem_used(), 0);
+
+        // 3. Unordered streaming batched `record_open_row` with VARCHAR master column +
+        //    `advance_round` freeing `round_parts` / `round_sym_mask` + `FOLD_FAILED` on OOM.
+        let tas_u = TestAllocatorState::new();
+        {
+            let alloc = tas_u.allocator();
+            let r_ts: Vec<i64> = (0..64i64).collect();
+            let r_k: Vec<i64> = (0..64i64).collect();
+            let r_v: Vec<i64> = (0..64i64).map(|i| i * 100).collect();
+            let frames = [FrameDesc {
+                first_time: 0,
+                last_time: 63,
+                rows: 64,
+                is_exact: 1,
+            }];
+            let table = unsafe { Table::new(&frames, &[], &alloc) }.unwrap();
+            let tspec = Arc::try_new_in(
+                TableSpec::new(
+                    TableParts {
+                        output: &[(2, SqlType::LONG)],
+                        time: (0, MICRO),
+                        keys: &[KeyPart { ty: SqlType::LONG, is_null_equal: false }],
+                        left_keys: &[1],
+                        right_keys: &[1],
+                        check: None,
+                        is_filtered: false,
+                    },
+                    &alloc,
+                )
+                .unwrap(),
+                alloc.clone(),
+            )
+            .unwrap();
+            let asof = AsofParts {
+                nearest: Nearest::NotAfter,
+                time: (0, MICRO),
+                before: Reach::Constant(0),
+                tolerance: None,
+                check: None,
+            };
+            let mut join = RangeJoin::new(
+                &tspec,
+                asof,
+                &[(0, MICRO), (1, SqlType::LONG), (2, SqlType::VARCHAR)],
+                4,
+                false,
+                false,
+                false,
+                &alloc,
+            )
+            .unwrap();
+            join.reset_table(&table, false, false, NULL_TIME, 4)
+                .unwrap();
+
+            let r_descs = [
+                dense_col(MICRO, &r_ts),
+                dense_col(SqlType::LONG, &r_k),
+                dense_col(SqlType::LONG, &r_v),
+            ];
+            let lasting = [1u8; 3];
+            let mut drv = RangeDriver::new(&join, &alloc).unwrap();
+            let mut out = RowBatch::new(&alloc);
+
+            // Slot 0 sweeps all 64 right rows [0..63].
+            drv.begin_phase0(&join, Some(&table), None, 0, NULL_TIME, 63, true, false)
+                .unwrap();
+            loop {
+                let st = unsafe { drv.finish_phase0(&join, Some(&table), None).unwrap() };
+                if st == STEP_NEED_FRAME {
+                    unsafe {
+                        drv.open_frame(
+                            &join,
+                            &table,
+                            FrameRows {
+                                columns: &r_descs,
+                                rows: 64,
+                                lasting: &lasting,
+                                passing: None,
+                                is_decided: true,
+                            },
+                        )
+                        .unwrap();
+                    }
+                } else {
+                    break;
+                }
+            }
+            // Slots 1..3 have 256 unresolved unordered-streaming left rows each (triggers round index
+            // AND batched `open_left_rows` flush in `step_batch`).
+            let l_n = 256usize;
+            let l_ts: Vec<i64> = (0..l_n).map(|i| 100 + i as i64).collect();
+            let l_k: Vec<i64> = (0..l_n).map(|i| (i % 64) as i64).collect();
+            let l_texts: Vec<Option<Vec<u8>>> = (0..l_n)
+                .map(|i| Some(format!("row_payload_{i:04}").into_bytes()))
+                .collect();
+            let l_vc = Column::varchar(&l_texts);
+            let l_descs = [
+                dense_col(MICRO, &l_ts),
+                dense_col(SqlType::LONG, &l_k),
+                l_vc.desc(),
+            ];
+            for s in 1..4 {
+                drv.begin_phase0(
+                    &join,
+                    Some(&table),
+                    None,
+                    s,
+                    63 + (s as i64 - 1) * 100,
+                    63 + (s as i64) * 100,
+                    false,
+                    s == 3,
+                )
+                .unwrap();
+                unsafe { drv.begin_batch(&join, Some(&table), &l_descs, l_n).unwrap() };
+                loop {
+                    let st =
+                        unsafe { drv.step_batch(&join, Some(&table), None, &mut out).unwrap() };
+                    if st == STEP_NEED_FRAME {
+                        unsafe {
+                            drv.open_frame(
+                                &join,
+                                &table,
+                                FrameRows {
+                                    columns: &r_descs,
+                                    rows: 64,
+                                    lasting: &lasting,
+                                    passing: None,
+                                    is_decided: true,
+                                },
+                            )
+                            .unwrap();
+                        }
+                    } else {
+                        assert_eq!(st, STEP_DONE);
+                        break;
+                    }
+                }
+                assert_eq!(
+                    unsafe { drv.finish_phase0(&join, Some(&table), None).unwrap() },
+                    STEP_DONE
+                );
+            }
+
+            // Phase 1 on slot 3 resolves all 256 batched open_left rows against slot 0.
+            drv.begin_phase1(&join, 3).unwrap();
+            let st1 = unsafe {
+                drv.step_phase1(&join, Some(&table), None, &mut out)
+                    .unwrap()
+            };
+            assert_eq!(st1, STEP_HAS_PACKED_OUTPUT);
+            assert_eq!(out.rows(), l_n);
+            let out_vals =
+                unsafe { std::slice::from_raw_parts(out.columns()[3].data as *const i64, l_n) };
+            for (i, &v) in out_vals.iter().enumerate() {
+                assert_eq!(v, ((i % 64) * 100) as i64, "batched open_left row {i}");
+            }
+
+            // OOM during `fold_carry_partition(0)` must latch `FOLD_FAILED` (never reset to `FOLD_IDLE`).
+            tas_u.set_mem_rss_limit(tas_u.rss_mem_used());
+            let fold_err = unsafe { join.fold_carry_partition(0) }
+                .expect_err("zero-headroom carry fold must fail with OOM");
+            assert!(fold_err.is_out_of_memory(), "expected OOM, got {fold_err}");
+            let _ = take_last_alloc_error();
+            tas_u.set_mem_rss_limit(usize::MAX);
+            assert_eq!(join.fold_done[0].load(Ordering::Acquire), FOLD_FAILED);
+            assert!(unsafe { join.fold_carry_partition(0) }.is_err());
+            assert!(join.advance_round(4).is_err());
+
+            // After cleanly resetting fold_done (simulating a healthy fold), `advance_round` must
+            // explicitly free `round_parts` and `round_sym_mask`.
+            join.fold_done[0].store(FOLD_IDLE, Ordering::Release);
+            join.advance_round(4).unwrap();
+            for part in join.round_parts.iter_mut() {
+                assert!(matches!(part.get_mut().tab, RangeTable::Empty));
+            }
+            assert_eq!(join.round_sym_mask.get_mut().capacity(), 0);
+        }
+        assert_eq!(tas_u.rss_mem_used(), 0);
+    }
+
+    #[test]
+    fn symbol_simd_round_index_and_fold_match_scalar_across_tiers() {
+        use crate::kernel::simd::Isa;
+
+        for tier in Isa::ALL.iter().filter_map(|&isa| Tier::new(isa).ok()) {
+            for len in [0usize, 1, 7, 8, 9, 15, 16, 17, 255, 256, 257, 600] {
+                let src: Vec<u64> = (0..len)
+                    .map(|i| {
+                        if i.is_multiple_of(3) || i == len.saturating_sub(1) {
+                            (i as u64) * 17 + 5
+                        } else {
+                            LOC_NONE
+                        }
+                    })
+                    .collect();
+                let src_ts: Vec<i64> = (0..len).map(|i| 1_000 + i as i64 * 10).collect();
+
+                // 1. OrPresentSymbolBits
+                let mut mask_simd: Vec<u64> = (0..len).map(|i| (i as u64) & 3).collect();
+                let mut mask_ref = mask_simd.clone();
+                let bit = 1u64 << 19;
+                dispatch(
+                    tier,
+                    OrPresentSymbolBits { latest: &src, mask: &mut mask_simd, bit },
+                );
+                for (i, &v) in src.iter().enumerate() {
+                    if v != LOC_NONE {
+                        mask_ref[i] |= bit;
+                    }
+                }
+                assert_eq!(mask_simd, mask_ref, "OrPresentSymbolBits len={len}");
+
+                // 2. FoldSymbolDirect (with and without timestamps)
+                let init_dst: Vec<u64> = (0..len)
+                    .map(|i| {
+                        if i.is_multiple_of(5) {
+                            999 + i as u64
+                        } else {
+                            LOC_NONE
+                        }
+                    })
+                    .collect();
+                let init_dst_ts: Vec<i64> = (0..len).map(|i| 500 + i as i64).collect();
+                for with_ts in [false, true] {
+                    let mut dst_simd = init_dst.clone();
+                    let mut dst_ts_simd = init_dst_ts.clone();
+                    let added_simd = dispatch(
+                        tier,
+                        FoldSymbolDirect {
+                            src_latest: &src,
+                            src_ts: with_ts.then_some(src_ts.as_slice()),
+                            dst_latest: &mut dst_simd,
+                            dst_ts: with_ts.then_some(dst_ts_simd.as_mut_slice()),
+                        },
+                    );
+                    let mut dst_ref = init_dst.clone();
+                    let mut dst_ts_ref = init_dst_ts.clone();
+                    let mut added_ref = 0usize;
+                    for i in 0..len {
+                        if src[i] != LOC_NONE {
+                            if dst_ref[i] == LOC_NONE {
+                                added_ref += 1;
+                            }
+                            dst_ref[i] = src[i];
+                            if with_ts {
+                                dst_ts_ref[i] = src_ts[i];
+                            }
+                        }
+                    }
+                    assert_eq!(added_simd, added_ref, "FoldSymbolDirect added len={len}");
+                    assert_eq!(dst_simd, dst_ref, "FoldSymbolDirect latest len={len}");
+                    if with_ts {
+                        assert_eq!(dst_ts_simd, dst_ts_ref, "FoldSymbolDirect ts len={len}");
+                    }
+                }
+
+                // 3. CollectPresentOffsets
+                let mut out = vec![0u32; len];
+                let n = dispatch(tier, CollectPresentOffsets { latest: &src, out: &mut out });
+                let expected: Vec<u32> = src
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, &v)| (v != LOC_NONE).then_some(i as u32))
+                    .collect();
+                assert_eq!(&out[..n], &expected[..], "CollectPresentOffsets len={len}");
+            }
+        }
     }
 }

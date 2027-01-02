@@ -52,7 +52,7 @@ use crate::kernel::window::{RangeColumn, Run};
 use std::ops::Range;
 use std::simd::cmp::SimdPartialOrd;
 use std::simd::num::{SimdInt, SimdUint};
-use std::simd::{f64x8, i32x16, i64x8, mask32x16, mask64x8, u64x8, Simd};
+use std::simd::{f64x8, i32x16, i64x8, mask32x16, mask64x8, simd_swizzle, u64x8, Simd};
 
 const LANES16: usize = 16;
 
@@ -1363,34 +1363,13 @@ fn leave_i32<S: IsaSimd, const IS_DESC: bool, const IS_UPPER: bool, const ADDS: 
 
 #[inline(always)]
 fn store_i32x16_offsets(base: usize, delta: i32x16, out: &mut [usize; LANES16]) {
-    let arr = delta.to_array();
     let b = u64x8::splat(base as u64);
-    let lo = (b + Simd::from_array([
-        arr[0] as u64,
-        arr[1] as u64,
-        arr[2] as u64,
-        arr[3] as u64,
-        arr[4] as u64,
-        arr[5] as u64,
-        arr[6] as u64,
-        arr[7] as u64,
-    ]))
-    .cast::<usize>()
-    .to_array();
-    let hi = (b + Simd::from_array([
-        arr[8] as u64,
-        arr[9] as u64,
-        arr[10] as u64,
-        arr[11] as u64,
-        arr[12] as u64,
-        arr[13] as u64,
-        arr[14] as u64,
-        arr[15] as u64,
-    ]))
-    .cast::<usize>()
-    .to_array();
-    out[..8].copy_from_slice(&lo);
-    out[8..].copy_from_slice(&hi);
+    let lo_i32: Simd<i32, 8> = simd_swizzle!(delta, [0, 1, 2, 3, 4, 5, 6, 7]);
+    let hi_i32: Simd<i32, 8> = simd_swizzle!(delta, [8, 9, 10, 11, 12, 13, 14, 15]);
+    let lo = (b + lo_i32.cast::<u64>()).cast::<usize>();
+    let hi = (b + hi_i32.cast::<u64>()).cast::<usize>();
+    lo.copy_to_slice(&mut out[..8]);
+    hi.copy_to_slice(&mut out[8..]);
 }
 
 #[inline(always)]

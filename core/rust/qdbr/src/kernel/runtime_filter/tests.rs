@@ -122,7 +122,6 @@ fn run_join_build_with_filters(
                 deferred: None,
                 residual: None,
                 extension: Extension::ByKeys,
-                is_marked: false,
                 is_counting: false,
                 extremes: None,
             },
@@ -1692,7 +1691,6 @@ fn symbol_same_dict_tier1_tier2_unstable_and_mapped() {
                 deferred: None,
                 residual: None,
                 extension: Extension::ByKeys,
-                is_marked: false,
                 is_counting: false,
                 extremes: None,
             },
@@ -2360,7 +2358,6 @@ fn join_build_semi_set_parallel_merge_and_renew() {
             deferred: None,
             residual: None,
             extension: Extension::ByKeys,
-            is_marked: false,
             is_counting: false,
             extremes: None,
         },
@@ -2414,7 +2411,6 @@ fn pipeline_dynamic_filter_fusion_with_join_probe_and_project() {
             deferred: None,
             residual: None,
             extension: Extension::ByKeys,
-            is_marked: false,
             is_counting: false,
             extremes: None,
         },
@@ -2660,7 +2656,6 @@ fn ffi_lifecycle_pipeline_step3_and_hostile_inputs() {
     let spec_desc = SpecDesc {
         kind: 0,
         extension: 0,
-        is_marked: 0,
         is_counting: 0,
         keys: join_keys.as_ptr(),
         key_count: 1,
@@ -2711,10 +2706,13 @@ fn ffi_lifecycle_pipeline_step3_and_hostile_inputs() {
         1
     );
     assert_eq!(qdb_join_finish(jbuild, jdrv), 0);
-    assert_eq!(
-        qdb_join_next_round(jbuild, [0u64].as_ptr(), 1, null(), 0, 1),
-        0
-    );
+    loop {
+        let tasks = qdb_join_next_round_step(jbuild, [0u64].as_ptr(), 1, null(), 0, 1);
+        if tasks != -1 {
+            assert_eq!(tasks, 0);
+            break;
+        }
+    }
 
     // Inspect state, stats, minmax, exact_values via FFI!
     assert_eq!(qdb_rf_state(rf), FilterState::Ready as i64);
@@ -3074,7 +3072,6 @@ fn breach_everywhere_join_build_runtime_filter_and_pipeline() {
                 deferred: None,
                 residual: None,
                 extension: Extension::ByKeys,
-                is_marked: false,
                 is_counting: false,
                 extremes: None,
             },
@@ -5238,7 +5235,6 @@ fn concurrency_lifecycle_join_kinds_oom_merge_and_inactive_safe_apis() {
                 deferred: None,
                 residual: None,
                 extension: Extension::ByKeys,
-                is_marked: false,
                 is_counting: false,
                 extremes: None,
             },
@@ -5308,7 +5304,6 @@ fn concurrency_lifecycle_join_kinds_oom_merge_and_inactive_safe_apis() {
                     deferred: None,
                     residual: None,
                     extension: Extension::ByKeys,
-                    is_marked: false,
                     is_counting: false,
                     extremes: None,
                 },
@@ -5440,7 +5435,6 @@ fn concurrency_lifecycle_join_kinds_oom_merge_and_inactive_safe_apis() {
                         deferred: None,
                         residual: None,
                         extension: Extension::ByKeys,
-                        is_marked: false,
                         is_counting: false,
                         extremes: None,
                     },
@@ -5656,7 +5650,6 @@ fn concurrency_lifecycle_join_kinds_oom_merge_and_inactive_safe_apis() {
                         deferred: None,
                         residual: None,
                         extension: Extension::ByKeys,
-                        is_marked: false,
                         is_counting: false,
                         extremes: None,
                     },
@@ -7975,7 +7968,6 @@ fn m4_part2b_tight_memory_oom_key_reader_and_stored_word_build() {
                 deferred: None,
                 residual: None,
                 extension: Extension::ByKeys,
-                is_marked: false,
                 is_counting: false,
                 extremes: None,
             },
@@ -8740,7 +8732,6 @@ fn m4_part2b_l2_join_probe_dict_cache_oom_falls_back_cleanly() {
             deferred: None,
             residual: None,
             extension: Extension::ByKeys,
-            is_marked: false,
             is_counting: false,
             extremes: None,
         },
@@ -9478,5 +9469,218 @@ fn parquet_minmax_preserved_on_cost_bypass_and_pruning_only() {
     );
 
     drop((rf_dbl, rf_sym, rf_sym_mm, rf_po, rf_po2, dict, alloc));
+    assert_eq!(tas.rss_mem_used(), 0);
+}
+
+#[test]
+fn minmax_only_fallback_populates_distinct_keys() {
+    let tas = TestAllocatorState::new();
+    let alloc = tas.allocator();
+    let rf = RuntimeFilter::new(single_spec(SqlType::LONG, true, &alloc), &alloc);
+    // Zero byte budget forces ExactBitset and WordBloom preparation to fail, falling back to MinMaxOnly.
+    let range = KeyRange { min: 10, max: 1_000_000, has_sentinel: false };
+    assert_eq!(
+        rf.begin_join_build_with_budget(1_234, Some(range), 0),
+        JoinBuildPlan::Done
+    );
+    assert_eq!(rf.state(), FilterState::MinMaxOnly);
+    assert_eq!(rf.stats().distinct_keys, 1_234);
+    assert_eq!(rf.stats().bloom_bytes, 0);
+    assert_eq!(rf.stats().bitset_bytes, 0);
+    drop((rf, alloc));
+    assert_eq!(tas.rss_mem_used(), 0);
+}
+
+#[test]
+fn same_dict_bitset_supports_pass_null_simd_and_in_range_nulls() {
+    let tas = TestAllocatorState::new();
+    {
+        let alloc = tas.allocator();
+        // 1. Same-dictionary self-join with NULLs (`is_null_equal = true`, `has_null = true`):
+        //    must stay on `same_dict_bitset` SIMD path (no Tier-1/2 fallback) and pass NULL codes
+        //    (`i32::MIN`, `-1`, out-of-range) alongside seen symbol codes.
+        let n_syms = 256usize;
+        let texts: Vec<Vec<u8>> = (0..n_syms).map(|i| utf16(&format!("sym_{i:04}"))).collect();
+        let dict = Dictionary::new(texts, 8801);
+        let syms = Symbols::new(*dict.desc).unwrap();
+        let mut seen = vec![0u64; n_syms.div_ceil(64)];
+        for i in (0..n_syms).step_by(7) {
+            seen[i / 64] |= 1u64 << (i % 64);
+        }
+        let rf = RuntimeFilter::new(single_spec(SqlType::SYMBOL, true, &alloc), &alloc);
+        // SAFETY: `syms` lives through populate.
+        unsafe {
+            rf.populate_from_seen_symbols_with_budget(
+                n_syms.div_ceil(7) + 1,
+                true,
+                Some(&syms),
+                &seen,
+                usize::MAX,
+            )
+            .unwrap();
+        }
+        assert_eq!(rf.state(), FilterState::Ready);
+        // SAFETY: filter is published and immutable.
+        let data = unsafe { rf.published_data() };
+        assert!(
+            data.symbol_cache.same_dict_bitset(&syms, true).is_some(),
+            "same-dictionary SYMBOL filter with pass_null=true must use same_dict_bitset"
+        );
+
+        let mut probe_keys = Vec::with_capacity(n_syms + 16);
+        for i in 0..n_syms as i32 {
+            probe_keys.push(i);
+        }
+        probe_keys.extend_from_slice(&[nulls::INT, -1, -42, n_syms as i32, n_syms as i32 + 10]);
+        let mut scratch = ProbeScratch::new(&alloc);
+        let mut out = vec![0u32; probe_keys.len()];
+        let desc = ColumnDesc {
+            symbols: dict.address(),
+            ..fixed_desc(SqlType::SYMBOL, &probe_keys)
+        };
+        // SAFETY: `desc` and `dict` stay live through `probe_batch`.
+        let n = unsafe {
+            rf.probe_batch(
+                &[desc],
+                &[0],
+                probe_keys.len(),
+                None,
+                &mut out,
+                &mut scratch,
+            )
+            .unwrap()
+        };
+        let expected: Vec<u32> = probe_keys
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, &k)| {
+                let pass = if k < 0 || (k as usize) >= n_syms {
+                    true
+                } else {
+                    (k as usize).is_multiple_of(7)
+                };
+                pass.then_some(idx as u32)
+            })
+            .collect();
+        assert_eq!(&out[..n], expected.as_slice());
+
+        // 2. Verify same-dict with in-range `len < 0` (`View::NULL`) slot also stays on
+        //    `same_dict_bitset` and marks the in-range NULL slot as passing.
+        let mut values = Vec::new();
+        let hi_utf16 = utf16("hi");
+        let off0 = values.len() as i64;
+        values.extend_from_slice(&((hi_utf16.len() / 2) as i32).to_le_bytes());
+        values.extend_from_slice(&hi_utf16);
+        let off1 = values.len() as i64;
+        values.extend_from_slice(&(-1i32).to_le_bytes());
+        let offsets = [off0, off1];
+        let raw_desc = SymbolsDesc {
+            offsets: offsets.as_ptr() as u64,
+            values: values.as_ptr() as u64,
+            values_size: values.len() as u64,
+            id: 8802,
+            generation: 0,
+            count: 2,
+            flags: FLAG_UNIQUE,
+            ..SymbolsDesc::default()
+        };
+        let syms_null = Symbols::new(raw_desc).unwrap();
+        let rf_null = RuntimeFilter::new(single_spec(SqlType::SYMBOL, true, &alloc), &alloc);
+        // SAFETY: `syms_null` lives through populate.
+        unsafe {
+            rf_null
+                .populate_from_seen_symbols_with_budget(
+                    2,
+                    true,
+                    Some(&syms_null),
+                    &[1u64],
+                    usize::MAX,
+                )
+                .unwrap();
+        }
+        // SAFETY: filter is published and immutable.
+        let null_data = unsafe { rf_null.published_data() };
+        assert!(null_data
+            .symbol_cache
+            .same_dict_bitset(&syms_null, true)
+            .is_some());
+        let pkeys = [0i32, 1, nulls::INT, -1, 2];
+        let mut pout = vec![0u32; pkeys.len()];
+        let pdesc = ColumnDesc {
+            symbols: &raw const raw_desc as u64,
+            ..fixed_desc(SqlType::SYMBOL, &pkeys)
+        };
+        // SAFETY: `pdesc` and `raw_desc` live through `probe_batch`.
+        let pn = unsafe {
+            rf_null
+                .probe_batch(&[pdesc], &[0], pkeys.len(), None, &mut pout, &mut scratch)
+                .unwrap()
+        };
+        assert_eq!(&pout[..pn], &[0, 1, 2, 3, 4]);
+    }
+    assert_eq!(tas.rss_mem_used(), 0);
+}
+
+#[test]
+fn word_bloom_probe_word_simd_matches_probe_hash_all_tiers_and_lengths() {
+    use crate::kernel::simd::{dispatch, Simd, SimdTask};
+
+    struct ProbeTask<'a> {
+        bloom: &'a WordBloom,
+        hashes: &'a [u64],
+        len: usize,
+    }
+    impl SimdTask for ProbeTask<'_> {
+        type Output = u64;
+        #[inline(always)]
+        fn run<S: Simd>(self, simd: S) -> u64 {
+            self.bloom.probe_word_simd(simd, self.hashes, self.len)
+        }
+    }
+
+    let tas = TestAllocatorState::new();
+    {
+        let alloc = tas.allocator();
+        let mut rng = StdRng::seed_from_u64(0xB100_0051);
+        // Test both small (no prefetch) and large (> PREFETCH_THRESHOLD_BYTES, with prefetch).
+        for n_keys in [64usize, 260_000usize] {
+            let mut bloom = WordBloom::empty(&alloc);
+            assert!(bloom.prepare_with_budget(n_keys, &alloc, usize::MAX));
+            let mut inserted = Vec::with_capacity(n_keys.min(4_096));
+            for i in 0..n_keys.min(4_096) {
+                inserted.push(hash_word((i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)));
+            }
+            bloom.insert_hashes(&inserted);
+            let mut probe = Vec::with_capacity(128);
+            for i in 0..128usize {
+                if i.is_multiple_of(3) {
+                    probe.push(inserted[i % inserted.len()]);
+                } else {
+                    probe.push(rng.random::<u64>());
+                }
+            }
+            for &isa in Isa::ALL {
+                let Ok(tier) = Tier::new(isa) else { continue };
+                for len in [0usize, 1, 3, 7, 8, 9, 15, 16, 17, 31, 32, 47, 63, 64] {
+                    for start in [0usize, 7, 64] {
+                        let slice = &probe[start..];
+                        let got = dispatch(tier, ProbeTask { bloom: &bloom, hashes: slice, len });
+                        let expected_len = len.min(64).min(slice.len());
+                        let mut expected = 0u64;
+                        for (j, &h) in slice[..expected_len].iter().enumerate() {
+                            if bloom.probe_hash(h) {
+                                expected |= 1u64 << j;
+                            }
+                        }
+                        assert_eq!(
+                            got, expected,
+                            "isa={:?} n_keys={n_keys} len={len} start={start}",
+                            isa
+                        );
+                    }
+                }
+            }
+        }
+    }
     assert_eq!(tas.rss_mem_used(), 0);
 }

@@ -1309,7 +1309,6 @@ mod tests {
         let parts = SpecParts {
             kind: JoinKind::INNER,
             extension: Extension::ByKeys,
-            is_marked: false,
             is_counting: false,
             keys: &keys,
             stored: &stored,
@@ -1746,7 +1745,6 @@ mod tests {
                 SpecParts {
                     kind: JoinKind::Pairs { keeps_probe: true, keeps_build: false },
                     extension: Extension::ByKeys,
-                    is_marked: false,
                     is_counting: false,
                     keys: &left_keys,
                     stored: &stored_l,

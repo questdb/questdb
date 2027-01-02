@@ -59,7 +59,6 @@ pub(super) fn join_of(kind: JoinKind, ty: SqlType, probe: Vec<Row>, build: Vec<R
         numbers_near_keys: true,
         residual: None,
         extension: Extension::ByKeys,
-        is_marked: false,
         is_counting: false,
         has_extremes: false,
     }
@@ -956,7 +955,6 @@ fn parts(kind: JoinKind) -> SpecParts<'static> {
         output: &[0],
         residual: None,
         extension: Extension::ByKeys,
-        is_marked: false,
         is_counting: false,
         extremes: None,
         deferred: None,
@@ -1496,4 +1494,127 @@ fn ordered_packed_counts_cover_all_join_kinds_partitions_and_heavy_saturation() 
         Way { drivers: 2, has_threads: true, ..Way::SERIAL },
         &mut rng,
     );
+}
+
+#[test]
+fn match_null_key_probe_only_residual_verifies_actual_null_build_row_on_hash_collision() {
+    let keys = colliding_uuids(4);
+    assert_eq!(keys[0], null_of(SqlType::UUID));
+    const RIGHT: JoinKind = JoinKind::Pairs { keeps_probe: false, keeps_build: true };
+    const FULL: JoinKind = JoinKind::Pairs { keeps_probe: true, keeps_build: true };
+
+    for kind in [RIGHT, FULL] {
+        for is_limited in [false, true] {
+            // 1. Build side has ONLY non-NULL UUIDs (`keys[1]`, `keys[2]`) whose hash collides
+            //    with NULL UUID (`keys[0]`). Probe has a non-NULL UUID (`keys[3]`) that would
+            //    trigger a residual failure if `Stage::MatchNullKey` spuriously called the
+            //    probe-only residual.
+            let mut case = join_of(
+                kind,
+                SqlType::UUID,
+                vec![vec![keys[3].clone(), long(10)]],
+                vec![
+                    vec![keys[1].clone(), long(100)],
+                    vec![keys[2].clone(), long(200)],
+                ],
+            );
+            case.keys[0].is_null_equal = true;
+            case.residual = Some(Residual::new(Some(1), None, 0));
+            case.extension = Extension::ByResidual(ResidualReads::Probe);
+            case.with_build(Way::SERIAL, &mut rng(), |_, build| {
+                let tas = TestAllocatorState::new();
+                let spec = case.spec(&tas.allocator()).unwrap();
+                let mut driver = ProbeDriver::new(spec.clone(), &tas.allocator()).unwrap();
+                if is_limited {
+                    driver.limit_tests();
+                }
+                let mut batch = RowBatch::new(&tas.allocator());
+                let input = case.probe.batch(&case.probe.rows, &mut rng());
+                // SAFETY: `input.descs` live for the probe.
+                unsafe { driver.begin(build, &input.descs, case.probe.rows.len()) }.unwrap();
+                let mut evals = 0usize;
+                loop {
+                    // SAFETY: `build` and `input.descs` live for the probe.
+                    match unsafe { driver.next(build, None, usize::MAX, &mut batch) }.unwrap() {
+                        Progress::NeedsInput | Progress::DoneEarly => break,
+                        Progress::HasOutput | Progress::NotDone => {}
+                        Progress::Evaluate => {
+                            evals += 1;
+                            unsafe { driver.resolve(build, &[], &[]) }.unwrap();
+                        }
+                        Progress::Failed => panic!("unexpected failure"),
+                    }
+                }
+                input.end();
+                assert_eq!(
+                    evals, 0,
+                    "probe-only residual must not run when colliding chain has no NULL key \
+                     (kind={kind:?}, limited={is_limited})"
+                );
+            });
+
+            // 2. Build side has colliding non-NULL UUIDs AND an actual NULL UUID (`keys[0]`):
+            //    `Stage::MatchNullKey` must find `keys[0]`, evaluate the probe-only residual once,
+            //    and mark NULL-key build rows matched when it passes (or leave `keys[0]` unmatched
+            //    when it rejects).
+            for residual_passes in [true, false] {
+                let mut case2 = join_of(
+                    kind,
+                    SqlType::UUID,
+                    vec![vec![keys[3].clone(), long(10)]],
+                    vec![
+                        vec![keys[1].clone(), long(100)],
+                        vec![keys[2].clone(), long(200)],
+                        vec![keys[0].clone(), long(300)],
+                    ],
+                );
+                case2.keys[0].is_null_equal = true;
+                case2.residual = Some(Residual::new(Some(1), None, 0));
+                case2.extension = Extension::ByResidual(ResidualReads::Probe);
+                case2.with_build(Way::SERIAL, &mut rng(), |_, build| {
+                    let tas = TestAllocatorState::new();
+                    let spec = case2.spec(&tas.allocator()).unwrap();
+                    let mut driver = ProbeDriver::new(spec.clone(), &tas.allocator()).unwrap();
+                    if is_limited {
+                        driver.limit_tests();
+                    }
+                    let mut batch = RowBatch::new(&tas.allocator());
+                    let input = case2.probe.batch(&case2.probe.rows, &mut rng());
+                    // SAFETY: `input.descs` live for the probe.
+                    unsafe { driver.begin(build, &input.descs, case2.probe.rows.len()) }.unwrap();
+                    let mut evals = 0usize;
+                    loop {
+                        // SAFETY: `build` and `input.descs` live for the probe.
+                        match unsafe { driver.next(build, None, usize::MAX, &mut batch) }.unwrap() {
+                            Progress::NeedsInput | Progress::DoneEarly => break,
+                            Progress::HasOutput | Progress::NotDone => {}
+                            Progress::Evaluate => {
+                                evals += 1;
+                                let passing: &[u32] = if residual_passes { &[0] } else { &[] };
+                                unsafe { driver.resolve(build, passing, &[]) }.unwrap();
+                            }
+                            Progress::Failed => panic!("unexpected failure"),
+                        }
+                    }
+                    input.end();
+                    assert_eq!(evals, 1);
+
+                    let mut reader = BuildReader::new(spec, &tas.allocator()).unwrap();
+                    let mut unmatched_nulls = 0usize;
+                    for unit in 0..build.units().unwrap() {
+                        reader.begin(build, unit).unwrap();
+                        loop {
+                            // SAFETY: probes ended.
+                            let p = unsafe { reader.next(build, &mut batch) }.unwrap();
+                            unmatched_nulls += batch.rows();
+                            if p == Progress::NeedsInput {
+                                break;
+                            }
+                        }
+                    }
+                    assert_eq!(unmatched_nulls, usize::from(!residual_passes));
+                });
+            }
+        }
+    }
 }

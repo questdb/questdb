@@ -41,14 +41,17 @@
 //! - Temp files are unlinked on [`Drop`] (best-effort) so cancelled or failed executions
 //!   never leak spill files.
 
+use std::collections::hash_map::RandomState;
 use std::fs::{File, OpenOptions};
-use std::io::{BufWriter, Write};
+use std::hash::{BuildHasher, Hasher};
+use std::io::{BufWriter, ErrorKind, Write};
 #[cfg(windows)]
 use std::io::{Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::allocator::{take_last_alloc_error, AcVec, QdbAllocator};
 use crate::spill::{
@@ -78,6 +81,44 @@ const COMP_FLAG_LZ4: u32 = 1u32 << 31;
 const COMP_LEN_MASK: u32 = !COMP_FLAG_LZ4;
 
 static SPILL_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
+const MAX_SPILL_CREATE_RETRIES: usize = 64;
+
+fn process_spill_nonce() -> u64 {
+    static NONCE: OnceLock<u64> = OnceLock::new();
+    *NONCE.get_or_init(|| {
+        let mut h = RandomState::new().build_hasher();
+        if let Ok(d) = SystemTime::now().duration_since(UNIX_EPOCH) {
+            h.write_u128(d.as_nanos());
+        }
+        h.write_u32(std::process::id());
+        h.finish()
+    })
+}
+
+pub(crate) fn create_unique_spill_file(
+    dir: &Path,
+    worker_id: u32,
+    pid: u32,
+    nonce: u64,
+    seq: &AtomicU64,
+) -> SpillResult<(PathBuf, File)> {
+    for attempt in 0..MAX_SPILL_CREATE_RETRIES {
+        let next_seq = seq.fetch_add(1, Ordering::Relaxed);
+        let file_name = format!("qdb_spill_{pid}_{nonce:016x}_w{worker_id}_{next_seq}.qrun");
+        let path = dir.join(file_name);
+        match OpenOptions::new().create_new(true).write(true).open(&path) {
+            Ok(file) => return Ok((path, file)),
+            Err(e)
+                if e.kind() == ErrorKind::AlreadyExists
+                    && attempt + 1 < MAX_SPILL_CREATE_RETRIES =>
+            {
+                continue;
+            }
+            Err(e) => return Err(SpillError::io("create spill file", e)),
+        }
+    }
+    unreachable!("retry loop returns on final attempt")
+}
 
 /// Read-only thread-safe handle to one worker's spill store.
 ///
@@ -322,6 +363,7 @@ pub struct SpillWriter {
     ram_blocks: Vec<(u64, AcVec<u8>)>,
     ram_end_offset: u64,
     written_offset: u64,
+    poisoned: bool,
     worker_id: u32,
     max_block_raw_bytes: usize,
     next_run_seq: u32,
@@ -373,6 +415,7 @@ impl SpillWriter {
             ram_blocks: Vec::new(),
             ram_end_offset: 0,
             written_offset: 0,
+            poisoned: false,
             worker_id,
             max_block_raw_bytes: block_cap,
             next_run_seq: 0,
@@ -391,15 +434,13 @@ impl SpillWriter {
         if self.writer.is_none() {
             std::fs::create_dir_all(&self.dir)
                 .map_err(|e| SpillError::io("create spill directory", e))?;
-            let seq = SPILL_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
-            let pid = std::process::id();
-            let file_name = format!("qdb_spill_{pid}_w{}_{seq}.qrun", self.worker_id);
-            let path = self.dir.join(file_name);
-            let file = OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .open(&path)
-                .map_err(|e| SpillError::io("create spill file", e))?;
+            let (path, file) = create_unique_spill_file(
+                &self.dir,
+                self.worker_id,
+                std::process::id(),
+                process_spill_nonce(),
+                &SPILL_FILE_SEQ,
+            )?;
             self.path = path;
             self.writer = Some(BufWriter::with_capacity(256 * 1024, file));
         }
@@ -418,6 +459,11 @@ impl SpillWriter {
         order: Option<&[u32]>,
         cancel_flag: Option<&AtomicBool>,
     ) -> SpillResult<()> {
+        if self.poisoned {
+            return Err(SpillError::invalid_layout(
+                "spill writer poisoned after previous write error",
+            ));
+        }
         if row_count == 0 {
             return Ok(());
         }
@@ -760,26 +806,33 @@ impl SpillWriter {
 
         self.ensure_disk_writer()?;
         let writer = self.writer.as_mut().unwrap();
-        writer
-            .write_all(&BLOCK_MAGIC)
-            .map_err(|e| SpillError::io("write spill block magic", e))?;
-        writer
-            .write_all(&(block_rows as u32).to_le_bytes())
-            .map_err(|e| SpillError::io("write spill block rows", e))?;
-        writer
-            .write_all(&(num_cols as u32).to_le_bytes())
-            .map_err(|e| SpillError::io("write spill block num_cols", e))?;
-
-        let mut dir_buf = [0u8; COL_DIR_ENTRY_BYTES];
-        for entry in &self.dir_scratch {
-            entry.encode(&mut dir_buf);
+        let write_res = (|| -> SpillResult<()> {
             writer
-                .write_all(&dir_buf)
-                .map_err(|e| SpillError::io("write spill block col dir", e))?;
+                .write_all(&BLOCK_MAGIC)
+                .map_err(|e| SpillError::io("write spill block magic", e))?;
+            writer
+                .write_all(&(block_rows as u32).to_le_bytes())
+                .map_err(|e| SpillError::io("write spill block rows", e))?;
+            writer
+                .write_all(&(num_cols as u32).to_le_bytes())
+                .map_err(|e| SpillError::io("write spill block num_cols", e))?;
+
+            let mut dir_buf = [0u8; COL_DIR_ENTRY_BYTES];
+            for entry in &self.dir_scratch {
+                entry.encode(&mut dir_buf);
+                writer
+                    .write_all(&dir_buf)
+                    .map_err(|e| SpillError::io("write spill block col dir", e))?;
+            }
+            writer
+                .write_all(&self.payload_buf)
+                .map_err(|e| SpillError::io("write spill block payload", e))?;
+            Ok(())
+        })();
+        if let Err(err) = write_res {
+            self.poisoned = true;
+            return Err(err);
         }
-        writer
-            .write_all(&self.payload_buf)
-            .map_err(|e| SpillError::io("write spill block payload", e))?;
 
         self.written_offset += total_len as u64;
 
@@ -792,6 +845,11 @@ impl SpillWriter {
     /// Flushes any disk writer and converts this writer into an immutable, thread-safe
     /// [`SpillFileHandle`] plus all recorded [`SpillRunMeta`] entries.
     pub fn finish(mut self) -> SpillResult<(SpillFileHandle, Vec<SpillRunMeta>)> {
+        if self.poisoned {
+            return Err(SpillError::invalid_layout(
+                "spill writer poisoned after previous write error",
+            ));
+        }
         let runs = std::mem::take(&mut self.runs);
         let ram_blocks = std::mem::take(&mut self.ram_blocks);
         let ram_end_offset = self.ram_end_offset;
@@ -1245,4 +1303,40 @@ pub(crate) fn read_block_header_from_source(
         .file_offset
         .checked_add(header_len as u64)
         .ok_or_else(|| SpillError::invalid_layout("spill block payload_base overflow"))
+}
+
+#[cfg(test)]
+mod writer_poison_tests {
+    use super::*;
+    use crate::allocator::TestAllocatorState;
+
+    #[test]
+    fn test_spill_writer_poisons_after_write_all_failure() {
+        let alloc_state = TestAllocatorState::new();
+        let alloc = alloc_state.allocator();
+        let tmp = tempfile::tempdir().unwrap();
+        let mut writer =
+            SpillWriter::create(tmp.path(), 0, SPILL_MIN_BLOCK_RAW_BYTES, alloc).unwrap();
+        // Swap underlying BufWriter to a read-only file with 1-byte buffer so write_all fails!
+        let ro = OpenOptions::new().read(true).open(&writer.path).unwrap();
+        writer.writer = Some(BufWriter::with_capacity(1, ro));
+
+        let ts = [1i64, 2, 3, 4];
+        let cols = [SpillColSlice::from_i64(&ts)];
+        let err = writer
+            .spill_run(0, ts.len(), &cols, None, None)
+            .unwrap_err();
+        assert!(!err.is_cancelled());
+        assert!(writer.poisoned);
+
+        // Subsequent spill_run and finish must fail cleanly because writer is poisoned.
+        let err2 = writer.spill_run(0, 0, &cols, None, None).unwrap_err();
+        assert!(err2.to_string().contains("poisoned"));
+        let err3 = writer
+            .finish()
+            .err()
+            .expect("expected poisoned finish error");
+        assert!(err3.to_string().contains("poisoned"));
+        assert_eq!(alloc_state.rss_mem_used(), 0);
+    }
 }

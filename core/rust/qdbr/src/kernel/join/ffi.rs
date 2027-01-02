@@ -91,7 +91,6 @@ pub struct SpecDesc {
     /// 0 to extend rows by their keys, or by the residual, which reads both sides (1), the
     /// probing side (2) or the build side (3).
     pub extension: i32,
-    pub is_marked: i32,
     pub is_counting: i32,
     pub keys: *const KeyDesc,
     pub key_count: i64,
@@ -124,8 +123,7 @@ assert_layout!(
     128,
     kind = 0,
     extension = 4,
-    is_marked = 8,
-    is_counting = 12,
+    is_counting = 8,
     keys = 16,
     key_count = 24,
     stored = 32,
@@ -228,7 +226,6 @@ unsafe fn spec_of(desc: &SpecDesc, allocator: &QdbAllocator) -> KernelResult<Eit
         deferred,
         residual: residual.as_deref(),
         extension: extension_of(desc.extension)?,
-        is_marked: desc.is_marked != 0,
         is_counting: desc.is_counting != 0,
         extremes: u32::try_from(desc.extremes).ok(),
     };
@@ -384,33 +381,11 @@ pub extern "C" fn qdb_join_finish(
     call(CONTEXT, run)
 }
 
-/// Plans the next round of the build, once every driver finished and every task of the last
-/// round ended, and returns its number of tasks, or 0 when the table is ready. `symbols` has
-/// an address of a dictionary, or 0, for each column of a build batch. `symbol_maps` has an
-/// optional [`SymbolMapDesc`] per key column, or null when `key_count == 0`.
-#[no_mangle]
-pub extern "C" fn qdb_join_next_round(
-    build: *const Held<EitherBuild>,
-    symbols: *const u64,
-    column_count: i32,
-    symbol_maps: *const SymbolMapDesc,
-    key_count: i32,
-    drivers: i32,
-) -> i64 {
-    // SAFETY: the dictionaries and symbol maps last as long as the build.
-    let run = || unsafe {
-        let symbols = values_at(symbols, column_count as i64, "dictionary")?;
-        let symbol_maps = values_at(symbol_maps, key_count as i64, "symbol map")?;
-        let drivers = size(drivers as i64, "driver count")?;
-        live(build, "build")?
-            .value
-            .next_round_with_maps(symbols, symbol_maps, drivers)
-    };
-    call(CONTEXT, run)
-}
-
-/// Bounded cooperative step of [`qdb_join_next_round`]: returns `-1` when a planning quantum
-/// yielded for cancellation checks, `0` when the table is ready, or `tasks > 0`.
+/// Bounded cooperative planning step for the next round of the build, once every driver finished
+/// and every task of the last round ended: returns `-1` when a planning quantum yielded for
+/// cancellation checks, `0` when the table is ready, or `tasks > 0`. `symbols` has an address of a
+/// dictionary, or 0, for each column of a build batch. `symbol_maps` has an optional
+/// [`SymbolMapDesc`] per key column, or null when `key_count == 0`.
 #[no_mangle]
 pub extern "C" fn qdb_join_next_round_step(
     build: *const Held<EitherBuild>,

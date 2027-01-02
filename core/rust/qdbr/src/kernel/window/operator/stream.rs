@@ -117,6 +117,7 @@ pub struct WindowStream {
     most_bytes: usize,
     /// The partition count at or above which several lanes share the partitions.
     most_partitions: usize,
+    has_before: AtomicBool,
     before: RwLock<Option<Before>>,
     drivers: AcVec<Driver>,
 }
@@ -233,6 +234,7 @@ impl WindowStream {
             partitioning: Partitioning { prior_bits: 0, bits: lanes.trailing_zeros() },
             most_bytes,
             most_partitions,
+            has_before: AtomicBool::new(false),
             before: RwLock::new(None),
             drivers: own,
             spec,
@@ -547,6 +549,15 @@ impl WindowStream {
     /// # Safety
     /// The caller took the lane.
     unsafe fn run_pieces(&self, turn: Turn, batches: &[Arrived]) -> KernelResult<bool> {
+        if self.lanes.is_split(turn.morsel) && self.has_before.load(Ordering::Acquire) {
+            // Ensure lanes with 0 rows in this morsel still claim their pre-split share so
+            // `before` and the pre-split shared `KeyMap` are freed as soon as split completes.
+            // SAFETY: forwarded to the caller.
+            let own = unsafe { self.lanes.lane(turn.lane) };
+            if own.is_none() {
+                let _ = own.insert(self.new_lane(turn.lane, turn.morsel)?);
+            }
+        }
         for batch in batches {
             // SAFETY: forwarded to the caller.
             if unsafe { self.run_piece(turn.lane, turn.morsel, batch) }? {
@@ -562,6 +573,15 @@ impl WindowStream {
     /// # Safety
     /// The caller is the driver, and all lanes have come to the morsel.
     unsafe fn run_all(&self, driver: usize, morsel: u64) -> KernelResult<()> {
+        if self.lanes.is_split(morsel) && self.has_before.load(Ordering::Acquire) {
+            for lane in 0..self.lanes.count(morsel) {
+                // SAFETY: all lanes have come to `morsel`.
+                let slot = unsafe { self.lanes.lane(lane) };
+                if slot.is_none() {
+                    let _ = slot.insert(self.new_lane(lane, morsel)?);
+                }
+            }
+        }
         // SAFETY: the driver did not end its morsel.
         let own = unsafe { &mut *self.driver(driver)?.morsel.get() };
         while own.computed < own.kept {
@@ -631,12 +651,14 @@ impl WindowStream {
                 self.tier,
             )?;
         }
-        if let Some(before) = &mut *self.before.write().map_err(|_| panicked())? {
+        let mut guard = self.before.write().map_err(|_| panicked())?;
+        if let Some(before) = &mut *guard {
             before.left -= 1;
             if before.left == 0 {
-                // the states that moved may still point at memory of the functions
                 before.lane.drop_states();
                 before.shares = None;
+                *guard = None;
+                self.has_before.store(false, Ordering::Release);
                 let mut map = numbers.write().map_err(|_| panicked())?;
                 *map = Err(KernelError::invalid("a number for a partition of a lane"));
             }
@@ -665,9 +687,13 @@ impl WindowStream {
         if turn.morsel + 1 == self.lanes.split() {
             let left = self.lanes.len();
             let all = lane.take();
+            let has = all.is_some();
             // no lane looks for it before the caller passed on this one
             *self.before.write().unwrap_or_else(PoisonError::into_inner) =
                 all.map(|lane| Before { lane, shares: None, left });
+            if has {
+                self.has_before.store(true, Ordering::Release);
+            }
         }
     }
 
@@ -1083,6 +1109,20 @@ mod tests {
             });
 
             let was_split = stream.is_split();
+            if was_split {
+                assert!(
+                    stream.lanes.split() < num_morsels as u64,
+                    "split stream must execute at least one post-split morsel"
+                );
+                assert!(
+                    !stream.has_before.load(Ordering::Relaxed),
+                    "pre-split state must be freed even when some lanes receive 0 post-split rows"
+                );
+                assert!(
+                    stream.before.read().unwrap().is_none(),
+                    "before slot must be cleared once split finishes"
+                );
+            }
             let mut results = out_morsels.into_inner().unwrap();
             results.sort_by_key(|(m, _, _)| *m);
             let mut all_rn = Vec::with_capacity(n);
@@ -1154,8 +1194,10 @@ mod tests {
         assert!(!sp, "usize::MAX must prevent splitting");
         check_oracle(&k2500, &rn, &sm);
 
-        // 5. `most_bytes = 0` forces split at 2 partitions.
-        let k2: Vec<i32> = (0..8_000).map(|i| i & 1).collect();
+        // 5. `most_bytes = 0` forces split at 2 partitions across 8 morsels (morsels 4..8 run
+        //    post-split across all 8 lanes with at least 6 lanes receiving 0 rows, exercising
+        //    `before` / shared `KeyMap` release on empty lanes).
+        let k2: Vec<i32> = (0..16_000).map(|i| i & 1).collect();
         let (rn, sm, sp) = run_stream(&k2, 4, 0);
         assert!(sp, "most_bytes = 0 must split at 2 partitions");
         check_oracle(&k2, &rn, &sm);

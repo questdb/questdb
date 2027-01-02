@@ -46,13 +46,14 @@ use crate::kernel::simd::Simd as IsaSimd;
 use crate::kernel::window::aggregate::{PlainFront, Results, WindowFold};
 use crate::kernel::window::failures::Failures;
 use crate::kernel::window::memory::{repeat, values_in, with_width, Buffer, Cells, Order};
+use crate::kernel::window::running::one_by_one;
 use crate::kernel::window::sums::after;
 use std::hint::select_unpredictable;
 use std::marker::PhantomData;
 use std::ops::Range;
 use std::simd::cmp::{SimdPartialEq, SimdPartialOrd};
 use std::simd::num::SimdInt;
-use std::simd::{Select, Simd};
+use std::simd::{simd_swizzle, Select, Simd};
 
 impl<T: Total> Default for DecimalMean<T> {
     fn default() -> Self {
@@ -194,19 +195,124 @@ impl<D: Decimal, P: Purpose<D::Total>> Fold for DecimalSum<D, P> {
     }
 }
 
-/// Vectorized steady 1-in 1-out sliding undo for narrow and 64-bit decimals.
+/// 16-lane Hillis-Steele inclusive prefix sum for `i32x16`.
+#[inline(always)]
+fn after_i32x16(lanes: Simd<i32, 16>) -> Simd<i32, 16> {
+    let zero = Simd::<i32, 16>::splat(0);
+    let s = lanes
+        + simd_swizzle!(
+            lanes,
+            zero,
+            [16, 0, 16, 2, 16, 4, 16, 6, 16, 8, 16, 10, 16, 12, 16, 14]
+        );
+    let s = s + simd_swizzle!(
+        s,
+        zero,
+        [16, 16, 1, 1, 16, 16, 5, 5, 16, 16, 9, 9, 16, 16, 13, 13]
+    );
+    let s = s + simd_swizzle!(
+        s,
+        zero,
+        [16, 16, 16, 16, 3, 3, 3, 3, 16, 16, 16, 16, 11, 11, 11, 11]
+    );
+    s + simd_swizzle!(
+        s,
+        zero,
+        [16, 16, 16, 16, 16, 16, 16, 16, 7, 7, 7, 7, 7, 7, 7, 7]
+    )
+}
+
+/// Sink for vectorized steady sliding undo lanes: either a [`Purpose`] output or raw
+/// [`DecimalMean`] states (without requiring `DecimalMean<T>: Value` on `DecimalUndo`).
+pub(crate) trait DecimalLaneSink<T: Total>: Copy {
+    type Out: Copy;
+
+    fn finish(mean: DecimalMean<T>) -> Self::Out;
+
+    #[inline(always)]
+    fn finish_i64_lanes(sums: Simd<i64, 8>, counts: Simd<i64, 8>, dst: &mut [Self::Out; 8])
+    where
+        T: From<i64>,
+    {
+        for i in 0..8 {
+            dst[i] = Self::finish(DecimalMean { sum: T::from(sums[i]), count: counts[i] });
+        }
+    }
+}
+
+#[derive(Copy, Clone)]
+pub(crate) struct PurposeOut<P>(PhantomData<P>);
+
+impl<T: Total, P: Purpose<T>> DecimalLaneSink<T> for PurposeOut<P> {
+    type Out = P::Out;
+
+    #[inline(always)]
+    fn finish(mean: DecimalMean<T>) -> P::Out {
+        P::finish(mean)
+    }
+
+    #[inline(always)]
+    fn finish_i64_lanes(sums: Simd<i64, 8>, counts: Simd<i64, 8>, dst: &mut [P::Out; 8])
+    where
+        T: From<i64>,
+    {
+        P::finish_i64_lanes(sums, counts, dst);
+    }
+}
+
+#[derive(Copy, Clone)]
+pub(crate) struct StateOut;
+
+impl<T: Total> DecimalLaneSink<T> for StateOut {
+    type Out = DecimalMean<T>;
+
+    #[inline(always)]
+    fn finish(mean: DecimalMean<T>) -> DecimalMean<T> {
+        mean
+    }
+}
+
+#[inline(always)]
+fn step_undo<D: Decimal>(
+    fold: SumAndCount<D>,
+    state: DecimalMean<D::Total>,
+    old: D,
+    new: D,
+) -> DecimalMean<D::Total> {
+    let added = fold.add(state, new);
+    let sum = added.sum;
+    DecimalMean {
+        sum: sum.minus(old.added()),
+        count: added.count - !old.is_null() as i64,
+    }
+}
+
+/// Vectorized running prefix-sum and steady 1-in 1-out sliding undo for narrow and 64-bit decimals.
 pub(crate) trait DecimalUndo: Decimal {
     #[inline(always)]
-    #[allow(clippy::too_many_arguments)]
-    unsafe fn undo_steady_lanes<S: IsaSimd, P: Purpose<Self::Total>>(
+    unsafe fn running_lanes<S: IsaSimd, P: Purpose<Self::Total>>(
         fold: DecimalSum<Self, P>,
+        _simd: S,
+        state: DecimalMean<Self::Total>,
+        columns: &Column<Self>,
+        first: usize,
+        out: &mut [P::Out],
+    ) -> DecimalMean<Self::Total> {
+        // SAFETY: forwarded to the caller.
+        unsafe { one_by_one(fold, state, columns, first, out) }
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn undo_steady_lanes<S: IsaSimd, K: DecimalLaneSink<Self::Total>>(
+        fold: SumAndCount<Self>,
         _simd: S,
         mut state: DecimalMean<Self::Total>,
         leaving: &Column<Self>,
         leave_first: usize,
         joining: &Column<Self>,
         join_first: usize,
-        out: &mut [P::Out],
+        out: &mut [K::Out],
     ) -> DecimalMean<Self::Total> {
         for (offset, dst) in out.iter_mut().enumerate() {
             // SAFETY: forwarded to the caller.
@@ -216,8 +322,8 @@ pub(crate) trait DecimalUndo: Decimal {
                     Self::get(joining, join_first + offset),
                 )
             };
-            state = fold.undo(fold.add(state, new), old);
-            *dst = P::finish(state);
+            state = step_undo(fold, state, old, new);
+            *dst = K::finish(state);
         }
         state
     }
@@ -227,18 +333,86 @@ pub(crate) trait DecimalUndo: Decimal {
 /// `n - o` accumulate inside `(-2^62, 2^62)` without overflowing `i64`.
 const SAFE_I64_LIMIT: i64 = 1i64 << 58;
 const SAFE_I64_SUM: i128 = 1i128 << 62;
+/// Safe magnitude bound for 16-lane `i32x16` prefix sums: `16 * 2^26 = 2^30 < i32::MAX`.
+const SAFE_I32_LIMIT: i32 = 1i32 << 26;
 
 impl DecimalUndo for i64 {
     #[inline(always)]
-    unsafe fn undo_steady_lanes<S: IsaSimd, P: Purpose<i128>>(
+    unsafe fn running_lanes<S: IsaSimd, P: Purpose<i128>>(
         fold: DecimalSum<i64, P>,
+        _simd: S,
+        mut state: DecimalMean<i128>,
+        columns: &Column<i64>,
+        first: usize,
+        out: &mut [P::Out],
+    ) -> DecimalMean<i128> {
+        if let Some(vals) = columns
+            .dense()
+            .and_then(|values| values.get(first..first + out.len()))
+        {
+            let (chunks, _) = vals.as_chunks::<8>();
+            let (dst_chunks, dst_tail) = out.as_chunks_mut::<8>();
+            let done = 8 * dst_chunks.len();
+            let null_v = Simd::<i64, 8>::splat(i64::MIN);
+            let zero_v = Simd::<i64, 8>::splat(0);
+            let lim_v = Simd::<i64, 8>::splat(SAFE_I64_LIMIT);
+            let span_v = Simd::<u64, 8>::splat((SAFE_I64_LIMIT as u64) * 2);
+            const ONE_TO_EIGHT: Simd<i64, 8> = Simd::from_array([1, 2, 3, 4, 5, 6, 7, 8]);
+            for (chunk, dst) in chunks.iter().zip(dst_chunks) {
+                let v = Simd::from_array(*chunk);
+                let pres = v.simd_ne(null_v);
+                let val = pres.select(v, zero_v);
+                let safe = ((val + lim_v).cast::<u64>()).simd_lt(span_v);
+                if safe.all() {
+                    let counts = if pres.all() {
+                        Simd::splat(state.count) + ONE_TO_EIGHT
+                    } else {
+                        after(-pres.to_simd(), 0) + Simd::splat(state.count)
+                    };
+                    let prefix = after(val, 0);
+                    if state.sum.unsigned_abs() <= SAFE_I64_SUM as u128 {
+                        let sums = prefix + Simd::splat(state.sum as i64);
+                        P::finish_i64_lanes(sums, counts, dst);
+                        state = DecimalMean { sum: sums[7] as i128, count: counts[7] };
+                    } else {
+                        let base = state.sum;
+                        for i in 0..8 {
+                            dst[i] = P::finish(DecimalMean {
+                                sum: base.wrapping_add(prefix[i] as i128),
+                                count: counts[i],
+                            });
+                        }
+                        state = DecimalMean {
+                            sum: base.wrapping_add(prefix[7] as i128),
+                            count: counts[7],
+                        };
+                    }
+                } else {
+                    for i in 0..8 {
+                        state = fold.add(state, chunk[i]);
+                        dst[i] = P::finish(state);
+                    }
+                }
+            }
+            for (offset, dst) in dst_tail.iter_mut().enumerate() {
+                state = fold.add(state, vals[done + offset]);
+                *dst = P::finish(state);
+            }
+            return state;
+        }
+        // SAFETY: forwarded to the caller.
+        unsafe { one_by_one(fold, state, columns, first, out) }
+    }
+    #[inline(always)]
+    unsafe fn undo_steady_lanes<S: IsaSimd, K: DecimalLaneSink<i128>>(
+        fold: SumAndCount<i64>,
         _simd: S,
         mut state: DecimalMean<i128>,
         leaving: &Column<i64>,
         leave_first: usize,
         joining: &Column<i64>,
         join_first: usize,
-        out: &mut [P::Out],
+        out: &mut [K::Out],
     ) -> DecimalMean<i128> {
         if let (Some(old_vals), Some(new_vals)) = (
             leaving
@@ -272,12 +446,12 @@ impl DecimalUndo for i64 {
                     let prefix = after(val_delta, 0);
                     if state.sum.unsigned_abs() <= SAFE_I64_SUM as u128 {
                         let sums = prefix + Simd::splat(state.sum as i64);
-                        P::finish_i64_lanes(sums, counts, dst);
+                        K::finish_i64_lanes(sums, counts, dst);
                         state = DecimalMean { sum: sums[7] as i128, count: counts[7] };
                     } else {
                         let base = state.sum;
                         for i in 0..8 {
-                            dst[i] = P::finish(DecimalMean {
+                            dst[i] = K::finish(DecimalMean {
                                 sum: base.wrapping_add(prefix[i] as i128),
                                 count: counts[i],
                             });
@@ -289,17 +463,19 @@ impl DecimalUndo for i64 {
                     }
                 } else {
                     for i in 0..8 {
-                        state = fold.undo(fold.add(state, new_c[i]), old_c[i]);
-                        dst[i] = P::finish(state);
+                        state = step_undo(fold, state, old_c[i], new_c[i]);
+                        dst[i] = K::finish(state);
                     }
                 }
             }
             for (offset, dst) in dst_tail.iter_mut().enumerate() {
-                state = fold.undo(
-                    fold.add(state, new_vals[done + offset]),
+                state = step_undo(
+                    fold,
+                    state,
                     old_vals[done + offset],
+                    new_vals[done + offset],
                 );
-                *dst = P::finish(state);
+                *dst = K::finish(state);
             }
             return state;
         }
@@ -311,8 +487,8 @@ impl DecimalUndo for i64 {
                     i64::get(joining, join_first + offset),
                 )
             };
-            state = fold.undo(fold.add(state, new), old);
-            *dst = P::finish(state);
+            state = step_undo(fold, state, old, new);
+            *dst = K::finish(state);
         }
         state
     }
@@ -322,15 +498,155 @@ macro_rules! small_decimal_undo {
     ($($ty:ty => $total:ty;)*) => {$(
         impl DecimalUndo for $ty {
             #[inline(always)]
-            unsafe fn undo_steady_lanes<S: IsaSimd, P: Purpose<$total>>(
+            unsafe fn running_lanes<S: IsaSimd, P: Purpose<$total>>(
                 fold: DecimalSum<$ty, P>,
+                _simd: S,
+                mut state: DecimalMean<$total>,
+                columns: &Column<$ty>,
+                first: usize,
+                out: &mut [P::Out],
+            ) -> DecimalMean<$total> {
+                if let Some(vals) = columns
+                    .dense()
+                    .and_then(|values| values.get(first..first + out.len()))
+                {
+                    let (chunks16, _) = vals.as_chunks::<16>();
+                    let (dst_chunks16, _) = out.as_chunks_mut::<16>();
+                    let mut done = 16 * dst_chunks16.len();
+                    let null16 = Simd::<$ty, 16>::splat(<$ty>::MIN);
+                    let zero16 = Simd::<i32, 16>::splat(0);
+                    let lim32 = Simd::<i32, 16>::splat(SAFE_I32_LIMIT);
+                    let span32 = Simd::<u32, 16>::splat((SAFE_I32_LIMIT as u32) * 2);
+                    const ONE_TO_16: Simd<i32, 16> = Simd::from_array([
+                        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
+                    ]);
+                    for (chunk, dst) in chunks16.iter().zip(dst_chunks16) {
+                        let v = Simd::<$ty, 16>::from_array(*chunk);
+                        let pres = v.simd_ne(null16).cast::<i32>();
+                        let val = pres.select(v.cast::<i32>(), zero16);
+                        let fits_i32 = size_of::<$ty>() <= 2
+                            || ((val + lim32).cast::<u32>()).simd_lt(span32).all();
+                        let (lo_prefix, hi_prefix, lo_cnt, hi_cnt) = if fits_i32 {
+                            let prefix = after_i32x16(val);
+                            let cnt = if pres.all() {
+                                ONE_TO_16
+                            } else {
+                                after_i32x16(-pres.to_simd())
+                            };
+                            (
+                                simd_swizzle!(prefix, [0, 1, 2, 3, 4, 5, 6, 7]).cast::<i64>(),
+                                simd_swizzle!(prefix, [8, 9, 10, 11, 12, 13, 14, 15]).cast::<i64>(),
+                                simd_swizzle!(cnt, [0, 1, 2, 3, 4, 5, 6, 7]).cast::<i64>(),
+                                simd_swizzle!(cnt, [8, 9, 10, 11, 12, 13, 14, 15]).cast::<i64>(),
+                            )
+                        } else {
+                            let lo_v = simd_swizzle!(val, [0, 1, 2, 3, 4, 5, 6, 7]).cast::<i64>();
+                            let hi_v = simd_swizzle!(val, [8, 9, 10, 11, 12, 13, 14, 15]).cast::<i64>();
+                            let lo_p = after(lo_v, 0);
+                            let hi_p = after(hi_v, 0) + Simd::splat(lo_p[7]);
+                            let cnt = if pres.all() {
+                                ONE_TO_16
+                            } else {
+                                after_i32x16(-pres.to_simd())
+                            };
+                            (
+                                lo_p,
+                                hi_p,
+                                simd_swizzle!(cnt, [0, 1, 2, 3, 4, 5, 6, 7]).cast::<i64>(),
+                                simd_swizzle!(cnt, [8, 9, 10, 11, 12, 13, 14, 15]).cast::<i64>(),
+                            )
+                        };
+                        let base_cnt = Simd::<i64, 8>::splat(state.count);
+                        let counts_lo = lo_cnt + base_cnt;
+                        let counts_hi = hi_cnt + base_cnt;
+                        let base = state.sum;
+                        let [dst_lo, dst_hi] = dst.as_chunks_mut::<8>().0 else {
+                            unreachable!("16-element array always yields two 8-element chunks");
+                        };
+                        if size_of::<$total>() == size_of::<i64>()
+                            || base.unsigned_abs() as u128 <= SAFE_I64_SUM as u128
+                        {
+                            let base_v = Simd::<i64, 8>::splat(base as i64);
+                            let sums_lo = lo_prefix + base_v;
+                            let sums_hi = hi_prefix + base_v;
+                            P::finish_i64_lanes(sums_lo, counts_lo, dst_lo);
+                            P::finish_i64_lanes(sums_hi, counts_hi, dst_hi);
+                            state = DecimalMean {
+                                sum: sums_hi[7] as $total,
+                                count: counts_hi[7],
+                            };
+                        } else {
+                            for i in 0..8 {
+                                dst_lo[i] = P::finish(DecimalMean {
+                                    sum: base.wrapping_add(lo_prefix[i] as $total),
+                                    count: counts_lo[i],
+                                });
+                            }
+                            for i in 0..8 {
+                                dst_hi[i] = P::finish(DecimalMean {
+                                    sum: base.wrapping_add(hi_prefix[i] as $total),
+                                    count: counts_hi[i],
+                                });
+                            }
+                            state = DecimalMean {
+                                sum: base.wrapping_add(hi_prefix[7] as $total),
+                                count: counts_hi[7],
+                            };
+                        }
+                    }
+                    // Handle an 8-element remainder in SIMD before the scalar tail.
+                    if let (Some(chunk), Some(dst)) = (
+                        vals[done..].first_chunk::<8>(),
+                        out[done..].first_chunk_mut::<8>(),
+                    ) {
+                        let null8 = Simd::<$ty, 8>::splat(<$ty>::MIN);
+                        let zero8 = Simd::<i64, 8>::splat(0);
+                        let v = Simd::from_array(*chunk);
+                        let pres = v.simd_ne(null8).cast::<i64>();
+                        let val = pres.select(v.cast::<i64>(), zero8);
+                        let counts = after(-pres.to_simd(), 0) + Simd::splat(state.count);
+                        let prefix = after(val, 0);
+                        let base = state.sum;
+                        if size_of::<$total>() == size_of::<i64>()
+                            || base.unsigned_abs() as u128 <= SAFE_I64_SUM as u128
+                        {
+                            let sums = prefix + Simd::splat(base as i64);
+                            P::finish_i64_lanes(sums, counts, dst);
+                            state = DecimalMean { sum: sums[7] as $total, count: counts[7] };
+                        } else {
+                            for i in 0..8 {
+                                dst[i] = P::finish(DecimalMean {
+                                    sum: base.wrapping_add(prefix[i] as $total),
+                                    count: counts[i],
+                                });
+                            }
+                            state = DecimalMean {
+                                sum: base.wrapping_add(prefix[7] as $total),
+                                count: counts[7],
+                            };
+                        }
+                        done += 8;
+                    }
+                    for (offset, dst) in out[done..].iter_mut().enumerate() {
+                        state = fold.add(state, vals[done + offset]);
+                        *dst = P::finish(state);
+                    }
+                    return state;
+                }
+                // SAFETY: forwarded to the caller.
+                unsafe { one_by_one(fold, state, columns, first, out) }
+            }
+
+            #[inline(always)]
+            unsafe fn undo_steady_lanes<S: IsaSimd, K: DecimalLaneSink<$total>>(
+                fold: SumAndCount<$ty>,
                 _simd: S,
                 mut state: DecimalMean<$total>,
                 leaving: &Column<$ty>,
                 leave_first: usize,
                 joining: &Column<$ty>,
                 join_first: usize,
-                out: &mut [P::Out],
+                out: &mut [K::Out],
             ) -> DecimalMean<$total> {
                 if let (Some(old_vals), Some(new_vals)) = (
                     leaving
@@ -361,11 +677,11 @@ macro_rules! small_decimal_undo {
                             || base.unsigned_abs() as u128 <= SAFE_I64_SUM as u128
                         {
                             let sums = prefix + Simd::splat(base as i64);
-                            P::finish_i64_lanes(sums, counts, dst);
+                            K::finish_i64_lanes(sums, counts, dst);
                             state = DecimalMean { sum: sums[7] as $total, count: counts[7] };
                         } else {
                             for i in 0..8 {
-                                dst[i] = P::finish(DecimalMean {
+                                dst[i] = K::finish(DecimalMean {
                                     sum: base.wrapping_add(prefix[i] as $total),
                                     count: counts[i],
                                 });
@@ -377,11 +693,13 @@ macro_rules! small_decimal_undo {
                         }
                     }
                     for (offset, dst) in dst_tail.iter_mut().enumerate() {
-                        state = fold.undo(
-                            fold.add(state, new_vals[done + offset]),
+                        state = step_undo(
+                            fold,
+                            state,
                             old_vals[done + offset],
+                            new_vals[done + offset],
                         );
-                        *dst = P::finish(state);
+                        *dst = K::finish(state);
                     }
                     return state;
                 }
@@ -393,8 +711,8 @@ macro_rules! small_decimal_undo {
                             <$ty>::get(joining, join_first + offset),
                         )
                     };
-                    state = fold.undo(fold.add(state, new), old);
-                    *dst = P::finish(state);
+                    state = step_undo(fold, state, old, new);
+                    *dst = K::finish(state);
                 }
                 state
             }
@@ -435,6 +753,19 @@ impl<D: DecimalUndo, P: Purpose<D::Total>> WindowFold for DecimalSum<D, P> {
     }
 
     #[inline(always)]
+    unsafe fn running<S: IsaSimd>(
+        self,
+        simd: S,
+        state: Self::State,
+        columns: &Column<D>,
+        first: usize,
+        out: &mut [P::Out],
+    ) -> Self::State {
+        // SAFETY: forwarded to the caller.
+        unsafe { D::running_lanes(self, simd, state, columns, first, out) }
+    }
+
+    #[inline(always)]
     unsafe fn undo_steady<S: IsaSimd>(
         self,
         simd: S,
@@ -447,8 +778,34 @@ impl<D: DecimalUndo, P: Purpose<D::Total>> WindowFold for DecimalSum<D, P> {
     ) -> Self::State {
         // SAFETY: forwarded to the caller.
         unsafe {
-            D::undo_steady_lanes(
-                self,
+            D::undo_steady_lanes::<S, PurposeOut<P>>(
+                self.0,
+                simd,
+                state,
+                leaving,
+                leave_first,
+                joining,
+                join_first,
+                out,
+            )
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn undo_steady_states<S: IsaSimd>(
+        self,
+        simd: S,
+        state: Self::State,
+        leaving: &Column<D>,
+        leave_first: usize,
+        joining: &Column<D>,
+        join_first: usize,
+        out: &mut [Self::State],
+    ) -> Self::State {
+        // SAFETY: forwarded to the caller.
+        unsafe {
+            D::undo_steady_lanes::<S, StateOut>(
+                self.0,
                 simd,
                 state,
                 leaving,
@@ -720,5 +1077,217 @@ where
 
     fn failures(&mut self) -> Option<&mut Failures> {
         Some(&mut self.failures)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::allocator::TestAllocatorState;
+    use crate::kernel::expr::vector::{OwnedVector, Sel};
+    use crate::kernel::simd::{dispatch, Isa, SimdTask, Tier};
+
+    struct RunDecTask<'a, D: DecimalUndo, P: Purpose<D::Total>>
+    where
+        DecimalMean<D::Total>: Value,
+    {
+        fold: DecimalSum<D, P>,
+        state: DecimalMean<D::Total>,
+        col: &'a Column<'a, D>,
+        out: &'a mut [P::Out],
+    }
+
+    impl<D: DecimalUndo, P: Purpose<D::Total>> SimdTask for RunDecTask<'_, D, P>
+    where
+        DecimalMean<D::Total>: Value,
+    {
+        type Output = DecimalMean<D::Total>;
+
+        #[inline(always)]
+        fn run<S: IsaSimd>(self, simd: S) -> DecimalMean<D::Total> {
+            // SAFETY: `col` has `out.len()` dense rows.
+            unsafe { self.fold.running(simd, self.state, self.col, 0, self.out) }
+        }
+    }
+
+    struct UndoDecStatesTask<'a, D: DecimalUndo, P: Purpose<D::Total>>
+    where
+        DecimalMean<D::Total>: Value,
+    {
+        fold: DecimalSum<D, P>,
+        state: DecimalMean<D::Total>,
+        col: &'a Column<'a, D>,
+        leave_first: usize,
+        join_first: usize,
+        out: &'a mut [DecimalMean<D::Total>],
+    }
+
+    impl<D: DecimalUndo, P: Purpose<D::Total>> SimdTask for UndoDecStatesTask<'_, D, P>
+    where
+        DecimalMean<D::Total>: Value,
+    {
+        type Output = DecimalMean<D::Total>;
+
+        #[inline(always)]
+        fn run<S: IsaSimd>(self, simd: S) -> DecimalMean<D::Total> {
+            // SAFETY: caller ensures `leave_first..leave_first + out.len()` and
+            // `join_first..join_first + out.len()` lie inside `self.col`.
+            unsafe {
+                self.fold.undo_steady_states(
+                    simd,
+                    self.state,
+                    self.col,
+                    self.leave_first,
+                    self.col,
+                    self.join_first,
+                    self.out,
+                )
+            }
+        }
+    }
+
+    fn verify_decimal_running<D>(vals: &[D], init_sum: D::Total, init_count: i64)
+    where
+        D: DecimalUndo,
+        D::Total: StoredTotal + PartialEq + std::fmt::Debug,
+        <D::Total as StoredTotal>::Out: PartialEq + std::fmt::Debug,
+        DecimalMean<D::Total>: Value,
+    {
+        let tas = TestAllocatorState::new();
+        let alloc = tas.allocator();
+        let mut vec = OwnedVector::new(size_of::<D>(), alloc);
+        vec.dense::<D>(vals.len()).unwrap().copy_from_slice(vals);
+        let col = Column::<D>::of(&vec, Sel::All(vals.len())).unwrap();
+        let init = DecimalMean { sum: init_sum, count: init_count };
+
+        let sum_fold = DecimalSum::<D, Sum>::default();
+        let mean_fold = DecimalSum::<D, Mean>::default();
+
+        let mut exp_sum = vec![sum_fold.finish(sum_fold.empty()); vals.len()];
+        let mut exp_mean = vec![DecimalMean::default(); vals.len()];
+        // SAFETY: `col` has `vals.len()` dense rows.
+        let exp_sum_end = unsafe { one_by_one(sum_fold, init, &col, 0, &mut exp_sum) };
+        let exp_mean_end = unsafe { one_by_one(mean_fold, init, &col, 0, &mut exp_mean) };
+
+        for tier in Isa::ALL.iter().filter_map(|&isa| Tier::new(isa).ok()) {
+            let mut got_sum = vec![sum_fold.finish(sum_fold.empty()); vals.len()];
+            let end_sum = dispatch(
+                tier,
+                RunDecTask {
+                    fold: sum_fold,
+                    state: init,
+                    col: &col,
+                    out: &mut got_sum,
+                },
+            );
+            assert_eq!(got_sum, exp_sum, "sum mismatch tier={}", tier.isa().name());
+            assert_eq!({ end_sum.sum }, { exp_sum_end.sum });
+            assert_eq!({ end_sum.count }, { exp_sum_end.count });
+
+            let mut got_mean = vec![DecimalMean::default(); vals.len()];
+            let end_mean = dispatch(
+                tier,
+                RunDecTask {
+                    fold: mean_fold,
+                    state: init,
+                    col: &col,
+                    out: &mut got_mean,
+                },
+            );
+            for (g, e) in got_mean.iter().zip(&exp_mean) {
+                assert_eq!({ g.sum }, { e.sum });
+                assert_eq!({ g.count }, { e.count });
+            }
+            assert_eq!({ end_mean.sum }, { exp_mean_end.sum });
+            assert_eq!({ end_mean.count }, { exp_mean_end.count });
+        }
+
+        // Also verify `undo_steady_states` for a window of width 5 when enough rows exist.
+        if vals.len() >= 10 {
+            let win = 5;
+            let len = vals.len() - win;
+            let mut init_win = DecimalSum::<D, Sum>::default().empty();
+            for &v in &vals[..win] {
+                init_win = sum_fold.add(init_win, v);
+            }
+            let mut exp_states = Vec::with_capacity(len);
+            let mut st = init_win;
+            for i in 0..len {
+                st = sum_fold.undo(sum_fold.add(st, vals[win + i]), vals[i]);
+                exp_states.push(st);
+            }
+            for tier in Isa::ALL.iter().filter_map(|&isa| Tier::new(isa).ok()) {
+                let mut got = vec![DecimalMean::default(); len];
+                let end = dispatch(
+                    tier,
+                    UndoDecStatesTask {
+                        fold: sum_fold,
+                        state: init_win,
+                        col: &col,
+                        leave_first: 0,
+                        join_first: win,
+                        out: &mut got,
+                    },
+                );
+                for (g, e) in got.iter().zip(&exp_states) {
+                    assert_eq!({ g.sum }, { e.sum });
+                    assert_eq!({ g.count }, { e.count });
+                }
+                assert_eq!({ end.sum }, { st.sum });
+                assert_eq!({ end.count }, { st.count });
+            }
+        }
+    }
+
+    #[test]
+    fn decimal_running_and_undo_states_simd_match_scalar_across_widths_and_bounds() {
+        for len in [0usize, 1, 7, 8, 15, 16, 23, 24, 25, 37] {
+            let d8: Vec<i8> = (0..len)
+                .map(|i| match i % 7 {
+                    0 => i8::MIN,
+                    1 => i8::MAX,
+                    2 => i8::MIN + 1,
+                    _ => (i as i8).wrapping_mul(13),
+                })
+                .collect();
+            verify_decimal_running::<i8>(&d8, 0, 0);
+
+            let d16: Vec<i16> = (0..len)
+                .map(|i| match i % 6 {
+                    0 => i16::MIN,
+                    1 => i16::MAX,
+                    2 => i16::MIN + 1,
+                    _ => (i as i16).wrapping_mul(311),
+                })
+                .collect();
+            verify_decimal_running::<i16>(&d16, 0, 0);
+
+            // Narrow + wide i32 values (crossing SAFE_I32_LIMIT and i32::MAX/MIN+1).
+            let d32: Vec<i32> = (0..len)
+                .map(|i| match i % 8 {
+                    0 => i32::MIN,
+                    1 => i32::MAX,
+                    2 => i32::MIN + 1,
+                    3 => SAFE_I32_LIMIT,
+                    _ => (i as i32) * 1000 - 500,
+                })
+                .collect();
+            verify_decimal_running::<i32>(&d32, 0, 0);
+            verify_decimal_running::<i32>(&d32, SAFE_I64_SUM + 100, 10);
+
+            // Small + large i64 values (crossing SAFE_I64_LIMIT and SAFE_I64_SUM).
+            let d64: Vec<i64> = (0..len)
+                .map(|i| match i % 9 {
+                    0 => i64::MIN,
+                    1 => i64::MAX,
+                    2 => i64::MIN + 1,
+                    3 => SAFE_I64_LIMIT,
+                    4 => -SAFE_I64_LIMIT,
+                    _ => (i as i64) * 1_000_000 - 500_000,
+                })
+                .collect();
+            verify_decimal_running::<i64>(&d64, 0, 0);
+            verify_decimal_running::<i64>(&d64, SAFE_I64_SUM + 999, 5);
+        }
     }
 }

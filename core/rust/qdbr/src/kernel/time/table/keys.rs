@@ -620,17 +620,50 @@ impl SearchKeys {
     }
 
     #[inline]
-    fn is_memory_tight(&self, count: usize) -> bool {
+    fn is_direct_active(&self) -> bool {
+        self.direct.as_deref().is_some_and(|d| d.is_active)
+    }
+
+    #[inline]
+    fn reclaimable_bytes(&self, count: usize, extra_bytes: usize) -> usize {
+        if self.is_direct_active() {
+            return 0;
+        }
+        let map_bytes = self.keys.as_ref().map_or(0, |k| {
+            let fixed = count.saturating_mul(k.map.keys().stride());
+            k.map
+                .size()
+                .saturating_add(k.map.room_size(count).saturating_sub(fixed))
+        });
+        map_bytes.saturating_add(extra_bytes)
+    }
+
+    #[inline]
+    fn is_memory_tight(&self, count: usize, extra_bytes: usize) -> bool {
+        if self.is_direct_active() {
+            return false;
+        }
         let alloc = self.left.allocator();
-        alloc
-            .query_limit()
-            .is_some_and(|limit| count >= READ_ROWS && !alloc.has_room(limit / 2))
+        alloc.query_limit().is_some_and(|limit| {
+            count >= READ_ROWS
+                && !alloc.has_room(limit / 2)
+                && self.reclaimable_bytes(count, extra_bytes) >= limit / 16
+        })
     }
 
     /// Whether the query has no memory for more keys.
     pub fn is_full(&self) -> bool {
+        self.is_full_with(0)
+    }
+
+    /// Whether the query has no memory for more keys, accounting for `extra_bytes` held by
+    /// associated search state (`HeldRows`, `Track`, `Sweep`) that forgetting keys reclaims.
+    pub(crate) fn is_full_with(&self, extra_bytes: usize) -> bool {
+        if self.is_direct_active() {
+            return false;
+        }
         let count = self.count();
-        count > self.limit() || self.is_memory_tight(count)
+        count > self.limit() || self.is_memory_tight(count, extra_bytes)
     }
 
     /// Starts over when there are many keys, and returns whether it did: then all searches
@@ -638,12 +671,32 @@ impl SearchKeys {
     /// do so again, and keeps twice as many while the query has the memory for them.
     /// `rows_again` are the rows that a search would read again.
     pub fn forget(&mut self, rows_again: u64) -> bool {
+        self.forget_with(rows_again, 0)
+    }
+
+    /// Like [`SearchKeys::forget`], accounting for `extra_bytes` held by associated search state
+    /// (`HeldRows`, `Track`, `Sweep`) that clearing keys and calling `TableSearch::forget`
+    /// reclaims.
+    pub(crate) fn forget_with(&mut self, rows_again: u64, extra_bytes: usize) -> bool {
+        // DirectSymbol holds no `KeyMap` entries; wiping it frees 0 bytes while throwing away
+        // `Track`/`Sweep`/`HeldRows` and causing quadratic rescans.
+        if self.is_direct_active() {
+            return false;
+        }
         let (keys, limit) = (self.count(), self.limit());
-        let mem_tight = self.is_memory_tight(keys);
+        let mem_tight = self.is_memory_tight(keys, extra_bytes);
         if !mem_tight && keys <= self.most.min(limit) {
             return false;
         }
-        if !mem_tight && keys <= limit && rows_again > MAX_READ_AGAIN * self.left_rows {
+        // Preserve the `MAX_READ_AGAIN` anti-quadratic guard unless we exceed `limit`, clearing
+        // reclaims substantial memory (>= limit / 8), or query memory is critically low (< 25%).
+        let alloc = self.left.allocator();
+        let must_reclaim = keys > limit
+            || (mem_tight
+                && alloc.query_limit().is_some_and(|l| {
+                    self.reclaimable_bytes(keys, extra_bytes) >= l / 8 || !alloc.has_room(l / 4)
+                }));
+        if !must_reclaim && rows_again > MAX_READ_AGAIN * self.left_rows {
             self.most = 2 * keys;
             return false;
         }
@@ -923,6 +976,103 @@ mod tests {
         }
         left_batch.end();
         drop(table);
+        assert_eq!(tas.rss_mem_used(), 0);
+    }
+
+    #[test]
+    fn direct_symbol_and_small_keymap_never_thrash_forget_under_tight_memory() {
+        let tas = TestAllocatorState::new().with_memory_tracker();
+        {
+            let alloc = &tas.allocator();
+
+            // 1. DirectSymbol with 600 distinct symbols (>= READ_ROWS = 512) under tight query
+            //    memory: must NEVER claim `is_full()` or wipe on `forget()`, even with large
+            //    `extra_bytes`.
+            let syms: Vec<Vec<u8>> = (0..600).map(|i| utf16(&format!("s{i}"))).collect();
+            let dict = Dictionary::new(syms, 1);
+            let frame = [FrameDesc {
+                first_time: 0,
+                last_time: 100,
+                rows: 10,
+                is_exact: 1,
+            }];
+            let table = unsafe { Table::new(&frame, &[dict.map()], alloc) }.unwrap();
+            let spec = TableKeySpec::new(
+                &[KeyPart { ty: SqlType::SYMBOL, is_null_equal: false }],
+                &[0],
+                alloc,
+            )
+            .unwrap();
+            let mut sk = SearchKeys::new_for_table(&spec, alloc).unwrap();
+            let codes: Vec<u32> = (0..600u32).collect();
+            let desc = ColumnDesc {
+                layout: layout::FIXED,
+                ty: SqlType::SYMBOL.code(),
+                data: codes.as_ptr() as u64,
+                data_size: (codes.len() * 4) as u64,
+                identity_step: 1,
+                symbols: dict.address(),
+                ..ColumnDesc::default()
+            };
+            unsafe { sk.read_left(&spec, &table, &[desc], codes.len(), true) }.unwrap();
+            assert!(sk.direct_symbol().is_some());
+
+            // Pin >50% of query limit via an unrelated allocation so `has_room(limit / 2)` is false.
+            let limit = 4 << 20;
+            tas.set_tracker_limit(limit);
+            let mut hog = AcVec::<u8>::new_in(alloc.clone());
+            hog.resize(limit * 3 / 5, 1).unwrap();
+            assert!(!sk.is_full(), "DirectSymbol must never report is_full");
+            assert!(
+                !sk.is_full_with(limit),
+                "DirectSymbol must never report is_full_with"
+            );
+            assert!(
+                !sk.forget(0),
+                "DirectSymbol must never wipe Track/Sweep/HeldRows on forget()"
+            );
+            assert!(
+                !sk.forget_with(0, limit),
+                "DirectSymbol must never wipe on forget_with()"
+            );
+            assert!(sk.direct_symbol().is_some());
+            drop((hog, sk, spec, table));
+            tas.set_tracker_limit(usize::MAX);
+
+            // 2. Hash KeyMap holding 600 tiny INT keys (~10 KiB) while another operator holds 60%
+            //    of a 4 MiB limit: clearing saves negligible memory (< limit / 16), so
+            //    `is_memory_tight` is false and `forget(rows_again)` respects `MAX_READ_AGAIN`
+            //    instead of thrashing; once associated search state (`extra_bytes`) holds >=
+            //    limit / 8, `is_full_with` and `forget_with` reclaim cleanly to prevent OOM.
+            let int_spec = TableKeySpec::new(
+                &[KeyPart { ty: SqlType::INT, is_null_equal: false }],
+                &[0],
+                alloc,
+            )
+            .unwrap();
+            let int_table = unsafe { Table::new(&frame, &[], alloc) }.unwrap();
+            let mut sk_int = SearchKeys::new_for_table(&int_spec, alloc).unwrap();
+            let ints: Vec<i32> = (0..600i32).collect();
+            let int_desc = ColumnDesc {
+                layout: layout::FIXED,
+                ty: SqlType::INT.code(),
+                data: ints.as_ptr() as u64,
+                data_size: (ints.len() * 4) as u64,
+                identity_step: 1,
+                ..ColumnDesc::default()
+            };
+            unsafe { sk_int.read_left(&int_spec, &int_table, &[int_desc], ints.len(), true) }
+                .unwrap();
+            tas.set_tracker_limit(limit);
+            let mut hog2 = AcVec::<u8>::new_in(alloc.clone());
+            hog2.resize(limit * 3 / 5, 2).unwrap();
+            assert!(!sk_int.is_full());
+            assert!(!sk_int.forget(100_000));
+            assert!(sk_int.is_full_with(limit / 8));
+            assert!(sk_int.forget_with(100_000, limit / 8));
+            drop((hog2, sk_int, int_spec, int_table, dict));
+            tas.set_tracker_limit(usize::MAX);
+        }
         assert_eq!(tas.rss_mem_used(), 0);
     }
 }

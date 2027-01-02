@@ -102,6 +102,21 @@ impl WindowFold for CountRows {
         out.fill(state);
         state
     }
+
+    #[inline(always)]
+    unsafe fn undo_steady_states<S: IsaSimd>(
+        self,
+        simd: S,
+        state: i64,
+        leaving: &(),
+        leave_first: usize,
+        joining: &(),
+        join_first: usize,
+        out: &mut [i64],
+    ) -> i64 {
+        // SAFETY: forwarded to the caller (`State == Out == i64`, `finish(s) == s`).
+        unsafe { self.undo_steady(simd, state, leaving, leave_first, joining, join_first, out) }
+    }
 }
 
 /// 8-lane non-NULL mask extraction for vectorized [`Count`] running and undo loops.
@@ -278,6 +293,21 @@ impl<T: CountLanes> WindowFold for Count<T> {
             *dst = state;
         }
         state
+    }
+
+    #[inline(always)]
+    unsafe fn undo_steady_states<S: IsaSimd>(
+        self,
+        simd: S,
+        state: i64,
+        leaving: &Column<T>,
+        leave_first: usize,
+        joining: &Column<T>,
+        join_first: usize,
+        out: &mut [i64],
+    ) -> i64 {
+        // SAFETY: forwarded to the caller (`State == Out == i64`, `finish(s) == s`).
+        unsafe { self.undo_steady(simd, state, leaving, leave_first, joining, join_first, out) }
     }
 }
 

@@ -296,14 +296,19 @@ impl Build {
     /// # Safety
     /// The descriptors hold what they say, and so does the memory they point at.
     pub unsafe fn next_round(&self, symbols: &[u64], drivers: usize) -> KernelResult<usize> {
-        // SAFETY: forwarded to the caller.
-        unsafe { self.next_round_with_maps(symbols, &[], drivers) }
+        loop {
+            // SAFETY: forwarded to the caller.
+            if let Some(tasks) = unsafe { self.next_round_with_maps_step(symbols, &[], drivers) }? {
+                return Ok(tasks);
+            }
+        }
     }
 
     /// As [`Build::next_round`], with optional pre-built [`SymbolMapDesc`]s per key column.
     ///
     /// # Safety
     /// As for [`Build::next_round`], and any described symbol map lives as long as the table.
+    #[cfg(test)]
     pub unsafe fn next_round_with_maps(
         &self,
         symbols: &[u64],
@@ -320,12 +325,13 @@ impl Build {
         }
     }
 
-    /// Bounded cooperative step of [`Build::next_round_with_maps`]. Returns `Ok(None)` when a
-    /// planning quantum yielded for cancellation checks, `Ok(Some(0))` when the table is ready,
-    /// or `Ok(Some(tasks))` for the next parallel merge round.
+    /// Bounded cooperative step of [`Build::next_round`] with optional pre-built
+    /// [`SymbolMapDesc`]s per key column. Returns `Ok(None)` when a planning quantum yielded for
+    /// cancellation checks, `Ok(Some(0))` when the table is ready, or `Ok(Some(tasks))` for the
+    /// next parallel merge round.
     ///
     /// # Safety
-    /// As for [`Build::next_round_with_maps`].
+    /// As for [`Build::next_round`], and any described symbol map lives as long as the table.
     pub unsafe fn next_round_with_maps_step(
         &self,
         symbols: &[u64],
@@ -2206,7 +2212,6 @@ mod scaling_tests {
                         deferred: None,
                         residual: None,
                         extension: Extension::ByKeys,
-                        is_marked: false,
                         is_counting: false,
                         extremes: None,
                     },
@@ -2317,7 +2322,6 @@ mod scaling_tests {
                                 deferred: None,
                                 residual: None,
                                 extension: Extension::ByKeys,
-                                is_marked: false,
                                 is_counting: false,
                                 extremes: None,
                             },

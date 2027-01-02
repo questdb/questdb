@@ -72,7 +72,6 @@ pub trait MergeKeySpec {
     fn validate(&self, num_cols: usize) -> SpillResult<()>;
 
     /// Decompresses ONLY the key column(s) for one block from `source` into `out_block`.
-    #[allow(clippy::too_many_arguments)]
     fn load_block_from_source(
         &self,
         source: BlockSource<'_>,
@@ -80,7 +79,6 @@ pub trait MergeKeySpec {
         row_count: usize,
         col_dir: &[ColDirEntry],
         io_scratch: &mut AcVec<u8>,
-        raw_scratch: &mut AcVec<u8>,
         out_block: &mut Self::Block,
     ) -> SpillResult<()>;
 
@@ -134,7 +132,6 @@ impl MergeKeySpec for I64AscKey {
         row_count: usize,
         col_dir: &[ColDirEntry],
         io_scratch: &mut AcVec<u8>,
-        raw_scratch: &mut AcVec<u8>,
         out_block: &mut Self::Block,
     ) -> SpillResult<()> {
         let entry = col_dir[self.col_idx];
@@ -150,7 +147,6 @@ impl MergeKeySpec for I64AscKey {
         out_block
             .resize(row_count, 0)
             .map_err(|_| SpillError::out_of_memory())?;
-        let _ = raw_scratch;
         // SAFETY: `[i64]` is POD and aligned; `spill/mod.rs` enforces little-endian targets, so
         // its in-memory representation matches the stored little-endian bytes identically.
         let dst_bytes = unsafe {

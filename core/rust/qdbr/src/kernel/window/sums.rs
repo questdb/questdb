@@ -166,13 +166,124 @@ impl<const IS_MEAN: bool> Fold for FiniteSum<IS_MEAN> {
     }
 }
 
-impl<const IS_MEAN: bool> WindowFold for FiniteSum<IS_MEAN> {
-    type Front = SumsFront;
+/// A `WindowFold<Out = f64>` that fuses an additive zero-sign bias (`+ 0.0` vs `+ -0.0`)
+/// directly into its SIMD `running` and `sliding` loops, eliminating extra scalar passes in
+/// [`StartingAt`].
+pub trait BiasedWindowFold: WindowFold<Out = f64> {
+    /// As [`WindowFold::running`], fusing `+ bias` into each finished output lane.
+    ///
+    /// # Safety
+    /// As for [`WindowFold::running`].
+    #[inline(always)]
+    unsafe fn running_biased<S: IsaSimd>(
+        self,
+        simd: S,
+        state: Self::State,
+        columns: &<Self::Row as Row>::Columns<'_>,
+        first: usize,
+        bias: f64,
+        out: &mut [f64],
+    ) -> Self::State {
+        // SAFETY: forwarded to the caller.
+        let state = unsafe { self.running(simd, state, columns, first, out) };
+        if bias.to_bits() != (-0.0f64).to_bits() {
+            for slot in out {
+                *slot += bias;
+            }
+        }
+        state
+    }
 
-    const SLIDES_BY_PIECE: bool = true;
+    /// As [`WindowFold::sliding`], fusing `+ bias` into each finished output lane.
+    ///
+    /// # Safety
+    /// As for [`WindowFold::sliding`].
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn sliding_biased<S: IsaSimd>(
+        self,
+        simd: S,
+        state: Self::State,
+        columns: &<Self::Row as Row>::Columns<'_>,
+        first: usize,
+        front: &Self::Front,
+        front_start: usize,
+        bias: f64,
+        out: &mut [f64],
+    ) -> Self::State {
+        // SAFETY: forwarded to the caller.
+        let state = unsafe { self.sliding(simd, state, columns, first, front, front_start, out) };
+        if bias.to_bits() != (-0.0f64).to_bits() {
+            for slot in out {
+                *slot += bias;
+            }
+        }
+        state
+    }
+}
+
+impl<const IS_MEAN: bool> BiasedWindowFold for FiniteSum<IS_MEAN> {
+    #[inline(always)]
+    unsafe fn running_biased<S: IsaSimd>(
+        self,
+        simd: S,
+        state: SumState,
+        columns: &Column<f64>,
+        first: usize,
+        bias: f64,
+        out: &mut [f64],
+    ) -> SumState {
+        let values = neighbours(columns, first..first + out.len())
+            .as_chunks::<8>()
+            .0;
+        let done = 8 * values.len();
+        let is_neg_zero = bias.to_bits() == (-0.0f64).to_bits();
+        let mut kept = Sums::splat(state);
+        const ONE_TO_EIGHT: Simd<i64, 8> = Simd::from_array([1, 2, 3, 4, 5, 6, 7, 8]);
+        for (chunk, dst) in values.iter().zip(out.as_chunks_mut::<8>().0) {
+            let v = Simd::from_array(*chunk);
+            let is_value = simd.is_finite_f64(v);
+            let sums = if is_value.all() {
+                Sums {
+                    sum: after(v, -0.0) + kept.sum,
+                    count: kept.count + ONE_TO_EIGHT,
+                }
+            } else {
+                Sums {
+                    sum: after(is_value.select(v, Simd::splat(-0.0)), -0.0) + kept.sum,
+                    count: after(-is_value.to_simd(), 0) + kept.count,
+                }
+            };
+            if simd.is_finite_f64(sums.sum).all() {
+                kept = Sums {
+                    sum: Simd::splat(sums.sum[7]),
+                    count: Simd::splat(sums.count[7]),
+                };
+                *dst = sums.finish::<IS_MEAN>(bias);
+            } else {
+                // Overflow or non-finite running sum: fall back to exact serial order so
+                // cancellation / infinity propagation matches scalar evaluation bit-for-bit.
+                let mut s = kept.first();
+                for (&val, slot) in chunk.iter().zip(dst.iter_mut()) {
+                    s = self.add(s, val);
+                    let res = self.finish(s);
+                    *slot = if is_neg_zero { res } else { res + bias };
+                }
+                kept = Sums::splat(s);
+            }
+        }
+        let mut s = kept.first();
+        for (offset, dst) in out[done..].iter_mut().enumerate() {
+            // SAFETY: forwarded to the caller.
+            s = self.add(s, unsafe { f64::get(columns, first + done + offset) });
+            let res = self.finish(s);
+            *dst = if is_neg_zero { res } else { res + bias };
+        }
+        s
+    }
 
     #[inline(always)]
-    unsafe fn sliding<S: IsaSimd>(
+    unsafe fn sliding_biased<S: IsaSimd>(
         self,
         simd: S,
         state: SumState,
@@ -180,10 +291,12 @@ impl<const IS_MEAN: bool> WindowFold for FiniteSum<IS_MEAN> {
         first: usize,
         front: &SumsFront,
         front_start: usize,
+        bias: f64,
         out: &mut [f64],
     ) -> SumState {
         let values = neighbours(columns, first..first + out.len()).as_chunks().0;
         let done = 8 * values.len();
+        let is_neg_zero = bias.to_bits() == (-0.0f64).to_bits();
         let front_sums = &front.sums[front_start..front_start + out.len()];
         let front_counts = &front.counts[front_start..front_start + out.len()];
         let mut kept = Sums::splat(state);
@@ -205,21 +318,67 @@ impl<const IS_MEAN: bool> WindowFold for FiniteSum<IS_MEAN> {
                 sum: Simd::from_array(*front_sum),
                 count: Simd::from_array(*front_count),
             };
-            *out = front_v.plus(sums).finish::<IS_MEAN>();
+            *out = front_v.plus(sums).finish::<IS_MEAN>(bias);
         }
-        let out = &mut out[done..];
+        let mut tail_state = kept.first();
+        for (offset, dst) in out[done..].iter_mut().enumerate() {
+            // SAFETY: forwarded to the caller.
+            tail_state = self.add(tail_state, unsafe {
+                f64::get(columns, first + done + offset)
+            });
+            let res = self.finish(self.merge(front.get(front_start + done + offset), tail_state));
+            *dst = if is_neg_zero { res } else { res + bias };
+        }
+        tail_state
+    }
+}
+
+impl<const IS_MEAN: bool> WindowFold for FiniteSum<IS_MEAN> {
+    type Front = SumsFront;
+
+    const SLIDES_BY_PIECE: bool = true;
+
+    #[inline(always)]
+    unsafe fn running<S: IsaSimd>(
+        self,
+        simd: S,
+        state: SumState,
+        columns: &Column<f64>,
+        first: usize,
+        out: &mut [f64],
+    ) -> SumState {
         // SAFETY: forwarded to the caller.
-        unsafe {
-            one_by_one_after(
-                self,
-                kept.first(),
-                columns,
-                first + done,
-                front,
-                front_start + done,
-                out,
-            )
-        }
+        unsafe { self.running_biased(simd, state, columns, first, -0.0, out) }
+    }
+
+    #[inline(always)]
+    unsafe fn sliding<S: IsaSimd>(
+        self,
+        simd: S,
+        state: SumState,
+        columns: &Column<f64>,
+        first: usize,
+        front: &SumsFront,
+        front_start: usize,
+        out: &mut [f64],
+    ) -> SumState {
+        // SAFETY: forwarded to the caller.
+        unsafe { self.sliding_biased(simd, state, columns, first, front, front_start, -0.0, out) }
+    }
+
+    #[inline(always)]
+    unsafe fn sliding_states<S: IsaSimd>(
+        self,
+        simd: S,
+        state: SumState,
+        columns: &Column<f64>,
+        first: usize,
+        front: &SumsFront,
+        front_start: usize,
+        out: &mut [SumState],
+    ) -> SumState {
+        // SAFETY: forwarded to the caller.
+        unsafe { RawFiniteSum.sliding(simd, state, columns, first, front, front_start, out) }
     }
 
     #[inline(always)]
@@ -658,6 +817,21 @@ impl WindowFold for RawFiniteSum {
     }
 
     #[inline(always)]
+    unsafe fn sliding_states<S: IsaSimd>(
+        self,
+        simd: S,
+        state: SumState,
+        columns: &Column<f64>,
+        first: usize,
+        front: &SumsFront,
+        front_start: usize,
+        out: &mut [SumState],
+    ) -> SumState {
+        // SAFETY: forwarded to the caller.
+        unsafe { self.sliding(simd, state, columns, first, front, front_start, out) }
+    }
+
+    #[inline(always)]
     unsafe fn back<S: IsaSimd>(
         self,
         simd: S,
@@ -714,13 +888,49 @@ impl Fold for PlainSum {
     }
 }
 
-impl WindowFold for PlainSum {
-    type Front = PlainFront<f64>;
-
-    const SLIDES_BY_PIECE: bool = true;
+impl BiasedWindowFold for PlainSum {
+    #[inline(always)]
+    unsafe fn running_biased<S: IsaSimd>(
+        self,
+        simd: S,
+        state: f64,
+        columns: &Column<f64>,
+        first: usize,
+        bias: f64,
+        out: &mut [f64],
+    ) -> f64 {
+        let values = neighbours(columns, first..first + out.len())
+            .as_chunks::<8>()
+            .0;
+        let done = 8 * values.len();
+        let is_neg_zero = bias.to_bits() == (-0.0f64).to_bits();
+        let bias_v = Simd::<f64, 8>::splat(bias);
+        let mut kept = Simd::splat(state);
+        for (&chunk, dst) in values.iter().zip(out.as_chunks_mut::<8>().0) {
+            let sums = after(Simd::from_array(chunk), -0.0) + kept;
+            if simd.is_finite_f64(sums).all() {
+                kept = Simd::splat(sums[7]);
+                *dst = if is_neg_zero { sums } else { sums + bias_v }.to_array();
+            } else {
+                let mut s = kept[0];
+                for (val, slot) in chunk.into_iter().zip(dst.iter_mut()) {
+                    s += val;
+                    *slot = if is_neg_zero { s } else { s + bias };
+                }
+                kept = Simd::splat(s);
+            }
+        }
+        let mut s = kept[0];
+        for (offset, dst) in out[done..].iter_mut().enumerate() {
+            // SAFETY: forwarded to the caller.
+            s += unsafe { f64::get(columns, first + done + offset) };
+            *dst = if is_neg_zero { s } else { s + bias };
+        }
+        s
+    }
 
     #[inline(always)]
-    unsafe fn sliding<S: IsaSimd>(
+    unsafe fn sliding_biased<S: IsaSimd>(
         self,
         _simd: S,
         state: f64,
@@ -728,31 +938,79 @@ impl WindowFold for PlainSum {
         first: usize,
         front: &PlainFront<f64>,
         front_start: usize,
+        bias: f64,
         out: &mut [f64],
     ) -> f64 {
         let values = neighbours(columns, first..first + out.len()).as_chunks().0;
         let done = 8 * values.len();
+        let is_neg_zero = bias.to_bits() == (-0.0f64).to_bits();
+        let bias_v = Simd::<f64, 8>::splat(bias);
         let front_slice = &front.as_slice()[front_start..front_start + out.len()];
         let mut kept = Simd::splat(state);
         let frames = values.iter().zip(front_slice.as_chunks().0);
         for ((&values, &front), out) in frames.zip(out.as_chunks_mut().0) {
             let sums = after(Simd::from_array(values), -0.0) + kept;
             kept = Simd::splat(sums[7]);
-            *out = (Simd::from_array(front) + sums).to_array();
+            let total = Simd::from_array(front) + sums;
+            *out = if is_neg_zero { total } else { total + bias_v }.to_array();
         }
-        let out = &mut out[done..];
+        let mut tail_state = kept[0];
+        for (offset, dst) in out[done..].iter_mut().enumerate() {
+            // SAFETY: forwarded to the caller.
+            tail_state += unsafe { f64::get(columns, first + done + offset) };
+            let total = front.get(front_start + done + offset) + tail_state;
+            *dst = if is_neg_zero { total } else { total + bias };
+        }
+        tail_state
+    }
+}
+
+impl WindowFold for PlainSum {
+    type Front = PlainFront<f64>;
+
+    const SLIDES_BY_PIECE: bool = true;
+
+    #[inline(always)]
+    unsafe fn running<S: IsaSimd>(
+        self,
+        simd: S,
+        state: f64,
+        columns: &Column<f64>,
+        first: usize,
+        out: &mut [f64],
+    ) -> f64 {
         // SAFETY: forwarded to the caller.
-        unsafe {
-            one_by_one_after(
-                self,
-                kept[0],
-                columns,
-                first + done,
-                front,
-                front_start + done,
-                out,
-            )
-        }
+        unsafe { self.running_biased(simd, state, columns, first, -0.0, out) }
+    }
+
+    #[inline(always)]
+    unsafe fn sliding<S: IsaSimd>(
+        self,
+        simd: S,
+        state: f64,
+        columns: &Column<f64>,
+        first: usize,
+        front: &PlainFront<f64>,
+        front_start: usize,
+        out: &mut [f64],
+    ) -> f64 {
+        // SAFETY: forwarded to the caller.
+        unsafe { self.sliding_biased(simd, state, columns, first, front, front_start, -0.0, out) }
+    }
+
+    #[inline(always)]
+    unsafe fn sliding_states<S: IsaSimd>(
+        self,
+        simd: S,
+        state: f64,
+        columns: &Column<f64>,
+        first: usize,
+        front: &PlainFront<f64>,
+        front_start: usize,
+        out: &mut [f64],
+    ) -> f64 {
+        // SAFETY: forwarded to the caller.
+        unsafe { self.sliding(simd, state, columns, first, front, front_start, out) }
     }
 
     #[inline(always)]
@@ -851,10 +1109,15 @@ impl Sums {
     }
 
     #[inline(always)]
-    fn finish<const IS_MEAN: bool>(self) -> [f64; 8] {
+    fn finish<const IS_MEAN: bool>(self, zero: f64) -> [f64; 8] {
         let result = match IS_MEAN {
             true => self.sum / self.count.cast(),
             false => self.sum,
+        };
+        let result = if zero.to_bits() == (-0.0f64).to_bits() {
+            result
+        } else {
+            result + Simd::splat(zero)
         };
         let is_empty = self.count.simd_eq(Simd::splat(0));
         is_empty.select(Simd::splat(f64::NAN), result).to_array()
@@ -903,7 +1166,14 @@ impl<F: Fold<Out = f64>> Fold for StartingAt<F> {
     }
 }
 
-impl<F: WindowFold + Fold<Out = f64>> WindowFold for StartingAt<F> {
+impl BiasedWindowFold for crate::kernel::agg::sum::SumCompensated<crate::kernel::agg::sum::Kahan> {}
+
+impl BiasedWindowFold
+    for crate::kernel::agg::sum::SumCompensated<crate::kernel::agg::sum::WindowKahan>
+{
+}
+
+impl<F: BiasedWindowFold> WindowFold for StartingAt<F> {
     type Front = F::Front;
 
     const SLIDES_BY_PIECE: bool = F::SLIDES_BY_PIECE;
@@ -911,6 +1181,22 @@ impl<F: WindowFold + Fold<Out = f64>> WindowFold for StartingAt<F> {
     #[inline(always)]
     fn finish_later(self, state: F::State) -> f64 {
         self.sum.finish(state) + self.later
+    }
+
+    #[inline(always)]
+    unsafe fn running<S: IsaSimd>(
+        self,
+        simd: S,
+        state: F::State,
+        columns: &<F::Row as Row>::Columns<'_>,
+        first: usize,
+        out: &mut [f64],
+    ) -> F::State {
+        // SAFETY: forwarded to the caller.
+        unsafe {
+            self.sum
+                .running_biased(simd, state, columns, first, self.start, out)
+        }
     }
 
     #[inline(always)]
@@ -925,14 +1211,36 @@ impl<F: WindowFold + Fold<Out = f64>> WindowFold for StartingAt<F> {
         out: &mut [f64],
     ) -> F::State {
         // SAFETY: forwarded to the caller.
-        let state = unsafe {
-            self.sum
-                .sliding(simd, state, columns, first, front, front_start, out)
-        };
-        for out in out {
-            *out += self.later;
+        unsafe {
+            self.sum.sliding_biased(
+                simd,
+                state,
+                columns,
+                first,
+                front,
+                front_start,
+                self.later,
+                out,
+            )
         }
-        state
+    }
+
+    #[inline(always)]
+    unsafe fn sliding_states<S: IsaSimd>(
+        self,
+        simd: S,
+        state: F::State,
+        columns: &<F::Row as Row>::Columns<'_>,
+        first: usize,
+        front: &F::Front,
+        front_start: usize,
+        out: &mut [F::State],
+    ) -> F::State {
+        // SAFETY: forwarded to the caller.
+        unsafe {
+            self.sum
+                .sliding_states(simd, state, columns, first, front, front_start, out)
+        }
     }
 
     #[inline(always)]
@@ -961,6 +1269,16 @@ impl<const IS_MEAN: bool> Counted for StartingAt<FiniteSum<IS_MEAN>> {
     #[inline(always)]
     fn has_value(row: f64) -> bool {
         FiniteSum::<IS_MEAN>::has_value(row)
+    }
+
+    #[inline(always)]
+    unsafe fn has_values_slice<S: IsaSimd>(
+        simd: S,
+        columns: &Column<f64>,
+        range: Range<usize>,
+    ) -> bool {
+        // SAFETY: forwarded to the caller.
+        unsafe { FiniteSum::<IS_MEAN>::has_values_slice(simd, columns, range) }
     }
 
     #[inline(always)]
@@ -1232,7 +1550,170 @@ mod tests {
                         is_exact,
                         &alloc,
                     );
+                    check_fold(
+                        StartingAt { start: -0.0, later: 0.0, sum: FiniteSum::<false> },
+                        &col,
+                        front_start,
+                        width,
+                        is_exact,
+                        &alloc,
+                    );
+                    check_fold(
+                        StartingAt { start: -0.0, later: 0.0, sum: FiniteSum::<true> },
+                        &col,
+                        front_start,
+                        width,
+                        is_exact,
+                        &alloc,
+                    );
                 }
+            }
+        }
+    }
+
+    struct RunTest<'a, F: WindowFold<Row = f64, Out = f64>> {
+        fold: F,
+        col: &'a Column<'a, f64>,
+        state: F::State,
+        out: &'a mut [f64],
+    }
+
+    impl<F: WindowFold<Row = f64, Out = f64>> SimdTask for RunTest<'_, F> {
+        type Output = F::State;
+
+        #[inline(always)]
+        fn run<S: IsaSimd>(self, simd: S) -> F::State {
+            // SAFETY: `col` has `out.len()` dense rows.
+            unsafe { self.fold.running(simd, self.state, self.col, 0, self.out) }
+        }
+    }
+
+    struct HasValuesTest<'a> {
+        col: &'a Column<'a, f64>,
+        range: Range<usize>,
+    }
+
+    impl SimdTask for HasValuesTest<'_> {
+        type Output = (bool, bool);
+
+        #[inline(always)]
+        fn run<S: IsaSimd>(self, simd: S) -> (bool, bool) {
+            // SAFETY: `range` lies inside `self.col`.
+            unsafe {
+                (
+                    StartingAt::<FiniteSum<false>>::has_values_slice(
+                        simd,
+                        self.col,
+                        self.range.clone(),
+                    ),
+                    FiniteSum::<false>::has_values_slice(simd, self.col, self.range),
+                )
+            }
+        }
+    }
+
+    #[test]
+    fn running_simd_and_starting_at_has_values_slice_match_scalar() {
+        let tas = TestAllocatorState::new();
+        let alloc = tas.allocator();
+        let patterns: &[&[f64]] = &[
+            &[1.0, 2.5, -0.5, 4.0, -0.0, 0.0, 8.25, -3.75, 0.5],
+            &[-0.0, -0.0, -0.0, -0.0, -0.0, -0.0, -0.0, -0.0, -0.0],
+            &[
+                f64::NAN,
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+                -0.0,
+                1.5,
+                f64::NAN,
+                2.5,
+                -4.0,
+                0.0,
+            ],
+            &[
+                f64::MAX * 0.75,
+                f64::MAX * 0.75,
+                -f64::MAX * 0.75,
+                1.0,
+                2.0,
+                3.0,
+                4.0,
+                5.0,
+                6.0,
+            ],
+        ];
+        for (p_idx, pattern) in patterns.iter().enumerate() {
+            for len in [0usize, 1, 7, 8, 9, 16, 25] {
+                let mut vec = OwnedVector::new(8, alloc.clone());
+                let dst = vec.dense::<f64>(len).unwrap();
+                for (i, slot) in dst.iter_mut().enumerate() {
+                    *slot = pattern[i % pattern.len()];
+                }
+                let col = Column::<f64>::of(&vec, Sel::All(len)).unwrap();
+
+                for tier in Isa::ALL.iter().filter_map(|&isa| Tier::new(isa).ok()) {
+                    let (a, b) = dispatch(tier, HasValuesTest { col: &col, range: 0..len });
+                    let expected = (0..len).all(|i| pattern[i % pattern.len()].is_finite());
+                    assert_eq!(a, expected);
+                    assert_eq!(b, expected);
+                }
+
+                fn check_running<F: WindowFold<Row = f64, Out = f64>>(
+                    fold: F,
+                    col: &Column<f64>,
+                    len: usize,
+                    p_idx: usize,
+                ) {
+                    let mut expected = vec![0.0f64; len];
+                    // SAFETY: `col` has `len` dense rows.
+                    unsafe {
+                        crate::kernel::window::running::one_by_one(
+                            fold,
+                            fold.empty(),
+                            col,
+                            0,
+                            &mut expected,
+                        );
+                    }
+                    for tier in Isa::ALL.iter().filter_map(|&isa| Tier::new(isa).ok()) {
+                        let mut actual = vec![0.0f64; len];
+                        dispatch(
+                            tier,
+                            RunTest { fold, col, state: fold.empty(), out: &mut actual },
+                        );
+                        for i in 0..len {
+                            assert_eq!(
+                                actual[i].to_bits(),
+                                expected[i].to_bits(),
+                                "tier={} p_idx={p_idx} len={len} i={i}: got={} exp={}",
+                                tier.isa().name(),
+                                actual[i],
+                                expected[i]
+                            );
+                        }
+                    }
+                }
+
+                check_running(FiniteSum::<false>, &col, len, p_idx);
+                check_running(FiniteSum::<true>, &col, len, p_idx);
+                check_running(
+                    StartingAt { start: 0.0, later: 0.0, sum: FiniteSum::<false> },
+                    &col,
+                    len,
+                    p_idx,
+                );
+                check_running(
+                    StartingAt { start: -0.0, later: 0.0, sum: FiniteSum::<false> },
+                    &col,
+                    len,
+                    p_idx,
+                );
+                check_running(
+                    StartingAt { start: 0.0, later: 0.0, sum: FiniteSum::<true> },
+                    &col,
+                    len,
+                    p_idx,
+                );
             }
         }
     }

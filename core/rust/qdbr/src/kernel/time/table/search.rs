@@ -1979,6 +1979,20 @@ impl TableSearch {
         (self.read_back, self.read_below) = (0, 0);
     }
 
+    /// Approximate bytes held in `HeldRows`, `Track`, and `Sweep` that forgetting keys reclaims.
+    pub(crate) fn reclaimable_bytes(&self) -> usize {
+        self.held
+            .reclaimable_bytes()
+            .saturating_add(self.track.approx_bytes())
+            .saturating_add(
+                self.sweep
+                    .latest
+                    .len()
+                    .saturating_mul(mem::size_of::<u32>()),
+            )
+            .saturating_add(self.sweep.pairs.len().saturating_mul(mem::size_of::<u64>()))
+    }
+
     pub(super) fn is_keyed(&self) -> bool {
         self.spec.is_keyed()
     }
@@ -3462,8 +3476,9 @@ impl TableSearch {
         while *pos < target_end {
             if *pos >= *chunk_end {
                 let read_len = (max_end - *pos).min(READ_ROWS);
-                let is_learning =
-                    self.sweep.is_complete && keys.count() < max_learn && !keys.is_full();
+                let is_learning = self.sweep.is_complete
+                    && keys.count() < max_learn
+                    && !keys.is_full_with(self.reclaimable_bytes());
                 if !is_learning {
                     self.sweep.is_complete = false;
                 }
@@ -4402,7 +4417,7 @@ impl TableSearch {
         let first = (low - self.frame_start) as usize;
         self.bound = times[first.saturating_sub(1)];
         if self.targets.left == 0 {
-            if keys.is_full() {
+            if keys.is_full_with(self.reclaimable_bytes()) {
                 // the table has more keys than the query has memory for
                 self.end_learning()?;
                 self.may_learn = false;

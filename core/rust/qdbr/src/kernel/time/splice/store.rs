@@ -227,6 +227,16 @@ impl SpliceStore {
             .position(|&(col, _)| col == orig_col)
     }
 
+    pub(crate) fn time_field(&self) -> u32 {
+        self.field_of(self.time.0).unwrap_or(0) as u32
+    }
+
+    pub(crate) fn has_null_time_error(&self) -> bool {
+        self.chunks
+            .last()
+            .is_some_and(|c| c.has_failed_time && c.max_ts == NULL_TIME)
+    }
+
     pub(crate) fn upper_bound_pub(&self, target: i64) -> (usize, usize) {
         self.upper_bound(target)
     }
@@ -516,7 +526,7 @@ impl SpliceStoreDriver {
 
         self.scratch_times.clear();
         self.scratch_times.reserve(rows)?;
-        let first_err_row = time_errors.first().map(|e| e.row as usize);
+        let first_err_row = time_errors.iter().map(|e| e.row as usize).min();
         let mut new_leading_failed = 0usize;
         let mut hit_failed_time = false;
         let mut hit_order_error = false;

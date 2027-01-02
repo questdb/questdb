@@ -940,7 +940,7 @@ fn emit_bloom_masks<S: Simd, M: MaskSink>(
     sparse: Option<(&[u16; 32], usize)>,
 ) {
     if let Some((packed_pos, k)) = sparse {
-        let (mut rem, mut bm) = (bloom.probe_word(&hashes[..k], k), [0u64; 4]);
+        let (mut rem, mut bm) = (bloom.probe_word_simd(simd, &hashes[..k], k), [0u64; 4]);
         while rem != 0 {
             let pos = packed_pos[rem.trailing_zeros() as usize] as usize;
             rem &= rem - 1;
@@ -961,7 +961,8 @@ fn emit_bloom_masks<S: Simd, M: MaskSink>(
         let m = if in_range[w] == 0 {
             null_mask[w]
         } else {
-            (bloom.probe_word(&hashes[w_off..chunk_len], w_len) & in_range[w]) | null_mask[w]
+            (bloom.probe_word_simd(simd, &hashes[w_off..chunk_len], w_len) & in_range[w])
+                | null_mask[w]
         };
         sink.emit(simd, m, base + w_off, w_len);
     }

@@ -316,7 +316,6 @@ fn wide_linked_build_breach_leaves_nothing_behind() {
         numbers_near_keys: false,
         residual: None,
         extension: crate::kernel::join::Extension::ByKeys,
-        is_marked: false,
         is_counting: false,
         has_extremes: false,
     };

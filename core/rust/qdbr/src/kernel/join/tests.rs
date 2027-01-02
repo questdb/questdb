@@ -268,7 +268,6 @@ struct NestedLoop<'a> {
     probe: &'a Relation,
     build: &'a Relation,
     output: Vec<(usize, SqlType)>,
-    is_marked: bool,
     /// Whether a join of pairs returns the row of either side when it matches none.
     returns_probe: &'a dyn Fn(usize) -> bool,
     returns_build: &'a dyn Fn(usize) -> bool,
@@ -293,13 +292,9 @@ impl NestedLoop<'_> {
             let columns = self.output.iter();
             columns.map(|&(column, _)| row[column].clone()).collect()
         };
-        let mark = |is_marked: bool| Some(vec![is_marked as u8]);
-        let mut add = |probe: &Row, build: Row, has_build: bool| {
+        let mut add = |probe: &Row, build: Row| {
             let mut row = probe.clone();
             row.extend(build);
-            if self.is_marked {
-                row.push(mark(has_build));
-            }
             expected.rows.push(row);
         };
         for (i, probe_row) in probe.iter().enumerate() {
@@ -317,7 +312,7 @@ impl NestedLoop<'_> {
                         is_matched = true;
                         is_build_matched[j] = true;
                         if matches!(self.kind, JoinKind::Pairs { .. }) {
-                            add(probe_row, picked(build_row), true);
+                            add(probe_row, picked(build_row));
                         }
                     }
                 }
@@ -328,11 +323,11 @@ impl NestedLoop<'_> {
             match self.kind {
                 JoinKind::Pairs { .. } => {
                     if !is_matched && !is_failed && (self.returns_probe)(i) {
-                        add(probe_row, null_build.clone(), false);
+                        add(probe_row, null_build.clone());
                     }
                 }
-                JoinKind::Semi if is_matched => add(probe_row, vec![], true),
-                JoinKind::Anti if !is_matched && !is_failed => add(probe_row, vec![], false),
+                JoinKind::Semi if is_matched => add(probe_row, vec![]),
+                JoinKind::Anti if !is_matched && !is_failed => add(probe_row, vec![]),
                 _ => {}
             }
         }
@@ -346,7 +341,7 @@ impl NestedLoop<'_> {
                 _ => false,
             };
             if is_returned {
-                add(&null_probe, picked(row), true);
+                add(&null_probe, picked(row));
             }
         }
         expected

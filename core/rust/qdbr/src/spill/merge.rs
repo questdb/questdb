@@ -37,7 +37,7 @@
 //! - [`GroupedPicks`] packs `(out_row, row_in_block)` contiguously by `slice_idx` once per
 //!   chunk so [`SpillMergeCursor::materialize_column`] decompresses each active spill block
 //!   at most once per column (`O(1)` block RAM), uses const-generic `1/2/4/8/16`-byte
-//!   fixed scatter, and may run concurrently across Rayon workers.
+//!   fixed scatter, and may run concurrently across worker threads.
 
 use std::cmp::Ordering as CmpOrdering;
 use std::ptr;
@@ -100,7 +100,7 @@ fn trim_acvec_cap(buf: &mut AcVec<u8>, cap_bytes: usize) {
 }
 
 /// Reusable slice-grouped row picks computed ONCE per K-way merge chunk and shared read-only
-/// across all columns (including concurrently across Rayon worker threads).
+/// across all columns (including concurrently across worker threads).
 ///
 /// Packs `(out_row, row_in_block)` contiguously by `slice_idx` via a 2-pass linear counting sort
 /// so every column decompresses each active spill block strictly once (`O(1)` block RAM) without
@@ -270,7 +270,6 @@ pub struct SpillMergeCursor<K: MergeKeySpec> {
     tree_leaves: usize,
     header_scratch: Vec<u8>,
     io_scratch: AcVec<u8>,
-    raw_scratch: AcVec<u8>,
     poisoned: bool,
 }
 
@@ -325,7 +324,6 @@ impl<K: MergeKeySpec> SpillMergeCursor<K> {
 
         let mut header_scratch = Vec::new();
         let mut io_scratch = AcVec::new_in(allocator.clone());
-        let mut raw_scratch = AcVec::new_in(allocator.clone());
         let mut runs = Vec::with_capacity(run_inputs.len());
 
         for (file_idx, meta) in run_inputs {
@@ -357,7 +355,6 @@ impl<K: MergeKeySpec> SpillMergeCursor<K> {
                 block0.row_count as usize,
                 &col_dir,
                 &mut io_scratch,
-                &mut raw_scratch,
                 &mut key_block,
             )?;
             runs.push(RunStreamState {
@@ -430,7 +427,6 @@ impl<K: MergeKeySpec> SpillMergeCursor<K> {
             tree_leaves,
             header_scratch,
             io_scratch,
-            raw_scratch,
             poisoned: false,
         })
     }
@@ -509,6 +505,7 @@ impl<K: MergeKeySpec> SpillMergeCursor<K> {
                     if (produced & 4095) == 0 {
                         if let Some(flag) = cancel_flag {
                             if flag.load(Ordering::Relaxed) {
+                                self.poisoned = true;
                                 return Err(SpillError::cancelled(
                                     "columnar K-way merge cancelled",
                                 ));
@@ -516,7 +513,10 @@ impl<K: MergeKeySpec> SpillMergeCursor<K> {
                         }
                     }
                     let row = run.row_in_block;
-                    on_pick(&run.key_block, row)?;
+                    if let Err(err) = on_pick(&run.key_block, row) {
+                        self.poisoned = true;
+                        return Err(err);
+                    }
                     picks.push(RowPick { slice_idx: slice_id, row_in_block: row as u32 });
                     run.row_in_block = row + 1;
                     produced += 1;
@@ -558,7 +558,6 @@ impl<K: MergeKeySpec> SpillMergeCursor<K> {
                             next_block.row_count as usize,
                             &run.col_dir,
                             &mut self.io_scratch,
-                            &mut self.raw_scratch,
                             &mut run.key_block,
                         ) {
                             self.poisoned = true;
@@ -590,6 +589,7 @@ impl<K: MergeKeySpec> SpillMergeCursor<K> {
             if (produced & 4095) == 0 {
                 if let Some(flag) = cancel_flag {
                     if flag.load(Ordering::Relaxed) {
+                        self.poisoned = true;
                         return Err(SpillError::cancelled("columnar K-way merge cancelled"));
                     }
                 }
@@ -600,7 +600,10 @@ impl<K: MergeKeySpec> SpillMergeCursor<K> {
             }
             let run = &mut self.runs[win_idx as usize];
             let row = run.row_in_block;
-            on_pick(&run.key_block, row)?;
+            if let Err(err) = on_pick(&run.key_block, row) {
+                self.poisoned = true;
+                return Err(err);
+            }
 
             if run.active_slice_id == u32::MAX {
                 let slice_id = active_slices.len() as u32;
@@ -664,7 +667,6 @@ impl<K: MergeKeySpec> SpillMergeCursor<K> {
                         next_block.row_count as usize,
                         &run.col_dir,
                         &mut self.io_scratch,
-                        &mut self.raw_scratch,
                         &mut run.key_block,
                     ) {
                         self.tree[0] = TreeNode::empty();
@@ -706,7 +708,7 @@ impl<K: MergeKeySpec> SpillMergeCursor<K> {
     /// column buffers, optionally applying per-worker `i32` symbol remapping
     /// (`worker_sym_remaps[worker_id]`).
     ///
-    /// Thread-safe on `&self`: multiple Rayon workers may invoke this concurrently for distinct
+    /// Thread-safe on `&self`: multiple worker threads may invoke this concurrently for distinct
     /// columns sharing the same `&GroupedPicks` and `&[ActiveBlockSlice]`.
     #[allow(clippy::too_many_arguments)]
     pub fn materialize_column(

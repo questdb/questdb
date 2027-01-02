@@ -90,6 +90,16 @@ impl Spreading {
         partitioning: Partitioning,
         mut collected: AcVec<Collected>,
     ) -> KernelResult<Self> {
+        // Order finished drivers deterministically by their earliest input batch token so
+        // non-associative merges (such as floating-point `sum(x) OVER (PARTITION BY k)` in
+        // `is_total` mode) never depend on OS thread finish order.
+        collected.sort_unstable_by_key(|own| {
+            own.batches
+                .iter()
+                .map(|b| b.first_token)
+                .min()
+                .unwrap_or(u64::MAX)
+        });
         let allocator = collected.allocator().clone();
         let workers = collected.len().max(1);
         let tier = Tier::detect();
@@ -263,7 +273,9 @@ struct Evaluation {
     /// Active counting-sort state during `CountHist` and `CountScatter`, dropped right after.
     counted: Option<Counted>,
     /// By global input row index: sorted destination position in `table` for counted mode.
-    places: Option<Shared<u32>>,
+    places: RwLock<Option<Shared<u32>>>,
+    /// Immutable flag set once `places` is populated so `free_parts()` stays constant during teardown.
+    has_places: bool,
     is_rising: bool,
     /// By order, once the values are in place: how each order is obtained.
     plans: AcVec<OrderPlan>,
@@ -361,7 +373,8 @@ impl Evaluation {
             batches,
             table,
             counted,
-            places: None,
+            places: RwLock::new(None),
+            has_places: false,
             // no total depends on the order
             is_rising: is_rising || is_in_columns || spec.is_total,
             plans: AcVec::new_in(allocator.clone()),
@@ -438,7 +451,8 @@ impl Evaluation {
                     sources, partitions, &allocator,
                 )))?;
             }
-            self.places = Some(places);
+            *self.places.write().unwrap_or_else(PoisonError::into_inner) = Some(places);
+            self.has_places = true;
         }
         let is_first = match self.phase {
             Phase::Groups => false,
@@ -485,7 +499,12 @@ impl Evaluation {
     fn find_failed(&mut self, spec: &WindowSpec) -> KernelResult<()> {
         let storage = self.table.as_ref().map_or(Storage::Rows, Storage::Columns);
         // SAFETY: `Phase::CountScatter` populated `places` before `find_failed` runs.
-        let places = self.places.as_ref().map(|p| unsafe { p.read() });
+        let places = self
+            .places
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .map(|p| unsafe { p.read() });
         for placed in self.batches.iter() {
             for (row, cell) in self.batches.failed(placed) {
                 let Some(field) = spec
@@ -986,9 +1005,9 @@ impl Evaluation {
             };
         };
         let rows = placed.first..placed.first + placed.batch.rows;
+        let places_guard = self.places.read().unwrap_or_else(PoisonError::into_inner);
         // SAFETY: `Phase::CountScatter` populated `places` and nothing writes it during reading.
-        let batch_places = self
-            .places
+        let batch_places = places_guard
             .as_ref()
             .map(|places| unsafe { &places.read()[rows.clone()] });
         for &field in fields {
@@ -1134,13 +1153,17 @@ impl WindowExecution {
     }
 
     /// Number of independently freeable bulk parts in a completed execution (0 before completion).
-    /// Layout is immutable once built: `0..table_cols` = unpartitioned column buffers,
-    /// `table_cols..+drivers` = per-driver batch arenas/shared outputs, rest = partition groups.
+    /// Layout is immutable once built: `0..table_cols` = unpartitioned/counted column buffers,
+    /// `table_cols..+drivers` = per-driver batch arenas/shared outputs, next = partition groups,
+    /// and trailing slot (when `eval.has_places`) = counted-mode `places` index buffer.
     pub fn free_parts(&self) -> usize {
         match self.rounds.result() {
             Ok(eval) => {
                 let table_cols = eval.table.as_ref().map_or(0, Table::column_count);
-                table_cols + eval.batches.driver_count() + eval.groups.len()
+                table_cols
+                    + eval.batches.driver_count()
+                    + eval.groups.len()
+                    + usize::from(eval.has_places)
             }
             Err(_) => 0,
         }
@@ -1162,7 +1185,13 @@ impl WindowExecution {
                     .allocated_bytes()
             })
             .sum();
-        table_bytes + batch_bytes + group_bytes
+        let places_bytes = eval
+            .places
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .map_or(0, Shared::allocated_bytes);
+        table_bytes + batch_bytes + group_bytes + places_bytes
     }
 
     /// Frees bulk memory of freeable part `part` once all readers have stopped.
@@ -1189,6 +1218,8 @@ impl WindowExecution {
                 .write()
                 .unwrap_or_else(PoisonError::into_inner)
                 .free();
+        } else if eval.has_places && part == table_cols + drivers + groups {
+            *eval.places.write().unwrap_or_else(PoisonError::into_inner) = None;
         } else {
             return Err(KernelError::invalid(format!(
                 "no free part {part} of a window"

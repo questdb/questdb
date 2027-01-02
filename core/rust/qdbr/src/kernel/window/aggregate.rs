@@ -195,6 +195,38 @@ pub trait WindowFold: Fold<State: Send + Sync> {
         state
     }
 
+    /// Steady 1-in, 1-out sliding step for folds with [`WindowFold::HAS_UNDO`] writing raw
+    /// [`Fold::State`] values (used by `EXCLUDE` frames so they retain 8-lane SIMD).
+    ///
+    /// # Safety
+    /// `leaving` has `out.len()` readable rows from `leave_first`, and `joining` has `out.len()`
+    /// readable rows from `join_first`.
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn undo_steady_states<S: Simd>(
+        self,
+        _simd: S,
+        mut state: Self::State,
+        leaving: &<Self::Row as Row>::Columns<'_>,
+        leave_first: usize,
+        joining: &<Self::Row as Row>::Columns<'_>,
+        join_first: usize,
+        out: &mut [Self::State],
+    ) -> Self::State {
+        for (offset, out) in out.iter_mut().enumerate() {
+            // SAFETY: forwarded to the caller.
+            let (old, new) = unsafe {
+                (
+                    Self::Row::get(leaving, leave_first + offset),
+                    Self::Row::get(joining, join_first + offset),
+                )
+            };
+            state = self.undo(self.add(state, new), old);
+            *out = state;
+        }
+        state
+    }
+
     /// Whether bounded ROWS frames of a stream without a PARTITION BY are faster piece by piece in
     /// [`Single`](crate::kernel::window::stream::single::Single) than in a queue, as the fold takes
     /// vectors or undoes rows.
@@ -250,6 +282,31 @@ pub trait WindowFold: Fold<State: Send + Sync> {
     ) -> Self::State {
         // SAFETY: forwarded to the caller.
         unsafe { one_by_one_after(self, state, columns, first, front, front_start, out) }
+    }
+
+    /// The same for frames that slide, writing raw [`Fold::State`] values (used by `EXCLUDE`
+    /// frames so they retain 8-lane SIMD).
+    ///
+    /// # Safety
+    /// As for [`WindowFold::sliding`].
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn sliding_states<S: Simd>(
+        self,
+        _simd: S,
+        mut state: Self::State,
+        columns: &<Self::Row as Row>::Columns<'_>,
+        first: usize,
+        front: &Self::Front,
+        front_start: usize,
+        out: &mut [Self::State],
+    ) -> Self::State {
+        for (offset, out) in out.iter_mut().enumerate() {
+            // SAFETY: forwarded to the caller.
+            state = self.add(state, unsafe { Self::Row::get(columns, first + offset) });
+            *out = self.merge(front.get(front_start + offset), state);
+        }
+        state
     }
 
     /// Adds a row for each of the first `len` slots of `states`, the last one first, and writes
@@ -1718,11 +1775,11 @@ impl<F: WindowFold> Slide<F> {
         out: &mut [F::Out],
     ) -> KernelResult<()> {
         if const { F::HAS_UNDO } {
-            self.undo::<S, true>(simd, source, start, bounds, cache, out)
+            self.undo_into::<S, OutSink, true>(simd, source, Some(start), bounds, cache, out)
         } else if self.is_open {
-            self.undo::<S, false>(simd, source, start, bounds, cache, out)
+            self.undo_into::<S, OutSink, false>(simd, source, Some(start), bounds, cache, out)
         } else {
-            self.stack(simd, source, start, bounds, cache, out)
+            self.stack_into::<S, OutSink>(simd, source, Some(start), bounds, cache, out)
         }
     }
 
@@ -1768,16 +1825,17 @@ impl<F: WindowFold> Slide<F> {
                 ))
     }
 
-    /// As [`Slide::run`], by the two stacks.
+    /// As [`Slide::run`], by the two stacks, writing into `Sink::Item` (`F::Out` via [`OutSink`]
+    /// or raw `F::State` via [`StateSink`]) with shared `is_steady` SIMD acceleration.
     #[inline(always)]
-    fn stack<S: Simd>(
+    fn stack_into<S: Simd, K: SlideSink<F>>(
         &mut self,
         simd: S,
         source: Source<F>,
-        start: usize,
+        start: Option<usize>,
         (from, to): (&[usize], &[usize]),
         cache: Option<&mut ArgCache>,
-        out: &mut [F::Out],
+        out: &mut [K::Item],
     ) -> KernelResult<()> {
         let fold = source.fold;
         self.load_short_cached(source, from, to, cache)?;
@@ -1795,8 +1853,10 @@ impl<F: WindowFold> Slide<F> {
             let loaded = self.joining.positions.clone();
             // the frames with a state in the front, if they are steady
             let steady = done..out.len().min(done + self.after - from[done]);
+            let is_past_start = start.is_none_or(|s| from[done] > s);
             let is_steady = steady.len() > 1
-                && from[done] > start
+                && is_past_start
+                && to[done] >= loaded.start
                 && to[steady.end - 1] <= loaded.end
                 && self.is_steady(&from[steady.clone()])
                 && self.is_steady(&to[steady.clone()]);
@@ -1814,11 +1874,11 @@ impl<F: WindowFold> Slide<F> {
                     end += 1;
                 }
                 let result = fold.merge(self.front.get(from - self.start), state);
-                *out = if from == start {
-                    fold.finish(result)
+                if start == Some(from) {
+                    K::write_first(fold, result, out);
                 } else {
-                    fold.finish_later(result)
-                };
+                    K::write_later(fold, result, out);
+                }
                 done += 1;
             }
             if is_steady {
@@ -1827,7 +1887,16 @@ impl<F: WindowFold> Slide<F> {
                 let first = end - loaded.start;
                 // SAFETY: as above, for all frames.
                 state = unsafe {
-                    fold.sliding(simd, state, &columns, first, &self.front, front_start, out)
+                    K::write_sliding(
+                        fold,
+                        simd,
+                        state,
+                        &columns,
+                        first,
+                        &self.front,
+                        front_start,
+                        out,
+                    )
                 };
                 end += out.len();
                 done = steady.end;
@@ -1870,24 +1939,26 @@ impl<F: WindowFold> Slide<F> {
     }
 
     /// As [`Slide::run`], by adding what joins and (when `DOES_UNDO`) undoing what leaves via
-    /// the monomorphized [`WindowFold::undo`] trait method with zero indirect calls.
+    /// the monomorphized [`WindowFold::undo`] trait method, writing into `Sink::Item` with shared
+    /// `is_steady` SIMD acceleration.
     #[inline(always)]
-    fn undo<S: Simd, const DOES_UNDO: bool>(
+    fn undo_into<S: Simd, K: SlideSink<F>, const DOES_UNDO: bool>(
         &mut self,
         simd: S,
         source: Source<F>,
-        partition: usize,
+        partition: Option<usize>,
         (from, to): (&[usize], &[usize]),
         cache: Option<&mut ArgCache>,
-        out: &mut [F::Out],
+        out: &mut [K::Item],
     ) -> KernelResult<()> {
         let fold = source.fold;
         let is_short = self.load_short_cached(source, from, to, cache)?;
         let (last_from, last_to) = (from[from.len() - 1], to[to.len() - 1]);
         // the first frame that has left the first row of the partition
-        let later = match last_from == partition {
-            true => out.len(),
-            false => from.partition_point(|&from| from == partition),
+        let later = match partition {
+            Some(partition) if last_from == partition => out.len(),
+            Some(partition) => from.partition_point(|&from| from == partition),
+            None => 0,
         };
         let mut done = 0;
         while done < out.len() {
@@ -1926,7 +1997,9 @@ impl<F: WindowFold> Slide<F> {
             let is_steady = DOES_UNDO
                 && out.len() - done > 1
                 && done >= later
+                && next_from >= leaving.start
                 && last_from <= leaving.end
+                && next_to >= joining.start
                 && last_to <= joining.end
                 && self.is_steady(&from[done..])
                 && self.is_steady(&to[done..]);
@@ -1954,15 +2027,17 @@ impl<F: WindowFold> Slide<F> {
                         start += 1;
                     }
                 }
-                *out = fold.finish(state);
+                K::write_first(fold, state, out);
                 done += 1;
             }
             if is_steady {
                 let len = out.len() - done;
-                // SAFETY: `last_from <= leaving.end` and `last_to <= joining.end`, and `is_steady`
-                // guarantees `start..start + len <= leaving.end` and `end..end + len <= joining.end`.
+                // SAFETY: `leaving.start <= next_from == start`, `last_from <= leaving.end`,
+                // `joining.start <= next_to == end`, `last_to <= joining.end`, and `is_steady`
+                // guarantees `start + len == last_from` and `end + len == last_to`.
                 state = unsafe {
-                    fold.undo_steady(
+                    K::write_undo_steady(
+                        fold,
                         simd,
                         state,
                         &old,
@@ -1996,122 +2071,137 @@ impl<F: WindowFold> Slide<F> {
             return Ok(());
         }
         if const { F::HAS_UNDO } {
-            self.undo_states(simd, source, bounds, cache, out)
+            self.undo_into::<S, StateSink, true>(simd, source, None, bounds, cache, out)
         } else {
-            self.stack_states(simd, source, bounds, cache, out)
+            self.stack_into::<S, StateSink>(simd, source, None, bounds, cache, out)
         }
     }
+}
 
-    /// Two-stack sliding state computation writing raw `F::State` values.
-    #[inline(always)]
-    fn stack_states<S: Simd>(
-        &mut self,
+/// Output sink unifying finished outputs (`F::Out`) and raw states (`F::State`, used by `EXCLUDE`
+/// frames) across [`Slide::stack_into`] and [`Slide::undo_into`].
+trait SlideSink<F: WindowFold> {
+    type Item;
+
+    fn write_first(fold: F, state: F::State, slot: &mut Self::Item);
+    fn write_later(fold: F, state: F::State, slot: &mut Self::Item);
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn write_sliding<S: Simd>(
+        fold: F,
         simd: S,
-        source: Source<F>,
-        (from, to): (&[usize], &[usize]),
-        cache: Option<&mut ArgCache>,
-        out: &mut [F::State],
-    ) -> KernelResult<()> {
-        let fold = source.fold;
-        self.load_short_cached(source, from, to, cache)?;
-        let last = to[to.len() - 1];
-        let mut done = 0;
-        while done < out.len() {
-            if from[done] >= self.after || to[done] > self.end + SPAN {
-                self.turn(simd, source, from[done]..to[done])?;
-            }
-            if !self.joining.has(&(self.end..to[done])) {
-                let next = self.end..last.min(self.end + SPAN);
-                source.load(&next, &mut self.joining)?;
-            }
-            let columns = self.joining.columns::<F::Row>()?;
-            let loaded = self.joining.positions.clone();
-            let (mut state, mut end) = (self.state, self.end);
-            while done < out.len() {
-                let (f, t) = (from[done], to[done]);
-                if f >= self.after || t > loaded.end {
-                    break;
-                }
-                while end < t {
-                    // SAFETY: rows up to `t` are loaded, one value per row.
-                    state = fold.add(state, unsafe { F::Row::get(&columns, end - loaded.start) });
-                    end += 1;
-                }
-                out[done] = fold.merge(self.front.get(f - self.start), state);
-                done += 1;
-            }
-            (self.state, self.end) = (state, end);
-        }
-        Ok(())
+        state: F::State,
+        columns: &<F::Row as Row>::Columns<'_>,
+        first: usize,
+        front: &F::Front,
+        front_start: usize,
+        out: &mut [Self::Item],
+    ) -> F::State;
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn write_undo_steady<S: Simd>(
+        fold: F,
+        simd: S,
+        state: F::State,
+        leaving: &<F::Row as Row>::Columns<'_>,
+        leave_first: usize,
+        joining: &<F::Row as Row>::Columns<'_>,
+        join_first: usize,
+        out: &mut [Self::Item],
+    ) -> F::State;
+}
+
+struct OutSink;
+
+impl<F: WindowFold> SlideSink<F> for OutSink {
+    type Item = F::Out;
+
+    #[inline(always)]
+    fn write_first(fold: F, state: F::State, slot: &mut F::Out) {
+        *slot = fold.finish(state);
     }
 
-    /// Undo-based sliding state computation writing raw `F::State` values.
     #[inline(always)]
-    fn undo_states<S: Simd>(
-        &mut self,
+    fn write_later(fold: F, state: F::State, slot: &mut F::Out) {
+        *slot = fold.finish_later(state);
+    }
+
+    #[inline(always)]
+    unsafe fn write_sliding<S: Simd>(
+        fold: F,
         simd: S,
-        source: Source<F>,
-        (from, to): (&[usize], &[usize]),
-        cache: Option<&mut ArgCache>,
+        state: F::State,
+        columns: &<F::Row as Row>::Columns<'_>,
+        first: usize,
+        front: &F::Front,
+        front_start: usize,
+        out: &mut [F::Out],
+    ) -> F::State {
+        // SAFETY: forwarded to the caller.
+        unsafe { fold.sliding(simd, state, columns, first, front, front_start, out) }
+    }
+
+    #[inline(always)]
+    unsafe fn write_undo_steady<S: Simd>(
+        fold: F,
+        simd: S,
+        state: F::State,
+        leaving: &<F::Row as Row>::Columns<'_>,
+        leave_first: usize,
+        joining: &<F::Row as Row>::Columns<'_>,
+        join_first: usize,
+        out: &mut [F::Out],
+    ) -> F::State {
+        // SAFETY: forwarded to the caller.
+        unsafe { fold.undo_steady(simd, state, leaving, leave_first, joining, join_first, out) }
+    }
+}
+
+struct StateSink;
+
+impl<F: WindowFold> SlideSink<F> for StateSink {
+    type Item = F::State;
+
+    #[inline(always)]
+    fn write_first(_fold: F, state: F::State, slot: &mut F::State) {
+        *slot = state;
+    }
+
+    #[inline(always)]
+    fn write_later(_fold: F, state: F::State, slot: &mut F::State) {
+        *slot = state;
+    }
+
+    #[inline(always)]
+    unsafe fn write_sliding<S: Simd>(
+        fold: F,
+        simd: S,
+        state: F::State,
+        columns: &<F::Row as Row>::Columns<'_>,
+        first: usize,
+        front: &F::Front,
+        front_start: usize,
         out: &mut [F::State],
-    ) -> KernelResult<()> {
-        let fold = source.fold;
-        let is_short = self.load_short_cached(source, from, to, cache)?;
-        let (last_from, last_to) = (from[from.len() - 1], to[to.len() - 1]);
-        let mut done = 0;
-        while done < out.len() {
-            let (next_from, next_to) = (from[done], to[done]);
-            let is_far =
-                next_to > self.end + SPAN || next_from > self.start + SPAN || next_from > self.end;
-            if self.after == 0 || is_far {
-                let (state, first) = match self.after != 0 && next_from == self.start {
-                    true => (self.state, self.end),
-                    false => (fold.empty(), next_from),
-                };
-                self.state = source.add(simd, state, first..next_to, &mut self.leaving)?;
-                (self.start, self.end, self.after) = (next_from, next_to, usize::MAX);
-            }
-            if !self.joining.has(&(self.end..next_to)) {
-                let next = self.end..last_to.min(self.end + SPAN);
-                source.load(&next, &mut self.joining)?;
-            }
-            if !is_short && !self.leaving.has(&(self.start..next_from)) {
-                let next = self.start..last_from.min(self.start + SPAN);
-                source.load(&next, &mut self.leaving)?;
-            }
-            let leaving = if is_short {
-                &self.joining
-            } else {
-                &self.leaving
-            };
-            let (old, new) = (
-                leaving.columns::<F::Row>()?,
-                self.joining.columns::<F::Row>()?,
-            );
-            let (leaving, joining) = (leaving.positions.clone(), self.joining.positions.clone());
-            let (mut state, mut start, mut end) = (self.state, self.start, self.end);
-            while done < out.len() {
-                let (f, t) = (from[done], to[done]);
-                if f > leaving.end || t > joining.end {
-                    break;
-                }
-                while end < t {
-                    // SAFETY: rows up to `t` are loaded, one value per row.
-                    state = fold.add(state, unsafe { F::Row::get(&new, end - joining.start) });
-                    end += 1;
-                }
-                while start < f {
-                    // SAFETY: rows up to `f` are loaded, one value per row.
-                    let row = unsafe { F::Row::get(&old, start - leaving.start) };
-                    state = fold.undo(state, row);
-                    start += 1;
-                }
-                out[done] = state;
-                done += 1;
-            }
-            (self.state, self.start, self.end) = (state, start, end);
+    ) -> F::State {
+        // SAFETY: forwarded to the caller.
+        unsafe { fold.sliding_states(simd, state, columns, first, front, front_start, out) }
+    }
+
+    #[inline(always)]
+    unsafe fn write_undo_steady<S: Simd>(
+        fold: F,
+        simd: S,
+        state: F::State,
+        leaving: &<F::Row as Row>::Columns<'_>,
+        leave_first: usize,
+        joining: &<F::Row as Row>::Columns<'_>,
+        join_first: usize,
+        out: &mut [F::State],
+    ) -> F::State {
+        // SAFETY: forwarded to the caller.
+        unsafe {
+            fold.undo_steady_states(simd, state, leaving, leave_first, joining, join_first, out)
         }
-        Ok(())
     }
 }
 

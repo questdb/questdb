@@ -108,9 +108,11 @@ impl Lanes {
 
     /// Begins anew with the only lane, whose partitions are forgotten.
     pub fn clear(&mut self) {
-        for place in self.places.iter_mut() {
+        *self.split.get_mut() = u64::MAX;
+        for (at, place) in self.places.iter_mut().enumerate() {
             place.lane.get_mut().iter_mut().for_each(Lane::clear);
-            (*place.is_taken.get_mut(), *place.next.get_mut()) = (false, 0);
+            let next = if at == 0 { 0 } else { u64::MAX };
+            (*place.is_taken.get_mut(), *place.next.get_mut()) = (false, next);
         }
         self.words.iter_mut().for_each(|word| *word.get_mut() = 0);
     }
@@ -256,4 +258,31 @@ fn word_of(morsel: u64, driver: usize, state: State) -> u64 {
     morsel.wrapping_add(1) << (STATE_BITS + DRIVER_BITS)
         | (driver as u64) << STATE_BITS
         | state as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::allocator::TestAllocatorState;
+
+    #[test]
+    fn clear_resets_split_and_lane_next_positions() {
+        let tas = TestAllocatorState::new();
+        let alloc = tas.allocator();
+        let mut lanes = Lanes::new(4, 2, false, &alloc).unwrap();
+        assert_eq!(lanes.split(), u64::MAX);
+        assert!(!lanes.is_split(0));
+
+        lanes.split_at(3);
+        assert_eq!(lanes.split(), 3);
+        assert!(lanes.is_split(3));
+        assert_eq!(lanes.count(3), 4);
+
+        lanes.clear();
+        assert_eq!(lanes.split(), u64::MAX);
+        assert!(!lanes.is_split(0));
+        assert!(!lanes.is_split(3));
+        assert_eq!(lanes.count(0), 1);
+        assert_eq!(lanes.count(3), 1);
+    }
 }

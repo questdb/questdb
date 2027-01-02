@@ -745,7 +745,7 @@ impl ProbeDriver {
         let is_set_index = matches!(table.index, Index::Set(_));
         let counts_keys = self.spec.count.is_some() && is_set_index;
         let keeps_others = kind.keeps_probe() && !is_tested;
-        let is_direct_filter = is_filter && !is_tested && !self.spec.is_marked;
+        let is_direct_filter = is_filter && !is_tested;
 
         self.heads.len = 0;
 
@@ -2093,15 +2093,47 @@ impl ProbeDriver {
             return Ok(false);
         }
         if self.reads() == ResidualReads::Probe {
+            if self.null_key_current == 0 {
+                let stride = self.spec.layout.stride();
+                for _ in 0..BATCH_ROWS {
+                    let row = self.null_key_row;
+                    if row == 0 {
+                        self.stage = Stage::End;
+                        return Ok(false);
+                    }
+                    // SAFETY: the row is one of the table, and so is the NULL row by its layout.
+                    let is_open = unsafe {
+                        with_word!(self.spec.keys.form(), W => {
+                            self.null_key_row = following::<W>(row, stride);
+                        });
+                        !is_marked(row, mark) && self.spec.has_same_key(table.null_row(), row)?
+                    };
+                    if !is_open && row == self.null_key_open {
+                        self.null_key_open = self.null_key_row;
+                    }
+                    if is_open {
+                        self.null_key_current = row;
+                        break;
+                    }
+                }
+                if self.null_key_current == 0 {
+                    if self.null_key_row == 0 {
+                        self.stage = Stage::End;
+                    }
+                    return Ok(false);
+                }
+            }
             if self.is_limited {
                 let Some(&probe_row) = self.non_null_probes.get(self.null_key_probe) else {
+                    self.null_key_current = 0;
+                    self.null_key_probe = 0;
                     self.stage = Stage::End;
                     return Ok(false);
                 };
-                self.pairs.put(probe_row, self.null_key_row, true);
+                self.pairs.put(probe_row, self.null_key_current, true);
             } else {
                 for &probe_row in self.non_null_probes.iter() {
-                    self.pairs.put(probe_row, self.null_key_row, true);
+                    self.pairs.put(probe_row, self.null_key_current, true);
                 }
             }
             return Ok(true);
@@ -2196,13 +2228,19 @@ impl ProbeDriver {
                     let is_matched = &table.is_null_key_matched;
                     is_matched.store(true, Ordering::Relaxed);
                     is_failed = false;
+                    self.null_key_current = 0;
+                    self.null_key_probe = 0;
                     self.stage = Stage::End;
                 } else if self.is_limited {
                     self.null_key_probe += 1;
                     if self.null_key_probe >= self.non_null_probes.len() {
+                        self.null_key_current = 0;
+                        self.null_key_probe = 0;
                         self.stage = Stage::End;
                     }
                 } else {
+                    self.null_key_current = 0;
+                    self.null_key_probe = 0;
                     self.stage = Stage::End;
                 }
             }
@@ -2329,15 +2367,6 @@ impl ProbeDriver {
                 batch,
             )
         }?;
-        if spec.is_marked {
-            batch.compute(SqlType::BOOLEAN, 0, |marks, _| {
-                let marks = marks.dense::<u8>(output.len)?;
-                for (mark, &row) in marks.iter_mut().zip(output.build()) {
-                    *mark = (row != table.null_row()) as u8;
-                }
-                Ok(())
-            })?;
-        }
         Ok(())
     }
 }

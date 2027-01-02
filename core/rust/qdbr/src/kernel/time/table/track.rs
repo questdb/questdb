@@ -85,6 +85,14 @@ impl Track {
         }
     }
 
+    /// Approximate bytes held by tracked per-key metadata.
+    pub(crate) fn approx_bytes(&self) -> usize {
+        self.known
+            .len()
+            .saturating_mul(mem::size_of::<u64>())
+            .saturating_add(self.latest.len().saturating_mul(mem::size_of::<u32>()))
+    }
+
     /// Prepares for a search for times from `first` on, which knows nothing when that is before
     /// the one that the driver expects. The search notes no row behind the place of `next_first`,
     /// from which on the driver expects the next one.

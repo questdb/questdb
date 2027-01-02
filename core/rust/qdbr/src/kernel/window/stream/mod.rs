@@ -88,6 +88,7 @@ pub(super) mod single;
 pub(super) mod values;
 
 use crate::kernel::error::KernelResult;
+use crate::kernel::prefetch::prefetch_read;
 use crate::kernel::row_store::FailedCells;
 use crate::kernel::window::failures::Failures;
 use crate::kernel::window::memory::Cells;
@@ -139,6 +140,9 @@ pub struct Batch<'a> {
     pub failed: Option<&'a FailedCells>,
 }
 
+/// Rolling lookahead distance for [`States::EachFar`] cache-line prefetching.
+pub(crate) const STATE_PREFETCH_DISTANCE: usize = 16;
+
 /// The states of a function that the rows of a batch find.
 #[derive(Copy, Clone)]
 pub enum States<'a> {
@@ -147,6 +151,9 @@ pub enum States<'a> {
     /// By row: where the states of its partition are, and the place of that of the function
     /// among them.
     Each(&'a [u64], usize),
+    /// Same as [`States::Each`], with rolling distance-16 prefetching for state tables exceeding
+    /// cache capacity.
+    EachFar(&'a [u64], usize),
 }
 
 /// A state that lies at any multiple of 8.
@@ -160,6 +167,7 @@ impl<'a> States<'a> {
         match self {
             States::One(address) => States::One(address + offset),
             States::Each(addresses, before) => States::Each(addresses, before + offset),
+            States::EachFar(addresses, before) => States::EachFar(addresses, before + offset),
         }
     }
 
@@ -168,7 +176,25 @@ impl<'a> States<'a> {
     pub fn address(self, row: usize) -> usize {
         match self {
             States::One(address) => address,
-            States::Each(addresses, offset) => addresses[row] as usize + offset,
+            States::Each(addresses, offset) | States::EachFar(addresses, offset) => {
+                addresses[row] as usize + offset
+            }
+        }
+    }
+
+    /// Prefetches the state at `row + STATE_PREFETCH_DISTANCE` when backed by [`States::EachFar`].
+    #[inline(always)]
+    pub fn prefetch_ahead(self, row: usize, rows: usize, bytes: usize) {
+        if let States::EachFar(addresses, offset) = self {
+            let ahead = row + STATE_PREFETCH_DISTANCE;
+            if ahead < rows {
+                let base = addresses[ahead] as usize + offset;
+                let mut line = 0;
+                while line < bytes {
+                    prefetch_read((base + line) as *const u8);
+                    line += 64;
+                }
+            }
         }
     }
 
@@ -201,6 +227,23 @@ impl<'a> States<'a> {
             }
             States::Each(addresses, offset) => {
                 for (row, &address) in addresses.iter().take(rows).enumerate() {
+                    step(row, unsafe {
+                        &mut *((address as usize + offset) as *mut S)
+                    })?;
+                }
+                Ok(())
+            }
+            States::EachFar(addresses, offset) => {
+                let slice = &addresses[..rows];
+                for (row, &address) in slice.iter().enumerate() {
+                    if let Some(&ahead) = slice.get(row + STATE_PREFETCH_DISTANCE) {
+                        let base = ahead as usize + offset;
+                        let mut line = 0;
+                        while line < size_of::<S>() {
+                            prefetch_read((base + line) as *const u8);
+                            line += 64;
+                        }
+                    }
                     step(row, unsafe {
                         &mut *((address as usize + offset) as *mut S)
                     })?;

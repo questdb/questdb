@@ -106,15 +106,7 @@ impl EitherSpec {
                 "a join without a key by the numbers of its rows",
             ));
         }
-        let SpecParts {
-            kind,
-            stored,
-            residual,
-            is_marked,
-            is_counting,
-            extremes,
-            ..
-        } = parts;
+        let SpecParts { kind, stored, residual, is_counting, extremes, .. } = parts;
         let extremes = if let Some(col) = extremes {
             if !matches!(kind, JoinKind::Semi | JoinKind::Anti) {
                 return Err(KernelError::invalid(
@@ -135,7 +127,6 @@ impl EitherSpec {
             output: parts.output,
             residual,
             paired,
-            is_marked,
             is_counting,
             is_ordered,
         };
@@ -247,14 +238,19 @@ impl EitherBuild {
     /// # Safety
     /// As for [`Build::next_round`].
     pub unsafe fn next_round(&self, symbols: &[u64], drivers: usize) -> KernelResult<usize> {
-        // SAFETY: forwarded to the caller.
-        unsafe { self.next_round_with_maps(symbols, &[], drivers) }
+        loop {
+            // SAFETY: forwarded to the caller.
+            if let Some(tasks) = unsafe { self.next_round_with_maps_step(symbols, &[], drivers) }? {
+                return Ok(tasks);
+            }
+        }
     }
 
     /// See [`Build::next_round_with_maps`].
     ///
     /// # Safety
     /// As for [`Build::next_round_with_maps`].
+    #[cfg(test)]
     pub unsafe fn next_round_with_maps(
         &self,
         symbols: &[u64],
@@ -270,7 +266,7 @@ impl EitherBuild {
         }
     }
 
-    /// Bounded cooperative step of [`EitherBuild::next_round_with_maps`].
+    /// Bounded cooperative step of [`EitherBuild::next_round`].
     ///
     /// # Safety
     /// As for [`Build::next_round_with_maps_step`].

@@ -2676,6 +2676,22 @@ fn bar_bound_covers_types_orders_nulls_limits_and_multi_key() {
                 FILTER_OP_LE | FILTER_OP_NULL_MATCHING_FLAG,
                 0x0A00_0005u64,
             ),
+            (
+                SqlType::FLOAT,
+                (-15..15i32)
+                    .map(|i| vec![Some(((i as f32) * 0.5).to_le_bytes().to_vec())])
+                    .collect(),
+                FILTER_OP_LE | FILTER_OP_NULL_MATCHING_FLAG,
+                (-5.5f32).to_bits() as u64,
+            ),
+            (
+                SqlType::DOUBLE,
+                (-15..15i32)
+                    .map(|i| vec![Some(((i as f64) * 0.25).to_le_bytes().to_vec())])
+                    .collect(),
+                FILTER_OP_LE | FILTER_OP_NULL_MATCHING_FLAG,
+                (-2.75f64).to_bits(),
+            ),
         ];
         for (ty, rows, expected_op, expected_bits) in cases {
             let rel = Relation::new(vec![*ty], rows.clone(), 1, &mut rng);
@@ -2688,6 +2704,87 @@ fn bar_bound_covers_types_orders_nulls_limits_and_multi_key() {
                 Some((*expected_op, *expected_bits)),
                 "type={ty}"
             );
+        }
+
+        // 4b. FLOAT and DOUBLE across all 4 (ASC/DESC) x (NULLS FIRST/LAST) x (is_first) with
+        //     negative, -0.0, +0.0, positive, NaN, and +/-Infinity values.
+        for &order in &orders {
+            for is_first in [true, false] {
+                let nulls_go_first = order.nulls_first.unwrap();
+                let keep_le = order.is_desc != is_first;
+                let nulls_survive = nulls_go_first == is_first;
+                let expected_op = (if keep_le { FILTER_OP_LE } else { FILTER_OP_GE })
+                    | if nulls_survive {
+                        FILTER_OP_NULL_MATCHING_FLAG
+                    } else {
+                        0
+                    };
+                // 3 NULL-like values (NaN, +Inf, -Inf) + finite [-10.0, -9.0, ..., +19.0] (30 finite)
+                let f32_vals: Vec<f32> = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY]
+                    .into_iter()
+                    .chain((-10..20).map(|i| if i == 0 { -0.0f32 } else { i as f32 }))
+                    .collect();
+                let f32_rows: Vec<Row> = f32_vals
+                    .iter()
+                    .map(|v| vec![Some(v.to_le_bytes().to_vec())])
+                    .collect();
+                let rel_f = Relation::new(vec![SqlType::FLOAT], f32_rows, 1, &mut rng);
+                let mut qf = Query::new(rel_f, vec![(0, order)], vec![0]);
+                qf.limit = Limit { rows: 5, is_first, is_presorted: false };
+                let ob_f = qf.operator(1, &alloc).unwrap();
+                qf.push(&ob_f, 0, 0, 0..f32_vals.len(), &mut rng).unwrap();
+                let expected_f32: f32 = match (keep_le, nulls_survive) {
+                    (true, true) => -9.0,
+                    (true, false) => -6.0,
+                    (false, true) => 18.0,
+                    (false, false) => 15.0,
+                };
+                assert_eq!(
+                    ob_f.bar_bound(),
+                    Some((expected_op, expected_f32.to_bits() as u64)),
+                    "FLOAT order={order:?} is_first={is_first}"
+                );
+
+                let f64_rows: Vec<Row> = f32_vals
+                    .iter()
+                    .map(|&v| vec![Some((v as f64).to_le_bytes().to_vec())])
+                    .collect();
+                let rel_d = Relation::new(vec![SqlType::DOUBLE], f64_rows, 1, &mut rng);
+                let mut qd = Query::new(rel_d, vec![(0, order)], vec![0]);
+                qd.limit = Limit { rows: 5, is_first, is_presorted: false };
+                let ob_d = qd.operator(1, &alloc).unwrap();
+                qd.push(&ob_d, 0, 0, 0..f32_vals.len(), &mut rng).unwrap();
+                assert_eq!(
+                    ob_d.bar_bound(),
+                    Some((expected_op, (expected_f32 as f64).to_bits())),
+                    "DOUBLE order={order:?} is_first={is_first}"
+                );
+
+                // NULL/Inf-heavy DOUBLE: bar falls on NULL -> FILTER_OP_IS_NULL when nulls_survive.
+                let mut null_heavy_d: Vec<Row> = (0..20usize)
+                    .map(|i| {
+                        let v = if i.is_multiple_of(2) {
+                            f64::NAN
+                        } else {
+                            f64::INFINITY
+                        };
+                        vec![Some(v.to_le_bytes().to_vec())]
+                    })
+                    .collect();
+                for i in 1..=10 {
+                    null_heavy_d.push(vec![Some((i as f64).to_le_bytes().to_vec())]);
+                }
+                let rel_dn = Relation::new(vec![SqlType::DOUBLE], null_heavy_d, 1, &mut rng);
+                let mut qdn = Query::new(rel_dn, vec![(0, order)], vec![0]);
+                qdn.limit = Limit { rows: 5, is_first, is_presorted: false };
+                let ob_dn = qdn.operator(1, &alloc).unwrap();
+                qdn.push(&ob_dn, 0, 0, 0..30, &mut rng).unwrap();
+                if nulls_survive {
+                    assert_eq!(ob_dn.bar_bound(), Some((FILTER_OP_IS_NULL, 0)));
+                } else {
+                    assert!(ob_dn.bar_bound().is_some());
+                }
+            }
         }
     }
 

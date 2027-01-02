@@ -418,7 +418,6 @@ fn mapped_symbols_across_kinds_multi_key_parallel_renew_oom_and_utf16_edges() {
             numbers_near_keys: false,
             residual: None,
             extension: crate::kernel::join::Extension::ByKeys,
-            is_marked: false,
             is_counting: false,
             has_extremes: false,
         };
@@ -652,7 +651,6 @@ fn mapped_symbols_across_kinds_multi_key_parallel_renew_oom_and_utf16_edges() {
         let parts = SpecParts {
             kind: JoinKind::INNER,
             extension: crate::kernel::join::Extension::ByKeys,
-            is_marked: false,
             is_counting: false,
             keys: &keys,
             stored: &stored,
@@ -752,7 +750,6 @@ fn dict_layout_symbol_probe_key_does_not_dereference_dict_id() {
     let parts = SpecParts {
         kind: JoinKind::INNER,
         extension: crate::kernel::join::Extension::ByKeys,
-        is_marked: false,
         is_counting: false,
         keys: &keys,
         stored: &stored,
@@ -895,7 +892,6 @@ fn round2_symbol_join_pow2_growth_and_reverse_symbol_map_lookup() {
     let parts = SpecParts {
         kind: JoinKind::INNER,
         extension: crate::kernel::join::Extension::ByKeys,
-        is_marked: false,
         is_counting: false,
         keys: &keys,
         stored: &stored,

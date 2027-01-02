@@ -242,7 +242,6 @@ fn drain_build_reader(
     spec: &Arc<JoinSpec, QdbAllocator>,
     build: &Build,
     probe_types: &[SqlType],
-    is_marked: bool,
     allocator: &QdbAllocator,
 ) -> KernelResult<Vec<Row>> {
     let mut reader = BuildReader::new(Arc::clone(spec), allocator)?;
@@ -259,9 +258,6 @@ fn drain_build_reader(
                 for build_row in read(out.columns(), out.rows()) {
                     let mut full = null_probe.clone();
                     full.extend(build_row);
-                    if is_marked {
-                        full.push(Some(vec![1]));
-                    }
                     rows.push(full);
                 }
             }
@@ -281,7 +277,6 @@ fn check_dict_vs_materialized(
     key_ty: SqlType,
     is_null_equal: bool,
     with_residual: bool,
-    is_marked: bool,
     is_counting: bool,
     limit_tests: bool,
     probe_batches: &[(Vec<ColumnDesc>, Vec<Row>, usize)],
@@ -304,16 +299,12 @@ fn check_dict_vs_materialized(
     let stored = [(0u32, key_ty), (1u32, SqlType::LONG)];
     let output: &[u32] = if is_filter || is_counting {
         &[]
-    } else if is_marked && !kind.marks_build() && !with_residual && rng.random() {
-        // Exercise MARK join with zero build output columns (also reaches Index::Set on INT/LONG).
-        &[]
     } else {
         &[0, 1]
     };
     let residual_cols = [PairColumn::Probe(probe_val_col), PairColumn::Build(1)];
     let residual = with_residual.then(|| Residual::new(Some(probe_val_col as usize), Some(1), 0));
-    let is_marked_spec = is_marked && is_pairs && !is_counting;
-    let is_counting_spec = is_counting && is_pairs && !with_residual && !is_marked;
+    let is_counting_spec = is_counting && is_pairs && !with_residual;
     let spec = Arc::new_in(
         JoinSpec::new(
             SpecParts {
@@ -324,7 +315,6 @@ fn check_dict_vs_materialized(
                 deferred: None,
                 residual: with_residual.then_some(&residual_cols),
                 extension: Extension::ByKeys,
-                is_marked: is_marked_spec,
                 is_counting: is_counting_spec,
                 extremes: None,
             },
@@ -369,9 +359,7 @@ fn check_dict_vs_materialized(
         .map(|d| SqlType::of(d.ty))
         .collect();
     if kind.marks_build() {
-        dict_rows.extend(
-            drain_build_reader(&spec, &build_dict, &probe_types, is_marked_spec, alloc).unwrap(),
-        );
+        dict_rows.extend(drain_build_reader(&spec, &build_dict, &probe_types, alloc).unwrap());
     }
 
     // 2. Run materialized oracle probe against Build #2 (fresh marks!).
@@ -399,13 +387,11 @@ fn check_dict_vs_materialized(
         batch.end();
     }
     if kind.marks_build() {
-        mat_rows.extend(
-            drain_build_reader(&spec, &build_mat, &probe_types, is_marked_spec, alloc).unwrap(),
-        );
+        mat_rows.extend(drain_build_reader(&spec, &build_mat, &probe_types, alloc).unwrap());
     }
 
     let label = format!(
-        "{kind:?} ty={key_ty} null_eq={is_null_equal} res={with_residual} mark={is_marked} \
+        "{kind:?} ty={key_ty} null_eq={is_null_equal} res={with_residual} \
          cnt={is_counting} lim={limit_tests} build_rows={}",
         build_rel.rows.len()
     );
@@ -599,7 +585,6 @@ fn dict_join_varchar_all_kinds_residuals_mappings_rg_rotation_and_nulls() {
                         with_residual,
                         false,
                         false,
-                        false,
                         &probe_batches,
                         &build_rel,
                         1,
@@ -614,7 +599,6 @@ fn dict_join_varchar_all_kinds_residuals_mappings_rg_rotation_and_nulls() {
                         SqlType::VARCHAR,
                         is_null_equal,
                         false,
-                        false,
                         true,
                         false,
                         &probe_batches,
@@ -623,28 +607,6 @@ fn dict_join_varchar_all_kinds_residuals_mappings_rg_rotation_and_nulls() {
                         0,
                         &mut rng,
                     );
-                }
-                if matches!(
-                    kind,
-                    JoinKind::Pairs { keeps_probe: true, keeps_build: false }
-                ) {
-                    // MARK join with & without residual
-                    for with_residual in [false, true] {
-                        check_dict_vs_materialized(
-                            kind,
-                            SqlType::VARCHAR,
-                            is_null_equal,
-                            with_residual,
-                            true,
-                            false,
-                            false,
-                            &probe_batches,
-                            &build_rel,
-                            1,
-                            0,
-                            &mut rng,
-                        );
-                    }
                 }
                 // `limit_tests()` with residual (exercises caller `Progress::Evaluate` + `resolve`)
                 if matches!(
@@ -659,7 +621,6 @@ fn dict_join_varchar_all_kinds_residuals_mappings_rg_rotation_and_nulls() {
                         SqlType::VARCHAR,
                         is_null_equal,
                         true,
-                        false,
                         false,
                         true,
                         &probe_batches,
@@ -760,7 +721,6 @@ fn dict_join_fixed_width_int_set_ordered_hashed_and_double() {
                         deferred: None,
                         residual: None,
                         extension: Extension::ByKeys,
-                        is_marked: false,
                         is_counting: false,
                         extremes: None,
                     },
@@ -785,7 +745,6 @@ fn dict_join_fixed_width_int_set_ordered_hashed_and_double() {
                         with_residual,
                         false,
                         false,
-                        false,
                         &int_batches,
                         build_rel,
                         0,
@@ -799,27 +758,7 @@ fn dict_join_fixed_width_int_set_ordered_hashed_and_double() {
                         SqlType::INT,
                         is_null_equal,
                         false,
-                        false,
                         true,
-                        false,
-                        &int_batches,
-                        build_rel,
-                        0,
-                        1,
-                        &mut rng,
-                    );
-                }
-                if matches!(
-                    kind,
-                    JoinKind::Pairs { keeps_probe: true, keeps_build: false }
-                ) {
-                    check_dict_vs_materialized(
-                        kind,
-                        SqlType::INT,
-                        is_null_equal,
-                        false,
-                        true,
-                        false,
                         false,
                         &int_batches,
                         build_rel,
@@ -880,7 +819,6 @@ fn dict_join_fixed_width_int_set_ordered_hashed_and_double() {
                 kind,
                 SqlType::DOUBLE,
                 is_null_equal,
-                false,
                 false,
                 false,
                 false,
@@ -998,7 +936,6 @@ fn dict_join_forced_hash_collisions_probe_vs_build_and_build_side() {
                         deferred: None,
                         residual: None,
                         extension: Extension::ByKeys,
-                        is_marked: false,
                         is_counting: false,
                         extremes: None,
                     },
@@ -1021,7 +958,6 @@ fn dict_join_forced_hash_collisions_probe_vs_build_and_build_side() {
                         SqlType::UUID,
                         is_null_equal,
                         with_residual,
-                        false,
                         false,
                         false,
                         &probe_batches,
@@ -1058,7 +994,6 @@ fn dict_join_build_replacement_renew_oversized_and_hostile_inputs() {
                 deferred: None,
                 residual: None,
                 extension: Extension::ByKeys,
-                is_marked: true,
                 is_counting: false,
                 extremes: None,
             },
@@ -1100,29 +1035,15 @@ fn dict_join_build_replacement_renew_oversized_and_hostile_inputs() {
     // Probe Build #1 (k0 -> 111, k1 -> NULL).
     let r1 = probe_one_batch(&mut driver, &b1, &descs, 4, None, None, usize::MAX, alloc).unwrap();
     assert_eq!(
-        r1.iter()
-            .map(|r| (r[2].clone(), r[3].clone()))
-            .collect::<Vec<_>>(),
-        vec![
-            (long(111), Some(vec![1])),
-            (long(i64::MIN), Some(vec![0])),
-            (long(111), Some(vec![1])),
-            (long(i64::MIN), Some(vec![0])),
-        ]
+        r1.iter().map(|r| r[2].clone()).collect::<Vec<_>>(),
+        vec![long(111), long(i64::MIN), long(111), long(i64::MIN)]
     );
 
     // Probe Build #2 with SAME driver and SAME `dict_id = 6001` -> MUST invalidate old addresses!
     let r2 = probe_one_batch(&mut driver, &b2, &descs, 4, None, None, usize::MAX, alloc).unwrap();
     assert_eq!(
-        r2.iter()
-            .map(|r| (r[2].clone(), r[3].clone()))
-            .collect::<Vec<_>>(),
-        vec![
-            (long(222), Some(vec![1])),
-            (long(333), Some(vec![1])),
-            (long(222), Some(vec![1])),
-            (long(i64::MIN), Some(vec![0])),
-        ]
+        r2.iter().map(|r| r[2].clone()).collect::<Vec<_>>(),
+        vec![long(222), long(333), long(222), long(i64::MIN)]
     );
 
     // Renew Build #1 with different data (`k1 -> 444`), drop `b2`, probe renewed `b1` with SAME
@@ -1148,15 +1069,8 @@ fn dict_join_build_replacement_renew_oversized_and_hostile_inputs() {
     b3_batch.end();
     let r3 = probe_one_batch(&mut driver, &b1, &descs, 4, None, None, usize::MAX, alloc).unwrap();
     assert_eq!(
-        r3.iter()
-            .map(|r| (r[2].clone(), r[3].clone()))
-            .collect::<Vec<_>>(),
-        vec![
-            (long(i64::MIN), Some(vec![0])),
-            (long(444), Some(vec![1])),
-            (long(i64::MIN), Some(vec![0])),
-            (long(i64::MIN), Some(vec![0])),
-        ]
+        r3.iter().map(|r| r[2].clone()).collect::<Vec<_>>(),
+        vec![long(i64::MIN), long(444), long(i64::MIN), long(i64::MIN)]
     );
 
     // 2. Oversized dictionary (`MAX_DICT_CACHE_ENTRIES + 1`) cleanly falls back!
@@ -1199,15 +1113,8 @@ fn dict_join_build_replacement_renew_oversized_and_hostile_inputs() {
     )
     .unwrap();
     assert_eq!(
-        r_big
-            .iter()
-            .map(|r| (r[2].clone(), r[3].clone()))
-            .collect::<Vec<_>>(),
-        vec![
-            (long(i64::MIN), Some(vec![0])),
-            (long(444), Some(vec![1])),
-            (long(i64::MIN), Some(vec![0])),
-        ]
+        r_big.iter().map(|r| r[2].clone()).collect::<Vec<_>>(),
+        vec![long(i64::MIN), long(444), long(i64::MIN)]
     );
 
     // 3. Hostile inputs: out-of-range codes (`dict_len`, `-2`, `i32::MIN`, `i32::MAX`),
@@ -1251,15 +1158,8 @@ fn dict_join_build_replacement_renew_oversized_and_hostile_inputs() {
         )
         .unwrap();
         assert_eq!(
-            recovered
-                .iter()
-                .map(|r| (r[2].clone(), r[3].clone()))
-                .collect::<Vec<_>>(),
-            vec![
-                (long(444), Some(vec![1])),
-                (long(i64::MIN), Some(vec![0])),
-                (long(444), Some(vec![1])),
-            ]
+            recovered.iter().map(|r| r[2].clone()).collect::<Vec<_>>(),
+            vec![long(444), long(i64::MIN), long(444)]
         );
     }
     // `dict_id == 0`
@@ -1332,11 +1232,8 @@ fn dict_join_build_replacement_renew_oversized_and_hostile_inputs() {
         )
         .unwrap();
         assert_eq!(
-            recovered
-                .iter()
-                .map(|r| (r[2].clone(), r[3].clone()))
-                .collect::<Vec<_>>(),
-            vec![(long(444), Some(vec![1])), (long(i64::MIN), Some(vec![0])),]
+            recovered.iter().map(|r| r[2].clone()).collect::<Vec<_>>(),
+            vec![long(444), long(i64::MIN)]
         );
     }
 
@@ -1397,7 +1294,6 @@ fn dict_join_wide_linked_deferred_and_oom_breach_everywhere() {
                     deferred: Some(Deferred { columns: &[17, 18], numbers_near_keys: true }),
                     residual: None,
                     extension: Extension::ByKeys,
-                    is_marked: false,
                     is_counting: false,
                     extremes: None,
                 },
@@ -1514,7 +1410,6 @@ fn dict_join_wide_linked_deferred_and_oom_breach_everywhere() {
                         deferred: None,
                         residual: with_residual.then_some(&res_cols),
                         extension: Extension::ByKeys,
-                        is_marked: false,
                         is_counting: false,
                         extremes: None,
                     },
@@ -1556,13 +1451,7 @@ fn dict_join_wide_linked_deferred_and_oom_breach_everywhere() {
                 alloc,
             )?;
             if kind.marks_build() {
-                drain_build_reader(
-                    &spec,
-                    &build,
-                    &[SqlType::VARCHAR, SqlType::LONG],
-                    false,
-                    alloc,
-                )?;
+                drain_build_reader(&spec, &build, &[SqlType::VARCHAR, SqlType::LONG], alloc)?;
             }
             driver.renew(&mut Excess::new(usize::MAX));
             Ok(())
@@ -1698,7 +1587,6 @@ fn dict_join_cold_mappings_pass3_and_pending_rollback() {
                 false,
                 false,
                 false,
-                false,
                 &cold_v_batches,
                 &v_build,
                 0,
@@ -1789,23 +1677,16 @@ fn dict_join_cold_mappings_pass3_and_pending_rollback() {
             5,
         ),
     ];
-    for (kind, is_counting, is_marked) in [
-        (JoinKind::INNER, true, false),
+    for (kind, is_counting) in [
+        (JoinKind::INNER, true),
         (
             JoinKind::Pairs { keeps_probe: true, keeps_build: false },
             true,
-            false,
         ),
-        (JoinKind::INNER, false, false),
+        (JoinKind::INNER, false),
         (
             JoinKind::Pairs { keeps_probe: true, keeps_build: false },
             false,
-            false,
-        ),
-        (
-            JoinKind::Pairs { keeps_probe: true, keeps_build: false },
-            false,
-            true,
         ),
     ] {
         for is_null_equal in [false, true] {
@@ -1827,7 +1708,6 @@ fn dict_join_cold_mappings_pass3_and_pending_rollback() {
                         deferred: None,
                         residual: None,
                         extension: Extension::ByKeys,
-                        is_marked,
                         is_counting,
                         extremes: None,
                     },
@@ -1911,7 +1791,6 @@ fn dict_join_cold_mappings_pass3_and_pending_rollback() {
                     deferred: None,
                     residual: None,
                     extension: Extension::ByKeys,
-                    is_marked: false,
                     is_counting: false,
                     extremes: None,
                 },
@@ -2106,7 +1985,6 @@ fn dict_join_non_nullable_types_code_minus_one_matches_zero() {
                         false,
                         false,
                         false,
-                        false,
                         &batches,
                         &build_rel,
                         0,
@@ -2119,27 +1997,7 @@ fn dict_join_non_nullable_types_code_minus_one_matches_zero() {
                             $ty,
                             is_null_equal,
                             false,
-                            false,
                             true,
-                            false,
-                            &batches,
-                            &build_rel,
-                            0,
-                            1,
-                            &mut rng,
-                        );
-                    }
-                    if matches!(
-                        kind,
-                        JoinKind::Pairs { keeps_probe: true, keeps_build: false }
-                    ) {
-                        check_dict_vs_materialized(
-                            kind,
-                            $ty,
-                            is_null_equal,
-                            false,
-                            true,
-                            false,
                             false,
                             &batches,
                             &build_rel,
@@ -2216,7 +2074,6 @@ fn dict_join_bypasses_and_interleaved_batches() {
                         deferred: None,
                         residual: None,
                         extension: Extension::ByKeys,
-                        is_marked: false,
                         is_counting: false,
                         extremes: None,
                     },
@@ -2364,7 +2221,6 @@ fn dict_join_bypasses_and_interleaved_batches() {
                         deferred: None,
                         residual: Some(&res_cols),
                         extension: Extension::ByResidual(ResidualReads::Both),
-                        is_marked: false,
                         is_counting: false,
                         extremes: None,
                     },
@@ -2403,24 +2259,12 @@ fn dict_join_bypasses_and_interleaved_batches() {
             mat.end();
             if kind.marks_build() {
                 r_dict.extend(
-                    drain_build_reader(
-                        &spec,
-                        &b_dict,
-                        &[SqlType::VARCHAR, SqlType::LONG],
-                        false,
-                        alloc,
-                    )
-                    .unwrap(),
+                    drain_build_reader(&spec, &b_dict, &[SqlType::VARCHAR, SqlType::LONG], alloc)
+                        .unwrap(),
                 );
                 r_mat.extend(
-                    drain_build_reader(
-                        &spec,
-                        &b_mat,
-                        &[SqlType::VARCHAR, SqlType::LONG],
-                        false,
-                        alloc,
-                    )
-                    .unwrap(),
+                    drain_build_reader(&spec, &b_mat, &[SqlType::VARCHAR, SqlType::LONG], alloc)
+                        .unwrap(),
                 );
             }
             r_dict.sort();
@@ -2465,7 +2309,6 @@ fn dict_join_bypasses_and_interleaved_batches() {
                     deferred: None,
                     residual: Some(&res_cols),
                     extension: Extension::ByKeys,
-                    is_marked: false,
                     is_counting: false,
                     extremes: Some(1),
                 },
@@ -2606,7 +2449,6 @@ fn dict_join_bypasses_and_interleaved_batches() {
                         deferred: None,
                         residual: None,
                         extension: Extension::ByKeys,
-                        is_marked: false,
                         is_counting: false,
                         extremes: None,
                     },
@@ -2705,7 +2547,6 @@ fn dict_join_bypasses_and_interleaved_batches() {
                         deferred: None,
                         residual: None,
                         extension: Extension::ByKeys,
-                        is_marked: false,
                         is_counting: false,
                         extremes: None,
                     },
@@ -2814,7 +2655,6 @@ fn dict_join_bypasses_and_interleaved_batches() {
                             deferred: None,
                             residual: with_residual.then_some(&res_cols),
                             extension: Extension::ByKeys,
-                            is_marked: false,
                             is_counting: false,
                             extremes: None,
                         },
@@ -2884,7 +2724,6 @@ fn dict_join_bypasses_and_interleaved_batches() {
                             &spec,
                             &b_mix,
                             &[SqlType::VARCHAR, SqlType::LONG],
-                            false,
                             alloc,
                         )
                         .unwrap(),
@@ -2894,7 +2733,6 @@ fn dict_join_bypasses_and_interleaved_batches() {
                             &spec,
                             &b_mat,
                             &[SqlType::VARCHAR, SqlType::LONG],
-                            false,
                             alloc,
                         )
                         .unwrap(),

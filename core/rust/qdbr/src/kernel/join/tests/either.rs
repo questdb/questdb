@@ -46,7 +46,6 @@ fn parts(kind: JoinKind, keys: &[KeyColumn]) -> SpecParts<'_> {
         output: &[],
         residual: None,
         extension: Extension::ByKeys,
-        is_marked: false,
         is_counting: true,
         extremes: None,
         deferred: None,
@@ -167,7 +166,6 @@ fn round2_fold_extremes_caps_keyless_build() {
         let parts = SpecParts {
             kind,
             extension: Extension::ByKeys,
-            is_marked: false,
             is_counting: false,
             keys: &[],
             stored: &stored,

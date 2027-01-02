@@ -514,8 +514,12 @@ impl HorizonDriver {
                 }
             };
             let mut rows_again = 0;
-            searches(&mut |search| rows_again = search.rows_again().max(rows_again));
-            if keys.forget(rows_again) {
+            let mut reclaimable = 0usize;
+            searches(&mut |search| {
+                rows_again = search.rows_again().max(rows_again);
+                reclaimable = reclaimable.saturating_add(search.reclaimable_bytes());
+            });
+            if keys.forget_with(rows_again, reclaimable) {
                 searches(&mut TableSearch::forget);
             }
         }
@@ -576,20 +580,35 @@ impl HorizonDriver {
         let mut group = self.all.part(self.all_done, GROUP);
         let times = self.times.values()?.get(group.row..group.row + group.rows);
         let own = self.spec.offsets_of(group);
-        // the offsets ascend, so no other one overflows
-        let edges = [own.first(), own.last()];
         for (row, &time) in times.unwrap_or_default().iter().enumerate() {
             if time == NULL_TIME {
                 continue;
             }
-            let mut edges = edges.iter().copied().flatten();
-            let overflows =
-                |&&edge: &&i64| matches!(time.checked_add(edge), None | Some(NULL_TIME));
-            if let Some(offset) = edges.find(overflows) {
+            let is_overflow = |off: i64| matches!(time.checked_add(off), None | Some(NULL_TIME));
+            // `own` is ascending: if the smallest offset overflows, offset 0 of `row` fails.
+            if let Some(first_off) = own.first().copied().filter(|&off| is_overflow(off)) {
                 if row == 0 {
                     return Err(KernelError::query(format!(
-                        "horizon timestamp overflow [timestamp={time}, offset={offset}]"
+                        "horizon timestamp overflow [timestamp={time}, offset={first_off}]"
                     )));
+                }
+                group.rows = row;
+                break;
+            }
+            // Otherwise if the largest offset overflows, emit all valid preceding offsets of
+            // `row == 0` first so LIMIT and earlier-offset CellErrors take precedence cleanly.
+            if own.last().copied().is_some_and(is_overflow) {
+                if row == 0 {
+                    let valid_offsets = own.partition_point(|&off| !is_overflow(off));
+                    if valid_offsets == 0 {
+                        return Err(KernelError::query(format!(
+                            "horizon timestamp overflow [timestamp={time}, offset={}]",
+                            own[0]
+                        )));
+                    }
+                    group.rows = 1;
+                    group.offsets = valid_offsets;
+                    break;
                 }
                 group.rows = row;
                 break;

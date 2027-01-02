@@ -212,7 +212,7 @@ impl TableAsofDriver {
         } else {
             columns_from(&self.columns, first, &mut self.part_columns)?
         };
-        if keys.forget(search.rows_again()) {
+        if keys.forget_with(search.rows_again(), search.reclaimable_bytes()) {
             search.forget();
         }
         let (through, after) = search.bounds();

@@ -527,8 +527,8 @@ fn slopes_that_no_double_holds_start_a_series() {
     for (values, expected) in [
         // the difference of the values overflows, so each point stays
         ([-huge, huge, -huge, huge], [true; 4]),
-        // the time from the first to the last point takes 64 bits
-        ([0.0, 0.0, 0.0, 0.0], [true, false, true, true]),
+        // unsigned 64-bit time span (>292 years) keeps collinear corridor without overflow reset
+        ([0.0, 0.0, 0.0, 0.0], [true, false, false, true]),
     ] {
         for deviation in [0.0f64, 1.0] {
             let mut input = Input::new(&mut rng, Kind::Same, &[4], 0.0);

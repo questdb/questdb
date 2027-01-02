@@ -54,7 +54,6 @@ pub(super) struct HashCase {
     pub numbers_near_keys: bool,
     pub residual: Option<Residual>,
     pub extension: Extension,
-    pub is_marked: bool,
     pub is_counting: bool,
     /// Whether the table keeps the rows with the extremes of what the residual compares.
     pub has_extremes: bool,
@@ -165,7 +164,6 @@ impl HashCase {
                 }),
                 residual: columns.as_deref(),
                 extension: self.extension,
-                is_marked: self.is_marked,
                 is_counting: self.is_counting,
                 extremes: compared.filter(|_| self.has_extremes).map(index),
             },
@@ -620,9 +618,6 @@ impl HashCase {
                     let mut rows = self.take_rows(&mut by_number, build, 0, &mut outputs)?;
                     for row in rows.iter_mut() {
                         row.splice(0..0, nulls.iter().cloned());
-                        if self.is_marked {
-                            row.push(Some(vec![1]));
-                        }
                     }
                     returned.lock().unwrap().rows.extend(rows);
                     if progress == Progress::NeedsInput {
@@ -710,7 +705,6 @@ impl HashCase {
             probe: &self.probe,
             build: &self.build,
             output: output.collect(),
-            is_marked: self.is_marked,
             returns_probe: &returns_probe,
             returns_build: &returns_build,
             fails: &fails,
@@ -959,7 +953,6 @@ pub(super) fn random_case(
         numbers_near_keys: rng.random(),
         residual,
         extension,
-        is_marked: matches!(kind, JoinKind::Pairs { .. }) && !is_counting && rng.random(),
         is_counting,
         has_extremes: !returns_build && is_comparison && rng.random(),
     }
@@ -1127,7 +1120,6 @@ fn the_extremes_of_a_key_stand_for_its_rows() {
                 numbers_near_keys: false,
                 residual: Some(residual),
                 extension: Extension::ByKeys,
-                is_marked: false,
                 is_counting: false,
                 has_extremes: true,
             };
@@ -1282,7 +1274,7 @@ fn limited_hash_filter_and_outer_joins_stop_at_wanted_rows() {
     );
     let pbatch = probe.batch(&probe.rows, &mut rng);
     let bbatch = build.batch(&build.rows, &mut rng);
-    let build_spec_and_table = |kind: JoinKind, is_marked: bool, output: &[u32]| {
+    let build_spec_and_table = |kind: JoinKind, output: &[u32]| {
         let keys = [KeyColumn {
             ty: SqlType::LONG,
             build: 0,
@@ -1298,7 +1290,6 @@ fn limited_hash_filter_and_outer_joins_stop_at_wanted_rows() {
             deferred: None,
             residual: Some(&residual),
             extension: Extension::ByKeys,
-            is_marked,
             is_counting: false,
             extremes: None,
         };
@@ -1334,7 +1325,7 @@ fn limited_hash_filter_and_outer_joins_stop_at_wanted_rows() {
     // Row 0 (key=99) skipped with 0 tests; row 1 (key=1) tested against build rows 0 and 1
     // (2nd call passes) -> returns row 1 after exactly 2 tests without touching row 2!
     {
-        let (spec, tbl) = build_spec_and_table(JoinKind::Semi, false, &[]);
+        let (spec, tbl) = build_spec_and_table(JoinKind::Semi, &[]);
         let mut driver = ProbeDriver::new(spec, allocator).unwrap();
         driver.limit_tests();
         let mut out = RowBatch::new(allocator);
@@ -1367,7 +1358,7 @@ fn limited_hash_filter_and_outer_joins_stop_at_wanted_rows() {
     // 2. ANTI (wanted = 1): row 0 (key=99) is unmatched -> emitted with 0 residual tests!
     // Next call (wanted = 1, residual always false): row 1 exhausts 2 build rows -> emitted with 2 tests.
     {
-        let (spec, tbl) = build_spec_and_table(JoinKind::Anti, false, &[]);
+        let (spec, tbl) = build_spec_and_table(JoinKind::Anti, &[]);
         let mut driver = ProbeDriver::new(spec, allocator).unwrap();
         driver.limit_tests();
         let mut out = RowBatch::new(allocator);
@@ -1404,7 +1395,7 @@ fn limited_hash_filter_and_outer_joins_stop_at_wanted_rows() {
 
     // 3. SEMI with failure on row 2 after row 1 matched: delivers row 1 first, then Failed.
     {
-        let (spec, tbl) = build_spec_and_table(JoinKind::Semi, false, &[]);
+        let (spec, tbl) = build_spec_and_table(JoinKind::Semi, &[]);
         let mut driver = ProbeDriver::new(spec, allocator).unwrap();
         driver.limit_tests();
         let mut out = RowBatch::new(allocator);
@@ -1460,7 +1451,7 @@ fn limited_hash_filter_and_outer_joins_stop_at_wanted_rows() {
     let lpbatch = leading_probe.batch(&leading_probe.rows, &mut rng);
     for keeps_build in [false, true] {
         let kind = JoinKind::Pairs { keeps_probe: true, keeps_build };
-        let (spec, tbl) = build_spec_and_table(kind, keeps_build, &[1]);
+        let (spec, tbl) = build_spec_and_table(kind, &[1]);
         let mut driver = ProbeDriver::new(spec, allocator).unwrap();
         driver.limit_tests();
         let mut out = RowBatch::new(allocator);
@@ -1561,8 +1552,6 @@ fn wide_build_rows_link_values_across_kinds_nulls_errors_and_numbers() {
                 numbers_near_keys: true,
                 residual: with_residual.then(|| Residual::new(Some(1), Some(1), 0)),
                 extension: Extension::ByKeys,
-                is_marked: matches!(kind, JoinKind::Pairs { keeps_probe: true, .. })
-                    && !with_deferred,
                 is_counting: false,
                 has_extremes: false,
             };
@@ -1662,7 +1651,6 @@ fn wide_build_rows_cover_complex_types_lasting_residual_semi_run_cap_and_heavy_k
             numbers_near_keys: true,
             residual: Some(Residual::new(Some(1), Some(1), 0)),
             extension,
-            is_marked: false,
             is_counting: false,
             has_extremes: false,
         };
@@ -1699,7 +1687,6 @@ fn wide_build_rows_cover_complex_types_lasting_residual_semi_run_cap_and_heavy_k
             numbers_near_keys: false,
             residual: Some(Residual::new(Some(1), Some(1), 0)),
             extension: Extension::ByKeys,
-            is_marked: false,
             is_counting: false,
             has_extremes: false,
         };
@@ -1740,7 +1727,6 @@ fn wide_build_rows_cover_complex_types_lasting_residual_semi_run_cap_and_heavy_k
             numbers_near_keys: false,
             residual: None,
             extension: Extension::ByKeys,
-            is_marked: false,
             is_counting: false,
             has_extremes: false,
         };
@@ -1809,7 +1795,6 @@ fn wide_build_rows_cover_complex_types_lasting_residual_semi_run_cap_and_heavy_k
             numbers_near_keys: false,
             residual: None,
             extension: Extension::ByKeys,
-            is_marked: false,
             is_counting: false,
             has_extremes: false,
         };

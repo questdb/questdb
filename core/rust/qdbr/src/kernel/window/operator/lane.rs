@@ -791,15 +791,19 @@ impl Lane {
                 self.states.address_all(tier, numbers, addresses);
                 let size = 8 * self.empty.len();
                 let state_bytes = size * self.states.len();
-                // Prefetch when states exceed L2 (or exceed L1 on a migrating split lane).
+                // Prime only the first rolling window (`PREFETCH_DISTANCE = 16`) when states
+                // exceed L2 (or exceed L1 on a migrating split lane); per-row loops roll forward
+                // at distance 16 via `States::EachFar` instead of thrashing L1D upfront.
                 if state_bytes > FAR_BYTES || (self.share.is_some() && state_bytes > (64 << 10)) {
-                    for &state in addresses.iter() {
+                    for &state in addresses.iter().take(16) {
                         for line in (state..state + size as u64).step_by(64) {
                             prefetch_read(line as *const u8);
                         }
                     }
+                    States::EachFar(&self.addresses, 0)
+                } else {
+                    States::Each(&self.addresses, 0)
                 }
-                States::Each(&self.addresses, 0)
             }
         };
         if !self.last_keys.is_empty() {

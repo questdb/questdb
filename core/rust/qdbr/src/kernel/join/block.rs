@@ -643,8 +643,6 @@ pub struct BlockParts<'a> {
     /// A BOOLEAN column of the probing batch. A row where it is false meets no build row,
     /// and the join returns it once, without one.
     pub paired: Option<u32>,
-    /// As in [`SpecParts`](crate::kernel::join::SpecParts).
-    pub is_marked: bool,
     /// Whether the join returns nothing but how many rows it would.
     pub is_counting: bool,
     /// Whether the output follows the rows of the probing batch, one without a match in its
@@ -658,7 +656,6 @@ pub struct BlockSpec {
     output: AcVec<u32>,
     residual: Option<AcVec<PairColumn>>,
     paired: Option<u32>,
-    is_marked: bool,
     is_counting: bool,
     /// Whether pairs come in the order of the batch: the other joins return its rows once,
     /// in order.
@@ -685,7 +682,6 @@ impl BlockSpec {
             output,
             residual,
             paired: parts.paired,
-            is_marked: parts.is_marked,
             is_counting: parts.is_counting,
             is_ordered,
         })
@@ -908,8 +904,6 @@ pub struct BlockDriver {
     output: Shape,
     output_probe: AcVec<u32>,
     output_build: AcVec<u32>,
-    /// Whether each row of the output holds a build row, if the output follows the batch.
-    output_marks: AcVec<u8>,
     source: Source,
     count: u64,
 }
@@ -935,7 +929,6 @@ impl Renew for BlockDriver {
         let allocator = self.passing.allocator();
         renew_swapped(&mut self.output_probe, allocator, excess);
         renew_swapped(&mut self.output_build, allocator, excess);
-        self.output_marks.renew(excess);
     }
 }
 
@@ -972,7 +965,6 @@ impl BlockDriver {
             output: NO_PAIRS,
             output_probe: AcVec::new_in(allocator.clone()),
             output_build: AcVec::new_in(allocator.clone()),
-            output_marks: AcVec::new_in(allocator.clone()),
             source: Source::Unmatched,
             count: 0,
         })
@@ -1743,7 +1735,6 @@ impl BlockDriver {
     /// The input is still there.
     unsafe fn write_output(&mut self, build: &Side, batch: &mut RowBatch) -> KernelResult<()> {
         let Shape { probe, build: build_rows, len } = self.output;
-        self.output_marks.clear();
         if let Rows::List(first) = probe {
             if self.source == Source::Pairs {
                 // the driver goes on with the open rows
@@ -1760,13 +1751,7 @@ impl BlockDriver {
             Source::Pairs | Source::Lists => Some(build.sealed()?),
             Source::Unmatched => None,
         };
-        if let (Rows::List(_), Some(side)) = (build_rows, side) {
-            if self.spec.is_marked {
-                let null_row = side.null_row();
-                self.output_marks.resize(len, 0)?;
-                let marks = self.output_marks.iter_mut().zip(self.output_build.iter());
-                marks.for_each(|(mark, &row)| *mark = (row != null_row) as u8);
-            }
+        if let (Rows::List(_), Some(_)) = (build_rows, side) {
             batch.take_rows(&mut self.output_build, len)?;
         }
         for &column in self.spec.output.iter() {
@@ -1781,16 +1766,6 @@ impl BlockDriver {
                     unsafe { build_rows.select(column, batch) }?
                 }
             }
-        }
-        if self.spec.is_marked {
-            let marks = Some(&*self.output_marks).filter(|marks| !marks.is_empty());
-            batch.compute(SqlType::BOOLEAN, 0, |column, _| match marks {
-                Some(marks) => {
-                    column.dense::<u8>(len)?.copy_from_slice(marks);
-                    Ok(())
-                }
-                None => column.set_scalar(side.is_some() as u8),
-            })?;
         }
         Ok(())
     }

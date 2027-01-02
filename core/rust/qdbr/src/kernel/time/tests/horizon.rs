@@ -584,7 +584,8 @@ fn a_time_that_overflows_fails_after_the_rows_before_it() {
     let rng = &mut rng();
     let tas = TestAllocatorState::new();
     for (time, offsets, offset) in [
-        (i64::MAX - 5, vec![-1, 5, 6, 7], 7),
+        // Valid preceding offsets (-1, 5) emit first; 6 is the first overflowing offset before 7.
+        (i64::MAX - 5, vec![-1, 5, 6, 7], 6),
         (i64::MIN + 5, vec![-6, -5, 1], -6),
         (i64::MIN + 5, vec![-5, 0, 1], -5),
     ] {
@@ -1353,5 +1354,101 @@ fn round2_multi_table_horizon_shared_direct_fixed_sweep_owner() {
     let tas = TestAllocatorState::new();
     let (actual, _) = case.run(Way::any(&mut rng), &mut rng, &tas).unwrap();
     assert_eq!(actual, expected);
+    assert_eq!(tas.rss_mem_used(), 0);
+}
+
+#[test]
+fn row0_partial_offset_overflow_emits_valid_preceding_offsets_first() {
+    use crate::kernel::time::right::{Right, RightDriver, RightParts, RightSpec};
+    use crate::kernel::tokens::Tokens;
+
+    let tas = TestAllocatorState::new();
+    {
+        let alloc = tas.allocator();
+        let r_spec = Arc::try_new_in(
+            RightSpec::new(
+                RightParts {
+                    keys: &[],
+                    columns: 2,
+                    time: (0, MICRO),
+                    output: &[(1, SqlType::LONG)],
+                    dense: &[],
+                },
+                &alloc,
+            )
+            .unwrap(),
+            alloc.clone(),
+        )
+        .unwrap();
+        let right = Right::new(Arc::clone(&r_spec), 2, 1, &alloc).unwrap();
+        let mut r_driver = RightDriver::new(Arc::clone(&r_spec), 0, &alloc).unwrap();
+        let r_ts = [100i64, i64::MAX - 20];
+        let r_val = [11i64, 22];
+        let r_cols = [
+            crate::kernel::time::dense(MICRO, &r_ts),
+            crate::kernel::time::dense(SqlType::LONG, &r_val),
+        ];
+        unsafe {
+            r_driver
+                .push(&right, &r_cols, 2, Tokens::From(0), &[0; 2])
+                .unwrap();
+        }
+        right.finish(&mut r_driver).unwrap();
+        while unsafe { right.next_round(&[0; 2]) }.unwrap() > 0 {
+            right.merge(&mut r_driver, 0).unwrap();
+        }
+
+        let offsets = [-10i64, 0, 10];
+        let spec = Arc::try_new_in(
+            HorizonSpec::new(
+                (0, MICRO),
+                &offsets,
+                &[HorizonSide::Collected(r_spec, None)],
+                &alloc,
+            )
+            .unwrap(),
+            alloc.clone(),
+        )
+        .unwrap();
+        let mut driver = HorizonDriver::new(spec, &alloc).unwrap();
+        let mut outputs = Outputs::new(&alloc);
+        let rights = [HorizonRight::Collected(&right)];
+
+        // Case 1: row 0 overflows only on the last offset (+10). The preceding valid offsets
+        // (-10 and 0) must be emitted first before the overflow error is raised.
+        let l_ts = [i64::MAX - 5];
+        let l_cols = [crate::kernel::time::dense(MICRO, &l_ts)];
+        unsafe { driver.begin(&rights, &l_cols, 1).unwrap() };
+        let p1 = unsafe { driver.next(&rights, outputs.batch()).unwrap() };
+        assert_eq!(p1, Progress::HasOutput);
+        let rows = outputs.take();
+        assert_eq!(rows.len(), 2);
+        // Output columns: [left_ts, offset, horizon_ts, right_val]
+        assert_eq!(time_of(&rows[0][1]), -10);
+        assert_eq!(time_of(&rows[0][2]), i64::MAX - 15);
+        assert_eq!(time_of(&rows[0][3]), 22);
+        assert_eq!(time_of(&rows[1][1]), 0);
+        assert_eq!(time_of(&rows[1][2]), i64::MAX - 5);
+        assert_eq!(time_of(&rows[1][3]), 22);
+        outputs.end();
+
+        let err = unsafe { driver.next(&rights, outputs.batch()) }
+            .expect_err("offset +10 must raise timestamp overflow after valid offsets");
+        assert!(
+            err.to_string().contains("offset=10"),
+            "unexpected overflow error: {err}"
+        );
+
+        // Case 2: row 0 overflows on offset 0 (-10) -> must error immediately with 0 rows emitted.
+        let l_ts_min = [i64::MIN + 5];
+        let l_cols_min = [crate::kernel::time::dense(MICRO, &l_ts_min)];
+        unsafe { driver.begin(&rights, &l_cols_min, 1).unwrap() };
+        let err = unsafe { driver.next(&rights, outputs.batch()) }
+            .expect_err("offset -10 must immediately raise timestamp overflow");
+        assert!(
+            err.to_string().contains("offset=-10"),
+            "unexpected overflow error: {err}"
+        );
+    }
     assert_eq!(tas.rss_mem_used(), 0);
 }

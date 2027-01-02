@@ -73,6 +73,8 @@ pub struct Marks {
     summary: Shared<u64>,
     /// Level-2 summary: 1 `u16` per task; bit `g` is 1 iff `summary[task * SUMMARY_WORDS + g] != 0`.
     task_mask: Shared<u16>,
+    /// Per-task popcount populated during parallel marking so [`Marks::link`] runs in O(tasks).
+    task_counts: Shared<u32>,
     /// By task, and one more for the end: the marks before its first position.
     before: AcVec<usize>,
     /// By task, and one more for the end: the last mark before its first position.
@@ -94,6 +96,7 @@ impl Marks {
             bits: Shared::new(len.div_ceil(WORD), allocator)?,
             summary: Shared::new(tasks * SUMMARY_WORDS, allocator)?,
             task_mask: Shared::new(tasks, allocator)?,
+            task_counts: Shared::new(tasks, allocator)?,
             before: by_task(0)?,
             last: by_task(NONE)?,
             next: by_task(NONE)?,
@@ -119,9 +122,13 @@ impl Marks {
         let summary = unsafe { marks.summary.write(0..tasks * SUMMARY_WORDS) }?;
         // SAFETY: nothing else has the marks yet.
         let task_mask = unsafe { marks.task_mask.write(0..tasks) }?;
+        // SAFETY: nothing else has the marks yet.
+        let task_counts = unsafe { marks.task_counts.write(0..tasks) }?;
         for (task, words) in bits.chunks(TASK_WORDS).enumerate() {
             let mut sum_buf = [0u64; SUMMARY_WORDS];
+            let mut tcount = 0u32;
             for (w_idx, &word) in words.iter().enumerate() {
+                tcount += word.count_ones();
                 sum_buf[w_idx / WORD] |= u64::from(word != 0) << (w_idx % WORD);
             }
             let mut tmask = 0u16;
@@ -130,6 +137,7 @@ impl Marks {
                 tmask |= u16::from(s != 0) << g;
             }
             task_mask[task] = tmask;
+            task_counts[task] = tcount;
         }
         marks.link();
         Ok(marks)
@@ -151,13 +159,15 @@ impl Marks {
         // SAFETY: no two tasks share a word; the rest is the caller's.
         let words = unsafe { self.bits.write(words) }?;
         let mut sum_buf = [0u64; SUMMARY_WORDS];
+        let mut tcount = 0u32;
         for (w_idx, (first, bits)) in positions.clone().step_by(WORD).zip(words).enumerate() {
             let count = WORD.min(positions.end - first);
             let value = word(first..first + count) & every(count);
             *bits = value;
+            tcount += value.count_ones();
             sum_buf[w_idx / WORD] |= u64::from(value != 0) << (w_idx % WORD);
         }
-        // SAFETY: no two tasks share summary or task_mask slots.
+        // SAFETY: no two tasks share summary, task_mask, or task_counts slots.
         let sum_slice = unsafe {
             self.summary
                 .write(task * SUMMARY_WORDS..(task + 1) * SUMMARY_WORDS)
@@ -167,8 +177,11 @@ impl Marks {
             *dst = s;
             tmask |= u16::from(s != 0) << g;
         }
-        // SAFETY: `task` owns `task_mask[task]`.
-        unsafe { self.task_mask.put(task, tmask) };
+        // SAFETY: `task` owns `task_mask[task]` and `task_counts[task]`.
+        unsafe {
+            self.task_mask.put(task, tmask);
+            self.task_counts.put(task, tcount);
+        }
         Ok(())
     }
 
@@ -187,18 +200,19 @@ impl Marks {
         unsafe { self.bits.write(words) }
     }
 
-    /// Publishes Level-1 (`summary`) and Level-2 (`task_mask`) bitsets for `task` after writing
-    /// its Level-0 words via [`Self::task_words_mut`].
+    /// Publishes Level-1 (`summary`), Level-2 (`task_mask`), and per-task popcount
+    /// (`task_counts`) for `task` after writing its Level-0 words via [`Self::task_words_mut`].
     ///
     /// # Safety
-    /// Nothing else writes `task`'s summary or task_mask slots.
+    /// Nothing else writes `task`'s summary, task_mask, or task_counts slots.
     #[inline(always)]
     pub unsafe fn finish_task_summary(
         &self,
         task: usize,
         sum_buf: &[u64; SUMMARY_WORDS],
+        task_count: u32,
     ) -> KernelResult<()> {
-        // SAFETY: no two tasks share summary or task_mask slots.
+        // SAFETY: no two tasks share summary, task_mask, or task_counts slots.
         let sum_slice = unsafe {
             self.summary
                 .write(task * SUMMARY_WORDS..(task + 1) * SUMMARY_WORDS)
@@ -208,42 +222,47 @@ impl Marks {
             *dst = s;
             tmask |= u16::from(s != 0) << g;
         }
-        // SAFETY: `task` owns `task_mask[task]`.
-        unsafe { self.task_mask.put(task, tmask) };
+        // SAFETY: `task` owns `task_mask[task]` and `task_counts[task]`.
+        unsafe {
+            self.task_mask.put(task, tmask);
+            self.task_counts.put(task, task_count);
+        }
         Ok(())
     }
 
-    /// Adds up what the tasks have of each other, once all of them marked their positions.
+    /// Adds up what the tasks have of each other, once all of them marked their positions, in
+    /// O(tasks) time using per-task popcounts recorded during marking.
     pub fn link(&mut self) {
-        // SAFETY: every task wrote its words, and none does any more.
+        // SAFETY: every task wrote its words, summary, task_mask, and task_counts, and none does any more.
         let bits = unsafe { self.bits.read() };
         let summary = unsafe { self.summary.read() };
         let task_mask = unsafe { self.task_mask.read() };
+        let task_counts = unsafe { self.task_counts.read() };
+        let tasks = task_mask.len();
         let mut count = 0;
         let mut last = NONE;
-        for (task, words) in bits.chunks(TASK_WORDS).enumerate() {
-            count += words
-                .iter()
-                .map(|word| word.count_ones() as usize)
-                .sum::<usize>();
+        for task in 0..tasks {
+            count += task_counts[task] as usize;
             let tmask = task_mask[task];
             if tmask != 0 {
                 let g = (u16::BITS - 1 - tmask.leading_zeros()) as usize;
                 let s = summary[task * SUMMARY_WORDS + g];
                 let w_in_task = g * WORD + (WORD - 1 - s.leading_zeros() as usize);
-                last = task * TASK + w_in_task * WORD + words[w_in_task].ilog2() as usize;
+                let word = bits[task * TASK_WORDS + w_in_task];
+                last = task * TASK + w_in_task * WORD + word.ilog2() as usize;
             }
             self.before[task + 1] = count;
             self.last[task + 1] = last;
         }
         let mut next = NONE;
-        for (task, words) in bits.chunks(TASK_WORDS).enumerate().rev() {
+        for task in (0..tasks).rev() {
             let tmask = task_mask[task];
             if tmask != 0 {
                 let g = tmask.trailing_zeros() as usize;
                 let s = summary[task * SUMMARY_WORDS + g];
                 let w_in_task = g * WORD + s.trailing_zeros() as usize;
-                next = task * TASK + w_in_task * WORD + words[w_in_task].trailing_zeros() as usize;
+                let word = bits[task * TASK_WORDS + w_in_task];
+                next = task * TASK + w_in_task * WORD + word.trailing_zeros() as usize;
             }
             self.next[task] = next;
         }
@@ -549,4 +568,90 @@ pub(crate) fn last_before_in_hierarchy<const TW: usize, const SW: usize>(
     }
     // Level 3: last mark in any prior task.
     last_by_task[task]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::allocator::TestAllocatorState;
+
+    #[test]
+    fn marks_link_uses_per_task_popcounts_across_mark_of_and_task_words() {
+        let tas = TestAllocatorState::new();
+        let alloc = tas.allocator();
+        let len = 4 * TASK + 37;
+        // Include empty tasks (task 1), dense task (task 2), boundary bits, and partial final task.
+        let mut expected = vec![false; len];
+        for pos in [
+            0,
+            63,
+            64,
+            TASK - 1,
+            2 * TASK,
+            2 * TASK + 1,
+            2 * TASK + 127,
+            2 * TASK + 128,
+            3 * TASK + 5,
+            len - 1,
+        ] {
+            expected[pos] = true;
+        }
+
+        // Path 1: `Marks::of`
+        let m_of = Marks::of(
+            len,
+            expected
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &b)| b.then_some(i)),
+            &alloc,
+        )
+        .unwrap();
+
+        // Path 2: `Marks::mark`
+        let mut m_mark = Marks::new(len, &alloc).unwrap();
+        for task in 0..tasks_of(len) {
+            unsafe {
+                m_mark
+                    .mark(task, |range| bits_of(range.map(|p| expected[p])))
+                    .unwrap();
+            }
+        }
+        m_mark.link();
+
+        // Path 3: `task_words_mut` + `finish_task_summary`
+        let mut m_raw = Marks::new(len, &alloc).unwrap();
+        for task in 0..tasks_of(len) {
+            let positions = task_positions(task, len);
+            let words = unsafe { m_raw.task_words_mut(task) }.unwrap();
+            let mut sum_buf = [0u64; SUMMARY_WORDS];
+            let mut tcount = 0u32;
+            for (w_idx, first) in positions.clone().step_by(WORD).enumerate() {
+                let end = (first + WORD).min(positions.end);
+                let w = bits_of((first..end).map(|p| expected[p]));
+                words[w_idx] = w;
+                tcount += w.count_ones();
+                if w != 0 {
+                    sum_buf[w_idx / WORD] |= 1u64 << (w_idx % WORD);
+                }
+            }
+            unsafe { m_raw.finish_task_summary(task, &sum_buf, tcount) }.unwrap();
+        }
+        m_raw.link();
+
+        let mut running = 0usize;
+        for (pos, &exp) in expected.iter().enumerate() {
+            assert_eq!(m_of.count_before(pos), running);
+            assert_eq!(m_mark.count_before(pos), running);
+            assert_eq!(m_raw.count_before(pos), running);
+            assert_eq!(m_of.next(pos), m_mark.next(pos));
+            assert_eq!(m_of.next(pos), m_raw.next(pos));
+            assert_eq!(m_of.last_before(pos), m_mark.last_before(pos));
+            assert_eq!(m_of.last_before(pos), m_raw.last_before(pos));
+            running += exp as usize;
+        }
+        assert_eq!(m_of.count_before(len), running);
+        assert_eq!(m_mark.count_before(len), running);
+        assert_eq!(m_raw.count_before(len), running);
+    }
 }

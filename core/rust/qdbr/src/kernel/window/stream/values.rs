@@ -29,6 +29,7 @@ use crate::allocator::QdbAllocator;
 use crate::kernel::agg::heap::Heap;
 use crate::kernel::agg::types::{Decimal128, Decimal256, Nullable};
 use crate::kernel::error::{KernelError, KernelResult};
+use crate::kernel::expr::errors::CellError;
 use crate::kernel::expr::types::{null_bytes, tag, SqlType};
 use crate::kernel::expr::vector::Value;
 use crate::kernel::simd::{dispatch, Tier};
@@ -151,6 +152,37 @@ struct FrameValues<T> {
     end: u64,
     next: u64,
     rows: i64,
+    /// Heap-allocated `CellError` (with trailing payload bytes) for the nth entry of an open
+    /// `Pick::Nth` frame, deferred until an output row's frame actually consumes it (`taken < end`).
+    error: u64,
+}
+
+/// Copies `error` and its payload bytes into `heap` so they outlive the current batch.
+///
+/// # Safety
+/// The payload bytes of `error` are readable for the call.
+#[cold]
+unsafe fn store_error(heap: &mut Heap, error: &CellError) -> KernelResult<u64> {
+    // SAFETY: forwarded to the caller.
+    let data = unsafe { error.data() };
+    let total = size_of::<CellError>()
+        .checked_add(data.len())
+        .ok_or_else(|| KernelError::invalid("an error is too large"))?;
+    let ptr = heap.allocate(total)?;
+    let mut stored = *error;
+    if !data.is_empty() {
+        // SAFETY: `ptr` holds `size_of::<CellError>() + data.len()` writable bytes.
+        unsafe {
+            let dst = ptr.add(size_of::<CellError>());
+            std::ptr::copy_nonoverlapping(data.as_ptr(), dst, data.len());
+            stored.data = dst as u64;
+        }
+    } else {
+        stored.data = 0;
+    }
+    // SAFETY: `ptr` is 8-byte aligned with room for `CellError`.
+    unsafe { (ptr as *mut CellError).write(stored) };
+    Ok(ptr as u64)
 }
 
 impl Earlier {
@@ -262,6 +294,7 @@ impl Earlier {
     /// # Safety
     /// As for [`Step::run`].
     unsafe fn run_as<T: Value>(&mut self, batch: &Batch) -> KernelResult<()> {
+        let near_bytes = self.state_size();
         let Self {
             keep,
             pick,
@@ -339,6 +372,7 @@ impl Earlier {
                             return Ok(());
                         }
                         for (row, out) in out.iter_mut().enumerate() {
+                            batch.states.prefetch_ahead(row, rows, near_bytes);
                             let state = batch.states.address(row);
                             let count = *(state as *mut u64);
                             *out = match place.of(count) {
@@ -422,7 +456,7 @@ impl Earlier {
                             .states
                             .for_each(rows, #[inline(always)] |row, state: &mut FrameValues<T>| {
                                 let Span { farthest, nearest, is_open } = *span;
-                                let FrameValues { queue, first, end, next, rows } = state;
+                                let FrameValues { queue, first, end, next, rows, error } = state;
                                 let now = times.map_or(*rows, |times| times.read(row));
                                 let entered = |queue: Queue<Entry<T>>, number| {
                                     has_time_entered(queue.read(number).mark, now, nearest)
@@ -438,7 +472,12 @@ impl Earlier {
                                     queue.write(*next, Entry { mark: now, value: values[row] });
                                     *next += 1;
                                     if matches!(*pick, Pick::Nth(number, _) if is_open && *next > number as u64) {
-                                        take(own, row)?;
+                                        if let Some(cell_error) = batch
+                                            .failed
+                                            .and_then(|failed| own.error(row, failed))
+                                        {
+                                            *error = store_error(heap, cell_error)?;
+                                        }
                                     }
                                 }
                                 while *end < *next && entered(*queue, *end) {
@@ -460,7 +499,12 @@ impl Earlier {
                                     }
                                 };
                                 out[row] = match or_else {
-                                    _ if taken < *end => queue.read(taken).value,
+                                    _ if taken < *end => {
+                                        if *error != 0 {
+                                            failures.push([row], *(*error as *const CellError))?;
+                                        }
+                                        queue.read(taken).value
+                                    }
                                     Missing::Own => values[row],
                                     Missing::OwnAfterFirst if *rows > 0 => values[row],
                                     _ => missing(row)?,
@@ -555,5 +599,95 @@ impl Step for Earlier {
 
     fn failures(&mut self) -> Option<&mut Failures> {
         Some(&mut self.failures)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::allocator::TestAllocatorState;
+    use crate::kernel::agg::fail_cell;
+    use crate::kernel::expr::errors::CellErrors;
+    use crate::kernel::row_store::FailedCells;
+    use crate::kernel::window::frame::{Bound, Exclusion, Frame};
+    use crate::kernel::window::stream::States;
+
+    #[test]
+    fn delayed_frame_first_value_defers_cell_error_until_frame_opens() {
+        // Regression for Bug A.3: `first_value(x) OVER (ROWS BETWEEN UNBOUNDED PRECEDING AND 2 PRECEDING)`
+        // (uses `Keep::Frame`) must NOT fail row 0 or row 1 when row 0 has a `CellError`, because
+        // row 0 only enters the delayed frame at row 2 (`taken < *end`)!
+        let tas = TestAllocatorState::new();
+        let alloc = tas.allocator();
+        let frame = Frame::rows(
+            Bound::UNBOUNDED_PRECEDING,
+            Bound::preceding(2),
+            Exclusion::NoOthers,
+        )
+        .unwrap();
+        let mut step = Earlier::new(
+            Pick::Nth(0, frame),
+            false,
+            Missing::Null,
+            false,
+            SqlType::LONG,
+            Tier::detect(),
+            &alloc,
+        )
+        .unwrap();
+        assert!(matches!(step.keep, Keep::Frame));
+        let mut state = vec![0u64; step.state_size().div_ceil(8)];
+        unsafe { step.begin(state.as_mut_ptr().cast()) };
+
+        // Batch 1: rows 0 and 1. Row 0 has a CellError, but neither row 0 nor row 1's frame
+        // includes row 0 (`ROWS BETWEEN UNBOUNDED PRECEDING AND 2 PRECEDING` is empty for rows 0..2).
+        let vals1 = [10i64, 20];
+        let arg_cells1 = Cells::column(vals1.as_ptr() as u64, 8);
+        let mut out1 = [0i64; 2];
+        let mut errors1 = CellErrors::new(alloc.clone());
+        fail_cell(&mut errors1, 0, 7, "boom at row 0").unwrap();
+        let mut failed1 = FailedCells::new(&alloc);
+        failed1
+            .push(arg_cells1.failed(0, errors1.records()[0]))
+            .unwrap();
+        let batch1 = Batch {
+            rows: 2,
+            states: States::One(state.as_mut_ptr() as usize),
+            is_first_peer: &[],
+            times: None,
+            arguments: &[arg_cells1],
+            results: Cells::column(out1.as_mut_ptr() as u64, 8),
+            failed: Some(&failed1),
+        };
+        unsafe { step.run(&batch1).unwrap() };
+        assert_eq!(out1, [i64::MIN, i64::MIN]);
+        assert!(
+            step.failures().unwrap().first(0..2).is_none(),
+            "delayed frame must NOT emit CellError before row 0 enters any output frame"
+        );
+
+        // Batch 2: row 2 arrives (now row 0 enters `[0, 1)`!). Its stored CellError MUST fire on row 2!
+        let vals2 = [30i64];
+        let arg_cells2 = Cells::column(vals2.as_ptr() as u64, 8);
+        let mut out2 = [0i64; 1];
+        let batch2 = Batch {
+            rows: 1,
+            states: States::One(state.as_mut_ptr() as usize),
+            is_first_peer: &[],
+            times: None,
+            arguments: &[arg_cells2],
+            results: Cells::column(out2.as_mut_ptr() as u64, 8),
+            failed: None,
+        };
+        unsafe { step.run(&batch2).unwrap() };
+        let f = step
+            .failures()
+            .unwrap()
+            .first(0..1)
+            .expect("row 2 must surface deferred CellError from row 0");
+        assert_eq!(f.row, 0);
+        assert_eq!(f.error.position, 7);
+        assert_eq!(f.error.kind, errors1.records()[0].kind);
+        assert_eq!(f.error.data_size, errors1.records()[0].data_size);
     }
 }

@@ -155,6 +155,15 @@ impl HeldRows {
         &self.rows
     }
 
+    /// Approximate bytes held by cached rows and copied texts that forgetting notes helps reclaim.
+    pub(crate) fn reclaimable_bytes(&self) -> usize {
+        self.rows.approx_bytes().saturating_add(
+            self.uses
+                .len()
+                .saturating_mul(std::mem::size_of::<Use>() + 16),
+        )
+    }
+
     /// The time of the row at a place, or the latest one without the times.
     #[inline(always)]
     pub fn time_of(&self, place: u32) -> i64 {

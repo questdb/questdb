@@ -162,7 +162,6 @@ fn build_rf_via_join(
                 deferred: None,
                 residual: None,
                 extension: Extension::ByKeys,
-                is_marked: false,
                 is_counting: false,
                 extremes: None,
             },

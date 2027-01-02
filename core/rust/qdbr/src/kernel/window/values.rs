@@ -886,7 +886,7 @@ impl Values {
     fn mark<S: IsaSimd>(&self, simd: S, rows: &Rows, task: usize) -> KernelResult<()> {
         match self.ty.tag() {
             tag::DOUBLE => self.mark_simd::<f64, S>(simd, rows, task),
-            tag::FLOAT => self.mark_as::<f32>(rows, task),
+            tag::FLOAT => self.mark_simd::<f32, S>(simd, rows, task),
             tag::INT | tag::SYMBOL | tag::DECIMAL32 => self.mark_simd::<i32, S>(simd, rows, task),
             tag::LONG | tag::DATE | tag::TIMESTAMP | tag::DECIMAL64 => {
                 self.mark_simd::<i64, S>(simd, rows, task)
@@ -912,6 +912,7 @@ impl Values {
             return Ok(());
         };
         let mut sum_buf = [0u64; SUMMARY_WORDS];
+        let mut task_count = 0u32;
         // SAFETY: `new` asked for readable values, and `prepare` runs once per task with
         // exclusive ownership of `task`'s word slice.
         let words = unsafe { present.task_words_mut(task) }?;
@@ -955,6 +956,7 @@ impl Values {
                     .failed
                     .map_or(0, |failed| self.failed(rows, positions, failed));
             words[word_idx] = word;
+            task_count += word.count_ones();
             if word != 0 {
                 sum_buf[word_idx / 64] |= 1u64 << (word_idx % 64);
             }
@@ -963,7 +965,7 @@ impl Values {
         }
         debug_assert!(word_idx <= TASK_WORDS);
         // SAFETY: `prepare` owns `task`'s summary slice exclusively.
-        unsafe { present.finish_task_summary(task, &sum_buf) }
+        unsafe { present.finish_task_summary(task, &sum_buf, task_count) }
     }
 
     #[inline(always)]
@@ -1833,6 +1835,13 @@ impl Pack64 for i16 {
     }
 }
 
+impl Pack64 for f32 {
+    #[inline(always)]
+    fn pack64<S: IsaSimd>(simd: S, chunk: &[Self; 64]) -> u64 {
+        simd.non_null_mask_f32_64(chunk)
+    }
+}
+
 impl Pack64 for f64 {
     #[inline(always)]
     fn pack64<S: IsaSimd>(simd: S, chunk: &[Self; 64]) -> u64 {
@@ -2001,6 +2010,45 @@ mod tests {
                     dispatch(tier, CheckI16(arr)),
                     expected,
                     "i16 pack64 mismatch on {}",
+                    tier.isa().name()
+                );
+            }
+        }
+
+        struct CheckF32([f32; 64]);
+        impl SimdTask for CheckF32 {
+            type Output = u64;
+            #[inline(always)]
+            fn run<S: IsaSimd>(self, simd: S) -> u64 {
+                f32::pack64(simd, &self.0)
+            }
+        }
+        let patterns_f32: [[f32; 64]; 4] = [
+            [f32::NAN; 64],
+            [0.0f32; 64],
+            std::array::from_fn(|i| match i % 6 {
+                0 => f32::NAN,
+                1 => f32::INFINITY,
+                2 => f32::NEG_INFINITY,
+                3 => -0.0,
+                4 => f32::MIN_POSITIVE,
+                _ => (i as f32) * -1.25,
+            }),
+            std::array::from_fn(|i| {
+                if i == 0 || i == 15 || i == 16 || i == 31 || i == 48 || i == 63 {
+                    f32::INFINITY
+                } else {
+                    (i as f32) + 0.5
+                }
+            }),
+        ];
+        for arr in patterns_f32 {
+            let expected = bits_of(arr.iter().map(|v| !v.is_null()));
+            for tier in Isa::ALL.iter().filter_map(|&isa| Tier::new(isa).ok()) {
+                assert_eq!(
+                    dispatch(tier, CheckF32(arr)),
+                    expected,
+                    "f32 pack64 mismatch on {}",
                     tier.isa().name()
                 );
             }

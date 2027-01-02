@@ -106,7 +106,6 @@ impl RightSpec {
                 output: &wanted,
                 residual: None,
                 extension: Extension::ByKeys,
-                is_marked: false,
                 is_counting: false,
                 extremes: None,
                 deferred: None,

@@ -779,8 +779,12 @@ impl RuntimeFilter {
         }
         if !minmax_only {
             let rem_bytes = max_bytes.saturating_sub(data.bloom.bytes());
-            data.symbol_cache
-                .capture_build_seen_with_budget(symbols, seen, rem_bytes);
+            let pass_null = data.has_null && self.spec.primary_is_null_equal();
+            // SAFETY: forwarded to caller; `symbols` is live for this build.
+            unsafe {
+                data.symbol_cache
+                    .capture_build_seen_with_budget(symbols, seen, pass_null, rem_bytes);
+            }
         }
         self.publish_state(
             if has_bloom || (data.exact_values.is_valid() && data.exact_values.count() > 0) {
@@ -846,8 +850,12 @@ impl RuntimeFilter {
                 .bloom
                 .prepare_with_budget(seen_bits, &self.allocator, max_bytes);
             let rem_bytes = max_bytes.saturating_sub(data.bloom.bytes());
-            data.symbol_cache
-                .capture_build_seen_with_budget(symbols, seen, rem_bytes);
+            let pass_null = has_null && self.spec.primary_is_null_equal();
+            // SAFETY: forwarded to caller; `symbols` is live for this build.
+            unsafe {
+                data.symbol_cache
+                    .capture_build_seen_with_budget(symbols, seen, pass_null, rem_bytes);
+            }
         }
         JoinBuildPlan::ScanRows
     }
@@ -1034,6 +1042,7 @@ impl RuntimeFilter {
                 {
                     return JoinBuildPlan::ScanRows;
                 }
+                data.distinct_keys = build_rows as u64;
                 self.publish_state(FilterState::MinMaxOnly);
                 return JoinBuildPlan::Done;
             }

@@ -38,7 +38,7 @@ use crate::kernel::row_store::{RowBatch, RowRun};
 use crate::kernel::sort::keys::{flags, KeyDesc};
 use crate::kernel::test_seed;
 use crate::kernel::window::create::Family;
-use crate::kernel::window::frame::Frame;
+use crate::kernel::window::frame::{Bound, Exclusion, Frame};
 use crate::kernel::window::operator::order::Sources;
 use crate::kernel::window::TASK;
 use crate::kernel::BATCH_ROWS;
@@ -6484,6 +6484,285 @@ fn parallel_free_parts_releases_partitioned_and_unpartitioned_window_memory() {
         drop((exec, spec));
     }
 
+    drop(allocator);
+    assert_eq!(tas.rss_mem_used(), 0);
+}
+
+#[test]
+fn counted_mode_places_free_part_non_mult32_keys_and_exclude_steady_simd() {
+    let tas = TestAllocatorState::new();
+    let allocator = tas.allocator();
+    // 37 keys: NOT a multiple of PREFIX_SLICE_ALIGN (32), exercising `hist_stride` alignment
+    // across parallel slices in `counted.rs`, plus `eval.places` in `part_bytes`/`free_part`,
+    // plus `EXCLUDE CURRENT ROW` steady SIMD via `SlideSink` (`StateSink`) on Sum/Count/Max!
+    let total_rows = 4_000usize;
+    let driver_count = 4usize;
+    let keys_col: Vec<i64> = (0..total_rows as i64).map(|i| i % 37).collect();
+    let vals_col: Vec<f64> = (0..total_rows as i64)
+        .map(|i| ((i % 19) - 9) as f64 * 0.5)
+        .collect();
+    let ivals_col: Vec<i64> = (0..total_rows as i64).map(|i| (i % 23) - 11).collect();
+
+    let keys = [(0u32, SqlType::LONG)];
+    let kept = [
+        Kept { column: 0, ty: SqlType::LONG, is_output: true },
+        Kept { column: 1, ty: SqlType::DOUBLE, is_output: true },
+        Kept { column: 2, ty: SqlType::LONG, is_output: true },
+    ];
+    let orders = [Order {
+        keys: &[],
+        delivered_keys: 0,
+        has_exact_peers: false,
+    }];
+    let excl_frame = Frame::rows(
+        Bound::preceding(6),
+        Bound::following(4),
+        Exclusion::CurrentRow,
+    )
+    .unwrap();
+    let calls = [
+        CallOver {
+            family: Family::Sum,
+            args: &[1],
+            result: SqlType::DOUBLE,
+            frame: excl_frame,
+            is_ignoring_nulls: false,
+            params: &[],
+            position: 0,
+            order: 0,
+        },
+        CallOver {
+            family: Family::Count,
+            args: &[2],
+            result: SqlType::LONG,
+            frame: excl_frame,
+            is_ignoring_nulls: false,
+            params: &[],
+            position: 0,
+            order: 0,
+        },
+        CallOver {
+            family: Family::Max,
+            args: &[2],
+            result: SqlType::LONG,
+            frame: excl_frame,
+            is_ignoring_nulls: false,
+            params: &[],
+            position: 0,
+            order: 0,
+        },
+    ];
+    let spec = Arc::new_in(
+        WindowSpec::new(&keys, &kept, &orders, &calls, None, &allocator).unwrap(),
+        allocator.clone(),
+    );
+    let exec = WindowExecution::new(Arc::clone(&spec), total_rows as u64, 0, &allocator).unwrap();
+    let mut drivers: Vec<_> = (0..driver_count)
+        .map(|_| WindowDriver::new(Arc::clone(&spec), &allocator).unwrap())
+        .collect();
+    let per_driver = total_rows / driver_count;
+    for (d, driver) in drivers.iter_mut().enumerate() {
+        let start = d * per_driver;
+        let end = if d + 1 == driver_count {
+            total_rows
+        } else {
+            start + per_driver
+        };
+        let len = end - start;
+        let descs = [
+            ColumnDesc {
+                layout: layout::FIXED,
+                ty: SqlType::LONG.code(),
+                data: keys_col[start..end].as_ptr() as u64,
+                data_size: (len * size_of::<i64>()) as u64,
+                identity_step: 1,
+                ..ColumnDesc::default()
+            },
+            ColumnDesc {
+                layout: layout::FIXED,
+                ty: SqlType::DOUBLE.code(),
+                data: vals_col[start..end].as_ptr() as u64,
+                data_size: (len * size_of::<f64>()) as u64,
+                identity_step: 1,
+                ..ColumnDesc::default()
+            },
+            ColumnDesc {
+                layout: layout::FIXED,
+                ty: SqlType::LONG.code(),
+                data: ivals_col[start..end].as_ptr() as u64,
+                data_size: (len * size_of::<i64>()) as u64,
+                identity_step: 1,
+                ..ColumnDesc::default()
+            },
+        ];
+        let input = WindowInput {
+            columns: &descs,
+            rows: len,
+            first_token: start as u64,
+            lasting: &[0, 0, 0],
+            owners: &[],
+        };
+        unsafe { driver.push(&exec, &input) }.unwrap();
+        exec.finish(driver).unwrap();
+    }
+    let mut rng = StdRng::seed_from_u64(42);
+    evaluate(&exec, &mut drivers, &[0; 3], &mut rng).unwrap();
+    drop(drivers);
+
+    // Read all rows and verify against scalar reference per partition.
+    let mut reader = WindowReader::new(Arc::clone(&spec), &[0, 1, 2, 3, 4, 5], &allocator).unwrap();
+    let mut batch = RowBatch::new(&allocator);
+    let mut got = Vec::with_capacity(total_rows);
+    for p in 0..exec.parts().unwrap() {
+        reader.begin(&exec, p).unwrap();
+        loop {
+            let prog = reader.next(&exec, &mut batch).unwrap();
+            got.extend(read(batch.columns(), batch.rows()));
+            if prog != Progress::HasOutput {
+                break;
+            }
+        }
+    }
+    assert_eq!(got.len(), total_rows);
+
+    let mut per_key: Vec<Vec<usize>> = vec![Vec::new(); 37];
+    for (i, &k) in keys_col.iter().enumerate() {
+        per_key[k as usize].push(i);
+    }
+    for part in &per_key {
+        for (pos, &row_idx) in part.iter().enumerate() {
+            let lo = pos.saturating_sub(6);
+            let hi = (pos + 5).min(part.len());
+            let mut sum = 0.0f64;
+            let mut cnt = 0i64;
+            let mut max_v = i64::MIN;
+            for j in lo..hi {
+                if j == pos {
+                    continue;
+                }
+                sum += vals_col[part[j]];
+                cnt += 1;
+                max_v = max_v.max(ivals_col[part[j]]);
+            }
+            assert_eq!(got[row_idx][3], Some(sum.to_le_bytes().to_vec()));
+            assert_eq!(got[row_idx][4], long(cnt));
+            assert_eq!(got[row_idx][5], long(max_v));
+        }
+    }
+
+    // Verify `eval.places` is included in `part_bytes` and fully released by `free_part`.
+    let parts = exec.free_parts();
+    assert!(exec.part_bytes() >= total_rows * size_of::<u32>());
+    for p in 0..parts {
+        unsafe { exec.free_part(p) }.unwrap();
+    }
+    assert_eq!(exec.part_bytes(), 0);
+    drop((reader, batch, exec, spec));
+    drop(allocator);
+    assert_eq!(tas.rss_mem_used(), 0);
+}
+
+#[test]
+fn is_total_floating_point_sum_is_deterministic_across_driver_finish_orders() {
+    let tas = TestAllocatorState::new();
+    let allocator = tas.allocator();
+    let driver_count = 4usize;
+    // Non-associative IEEE-754 values per driver: merging drivers in different orders would
+    // produce different rounding bits unless `Spreading::new` sorts `collected` deterministically.
+    let driver_vals: [[f64; 4]; 4] = [
+        [1e16, 0.3, 1.0, 0.7],
+        [-1e16, 0.1, 0.2, 0.3],
+        [0.125, 1.0 / 3.0, 1.0 / 7.0, 0.9],
+        [1e15, -1e15, 0.1111111111111111, 0.2222222222222222],
+    ];
+    let run_order = |finish_order: [usize; 4]| -> Vec<u64> {
+        let keys = [(0u32, SqlType::LONG)];
+        let kept = [
+            Kept { column: 0, ty: SqlType::LONG, is_output: false },
+            Kept { column: 1, ty: SqlType::DOUBLE, is_output: false },
+        ];
+        let orders = [Order {
+            keys: &[],
+            delivered_keys: 0,
+            has_exact_peers: false,
+        }];
+        let calls = [CallOver {
+            family: Family::Sum,
+            args: &[1],
+            result: SqlType::DOUBLE,
+            frame: Frame::WHOLE,
+            is_ignoring_nulls: false,
+            params: &[],
+            position: 0,
+            order: 0,
+        }];
+        let spec = Arc::new_in(
+            WindowSpec::new(&keys, &kept, &orders, &calls, None, &allocator).unwrap(),
+            allocator.clone(),
+        );
+        let exec = WindowExecution::new(Arc::clone(&spec), 16, 0, &allocator).unwrap();
+        let mut drivers: Vec<_> = (0..driver_count)
+            .map(|_| WindowDriver::new(Arc::clone(&spec), &allocator).unwrap())
+            .collect();
+        let ks = [7i64; 4];
+        for (d, driver) in drivers.iter_mut().enumerate() {
+            let descs = [
+                ColumnDesc {
+                    layout: layout::FIXED,
+                    ty: SqlType::LONG.code(),
+                    data: ks.as_ptr() as u64,
+                    data_size: (4 * size_of::<i64>()) as u64,
+                    identity_step: 1,
+                    ..ColumnDesc::default()
+                },
+                ColumnDesc {
+                    layout: layout::FIXED,
+                    ty: SqlType::DOUBLE.code(),
+                    data: driver_vals[d].as_ptr() as u64,
+                    data_size: (4 * size_of::<f64>()) as u64,
+                    identity_step: 1,
+                    ..ColumnDesc::default()
+                },
+            ];
+            let input = WindowInput {
+                columns: &descs,
+                rows: 4,
+                first_token: (d * 4) as u64,
+                lasting: &[0, 0],
+                owners: &[],
+            };
+            unsafe { driver.push(&exec, &input) }.unwrap();
+        }
+        for d in finish_order {
+            exec.finish(&mut drivers[d]).unwrap();
+        }
+        let mut rng = StdRng::seed_from_u64(7);
+        evaluate(&exec, &mut drivers, &[0; 2], &mut rng).unwrap();
+        let mut reader = WindowReader::new(Arc::clone(&spec), &[2], &allocator).unwrap();
+        let mut batch = RowBatch::new(&allocator);
+        let mut out_bits = Vec::new();
+        for p in 0..exec.parts().unwrap() {
+            reader.begin(&exec, p).unwrap();
+            loop {
+                let prog = reader.next(&exec, &mut batch).unwrap();
+                for row in read(batch.columns(), batch.rows()) {
+                    let bytes = row[0].as_ref().unwrap();
+                    out_bits.push(u64::from_le_bytes(bytes.as_slice().try_into().unwrap()));
+                }
+                if prog != Progress::HasOutput {
+                    break;
+                }
+            }
+        }
+        out_bits
+    };
+
+    let forward = run_order([0, 1, 2, 3]);
+    let reverse = run_order([3, 2, 1, 0]);
+    let mixed = run_order([2, 0, 3, 1]);
+    assert_eq!(forward.len(), 16);
+    assert_eq!(forward, reverse);
+    assert_eq!(forward, mixed);
     drop(allocator);
     assert_eq!(tas.rss_mem_used(), 0);
 }

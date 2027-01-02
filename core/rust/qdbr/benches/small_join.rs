@@ -237,7 +237,6 @@ fn main() {
                 deferred: None,
                 residual: None,
                 extension: Extension::ByKeys,
-                is_marked: false,
                 is_counting,
                 extremes: None,
             };

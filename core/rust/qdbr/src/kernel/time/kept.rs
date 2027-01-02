@@ -31,7 +31,7 @@
 //! in their places, see [`KeptRows::put`], and no row moves. Most of these it needs for a short
 //! time only, so their texts lie apart until it tells which ones stay.
 
-use crate::allocator::{AcVec, QdbAllocator};
+use crate::allocator::{take_last_alloc_error, AcVec, QdbAllocator};
 use crate::kernel::error::{KernelError, KernelResult};
 use crate::kernel::expr::arena::Arena;
 use crate::kernel::expr::errors::{CellError, CellErrors};
@@ -259,6 +259,7 @@ impl KeptRows {
     }
 
     /// Truncates the tail back to `len` rows, preserving sorted `failed` metadata.
+    #[cfg(test)]
     pub fn truncate_tail(&mut self, len: usize) {
         if len >= self.rows.len() && len >= self.times.len() {
             return;
@@ -486,8 +487,8 @@ impl KeptRows {
         let from_u32 = from as u32;
         self.kept_rows.clear();
         let reserve = needed.min(from);
-        if reserve > self.kept_rows.capacity() {
-            let _ = self.kept_rows.reserve(reserve);
+        if reserve > self.kept_rows.capacity() && self.kept_rows.reserve(reserve).is_err() {
+            let _ = take_last_alloc_error();
         }
         let mut collect_err: Option<KernelError> = None;
         visit(&mut |row| {
@@ -544,7 +545,14 @@ impl KeptRows {
             });
         } else {
             let has_direct_map = kept_before > 64
-                && (self.places.len() >= from || self.places.resize(from, 0).is_ok());
+                && (self.places.len() >= from
+                    || match self.places.resize(from, 0) {
+                        Ok(()) => true,
+                        Err(_) => {
+                            let _ = take_last_alloc_error();
+                            false
+                        }
+                    });
             if has_direct_map {
                 for (new_idx, &old_row) in self.kept_rows.iter().enumerate() {
                     self.places[old_row as usize] = new_idx as u32;
@@ -641,17 +649,18 @@ impl KeptRows {
         self.texts.as_ref().map_or(0, |texts| texts.arena().taken())
     }
 
-    /// Approximate bytes held by fixed row storage, timestamps, and copied variable-size texts.
-    pub fn memory_bytes(&self) -> usize {
+    /// Approximate bytes held by fixed rows, timestamps, and copied texts (both kept and new).
+    pub(crate) fn approx_bytes(&self) -> usize {
         self.rows
-            .capacity()
+            .len()
             .saturating_mul(self.layout.stride())
-            .saturating_add(
-                self.times
-                    .capacity()
-                    .saturating_mul(std::mem::size_of::<i64>()),
-            )
+            .saturating_add(self.times.len().saturating_mul(std::mem::size_of::<i64>()))
             .saturating_add(self.text_bytes())
+            .saturating_add(
+                self.new_texts
+                    .as_ref()
+                    .map_or(0, |texts| texts.arena().taken()),
+            )
     }
 
     /// Drops the new texts, but for those of `rows`, some of which may come again.

@@ -40,7 +40,6 @@ fn description() -> SpecDesc {
     SpecDesc {
         kind: 0,
         extension: 0,
-        is_marked: 0,
         is_counting: 0,
         keys: null(),
         key_count: 0,
@@ -56,6 +55,29 @@ fn description() -> SpecDesc {
         deferred: null(),
         deferred_count: -1,
         numbers_near_keys: 0,
+    }
+}
+
+fn next_round_step(
+    build: *const Held<EitherBuild>,
+    symbols: *const u64,
+    column_count: i32,
+    symbol_maps: *const crate::kernel::symbol_map::SymbolMapDesc,
+    key_count: i32,
+    drivers: i32,
+) -> i64 {
+    loop {
+        let tasks = qdb_join_next_round_step(
+            build,
+            symbols,
+            column_count,
+            symbol_maps,
+            key_count,
+            drivers,
+        );
+        if tasks != -1 {
+            return tasks;
+        }
     }
 }
 
@@ -126,7 +148,7 @@ fn a_full_join_runs_through_the_entry_points() {
     );
     assert_eq!(qdb_join_build_failure(driver), 0);
     assert_eq!(qdb_join_finish(build, driver), 0);
-    let next_round = || qdb_join_next_round(build, [0u64; 2].as_ptr(), 2, null(), 0, 1);
+    let next_round = || next_round_step(build, [0u64; 2].as_ptr(), 2, null(), 0, 1);
     // the plan runs the only task of a small build
     assert_eq!(next_round(), 0, "{}", failure_message());
     assert_eq!(
@@ -211,7 +233,7 @@ fn build_of(
     );
     assert_eq!(qdb_join_finish(build, driver), 0);
     loop {
-        let tasks = qdb_join_next_round(build, [0u64; 2].as_ptr(), 2, null(), 0, 1);
+        let tasks = next_round_step(build, [0u64; 2].as_ptr(), 2, null(), 0, 1);
         assert!(tasks >= 0, "{}", failure_message());
         if tasks == 0 {
             break;
@@ -574,10 +596,10 @@ fn next_round_with_symbol_maps_and_renew_reader_through_entry_points() {
     );
     assert_eq!(qdb_join_finish(build, driver), 0);
 
-    // 1. Valid non-null `symbol_maps` through `qdb_join_next_round`
+    // 1. Valid non-null `symbol_maps` through `qdb_join_next_round_step`
     let build_syms = build_rel.symbols();
     loop {
-        let tasks = qdb_join_next_round(
+        let tasks = next_round_step(
             build,
             build_syms.as_ptr(),
             build_syms.len() as i32,
@@ -689,7 +711,7 @@ fn next_round_with_symbol_maps_and_renew_reader_through_entry_points() {
         );
         assert_eq!(qdb_join_finish(bad_build, bad_driver), 0);
         let res = loop {
-            let tasks = qdb_join_next_round(
+            let tasks = next_round_step(
                 bad_build,
                 build_syms.as_ptr(),
                 build_syms.len() as i32,
@@ -763,7 +785,6 @@ fn incompatible_specs_and_changed_build_id_are_rejected() {
             deferred: None,
             residual: None,
             extension: Extension::ByKeys,
-            is_marked: false,
             is_counting: false,
             extremes: None,
         });
@@ -775,7 +796,6 @@ fn incompatible_specs_and_changed_build_id_are_rejected() {
             deferred: None,
             residual: None,
             extension: Extension::ByKeys,
-            is_marked: false,
             is_counting: false,
             extremes: None,
         });
@@ -787,7 +807,6 @@ fn incompatible_specs_and_changed_build_id_are_rejected() {
             deferred: None,
             residual: None,
             extension: Extension::ByKeys,
-            is_marked: false,
             is_counting: false,
             extremes: None,
         });
@@ -799,7 +818,6 @@ fn incompatible_specs_and_changed_build_id_are_rejected() {
             deferred: Some(Deferred { columns: &[1], numbers_near_keys: true }),
             residual: None,
             extension: Extension::ByKeys,
-            is_marked: false,
             is_counting: false,
             extremes: None,
         });
@@ -811,7 +829,6 @@ fn incompatible_specs_and_changed_build_id_are_rejected() {
             deferred: None,
             residual: None,
             extension: Extension::ByKeys,
-            is_marked: false,
             is_counting: false,
             extremes: None,
         });
@@ -825,7 +842,6 @@ fn incompatible_specs_and_changed_build_id_are_rejected() {
             deferred: None,
             residual: Some(&residual_a),
             extension: Extension::ByKeys,
-            is_marked: false,
             is_counting: false,
             extremes: Some(1),
         });
@@ -837,7 +853,6 @@ fn incompatible_specs_and_changed_build_id_are_rejected() {
             deferred: None,
             residual: Some(&residual_a),
             extension: Extension::ByKeys,
-            is_marked: false,
             is_counting: false,
             extremes: None,
         });
@@ -849,7 +864,6 @@ fn incompatible_specs_and_changed_build_id_are_rejected() {
             deferred: None,
             residual: Some(&residual_b),
             extension: Extension::ByKeys,
-            is_marked: false,
             is_counting: false,
             extremes: None,
         });
@@ -1049,7 +1063,6 @@ fn incompatible_specs_and_changed_build_id_are_rejected() {
                 deferred: None,
                 residual: None,
                 extension: Extension::ByKeys,
-                is_marked: false,
                 is_counting: false,
                 extremes: None,
             },
@@ -1067,7 +1080,6 @@ fn incompatible_specs_and_changed_build_id_are_rejected() {
                 deferred: None,
                 residual: None,
                 extension: Extension::ByKeys,
-                is_marked: false,
                 is_counting: false,
                 extremes: None,
             },
@@ -1176,7 +1188,7 @@ fn join_free_part_ffi_handles_errors_block_joins_and_partial_teardown() {
     // Complete build.
     assert_eq!(qdb_join_finish(build, driver), 0);
     loop {
-        let tasks = qdb_join_next_round(build, [0u64; 2].as_ptr(), 2, null(), 0, 1);
+        let tasks = next_round_step(build, [0u64; 2].as_ptr(), 2, null(), 0, 1);
         assert!(tasks >= 0, "{}", failure_message());
         if tasks == 0 {
             break;
@@ -1204,7 +1216,7 @@ fn join_free_part_ffi_handles_errors_block_joins_and_partial_teardown() {
     );
     assert_eq!(qdb_join_finish(build, driver), 0);
     loop {
-        let tasks = qdb_join_next_round(build, [0u64; 2].as_ptr(), 2, null(), 0, 1);
+        let tasks = next_round_step(build, [0u64; 2].as_ptr(), 2, null(), 0, 1);
         assert!(tasks >= 0, "{}", failure_message());
         if tasks == 0 {
             break;

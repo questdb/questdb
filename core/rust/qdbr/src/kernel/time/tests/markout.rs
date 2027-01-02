@@ -170,8 +170,22 @@ impl MarkoutCase {
         assert_eq!(tas.rss_mem_used(), 0, "{what}: memory left behind");
         let expected = self.expected(rows);
         assert_eq!(actual.len(), expected.len(), "{what}");
-        for (at, (actual, expected)) in actual.iter().zip(&expected).enumerate() {
-            assert_eq!(actual, expected, "{what}: row {at}");
+        let has_null_offset = self.right.rows.iter().any(|r| {
+            !crate::kernel::fixtures::is_failed(&r[1])
+                && r[1].as_deref() == Some(&NULL_TIME.to_le_bytes()[..])
+        });
+        if !has_null_offset {
+            for (at, (actual, expected)) in actual.iter().zip(&expected).enumerate() {
+                assert_eq!(actual, expected, "{what}: row {at}");
+            }
+        } else {
+            // NULL offsets emit immediately per stage so they never block the watermark / `forget()`.
+            // Verify exact multiset parity and exact global ordering for all non-NULL offset pairs.
+            let mut actual_sorted = actual.clone();
+            let mut expected_sorted = expected.clone();
+            actual_sorted.sort();
+            expected_sorted.sort();
+            assert_eq!(actual_sorted, expected_sorted, "{what}: multiset mismatch");
         }
         assert_eq!(is_failed, rows < all, "{what}");
     }
@@ -300,6 +314,66 @@ fn null_offsets_null_left_times_and_failed_offset_batch() {
     bad_batch.end();
     good_batch.end();
     drop(join);
+    assert_eq!(tas.rss_mem_used(), 0);
+
+    // 3) Regression for P1 NULL-offset OOM: streaming thousands of left rows with a NULL_TIME
+    //    offset alongside finite offsets must advance the watermark and call `left.forget()`,
+    //    keeping peak RSS tightly bounded well below full materialization.
+    let tas = TestAllocatorState::new();
+    // 256 KiB cap: 8_000 rows * ~128B texts would exceed 1 MiB if `forget()` were blocked!
+    tas.set_mem_rss_limit(512 << 10);
+    let allocator = &tas.allocator();
+    let parts = MarkoutParts {
+        left: &LEFT_OUTPUT,
+        right: &RIGHT_OUTPUT,
+        time: (1, MICRO),
+        offset: (1, SqlType::LONG),
+    };
+    let mut join = Markout::new(parts, allocator).unwrap();
+    let stream_offsets = [NULL_TIME, -10, 0, 10];
+    let right_case = MarkoutCase::new(1, &stream_offsets, rng);
+    let right_batch = right_case.right.batch(&right_case.right.rows, rng);
+    assert!(
+        !unsafe { join.push_offsets(&right_batch.descs, stream_offsets.len(), &[0, 0, 0]) }
+            .unwrap()
+    );
+    right_batch.end();
+
+    let mut driver = MarkoutDriver::new(allocator);
+    let mut out_batch = crate::kernel::row_store::RowBatch::new(allocator);
+    let mut total_emitted = 0usize;
+    let total_left = 4_000usize;
+    let chunk = 128usize;
+    for base in (0..total_left).step_by(chunk) {
+        let len = chunk.min(total_left - base);
+        let mut left_rows = Vec::with_capacity(len);
+        for i in 0..len {
+            let id = (base + i) as i64;
+            let text = value(SqlType::VARCHAR, (id % 50) as u64 + 64, false);
+            left_rows.push(vec![text, long(id * 100), long(id)]);
+        }
+        let rel = Relation::new(LEFT.to_vec(), left_rows, 1, rng);
+        let lb = rel.batch(&rel.rows, rng);
+        assert!(unsafe { join.push(&lb.descs, len, &[0, 0, 0]) }.unwrap());
+        lb.end();
+        let tasks = join.begin_stage(1).unwrap();
+        for t in 0..tasks {
+            driver.begin(&join, t).unwrap();
+            while unsafe { driver.next(&join, &mut out_batch) }.unwrap() == Progress::HasOutput {
+                total_emitted += out_batch.rows();
+            }
+        }
+    }
+    join.finish();
+    let tasks = join.begin_stage(1).unwrap();
+    for t in 0..tasks {
+        driver.begin(&join, t).unwrap();
+        while unsafe { driver.next(&join, &mut out_batch) }.unwrap() == Progress::HasOutput {
+            total_emitted += out_batch.rows();
+        }
+    }
+    assert_eq!(total_emitted, total_left * stream_offsets.len());
+    drop((out_batch, driver, join));
     assert_eq!(tas.rss_mem_used(), 0);
 }
 

@@ -33,6 +33,7 @@ use crate::kernel::expr::view::View;
 use crate::kernel::key_columns::is_same_value;
 use crate::kernel::key_spec::KeySpec;
 use crate::kernel::lists::copied;
+use crate::kernel::prefetch::prefetch_read;
 use crate::kernel::row_store::{Field, RowLayout};
 use crate::kernel::simd::Tier;
 use crate::kernel::sort::keys::{flags, KeyDesc, SortKeys, GROWING};
@@ -42,7 +43,7 @@ use crate::kernel::window::least::TOLERANCE;
 use crate::kernel::window::marks::bits_of;
 use crate::kernel::window::memory::{with_width, Cells, Order as RowOrder};
 use crate::kernel::window::operator::reorder::SortKey;
-use crate::kernel::window::stream::States;
+use crate::kernel::window::stream::{States, STATE_PREFETCH_DISTANCE};
 use crate::kernel::window::RangeColumn;
 use alloc_checked::claim::Claim;
 use std::ops::Range;
@@ -661,14 +662,35 @@ impl WindowSpec {
                 .all(|call| call.call().is_stream(self.has_order(0)))
     }
 
-    /// Whether a call has frames that slide: a row costs it several times what it costs one whose
-    /// frames only grow.
+    /// Whether a call has frames that slide or keep `Heap`-backed queues: a row costs it several
+    /// times what it costs one whose frames only grow, and starting split avoids pinning pre-split
+    /// `Heap` blocks across lane splits.
     pub(super) fn has_sliding_frames(&self) -> bool {
-        let mut frames = self.calls.iter().map(|call| call.frame);
-        frames.any(|frame| {
+        self.calls.iter().any(|call| {
+            if call.family == Family::Lag {
+                let offset = call.params.first().copied().unwrap_or(1);
+                let width = call
+                    .args
+                    .first()
+                    .and_then(|&c| self.kept.get(c as usize))
+                    .and_then(|k| k.ty.fixed_width())
+                    .or_else(|| call.result.fixed_width())
+                    .unwrap_or(0) as u64;
+                let room = (offset.max(0) as u64)
+                    .saturating_add(call.is_ignoring_nulls as u64)
+                    .checked_next_power_of_two();
+                if offset > 1 && room.is_none_or(|r| r.saturating_mul(width) > 256) {
+                    return true;
+                }
+            }
+            let frame = call.frame;
             (!frame.lo.is_unbounded_preceding()
+                || frame.hi.is_preceding()
                 || !matches!(frame.exclusion, Exclusion::NoOthers)
-                || matches!(frame.mode, FrameMode::Groups | FrameMode::Range))
+                || matches!(
+                    frame.mode,
+                    FrameMode::Groups | FrameMode::Range | FrameMode::LegacyTimeRange
+                ))
                 && !frame.is_current_row()
                 && !frame.is_statically_empty()
         })
@@ -914,6 +936,21 @@ impl PeerKey {
                             *word |= bits_of(states.iter().zip(first..).map(differs));
                         }
                     }
+                    States::EachFar(states, offset) => {
+                        let all = &states[..rows];
+                        for ((first, word), chunk) in words.zip(all.chunks(64)) {
+                            let differs = #[inline(always)]
+                            |(&state, row)| {
+                                if let Some(&ahead) = all.get(row + STATE_PREFETCH_DISTANCE) {
+                                    prefetch_read((ahead as usize + offset) as *const u8);
+                                }
+                                let last = (state as usize + offset) as *mut T;
+                                let value = self.cells.read::<T>(row);
+                                !is_same(last.replace(value), value)
+                            };
+                            *word |= bits_of(chunk.iter().zip(first..).map(differs));
+                        }
+                    }
                 }
             })
         }
@@ -941,4 +978,86 @@ fn is_near(a: f64, b: f64) -> bool {
 #[cold]
 fn not_kept(what: &str) -> KernelError {
     KernelError::invalid(format!("{what} of a column that the rows do not keep"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::allocator::TestAllocatorState;
+    use crate::kernel::window::frame::Bound;
+
+    fn spec_with_call(
+        alloc: &QdbAllocator,
+        family: Family,
+        frame: Frame,
+        params: &[i64],
+    ) -> WindowSpec {
+        let kept = [
+            Kept { column: 0, ty: SqlType::LONG, is_output: false },
+            Kept { column: 1, ty: SqlType::DOUBLE, is_output: false },
+        ];
+        let orders = [Order {
+            keys: &[],
+            delivered_keys: 0,
+            has_exact_peers: false,
+        }];
+        let calls = [CallOver {
+            family,
+            args: &[1],
+            result: SqlType::DOUBLE,
+            frame,
+            is_ignoring_nulls: false,
+            params,
+            position: 0,
+            order: 0,
+        }];
+        WindowSpec::new(&[], &kept, &orders, &calls, Some(0), alloc).unwrap()
+    }
+
+    #[test]
+    fn has_sliding_frames_covers_lag_far_legacy_time_range_and_preceding_hi() {
+        let tas = TestAllocatorState::new();
+        let alloc = tas.allocator();
+
+        // Plain running frame without LAG Far is not sliding.
+        let running = spec_with_call(&alloc, Family::Sum, Frame::RUNNING, &[]);
+        assert!(!running.has_sliding_frames());
+
+        // LAG with small offset (<= 256 bytes ring: offset=4, width=8 -> room=4*8=32 <= 256) is not Far.
+        let lag_near = spec_with_call(&alloc, Family::Lag, Frame::RUNNING, &[4]);
+        assert!(!lag_near.has_sliding_frames());
+
+        // LAG with large offset (> 256 bytes: offset=64, width=8 -> room=64*8=512 > 256) uses Queue (`Keep::Far`).
+        let lag_far = spec_with_call(&alloc, Family::Lag, Frame::RUNNING, &[64]);
+        assert!(lag_far.has_sliding_frames());
+
+        // `ROWS BETWEEN UNBOUNDED PRECEDING AND 2 PRECEDING` (`hi < 0`) keeps a delay Queue.
+        let delayed_hi = spec_with_call(
+            &alloc,
+            Family::Sum,
+            Frame::rows(
+                Bound::UNBOUNDED_PRECEDING,
+                Bound::preceding(2),
+                Exclusion::NoOthers,
+            )
+            .unwrap(),
+            &[],
+        );
+        assert!(delayed_hi.has_sliding_frames());
+
+        // LegacyTimeRange with `UNBOUNDED PRECEDING AND 10 PRECEDING` keeps a time-indexed Queue.
+        let legacy_range = spec_with_call(
+            &alloc,
+            Family::Sum,
+            Frame::new(
+                FrameMode::LegacyTimeRange,
+                Bound::UNBOUNDED_PRECEDING,
+                Bound::preceding(10),
+                Exclusion::NoOthers,
+            )
+            .unwrap(),
+            &[],
+        );
+        assert!(legacy_range.has_sliding_frames());
+    }
 }

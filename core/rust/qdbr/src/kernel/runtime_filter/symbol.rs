@@ -37,7 +37,7 @@ use crate::kernel::runtime_filter::bloom::{lookup_chunk, WordBloom};
 use crate::kernel::runtime_filter::minmax::{utf16_bytes_to_canonical_utf8, ExactValues, MinMax};
 use std::cell::UnsafeCell;
 use std::ptr;
-use std::simd::cmp::{SimdPartialEq, SimdPartialOrd};
+use std::simd::cmp::SimdPartialOrd;
 use std::simd::num::SimdInt;
 use std::simd::{i32x16, u32x16, Select};
 use std::slice;
@@ -113,16 +113,16 @@ impl ProbeSymbolCache {
         let limit = bitset_count.min(probe_count).min(max_bits);
         let mut hits = 0u64;
         if slice.len() == 64 {
-            let (vlimit, vprobe, vnull, vzero) = (
+            let (vlimit, vprobe, vzero_i, vzero) = (
                 u32x16::splat(limit),
                 u32x16::splat(probe_count),
-                i32x16::splat(i32::MIN),
+                i32x16::splat(0),
                 u32x16::splat(0),
             );
             for (i, ch) in slice.as_chunks::<16>().0.iter().enumerate() {
                 let vi = i32x16::from_array(*ch);
                 let vu = vi.cast::<u32>();
-                let is_null = vi.simd_eq(vnull) | vu.simd_ge(vprobe);
+                let is_null = vi.simd_lt(vzero_i) | vu.simd_ge(vprobe);
                 if pass_null {
                     hits |= is_null.to_bitmask() << (i * 16);
                 }
@@ -140,7 +140,7 @@ impl ProbeSymbolCache {
         }
         for (i, &k) in slice.iter().enumerate() {
             let ku = k as u32;
-            let hit = if k == i32::MIN || ku >= probe_count {
+            let hit = if k < 0 || ku >= probe_count {
                 pass_null
             } else {
                 ku < limit && ((words[(ku >> 6) as usize] >> (ku & 63)) & 1) != 0
@@ -382,6 +382,7 @@ pub struct SymbolFilterCache {
     allocator: QdbAllocator,
     build_name: Option<Name>,
     build_count: u32,
+    build_null_safe: bool,
     build_seen: AcVec<u64>,
     probe_caches: RwLock<AcVec<Arc<ProbeSymbolCache, QdbAllocator>>>,
     in_flight: Mutex<AcVec<Arc<DenseBuilder, QdbAllocator>>>,
@@ -389,7 +390,7 @@ pub struct SymbolFilterCache {
 
 impl Renew for SymbolFilterCache {
     fn renew(&mut self, excess: &mut Excess) {
-        (self.build_name, self.build_count) = (None, 0);
+        (self.build_name, self.build_count, self.build_null_safe) = (None, 0, false);
         self.build_seen.renew(excess);
         self.probe_caches
             .get_mut()
@@ -408,6 +409,7 @@ impl SymbolFilterCache {
             allocator: allocator.clone(),
             build_name: None,
             build_count: 0,
+            build_null_safe: false,
             build_seen: AcVec::new_in(allocator.clone()),
             probe_caches: RwLock::new(AcVec::new_in(allocator.clone())),
             in_flight: Mutex::new(AcVec::new_in(allocator.clone())),
@@ -415,7 +417,7 @@ impl SymbolFilterCache {
     }
 
     pub fn clear(&mut self) {
-        (self.build_name, self.build_count) = (None, 0);
+        (self.build_name, self.build_count, self.build_null_safe) = (None, 0, false);
         self.build_seen.clear();
         self.probe_caches
             .get_mut()
@@ -428,7 +430,7 @@ impl SymbolFilterCache {
     }
 
     pub fn clear_and_free(&mut self) {
-        (self.build_name, self.build_count) = (None, 0);
+        (self.build_name, self.build_count, self.build_null_safe) = (None, 0, false);
         let alloc = self.allocator.clone();
         self.build_seen = AcVec::new_in(alloc.clone());
         *self
@@ -441,10 +443,19 @@ impl SymbolFilterCache {
             .unwrap_or_else(PoisonError::into_inner) = AcVec::new_in(alloc);
     }
 
-    pub fn capture_build_seen_with_budget(
+    /// Captures the build-side seen symbol bitset for zero-cost same-dictionary SIMD probing.
+    ///
+    /// When `pass_null` is `true`, also sets bits for any in-range `0..count` dictionary slot
+    /// whose text is `View::NULL` (`len < 0`) so `same_dict_bitset` stays exact under NULL-equal
+    /// self-joins without falling back to Tier 1/2 caches.
+    ///
+    /// # Safety
+    /// When `pass_null` is `true`, `build_symbols` must point to live, valid dictionary memory.
+    pub unsafe fn capture_build_seen_with_budget(
         &mut self,
         build_symbols: &Symbols,
         seen: &[u64],
+        pass_null: bool,
         max_bytes: usize,
     ) {
         self.clear();
@@ -469,13 +480,44 @@ impl SymbolFilterCache {
         }
         let copy_len = words_needed.min(seen.len());
         self.build_seen[..copy_len].copy_from_slice(&seen[..copy_len]);
-        (self.build_name, self.build_count) = (Some(build_symbols.name()), count as u32);
+        let mut null_safe = false;
+        if pass_null {
+            null_safe = true;
+            for (w_idx, word) in self.build_seen.iter_mut().enumerate() {
+                let rem = count - w_idx * 64;
+                let valid_mask = if rem >= 64 {
+                    u64::MAX
+                } else {
+                    (1u64 << rem) - 1
+                };
+                let mut unseen = (!*word) & valid_mask;
+                while unseen != 0 {
+                    let bit = unseen.trailing_zeros() as usize;
+                    unseen &= unseen - 1;
+                    let sym_id = (w_idx * 64 + bit) as i32;
+                    // SAFETY: forwarded to caller; `0 <= sym_id < count`.
+                    match unsafe { build_symbols.text(sym_id) } {
+                        Ok(view) if view.is_null() => *word |= 1u64 << bit,
+                        Ok(_) => {}
+                        Err(_) => {
+                            null_safe = false;
+                            break;
+                        }
+                    }
+                }
+                if !null_safe {
+                    break;
+                }
+            }
+        }
+        (self.build_name, self.build_count, self.build_null_safe) =
+            (Some(build_symbols.name()), count as u32, null_safe);
     }
 
     #[inline(always)]
     pub fn same_dict_bitset(&self, probe: &Symbols, pass_null: bool) -> Option<(&[u64], u32)> {
         (self.build_count > 0
-            && !pass_null
+            && (!pass_null || (self.build_null_safe && probe.count() <= self.build_count))
             && probe.is_stable()
             && probe.is_unique()
             && !probe.is_shared()

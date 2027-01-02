@@ -128,7 +128,7 @@ impl<F: WindowFold, R: Results<F::Out>> SimdTask for RunningBatch<'_, F, R> {
                         state.0 = fold.running(simd, state.0, &columns, 0, out);
                         Ok(())
                     }
-                    States::Each(..) => states.for_each(
+                    States::Each(..) | States::EachFar(..) => states.for_each(
                         rows,
                         #[inline(always)]
                         |row, state: &mut Packed<F::State>| {

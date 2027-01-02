@@ -150,9 +150,6 @@ pub struct SpecParts<'a> {
     /// The columns of the residual's program, or `None` without a residual.
     pub residual: Option<&'a [PairColumn]>,
     pub extension: Extension,
-    /// Whether the output of a join that returns pairs ends with a BOOLEAN column that
-    /// tells whether the row holds a build row.
-    pub is_marked: bool,
     /// Whether the join returns nothing but how many rows it would. The table then
     /// keeps one row per key.
     pub is_counting: bool,
@@ -219,7 +216,6 @@ pub struct JoinSpec {
     /// The columns of the residual, those of the build side by their index in `layout` (always inline).
     pub(super) residual: Option<AcVec<PairColumn>>,
     pub(super) extension: Extension,
-    pub(super) is_marked: bool,
     /// Where a row has its mark, a byte that is not 0 once a probe matched the row.
     pub(super) mark: Option<usize>,
     /// Where a row has the number of build rows it stands for, a u64.
@@ -281,7 +277,6 @@ impl JoinSpec {
         };
         self.kind == other.kind
             && self.extension == other.extension
-            && self.is_marked == other.is_marked
             && self.mark == other.mark
             && self.count == other.count
             && self.uses == other.uses
@@ -315,7 +310,7 @@ impl JoinSpec {
         let keys = KeyShape::of(key_parts)?;
         let invalid = |what: &str| Err(KernelError::invalid(format!("a join {what}")));
         let has_output = parts.deferred.is_some() || !parts.output.is_empty();
-        if is_counting && (residual.is_some() || parts.is_marked || has_output) {
+        if is_counting && (residual.is_some() || has_output) {
             return invalid("that counts its rows reads none");
         }
         if parts.deferred.is_some() && !matches!(kind, JoinKind::Pairs { .. }) {
@@ -497,7 +492,6 @@ impl JoinSpec {
                 .is_some_and(|deferred| deferred.numbers_near_keys),
             residual,
             extension,
-            is_marked: parts.is_marked,
             mark,
             count,
             fold,

@@ -29,6 +29,8 @@ use crate::allocator::{take_last_alloc_error, AcVec, QdbAllocator};
 use crate::kernel::lists::{Excess, Renew};
 use crate::kernel::prefetch::{l2_cache_bytes, prefetch_read};
 use crate::kernel::row_store::Block;
+#[cfg(test)]
+use crate::kernel::simd::SimdTask;
 use crate::kernel::simd::{dispatch, first_rows, Simd, Tier};
 use crate::kernel::sort::run::Loop;
 use std::mem::size_of;
@@ -80,33 +82,6 @@ fn other_bits_of(hash: u64) -> u64 {
     let place = hash as usize & (PATTERNS - 1);
     // SAFETY: `OTHER_BITS` has 7 trailing bytes past `PATTERNS - 1`.
     unsafe { (OTHER_BITS.0.as_ptr().add(place) as *const u64).read_unaligned() }
-}
-
-/// Shifts `hits` left by 1 and sets bit 0 iff `bits == u64::MAX`.
-#[inline(always)]
-fn push_hit(hits: &mut u64, bits: u64) {
-    #[cfg(target_arch = "x86_64")]
-    // SAFETY: operates on general registers only.
-    unsafe {
-        std::arch::asm!(
-            "add {bits}, 1", "adc {hits}, {hits}",
-            bits = inout(reg) bits => _, hits = inout(reg) *hits,
-            options(pure, nomem, nostack),
-        );
-    }
-    #[cfg(target_arch = "aarch64")]
-    // SAFETY: operates on general registers only.
-    unsafe {
-        std::arch::asm!(
-            "cmn {bits}, #1", "adc {hits}, {hits}, {hits}",
-            bits = in(reg) bits, hits = inout(reg) *hits,
-            options(pure, nomem, nostack),
-        );
-    }
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-    {
-        *hits = *hits << 1 | (bits == u64::MAX) as u64;
-    }
 }
 
 macro_rules! for_each_prefetched {
@@ -275,43 +250,104 @@ impl WordBloom {
             .is_none_or(|t| unsafe { t.bits(hash) == u64::MAX })
     }
 
+    /// Probes up to 64 hashes inside an active [`SimdTask`] using 8-wide SIMD index/pattern math
+    /// and comparison.
     #[inline(always)]
-    pub fn probe_word(&self, hashes: &[u64], len: usize) -> u64 {
+    pub fn probe_word_simd<S: Simd>(&self, _simd: S, hashes: &[u64], len: usize) -> u64 {
         let len = len.min(64).min(hashes.len());
         let Some(table) = self.table() else {
             return first_rows(len);
         };
         let own = hashes.get(..len).unwrap_or_default();
+        let (chunks, tail) = own.as_chunks::<8>();
         let mut hits = 0u64;
-        if !self.needs_prefetch() {
-            let (rest, chunks) = own.as_rchunks::<8>();
-            for chunk in chunks.iter().rev() {
-                for &hash in chunk.iter().rev() {
-                    // SAFETY: filter is published and immutable during probing.
-                    push_hit(&mut hits, unsafe { table.bits(hash) });
+        let words = table.words as *const u64;
+        let other_ptr = OTHER_BITS.0.as_ptr();
+        let vshift = u64x8::splat(32);
+        let vlast = u64x8::splat(table.last as u64);
+        let vpat = u64x8::splat((PATTERNS - 1) as u64);
+        let vall = u64x8::splat(u64::MAX);
+        let do_pf = self.needs_prefetch();
+        for (ci, chunk) in chunks.iter().enumerate() {
+            if do_pf {
+                let pf_off = ci * 8 + PREFETCH_DISTANCE;
+                if let Some(pf_slice) = hashes.get(pf_off..) {
+                    if let Some((pf_first, _)) = pf_slice.split_first_chunk::<8>() {
+                        let pf_idxs = ((u64x8::from_array(*pf_first) >> vshift) & vlast).to_array();
+                        for idx in pf_idxs {
+                            prefetch_read(words.wrapping_add(idx as usize));
+                        }
+                    } else {
+                        for &next in pf_slice {
+                            prefetch_read(table.word(next));
+                        }
+                    }
                 }
             }
-            for &hash in rest.iter().rev() {
-                // SAFETY: filter is published and immutable during probing.
-                push_hit(&mut hits, unsafe { table.bits(hash) });
+            let vh = u64x8::from_array(*chunk);
+            let idxs = ((vh >> vshift) & vlast).to_array();
+            let places = (vh & vpat).to_array();
+            // SAFETY: `table` holds `last + 1` initialized words and `OTHER_BITS` holds 7
+            // trailing bytes past `PATTERNS - 1`; filter is published and immutable during probing.
+            let (w_vec, o_vec) = unsafe {
+                (
+                    u64x8::from_array([
+                        *words.add(idxs[0] as usize),
+                        *words.add(idxs[1] as usize),
+                        *words.add(idxs[2] as usize),
+                        *words.add(idxs[3] as usize),
+                        *words.add(idxs[4] as usize),
+                        *words.add(idxs[5] as usize),
+                        *words.add(idxs[6] as usize),
+                        *words.add(idxs[7] as usize),
+                    ]),
+                    u64x8::from_array([
+                        (other_ptr.add(places[0] as usize) as *const u64).read_unaligned(),
+                        (other_ptr.add(places[1] as usize) as *const u64).read_unaligned(),
+                        (other_ptr.add(places[2] as usize) as *const u64).read_unaligned(),
+                        (other_ptr.add(places[3] as usize) as *const u64).read_unaligned(),
+                        (other_ptr.add(places[4] as usize) as *const u64).read_unaligned(),
+                        (other_ptr.add(places[5] as usize) as *const u64).read_unaligned(),
+                        (other_ptr.add(places[6] as usize) as *const u64).read_unaligned(),
+                        (other_ptr.add(places[7] as usize) as *const u64).read_unaligned(),
+                    ]),
+                )
+            };
+            let eq_mask = (w_vec | o_vec).simd_eq(vall).to_bitmask();
+            hits |= eq_mask << (ci * 8);
+        }
+        let base = chunks.len() * 8;
+        for (j, &hash) in tail.iter().enumerate() {
+            if do_pf {
+                if let Some(&next) = hashes.get(base + j + PREFETCH_DISTANCE) {
+                    prefetch_read(table.word(next));
+                }
             }
-            return hits;
-        }
-        let ahead = hashes.get(PREFETCH_DISTANCE..).unwrap_or_default();
-        let ahead = ahead.get(..len).unwrap_or(ahead);
-        let (first, rest) = own.split_at(ahead.len());
-        for (&hash, &next) in first.iter().zip(ahead) {
-            prefetch_read(table.word(next));
             // SAFETY: filter is published and immutable during probing.
-            push_hit(&mut hits, unsafe { table.bits(hash) });
+            if unsafe { table.bits(hash) } == u64::MAX {
+                hits |= 1u64 << (base + j);
+            }
         }
-        for &hash in rest {
-            // SAFETY: filter is published and immutable during probing.
-            push_hit(&mut hits, unsafe { table.bits(hash) });
+        hits
+    }
+
+    /// Probes up to 64 hashes, dispatching to the best detected SIMD tier.
+    #[cfg(test)]
+    #[inline]
+    pub fn probe_word(&self, hashes: &[u64], len: usize) -> u64 {
+        struct ProbeBloomWord<'a> {
+            bloom: &'a WordBloom,
+            hashes: &'a [u64],
+            len: usize,
         }
-        hits.reverse_bits()
-            .checked_shr(u64::BITS - len as u32)
-            .unwrap_or(0)
+        impl SimdTask for ProbeBloomWord<'_> {
+            type Output = u64;
+            #[inline(always)]
+            fn run<S: Simd>(self, simd: S) -> u64 {
+                self.bloom.probe_word_simd(simd, self.hashes, self.len)
+            }
+        }
+        dispatch(Tier::detect(), ProbeBloomWord { bloom: self, hashes, len })
     }
 }
 

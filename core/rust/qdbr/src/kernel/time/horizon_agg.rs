@@ -970,6 +970,26 @@ enum SinkDriver {
     Direct(DirectDriver),
 }
 
+/// Saved mid-chunk expression stage cursor when `filter_next` / `evaluate_own` hits `MAX_EFFORT`
+/// and yields cooperatively back to the caller via [`StepResult::Yield`].
+#[derive(Copy, Clone, Debug)]
+struct PendingChunk {
+    grid: Grid,
+    base_token: u64,
+    cur_rows: usize,
+    has_filter: bool,
+    stage_idx: usize,
+    filter_done: Filtered,
+    project_first: usize,
+}
+
+#[derive(Copy, Clone, Eq, PartialEq)]
+enum ChunkStep {
+    Done,
+    Yield,
+    Failed,
+}
+
 /// Per-driver fused `HORIZON JOIN -> [Filter/Project stages] -> Aggregate Sink` executor.
 pub struct HorizonAggDriver {
     horizon: HorizonDriver,
@@ -987,6 +1007,7 @@ pub struct HorizonAggDriver {
     orig_rows: AcVec<u32>,
     filtered_tokens: AcVec<u64>,
     failure: CellErrors,
+    pending_chunk: Option<PendingChunk>,
     in_batch: bool,
     is_single_driver: bool,
     morsel: u32,
@@ -1069,6 +1090,7 @@ impl HorizonAggDriver {
             orig_rows: AcVec::new_in(allocator.clone()),
             filtered_tokens: AcVec::new_in(allocator.clone()),
             failure: CellErrors::new(allocator.clone()),
+            pending_chunk: None,
             in_batch: false,
             is_single_driver: false,
             morsel: 0,
@@ -1107,6 +1129,7 @@ impl HorizonAggDriver {
         renew_all(&mut [sel_buf, orig_rows], excess);
         filtered_tokens.renew(excess);
         failure.renew(excess);
+        self.pending_chunk = None;
         self.in_batch = false;
         self.is_single_driver = false;
         self.morsel = 0;
@@ -1160,6 +1183,7 @@ impl HorizonAggDriver {
         }
         self.master_input_cols = columns.len();
         self.failure.clear();
+        self.pending_chunk = None;
         // SAFETY: forwarded to the caller.
         unsafe { self.horizon.begin(rights, columns, rows) }?;
         self.in_batch = true;
@@ -1190,6 +1214,17 @@ impl HorizonAggDriver {
             )));
         }
         for _ in 0..MAX_CHUNKS_PER_STEP {
+            if self.pending_chunk.is_some() {
+                // SAFETY: caller keeps `chunk_batch` and `states` live across `StepResult::Yield`.
+                match unsafe { self.resume_chunk(grouping, states, scratch_share) }? {
+                    ChunkStep::Done => continue,
+                    ChunkStep::Yield => return Ok(StepResult::Yield),
+                    ChunkStep::Failed => {
+                        self.in_batch = false;
+                        return Ok(StepResult::Failed);
+                    }
+                }
+            }
             // SAFETY: forwarded to the caller.
             let progress = unsafe { self.horizon.next(rights, chunk_batch) }?;
             match progress {
@@ -1217,25 +1252,42 @@ impl HorizonAggDriver {
                     if count == 0 {
                         continue;
                     }
+                    let raw_cols = chunk_batch.columns();
+                    if raw_cols.len() < self.master_input_cols {
+                        return Err(KernelError::invalid(
+                            "horizon chunk batch has fewer columns than master input",
+                        ));
+                    }
                     let grid = self.horizon.last_grid();
                     self.expanded_rows = self.expanded_rows.saturating_add(count as u64);
                     let base_token = self.advance_tokens(count)?;
+
+                    // Strip extra left InputProjection columns (key casts / key checks) so column
+                    // indices match `HorizonJoinPlan.getOutput()`.
+                    self.cur_cols.clear();
+                    self.cur_cols
+                        .extend_from_slice(&raw_cols[..self.master_output_cols])?;
+                    self.cur_cols
+                        .extend_from_slice(&raw_cols[self.master_input_cols..])?;
+
+                    self.pending_chunk = Some(PendingChunk {
+                        grid,
+                        base_token,
+                        cur_rows: count,
+                        has_filter: false,
+                        stage_idx: 0,
+                        filter_done: Filtered::default(),
+                        project_first: 0,
+                    });
                     // SAFETY: forwarded to the caller; `chunk_batch` holds valid columns until
-                    // the next iteration.
-                    let ok = unsafe {
-                        self.process_chunk(
-                            grouping,
-                            chunk_batch,
-                            count,
-                            grid,
-                            base_token,
-                            states,
-                            scratch_share,
-                        )
-                    }?;
-                    if !ok {
-                        self.in_batch = false;
-                        return Ok(StepResult::Failed);
+                    // this chunk completes.
+                    match unsafe { self.resume_chunk(grouping, states, scratch_share) }? {
+                        ChunkStep::Done => {}
+                        ChunkStep::Yield => return Ok(StepResult::Yield),
+                        ChunkStep::Failed => {
+                            self.in_batch = false;
+                            return Ok(StepResult::Failed);
+                        }
                     }
                 }
                 Progress::NotDone | Progress::DoneEarly => {
@@ -1303,79 +1355,62 @@ impl HorizonAggDriver {
         unsafe { self.failure.push(error) }
     }
 
-    /// Runs optional post-horizon stages over `chunk_batch` and pushes surviving rows into the
-    /// configured sink. Returns `Ok(false)` when a [`CellError`] was recorded in `self.failure`.
+    /// Resumes optional post-horizon stages over the active chunk and pushes surviving rows into
+    /// the configured sink. Yields cooperatively ([`ChunkStep::Yield`]) when `filter_next` or
+    /// `evaluate_own` hits `MAX_EFFORT`, and returns [`ChunkStep::Failed`] when a [`CellError`]
+    /// was recorded in `self.failure`.
     ///
     /// # Safety
-    /// `chunk_batch` holds `count` valid rows and `states` are open for this execution.
-    #[allow(clippy::too_many_arguments)]
-    unsafe fn process_chunk(
+    /// `self.cur_cols` references live chunk / filter-batch / state-output columns and `states`
+    /// are open for this execution.
+    unsafe fn resume_chunk(
         &mut self,
         grouping: &HorizonGrouping,
-        chunk_batch: &RowBatch,
-        count: usize,
-        grid: Grid,
-        base_token: u64,
         states: &mut [&mut State],
         scratch_share: usize,
-    ) -> KernelResult<bool> {
-        let raw_cols = chunk_batch.columns();
-        if raw_cols.len() < self.master_input_cols {
-            return Err(KernelError::invalid(
-                "horizon chunk batch has fewer columns than master input",
-            ));
-        }
+    ) -> KernelResult<ChunkStep> {
+        let mut pending = self
+            .pending_chunk
+            .take()
+            .ok_or_else(|| KernelError::invalid("missing pending horizon chunk"))?;
 
-        // Strip extra left InputProjection columns (key casts / key checks) so column indices
-        // match `HorizonJoinPlan.getOutput()`.
-        self.cur_cols.clear();
-        self.cur_cols
-            .extend_from_slice(&raw_cols[..self.master_output_cols])?;
-        self.cur_cols
-            .extend_from_slice(&raw_cols[self.master_input_cols..])?;
-
-        let mut cur_rows = count;
-        let mut has_filter = false;
-
-        for stage_idx in 0..self.stages.len() {
-            match &self.stages[stage_idx] {
+        while pending.stage_idx < self.stages.len() {
+            match &self.stages[pending.stage_idx] {
                 Stage::Filter { state_slot, batch_idx } => {
                     let state_slot = *state_slot;
                     let batch_idx = *batch_idx;
                     let state = &mut *states[state_slot];
-                    let sel = room_for(cur_rows, &mut self.sel_buf)?;
-                    let mut done = Filtered::default();
-                    let known = Known::default();
-                    loop {
-                        // SAFETY: forwarded to the caller.
-                        done = unsafe {
-                            state.filter_next::<false>(
-                                &self.cur_cols,
-                                cur_rows,
-                                scratch_share,
-                                known,
-                                done,
-                                sel,
-                            )
-                        }?;
-                        if done.tested >= cur_rows {
-                            break;
-                        }
-                    }
+                    let sel = room_for(pending.cur_rows, &mut self.sel_buf)?;
+                    // SAFETY: forwarded to the caller.
+                    pending.filter_done = unsafe {
+                        state.filter_next::<false>(
+                            &self.cur_cols,
+                            pending.cur_rows,
+                            scratch_share,
+                            Known::default(),
+                            pending.filter_done,
+                            sel,
+                        )
+                    }?;
                     if let Some(&err) = state.errors().first() {
                         // SAFETY: error lives in `state.own` during this call.
                         unsafe { self.record_failure(err) }?;
-                        return Ok(false);
+                        return Ok(ChunkStep::Failed);
                     }
-                    let passed = done.passed;
+                    if pending.filter_done.tested < pending.cur_rows {
+                        self.pending_chunk = Some(pending);
+                        return Ok(ChunkStep::Yield);
+                    }
+                    let passed = pending.filter_done.passed;
+                    pending.filter_done = Filtered::default();
                     if passed == 0 {
-                        return Ok(true);
+                        return Ok(ChunkStep::Done);
                     }
-                    if passed < cur_rows {
-                        if !has_filter {
+                    if passed < pending.cur_rows {
+                        if !pending.has_filter {
                             self.orig_rows.clear();
                             self.orig_rows.extend_from_slice(&self.sel_buf[..passed])?;
-                            has_filter = true;
+                            pending.has_filter = true;
                         } else {
                             for i in 0..passed {
                                 let pick = self.sel_buf[i] as usize;
@@ -1387,32 +1422,38 @@ impl HorizonAggDriver {
                         fb.clear();
                         fb.copy_rows(&self.sel_buf[..passed])?;
                         for col in self.cur_cols.iter() {
-                            // SAFETY: `sel_buf[..passed]` are valid indices in `0..cur_rows`.
+                            // SAFETY: `sel_buf[..passed]` are valid indices in `0..pending.cur_rows`.
                             unsafe { fb.select(col) }?;
                         }
                         fb.end(passed, None)?;
                         self.cur_cols.clear();
                         self.cur_cols.extend_from_slice(fb.columns())?;
-                        cur_rows = passed;
+                        pending.cur_rows = passed;
                     }
+                    pending.stage_idx += 1;
                 }
                 Stage::Project { state_slot, columns } => {
                     if let Some(slot) = *state_slot {
                         let state = &mut *states[slot];
-                        let mut options = Options { share: scratch_share, ..Options::default() };
-                        loop {
-                            // SAFETY: forwarded to the caller.
-                            options.first =
-                                unsafe { state.evaluate_own(&self.cur_cols, cur_rows, options) }?;
-                            if state.values().failure().is_some() || options.first >= cur_rows {
-                                break;
-                            }
-                        }
+                        let options = Options {
+                            first: pending.project_first,
+                            share: scratch_share,
+                            ..Options::default()
+                        };
+                        // SAFETY: forwarded to the caller.
+                        pending.project_first = unsafe {
+                            state.evaluate_own(&self.cur_cols, pending.cur_rows, options)
+                        }?;
                         if let Some(&err) = state.values().failure() {
                             // SAFETY: error lives in `state.own` during this call.
                             unsafe { self.record_failure(err) }?;
-                            return Ok(false);
+                            return Ok(ChunkStep::Failed);
                         }
+                        if pending.project_first < pending.cur_rows {
+                            self.pending_chunk = Some(pending);
+                            return Ok(ChunkStep::Yield);
+                        }
+                        pending.project_first = 0;
                         self.next_cols.clear();
                         for &col_spec in columns.iter() {
                             let desc = if col_spec < 0 {
@@ -1446,21 +1487,24 @@ impl HorizonAggDriver {
                         }
                     }
                     std::mem::swap(&mut self.cur_cols, &mut self.next_cols);
+                    pending.stage_idx += 1;
                 }
             }
         }
 
+        let cur_rows = pending.cur_rows;
         self.filtered_rows = self.filtered_rows.saturating_add(cur_rows as u64);
 
-        let tokens = if has_filter && self.reads_tokens {
+        let tokens = if pending.has_filter && self.reads_tokens {
             self.filtered_tokens.clear();
             self.filtered_tokens.reserve(cur_rows)?;
             for &orig in self.orig_rows.iter() {
-                self.filtered_tokens.push(base_token + orig as u64)?;
+                self.filtered_tokens
+                    .push(pending.base_token + orig as u64)?;
             }
             Tokens::Each(&self.filtered_tokens)
         } else {
-            Tokens::From(base_token)
+            Tokens::From(pending.base_token)
         };
 
         let input = GroupInput {
@@ -1478,23 +1522,23 @@ impl HorizonAggDriver {
                     if let Some(&err) = driver.failure() {
                         // SAFETY: error lives in `driver` during this call.
                         unsafe { self.record_failure(err) }?;
-                        return Ok(false);
+                        return Ok(ChunkStep::Failed);
                     }
                     return Err(KernelError::invalid(
                         "group driver failed without an error record",
                     ));
                 }
-                Ok(true)
+                Ok(ChunkStep::Done)
             }
             (SinkDriver::Direct(driver), GroupingInner::Direct(_)) => {
-                let selected = has_filter.then_some(self.orig_rows.as_slice());
+                let selected = pending.has_filter.then_some(self.orig_rows.as_slice());
                 // SAFETY: `self.cur_cols` stays valid for the duration of `push`.
-                if let Some(err) = unsafe { driver.push(&input, grid, selected) }? {
+                if let Some(err) = unsafe { driver.push(&input, pending.grid, selected) }? {
                     // SAFETY: error bytes live in `self.cur_cols` / `chunk_batch` during this call.
                     unsafe { self.record_failure(err) }?;
-                    return Ok(false);
+                    return Ok(ChunkStep::Failed);
                 }
-                Ok(true)
+                Ok(ChunkStep::Done)
             }
             _ => Err(KernelError::invalid(
                 "horizon aggregate driver mode does not match grouping mode",
@@ -3258,6 +3302,236 @@ mod tests {
             qdb_time_destroy_horizon_agg_driver(d_ptr);
             qdb_time_destroy_horizon_agg_grouping(g_ptr);
             qdb_time_destroy_horizon_agg_grouping(g0_ptr);
+        }
+        assert_eq!(tas.rss_mem_used(), 0);
+    }
+
+    #[test]
+    fn cooperative_yield_on_filter_and_project_max_effort() {
+        use crate::kernel::expr::tests::layouts::{utf16, Column};
+
+        let tas = TestAllocatorState::new();
+        {
+            let alloc = tas.allocator();
+            // Right side: 1 row with a 60-byte 'a' VARCHAR so `MATCH(col[4], ".*b(?!c)")` takes
+            // ~1,800 backtracking steps per row without hitting per-cell RegexSteps, exceeding
+            // test `MAX_EFFORT = 4,096` across 80 expanded rows in ONE single horizon chunk.
+            let r_spec = Arc::try_new_in(
+                RightSpec::new(
+                    RightParts {
+                        keys: &[KeyColumn {
+                            ty: SqlType::INT,
+                            build: 0,
+                            probe: 1,
+                            is_null_equal: false,
+                        }],
+                        columns: 3,
+                        time: (1, SqlType::TIMESTAMP_MICRO),
+                        output: &[(2, SqlType::VARCHAR)],
+                        dense: &[],
+                    },
+                    &alloc,
+                )
+                .unwrap(),
+                alloc.clone(),
+            )
+            .unwrap();
+            let right = Right::new(Arc::clone(&r_spec), 1, 1, &alloc).unwrap();
+            let mut r_driver = RightDriver::new(Arc::clone(&r_spec), 0, &alloc).unwrap();
+            let r_k = [1i32];
+            let r_ts = [50i64];
+            let r_text = Column::varchar(&[Some(b"a".repeat(60))]);
+            let r_cols = [
+                dense(SqlType::INT, &r_k),
+                dense(SqlType::TIMESTAMP_MICRO, &r_ts),
+                r_text.desc(),
+            ];
+            unsafe {
+                r_driver
+                    .push(&right, &r_cols, 1, Tokens::From(0), &[0; 3])
+                    .unwrap();
+            }
+            right.finish(&mut r_driver).unwrap();
+            while unsafe { right.next_round(&[0; 3]) }.unwrap() > 0 {
+                right.merge(&mut r_driver, 0).unwrap();
+            }
+
+            let offsets: Vec<i64> = (0..80i64).collect();
+            let h_spec = make_horizon_spec(&offsets, r_spec, &alloc);
+
+            let make_match_prog = |negate: bool| {
+                let mut w = Writer::default();
+                let txt = w.column(4, SqlType::VARCHAR);
+                let pat = w.constant(SqlType::STRING, &utf16(".*b(?!c)"));
+                let imms = [
+                    SqlType::VARCHAR.code() as i64,
+                    SqlType::STRING.code() as i64,
+                    1,
+                ];
+                let m = w.instr("MATCH", 0, SqlType::BOOLEAN, &[txt, pat], &imms);
+                let root = if negate {
+                    w.call("NOT", SqlType::BOOLEAN, &[m])
+                } else {
+                    m
+                };
+                w.root(root);
+                let prog = Arc::try_new_in(
+                    Program::parse(&w.bytes(), alloc.clone()).unwrap(),
+                    alloc.clone(),
+                )
+                .unwrap();
+                let mut st = State::new(prog, Tier::detect(), alloc.clone()).unwrap();
+                st.open().unwrap();
+                st
+            };
+
+            let calls = [AggregateCall {
+                function: Function::CountStar,
+                args: &[],
+                result: SqlType::LONG,
+                params: &[],
+                condition: None,
+                position: 0,
+            }];
+            let g_spec =
+                Arc::try_new_in(GroupSpec::new(&[], &calls, &alloc).unwrap(), alloc.clone())
+                    .unwrap();
+
+            let m_ts = [100i64];
+            let m_k = [1i32];
+            let m_cols = [
+                dense(SqlType::TIMESTAMP_MICRO, &m_ts),
+                dense(SqlType::INT, &m_k),
+            ];
+            let rights = [HorizonRight::Collected(&right)];
+            let proj_cols = [!0i32];
+
+            // 1. Filter stage alone must cooperatively yield mid-chunk when `filter_next` hits MAX_EFFORT.
+            {
+                let mut f_state = make_match_prog(true);
+                let stages = [StageSpec::Filter { state_slot: 0 }];
+                let grouping = HorizonGrouping::new(
+                    Arc::clone(&g_spec),
+                    Arc::clone(&h_spec),
+                    SinkMode::DirectSingle,
+                    1,
+                    &alloc,
+                )
+                .unwrap();
+                let mut driver = HorizonAggDriver::new(
+                    Arc::clone(&h_spec),
+                    Arc::clone(&g_spec),
+                    SinkMode::DirectSingle,
+                    2,
+                    &stages,
+                    &alloc,
+                )
+                .unwrap();
+                let mut chunk_batch = RowBatch::new(&alloc);
+                driver.begin_morsel(0, 0, false, true).unwrap();
+                unsafe { driver.begin(&rights, &m_cols, 1).unwrap() };
+                let mut states = [&mut f_state];
+                let (res, yields) = drain_driver(
+                    &grouping,
+                    &mut driver,
+                    &rights,
+                    &mut states,
+                    &mut chunk_batch,
+                );
+                assert_eq!(res, StepResult::Done);
+                assert!(
+                    yields >= 1,
+                    "filter_next hitting MAX_EFFORT on a single chunk must yield cooperatively"
+                );
+                complete_grouping(&grouping, std::slice::from_mut(&mut driver));
+                assert_eq!(read_all_rows(&grouping, &alloc), vec![vec![80]]);
+            }
+
+            // 2. Project stage alone must cooperatively yield mid-chunk when `evaluate_own` hits MAX_EFFORT.
+            {
+                let mut p_state = make_match_prog(false);
+                let stages = [StageSpec::Project { state_slot: Some(0), columns: &proj_cols }];
+                let grouping = HorizonGrouping::new(
+                    Arc::clone(&g_spec),
+                    Arc::clone(&h_spec),
+                    SinkMode::DirectSingle,
+                    1,
+                    &alloc,
+                )
+                .unwrap();
+                let mut driver = HorizonAggDriver::new(
+                    Arc::clone(&h_spec),
+                    Arc::clone(&g_spec),
+                    SinkMode::DirectSingle,
+                    2,
+                    &stages,
+                    &alloc,
+                )
+                .unwrap();
+                let mut chunk_batch = RowBatch::new(&alloc);
+                driver.begin_morsel(0, 0, false, true).unwrap();
+                unsafe { driver.begin(&rights, &m_cols, 1).unwrap() };
+                let mut states = [&mut p_state];
+                let (res, yields) = drain_driver(
+                    &grouping,
+                    &mut driver,
+                    &rights,
+                    &mut states,
+                    &mut chunk_batch,
+                );
+                assert_eq!(res, StepResult::Done);
+                assert!(
+                    yields >= 1,
+                    "evaluate_own hitting MAX_EFFORT on a single chunk must yield cooperatively"
+                );
+                complete_grouping(&grouping, std::slice::from_mut(&mut driver));
+                assert_eq!(read_all_rows(&grouping, &alloc), vec![vec![80]]);
+            }
+
+            // 3. Chained Filter + Project stages yield cleanly across both stages and match exact count.
+            {
+                let mut f_state = make_match_prog(true);
+                let mut p_state = make_match_prog(false);
+                let stages = [
+                    StageSpec::Filter { state_slot: 0 },
+                    StageSpec::Project { state_slot: Some(1), columns: &proj_cols },
+                ];
+                let grouping = HorizonGrouping::new(
+                    Arc::clone(&g_spec),
+                    Arc::clone(&h_spec),
+                    SinkMode::DirectSingle,
+                    1,
+                    &alloc,
+                )
+                .unwrap();
+                let mut driver = HorizonAggDriver::new(
+                    Arc::clone(&h_spec),
+                    Arc::clone(&g_spec),
+                    SinkMode::DirectSingle,
+                    2,
+                    &stages,
+                    &alloc,
+                )
+                .unwrap();
+                let mut chunk_batch = RowBatch::new(&alloc);
+                driver.begin_morsel(0, 0, false, true).unwrap();
+                unsafe { driver.begin(&rights, &m_cols, 1).unwrap() };
+                let mut states = [&mut f_state, &mut p_state];
+                let (res, yields) = drain_driver(
+                    &grouping,
+                    &mut driver,
+                    &rights,
+                    &mut states,
+                    &mut chunk_batch,
+                );
+                assert_eq!(res, StepResult::Done);
+                assert!(
+                    yields >= 2,
+                    "expected yields from both Filter and Project, got {yields}"
+                );
+                complete_grouping(&grouping, std::slice::from_mut(&mut driver));
+                assert_eq!(read_all_rows(&grouping, &alloc), vec![vec![80]]);
+            }
         }
         assert_eq!(tas.rss_mem_used(), 0);
     }

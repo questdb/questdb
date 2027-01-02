@@ -1999,3 +1999,134 @@ fn test_spill_writer_staging_retention_low_reallocs_and_oversized_spike_release(
     drop(handle);
     assert_eq!(alloc_state.rss_mem_used(), 0);
 }
+
+#[test]
+fn test_spill_filename_nonce_and_eexist_retry() {
+    use crate::spill::store::create_unique_spill_file;
+    use std::sync::atomic::AtomicU64;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let pid = 1u32;
+    let nonce = 0xDEAD_BEEF_CAFE_BABEu64;
+    let worker_id = 3u32;
+
+    // Pre-create colliding files for seq = 1, 2, 3 (simulating stale files after PID-1 restart).
+    for seq in 1..=3u64 {
+        let name = format!("qdb_spill_{pid}_{nonce:016x}_w{worker_id}_{seq}.qrun");
+        std::fs::write(tmp.path().join(name), b"stale").unwrap();
+    }
+
+    let seq = AtomicU64::new(1);
+    let (path, file) = create_unique_spill_file(tmp.path(), worker_id, pid, nonce, &seq).unwrap();
+    drop(file);
+    assert_eq!(
+        path.file_name().unwrap().to_str().unwrap(),
+        "qdb_spill_1_deadbeefcafebabe_w3_4.qrun"
+    );
+    assert!(path.exists());
+}
+
+#[test]
+fn test_merge_cursor_poisoned_on_cancel_and_on_pick_error() {
+    let alloc_state = TestAllocatorState::new();
+    let alloc = alloc_state.allocator();
+    let tmp = tempfile::tempdir().unwrap();
+
+    for num_runs in [1usize, 2] {
+        // 1. Cancel flag mid-merge poisons cursor so subsequent poll returns Err.
+        {
+            let mut handles = Vec::new();
+            let mut run_inputs = Vec::new();
+            for r in 0..num_runs {
+                let ts: Vec<i64> = (0..5_000i64).map(|i| i * 2 + r as i64).collect();
+                let mut w = SpillWriter::create(
+                    tmp.path(),
+                    r as u32,
+                    SPILL_MIN_BLOCK_RAW_BYTES,
+                    alloc.clone(),
+                )
+                .unwrap();
+                w.spill_run(0, ts.len(), &[SpillColSlice::from_i64(&ts)], None, None)
+                    .unwrap();
+                let (h, runs) = w.finish().unwrap();
+                let f = handles.len();
+                handles.push(h);
+                for run in runs {
+                    run_inputs.push((f, run));
+                }
+            }
+            let mut cursor = SpillMergeCursor::new(
+                Arc::new(handles),
+                1,
+                I64AscKey { col_idx: 0 },
+                run_inputs,
+                alloc.clone(),
+            )
+            .unwrap();
+            let cancel = AtomicBool::new(false);
+            let mut picks = Vec::new();
+            let mut slices = Vec::new();
+            let mut seen = 0usize;
+            let err = cursor
+                .next_chunk_with(5_000, &mut picks, &mut slices, Some(&cancel), |_, _| {
+                    seen += 1;
+                    if seen == 100 {
+                        cancel.store(true, Ordering::Relaxed);
+                    }
+                    Ok(())
+                })
+                .unwrap_err();
+            assert!(err.is_cancelled());
+            let after = cursor.next_chunk(16, &mut picks, &mut slices, None);
+            assert!(after.is_err(), "cancelled cursor must be poisoned");
+        }
+
+        // 2. `on_pick` error after advancing rows poisons cursor so subsequent poll returns Err.
+        {
+            let mut handles = Vec::new();
+            let mut run_inputs = Vec::new();
+            for r in 0..num_runs {
+                let ts: Vec<i64> = (0..500i64).map(|i| i * 2 + r as i64).collect();
+                let mut w = SpillWriter::create(
+                    tmp.path(),
+                    10 + r as u32,
+                    SPILL_MIN_BLOCK_RAW_BYTES,
+                    alloc.clone(),
+                )
+                .unwrap();
+                w.spill_run(0, ts.len(), &[SpillColSlice::from_i64(&ts)], None, None)
+                    .unwrap();
+                let (h, runs) = w.finish().unwrap();
+                let f = handles.len();
+                handles.push(h);
+                for run in runs {
+                    run_inputs.push((f, run));
+                }
+            }
+            let mut cursor = SpillMergeCursor::new(
+                Arc::new(handles),
+                1,
+                I64AscKey { col_idx: 0 },
+                run_inputs,
+                alloc.clone(),
+            )
+            .unwrap();
+            let mut picks = Vec::new();
+            let mut slices = Vec::new();
+            let mut seen = 0usize;
+            let err = cursor
+                .next_chunk_with(500, &mut picks, &mut slices, None, |_, _| {
+                    seen += 1;
+                    if seen == 5 {
+                        return Err(SpillError::invalid_layout("synthetic on_pick error"));
+                    }
+                    Ok(())
+                })
+                .unwrap_err();
+            assert!(!err.is_cancelled());
+            let after = cursor.next_chunk(16, &mut picks, &mut slices, None);
+            assert!(after.is_err(), "on_pick error must poison cursor");
+        }
+    }
+    assert_eq!(alloc_state.rss_mem_used(), 0);
+}

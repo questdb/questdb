@@ -211,7 +211,11 @@ impl Markout {
         self.from.reserve(offsets.len())?;
         self.to.reserve(offsets.len())?;
         unsafe { self.right.push(columns, offsets.iter().copied(), lasting) }?;
-        self.lowest_offset = offsets.iter().copied().fold(self.lowest_offset, i64::min);
+        self.lowest_offset = offsets
+            .iter()
+            .copied()
+            .filter(|&offset| offset != NULL_TIME)
+            .fold(self.lowest_offset, i64::min);
         self.offsets.extend_from_slice(offsets)?;
         self.from.resize(new_len, 0)?;
         self.to.resize(new_len, 0)?;
@@ -264,12 +268,18 @@ impl Markout {
         self.bounds.clear();
         let times = self.left.times();
         let last = times.last().copied().unwrap_or(NULL_TIME);
-        let through = pair_time(last, self.lowest_offset);
+        let through = if self.lowest_offset == i64::MAX {
+            NULL_TIME
+        } else {
+            pair_time(last, self.lowest_offset)
+        };
         let mut pairs = 0;
         for at in 0..self.offsets.len() {
             let offset = self.offsets[at];
             let rest = &times[self.from[at]..];
-            let rows = match self.is_ended {
+            // Emit NULL_TIME offset lanes immediately so a NULL offset never pins the streaming
+            // watermark or blocks `forget()`.
+            let rows = match self.is_ended || offset == NULL_TIME {
                 true => rest.len(),
                 false => rest.partition_point(|&time| pair_time(time, offset) <= through),
             };
