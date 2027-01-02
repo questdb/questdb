@@ -3021,10 +3021,14 @@ public final class ParquetPartitionSink {
                         }
                     }
 
-                    // Rule 2: Flush sorted open partitions when they reach a row group or byte threshold.
-                    final long remainingBytes = nativeGetBufferedBytes(sinkPtr);
-                    final boolean isStillTight = isTrackerPressureOver(remainingBytes, effectiveMemoryLimit / 3L);
-                    if (remainingBytes >= streamFlushBytes || isStillTight) {
+                    // Rule 2: Flush sorted open partitions when they reach a row group or byte threshold,
+                    // or when allocated buffer capacity / memory tracker pressure hits the hard cap.
+                    final long remainingBuffered = nativeGetBufferedBytes(sinkPtr);
+                    final long remainingAllocated = nativeGetAllocatedBytes(sinkPtr);
+                    final long remainingBytes = Math.max(remainingBuffered, remainingAllocated);
+                    final boolean isStillTight = isTrackerPressureOver(remainingBytes, effectiveMemoryLimit / 3L)
+                            || isOverHardMemoryCap(remainingBytes);
+                    if (remainingBuffered >= streamFlushBytes || isStillTight) {
                         nativeGetPartitionStreamStates(sinkPtr, statesAddr, partCount);
                         for (int p = 0; p < partCount; p++) {
                             final long stateBase = statesAddr + ((long) p * 4L) * Long.BYTES;
