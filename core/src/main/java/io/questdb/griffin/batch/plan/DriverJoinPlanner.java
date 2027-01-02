@@ -122,15 +122,9 @@ final class DriverJoinPlanner {
         final boolean isOrdered = !isPaired
                 && (isObservedResidual || joinDelivery.mode() != BatchDelivery.Mode.UNORDERED || consumesTimestamp);
         // Order-sensitive joins must keep their probe side fixed: any residual with side effects,
-        // designated-timestamp consumers, LEFT_OUTER whenever any order is observed, or non-positional
-        // ordered/sequenced deliveries (e.g. result order or first()/last() token ordering).
-        // Positional deliveries (e.g. ORDER BY ... LIMIT N) on INNER/RIGHT/FULL still allow build-side
-        // rederivation because the probe order stays deterministic for the chosen build side.
-        final boolean isOrderPinned = isObservedResidual
-                || consumesTimestamp
-                || (isOrdered && (step.getJoinType() == JoinKind.LEFT_OUTER
-                        || joinDelivery.mode() == BatchDelivery.Mode.SEQUENCED
-                        || !joinDelivery.isPositional()));
+        // designated-timestamp consumers, or any non-UNORDERED delivery (including positional
+        // scan-order consumers such as INSERT INTO non-partitioned tables or ordered LIMIT).
+        final boolean isOrderPinned = isObservedResidual || consumesTimestamp || isOrdered;
         // a build whose rows are only counted keeps none
         final boolean isCountingRows = isCounting && residual == null;
         final BuildRowNumbers.Build numbered = numbers != null ? numbers.getBuild(position) : null;

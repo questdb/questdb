@@ -3908,13 +3908,14 @@ public abstract class AbstractPostingIndexReader implements IndexReader {
      * recompute. The memo stores only integer prefix sums — never a native
      * address — so a resized/remapped valueMem can never leave a dangling pointer.
      * <p>
-     * Concurrency: the memo is built single-threaded and becomes strictly read-only while
-     * frozen. Before freezing, {@link AbstractPostingIndexReader#prepareForDetachedReads} calls
+     * Concurrency: the memo is primed single-threaded before freezing. Before freezing,
+     * {@link AbstractPostingIndexReader#prepareForDetachedReads} calls
      * {@link SparseGenSidecarPrefixSum#prepareForFreeze} so the version snapshot is aligned and
      * primes the requested keys ({@link AbstractPostingIndexReader#populateCacheForKey} /
      * {@link AbstractPostingIndexReader#warmForKeys}). While frozen, worker cursors read primed
-     * entries in O(1) and fall back to lock-free read-only {@link SparseGenSidecarPrefixSum#computeOrdinal}
-     * on unprimed keys without mutating memo state or dropping/growing arrays.
+     * entries in O(1) without allocation; on the first unprimed lookup for a gen, one worker
+     * builds an immutable full prefix array under lock and publishes it via {@code frozenFullPrefixes}
+     * so all subsequent concurrent lookups stay O(1) and lock-free.
      * <p>
      * <b>Memory.</b> Deliberately unbudgeted. A row costs at most two ints per
      * active key before promotion and exactly one after — a quarter of the

@@ -68,12 +68,12 @@ import java.util.concurrent.atomic.AtomicReference;
 /**
  * End-to-end tests for Wave-2 Track 7:
  * - P1-105: morsel-ordered single-group ordered-list aggregates (`string_agg`, `twap`, `array_agg`)
- *   and driver-level (non-morsel-ordered) `mode`.
+ * and driver-level (non-morsel-ordered) `mode`.
  * - P1-62 & P1-63: bounded-time admission lead on costly filters and growing-aggregate admission-cap refusal.
- * - P1-109: cardinality-aware solo lead (`T=1`) for cheap bounded native fixed-key high-cardinality GROUP BY
- *   with strict anti-seesaw fan-out guards (low-card, VARCHAR, costly filter, Parquet).
+ * - P1-122: parallel fan-out for bounded high-cardinality GROUP BY across native, VARCHAR, filtered,
+ * Parquet, and memory-limited workloads without locking to T=1 solo lead.
  * - P1-101: bounded point-interval native table scans inline-eligible without literal `LIMIT`, with demotion
- *   on large intervals and Parquet partitions.
+ * on large intervals and Parquet partitions.
  * - P1-107: 1 ms worker fiber fairness slice when sibling work is queued, keeping 10 ms slice when running solo.
  */
 public class Wave2Track7GroupByAggFairnessTest extends AbstractCairoTest {
@@ -446,18 +446,11 @@ public class Wave2Track7GroupByAggFairnessTest extends AbstractCairoTest {
 
                 context.setQueryEngine(QueryEngine.BATCH);
 
-                // 1. High-cardinality dense INT plain GROUP BY on cheap native mmap -> stays solo T=1!
-                //    Warm up once before checking driver count so loaded CI runners do not trip the
-                //    5 ms wall-clock probe cap during cold JIT compilation, then verify `toTop()`
-                //    re-execution and tight query memory limit refusal (fan-out + 0 leaks).
+                // 1. High-cardinality dense INT plain GROUP BY on native mmap -> fans out across workers
+                //    (P1-122 removed solo-lead locking so dense array slice merge scales in parallel),
+                //    preserves exact results across `toTop()` re-execution and tight query memory limits.
                 final String soloSql = "SELECT v_hc, sum(d) s FROM t_hc GROUP BY v_hc";
                 try (RecordCursorFactory factory = compiler.compile(soloSql, context).getRecordCursorFactory()) {
-                    try (RecordCursor warmup = factory.getCursor(context)) {
-                        while (warmup.hasNext()) {
-                            // warm up JIT before asserting solo driver count
-                        }
-                    }
-
                     long groups = 0;
                     double totalSum = 0.0;
                     final int scanBuilt;
@@ -484,14 +477,13 @@ public class Wave2Track7GroupByAggFairnessTest extends AbstractCairoTest {
                     Assert.assertEquals(60_000L, groups);
                     // sum_{x=1..200_000} (x % 50) = 4000 * (49 * 50 / 2) = 4,900,000
                     Assert.assertEquals(4_900_000.0, totalSum, 1e-6);
-                    Assert.assertEquals(
-                            "high-card bounded native fixed-key GROUP BY must stay on 1 driver",
-                            1,
-                            scanBuilt
+                    Assert.assertTrue(
+                            "high-card bounded native fixed-key GROUP BY must fan out to multiple drivers, got " + scanBuilt,
+                            scanBuilt > 1
                     );
                     Assert.assertEquals(60_000L, topGroups);
                     Assert.assertEquals(4_900_000.0, topSum, 1e-6);
-                    Assert.assertEquals(1, topBuilt);
+                    Assert.assertTrue("toTop() re-execution must also fan out, got " + topBuilt, topBuilt > 1);
 
                     // Tight per-query memory limit disables solo-lead deferral -> fans out cleanly with 0 leaks.
                     final long savedLimit = configuration.getQueryMemoryLimitBytes();
@@ -627,12 +619,6 @@ public class Wave2Track7GroupByAggFairnessTest extends AbstractCairoTest {
                         """, context);
                 final String growSql = "SELECT k, sum(d) s FROM t_grow GROUP BY k";
                 try (RecordCursorFactory factory = compiler.compile(growSql, context).getRecordCursorFactory()) {
-                    // Warm up then verify bounded 200K table stays solo T=1.
-                    try (RecordCursor warmup = factory.getCursor(context)) {
-                        while (warmup.hasNext()) {
-                            // warm up
-                        }
-                    }
                     final int smallBuilt;
                     long smallGroups = 0;
                     try (RecordCursor cursor = factory.getCursor(context)) {
@@ -644,7 +630,10 @@ public class Wave2Track7GroupByAggFairnessTest extends AbstractCairoTest {
                         smallBuilt = seg.getBuiltDriverCountForTesting();
                     }
                     Assert.assertEquals(60_000L, smallGroups);
-                    Assert.assertEquals(1, smallBuilt);
+                    Assert.assertTrue(
+                            "bounded 200K table must fan out across workers, got " + smallBuilt,
+                            smallBuilt > 1
+                    );
 
                     // Grow past 1,500,000 rows (total 1,600,000) and re-execute the SAME factory.
                     engine.execute("""

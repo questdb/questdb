@@ -495,11 +495,14 @@ final class PlanMatcher implements Mutable {
             final WindowSpec otherSpec = other.getSpecs().getQuick(i);
             int match = -1;
             for (int j = 0; j < count; j++) {
+                final int mark = mark();
                 if (isSame(window.getFunctions().getQuick(j), otherFn)
                         && isSameWindow(window.getSpecs().getQuick(j), otherSpec)) {
+                    commit(mark);
                     match = j;
                     break;
                 }
+                rollback(mark);
             }
             if (match < 0) {
                 return false;

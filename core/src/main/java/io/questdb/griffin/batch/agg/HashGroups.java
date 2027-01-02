@@ -365,11 +365,6 @@ final class HashGroups implements ExecutionMemory.Kept, PipelineSink, NativeRun.
         return spec.isBackward();
     }
 
-    @Override
-    public boolean isGroupKeyed() {
-        return !spec.isSingleGroup();
-    }
-
     private boolean canFuseGroupPush() {
         return !isEmptyLimit
                 && spec.getSetCount() == 1

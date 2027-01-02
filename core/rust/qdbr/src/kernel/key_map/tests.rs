@@ -44,6 +44,39 @@ use rand::{RngExt, SeedableRng};
 use std::collections::HashMap;
 use std::ops::Range;
 
+/// Canonicalizes `FLOAT` and `DOUBLE` key cells (`-0.0 -> +0.0`, all `NaN` bit patterns ->
+/// canonical quiet `NaN`) to match `KeyReader` canonicalization.
+fn canonical_float_cell(ty: SqlType, cell: &Cell) -> Cell {
+    let Some(bytes) = cell else {
+        return None;
+    };
+    match ty.tag() {
+        crate::kernel::expr::types::tag::FLOAT => {
+            let v = f32::from_le_bytes(bytes[..].try_into().unwrap());
+            let c = if v.is_nan() {
+                f32::NAN
+            } else if v == 0.0 {
+                0.0f32
+            } else {
+                v
+            };
+            Some(c.to_le_bytes().to_vec())
+        }
+        crate::kernel::expr::types::tag::DOUBLE => {
+            let v = f64::from_le_bytes(bytes[..].try_into().unwrap());
+            let c = if v.is_nan() {
+                f64::NAN
+            } else if v == 0.0 {
+                0.0f64
+            } else {
+                v
+            };
+            Some(c.to_le_bytes().to_vec())
+        }
+        _ => cell.clone(),
+    }
+}
+
 /// The keys of the map by their number, and the number of each.
 #[derive(Default)]
 struct Model {
@@ -122,6 +155,14 @@ impl Tested {
         Ok(())
     }
 
+    fn canonical_row(&self, key: &Row) -> Row {
+        self.parts
+            .iter()
+            .zip(key)
+            .map(|(part, cell)| canonical_float_cell(part.ty, cell))
+            .collect()
+    }
+
     fn equals_none(&self, key: &Row) -> bool {
         let mut parts = self.parts.iter().zip(key);
         parts.any(|(part, cell)| !part.is_null_equal && is_null(part.ty, cell))
@@ -172,7 +213,9 @@ impl Tested {
             let mut numbers = vec![7; rows.len()];
             if self.find_codes(input, &batch, &mut numbers)? {
                 assert!(self.map.added().is_empty());
-                let known = rows.iter().map(|row| self.model.numbers[row]);
+                let known = rows
+                    .iter()
+                    .map(|row| self.model.numbers[&self.canonical_row(row)]);
                 assert_eq!(numbers, known.collect::<Vec<_>>());
             }
         }
@@ -190,7 +233,8 @@ impl Tested {
                 assert_eq!(number, NO_NUMBER, "row {at} {row:?}");
                 continue;
             }
-            let (expected, is_new) = self.model.number(row);
+            let canon = self.canonical_row(row);
+            let (expected, is_new) = self.model.number(&canon);
             assert_eq!(number, expected, "row {at} {row:?}");
             added.extend(is_new.then_some(at as u32));
         }
@@ -219,7 +263,8 @@ impl Tested {
         unsafe { self.map.number_missing(&mut self.readers[0], &mut numbers) }?;
         batch.end();
         for (at, (row, &number)) in rows.iter().zip(&numbers).enumerate() {
-            assert_eq!(number, self.model.number(row).0, "row {at} {row:?}");
+            let canon = self.canonical_row(row);
+            assert_eq!(number, self.model.number(&canon).0, "row {at} {row:?}");
         }
         assert_eq!(self.map.len(), self.model.keys.len());
         Ok(())
@@ -240,7 +285,8 @@ impl Tested {
         self.find_integers(input, rows, &numbers);
         batch.end();
         for (at, (row, &number)) in rows.iter().zip(&numbers).enumerate() {
-            let known = self.model.numbers.get(row).copied();
+            let canon = self.canonical_row(row);
+            let known = self.model.numbers.get(&canon).copied();
             let expected = known.filter(|_| !self.equals_none(row));
             assert_eq!(number, expected.unwrap_or(NO_NUMBER), "row {at} {row:?}");
         }
@@ -1341,12 +1387,13 @@ fn keys_that_share_a_hash_have_numbers_of_their_own() {
             // which of two such keys comes first is open: both have one number each
             let mut added = vec![];
             for (at, (row, &number)) in some.iter().zip(&numbers).enumerate() {
+                let canon = tested.canonical_row(row);
                 if tested.equals_none(row) {
                     assert_eq!(number, NO_NUMBER);
-                } else if let Some(&known) = tested.model.numbers.get(row) {
+                } else if let Some(&known) = tested.model.numbers.get(&canon) {
                     assert_eq!(number, known);
                 } else {
-                    tested.model.numbers.insert(row.clone(), number);
+                    tested.model.numbers.insert(canon, number);
                     added.push((at as u32, number));
                 }
             }
@@ -1635,7 +1682,13 @@ impl Tested {
             self.learn_codes(0, &numbers).unwrap();
         }
         batch.end();
-        let expected: Vec<u32> = rows.iter().map(|row| self.model.number(row).0).collect();
+        let expected: Vec<u32> = rows
+            .iter()
+            .map(|row| {
+                let canon = self.canonical_row(row);
+                self.model.number(&canon).0
+            })
+            .collect();
         assert_eq!(numbers, expected);
         assert_eq!(self.map.len(), self.model.keys.len());
         is_known

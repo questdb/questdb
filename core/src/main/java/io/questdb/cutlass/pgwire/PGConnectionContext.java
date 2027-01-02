@@ -1899,10 +1899,10 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
         final PGPipelineEntry entry = namedPortal != null
                 ? namedPortals.get(namedPortal)
                 : (unnamedPortal != null
-                ? unnamedPortal
-                : (pipelineCurrentEntry != null && pipelineCurrentEntry.isPreparedStatement() && !pipelineCurrentEntry.isStateClosed()
-                ? pipelineCurrentEntry
-                : null));
+                   ? unnamedPortal
+                   : (pipelineCurrentEntry != null && pipelineCurrentEntry.isPreparedStatement() && !pipelineCurrentEntry.isStateClosed()
+                      ? pipelineCurrentEntry
+                      : null));
         return entry == null ? null : entry.getCompiledQueryEngine();
     }
 

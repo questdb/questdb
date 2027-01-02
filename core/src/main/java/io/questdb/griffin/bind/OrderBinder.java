@@ -153,7 +153,7 @@ final class OrderBinder implements Mutable {
                 index = orderProjectionIndex(order, project.getOutput(), visibleCount);
                 if (index < 0) {
                     index = resolveOrderIndex(originalOrder, model != null && originalOrder.type != ExpressionNode.LITERAL
-                            ? (orderColumnIds != null ? originalSelectExpressions(model) : selectExpressions(model)) : null,
+                                    ? (orderColumnIds != null ? originalSelectExpressions(model) : selectExpressions(model)) : null,
                             sourcePlan.getOutput(), source, null, source.getOrderBy(), i);
                 }
                 if (index < 0 && isOuterOrderKey(order, sourceScope, scopeAlias, executionContext)) {

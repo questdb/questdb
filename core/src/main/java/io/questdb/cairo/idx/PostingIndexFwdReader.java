@@ -297,6 +297,7 @@ public class PostingIndexFwdReader extends AbstractPostingIndexReader {
                 rebindOwner(nextOwner);
             }
         }
+
         private long srcFirstValuesOffset;
         private long srcMinDeltasOffset;
         private long srcValueCountsOffset;

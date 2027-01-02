@@ -85,6 +85,10 @@ public final class IoParquetScan extends AbstractTableScan implements ChunkScanH
     private static final int EXECUTION_GEN_MASK = 0x7FFF;
     private static final int HELD_BYTES_BITS = 48;
     private static final long HELD_BYTES_MASK = (1L << HELD_BYTES_BITS) - 1L;
+    // Avoid slicing a row group across multiple drivers when a dictionary-filtered column carries
+    // a large dictionary page (>= 32 KiB compressed), which each driver would otherwise decompress
+    // and evaluate independently.
+    private static final long LARGE_DICT_NO_SLICE_BYTES = 32L << 10;
     // Skip explicit-IO page-index tail reads for tiny row groups (< 128 KiB projected)
     // unless intra-RG slicing is active or the file's tail buffer is already cached in memory.
     private static final long MIN_IO_PAGE_INDEX_RG_BYTES = 128L << 10;
@@ -131,11 +135,6 @@ public final class IoParquetScan extends AbstractTableScan implements ChunkScanH
     private final IntHashSet prefetchColumns = new IntHashSet();
     private final CopyOnWriteArrayList<IoParquetMorselReader> readers = new CopyOnWriteArrayList<>();
     private final AtomicInteger waitingClaims = new AtomicInteger();
-
-    // Avoid slicing a row group across multiple drivers when a dictionary-filtered column carries
-    // a large dictionary page (>= 32 KiB compressed), which each driver would otherwise decompress
-    // and evaluate independently.
-    private static final long LARGE_DICT_NO_SLICE_BYTES = 32L << 10;
     private final IntHashSet dictFilterColumns = new IntHashSet();
     private int aheadCount;
     private int aheadHead;

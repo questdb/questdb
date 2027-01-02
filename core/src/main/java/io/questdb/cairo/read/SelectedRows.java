@@ -38,6 +38,9 @@ import io.questdb.std.ObjList;
  * data the window reads, which a consumer that copies the values of consecutive slots at once relies on.
  */
 final class SelectedRows {
+    // Floor on the per-row read gap for buffered I/O (alignment == 1): coalesces sub-page gaps across
+    // nearby selected rows instead of issuing one pread per row.
+    private static final long MIN_BUFFERED_GAP_BYTES = 4_096;
     // the data of the values of the selected rows of a column of variable size
     private final DataRanges dataRanges = new DataRanges();
     // plans the reads of one file at a time
@@ -290,10 +293,6 @@ final class SelectedRows {
         }
         return fitRows;
     }
-
-    // Floor on the per-row read gap for buffered I/O (alignment == 1): coalesces sub-page gaps across
-    // nearby selected rows instead of issuing one pread per row.
-    private static final long MIN_BUFFERED_GAP_BYTES = 4_096;
 
     private int getPlanCount() {
         return planCount < 0 ? (int) rows.size() : planCount;

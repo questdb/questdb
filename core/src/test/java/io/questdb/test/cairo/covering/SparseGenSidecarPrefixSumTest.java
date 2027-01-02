@@ -27,6 +27,7 @@ package io.questdb.test.cairo.covering;
 import io.questdb.cairo.idx.AbstractPostingIndexReader;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Unsafe;
+import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -37,7 +38,8 @@ public class SparseGenSidecarPrefixSumTest {
 
     @Test
     public void testFrozenUnprimedLookupPromotesOnceAndServesConcurrently() throws Exception {
-        final int activeKeyCount = 2_000;
+        TestUtils.assertMemoryLeak(() -> {
+            final int activeKeyCount = 2_000;
         final int genCount = 3;
         final long cacheVersion = 7L;
         final long countsBase = Unsafe.malloc((long) activeKeyCount * Integer.BYTES, MemoryTag.NATIVE_DEFAULT);
@@ -124,5 +126,6 @@ public class SparseGenSidecarPrefixSumTest {
         } finally {
             Unsafe.free(countsBase, (long) activeKeyCount * Integer.BYTES, MemoryTag.NATIVE_DEFAULT);
         }
+        });
     }
 }

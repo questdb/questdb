@@ -77,19 +77,20 @@ public class Round4PqReadExprScanWindowFixesTest extends AbstractCairoTest {
                         )
                         """);
 
-                // 1. Re-executed bind variable on LONG bound (row 0 filtered out by id > 2):
-                //    coalesce($1, '5000') has Scope < Row and fallible cast, so it is evaluated as a dense vector.
-                bindVariableService.clear();
-                bindVariableService.setStr(0, null);
-                assertQuery("SELECT id, l FROM t_bound WHERE id > 2 AND l > coalesce($1, '5000') ORDER BY id")
-                        .returns("""
-                                id\tl
-                                6\t6000
-                                7\t7000
-                                8\t8000
-                                9\t9000
-                                10\t10000
-                                """);
+                withQueryEngine(QueryEngine.BATCH, () -> {
+                    // 1. Re-executed bind variable on LONG bound (row 0 filtered out by id > 2):
+                    //    coalesce($1, '5000') has Scope < Row and fallible cast, so it is evaluated as a dense vector.
+                    bindVariableService.clear();
+                    bindVariableService.setStr(0, null);
+                    assertQuery("SELECT id, l FROM t_bound WHERE id > 2 AND l > coalesce($1, '5000') ORDER BY id")
+                            .returns("""
+                                    id\tl
+                                    6\t6000
+                                    7\t7000
+                                    8\t8000
+                                    9\t9000
+                                    10\t10000
+                                    """);
 
                 // Re-execute with a non-null bind variable value.
                 bindVariableService.setStr(0, "8000");
@@ -158,6 +159,7 @@ public class Round4PqReadExprScanWindowFixesTest extends AbstractCairoTest {
                                 9\t1
                                 10\t1
                                 """);
+                });
 
                 execute("DROP TABLE t_bound");
             });
@@ -167,6 +169,7 @@ public class Round4PqReadExprScanWindowFixesTest extends AbstractCairoTest {
     @Test
     public void testExplicitIoFilteredWindowCoalescesSmallReadGaps() throws Exception {
         setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "io");
+        setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_DIRECT_IO_ENABLED, "false");
         final CountingReadFiles ff = new CountingReadFiles("nat_win~");
         assertMemoryLeak(ff, () -> {
             engine.clear();
@@ -193,6 +196,7 @@ public class Round4PqReadExprScanWindowFixesTest extends AbstractCairoTest {
             });
 
             setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "io");
+            setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_DIRECT_IO_ENABLED, "false");
             withQueryEngine(QueryEngine.BATCH, () -> {
                 ff.reset();
                 final StringSink actual1 = new StringSink();
@@ -218,6 +222,7 @@ public class Round4PqReadExprScanWindowFixesTest extends AbstractCairoTest {
     public void testExplicitIoWideTextOrderByAvoidsReadAmplification() throws Exception {
         for (String readMode : new String[]{"io", "direct_io"}) {
             setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, readMode);
+            setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_DIRECT_IO_ENABLED, "direct_io".equals(readMode) ? "true" : "false");
             final CountingReadFiles ff = new CountingReadFiles("fat_sort~");
             assertMemoryLeak(ff, () -> {
                 engine.clear();
@@ -243,6 +248,7 @@ public class Round4PqReadExprScanWindowFixesTest extends AbstractCairoTest {
                 });
 
                 setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, readMode);
+                setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_DIRECT_IO_ENABLED, "direct_io".equals(readMode) ? "true" : "false");
                 final long rawDataBytes = 12_000L * 600L;
                 withQueryEngine(QueryEngine.BATCH, () -> {
                     // 1. Unbounded ORDER BY copies 600 B text sequentially (< 4 KiB threshold): 0 refetches and bounded I/O.
@@ -715,14 +721,15 @@ public class Round4PqReadExprScanWindowFixesTest extends AbstractCairoTest {
                             ('2024-01-01T00:04:00.000000Z', 'k3', 30)
                         """);
 
-                // 1. row_number() = 1 with WHERE k IN ('k2', 'k1') LIMIT 1 MUST pick k1 (timestamp order), not k2 (IN-list order).
-                assertQuery("""
-                        SELECT k, v, ts
-                        FROM (
-                            SELECT k, v, ts, row_number() OVER (PARTITION BY k ORDER BY ts DESC) rn
-                            FROM t_cov_win
-                            WHERE k IN ('k2', 'k1')
-                        )
+                withQueryEngine(QueryEngine.BATCH, () -> {
+                    // 1. row_number() = 1 with WHERE k IN ('k2', 'k1') LIMIT 1 MUST pick k1 (timestamp order), not k2 (IN-list order).
+                    assertQuery("""
+                            SELECT k, v, ts
+                            FROM (
+                                SELECT k, v, ts, row_number() OVER (PARTITION BY k ORDER BY ts DESC) rn
+                                FROM t_cov_win
+                                WHERE k IN ('k2', 'k1')
+                            )
                         WHERE rn = 1
                         LIMIT 1
                         """)
@@ -798,9 +805,68 @@ public class Round4PqReadExprScanWindowFixesTest extends AbstractCairoTest {
                                 2024-01-01T00:03:00.000000Z\t1
                                 """);
 
+                    // 4. Outer key filter pushed down below LatestByPlan (FilterPushdown.pushDownKeyConjuncts)
+                    //    must also preserve timestamp order rather than IN-list order.
+                    assertQuery("""
+                            SELECT k, v, ts
+                            FROM (
+                                SELECT k, v, ts, row_number() OVER (PARTITION BY k ORDER BY ts DESC) rn
+                                FROM t_cov_win
+                            )
+                            WHERE rn = 1 AND k IN ('k2', 'k1')
+                            LIMIT 1
+                            """)
+                            .timestamp("ts")
+                            .returns("""
+                                    k\tv\tts
+                                    k1\t11\t2024-01-01T00:01:00.000000Z
+                                    """);
+                });
+
                 execute("DROP TABLE t_cov_win");
             });
         }
+    }
+
+    @Test
+    public void testInnerJoinPreservesLeftOrderForPositionalConsumersAndInsertInto() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("""
+                    CREATE TABLE t_ord_l AS (
+                        SELECT ('2024-01-01'::TIMESTAMP + x * 1_000_000L)::TIMESTAMP ts,
+                               x::INT id,
+                               ('s' || (x % 5))::SYMBOL s
+                        FROM long_sequence(300)
+                    ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL
+                    """);
+            execute("""
+                    CREATE TABLE t_ord_o AS (
+                        SELECT ('2024-01-01'::TIMESTAMP + x * 1_000_000L)::TIMESTAMP ts,
+                               ('s' || (x % 5))::SYMBOL s
+                        FROM long_sequence(1_000)
+                    ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL
+                    """);
+            execute("CREATE TABLE t_ord_np (ts TIMESTAMP, id INT, s SYMBOL) TIMESTAMP(ts) PARTITION BY NONE BYPASS WAL");
+
+            withQueryEngine(QueryEngine.BATCH, () -> {
+                execute("INSERT INTO t_ord_np SELECT l.ts, l.id, d.s FROM t_ord_l l JOIN (SELECT DISTINCT s FROM t_ord_o) d ON l.s = d.s");
+                assertQuery("SELECT count() c, min(id) mn, max(id) mx FROM t_ord_np")
+                        .returns("""
+                                c\tmn\tmx
+                                300\t1\t300
+                                """);
+                assertQuery("SELECT l.id, d.s FROM t_ord_l l JOIN (SELECT DISTINCT s FROM t_ord_o) d ON l.s = d.s LIMIT -2")
+                        .returns("""
+                                id\ts
+                                299\ts4
+                                300\ts0
+                                """);
+            });
+
+            execute("DROP TABLE t_ord_np");
+            execute("DROP TABLE t_ord_o");
+            execute("DROP TABLE t_ord_l");
+        });
     }
 
     private static String partitionFile(String table) throws Exception {

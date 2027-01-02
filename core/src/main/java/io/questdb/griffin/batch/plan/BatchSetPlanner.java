@@ -359,13 +359,13 @@ final class BatchSetPlanner {
                     && top < base
                     && operation.getRightBranchSort() == null
                     && (perBatchDrivers > 1
-                        ? useParallelUnion && drivers == perBatchDrivers
-                          && (!isPerBatchSymbolPlan(left) || isDirectDriverRows(left, drivers))
-                          && (!isPerBatchSymbolPlan(right) || isDirectDriverRows(right, drivers))
-                        : perBatchDrivers == 1
-                          && !useParallelUnion
-                          && (!isPerBatchSymbolPlan(left) || left instanceof Subplan)
-                          && (!isPerBatchSymbolPlan(right) || right instanceof Subplan));
+                    ? useParallelUnion && drivers == perBatchDrivers
+                      && (!isPerBatchSymbolPlan(left) || isDirectDriverRows(left, drivers))
+                      && (!isPerBatchSymbolPlan(right) || isDirectDriverRows(right, drivers))
+                    : perBatchDrivers == 1
+                      && !useParallelUnion
+                      && (!isPerBatchSymbolPlan(left) || left instanceof Subplan)
+                      && (!isPerBatchSymbolPlan(right) || right instanceof Subplan));
             final IntList effectivePerBatch = canKeepPerBatch ? perBatchSymbols : null;
             ObjList<Handle<SharedDictionaries.Common>> effectiveDicts = dictionaries;
             ObjList<Handle<SharedDictionaries.Common>> fallbackDicts = null;

@@ -549,7 +549,8 @@ public final class DictionaryConjuncts {
         final long frameMetaAddr = frameDecoder instanceof ParquetPartitionDecoder pd ? pd.getParquetMetaAddr() : 0;
         final int frameRowGroup = frame.getParquetRowGroup();
         final boolean hasFileIdentity = frameFileAddr != 0 || frameFileId != 0 || frameMetaAddr != 0;
-        final boolean isSameRowGroup = testedRowGroup == frameRowGroup
+        final boolean isSameRowGroup = testedRowGroup >= 0
+                && testedRowGroup == frameRowGroup
                 && testedFileAddr == frameFileAddr
                 && testedFileId == frameFileId
                 && testedMetaAddr == frameMetaAddr
