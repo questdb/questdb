@@ -273,6 +273,74 @@ public class PageFrameMemoryPoolTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testPopulateRemainingColumnsFailureReleasesPartitionFrameWindow() throws Exception {
+        assertMemoryLeak(() -> {
+            final int rows = 10;
+            final long state = allocCustomFrameState(
+                    rows,
+                    PartitionFrameState.WINDOW_HAS_DELTA | PartitionFrameState.WINDOW_ROW_COUNT_INEXACT
+            );
+            final long baseBuf = Unsafe.malloc((long) rows * Long.BYTES, MemoryTag.NATIVE_DEFAULT);
+            final SyntheticCustomDecoder decoder = new SyntheticCustomDecoder(rows);
+            final MemoryTracker tracker = engine.getMemoryTrackerProvider().acquire(sqlExecutionContext.getSecurityContext(), 1, MemoryTrackerWorkload.QUERY);
+            try {
+                final CairoConfiguration customConfig = new DefaultTestCairoConfiguration(root) {
+                    @Override
+                    public PartitionFrameDecoder newPartitionFrameDecoder() {
+                        return decoder;
+                    }
+                };
+                final GenericRecordMetadata metadata = new GenericRecordMetadata();
+                metadata.add(new TableColumnMetadata("ts", ColumnType.TIMESTAMP));
+                metadata.add(new TableColumnMetadata("v1", ColumnType.LONG));
+                metadata.setTimestampIndex(0);
+                decoder.columnCount = 2;
+                decoder.chargePreparedWindow = true;
+                decoder.throwOnMaterializeRemaining = true;
+                final IntHashSet filterCols = new IntHashSet();
+                filterCols.add(0);
+                try (PageFrameAddressCache addressCache = new PageFrameAddressCache();
+                     PageFrameMemoryPool pool = new PageFrameMemoryPool(customConfig);
+                     DirectLongList filteredRows = new DirectLongList(4, MemoryTag.NATIVE_DEFAULT)) {
+                    filteredRows.add(0);
+                    final SyntheticCustomFrameCursor cursor = new SyntheticCustomFrameCursor(
+                            2,
+                            new SyntheticCustomFrame(state, 0, rows, 0, baseBuf, (long) rows * Long.BYTES, 2)
+                    );
+                    addressCache.of(metadata, cursor);
+                    addressCache.add(0, cursor.next());
+                    pool.setMemoryTracker(tracker);
+                    pool.of(addressCache);
+                    final long usedBefore = tracker.getUsed();
+                    final PageFrameMemory fm = pool.navigateTo(0, filterCols);
+                    Assert.assertTrue(tracker.getUsed() >= usedBefore + SyntheticCustomDecoder.WINDOW_CHARGE_BYTES);
+                    final int releasesBefore = decoder.releaseWindowCalls;
+                    try {
+                        fm.populateRemainingColumns(filterCols, filteredRows, false);
+                        Assert.fail("expected materializeRemaining failure");
+                    } catch (CairoException e) {
+                        TestUtils.assertContains(e.getFlyweightMessage(), "synthetic materializeRemaining failure");
+                    }
+                    Assert.assertEquals("populateRemainingColumns failure must release partition frame window",
+                            releasesBefore + 1, decoder.releaseWindowCalls);
+                    Assert.assertEquals("window memory charge must be returned after populateRemainingColumns failure",
+                            usedBefore, tracker.getUsed());
+                    // A subsequent navigateTo on the same pool must re-prepare cleanly.
+                    decoder.throwOnMaterializeRemaining = false;
+                    final PageFrameMemory recovered = pool.navigateTo(0);
+                    Assert.assertEquals(rows, recovered.getRowCount());
+                }
+                Assert.assertEquals(decoder.allocatedResources, decoder.releasedResources);
+            } finally {
+                tracker.close();
+                decoder.freeData();
+                Unsafe.free(baseBuf, (long) rows * Long.BYTES, MemoryTag.NATIVE_DEFAULT);
+                Unsafe.free(state, customFrameStateBytes(), MemoryTag.NATIVE_DEFAULT);
+            }
+        });
+    }
+
+    @Test
     public void testCustomDecodeEmptyWindowDoesNotClaimCoverage() throws Exception {
         assertMemoryLeak(() -> {
             final int rows = 10;
@@ -2521,7 +2589,7 @@ public class PageFrameMemoryPoolTest extends AbstractCairoTest {
         return frameCount;
     }
 
-    private static final int CUSTOM_HEADER_LONGS = 13;
+    private static final int CUSTOM_HEADER_LONGS = (int) (PartitionFrameState.HEADER_BYTES / Long.BYTES);
 
     private static long allocCustomFrameState(long rows, long flags) {
         final long addr = Unsafe.malloc(customFrameStateBytes(), MemoryTag.NATIVE_DEFAULT);
@@ -2570,6 +2638,7 @@ public class PageFrameMemoryPoolTest extends AbstractCairoTest {
         long sourceTsAddr;
         int[] survivorsPerFrame;
         boolean throwOnLeading;
+        boolean throwOnMaterializeRemaining;
         boolean throwOnPrepareWindow;
         boolean throwOnSubframe;
         boolean throwOnTrailing;
@@ -2696,6 +2765,9 @@ public class PageFrameMemoryPoolTest extends AbstractCairoTest {
                 long survivorRowCount,
                 boolean fillNulls
         ) {
+            if (throwOnMaterializeRemaining) {
+                throw CairoException.nonCritical().put("synthetic materializeRemaining failure");
+            }
             throw new UnsupportedOperationException();
         }
 

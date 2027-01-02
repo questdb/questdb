@@ -119,6 +119,7 @@ import org.jetbrains.annotations.TestOnly;
 import java.util.ArrayDeque;
 
 import static io.questdb.cairo.SqlWalMode.*;
+import static io.questdb.griffin.SqlKeywords.isDeleteKeyword;
 import static io.questdb.legacy.griffin.SqlKeywords.*;
 import static io.questdb.legacy.griffin.SqlOptimiser.hasGroupByFunc;
 import static io.questdb.legacy.griffin.engine.ops.CreateMatViewOperation.*;
@@ -6994,7 +6995,7 @@ public class SqlParser {
             return parseWith(lexer, executionContext, sqlParserCallback);
         }
 
-        if (isDropKeyword(tok) || isAlterKeyword(tok) || isRefreshKeyword(tok)) {
+        if (isDropKeyword(tok) || isAlterKeyword(tok) || isRefreshKeyword(tok) || isDeleteKeyword(tok)) {
             throw SqlException.position(lexer.lastTokenPosition()).put(
                     "'create', 'format', 'insert', 'update', 'select' or 'with'"
             ).put(" expected");

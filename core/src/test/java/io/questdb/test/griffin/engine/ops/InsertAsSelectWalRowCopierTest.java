@@ -38,6 +38,7 @@ import io.questdb.cairo.pool.WriterSource;
 import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.sql.InsertMethod;
 import io.questdb.cairo.sql.InsertOperation;
+import io.questdb.cairo.sql.PageFrame;
 import io.questdb.cairo.sql.PageFrameCursor;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursorFactory;
@@ -910,6 +911,194 @@ public class InsertAsSelectWalRowCopierTest extends AbstractCairoTest {
                 );
             }
         }
+    }
+
+    @Test
+    public void testCopyPageFramesResetsCacheWhenEmptyFrameHits1024Boundary() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE src_reset (ts TIMESTAMP, x INT) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO src_reset VALUES ('2025-01-01T00:00:00.000000Z', 42)");
+
+            final int totalFrames = 2050;
+            final int emptyFrameIndex = 1023; // 1024th frame (1-based)
+            final AtomicInteger cacheResets = new AtomicInteger();
+            final AtomicLong appendedRows = new AtomicLong();
+            final ColumnarRowAppender appender = (ColumnarRowAppender) Proxy.newProxyInstance(
+                    ColumnarRowAppender.class.getClassLoader(),
+                    new Class[]{ColumnarRowAppender.class},
+                    (proxy, method, args) -> switch (method.getName()) {
+                        case "beginColumnarWrite" -> {
+                            appendedRows.addAndGet((Integer) args[0]);
+                            yield null;
+                        }
+                        case "putNativeColumn", "endColumnarWrite", "cancelColumnarWrite" -> null;
+                        default -> throw new UnsupportedOperationException(method.getName());
+                    }
+            );
+
+            try (TableReader reader = engine.getReader("src_reset");
+                 SqlCompiler compiler = engine.getSqlCompiler()) {
+                final TableRecordMetadata targetMeta = reader.getMetadata();
+                final TableWriterAPI writer = (TableWriterAPI) Proxy.newProxyInstance(
+                        TableWriterAPI.class.getClassLoader(),
+                        new Class[]{TableWriterAPI.class},
+                        (proxy, method, args) -> switch (method.getName()) {
+                            case "getUncommittedRowCount" -> 0L;
+                            case "setBatchOrdered", "setBatchAdaptive", "commitWithRoleFence" -> null;
+                            case "getColumnarRowAppender" -> appender;
+                            case "getMetadata" -> targetMeta;
+                            default -> throw new UnsupportedOperationException(method.getName());
+                        }
+                );
+                final IntList writerIndexes = new IntList();
+                for (int i = 0, n = targetMeta.getColumnCount(); i < n; i++) {
+                    writerIndexes.add(targetMeta.getColumnMetadata(i).getOriginalWriterIndex());
+                }
+                final CompiledQuery cq = compiler.compile("SELECT ts, x FROM src_reset", sqlExecutionContext);
+                try (RecordCursorFactory factory = cq.getRecordCursorFactory();
+                     PageFrameCursor realCursor = factory.getPageFrameCursor(sqlExecutionContext, RecordCursorFactory.SCAN_DIRECTION_FORWARD)) {
+                    final PageFrame template = realCursor.next();
+                    Assert.assertNotNull(template);
+                    final PageFrame emptyFrame = (PageFrame) Proxy.newProxyInstance(
+                            PageFrame.class.getClassLoader(),
+                            new Class[]{PageFrame.class},
+                            (proxy, method, args) -> switch (method.getName()) {
+                                case "getPartitionLo", "getPartitionHi", "getRowCountLo", "getRowCountHi" -> 0L;
+                                case "isExactRowCount" -> true;
+                                default -> method.invoke(template, args);
+                            }
+                    );
+                    final int[] emitted = {0};
+                    final PageFrameCursor repeatingCursor = (PageFrameCursor) Proxy.newProxyInstance(
+                            PageFrameCursor.class.getClassLoader(),
+                            new Class[]{PageFrameCursor.class},
+                            (proxy, method, args) -> switch (method.getName()) {
+                                case "next" -> {
+                                    if (emitted[0] >= totalFrames) {
+                                        yield null;
+                                    }
+                                    final int idx = emitted[0]++;
+                                    yield idx == emptyFrameIndex ? emptyFrame : template;
+                                }
+                                case "isExternal" -> {
+                                    cacheResets.incrementAndGet();
+                                    yield realCursor.isExternal();
+                                }
+                                case "close" -> null;
+                                default -> method.invoke(realCursor, args);
+                            }
+                    );
+
+                    final long copied = InsertAsSelectOperationImpl.copyPageFrames(
+                            sqlExecutionContext,
+                            writer,
+                            factory,
+                            repeatingCursor,
+                            writerIndexes,
+                            targetMeta.getTimestampIndex(),
+                            false,
+                            -1,
+                            -1,
+                            null
+                    );
+                    Assert.assertEquals(totalFrames - 1, copied);
+                }
+            }
+            // Initial cache.of() + resets after 1024th (empty!) and 2048th frames.
+            Assert.assertEquals(3, cacheResets.get());
+            Assert.assertEquals(totalFrames - 1, appendedRows.get());
+        });
+    }
+
+    @Test
+    public void testCopyPageFramesChecksCircuitBreakerAcrossZeroRowFrames() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE src_cb (ts TIMESTAMP, x INT) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO src_cb VALUES ('2025-01-01T00:00:00.000000Z', 42)");
+
+            final AtomicInteger emittedFrames = new AtomicInteger();
+            final io.questdb.cairo.sql.AtomicBooleanCircuitBreaker breaker = new io.questdb.cairo.sql.AtomicBooleanCircuitBreaker(engine);
+            final io.questdb.griffin.SqlExecutionContextImpl execCtx = (io.questdb.griffin.SqlExecutionContextImpl) sqlExecutionContext;
+            final io.questdb.cairo.sql.SqlExecutionCircuitBreaker prevBreaker = execCtx.getCircuitBreaker();
+            final ColumnarRowAppender appender = (ColumnarRowAppender) Proxy.newProxyInstance(
+                    ColumnarRowAppender.class.getClassLoader(),
+                    new Class[]{ColumnarRowAppender.class},
+                    (proxy, method, args) -> {
+                        throw new AssertionError("unexpected append on 0-row frames: " + method.getName());
+                    }
+            );
+
+            try (TableReader reader = engine.getReader("src_cb");
+                 SqlCompiler compiler = engine.getSqlCompiler()) {
+                final TableRecordMetadata targetMeta = reader.getMetadata();
+                final TableWriterAPI writer = (TableWriterAPI) Proxy.newProxyInstance(
+                        TableWriterAPI.class.getClassLoader(),
+                        new Class[]{TableWriterAPI.class},
+                        (proxy, method, args) -> switch (method.getName()) {
+                            case "getUncommittedRowCount" -> 0L;
+                            case "setBatchOrdered", "setBatchAdaptive", "commitWithRoleFence" -> null;
+                            case "getColumnarRowAppender" -> appender;
+                            case "getMetadata" -> targetMeta;
+                            default -> throw new UnsupportedOperationException(method.getName());
+                        }
+                );
+                final IntList writerIndexes = new IntList();
+                for (int i = 0, n = targetMeta.getColumnCount(); i < n; i++) {
+                    writerIndexes.add(targetMeta.getColumnMetadata(i).getOriginalWriterIndex());
+                }
+                final CompiledQuery cq = compiler.compile("SELECT ts, x FROM src_cb", sqlExecutionContext);
+                try (RecordCursorFactory factory = cq.getRecordCursorFactory();
+                     PageFrameCursor realCursor = factory.getPageFrameCursor(sqlExecutionContext, RecordCursorFactory.SCAN_DIRECTION_FORWARD)) {
+                    final PageFrame template = realCursor.next();
+                    Assert.assertNotNull(template);
+                    final PageFrame emptyFrame = (PageFrame) Proxy.newProxyInstance(
+                            PageFrame.class.getClassLoader(),
+                            new Class[]{PageFrame.class},
+                            (proxy, method, args) -> switch (method.getName()) {
+                                case "getPartitionLo", "getPartitionHi", "getRowCountLo", "getRowCountHi" -> 0L;
+                                case "isExactRowCount" -> true;
+                                default -> method.invoke(template, args);
+                            }
+                    );
+                    final PageFrameCursor zeroFrameCursor = (PageFrameCursor) Proxy.newProxyInstance(
+                            PageFrameCursor.class.getClassLoader(),
+                            new Class[]{PageFrameCursor.class},
+                            (proxy, method, args) -> switch (method.getName()) {
+                                case "next" -> {
+                                    final int idx = emittedFrames.incrementAndGet();
+                                    if (idx == 3) {
+                                        breaker.cancel();
+                                    }
+                                    yield idx <= 100 ? emptyFrame : null;
+                                }
+                                case "close" -> null;
+                                default -> method.invoke(realCursor, args);
+                            }
+                    );
+
+                    execCtx.with(breaker);
+                    final CairoException ex = Assert.assertThrows(
+                            CairoException.class,
+                            () -> InsertAsSelectOperationImpl.copyPageFrames(
+                                    execCtx,
+                                    writer,
+                                    factory,
+                                    zeroFrameCursor,
+                                    writerIndexes,
+                                    targetMeta.getTimestampIndex(),
+                                    false,
+                                    -1,
+                                    -1,
+                                    null
+                            )
+                    );
+                    Assert.assertTrue(ex.isInterruption());
+                    Assert.assertEquals(3, emittedFrames.get());
+                } finally {
+                    execCtx.with(prevBreaker);
+                }
+            }
+        });
     }
 
     private static final class AdaptiveCopyStats {

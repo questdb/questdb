@@ -28,6 +28,7 @@ import io.questdb.cairo.sql.InsertOperation;
 import io.questdb.cairo.sql.OperationFuture;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.engine.ops.AlterOperation;
+import io.questdb.griffin.engine.ops.DeleteOperation;
 import io.questdb.griffin.engine.ops.Operation;
 import io.questdb.griffin.engine.ops.UpdateOperation;
 import io.questdb.mp.SCSequence;
@@ -81,7 +82,8 @@ public interface CompiledQuery {
     short CREATE_LIVE_VIEW = TABLE_REBASE + 1; // 39
     short EMPTY = CREATE_LIVE_VIEW + 1;
     short COMPACT = EMPTY + 1;
-    short TYPES_COUNT = COMPACT;
+    short DELETE = COMPACT + 1;
+    short TYPES_COUNT = DELETE;
 
     void closeAllButSelect();
 
@@ -123,6 +125,8 @@ public interface CompiledQuery {
 
     @Transient
     AlterOperation getAlterOperation();
+
+    DeleteOperation getDeleteOperation();
 
     Operation getOperation();
 

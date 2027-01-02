@@ -4462,6 +4462,11 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                 refreshFailState(viewDefinition, viewState, walWriter, "base table is not a WAL table");
                 return false;
             }
+            final CharSequence baseTableKindRefusal = getBaseTableKindRefusal(viewToken, baseTableToken);
+            if (baseTableKindRefusal != null) {
+                refreshFailState(viewDefinition, viewState, walWriter, baseTableKindRefusal);
+                return false;
+            }
 
             if (!checkBaseTableIdentity(viewDefinition, viewState, walWriter, baseTableToken, false)) {
                 return false;
@@ -4728,6 +4733,11 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
 
                 try (WalWriter walWriter = engine.getWalWriter(viewToken)) {
                     try {
+                        final CharSequence baseTableKindRefusal = getBaseTableKindRefusal(viewToken, baseTableToken);
+                        if (baseTableKindRefusal != null) {
+                            refreshFailState(viewDefinition, viewState, walWriter, baseTableKindRefusal);
+                            continue;
+                        }
                         // The base table token comes from the commit notification, so the check compares the view's
                         // base table id with the table that committed.
                         if (!checkBaseTableIdentity(viewDefinition, viewState, walWriter, baseTableToken, true)) {
@@ -4951,6 +4961,11 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
 
             if (!baseTableToken.isWal()) {
                 refreshFailState(viewDefinition, viewState, walWriter, "base table is not a WAL table");
+                return false;
+            }
+            final CharSequence baseTableKindRefusal = getBaseTableKindRefusal(viewToken, baseTableToken);
+            if (baseTableKindRefusal != null) {
+                refreshFailState(viewDefinition, viewState, walWriter, baseTableKindRefusal);
                 return false;
             }
 
@@ -5426,6 +5441,15 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
 
                 final TableToken baseTableToken = verifyBaseTableToken(viewDefinition, viewState, walWriter);
                 if (baseTableToken == null) {
+                    return;
+                }
+                if (!baseTableToken.isWal()) {
+                    refreshFailState(viewDefinition, viewState, walWriter, "base table is not a WAL table");
+                    return;
+                }
+                final CharSequence baseTableKindRefusal = getBaseTableKindRefusal(viewToken, baseTableToken);
+                if (baseTableKindRefusal != null) {
+                    refreshFailState(viewDefinition, viewState, walWriter, baseTableKindRefusal);
                     return;
                 }
                 if (!checkBaseTableIdentity(viewDefinition, viewState, walWriter, baseTableToken, false)) {

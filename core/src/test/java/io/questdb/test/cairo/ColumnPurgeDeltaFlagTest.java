@@ -189,9 +189,8 @@ public class ColumnPurgeDeltaFlagTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testCatalogPresentDeltaPartitionWithoutFactoryRespectsDedupHistory() throws Exception {
+    public void testCatalogPresentDeltaPartitionWithoutFactoryRetainsDroppedColumns() throws Exception {
         for (String history : new String[]{"NEVER", "CREATED", "DISABLED"}) {
-            final boolean isRetained = !history.equals("NEVER");
             assertMemoryLeak(() -> {
                 execute("CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL, payload VARCHAR, extra LONG, price LONG) TIMESTAMP(ts) PARTITION BY DAY WAL"
                         + (history.equals("CREATED") ? " DEDUP UPSERT KEYS(ts, sym)" : ""));
@@ -275,14 +274,12 @@ public class ColumnPurgeDeltaFlagTest extends AbstractCairoTest {
                     purge.run();
                     Assert.assertEquals(0, purge.getOutstandingPurgeTasks());
                 }
-                Assert.assertEquals(
+                Assert.assertTrue(
                         history + " queued ColumnPurgeJob on catalog-present partition without factory",
-                        isRetained,
                         Files.exists(day0Dir.resolve("payload.d" + versionSuffix(payloadTxn0)))
                 );
-                Assert.assertEquals(
+                Assert.assertTrue(
                         history + " queued ColumnPurgeJob offsets",
-                        isRetained,
                         Files.exists(day0Dir.resolve("payload.i" + versionSuffix(payloadTxn0)))
                 );
 
@@ -294,9 +291,8 @@ public class ColumnPurgeDeltaFlagTest extends AbstractCairoTest {
                     purge.run();
                     Assert.assertEquals(0, purge.getOutstandingPurgeTasks());
                 }
-                Assert.assertEquals(
+                Assert.assertTrue(
                         history + " VACUUM TABLE on catalog-present partition without factory",
-                        isRetained,
                         Files.exists(day0Dir.resolve("extra.d" + versionSuffix(extraTxn0)))
                 );
 

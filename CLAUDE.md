@@ -73,8 +73,10 @@ existing buffers/sinks (`StringSink`, `CharSink`, `ObjList`, pools) and
   them in numbers of 5 digits or more, and always have that in mind when writing
   implementation code. `Numbers.parseInt()` / `parseLong()` already support
   underscore separators.
-- QuestDB does not support DELETE. Rows can only be soft-deleted through
-  application logic rules, such as a "deleted BOOLEAN" column.
+- Standard (non-Delta) tables do not support DELETE; QuestDB Enterprise
+  supports predicate `DELETE FROM <table> WHERE ...` on Delta tables. On
+  non-Delta tables, rows can only be soft-deleted through application logic
+  rules (such as a "deleted BOOLEAN" column) or dropped by partition.
 - QuestDB does support ALTER TABLE DROP PARTITION to mass-delete data.
 
 ### Error Position Convention

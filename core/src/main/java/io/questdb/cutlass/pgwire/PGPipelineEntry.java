@@ -46,6 +46,7 @@ import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
+import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.cairo.wal.WalWriter;
 import io.questdb.cutlass.SelectCacheKey;
@@ -60,12 +61,14 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionOwner;
 import io.questdb.griffin.SqlExecutionResources;
 import io.questdb.griffin.engine.functions.bind.ArrayBindVariable;
+import io.questdb.griffin.engine.ops.DeleteOperation;
 import io.questdb.griffin.engine.ops.Operation;
 import io.questdb.griffin.engine.ops.UpdateOperation;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.mp.SCSequence;
 import io.questdb.mp.continuation.CancellationBinding;
+import io.questdb.mp.continuation.SuspensionScope;
 import io.questdb.network.NoSpaceLeftInResponseBufferException;
 import io.questdb.network.PeerDisconnectedException;
 import io.questdb.std.AssociativeCache;
@@ -387,13 +390,16 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
             tai = Misc.free(tai);
             operation = Misc.free(operation);
             if (compiledQuery != null) {
+                Misc.free(compiledQuery.getDeleteOperation());
                 Misc.free(compiledQuery.getUpdateOperation());
+                compiledQuery.clear();
             }
         } else {
             // if we are a copy, we do not own operations -> we cannot close them
             // so we just null them out and let the original entry close them
             tai = null;
             operation = null;
+            compiledQuery = null;
         }
 
         errorMessageSink.clear();
@@ -809,6 +815,9 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
                 case CompiledQuery.UPDATE:
                     msgExecuteUpdate(sqlExecutionContext, transactionState, pendingWriters, tempSequence, taiPool);
                     break;
+                case CompiledQuery.DELETE:
+                    msgExecuteDelete(sqlExecutionContext, transactionState, pendingWriters, tempSequence, taiPool);
+                    break;
                 case CompiledQuery.ALTER:
                     msgExecuteDDL(sqlExecutionContext, transactionState, tempSequence, taiPool);
                     break;
@@ -999,6 +1008,7 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
                                     break;
                                 }
                                 case CompiledQuery.UPDATE:
+                                case CompiledQuery.DELETE:
                                 case CompiledQuery.CREATE_TABLE_AS_SELECT:
                                     outCommandComplete(utf8Sink, sqlAffectedRowCount);
                                     stateSync = SYNC_DONE;
@@ -1734,6 +1744,122 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
                 engine.getMetrics().pgWireMetrics().markComplete();
             }
         }
+    }
+
+    private void msgExecuteDelete(
+            SqlExecutionContext sqlExecutionContext,
+            int transactionState,
+            ObjObjHashMap<TableToken, TableWriterAPI> pendingWriters,
+            SCSequence tempSequence,
+            WeakSelfReturningObjectPool<TypesAndInsert> taiPool
+    ) throws SqlException, PGMessageProcessingException {
+        if (transactionState != ERROR_TRANSACTION) {
+            engine.getMetrics().pgWireMetrics().markStart();
+            try {
+                ensureCompiledQuery();
+                for (int attempt = 1; ; attempt++) {
+                    try {
+                        if (compiledQuery.getDeleteOperation() == null) {
+                            compileNewSQL(sqlText, engine, sqlExecutionContext, taiPool, true);
+                        }
+                        final DeleteOperation operation = compiledQuery.getDeleteOperation();
+                        final TableWriterAPI writer = findPendingWriter(pendingWriters, operation.getTableToken());
+                        if (writer != null) {
+                            // Validate before committing parked INSERTs, so that a stale, unauthorized or
+                            // invalid DELETE commits none of them.
+                            operation.withContext(sqlExecutionContext);
+                            operation.withSqlStatement(sqlText);
+                            try {
+                                operation.validate();
+                                final SqlExecutionCircuitBreaker circuitBreaker = sqlExecutionContext.getCircuitBreaker();
+                                if (circuitBreaker.checkIfTrippedNoThrottle()) {
+                                    circuitBreaker.statefulThrowExceptionIfTrippedNoThrottle();
+                                }
+                                // As with UPDATE, publish this connection's earlier INSERTs before
+                                // applying the mutation. A second writer would miss parked rows.
+                                // DeltaCommandSequencer.apply(DeleteOperation) drains parked rows
+                                // inside the same role-switch fence so a concurrent demote cannot
+                                // commit earlier INSERTs while rejecting the DELETE read-only.
+                                try {
+                                    try {
+                                        if (!SuspensionScope.hasAnyRoleSwitchLock()) {
+                                            writer.awaitPublicationReady();
+                                        }
+                                        sqlAffectedRowCount = engine.getDeltaTableCoordinator().runUnderRoleFence(
+                                                () -> {
+                                                    if (engine.isReadOnlyMode()) {
+                                                        throw CairoException.readOnlyAccess();
+                                                    }
+                                                    return writer.apply(operation);
+                                                },
+                                                writer::awaitPublicationReady
+                                        );
+                                    } finally {
+                                        writer.cancelPublicationWait();
+                                    }
+                                } catch (Throwable th) {
+                                    if (th instanceof CairoException e && e.isReadOnlyAccessRefusal()) {
+                                        rollback(pendingWriters);
+                                    } else if (writer.isDistressed()) {
+                                        removeParkedWriter(pendingWriters, writer);
+                                        Misc.free(writer, th);
+                                    }
+                                    throw th;
+                                }
+                                // The DELETE already committed the parked rows and itself, leaving 0 uncommitted rows.
+                                // Release the writer unconditionally so a subsequent ALTER TABLE cannot leave a stale
+                                // writer parked in pendingWriters and fail the next INSERT. A close failure after the
+                                // commit does not fail the DELETE.
+                                removeParkedWriter(pendingWriters, writer);
+                                final Throwable closeFailure = Misc.freeBestEffort(null, writer);
+                                if (closeFailure != null) {
+                                    LOG.error().$("could not close the writer of a committed DELETE [table=").$(operation.getTableToken())
+                                            .$(", error=").$(closeFailure).I$();
+                                }
+                            } finally {
+                                operation.clearSecurityContext();
+                            }
+                        } else {
+                            try (OperationFuture fut = compiledQuery.execute(sqlExecutionContext, tempSequence, false)) {
+                                fut.await();
+                                sqlAffectedRowCount = fut.getAffectedRowsCount();
+                            }
+                        }
+                        break;
+                    } catch (TableReferenceOutOfDateException e) {
+                        Misc.free(compiledQuery.getDeleteOperation());
+                        compiledQuery.ofDelete(null);
+                        if (attempt == maxRecompileAttempts) {
+                            throw e;
+                        }
+                        compileNewSQL(sqlText, engine, sqlExecutionContext, taiPool, true);
+                    }
+                }
+            } finally {
+                engine.getMetrics().pgWireMetrics().markComplete();
+            }
+        }
+    }
+
+    private static TableWriterAPI findPendingWriter(
+            ObjObjHashMap<TableToken, TableWriterAPI> pendingWriters,
+            TableToken tableToken
+    ) {
+        final TableWriterAPI direct = pendingWriters.get(tableToken);
+        if (direct != null || pendingWriters.size() == 0) {
+            return direct;
+        }
+        // A concurrent RENAME TABLE changes TableToken.tableName; match parked writers by
+        // tableId + dirName (mirroring PGConnectionContext.getTableWriterAPI).
+        for (ObjObjHashMap.Entry<TableToken, TableWriterAPI> entry : pendingWriters) {
+            final TableWriterAPI candidate = entry.value;
+            if (candidate != null
+                    && entry.key.getTableId() == tableToken.getTableId()
+                    && entry.key.getDirName().equals(tableToken.getDirName())) {
+                return candidate;
+            }
+        }
+        return null;
     }
 
     private void msgExecuteInsert(
@@ -3531,6 +3657,15 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
                 compiledQuery.withSqlText(sqlText);
                 sqlTag = TAG_UPDATE;
                 break;
+            case CompiledQuery.DELETE:
+                String deleteSqlText = cq.getSqlText();
+                DeleteOperation deleteOperation = cq.getDeleteOperation();
+                deleteOperation.withSqlStatement(deleteSqlText);
+                ensureCompiledQuery();
+                compiledQuery.ofDelete(deleteOperation);
+                compiledQuery.withSqlText(deleteSqlText);
+                sqlTag = TAG_DELETE;
+                break;
             case CompiledQuery.SET:
                 sqlTag = TAG_SET;
                 break;
@@ -4037,7 +4172,7 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
         switch (sqlType) {
             // these query types use binding variables at the EXEC time
             case CompiledQuery.EXPLAIN, CompiledQuery.SELECT, CompiledQuery.PSEUDO_SELECT, CompiledQuery.INSERT,
-                 CompiledQuery.INSERT_AS_SELECT, CompiledQuery.UPDATE, CompiledQuery.ALTER ->
+                 CompiledQuery.INSERT_AS_SELECT, CompiledQuery.UPDATE, CompiledQuery.DELETE, CompiledQuery.ALTER ->
                     copyParameterValuesToBindVariableService(
                             sqlExecutionContext,
                             bindVariableCharacterStore,

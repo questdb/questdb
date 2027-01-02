@@ -3465,6 +3465,12 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
         public void installEmptyTrailing(long rowLo, long rowHi, int maxRows, int consumedInputRows) {
             releaseDecodeResources();
             clearAddresses();
+            final int columnCount = addressCache.getColumnCount();
+            ensureCapacityAndZero(pageAddresses, columnCount);
+            ensureCapacityAndZero(pageSizes, columnCount);
+            ensureCapacityAndZero(auxPageAddresses, columnCount);
+            ensureCapacityAndZero(auxPageSizes, columnCount);
+            ensureCapacityAndZero(columnTopRows, columnCount * PageFrameMemory.COLUMN_TOP_ROWS_STRIDE);
             rowCount = 0;
             sourceRowRefsAddress = 0;
             sourceRowRefsRowCount = 0;
@@ -3592,6 +3598,11 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
                 return Long.MIN_VALUE;
             }
             return Unsafe.getLong(sourceRowTimestampsAddress);
+        }
+
+        @Override
+        public boolean isEmpty() {
+            return sourceRowsKnown && sourceRowRefsRowCount == 0;
         }
 
         @Override
@@ -4327,6 +4338,7 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
                     }
                 } catch (Throwable th) {
                     evictHalfInitialized(currentDecodedFrameBuffers);
+                    releasePartitionFrameWindow();
                     clear();
                     throw th;
                 }

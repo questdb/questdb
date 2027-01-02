@@ -3088,6 +3088,10 @@ public class SqlParser {
             return parseUpdate(lexer, sqlParserCallback, null);
         }
 
+        if (isDeleteKeyword(tok)) {
+            return parseDelete(lexer, sqlParserCallback);
+        }
+
         if (isRenameKeyword(tok)) {
             return parseRenameStatement(lexer);
         }
@@ -5668,6 +5672,53 @@ public class SqlParser {
         return model;
     }
 
+    private ExecutionModel parseDelete(GenericLexer lexer, SqlParserCallback sqlParserCallback) throws SqlException {
+        CharSequence tok = tok(lexer, "FROM");
+        if (!isFromKeyword(tok)) {
+            throw SqlException.$(lexer.lastTokenPosition(), "FROM expected");
+        }
+
+        tok = sansPublicSchema(tok(lexer, "table name"), lexer);
+        assertNameIsQuotedOrNotAKeyword(tok, lexer.lastTokenPosition());
+        final int tableNamePosition = lexer.lastTokenPosition();
+        final CharSequence tableName = GenericLexer.immutableOf(unquote(tok));
+        final ExpressionNode tableNameExpr = expressionNodePool.next().of(
+                ExpressionNode.LITERAL,
+                tableName,
+                0,
+                tableNamePosition
+        );
+
+        final QueryModel deleteModel = queryModelPool.next();
+        deleteModel.setModelType(ExecutionModel.DELETE);
+        deleteModel.setModelPosition(tableNamePosition);
+        deleteModel.setTableNameExpr(tableNameExpr);
+
+        tok = tok(lexer, "WHERE");
+        if (isSemicolon(tok)) {
+            throw SqlException.$(lexer.lastTokenPosition(), "WHERE expected");
+        }
+        if (!isWhereKeyword(tok)) {
+            throw SqlException.$(lexer.lastTokenPosition(), "table aliases and DELETE clauses other than WHERE are not supported");
+        }
+
+        final QueryModel sourceModel = queryModelPool.next();
+        sourceModel.setModelPosition(tableNamePosition);
+        sourceModel.setTableNameExpr(tableNameExpr);
+        final ExpressionNode predicate = expr(lexer, sourceModel, sqlParserCallback);
+        if (predicate == null) {
+            throw SqlException.$(lexer.lastTokenPosition(), "empty WHERE clause");
+        }
+        sourceModel.setWhereClause(predicate);
+        deleteModel.setNestedModel(sourceModel);
+
+        tok = optTok(lexer);
+        if (tok != null && !isSemicolon(tok)) {
+            throw errUnexpected(lexer, tok);
+        }
+        return deleteModel;
+    }
+
     private QueryModel parseDmlUpdate(
             GenericLexer lexer,
             SqlParserCallback sqlParserCallback,
@@ -5775,7 +5826,7 @@ public class SqlParser {
             return parseWith(lexer, executionContext, sqlParserCallback);
         }
 
-        if (isDropKeyword(tok) || isAlterKeyword(tok) || isRefreshKeyword(tok)) {
+        if (isDropKeyword(tok) || isAlterKeyword(tok) || isRefreshKeyword(tok) || isDeleteKeyword(tok)) {
             throw SqlException.position(lexer.lastTokenPosition()).put(
                     "'create', 'format', 'insert', 'update', 'select' or 'with'"
             ).put(" expected");

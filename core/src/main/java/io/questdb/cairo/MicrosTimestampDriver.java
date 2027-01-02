@@ -105,7 +105,7 @@ public class MicrosTimestampDriver implements TimestampDriver {
     private final ColumnTypeConverter.Fixed2VarConverter converterTimestamp2Str = (addr, sink, unused1, unused2) -> append(addr, sink);
     private Clock clock = MicrosecondClockImpl.INSTANCE;
 
-    private MicrosTimestampDriver() {
+    protected MicrosTimestampDriver() {
     }
 
     public static long floor(CharSequence value) throws NumericException {

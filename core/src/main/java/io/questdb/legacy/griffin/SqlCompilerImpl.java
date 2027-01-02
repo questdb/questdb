@@ -190,6 +190,7 @@ import java.io.Closeable;
 import java.util.concurrent.locks.Lock;
 
 import static io.questdb.cairo.TableUtils.TABLE_KIND_REGULAR_TABLE;
+import static io.questdb.griffin.SqlKeywords.isDeleteKeyword;
 import static io.questdb.legacy.griffin.SqlKeywords.*;
 import static io.questdb.legacy.griffin.engine.ops.CreateMatViewOperation.validateMatViewPeriodLength;
 import static io.questdb.legacy.griffin.model.ExportModel.COPY_TYPE_FROM;
@@ -850,11 +851,19 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                     // lexer.restart() rewinds to. A retry, in generateSelectWithRetries() or below,
                     // must re-parse this statement, not the batch's first one.
                     lexer.of(batchText, position, batchText.length());
-                    try {
-                        compileInner(executionContext, sqlText, true);
-                    } catch (Throwable th) {
-                        trimOversizedSqlNodePool();
-                        throw th;
+                    final CharSequence firstTok = SqlUtil.fetchNext(lexer);
+                    final CompiledQuery statementQuery;
+                    if (firstTok != null && isDeleteKeyword(firstTok)) {
+                        statementQuery = owner.compile(sqlText, executionContext);
+                    } else {
+                        lexer.restart();
+                        try {
+                            compileInner(executionContext, sqlText, true);
+                        } catch (Throwable th) {
+                            trimOversizedSqlNodePool();
+                            throw th;
+                        }
+                        statementQuery = compiledQuery;
                     }
 
                     // consume residual text, such as semicolon
@@ -862,7 +871,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                     // We've to move lexer because some query handlers don't consume all tokens
                     // some code in postCompile might need full text of current query
                     try {
-                        batchCallback.postCompile(owner, compiledQuery, sqlText);
+                        batchCallback.postCompile(owner, statementQuery, sqlText);
                         recompileStale = false;
                     } catch (TableReferenceOutOfDateException e) {
                         if (retries == maxRecompileAttempts) {
@@ -6495,17 +6504,21 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                             if (engine.isReadOnlyMode()) {
                                 throw CairoException.readOnlyAccess();
                             }
-                            engine.getDeltaTableCoordinator().runUnderRoleFence(
-                                    () -> {
-                                        if (engine.isReadOnlyMode()) {
-                                            throw CairoException.readOnlyAccess();
-                                        }
-                                        engine.fireRoleSwitchMintObserver();
-                                        writer.truncateSoft();
-                                        return null;
-                                    },
-                                    writer::awaitPublicationReady
-                            );
+                            try {
+                                engine.getDeltaTableCoordinator().runUnderRoleFence(
+                                        () -> {
+                                            if (engine.isReadOnlyMode()) {
+                                                throw CairoException.readOnlyAccess();
+                                            }
+                                            engine.fireRoleSwitchMintObserver();
+                                            writer.truncateSoft();
+                                            return null;
+                                        },
+                                        writer::awaitPublicationReady
+                                );
+                            } finally {
+                                writer.cancelPublicationWait();
+                            }
                         } else {
                             // TRUNCATE queues no compile of the views over the table: a compile over the
                             // emptied table fails a view whose compile reads the rows, such as a PIVOT IN

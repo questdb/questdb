@@ -1026,6 +1026,10 @@ public class TableSequencerImpl implements TableSequencer {
         deltaReservedTxn = 0;
     }
 
+    long getCommittedPendingDeltaTxn() {
+        return deltaReservedTxn != 0 && deltaReservedTxn == lastTxn() ? deltaReservedTxn : 0;
+    }
+
     long getPackStartTxn() {
         return tableTransactionLog.getPackStartTxn();
     }

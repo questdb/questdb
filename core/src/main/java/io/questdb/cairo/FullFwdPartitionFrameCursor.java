@@ -99,7 +99,10 @@ public class FullFwdPartitionFrameCursor extends AbstractFullPartitionFrameCurso
                         return frame;
                     }
                 }
-                return nextSlow();
+                final FullTablePartitionFrame result = nextSlow();
+                if (result != null) {
+                    return result;
+                }
             }
         }
         return null;
@@ -116,7 +119,7 @@ public class FullFwdPartitionFrameCursor extends AbstractFullPartitionFrameCurso
         partitionScanHi = partitionHi;
     }
 
-    private FullTablePartitionFrame nextSlow() {
+    private @Nullable FullTablePartitionFrame nextSlow() {
         reader.openPartition(partitionIndex);
         // opening partition may produce "data unavailable errors", in which case we must not
         // change partition index prematurely
@@ -130,6 +133,10 @@ public class FullFwdPartitionFrameCursor extends AbstractFullPartitionFrameCurso
                 frame.partitionFrameState = state;
                 frame.rowHi = PartitionFrameState.getLogicalPartitionRowCount(state);
             }
+        }
+        if (frame.rowHi < 1) {
+            frame.partitionFrameState = 0;
+            return null;
         }
         if (format == PartitionFormat.PARQUET) {
             frame.parquetMetaDecoder = reader.getAndInitParquetPartitionDecoder(frame.partitionIndex);

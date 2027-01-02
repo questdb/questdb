@@ -114,6 +114,9 @@ public class CompositeAwarePartitionFrameCursor implements PartitionFrameCursor 
             if (delegateFrame == null) {
                 return null;
             }
+            if (delegateFrame.getPartitionFrameState() != 0) {
+                return delegateFrame;
+            }
             if (delegateFrame.getPartitionFormat() != PartitionFormat.NATIVE) {
                 // Never composite, but an index row map makes its index rows differ from partition rows.
                 final ParquetPartitionDecoder decoder = delegateFrame.getParquetMetaDecoder();

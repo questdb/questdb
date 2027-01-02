@@ -151,6 +151,7 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
     private Record record;
     private long recordCountNanos;
     private RecordCursorFactory recordCursorFactory;
+    private boolean retrying = false;
     private Rnd rnd;
     private long skip;
     private long stop;
@@ -233,7 +234,8 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
             hasResourceGroup = false;
             resourceGroup.clear();
             queryJitCompiled = false;
-            operationFuture = Misc.free(operationFuture);
+            retrying = false;
+            freeAsyncOperation();
             skip = 0;
             count = 0;
             counter.clear();
@@ -289,6 +291,7 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
         explain = HttpKeywords.isTrue(request.getUrlParam(URL_PARAM_EXPLAIN));
         quoteLargeNum = HttpKeywords.isTrue(request.getUrlParam(URL_PARAM_QUOTE_LARGE_NUM))
                 || HttpKeywords.isCon(request.getUrlParam(URL_PARAM_SRC));
+        retrying = false;
         apiVersion = parseApiVersion(request);
     }
 
@@ -388,6 +391,10 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
 
     public boolean isPausedQuery() {
         return pausedQuery;
+    }
+
+    public boolean isRetrying() {
+        return retrying;
     }
 
     public boolean isSqlExecutionOwnerStarted() {
@@ -545,6 +552,10 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
 
     public void setQueryType(short type) {
         queryType = type;
+    }
+
+    public void setRetrying(boolean retrying) {
+        this.retrying = retrying;
     }
 
     public void setRnd(Rnd rnd) {

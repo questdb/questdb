@@ -26,6 +26,7 @@ package io.questdb.cairo;
 
 import io.questdb.cairo.sql.TableRecordMetadata;
 import io.questdb.griffin.engine.ops.AlterOperation;
+import io.questdb.griffin.engine.ops.DeleteOperation;
 import io.questdb.griffin.engine.ops.UpdateOperation;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
@@ -80,6 +81,13 @@ public interface TableWriterAPI extends Closeable {
 
     long apply(AlterOperation alterOp, boolean contextAllowsAnyStructureChanges) throws AlterTableContextException;
 
+    default long apply(DeleteOperation operation) {
+        throw CairoException.nonCritical()
+                .put("DELETE is only supported on Delta tables [table=")
+                .put(operation.getTableToken().getTableName())
+                .put(']');
+    }
+
     /**
      * Applies the UPDATE, or, for a WAL table, records it for every node to apply. The caller runs
      * {@link UpdateOperation#validate()} before this call: the WAL writer records the statement without evaluating
@@ -93,6 +101,13 @@ public interface TableWriterAPI extends Closeable {
      * DDL command).
      */
     default void awaitPublicationReady() {
+    }
+
+    /**
+     * Releases any pending table-level publication wait announced by {@link #awaitPublicationReady()}
+     * when the fenced operation fails before acquiring the writer.
+     */
+    default void cancelPublicationWait() {
     }
 
     @Override

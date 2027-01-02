@@ -279,7 +279,12 @@ public class AsyncStreamGroupByRecordCursorFactory extends AbstractRecordCursorF
             final long baseRowId = Rows.toRowID(isDescending ? sequence.getFrameCount() - 1 - task.getFrameIndex() : task.getFrameIndex(), 0);
             final long rowCount = rows == null ? task.getFrameRowCount() : rows.size();
             final Function keyFunction = atom.getKey(slot);
-            final boolean isBatch = !(record instanceof PageFrameFilteredMemoryRecord);
+            // Covering descending (Delta/composite) and external read_parquet() frames can exceed 2^24 rows.
+            final boolean isBatch = !(record instanceof PageFrameFilteredMemoryRecord) && (rows == null
+                    ? rowCount <= Map.BATCH_ROW_INDEX_MASK + 1
+                    : (rowCount == 0
+                    || (rows.get(0) <= Map.BATCH_ROW_INDEX_MASK
+                    && rows.get(rowCount - 1) <= Map.BATCH_ROW_INDEX_MASK)));
             if (atom.getCollectorMap() != null) {
                 final StreamGroupByMap map = atom.getMap(slot);
                 final DirectLongList batchRows = isBatch ? atom.getBatchRows(slot) : null;

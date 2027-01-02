@@ -24,6 +24,7 @@
 
 package io.questdb.griffin.model;
 
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.sql.SymbolTableSource;
@@ -102,6 +103,7 @@ public class CompiledTickExpression extends UntypedFunction {
     private final String expression;
     private final boolean hasDurationWithExchange;
     private final LongList ir;
+    private final int maxIntervalsAfterMerge;
     private final int timeOverrideCount;
     private final TimestampDriver timestampDriver;
     private final int toOff;
@@ -114,7 +116,8 @@ public class CompiledTickExpression extends UntypedFunction {
             CharSequence expression,
             TimeZoneRules tzRules,
             DateLocale dateLocale,
-            LongList exchangeSchedule
+            LongList exchangeSchedule,
+            int maxIntervalsAfterMerge
     ) {
         this.timestampDriver = timestampDriver;
         this.ir = ir;
@@ -122,6 +125,7 @@ public class CompiledTickExpression extends UntypedFunction {
         this.tzRules = tzRules;
         this.dateLocale = dateLocale;
         this.exchangeSchedule = exchangeSchedule;
+        this.maxIntervalsAfterMerge = maxIntervalsAfterMerge;
 
         // Pre-decode header, counts and section offsets
         long header = ir.getQuick(IR_HEADER_INDEX);
@@ -149,8 +153,12 @@ public class CompiledTickExpression extends UntypedFunction {
     ) {
         int size = out.size();
         if (numericTzOffset != Long.MIN_VALUE) {
-            for (int i = startIndex; i < size; i++) {
-                out.setQuick(i, out.getQuick(i) - numericTzOffset);
+            for (int i = startIndex; i < size; i += 2) {
+                long lo = out.getQuick(i);
+                long hi = out.getQuick(i + 1);
+                long shiftedLo = IntervalUtils.addSignedOffset(timestampDriver, lo, -numericTzOffset);
+                out.setQuick(i, shiftedLo);
+                out.setQuick(i + 1, lo > hi ? shiftedLo - 1 : IntervalUtils.addSignedOffset(timestampDriver, hi, -numericTzOffset));
             }
         } else if (tzRules != null) {
             for (int i = startIndex; i < size; i += 2) {
@@ -158,20 +166,27 @@ public class CompiledTickExpression extends UntypedFunction {
                 long hi = out.getQuick(i + 1);
 
                 long adjustedLo = lo;
-                long adjustedHi = hi;
                 long gapDuration = tzRules.getDstGapOffset(lo);
                 if (gapDuration != 0) {
-                    adjustedLo = lo + gapDuration;
-                    adjustedHi = hi + gapDuration;
-                } else {
-                    gapDuration = tzRules.getDstGapOffset(hi);
-                    if (gapDuration != 0) {
-                        adjustedHi = hi + gapDuration;
-                    }
+                    adjustedLo = IntervalUtils.addSignedOffset(timestampDriver, lo, gapDuration);
                 }
-
-                out.setQuick(i, timestampDriver.toUTC(adjustedLo, tzRules));
-                out.setQuick(i + 1, timestampDriver.toUTC(adjustedHi, tzRules));
+                long utcLo = timestampDriver.toUTC(adjustedLo, tzRules);
+                out.setQuick(i, utcLo);
+                if (lo > hi) {
+                    // Preserve empty interval at the converted UTC anchor without shifting hi == LONG_NULL
+                    out.setQuick(i + 1, utcLo - 1);
+                } else {
+                    long adjustedHi = hi;
+                    if (gapDuration != 0) {
+                        adjustedHi = IntervalUtils.addSignedOffset(timestampDriver, hi, gapDuration);
+                    } else {
+                        gapDuration = tzRules.getDstGapOffset(hi);
+                        if (gapDuration != 0) {
+                            adjustedHi = IntervalUtils.addSignedOffset(timestampDriver, hi, gapDuration);
+                        }
+                    }
+                    out.setQuick(i + 1, timestampDriver.toUTC(adjustedHi, tzRules));
+                }
             }
         }
     }
@@ -222,7 +237,7 @@ public class CompiledTickExpression extends UntypedFunction {
             } else if (tag == TAG_STATIC) {
                 pos += 3;
             } else {
-                emitRange(word, ir.getQuick(pos + 1), outIntervals, now);
+                emitRange(word, ir.getQuick(pos + 1), outIntervals, outStart, now);
                 pos += 2;
             }
         }
@@ -408,23 +423,6 @@ public class CompiledTickExpression extends UntypedFunction {
         sink.val("tick('").val(expression).val("')");
     }
 
-    private long addBusinessDays(long timestamp, int businessDays) {
-        if (businessDays == 0) {
-            return timestamp;
-        }
-        int direction = businessDays > 0 ? 1 : -1;
-        int remaining = Math.abs(businessDays);
-        long result = timestamp;
-        while (remaining > 0) {
-            result = timestampDriver.addDays(result, direction);
-            int dow = timestampDriver.getDayOfWeek(result);
-            if (dow != SATURDAY && dow != SUNDAY) {
-                remaining--;
-            }
-        }
-        return result;
-    }
-
     private long applyDuration(long timestamp) {
         long result = timestamp;
         for (int i = 0; i < durationPartCount; i++) {
@@ -489,7 +487,7 @@ public class CompiledTickExpression extends UntypedFunction {
                 long offset = ir.getQuick(toOff + j * 3);
                 long width = ir.getQuick(toOff + j * 3 + 1);
                 long zoneMatch = ir.getQuick(toOff + j * 3 + 2);
-                long anchor = dayStart + offset;
+                long anchor = IntervalUtils.addSignedOffset(timestampDriver, dayStart, offset);
                 long lo = anchor;
                 long hi;
                 if (durationPartCount > 0 && !hasDurationWithExchange) {
@@ -497,9 +495,10 @@ public class CompiledTickExpression extends UntypedFunction {
                     lo = IntervalUtils.resolveDurationLo(anchor, endExclusive);
                     hi = IntervalUtils.resolveDurationHi(anchor, endExclusive);
                 } else {
-                    hi = anchor + width;
+                    hi = IntervalUtils.addSignedOffset(timestampDriver, anchor, width);
                 }
                 if (zoneMatch != Long.MIN_VALUE) {
+                    final boolean empty = lo > hi;
                     // Per-element tz: convert to UTC first
                     if (zoneMatch != Long.MAX_VALUE && dateLocale != null) {
                         TimeZoneRules elemRules = dateLocale.getZoneRules(
@@ -507,12 +506,12 @@ public class CompiledTickExpression extends UntypedFunction {
                                 timestampDriver.getTZRuleResolution()
                         );
                         lo = timestampDriver.toUTC(lo, elemRules);
-                        hi = timestampDriver.toUTC(hi, elemRules);
+                        hi = empty ? lo - 1 : timestampDriver.toUTC(hi, elemRules);
                     }
                     // lo/hi are now UTC; convert to global-local so Phase 3
                     // (applyTimezone) produces the correct UTC result
                     lo = utcToGlobalLocal(lo);
-                    hi = utcToGlobalLocal(hi);
+                    hi = empty ? lo - 1 : utcToGlobalLocal(hi);
                 }
                 out.add(lo, hi);
             }
@@ -527,7 +526,7 @@ public class CompiledTickExpression extends UntypedFunction {
         }
     }
 
-    private void emitRange(long startEncoded, long endEncoded, LongList out, long now) {
+    private void emitRange(long startEncoded, long endEncoded, LongList out, int outStart, long now) {
         boolean isBusinessDay = (startEncoded & RANGE_BD_BIT) != 0;
         long start = evaluateExpr(startEncoded, now);
         long end = evaluateExpr(endEncoded, now);
@@ -541,18 +540,51 @@ public class CompiledTickExpression extends UntypedFunction {
             if (start <= end) {
                 out.add(start, end);
             }
-        } else {
+        } else if (startDay <= endDay) {
+            // O(1) fast path for contiguous whole-day ranges: Phase 5 (and applyTickCalendarFilter)
+            // would union all consecutive days into a single [startDay, endOfDay(endDay)] anyway.
+            if (!isBusinessDay
+                    && timeOverrideCount == 0
+                    && (durationPartCount == 0 || hasDurationWithExchange)
+                    && dayFilterMask == 0
+                    && tzRules == null) {
+                out.add(startDay, timestampDriver.endOfDay(endDay));
+                return;
+            }
+            // Cap raw emitted intervals before dayFilter/exchangeSchedule/union so huge runtime
+            // ranges cannot exhaust JVM heap. 8x slack accommodates a single-weekday filter (#Mon)
+            // up to maxIntervalsAfterMerge (7x days).
+            final long maxRawIntervals = Math.max((long) maxIntervalsAfterMerge, 1024L) * 8L;
             long currentDay = startDay;
             while (currentDay <= endDay) {
                 if (isBusinessDay) {
                     int dow = timestampDriver.getDayOfWeek(currentDay);
                     if (dow == SATURDAY || dow == SUNDAY) {
-                        currentDay = timestampDriver.addDays(currentDay, 1);
+                        if (currentDay >= endDay) {
+                            break;
+                        }
+                        long nextDay = timestampDriver.addDays(currentDay, 1);
+                        if (nextDay <= currentDay) {
+                            break;
+                        }
+                        currentDay = nextDay;
                         continue;
                     }
                 }
                 emitDayInterval(currentDay, out);
-                currentDay = timestampDriver.addDays(currentDay, 1);
+                if (((out.size() - outStart) >>> 1) > maxRawIntervals) {
+                    throw CairoException.nonCritical()
+                            .put("Bracket expansion produces too many intervals (max ")
+                            .put(maxIntervalsAfterMerge).put(')');
+                }
+                if (currentDay >= endDay) {
+                    break;
+                }
+                long nextDay = timestampDriver.addDays(currentDay, 1);
+                if (nextDay <= currentDay) {
+                    break;
+                }
+                currentDay = nextDay;
             }
         }
     }
@@ -580,9 +612,9 @@ public class CompiledTickExpression extends UntypedFunction {
     private long utcToGlobalLocal(long utc) {
         long numericTzOffset = ir.getQuick(IR_TZ_OFFSET_INDEX);
         if (numericTzOffset != Long.MIN_VALUE) {
-            return utc + numericTzOffset;
+            return IntervalUtils.addSignedOffset(timestampDriver, utc, numericTzOffset);
         } else if (tzRules != null) {
-            return utc + tzRules.getOffset(utc);
+            return IntervalUtils.addSignedOffset(timestampDriver, utc, tzRules.getOffset(utc));
         }
         return utc;
     }
@@ -603,7 +635,7 @@ public class CompiledTickExpression extends UntypedFunction {
         }
         int offsetValue = (int) (encoded & IR_OFFSET_MASK);
         if (isBusinessDays) {
-            return addBusinessDays(base, offsetValue);
+            return IntervalUtils.addBusinessDays(timestampDriver, base, offsetValue);
         }
         char normalizedUnit = (offsetUnit == 'D') ? 'd' : offsetUnit;
         return timestampDriver.add(base, normalizedUnit, offsetValue);

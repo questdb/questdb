@@ -236,7 +236,13 @@ public final class StreamGroupByMap implements QuietCloseable {
     public void aggregate(StreamGroupByMap slotMap, PageFrameMemoryRecord record, DirectLongList rows, long lo, long hi, long baseRowId, @Nullable DirectLongList batchRows, SqlExecutionCircuitBreaker circuitBreaker) {
         long row = lo;
         if (!isSharded) {
-            row = batchRows != null
+            // Covering descending (Delta/composite) and external read_parquet() frames can exceed 2^24 rows.
+            final boolean canBatch = batchRows != null && (rows == null
+                    ? hi <= Map.BATCH_ROW_INDEX_MASK + 1
+                    : (lo >= hi
+                    || (rows.get(lo) <= Map.BATCH_ROW_INDEX_MASK
+                    && rows.get(hi - 1) <= Map.BATCH_ROW_INDEX_MASK)));
+            row = canBatch
                     ? aggregateBatch(slotMap, record, rows, lo, hi, baseRowId, batchRows, circuitBreaker)
                     : aggregateRows(slotMap, record, rows, lo, hi, baseRowId, circuitBreaker);
         }

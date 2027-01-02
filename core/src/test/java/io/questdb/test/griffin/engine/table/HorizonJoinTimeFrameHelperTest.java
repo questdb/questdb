@@ -682,6 +682,15 @@ public class HorizonJoinTimeFrameHelperTest extends AbstractTest {
                 helper = helper(cursor, null, 64);
                 Assert.assertEquals(Long.MIN_VALUE, helper.findAsOfRow(15_000, breaker));
                 Assert.assertEquals(Rows.toRowID(2, 5), helper.findAsOfRow(20_005, breaker));
+
+                // When a search bookmarks an empty frame (frame 1, estimateLo 10_000 > target 5_000),
+                // a subsequent search must clear that empty bookmark so seekEstimate runs cleanly.
+                cursor = new Cursor(trace, 0, 0, 256);
+                cursor.seekIndex = -1;
+                helper = helper(cursor, null, 64);
+                Assert.assertEquals(Long.MIN_VALUE, helper.findAsOfRow(5_000, breaker));
+                cursor.seekIndex = 2;
+                Assert.assertEquals(Rows.toRowID(2, 5), helper.findAsOfRow(20_005, breaker));
             }
         });
     }

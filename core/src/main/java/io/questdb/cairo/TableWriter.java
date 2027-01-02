@@ -4007,6 +4007,11 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                     }
                 }
 
+                if (activePartitionDropped && minTimestamp > maxTimestamp) {
+                    minTimestamp = maxTimestamp;
+                    txWriter.setMinTimestamp(minTimestamp);
+                }
+
                 txWriter.finishPartitionSizeUpdate(minTimestamp, maxTimestamp);
                 if (activePartitionDropped) {
                     openLastPartition();
@@ -11572,7 +11577,10 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             // In case multiple partition parts are deleted, they should be deleted atomically
             txWriter.beginPartitionSizeUpdate();
             removeAttachedPartitionsTracked(timestamp);
-            txWriter.finishPartitionSizeUpdate(index == 0 ? Long.MAX_VALUE : txWriter.getMinTimestamp(), nextMaxTimestamp);
+            txWriter.finishPartitionSizeUpdate(
+                    index == 0 ? Long.MAX_VALUE : Math.min(txWriter.getMinTimestamp(), nextMaxTimestamp),
+                    nextMaxTimestamp
+            );
             txWriter.bumpTruncateVersion();
             columnVersionWriter.removePartition(timestamp);
             // A column backdated onto the new last partition needs a top at its PHYSICAL extent: on a
@@ -15693,6 +15701,9 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                             readPartitionMinMaxTimestampsWithDelta(lastPartitionIndex, lastPartitionTimestamp, path, tsColumnName, txWriter.isPartitionParquet(lastPartitionIndex), -1, partitionSize);
                         }
                         txWriter.maxTimestamp = attachMaxTimestamp;
+                        if (txWriter.minTimestamp > txWriter.maxTimestamp) {
+                            txWriter.minTimestamp = txWriter.maxTimestamp;
+                        }
                         // partitionTimestampHi still names the partition this commit deleted, and nothing else lowers
                         // it: processO3Block's replace-mode update only raises it, and finishO3Commit's openPartition.
                         this.partitionTimestampHi = txWriter.getCurrentPartitionMaxTimestamp(lastPartitionTimestamp);
@@ -19933,7 +19944,11 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                         ? readMinTimestampParquet(other, partitionIndex)
                         : readMinTimestampNative(other, timestamp);
             }
-            return Math.min(minTimestamp, deltaMinTimestamp);
+            if (hasDelta) {
+                final long resolved = Math.min(minTimestamp, deltaMinTimestamp);
+                return resolved == Long.MAX_VALUE ? timestamp : resolved;
+            }
+            return minTimestamp;
         } finally {
             other.trimTo(pathSize);
         }
@@ -20192,6 +20207,15 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         }
         attachMinTimestamp = Math.min(attachMinTimestamp, deltaMinTimestamp);
         attachMaxTimestamp = Math.max(attachMaxTimestamp, deltaMaxTimestamp);
+        if (hasDelta && (attachMinTimestamp == Long.MAX_VALUE || attachMaxTimestamp == Long.MIN_VALUE)) {
+            final long floor = txWriter.getPartitionTimestampByIndex(partitionIndex);
+            if (attachMinTimestamp == Long.MAX_VALUE) {
+                attachMinTimestamp = floor;
+            }
+            if (attachMaxTimestamp == Long.MIN_VALUE) {
+                attachMaxTimestamp = floor;
+            }
+        }
     }
 
     private long readPartitionSizeMinMaxTimestamps(long partitionTimestamp, Path path, CharSequence columnName) {

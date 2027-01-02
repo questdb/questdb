@@ -83,11 +83,14 @@ public class BwdTableReaderPageFrameCursor extends AbstractTableReaderPageFrameC
                 }
                 final long lo = partitionFrame.getRowLo();
                 final long hi = partitionFrame.getRowHi();
+                if (hi <= lo) {
+                    continue;
+                }
                 final long partitionFrameState = partitionFrame.getPartitionFrameState();
                 final boolean hasCustomFrames = partitionFrameState != 0;
                 final boolean isPrunedParquet = isPushdownActive && partitionFrame.getPartitionFormat() == PartitionFormat.PARQUET;
 
-                if (hi - lo <= skipTarget && !hasCustomFrames && !isPrunedParquet) {
+                if (skipTarget > 0 && hi - lo <= skipTarget && !hasCustomFrames && !isPrunedParquet) {
                     return populateSkipSkeletonFrame(partitionFrame, lo, hi);
                 }
                 final TableReaderPageFrame result = nextSlow(partitionFrame, lo, hi, skipTarget);
@@ -218,7 +221,6 @@ public class BwdTableReaderPageFrameCursor extends AbstractTableReaderPageFrameC
         int targetWindow = -1;
         long baseStartRow = 0;
         long windowStartRow = 0;
-
         if (cachedRowGroupIndex >= 0 && cachedRowGroupIndex < windowCount && cachedBaseRowStart >= 0) {
             final long cachedLogicalRows = PartitionFrameState.getLogicalRowCount(reenterPartitionFrameState, cachedRowGroupIndex);
             final long cachedWindowEnd = Math.addExact(cachedRowGroupStartRow, cachedLogicalRows);
@@ -441,14 +443,14 @@ public class BwdTableReaderPageFrameCursor extends AbstractTableReaderPageFrameC
                     .put(']');
         }
 
+        final int parquetRowGroupCount = metadata.getRowGroupCount();
         int targetGroup = -1;
         long targetGroupStart = 0;
 
         // Use cached position if available
         if (cachedRowGroupIndex >= 0 && cachedRowGroupIndex < rowGroupCount) {
-            final long cachedBaseGroupSize = metadata.getRowGroupSize(cachedRowGroupIndex);
             final long cachedGroupSize = reenterPartitionFrameState == 0
-                    ? cachedBaseGroupSize
+                    ? metadata.getRowGroupSize(cachedRowGroupIndex)
                     : PartitionFrameState.getLogicalRowCount(reenterPartitionFrameState, cachedRowGroupIndex);
             final long cachedGroupEndRow = cachedRowGroupStartRow + cachedGroupSize;
             if (partitionHi > cachedRowGroupStartRow && partitionHi <= cachedGroupEndRow) {
@@ -459,9 +461,8 @@ public class BwdTableReaderPageFrameCursor extends AbstractTableReaderPageFrameC
                 // partitionHi moved to earlier row groups, search backward from cache
                 long rowGroupEndRow = cachedRowGroupStartRow;
                 for (int i = cachedRowGroupIndex - 1; i >= 0; i--) {
-                    final long baseRowGroupSize = metadata.getRowGroupSize(i);
                     final long rowGroupSize = reenterPartitionFrameState == 0
-                            ? baseRowGroupSize
+                            ? metadata.getRowGroupSize(i)
                             : PartitionFrameState.getLogicalRowCount(reenterPartitionFrameState, i);
                     final long rowGroupStartRow = rowGroupEndRow - rowGroupSize;
                     if (partitionHi > rowGroupStartRow) {
@@ -480,9 +481,8 @@ public class BwdTableReaderPageFrameCursor extends AbstractTableReaderPageFrameC
         if (targetGroup < 0) {
             long rowGroupStartRow = 0;
             for (int i = 0; i < rowGroupCount; i++) {
-                final long baseRowGroupSize = metadata.getRowGroupSize(i);
                 final long rowGroupSize = reenterPartitionFrameState == 0
-                        ? baseRowGroupSize
+                        ? metadata.getRowGroupSize(i)
                         : PartitionFrameState.getLogicalRowCount(reenterPartitionFrameState, i);
                 final long rowGroupEndRow = rowGroupStartRow + rowGroupSize;
                 if (partitionHi <= rowGroupEndRow) {
@@ -503,6 +503,7 @@ public class BwdTableReaderPageFrameCursor extends AbstractTableReaderPageFrameC
 
         while (targetGroup >= 0) {
             if ((reenterPartitionFrameState == 0 || !PartitionFrameState.requiresMaterialization(reenterPartitionFrameState, targetGroup))
+                    && targetGroup < parquetRowGroupCount
                     && filterBufEnd != -1 && ParquetRowGroupFilter.canSkipRowGroup(
                     targetGroup,
                     metadata,
@@ -516,9 +517,8 @@ public class BwdTableReaderPageFrameCursor extends AbstractTableReaderPageFrameC
                 }
                 targetGroup--;
                 if (targetGroup >= 0) {
-                    final long baseRowGroupSize = metadata.getRowGroupSize(targetGroup);
                     targetGroupStart -= reenterPartitionFrameState == 0
-                            ? baseRowGroupSize
+                            ? metadata.getRowGroupSize(targetGroup)
                             : PartitionFrameState.getLogicalRowCount(reenterPartitionFrameState, targetGroup);
                 }
                 continue;
@@ -563,7 +563,9 @@ public class BwdTableReaderPageFrameCursor extends AbstractTableReaderPageFrameC
             frame.partitionLo = adjustedLo;
             frame.partitionHi = partitionHi;
             // Symbol indexes store index rows, see ParquetMetaFileReader#getRowGroupIndexRowLo.
-            frame.pieceShift = metadata.getRowGroupIndexRowLo(targetGroup, targetGroupStart) - targetGroupStart;
+            frame.pieceShift = targetGroup < parquetRowGroupCount
+                    ? metadata.getRowGroupIndexRowLo(targetGroup, targetGroupStart) - targetGroupStart
+                    : 0;
             frame.skipSkeleton = false;
             frame.format = PartitionFormat.PARQUET;
             setFramePartitionFrameState(requiresMaterialization);

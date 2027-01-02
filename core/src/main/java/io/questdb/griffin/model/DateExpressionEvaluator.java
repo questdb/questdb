@@ -59,8 +59,6 @@ import io.questdb.std.NumericException;
  * Examples: {@code $now - 1h}, {@code $today + 30m}, {@code $now - 500T}
  */
 public class DateExpressionEvaluator {
-    private static final int SATURDAY = 6;
-    private static final int SUNDAY = 7;
 
     /**
      * Checks whether seq[lo..lim) holds a date variable ({@code $now}, {@code $today},
@@ -181,7 +179,7 @@ public class DateExpressionEvaluator {
             if (unitStart + 2 != hi) {
                 throw SqlException.$(errorPos + unitStart + 2 - lo, "Unexpected characters after unit");
             }
-            return addBusinessDays(timestampDriver, baseTimestamp, offsetValue);
+            return IntervalUtils.addBusinessDays(timestampDriver, baseTimestamp, offsetValue);
         }
 
         // Single-character units - check for trailing characters
@@ -197,28 +195,6 @@ public class DateExpressionEvaluator {
         long result = timestampDriver.add(baseTimestamp, normalizedUnit, offsetValue);
         if (result == Numbers.LONG_NULL) {
             throw SqlException.$(errorPos + unitStart - lo, "Invalid time unit: ").put(unitChar);
-        }
-        return result;
-    }
-
-    /**
-     * Adds business days (skipping Saturday=6 and Sunday=7).
-     */
-    private static long addBusinessDays(TimestampDriver timestampDriver, long timestamp, int businessDays) {
-        if (businessDays == 0) {
-            return timestamp;
-        }
-
-        int direction = businessDays > 0 ? 1 : -1;
-        int remaining = Math.abs(businessDays);
-        long result = timestamp;
-
-        while (remaining > 0) {
-            result = timestampDriver.addDays(result, direction);
-            int dow = timestampDriver.getDayOfWeek(result);
-            if (dow != SATURDAY && dow != SUNDAY) {
-                remaining--;
-            }
         }
         return result;
     }

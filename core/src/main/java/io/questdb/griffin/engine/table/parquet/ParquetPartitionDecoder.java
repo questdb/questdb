@@ -52,6 +52,8 @@ public class ParquetPartitionDecoder implements ParquetDecoder, QuietCloseable {
     protected long parquetMetaAddr;
     protected long parquetMetaSize;
     protected long parquetSize;
+    private long pageFrameBindingGeneration;
+    private ParquetPartitionDecoder pageFrameBindingSource;
 
     public static boolean decodeNoNeedToDecodeFlag(long encodedIndex) {
         return (encodedIndex & 1) == 1;
@@ -281,7 +283,9 @@ public class ParquetPartitionDecoder implements ParquetDecoder, QuietCloseable {
     }
 
     public boolean isSamePageFrameBinding(ParquetPartitionDecoder other) {
-        return parquetMetaAddr == other.parquetMetaAddr && parquetMetaSize == other.parquetMetaSize;
+        return pageFrameBindingSource != null
+                && pageFrameBindingSource == other.pageFrameBindingSource
+                && pageFrameBindingGeneration == other.pageFrameBindingGeneration;
     }
 
     /**
@@ -300,6 +304,7 @@ public class ParquetPartitionDecoder implements ParquetDecoder, QuietCloseable {
             if (!this.parquetMetaReader.resolveFooter(parquetSize)) {
                 throw CairoException.critical(0).put("could not resolve _pm footer");
             }
+            markNewPageFrameBinding();
         } catch (Throwable t) {
             destroy();
             throw t;
@@ -333,6 +338,7 @@ public class ParquetPartitionDecoder implements ParquetDecoder, QuietCloseable {
         this.parquetSize = parquetSize;
         this.allocator = Unsafe.getNativeAllocator(memoryTag);
         this.parquetMetaReader.of(reader);
+        markNewPageFrameBinding();
     }
 
     /**
@@ -343,6 +349,8 @@ public class ParquetPartitionDecoder implements ParquetDecoder, QuietCloseable {
      * underlying mmap must outlive both the source and the copy.
      */
     public void of(ParquetPartitionDecoder other) {
+        final long bindingGeneration = other.pageFrameBindingGeneration;
+        final ParquetPartitionDecoder bindingSource = other.pageFrameBindingSource;
         destroy();
         this.parquetMetaAddr = other.parquetMetaAddr;
         this.parquetMetaSize = other.parquetMetaSize;
@@ -350,6 +358,8 @@ public class ParquetPartitionDecoder implements ParquetDecoder, QuietCloseable {
         this.parquetSize = other.parquetSize;
         this.allocator = other.allocator;
         this.parquetMetaReader.of(other.parquetMetaReader);
+        this.pageFrameBindingGeneration = bindingGeneration;
+        this.pageFrameBindingSource = bindingSource;
     }
 
     public long rowGroupMaxTimestamp(int rowGroupIndex, int timestampColumnIndex) {
@@ -537,6 +547,17 @@ public class ParquetPartitionDecoder implements ParquetDecoder, QuietCloseable {
         parquetMetaSize = 0;
         parquetAddr = 0;
         parquetSize = 0;
+        pageFrameBindingSource = null;
+    }
+
+    private void markNewPageFrameBinding() {
+        // Address and size are not a binding identity: an mmap can be closed and reopened at the
+        // same address with the same extent. Copies retain this generation so a source rebind is
+        // observable even in that ABA case.
+        if (++pageFrameBindingGeneration == 0) {
+            pageFrameBindingGeneration = 1;
+        }
+        pageFrameBindingSource = this;
     }
 
     static {

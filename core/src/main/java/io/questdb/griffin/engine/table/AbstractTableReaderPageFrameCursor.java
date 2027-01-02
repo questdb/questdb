@@ -332,6 +332,7 @@ abstract class AbstractTableReaderPageFrameCursor implements TablePageFrameCurso
     }
 
     protected final TableReaderPageFrame populateSkipSkeletonFrame(PartitionFrame partitionFrame, long lo, long hi) {
+        clearReenterPartitionFrameState();
         frame.partitionIndex = reenterPartitionIndex;
         frame.partitionLo = lo;
         frame.partitionHi = hi;
@@ -459,12 +460,12 @@ abstract class AbstractTableReaderPageFrameCursor implements TablePageFrameCurso
         if (data != null && !(data instanceof NullMemoryCMR)) {
             dataSize = data.size();
             dataAddress = dataSize == 0 ? 0 : data.getPageAddress(0);
-            if (ColumnType.isVarSize(reader.getMetadata().getColumnType(columnIndex))) {
-                final MemoryR aux = reader.getColumn(primary + 1);
-                if (aux != null && !(aux instanceof NullMemoryCMR)) {
-                    auxSize = aux.size();
-                    auxAddress = auxSize == 0 ? 0 : aux.getPageAddress(0);
-                }
+        }
+        if (ColumnType.isVarSize(reader.getMetadata().getColumnType(columnIndex))) {
+            final MemoryR aux = reader.getColumn(primary + 1);
+            if (aux != null && !(aux instanceof NullMemoryCMR)) {
+                auxSize = aux.size();
+                auxAddress = auxSize == 0 ? 0 : aux.getPageAddress(0);
             }
         }
         if (timestamp) {

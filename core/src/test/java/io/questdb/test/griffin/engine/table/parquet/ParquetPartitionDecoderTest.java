@@ -115,6 +115,44 @@ public class ParquetPartitionDecoderTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testPageFrameBindingDetectsSameAddressRebind() throws Exception {
+        assertMemoryLeak(() -> {
+            try (ParquetMetaTestFile file = buildFile(1, 100)) {
+                final ParquetPartitionDecoder source = new ParquetPartitionDecoder();
+                final ParquetPartitionDecoder copy = new ParquetPartitionDecoder();
+                try {
+                    source.of(
+                            file.dataPtr,
+                            file.dataLen,
+                            0L,
+                            file.parquetSize,
+                            MemoryTag.NATIVE_DEFAULT
+                    );
+                    copy.of(source);
+                    Assert.assertTrue(copy.isSamePageFrameBinding(source));
+
+                    // Rebind the source to the exact same address and size. The source's native
+                    // metadata handle was still replaced, so the shallow copy is now stale.
+                    source.of(
+                            file.dataPtr,
+                            file.dataLen,
+                            0L,
+                            file.parquetSize,
+                            MemoryTag.NATIVE_DEFAULT
+                    );
+                    Assert.assertFalse(copy.isSamePageFrameBinding(source));
+
+                    copy.of(source);
+                    Assert.assertTrue(copy.isSamePageFrameBinding(source));
+                } finally {
+                    copy.close();
+                    source.close();
+                }
+            }
+        });
+    }
+
+    @Test
     public void testShallowCopyClosesReaderHandle() throws Exception {
         // Guards lifecycle invariant 2: destroy() must clear the embedded
         // reader unconditionally. The shallow-copy decoder owns its own

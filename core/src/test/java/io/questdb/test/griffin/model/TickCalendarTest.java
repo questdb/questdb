@@ -29,10 +29,13 @@ import io.questdb.FactoryProvider;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.DefaultCairoConfiguration;
+import io.questdb.cairo.MicrosTimestampDriver;
+import io.questdb.cairo.NanosTimestampDriver;
 import io.questdb.cairo.TickCalendarServiceFactory;
 import io.questdb.cairo.TimestampDriver;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.model.CompiledTickExpression;
+import io.questdb.griffin.model.DateExpressionEvaluator;
 import io.questdb.griffin.model.IntervalUtils;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
@@ -102,6 +105,47 @@ public class TickCalendarTest {
                 "[$today]#XNYS",
                 nowTimestamp
         );
+    }
+
+    @Test
+    public void testBracketExchangeDurationSingleApplication() throws SqlException {
+        // Mixed static+$ lists and bare-$/bare-imprecise expressions with #XNYS;duration must apply
+        // duration exactly once after the exchange schedule filter across both parseTickExpr and
+        // CompiledTickExpression (micros & nanos).
+        final long fridayMicros = Micros.toMicros(2025, 1, 24, 12, 0);
+        final String[][] pairs = {
+                {"[$today, 2025-01-24T14:30]#XNYS;6h30m", "[2025-01-24, 2025-01-24T14:30]#XNYS;6h30m"},
+                {"[$today, 2025-01-24]#XNYS;6h30m", "[2025-01-24]#XNYS;6h30m"},
+                {"[$today, 2025-01-24T15:00]#XNYS;1h", "[2025-01-24, 2025-01-24T15:00]#XNYS;1h"},
+                {"[2025-01, $today]T15:00#XNYS;1h", "[2025-01, 2025-01-24]T15:00#XNYS;1h"},
+                {"$today#XNYS;1h", "[$today]#XNYS;1h"},
+                {"$todayT09:30@America/New_York#XNYS;6h30m", "[$today]T09:30@America/New_York#XNYS;6h30m"},
+                {"2025-01#XNYS;1h", "[2025-01]#XNYS;1h"},
+                {"2025-01T15:00#XNYS;1h", "[2025-01]T15:00#XNYS;1h"},
+        };
+        final LongList expected = new LongList();
+        final LongList parsedActual = new LongList();
+        final LongList compiledActual = new LongList();
+        for (TimestampDriver driver : new TimestampDriver[]{MicrosTimestampDriver.INSTANCE, NanosTimestampDriver.INSTANCE}) {
+            final long now = driver.fromMicros(fridayMicros);
+            for (String[] pair : pairs) {
+                final String expr = pair[0];
+                final String reference = pair[1];
+                expected.clear();
+                parsedActual.clear();
+                IntervalUtils.parseTickExpr(driver, configuration, reference, 0, reference.length(), 0, expected, new StringSink(), now);
+                IntervalUtils.parseTickExpr(driver, configuration, expr, 0, expr.length(), 0, parsedActual, new StringSink(), now);
+                Assert.assertTrue("non-vacuous expected intervals for " + expr, expected.size() > 0);
+                Assert.assertEquals("parseTickExpr mismatch for " + expr, expected, parsedActual);
+                if (DateExpressionEvaluator.containsDateVariable(expr, 0, expr.length())) {
+                    try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, expr, 0, expr.length(), 0)) {
+                        compiledActual.clear();
+                        compiled.evaluate(compiledActual, now);
+                        Assert.assertEquals("CompiledTickExpression mismatch for " + expr, expected, compiledActual);
+                    }
+                }
+            }
+        }
     }
 
     @Test

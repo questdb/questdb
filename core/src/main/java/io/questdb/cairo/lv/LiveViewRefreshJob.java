@@ -19284,6 +19284,13 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                 if (baseToken == null) {
                     continue;
                 }
+                if (!baseToken.isWal() || baseToken.isDelta()) {
+                    engine.invalidateLiveView(instance, baseToken.isDelta()
+                            ? "live view base table is a Delta table"
+                            : "live view base table is not a WAL table");
+                    didWork = true;
+                    continue;
+                }
                 instance.getDefinition().resolveBaseTableToken(baseToken);
                 LiveViewEvent.BASE_TABLE_TOKEN_RESOLVED.info(LOG).$("resolved live view base table token after registration [view=")
                         .$(instance.getLiveViewToken())
@@ -21147,6 +21154,12 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                 continue;
             }
             if (instance.getDefinition().getBaseTableToken() == null) {
+                if (!baseTableToken.isWal() || baseTableToken.isDelta()) {
+                    engine.invalidateLiveView(instance, baseTableToken.isDelta()
+                            ? "live view base table is a Delta table"
+                            : "live view base table is not a WAL table");
+                    continue;
+                }
                 // A definition registered before its base table resolved (replica download-order
                 // race) can reach this path after a promote. The notification carries the base
                 // token, so heal the definition before refreshInstance dereferences it.

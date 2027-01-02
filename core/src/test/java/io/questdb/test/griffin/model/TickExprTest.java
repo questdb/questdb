@@ -25,11 +25,13 @@
 package io.questdb.test.griffin.model;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.DefaultCairoConfiguration;
 import io.questdb.cairo.TimestampDriver;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.model.CompiledTickExpression;
+import io.questdb.griffin.model.DateExpressionEvaluator;
 import io.questdb.griffin.model.DateVariableExpr;
 import io.questdb.griffin.model.IntervalOperation;
 import io.questdb.griffin.model.IntervalUtils;
@@ -152,6 +154,144 @@ public class TickExprTest {
         a.clear();
         b.clear();
         out.clear();
+    }
+
+    @Test
+    public void testAddBusinessDaysExhaustiveOracle() throws SqlException {
+        // Exhaustively verify O(1) business-day math against day-by-day stepping across all 7 days of
+        // the week (Mon..Sun) x offsets [-30..+30], across DateExpressionEvaluator, DateVariableExpr,
+        // and CompiledTickExpression.
+        final TimestampDriver driver = timestampType.getDriver();
+        final long monday = mondayNow();
+        final LongList compiledOut = new LongList();
+        for (int startDow = 0; startDow < 7; startDow++) {
+            final long baseNow = driver.addDays(monday, startDow);
+            final long baseDay = driver.startOfDay(baseNow, 0);
+            for (int bd = -30; bd <= 30; bd++) {
+                // Day-by-day reference oracle
+                long expected = baseDay;
+                if (bd != 0) {
+                    final int dir = bd > 0 ? 1 : -1;
+                    int rem = Math.abs(bd);
+                    while (rem > 0) {
+                        expected = driver.addDays(expected, dir);
+                        final int dow = driver.getDayOfWeek(expected);
+                        if (dow != 6 && dow != 7) {
+                            rem--;
+                        }
+                    }
+                }
+                final String expr = bd >= 0 ? "$today+" + bd + "bd" : "$today" + bd + "bd";
+                Assert.assertEquals("DateExpressionEvaluator mismatch for startDow=" + startDow + " " + expr,
+                        expected, DateExpressionEvaluator.evaluate(driver, expr, 0, expr.length(), baseNow, 0));
+                final DateVariableExpr parsed = new DateVariableExpr(DateVariableExpr.VAR_TODAY, (char) 0, bd, true);
+                Assert.assertEquals("DateVariableExpr mismatch for startDow=" + startDow + " " + expr,
+                        expected, parsed.evaluate(driver, baseNow));
+                try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, expr, 0, expr.length(), 0)) {
+                    compiledOut.clear();
+                    compiled.evaluate(compiledOut, baseNow);
+                    Assert.assertEquals(2, compiledOut.size());
+                    Assert.assertEquals("CompiledTickExpression mismatch for startDow=" + startDow + " " + expr,
+                            expected, compiledOut.getQuick(0));
+                }
+            }
+        }
+        // Extreme offsets must finish in O(1) time (no 3-billion-iteration loop).
+        final long startMs = System.currentTimeMillis();
+        for (String huge : new String[]{"$today+2147483647bd", "$today-2147483647bd"}) {
+            DateExpressionEvaluator.evaluate(driver, huge, 0, huge.length(), monday, 0);
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, huge, 0, huge.length(), 0)) {
+                compiledOut.clear();
+                compiled.evaluate(compiledOut, monday);
+            }
+        }
+        new DateVariableExpr(DateVariableExpr.VAR_TODAY, (char) 0, Integer.MAX_VALUE, true).evaluate(driver, monday);
+        new DateVariableExpr(DateVariableExpr.VAR_TODAY, (char) 0, Integer.MIN_VALUE, true).evaluate(driver, monday);
+        Assert.assertTrue("extreme business-day offsets must finish in O(1)", System.currentTimeMillis() - startMs < 2_000);
+    }
+
+    @Test
+    public void testBoundedCompiledRangeFastPathAndCap() throws SqlException {
+        final TimestampDriver driver = timestampType.getDriver();
+        final long monday = mondayNow();
+        final long startDay = driver.startOfDay(monday, 0);
+        final LongList intervals = new LongList();
+
+        // Contiguous whole-day range emits a single [startDay, endOfDay(endDay)] in O(1) time.
+        final int days = ColumnType.isTimestampNano(timestampType.getTimestampType()) ? 50_000 : 100_000_000;
+        final String contiguous = "$today..$today+" + days + "d";
+        final long t0 = System.currentTimeMillis();
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, contiguous, 0, contiguous.length(), 0)) {
+            compiled.evaluate(intervals, monday);
+        }
+        Assert.assertTrue("contiguous range fast path must finish promptly", System.currentTimeMillis() - t0 < 2_000);
+        Assert.assertEquals(2, intervals.size());
+        Assert.assertEquals(startDay, intervals.getQuick(0));
+        Assert.assertEquals(driver.endOfDay(driver.addDays(startDay, days)), intervals.getQuick(1));
+
+        // Non-contiguous huge ranges must throw cleanly before exhausting heap.
+        for (String nonContig : new String[]{
+                "$today..$today+20000d#Mon",
+                "$today..$today+20000dT09:30",
+                "$today..$today+20000d@America/New_York"
+        }) {
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, nonContig, 0, nonContig.length(), 0)) {
+                intervals.clear();
+                final CairoException ex = Assert.assertThrows(CairoException.class, () -> compiled.evaluate(intervals, monday));
+                TestUtils.assertContains(ex.getFlyweightMessage(), "Bracket expansion produces too many intervals");
+            }
+        }
+
+        // maxIntervalsAfterMerge == Integer.MAX_VALUE must not overflow raw interval cap math.
+        final CairoConfiguration maxCapConfig = new DefaultCairoConfiguration(".") {
+            @Override
+            public int getSqlIntervalMaxIntervalsAfterMerge() {
+                return Integer.MAX_VALUE;
+            }
+        };
+        final String small = "$today..$today+10d#Mon";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, maxCapConfig, small, 0, small.length(), 0)) {
+            intervals.clear();
+            compiled.evaluate(intervals, monday);
+            Assert.assertEquals(4, intervals.size());
+        }
+
+        // Dynamic parseTickExpr path must mirror the O(1) fast path and raw day cap.
+        final LongList parsed = new LongList();
+        final long t1 = System.currentTimeMillis();
+        for (String fast : new String[]{contiguous, contiguous + "@+02:00"}) {
+            parsed.clear();
+            parseTickExprAtMonday(configuration, parsed, fast);
+            Assert.assertEquals(2, parsed.size());
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, fast, 0, fast.length(), 0)) {
+                intervals.clear();
+                compiled.evaluate(intervals, monday);
+                Assert.assertEquals("parseTickExpr/CompiledTickExpression mismatch for " + fast, intervals, parsed);
+            }
+        }
+        for (String hugeNonContig : new String[]{
+                "$today..$today+500000d@America/New_York",
+                "$today..$today+500000d#Mon",
+                "$today..$today+500000bd"
+        }) {
+            parsed.clear();
+            final SqlException ex = Assert.assertThrows(SqlException.class,
+                    () -> parseTickExprAtMonday(configuration, parsed, hugeNonContig));
+            TestUtils.assertContains(ex.getFlyweightMessage(), "too many intervals");
+        }
+        Assert.assertTrue("parseTickExpr range fast path & cap must finish promptly", System.currentTimeMillis() - t1 < 2_000);
+
+        // Last valid day of TIMESTAMP_NS (2262-04-11) / TIMESTAMP (294247-01-10) must not advance past endDay.
+        final int daysToLastDay = ColumnType.isTimestampNano(timestampType.getTimestampType()) ? 87_021 : 106_732_261;
+        final String lastDayRange = "$today+" + daysToLastDay + "d..$today+" + daysToLastDay + "dT00:00;1s";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, lastDayRange, 0, lastDayRange.length(), 0)) {
+            intervals.clear();
+            compiled.evaluate(intervals, monday);
+            Assert.assertEquals(2, intervals.size());
+            final long expectedLo = driver.addDays(startDay, daysToLastDay);
+            Assert.assertEquals(expectedLo, intervals.getQuick(0));
+            Assert.assertEquals(driver.add(expectedLo, 's', 1) - 1L, intervals.getQuick(1));
+        }
     }
 
     @Test
@@ -1962,6 +2102,20 @@ public class TickExprTest {
     @Test
     public void testCompiledTickExprZeroDuration() throws SqlException {
         assertCompiledTickExpr("$today;0d");
+        assertCompiledTickExpr("$today@+05:00;0d");
+        assertCompiledTickExpr("$today@America/New_York;0d");
+        assertCompiledTickExpr("[$today, 2024-01-15T09:00;0h, 2024-01-15T09:00;1h]@+05:00");
+        assertCompiledTickExprWithNow("[$today, 2024-03-10T03:00:00]@America/New_York;0s", "2024-03-10T12:00:00.000000Z");
+        final TimestampDriver driver = timestampType.getDriver();
+        final String expr = "[$today, 2024-03-10T03:00:00]@America/New_York;0s";
+        final long now = driver.parseFloorLiteral("2024-03-10T12:00:00.000000Z");
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, expr, 0, expr.length(), 0)) {
+            out.clear();
+            compiled.evaluate(out, now);
+            for (int i = 0, n = out.size(); i < n; i += 2) {
+                Assert.assertTrue("expected empty interval for ;0s at DST spring-forward", out.getQuick(i) > out.getQuick(i + 1));
+            }
+        }
     }
 
     @Test
@@ -6371,7 +6525,8 @@ public class TickExprTest {
                 "[20[00..24]-[01..12]]T22:00#mon;3h",
                 "[20[00..24]-[01..12]]T22:00#mon;26h",
                 "20[00..24]-W[01..52]#mon",
-                "[20[00..24]-[01..12]]#mon"
+                "[20[00..24]-[01..12]]#mon",
+                "1[700..999]#mon"
         );
     }
 

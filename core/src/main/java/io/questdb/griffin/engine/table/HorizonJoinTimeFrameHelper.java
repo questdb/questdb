@@ -529,6 +529,8 @@ public class HorizonJoinTimeFrameHelper implements QuietCloseable {
                         // Frame is entirely after target, keep scanning backward
                     }
                 }
+            } else {
+                bookmarkedFrameIndex = -1;
             }
         }
 

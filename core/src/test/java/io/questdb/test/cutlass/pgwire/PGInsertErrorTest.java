@@ -95,6 +95,155 @@ public class PGInsertErrorTest extends BasePGTest {
     }
 
     @Test
+    public void testExplicitTransactionErrorDoesNotSilentlyDropSubsequentInserts() throws Exception {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+            try (Statement ddl = connection.createStatement()) {
+                ddl.execute("CREATE TABLE t1 (x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                ddl.execute("CREATE TABLE t2 (x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                ddl.execute("CREATE TABLE t3 (x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                ddl.execute("CREATE TABLE ta (x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                ddl.execute("CREATE TABLE tb (x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                ddl.execute("CREATE TABLE t5 (x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            }
+            drainWalQueue();
+
+            connection.setAutoCommit(false);
+
+            // 1. Failed CREATE TABLE (already exists) followed by 5 INSERTs and COMMIT must store all 5 rows.
+            try (Statement stmt = connection.createStatement()) {
+                try {
+                    stmt.execute("CREATE TABLE t1 (x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                    Assert.fail("expected table already exists error");
+                } catch (SQLException e) {
+                    TestUtils.assertContains(e.getMessage(), "table already exists");
+                }
+                for (int i = 1; i <= 5; i++) {
+                    Assert.assertEquals(1, stmt.executeUpdate(
+                            "INSERT INTO t1 VALUES (" + i + ", '2024-01-01T00:00:0" + i + "Z')"));
+                }
+                connection.commit();
+            }
+
+            // 2. 10 INSERTs with a COMMIT per row where rows 4 and 8 fail must not silently drop rows 5 and 9.
+            try (PreparedStatement ps = connection.prepareStatement("INSERT INTO t2 VALUES (?, '2024-01-01T00:00:00Z')")) {
+                for (int i = 1; i <= 10; i++) {
+                    if (i == 4 || i == 8) {
+                        ps.setLong(1, 19_000_000_000L);
+                        try {
+                            ps.executeUpdate();
+                            Assert.fail("expected overflow error on row " + i);
+                        } catch (SQLException e) {
+                            TestUtils.assertContains(e.getMessage(), "inconvertible value");
+                        }
+                    } else {
+                        ps.setLong(1, i);
+                        Assert.assertEquals(1, ps.executeUpdate());
+                        connection.commit();
+                    }
+                }
+            }
+
+            // 3. Prepared INSERTs in one transaction where row 4 fails: rows 5..10 must still store on COMMIT.
+            try (PreparedStatement ps = connection.prepareStatement("INSERT INTO t3 VALUES (?, '2024-01-01T00:00:00Z')")) {
+                for (int i = 1; i <= 10; i++) {
+                    if (i == 4) {
+                        ps.setLong(1, 19_000_000_000L);
+                        try {
+                            ps.executeUpdate();
+                            Assert.fail("expected overflow error on row 4");
+                        } catch (SQLException e) {
+                            TestUtils.assertContains(e.getMessage(), "inconvertible value");
+                        }
+                    } else {
+                        ps.setLong(1, i);
+                        Assert.assertEquals(1, ps.executeUpdate());
+                    }
+                }
+                connection.commit();
+            }
+
+            // 4. INSERT into ta, bad INSERT into tb, INSERT into ta, COMMIT: second ta row must be stored.
+            try (Statement stmt = connection.createStatement();
+                 PreparedStatement badTb = connection.prepareStatement("INSERT INTO tb VALUES (?, '2024-01-01T00:00:00Z')")) {
+                Assert.assertEquals(1, stmt.executeUpdate("INSERT INTO ta VALUES (1, '2024-01-01T00:00:00Z')"));
+                badTb.setLong(1, 19_000_000_000L);
+                try {
+                    badTb.executeUpdate();
+                    Assert.fail("expected overflow error on tb");
+                } catch (SQLException e) {
+                    TestUtils.assertContains(e.getMessage(), "inconvertible value");
+                }
+                Assert.assertEquals(1, stmt.executeUpdate("INSERT INTO ta VALUES (2, '2024-01-01T00:00:01Z')"));
+                connection.commit();
+            }
+
+            connection.setAutoCommit(true);
+
+            // 5. Simple-protocol batch with a runtime error followed by an autocommit INSERT must not leave
+            // the connection silently dropping later autocommit writes.
+            if (mode == Mode.SIMPLE) {
+                try (Statement stmt = connection.createStatement()) {
+                    try {
+                        stmt.execute(
+                                "BEGIN; "
+                                        + "INSERT INTO t5 VALUES (1, '2024-01-01T00:00:00Z'); "
+                                        + "CREATE TABLE t5 (x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL; "
+                                        + "COMMIT;"
+                        );
+                        Assert.fail("expected table already exists error in batch");
+                    } catch (SQLException e) {
+                        TestUtils.assertContains(e.getMessage(), "table already exists");
+                    }
+                    Assert.assertEquals(1, stmt.executeUpdate("INSERT INTO t5 VALUES (2, '2024-01-01T00:00:01Z')"));
+                }
+            }
+
+            drainWalQueue();
+
+            assertQuery("SELECT x FROM t1 ORDER BY x").noLeakCheck().expectSize().returns("""
+                    x
+                    1
+                    2
+                    3
+                    4
+                    5
+                    """);
+            assertQuery("SELECT x FROM t2 ORDER BY x").noLeakCheck().expectSize().returns("""
+                    x
+                    1
+                    2
+                    3
+                    5
+                    6
+                    7
+                    9
+                    10
+                    """);
+            assertQuery("SELECT x FROM t3 ORDER BY x").noLeakCheck().expectSize().returns("""
+                    x
+                    5
+                    6
+                    7
+                    8
+                    9
+                    10
+                    """);
+            assertQuery("SELECT x FROM ta ORDER BY x").noLeakCheck().expectSize().returns("""
+                    x
+                    2
+                    """);
+            assertQuery("SELECT count() FROM tb").noLeakCheck().expectSize().noRandomAccess().returns("count\n0\n");
+            if (mode == Mode.SIMPLE) {
+                assertQuery("SELECT x FROM t5 ORDER BY x").noLeakCheck().expectSize().returns("""
+                        x
+                        1
+                        2
+                        """);
+            }
+        });
+    }
+
+    @Test
     public void testExplicitTransactionInsertSelectCommitsInBatches() throws Exception {
         assertWithPgServer(CONN_AWARE_EXTENDED, (connection, binary, mode, port) -> {
             try (Statement ddl = connection.createStatement()) {

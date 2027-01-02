@@ -37,6 +37,11 @@ public final class PartitionFrameState {
     public static final int SUMMARY_LOGICAL_ROWS = 2;
     public static final int SUMMARY_LONGS = 5;
     public static final int SUMMARY_RESOLVED_ROWS = 4;
+    /**
+     * Set when the window has candidate DELETE predicates whose visibility is decided during
+     * materialization. Bit 8 is reserved for Rust's internal duplicate-free summary flag.
+     */
+    public static final long WINDOW_HAS_DELETES = 16;
     public static final long WINDOW_HAS_DELTA = 1;
     /**
      * Set when the window's logical row count is only an upper bound: decoding may drop
@@ -165,6 +170,14 @@ public final class PartitionFrameState {
             }
         }
         return false;
+    }
+
+    /**
+     * Returns whether this window contains rows whose visibility is decided by
+     * a DELETE predicate during materialization.
+     */
+    public static boolean hasSourceVisibility(long state, int window) {
+        return (summaryValue(state, window, SUMMARY_FLAGS) & WINDOW_HAS_DELETES) != 0;
     }
 
     /**

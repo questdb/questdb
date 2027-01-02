@@ -193,7 +193,7 @@ public class SQLSerialParquetExporter extends BaseParquetExporter implements Clo
                 // read, and materialize through a temp table when this snapshot is composite.
                 tableToken = cairoEngine.verifyTableName(exportTableName);
                 sourceReader = getAuthorizedReader(cairoEngine, tableToken);
-                if (sourceReader.getTxFile().hasCompositePartitions()) {
+                if (sourceReader.getTxFile().hasCompositePartitions() || sourceReader.getTxFile().hasAnyDeltaActive()) {
                     final int sourcePartitionBy = sourceReader.getPartitionedBy();
                     sourceReader = Misc.free(sourceReader);
                     exportTableName = tempTableName(task.getCopyID());

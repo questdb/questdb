@@ -239,6 +239,37 @@ public class InsertCommitDemoteFenceTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testDispatcherClosesWriterOnFailedApply() throws Exception {
+        assertMemoryLeak(() -> {
+            final AtomicInteger closedWriters = new AtomicInteger();
+            final CairoConfiguration cfg = new DefaultCairoConfiguration(temp.newFolder().getAbsolutePath());
+            try (CairoEngine primaryEngine = new CairoEngine(cfg, false) {
+                @Override
+                public TableWriterAPI getTableWriterAPI(TableToken tableToken, String lockReason) {
+                    return noOpWriter(closedWriters);
+                }
+            }) {
+                final OperationDispatcher<AbstractOperation> dispatcher = new OperationDispatcher<>(primaryEngine, "test delete") {
+                    @Override
+                    protected long apply(AbstractOperation operation, TableWriterAPI writerFronted) {
+                        Assert.assertEquals(1, primaryEngine.getRoleSwitchReadLockCount());
+                        Assert.assertEquals(0, closedWriters.get());
+                        throw CairoException.nonCritical().put("apply failed");
+                    }
+                };
+                final UpdateOperation operation = fakeOperation(true);
+                final CairoException failure = Assert.assertThrows(
+                        CairoException.class,
+                        () -> dispatcher.execute(operation, TestUtils.createSqlExecutionCtx(primaryEngine), null, false)
+                );
+                TestUtils.assertEquals("apply failed", failure.getFlyweightMessage());
+                Assert.assertEquals(1, closedWriters.get());
+                Assert.assertEquals(0, primaryEngine.getRoleSwitchReadLockCount());
+            }
+        });
+    }
+
     /**
      * A read-only engine must refuse the WAL UPDATE/ALTER dispatch at the unlocked fast-refuse, before
      * acquiring a writer or reaching apply().
@@ -1218,12 +1249,20 @@ public class InsertCommitDemoteFenceTest extends AbstractCairoTest {
      * write method is reached; close() is the only call the dispatcher makes on a refused path.
      */
     private static TableWriterAPI noOpWriter() {
+        return noOpWriter(new AtomicInteger());
+    }
+
+    private static TableWriterAPI noOpWriter(AtomicInteger closeCalled) {
         return (TableWriterAPI) Proxy.newProxyInstance(
                 TableWriterAPI.class.getClassLoader(),
                 new Class[]{TableWriterAPI.class},
                 (proxy, method, args) -> switch (method.getName()) {
-                    case "close" -> null;
-                    case "awaitPublicationReady" -> InvocationHandler.invokeDefault(proxy, method, args);
+                    case "close" -> {
+                        closeCalled.incrementAndGet();
+                        yield null;
+                    }
+                    case "awaitPublicationReady", "cancelPublicationWait" ->
+                            InvocationHandler.invokeDefault(proxy, method, args);
                     default -> throw new UnsupportedOperationException(method.getName() + " not stubbed");
                 }
         );

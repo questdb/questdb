@@ -198,6 +198,14 @@ public interface SecurityContext extends Mutable {
     }
 
 
+    /**
+     * OSS has no separate DELETE permission; Enterprise security contexts override this to check
+     * the dedicated DELETE permission.
+     */
+    default void authorizeTableDelete(TableToken tableToken) {
+        authorizeTableTruncate(tableToken);
+    }
+
     void authorizeTableDrop(TableToken tableToken);
 
     // columnNames - empty means all indexed columns

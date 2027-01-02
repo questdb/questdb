@@ -302,6 +302,14 @@ public class ShowPartitionsRecordCursorFactory extends AbstractRecordCursorFacto
         private void loadNextPartition() {
             // Ensure any _pm mmap from a previous iteration is released.
             closeParquetMeta();
+            try {
+                loadNextPartition0();
+            } finally {
+                closeParquetMeta();
+            }
+        }
+
+        private void loadNextPartition0() {
             isReadOnly = false;
             isActive = false;
             isDetached = false;
@@ -457,49 +465,56 @@ public class ShowPartitionsRecordCursorFactory extends AbstractRecordCursorFacto
 
             final long baseRows = numRows;
             // A Delta table counts no base rows in _txn. An unreadable base may hold rows.
-            final boolean hasBaseRows = isDeltaParquet
+            boolean hasBaseRows = isDeltaParquet
                     ? parquetMetaReader == null || !parquetMetaReader.isOpen() || parquetMetaReader.getRowGroupCount() > 0
                     : baseRows > 0L;
             partitionSize = ff.getDirSize(path);
             partitionSizeSink.clear();
             SizePrettyFunctionFactory.toSizePretty(partitionSizeSink, partitionSize);
-            if (PartitionBy.isPartitioned(partitionBy) && hasBaseRows) {
-                if ((isParquet || isDeltaParquet) && parquetMetaReader != null && parquetMetaReader.isOpen()) {
-                    int tsIndex = parquetMetaReader.getDesignatedTimestampColumnIndex();
-                    int rowGroupCount = parquetMetaReader.getRowGroupCount();
-                    if (tsIndex >= 0 && rowGroupCount > 0) {
-                        minTimestamp = parquetMetaReader.getRowGroupMinTimestamp(0, tsIndex);
-                        maxTimestamp = parquetMetaReader.getRowGroupMaxTimestamp(rowGroupCount - 1, tsIndex);
+            if (PartitionBy.isPartitioned(partitionBy)) {
+                if (isParquet || isDeltaParquet) {
+                    if (parquetMetaReader != null && parquetMetaReader.isOpen()) {
+                        int tsIndex = parquetMetaReader.getDesignatedTimestampColumnIndex();
+                        int rowGroupCount = parquetMetaReader.getRowGroupCount();
+                        hasBaseRows = rowGroupCount > 0;
+                        if (tsIndex >= 0 && rowGroupCount > 0) {
+                            minTimestamp = parquetMetaReader.getRowGroupMinTimestamp(0, tsIndex);
+                            maxTimestamp = parquetMetaReader.getRowGroupMaxTimestamp(rowGroupCount - 1, tsIndex);
+                        }
+                    } else if (isDeltaParquet || baseRows > 0L) {
+                        hasBaseRows = true;
+                        minTimestamp = Long.MIN_VALUE;
+                        maxTimestamp = Long.MIN_VALUE;
                     }
-                    closeParquetMeta();
-                } else if (isComposite) {
-                    // A COMPOSITE partition's file rows are not in timestamp order - a merge-append parks a rewritten
-                    // piece at the tail and leaves the rows it superseded behind as dead space - so file row 0 and
-                    // the last file row are not the partition's minimum and maximum timestamps. The geometry's piece
-                    // list IS in timestamp order and carries each piece's bounds, so take the first piece's low
-                    // bound and the last piece's high bound instead of reading the timestamp column file.
-                    final PartitionGeometry geometry = tableReader.getGeometry();
-                    minTimestamp = geometry.getPieceTimestampLo(partitionIndex, 0);
-                    maxTimestamp = geometry.getPieceTimestampHi(partitionIndex, geometry.getPieceCount(partitionIndex) - 1);
-                } else if (!isParquet && !isDeltaParquet) {
-                    TableUtils.dFile(path.slash(), dynamicTsColName, TableUtils.COLUMN_NAME_TXN_NONE);
-                    long fd = -1;
-                    try {
-                        fd = TableUtils.openRO(ff, path.$(), LOG);
-                        long lastOffset = (baseRows - 1) * Long.BYTES; // timestamp size
-                        minTimestamp = ff.readNonNegativeLong(fd, 0);
-                        maxTimestamp = ff.readNonNegativeLong(fd, lastOffset);
-                    } catch (CairoException e) {
-                        dynamicPartitionIndex = Numbers.INT_NULL;
-                        LOG.error().$("no file found for designated timestamp column [path=").$(path).I$();
-                    } finally {
-                        if (fd != -1) {
-                            ff.close(fd);
+                } else if (baseRows > 0L) {
+                    if (isComposite) {
+                        // A COMPOSITE partition's file rows are not in timestamp order - a merge-append parks a rewritten
+                        // piece at the tail and leaves the rows it superseded behind as dead space - so file row 0 and
+                        // the last file row are not the partition's minimum and maximum timestamps. The geometry's piece
+                        // list IS in timestamp order and carries each piece's bounds, so take the first piece's low
+                        // bound and the last piece's high bound instead of reading the timestamp column file.
+                        final PartitionGeometry geometry = tableReader.getGeometry();
+                        minTimestamp = geometry.getPieceTimestampLo(partitionIndex, 0);
+                        maxTimestamp = geometry.getPieceTimestampHi(partitionIndex, geometry.getPieceCount(partitionIndex) - 1);
+                    } else {
+                        final int partitionPathLen = path.size();
+                        TableUtils.dFile(path.slash(), dynamicTsColName, TableUtils.COLUMN_NAME_TXN_NONE);
+                        long fd = -1;
+                        try {
+                            fd = TableUtils.openRO(ff, path.$(), LOG);
+                            long lastOffset = (baseRows - 1) * Long.BYTES; // timestamp size
+                            minTimestamp = ff.readNonNegativeLong(fd, 0);
+                            maxTimestamp = ff.readNonNegativeLong(fd, lastOffset);
+                        } catch (CairoException e) {
+                            dynamicPartitionIndex = Numbers.INT_NULL;
+                            LOG.error().$("no file found for designated timestamp column [path=").$(path).I$();
+                        } finally {
+                            if (fd != -1) {
+                                ff.close(fd);
+                            }
+                            path.trimTo(partitionPathLen);
                         }
                     }
-                } else {
-                    minTimestamp = Long.MIN_VALUE;
-                    maxTimestamp = Long.MIN_VALUE;
                 }
             }
             if (hasDelta) {

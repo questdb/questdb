@@ -123,6 +123,7 @@ public class JsonQueryProcessor implements HttpRequestProcessor, HttpRequestHand
             this.queryExecutors.extendAndSet(CompiledQuery.RENAME_TABLE, sendConfirmation);
             this.queryExecutors.extendAndSet(CompiledQuery.REPAIR, sendConfirmation);
             this.queryExecutors.extendAndSet(CompiledQuery.UPDATE, this::executeUpdate);
+            this.queryExecutors.extendAndSet(CompiledQuery.DELETE, this::executeUpdate);
             this.queryExecutors.extendAndSet(CompiledQuery.VACUUM, sendConfirmation);
             this.queryExecutors.extendAndSet(CompiledQuery.COMPACT, sendConfirmation);
             this.queryExecutors.extendAndSet(CompiledQuery.BEGIN, sendConfirmation);
@@ -175,21 +176,24 @@ public class JsonQueryProcessor implements HttpRequestProcessor, HttpRequestHand
         NetworkSqlExecutionCircuitBreaker circuitBreaker = context.getOrCreateCircuitBreaker(engine);
         SqlExecutionContextImpl sqlExecutionContext = context.getOrCreateSqlExecutionContext(engine, sharedWorkerCount);
         sqlExecutionContext.setQueryFutureUpdateListener(configuration.getQueryFutureUpdateListener());
-        circuitBreaker.resetTimer();
-
-        if (fut == null) {
-            metrics.jsonQueryMetrics().markStart();
-            state.startExecutionTimer();
+        if (fut != null) {
+            circuitBreaker.resetTimer();
+        } else {
+            if (!state.isRetrying()) {
+                circuitBreaker.resetTimer();
+                metrics.jsonQueryMetrics().markStart();
+                state.startExecutionTimer();
+                if (state.getStatementTimeout() > 0L) {
+                    circuitBreaker.setTimeout(state.getStatementTimeout());
+                } else {
+                    circuitBreaker.resetMaxTimeToDefault();
+                }
+            }
             // do not set random for a new request to avoid copying random from previous request into next one
             // the only time we need to copy random from the state is when we resume request execution
             sqlExecutionContext.with(context.getSecurityContext(), null, null, context.getFd(), circuitBreaker.of(context.getFd()));
             sqlExecutionContext.setSessionResourceGroup(state.getResourceGroup());
             sqlExecutionContext.initNow();
-            if (state.getStatementTimeout() > 0L) {
-                circuitBreaker.setTimeout(state.getStatementTimeout());
-            } else {
-                circuitBreaker.resetMaxTimeToDefault();
-            }
         }
 
         try {
@@ -237,6 +241,26 @@ public class JsonQueryProcessor implements HttpRequestProcessor, HttpRequestHand
             );
             readyForNextRequest(context);
         } catch (EntryUnavailableException e) {
+            if (state.getOperationFuture() == null) {
+                final long statementTimeout = state.getStatementTimeout();
+                final long retryBudgetMs = statementTimeout > 0L
+                        ? Math.min(statementTimeout, asyncCommandTimeout)
+                        : asyncCommandTimeout;
+                if (circuitBreaker.checkIfTrippedNoThrottle()
+                        || state.getExecutionTimeNanos() / 1_000_000L >= retryBudgetMs) {
+                    state.setRetrying(false);
+                    state.freeAsyncOperation();
+                    internalError(
+                            HTTP_BAD_REQUEST,
+                            e,
+                            state,
+                            context.getMetrics()
+                    );
+                    readyForNextRequest(context);
+                    return;
+                }
+                state.setRetrying(true);
+            }
             LOG.info().$("[fd=").$(context.getFd()).$("] resource busy, will retry").$();
             state.unmountSqlExecutionOwner();
             throw RetryOperationException.INSTANCE;
@@ -784,7 +808,9 @@ public class JsonQueryProcessor implements HttpRequestProcessor, HttpRequestHand
         HttpConnectionContext context = state.getHttpConnectionContext();
         NetworkSqlExecutionCircuitBreaker circuitBreaker = context.getOrCreateCircuitBreaker(engine);
         SqlExecutionContextImpl sqlExecutionContext = context.getOrCreateSqlExecutionContext(engine, sharedWorkerCount);
-        circuitBreaker.resetTimer();
+        if (!state.isRetrying()) {
+            circuitBreaker.resetTimer();
+        }
         sqlExecutionContext.initNow();
         OperationFuture fut = null;
         boolean isAsyncWait = false;
@@ -937,7 +963,7 @@ public class JsonQueryProcessor implements HttpRequestProcessor, HttpRequestHand
         } else {
             // Done
             state.freeAsyncOperation();
-            if (state.getQueryType() == CompiledQuery.UPDATE) {
+            if (state.getQueryType() == CompiledQuery.UPDATE || state.getQueryType() == CompiledQuery.DELETE) {
                 sendUpdateConfirmation(state, configuration.getKeepAliveHeader(), fut.getAffectedRowsCount());
             } else {
                 // Alter, sends ddl:OK

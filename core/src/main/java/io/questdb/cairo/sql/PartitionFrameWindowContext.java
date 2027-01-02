@@ -136,7 +136,8 @@ final class PartitionFrameWindowContext implements QuietCloseable {
             return false;
         }
         final long frameState = addressCache.getPartitionFrameState(frameIndex);
-        if (frameState == 0) {
+        if (frameState == 0
+                || PartitionFrameState.hasSourceVisibility(frameState, addressCache.getParquetRowGroup(frameIndex))) {
             return false;
         }
         final int tsColumnId = addressCache.getColumnMapping().getTimestampWriterIndex();
@@ -305,6 +306,7 @@ final class PartitionFrameWindowContext implements QuietCloseable {
         final long baseRows = PartitionFrameState.getBaseRowCount(frameState, window);
         if (addressCache.getFrameFormat(frameIndex) != PartitionFormat.PARQUET
                 || !decoder.supportsBaseCut()
+                || PartitionFrameState.hasSourceVisibility(frameState, window)
                 || requestedBaseRowHi <= 0
                 || requestedBaseRowHi > baseRows / 2) {
             prepareWindow(addressCache, frameIndex, targetBuffers);
@@ -395,6 +397,7 @@ final class PartitionFrameWindowContext implements QuietCloseable {
         final long baseRows = PartitionFrameState.getBaseRowCount(frameState, window);
         if (addressCache.getFrameFormat(frameIndex) != PartitionFormat.PARQUET
                 || !decoder.supportsBaseCut()
+                || PartitionFrameState.hasSourceVisibility(frameState, window)
                 || maxRows <= 0
                 || maxRows > baseRows / 2) {
             return false;
@@ -678,7 +681,7 @@ final class PartitionFrameWindowContext implements QuietCloseable {
             Misc.free(views);
         }
 
-        // A required column the query does not select is a dedup key of an inexact window;
+        // A required column the query does not select is a dedup key or mutation input;
         // the frame carries its pages next to the designated timestamp. Anything else would
         // silently decode as nulls, so it fails loud.
         private void addDedupKeyView(PageFrameAddressCache addressCache, int frameIndex, int columnId, int type) {
@@ -1091,6 +1094,9 @@ final class PartitionFrameWindowContext implements QuietCloseable {
                         continue;
                     }
                     final int columnId = columnMapping.getOriginalWriterIndex(i);
+                    if (columnId < 0) {
+                        continue;
+                    }
                     boolean isPresent = false;
                     for (long p = remainingStart, m = candidatePairs.size(); p < m; p += 2) {
                         if (candidatePairs.get(p) == columnId) {

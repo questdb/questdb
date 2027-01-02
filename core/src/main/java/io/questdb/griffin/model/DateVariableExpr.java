@@ -45,9 +45,6 @@ public class DateVariableExpr {
     public static final byte VAR_TOMORROW = 2;
     public static final byte VAR_YESTERDAY = 3;
 
-    private static final int SATURDAY = 6;
-    private static final int SUNDAY = 7;
-
     private final boolean isBusinessDays;
     private final char offsetUnit; // 0 if no offset
     private final int offsetValue;
@@ -80,7 +77,7 @@ public class DateVariableExpr {
             return base;
         }
         if (isBusinessDays) {
-            return addBusinessDays(driver, base, offsetValue);
+            return IntervalUtils.addBusinessDays(driver, base, offsetValue);
         }
         char normalizedUnit = (offsetUnit == 'D') ? 'd' : offsetUnit;
         return driver.add(base, normalizedUnit, offsetValue);
@@ -198,25 +195,6 @@ public class DateVariableExpr {
                 | (isBusinessDays ? (1L << 57) : 0L)
                 | ((long) (offsetUnit & 0xFFFF) << 40)
                 | (offsetValue & 0xFFFFFFFFL);
-    }
-
-    private static long addBusinessDays(TimestampDriver driver, long timestamp, int businessDays) {
-        if (businessDays == 0) {
-            return timestamp;
-        }
-
-        int direction = businessDays > 0 ? 1 : -1;
-        int remaining = Math.abs(businessDays);
-        long result = timestamp;
-
-        while (remaining > 0) {
-            result = driver.addDays(result, direction);
-            int dow = driver.getDayOfWeek(result);
-            if (dow != SATURDAY && dow != SUNDAY) {
-                remaining--;
-            }
-        }
-        return result;
     }
 
     private static byte parseVarType(CharSequence seq, int lo, int hi, int errorPos) throws SqlException {

@@ -225,6 +225,10 @@ public abstract class AbstractAllowAllSecurityContext extends AbstractPrincipalA
     }
 
     @Override
+    public void authorizeTableDelete(TableToken tableToken) {
+    }
+
+    @Override
     public void authorizeTableDrop(TableToken tableToken) {
     }
 

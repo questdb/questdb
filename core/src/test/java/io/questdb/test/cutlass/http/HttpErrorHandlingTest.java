@@ -29,10 +29,14 @@ import io.questdb.DefaultHttpClientConfiguration;
 import io.questdb.FactoryProviderImpl;
 import io.questdb.PropBootstrapConfiguration;
 import io.questdb.PropServerConfiguration;
+import io.questdb.PropertyKey;
 import io.questdb.ServerConfiguration;
 import io.questdb.ServerMain;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.SecurityContext;
+import io.questdb.cairo.TableToken;
+import io.questdb.cairo.TableWriter;
+import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.security.SecurityContextFactory;
 import io.questdb.cutlass.http.HttpConnectionContext;
 import io.questdb.cutlass.http.HttpCookieHandler;
@@ -52,6 +56,8 @@ import org.junit.Before;
 import org.junit.Test;
 
 import java.net.HttpURLConnection;
+import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
 
 public class HttpErrorHandlingTest extends BootstrapTest {
 
@@ -97,6 +103,88 @@ public class HttpErrorHandlingTest extends BootstrapTest {
 
                 try (HttpClient httpClient = HttpClientFactory.newPlainTextInstance(new DefaultHttpClientConfiguration())) {
                     assertExecRequest(httpClient);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testBusyNonWalWriterExhaustsRetryBudgetAndKeepsConnectionUsable() throws Exception {
+        final AtomicInteger insertAuthAttempts = new AtomicInteger();
+        final Map<String, String> env = Map.of(
+                PropertyKey.CAIRO_WRITER_ALTER_MAX_WAIT_TIMEOUT.getEnvVarName(), "150",
+                PropertyKey.HTTP_FROZEN_CLOCK.getEnvVarName(), "false"
+        );
+        final Bootstrap bootstrap = new Bootstrap(
+                new PropBootstrapConfiguration() {
+                    @Override
+                    public ServerConfiguration getServerConfiguration(Bootstrap bootstrap) throws Exception {
+                        return new PropServerConfiguration(
+                                bootstrap.getRootDirectory(),
+                                bootstrap.loadProperties(),
+                                env,
+                                bootstrap.getLog(),
+                                bootstrap.getBuildInformation(),
+                                FilesFacadeImpl.INSTANCE,
+                                bootstrap.getMicrosecondClock(),
+                                (configuration, engine, freeOnExit) -> new FactoryProviderImpl(configuration) {
+                                    @Override
+                                    public @NotNull SecurityContextFactory getSecurityContextFactory() {
+                                        return (principalContext, interfaceId) -> new AllowAllSecurityContext() {
+                                            @Override
+                                            public void authorizeInsert(TableToken tableToken) {
+                                                if ("busy_non_wal".equals(tableToken.getTableName())) {
+                                                    insertAuthAttempts.incrementAndGet();
+                                                }
+                                            }
+                                        };
+                                    }
+                                }
+                        );
+                    }
+                },
+                getServerMainArgs()
+        );
+
+        TestUtils.assertMemoryLeak(() -> {
+            try (ServerMain serverMain = new ServerMain(bootstrap)) {
+                serverMain.start();
+                try (HttpClient httpClient = HttpClientFactory.newPlainTextInstance(new DefaultHttpClientConfiguration())) {
+                    assertExecOk(httpClient, "CREATE TABLE busy_non_wal (x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+                    final TableToken token = serverMain.getEngine().verifyTableName("busy_non_wal");
+                    try (TableWriter ignored = serverMain.getEngine().getWriter(token, "hold-non-wal-busy")) {
+                        final long startMs = System.currentTimeMillis();
+                        final HttpClient.Request request = httpClient.newRequest("localhost", HTTP_PORT);
+                        request.GET().url("/exec").query("query", "INSERT INTO busy_non_wal VALUES (1, '2024-01-01T00:00:00Z')");
+                        try (HttpClient.ResponseHeaders responseHeaders = request.send()) {
+                            responseHeaders.await();
+                            final long elapsedMs = System.currentTimeMillis() - startMs;
+                            TestUtils.assertEquals(
+                                    String.valueOf(HttpURLConnection.HTTP_BAD_REQUEST),
+                                    responseHeaders.getStatusCode()
+                            );
+                            final StringSink sink = new StringSink();
+                            responseHeaders.getResponse().copyTextTo(sink);
+                            TestUtils.assertContains(sink, "table busy");
+                            Assert.assertTrue(
+                                    "expected >= 2 attempts (at least one retry before timeout), got " + insertAuthAttempts.get(),
+                                    insertAuthAttempts.get() >= 2
+                            );
+                            Assert.assertTrue("expected prompt timeout after 150ms budget, took " + elapsedMs + "ms", elapsedMs < 5_000L);
+                        }
+                    }
+
+                    // Connection stays usable after retry-budget exhaustion, and the insert now succeeds.
+                    assertExecOk(httpClient, "INSERT INTO busy_non_wal VALUES (1, '2024-01-01T00:00:00Z')");
+                    final HttpClient.Request selectReq = httpClient.newRequest("localhost", HTTP_PORT);
+                    selectReq.GET().url("/exec").query("query", "SELECT count() FROM busy_non_wal");
+                    try (HttpClient.ResponseHeaders responseHeaders = selectReq.send()) {
+                        responseHeaders.await();
+                        TestUtils.assertEquals(String.valueOf(HttpURLConnection.HTTP_OK), responseHeaders.getStatusCode());
+                        final StringSink sink = new StringSink();
+                        responseHeaders.getResponse().copyTextTo(sink);
+                        TestUtils.assertContains(sink, "\"dataset\":[[1]]");
+                    }
                 }
             }
         });
@@ -199,6 +287,15 @@ public class HttpErrorHandlingTest extends BootstrapTest {
                 }
             }
         });
+    }
+
+    private void assertExecOk(HttpClient httpClient, String sql) {
+        final HttpClient.Request request = httpClient.newRequest("localhost", HTTP_PORT);
+        request.GET().url("/exec").query("query", sql);
+        try (HttpClient.ResponseHeaders responseHeaders = request.send()) {
+            responseHeaders.await();
+            TestUtils.assertEquals(String.valueOf(HttpURLConnection.HTTP_OK), responseHeaders.getStatusCode());
+        }
     }
 
     private void assertExecRequest(HttpClient httpClient) {

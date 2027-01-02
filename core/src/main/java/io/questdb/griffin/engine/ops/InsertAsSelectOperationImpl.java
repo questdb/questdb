@@ -169,68 +169,72 @@ public class InsertAsSelectOperationImpl implements InsertOperation {
             PageFrame frame;
             int frameIndex = 0;
             while ((frame = cursor.next()) != null) {
+                // Check before decoding each frame so consecutive all-deleted (0-row) frames
+                // cannot bypass query cancellation/timeout.
+                context.getCircuitBreaker().statefulThrowExceptionIfTrippedNoThrottleOrYield();
                 cache.add(frameIndex, frame);
                 final PageFrameMemory memory = pool.navigateTo(frameIndex++);
                 final long frameRows = frame.isExactRowCount() ? frame.getPartitionHi() - frame.getPartitionLo() : memory.getRowCount();
-                if (frameRows == 0) {
-                    continue;
-                }
-                if (frameRows > Integer.MAX_VALUE) {
-                    throw CairoException.nonCritical().put("SQL batch frame exceeds row limit [rows=").put(frameRows).put(']');
-                }
-                for (int lo = 0, hi = (int) frameRows; lo < hi; ) {
-                    // A throttled check would count a chunk of up to a whole batch as one row.
-                    context.getCircuitBreaker().statefulThrowExceptionIfTrippedNoThrottleOrYield();
-                    int count = (int) Math.min(hi - lo, target - pending);
-                    while (true) {
-                        try {
-                            final ColumnarRowAppender destination = writer.getColumnarRowAppender();
-                            appender.append(memory, metadata, cursor, writerIndexes, lo, count, writer.getMetadata(), destination);
-                            break;
-                        } catch (CairoException e) {
-                            if (!isAdaptive || !e.isOutOfMemory()) {
-                                throw e;
-                            }
-                            if (writer.getUncommittedRowCount() > 0) {
-                                writer.commitWithRoleFence(context.getCairoEngine(), false);
-                                if (onIntermediateCommit != null) {
-                                    onIntermediateCommit.run();
+                if (frameRows > 0) {
+                    if (frameRows > Integer.MAX_VALUE) {
+                        throw CairoException.nonCritical().put("SQL batch frame exceeds row limit [rows=").put(frameRows).put(']');
+                    }
+                    for (int lo = 0, hi = (int) frameRows; lo < hi; ) {
+                        // A throttled check would count a chunk of up to a whole batch as one row.
+                        if (lo > 0) {
+                            context.getCircuitBreaker().statefulThrowExceptionIfTrippedNoThrottleOrYield();
+                        }
+                        int count = (int) Math.min(hi - lo, target - pending);
+                        while (true) {
+                            try {
+                                final ColumnarRowAppender destination = writer.getColumnarRowAppender();
+                                appender.append(memory, metadata, cursor, writerIndexes, lo, count, writer.getMetadata(), destination);
+                                break;
+                            } catch (CairoException e) {
+                                if (!isAdaptive || !e.isOutOfMemory()) {
+                                    throw e;
                                 }
-                                if (pending > 0) {
-                                    target = Math.min(target, Math.max(pending, count));
+                                if (writer.getUncommittedRowCount() > 0) {
+                                    writer.commitWithRoleFence(context.getCairoEngine(), false);
+                                    if (onIntermediateCommit != null) {
+                                        onIntermediateCommit.run();
+                                    }
+                                    if (pending > 0) {
+                                        target = Math.min(target, Math.max(pending, count));
+                                        cleanCommits = 0;
+                                        isClimbing = false;
+                                    }
+                                    pending = 0;
+                                    writer.setBatchOrdered(ordered);
+                                } else if (count > 1) {
+                                    count = (count + 1) >>> 1;
+                                    target = Math.min(target, count);
                                     cleanCommits = 0;
                                     isClimbing = false;
+                                } else {
+                                    throw e;
                                 }
-                                pending = 0;
-                                writer.setBatchOrdered(ordered);
-                            } else if (count > 1) {
-                                count = (count + 1) >>> 1;
-                                target = Math.min(target, count);
+                            }
+                        }
+                        lo += count;
+                        rows += count;
+                        pending += count;
+                        if (pending >= target) {
+                            writer.commitWithRoleFence(context.getCairoEngine(), false);
+                            if (onIntermediateCommit != null) {
+                                onIntermediateCommit.run();
+                            }
+                            pending = 0;
+                            writer.setBatchOrdered(ordered);
+                            if (isAdaptive && target < maxTarget && (isClimbing || ++cleanCommits == 16)) {
+                                target = target >= maxTarget - target ? maxTarget : target * 2;
                                 cleanCommits = 0;
-                                isClimbing = false;
-                            } else {
-                                throw e;
+                                isClimbing = true;
                             }
                         }
                     }
-                    lo += count;
-                    rows += count;
-                    pending += count;
-                    if (pending >= target) {
-                        writer.commitWithRoleFence(context.getCairoEngine(), false);
-                        if (onIntermediateCommit != null) {
-                            onIntermediateCommit.run();
-                        }
-                        pending = 0;
-                        writer.setBatchOrdered(ordered);
-                        if (isAdaptive && target < maxTarget && (isClimbing || ++cleanCommits == 16)) {
-                            target = target >= maxTarget - target ? maxTarget : target * 2;
-                            cleanCommits = 0;
-                            isClimbing = true;
-                        }
-                    }
                 }
-                if (frameIndex == 1024) {
+                if (frameIndex >= 1024) {
                     // Appends retain no frame addresses. Bound descriptor/decoder bookkeeping for long imports.
                     pool.releaseQueryResources();
                     cache.of(metadata, cursor);

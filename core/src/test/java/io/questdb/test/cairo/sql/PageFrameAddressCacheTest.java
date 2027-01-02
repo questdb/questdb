@@ -57,7 +57,7 @@ import org.junit.Test;
 
 public class PageFrameAddressCacheTest extends AbstractCairoTest {
     // Fixed ABI header of a Rust partition state handle, in longs.
-    private static final int HEADER_LONGS = 13;
+    private static final int HEADER_LONGS = (int) (PartitionFrameState.HEADER_BYTES / Long.BYTES);
 
     @Test
     public void testHistoricalKeyPagesVaryByFrame() throws Exception {
@@ -691,6 +691,11 @@ public class PageFrameAddressCacheTest extends AbstractCairoTest {
             decodedLo = rowLo;
             decodedHi = rowHi;
             return 0;
+        }
+
+        @Override
+        public long decodedRowCount(long resource) {
+            return decodedHi - decodedLo;
         }
 
         @Override

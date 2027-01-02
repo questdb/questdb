@@ -63,6 +63,9 @@ import static io.questdb.cairo.wal.WalUtils.SEQ_DIR;
 import static io.questdb.cairo.wal.WalUtils.TXNLOG_FILE_NAME;
 
 public class TableSequencerAPI implements QuietCloseable {
+    private static final int DELTA_FENCE_BUSY = 1;
+    private static final int DELTA_FENCE_CLEARED = 0;
+    private static final int DELTA_FENCE_FAILED = 2;
     private static final Log LOG = LogFactory.getLog(TableSequencerAPI.class);
     // The header bytes the WAL table scan reads: the format version, the max txn and the flushed-through txn, at
     // the same offsets in both log formats.
@@ -129,26 +132,32 @@ public class TableSequencerAPI implements QuietCloseable {
 
     public boolean dropTableWithNotification(TableToken tableToken) {
         final long deadlineNanos = System.nanoTime() + configuration.getWriterAsyncCommandMaxTimeout() * 1_000_000L;
+        long recoveredFenceTxn = 0;
         while (true) {
             boolean waitForDeltaPublication = false;
+            long staleFenceTxn = 0;
+            TableToken staleFenceToken = null;
             try (TableSequencerImpl sequencer = openSequencerForDrop(tableToken)) {
                 try {
                     sequencer.checkDropped();
                     if (sequencer.isDeltaPublicationPending()) {
-                        if (SuspensionScope.hasAnyRoleSwitchLock()) {
+                        final long committedPendingTxn = sequencer.getCommittedPendingDeltaTxn();
+                        if (committedPendingTxn != 0 && committedPendingTxn != recoveredFenceTxn) {
+                            staleFenceTxn = committedPendingTxn;
+                            staleFenceToken = sequencer.getTableToken();
+                        } else if (SuspensionScope.hasAnyRoleSwitchLock()) {
                             // Never wait while holding roleSwitchReadLock: a staging Delta commit holds
                             // deltaReservedTxn and needs roleSwitchReadLock to accept, which would form
                             // a 3-way deadlock with a pending role-switch writer. Release the fence first.
                             throw DeltaTableCoordinator.publicationRetry(sequencer.getTableToken());
-                        }
-                        if (System.nanoTime() < deadlineNanos) {
+                        } else if (System.nanoTime() < deadlineNanos) {
                             waitForDeltaPublication = true;
                         } else {
                             // Refuse before notifyDropped so the table name stays intact on timeout.
                             sequencer.checkNoDeltaPublication();
                         }
                     }
-                    if (!waitForDeltaPublication) {
+                    if (!waitForDeltaPublication && staleFenceTxn == 0) {
                         // notifyDropped must not reacquire this non-reentrant sequencer lock.
                         final TableToken authoritative = sequencer.getTableToken();
                         if (!engine.notifyDropped(authoritative, sequencer.lastTxn())) {
@@ -161,6 +170,22 @@ public class TableSequencerAPI implements QuietCloseable {
                     }
                 } finally {
                     sequencer.unlockWrite();
+                }
+            }
+            if (staleFenceTxn != 0) {
+                final int fenceState = tryClearCommittedDeltaFence(staleFenceToken, staleFenceTxn);
+                if (fenceState == DELTA_FENCE_CLEARED) {
+                    continue;
+                }
+                if (fenceState == DELTA_FENCE_FAILED) {
+                    recoveredFenceTxn = staleFenceTxn;
+                }
+                if (SuspensionScope.hasAnyRoleSwitchLock()) {
+                    throw DeltaTableCoordinator.publicationRetry(staleFenceToken);
+                }
+                if (System.nanoTime() >= deadlineNanos) {
+                    recoveredFenceTxn = staleFenceTxn;
+                    continue;
                 }
             }
             WalTxnFiberWait.sleepOrPark(engine, 1);
@@ -441,6 +466,16 @@ public class TableSequencerAPI implements QuietCloseable {
                 sequencer.finishDeltaTxn(txn);
             } finally {
                 sequencer.unlockWrite();
+            }
+        }
+    }
+
+    public boolean isDeltaPublicationPending(final TableToken tableToken) {
+        try (TableSequencerImpl sequencer = openSequencerLocked(tableToken, SequencerLockType.READ)) {
+            try {
+                return sequencer.isDeltaPublicationPending();
+            } finally {
+                sequencer.unlockRead();
             }
         }
     }
@@ -1057,6 +1092,30 @@ public class TableSequencerAPI implements QuietCloseable {
         if (closed) {
             LOG.info().$("is closed").$();
             throw PoolClosedException.INSTANCE;
+        }
+    }
+
+    private int tryClearCommittedDeltaFence(TableToken tableToken, long committedTxn) {
+        // Only clear an accepted Delta fence once no live publisher holds TableWriter
+        // (same lock order as publishers: roleSwitchReadLock -> TableWriter -> sequencer).
+        try (TableWriter writer = engine.getWriterUnsafe(tableToken, "Delta drop fence cleanup")) {
+            final long writerSeqTxn = writer.getSeqTxn();
+            if (writerSeqTxn < committedTxn) {
+                return DELTA_FENCE_BUSY;
+            }
+            if (writerSeqTxn == committedTxn) {
+                finishDeltaTxn(tableToken, committedTxn);
+            }
+            return DELTA_FENCE_CLEARED;
+        } catch (EntryUnavailableException ignored) {
+            return DELTA_FENCE_BUSY;
+        } catch (Throwable th) {
+            if (th instanceof Error || engine.isDataSyncFailureFatal(th)) {
+                throw th;
+            }
+            LOG.error().$("could not clear committed Delta publication fence before drop [table=")
+                    .$(tableToken).$(", txn=").$(committedTxn).$(", error=").$(th).I$();
+            return DELTA_FENCE_FAILED;
         }
     }
 

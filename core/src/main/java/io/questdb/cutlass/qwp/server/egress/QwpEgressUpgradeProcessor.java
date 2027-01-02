@@ -1244,7 +1244,8 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
                 }
                 break;
             }
-            case CompiledQuery.UPDATE: {
+            case CompiledQuery.UPDATE:
+            case CompiledQuery.DELETE: {
                 try (OperationFuture fut = cq.execute(sqlCtx, state.getEventSubSequence(), true)) {
                     awaitOperation(fut);
                     rowsAffected = fut.getAffectedRowsCount();

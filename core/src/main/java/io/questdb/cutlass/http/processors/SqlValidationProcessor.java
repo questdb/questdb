@@ -288,6 +288,8 @@ public class SqlValidationProcessor implements HttpRequestProcessor, HttpRequest
             // factory, so free any factory now to avoid leaking pseudo-select (COPY, BACKUP
             // DATABASE, CREATE TOKEN, ...), EXPLAIN, or EMPTY factories during validation.
             if (cc.getType() != CompiledQuery.SELECT) {
+                cc.closeAllButSelect();
+                Misc.free(cc.getOperation());
                 Misc.free(cc.getRecordCursorFactory());
             }
             try {
@@ -314,6 +316,7 @@ public class SqlValidationProcessor implements HttpRequestProcessor, HttpRequest
                     case CompiledQuery.BACKUP_DATABASE ->
                             sendConfirmation(state, configuration.getKeepAliveHeader(), "BACKUP DATABASE");
                     case CompiledQuery.UPDATE -> sendConfirmation(state, configuration.getKeepAliveHeader(), "UPDATE");
+                    case CompiledQuery.DELETE -> sendConfirmation(state, configuration.getKeepAliveHeader(), "DELETE");
                     case CompiledQuery.VACUUM -> sendConfirmation(state, configuration.getKeepAliveHeader(), "VACUUM");
                     case CompiledQuery.COMPACT ->
                             sendConfirmation(state, configuration.getKeepAliveHeader(), "COMPACT");

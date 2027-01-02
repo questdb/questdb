@@ -142,6 +142,30 @@ impl ColumnTypeTag {
         }
     }
 
+    /// Returns this integer-represented type's in-band SQL NULL sentinel, widened to `i64`.
+    ///
+    /// `BOOLEAN`, `BYTE`, `SHORT`, and `CHAR` deliberately return `None`: QuestDB stores every
+    /// bit pattern of those types as a value, so a column top reads as the type's default rather
+    /// than as NULL. Floating-point and wider-than-64-bit types use different representations.
+    pub const fn integer_null_sentinel(self) -> Option<i64> {
+        match self {
+            ColumnTypeTag::Int => Some(nulls::INT as i64),
+            ColumnTypeTag::Long | ColumnTypeTag::Date => Some(nulls::LONG),
+            ColumnTypeTag::Timestamp => Some(nulls::TIMESTAMP),
+            ColumnTypeTag::Symbol => Some(nulls::SYMBOL as i64),
+            ColumnTypeTag::IPv4 => Some(nulls::IPV4 as i64),
+            ColumnTypeTag::GeoByte => Some(nulls::GEOHASH_BYTE as i64),
+            ColumnTypeTag::GeoShort => Some(nulls::GEOHASH_SHORT as i64),
+            ColumnTypeTag::GeoInt => Some(nulls::GEOHASH_INT as i64),
+            ColumnTypeTag::GeoLong => Some(nulls::GEOHASH_LONG),
+            ColumnTypeTag::Decimal8 => Some(nulls::DECIMAL8 as i64),
+            ColumnTypeTag::Decimal16 => Some(nulls::DECIMAL16 as i64),
+            ColumnTypeTag::Decimal32 => Some(nulls::DECIMAL32 as i64),
+            ColumnTypeTag::Decimal64 => Some(nulls::DECIMAL64),
+            _ => None,
+        }
+    }
+
     pub const fn name(self) -> &'static str {
         match self {
             ColumnTypeTag::Boolean => "boolean",
@@ -618,6 +642,35 @@ mod tests {
         assert_eq!(ColumnTypeTag::Decimal64.fixed_size(), Some(8));
         assert_eq!(ColumnTypeTag::Decimal128.fixed_size(), Some(16));
         assert_eq!(ColumnTypeTag::Decimal256.fixed_size(), Some(32));
+    }
+
+    #[test]
+    fn test_integer_null_sentinel() {
+        let sentinels = [
+            (ColumnTypeTag::Int, nulls::INT as i64),
+            (ColumnTypeTag::Long, nulls::LONG),
+            (ColumnTypeTag::Date, nulls::LONG),
+            (ColumnTypeTag::Timestamp, nulls::TIMESTAMP),
+            (ColumnTypeTag::Symbol, nulls::SYMBOL as i64),
+            (ColumnTypeTag::IPv4, nulls::IPV4 as i64),
+            (ColumnTypeTag::GeoByte, nulls::GEOHASH_BYTE as i64),
+            (ColumnTypeTag::GeoShort, nulls::GEOHASH_SHORT as i64),
+            (ColumnTypeTag::GeoInt, nulls::GEOHASH_INT as i64),
+            (ColumnTypeTag::GeoLong, nulls::GEOHASH_LONG),
+            (ColumnTypeTag::Decimal8, nulls::DECIMAL8 as i64),
+            (ColumnTypeTag::Decimal16, nulls::DECIMAL16 as i64),
+            (ColumnTypeTag::Decimal32, nulls::DECIMAL32 as i64),
+            (ColumnTypeTag::Decimal64, nulls::DECIMAL64),
+        ];
+        for (tag, sentinel) in sentinels {
+            assert_eq!(tag.integer_null_sentinel(), Some(sentinel), "{tag:?}");
+        }
+
+        for tag in ColumnTypeTag::VALUES {
+            if !sentinels.iter().any(|(candidate, _)| *candidate == tag) {
+                assert_eq!(tag.integer_null_sentinel(), None, "{tag:?}");
+            }
+        }
     }
 
     #[test]

@@ -357,6 +357,20 @@ public class SymbolMapWriter implements Closeable, MapWriter {
         return cachedFlag;
     }
 
+    public int keyOf(CharSequence symbol) {
+        if (symbol == null) {
+            return SymbolTable.VALUE_IS_NULL;
+        }
+        final int hashCode = Chars.hashCode(symbol);
+        if (cache != null) {
+            final int index = cache.keyIndex(symbol, hashCode);
+            if (index < 0) {
+                return cache.valueAt(index);
+            }
+        }
+        return lookup(symbol, hashCode);
+    }
+
     @Override
     public int put(char c) {
         return put(SingleCharCharSequence.get(c));
@@ -714,6 +728,17 @@ public class SymbolMapWriter implements Closeable, MapWriter {
             }
         }
         return put0(symbol, hash, countCollector);
+    }
+
+    private int lookup(CharSequence symbol, int hashCode) {
+        final RowCursor cursor = indexWriter.getCursor(Hash.boundedHash(hashCode, maxHash));
+        while (cursor.hasNext()) {
+            final long offsetOffset = cursor.next();
+            if (Chars.equals(symbol, charMem.getStrA(offsetMem.getLong(offsetOffset)))) {
+                return offsetToKey(offsetOffset);
+            }
+        }
+        return SymbolTable.VALUE_NOT_FOUND;
     }
 
     private int lookupPutAndCache(int index, CharSequence symbol, int hashCode, SymbolValueCountCollector countCollector) {

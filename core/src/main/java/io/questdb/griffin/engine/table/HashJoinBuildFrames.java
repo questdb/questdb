@@ -349,7 +349,8 @@ public final class HashJoinBuildFrames implements HashJoinPayloadSource, QuietCl
     }
 
     /**
-     * Rows of every frame, before any row filter.
+     * Candidate rows of every frame, before any row filter. This is an upper
+     * bound when a custom materializer applies source visibility.
      */
     public long getRowCount() {
         return rowCount;

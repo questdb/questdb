@@ -3960,7 +3960,7 @@ public class PageFrameRecordCursorImplFactoryTest extends AbstractCairoTest {
         });
     }
 
-    private static final int INEXACT_HEADER_LONGS = 13;
+    private static final int INEXACT_HEADER_LONGS = (int) (PartitionFrameState.HEADER_BYTES / Long.BYTES);
 
     private static long allocInexactFrameState(long rows) {
         final long addr = Unsafe.malloc(inexactFrameStateBytes(), MemoryTag.NATIVE_DEFAULT);

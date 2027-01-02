@@ -52,6 +52,7 @@ public final class FuzzConfig {
     public static final String OUTER_JOIN_PROP = "questdb.fuzz.outerjoin";
     public static final String QUERIES_PROP = "questdb.fuzz.queries";
     public static final String SET_OPERATION_PROP = "questdb.fuzz.setop";
+    public static final String SHADOW_DELTA_DELETE_PROP = "questdb.fuzz.shadow.delta.delete";
     public static final String SHADOW_DELTA_PROP = "questdb.fuzz.shadow.delta";
     public static final String VERIFY_CURSOR_PROP = "questdb.fuzz.verify.cursor";
     public static final String WINDOW_JOIN_PROP = "questdb.fuzz.windowjoin";
@@ -100,6 +101,7 @@ public final class FuzzConfig {
     private final boolean isOuterJoinEnabled;
     private final boolean isParallelFaultEnabled;
     private final boolean isSetOperationEnabled;
+    private final boolean isShadowDeltaDeleteEnabled;
     private final boolean isShadowDeltaEnabled;
     private final boolean isVerifyCursorEnabled;
     private final boolean isWindowEnabled;
@@ -150,6 +152,8 @@ public final class FuzzConfig {
         this.isDiffShadowEnabled = Boolean.parseBoolean(System.getProperty(DIFF_SHADOW_PROP, "true"));
         // Off by default: only the Enterprise engine can create the Delta shadow tables this builds.
         this.isShadowDeltaEnabled = Boolean.parseBoolean(System.getProperty(SHADOW_DELTA_PROP, "false"));
+        // Off by default: only Enterprise DeltaQueryFuzzTest inserts and deletes extra shadow rows.
+        this.isShadowDeltaDeleteEnabled = Boolean.parseBoolean(System.getProperty(SHADOW_DELTA_DELETE_PROP, "false"));
         // Runs every equi-join GROUP BY query with the fused hash join GROUP BY on and off and
         // compares the results (see QueryRunner). Pass -Dquestdb.fuzz.diff.fused=false to drop
         // the comparison and keep the shape.
@@ -343,6 +347,10 @@ public final class FuzzConfig {
 
     public boolean isSetOperationEnabled() {
         return isSetOperationEnabled;
+    }
+
+    public boolean isShadowDeltaDeleteEnabled() {
+        return isShadowDeltaDeleteEnabled;
     }
 
     public boolean isShadowDeltaEnabled() {

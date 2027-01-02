@@ -312,7 +312,12 @@ public class AsyncGroupByRecordCursorFactory extends AbstractRecordCursorFactory
             long baseRowId = record.getRowId();
 
             if (fragment.isNotSharded()) {
-                aggregateNonShardedBatched(record, frameRowCount, baseRowId, atom, slotId, fragment, mapSink);
+                // Covering descending (Delta/composite) and external read_parquet() frames can exceed 2^24 rows.
+                if (frameRowCount <= Map.BATCH_ROW_INDEX_MASK + 1) {
+                    aggregateNonShardedBatched(record, frameRowCount, baseRowId, atom, slotId, fragment, mapSink);
+                } else {
+                    aggregateNonSharded(record, frameRowCount, baseRowId, functionUpdater, fragment, mapSink);
+                }
             } else {
                 aggregateSharded(record, frameRowCount, baseRowId, functionUpdater, fragment, mapSink);
             }
@@ -420,6 +425,29 @@ public class AsyncGroupByRecordCursorFactory extends AbstractRecordCursorFactory
         }
     }
 
+    private static void aggregateNonSharded(
+            PageFrameMemoryRecord record,
+            long frameRowCount,
+            long baseRowId,
+            GroupByFunctionsUpdater functionUpdater,
+            GroupByMapFragment fragment,
+            RecordSink mapSink
+    ) {
+        final Map map = fragment.reopenMap();
+        for (long r = 0; r < frameRowCount; r++) {
+            record.setRowIndex(r);
+
+            final MapKey key = map.withKey();
+            mapSink.copy(record, key);
+            final MapValue value = key.createValue();
+            if (value.isNew()) {
+                functionUpdater.updateNew(value, record, baseRowId + r);
+            } else {
+                functionUpdater.updateExisting(value, record, baseRowId + r);
+            }
+        }
+    }
+
     private static void aggregateNonShardedBatched(
             PageFrameMemoryRecord record,
             long frameRowCount,
@@ -508,7 +536,11 @@ public class AsyncGroupByRecordCursorFactory extends AbstractRecordCursorFactory
             }
             final long baseRowId = Rows.toRowID(frameIndex, 0);
             if (fragment.isNotSharded()) {
-                if (record instanceof PageFrameFilteredMemoryRecord) {
+                final boolean canBatch = !(record instanceof PageFrameFilteredMemoryRecord)
+                        && (rows.size() == 0
+                        || (rows.get(0) <= Map.BATCH_ROW_INDEX_MASK
+                        && rows.get(rows.size() - 1) <= Map.BATCH_ROW_INDEX_MASK));
+                if (!canBatch) {
                     aggregateFilteredNonSharded(record, rows, baseRowId, functionUpdater, fragment, mapSink);
                 } else {
                     aggregateFilteredNonShardedBatched(record, rows, baseRowId, atom, slotId, fragment, mapSink);

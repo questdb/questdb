@@ -29,6 +29,7 @@ import io.questdb.cairo.sql.PartitionFrame;
 import io.questdb.cairo.sql.PartitionFrameState;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
+import org.jetbrains.annotations.Nullable;
 
 public class FullBwdPartitionFrameCursor extends AbstractFullPartitionFrameCursor {
 
@@ -98,7 +99,10 @@ public class FullBwdPartitionFrameCursor extends AbstractFullPartitionFrameCurso
                         return frame;
                     }
                 }
-                return nextSlow();
+                final FullTablePartitionFrame result = nextSlow();
+                if (result != null) {
+                    return result;
+                }
             }
         }
         return null;
@@ -119,7 +123,7 @@ public class FullBwdPartitionFrameCursor extends AbstractFullPartitionFrameCurso
         partitionIndex = partitionHi - 1;
     }
 
-    private FullTablePartitionFrame nextSlow() {
+    private @Nullable FullTablePartitionFrame nextSlow() {
         reader.openPartition(partitionIndex);
 
         // opening partition may produce "data unavailable errors", in which case we must not
@@ -135,6 +139,10 @@ public class FullBwdPartitionFrameCursor extends AbstractFullPartitionFrameCurso
                 frame.partitionFrameState = state;
                 frame.rowHi = PartitionFrameState.getLogicalPartitionRowCount(state);
             }
+        }
+        if (frame.rowHi < 1) {
+            frame.partitionFrameState = 0;
+            return null;
         }
         if (format == PartitionFormat.PARQUET) {
             frame.parquetMetaDecoder = reader.getAndInitParquetPartitionDecoder(frame.partitionIndex);

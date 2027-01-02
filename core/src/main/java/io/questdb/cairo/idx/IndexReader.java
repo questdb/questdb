@@ -397,6 +397,10 @@ public interface IndexReader extends Closeable {
             return this != NONE;
         }
 
+        default boolean isEmpty() {
+            return false;
+        }
+
         /**
          * Whether this frame is exact, with each source row occurring at most once.
          */

@@ -326,13 +326,15 @@ public final class IntervalUtils {
             );
         }
 
+        final int maxIntervalsAfterMerge = configuration.getSqlIntervalMaxIntervalsAfterMerge();
+
         // Phase 4: Append elements to IR
         int elemCount = compileElements(
                 timestampDriver, configuration, effectiveSeq,
                 elemListLo, elemListHi, isBareVar,
                 timeLo, timeHi, timeOverrideCount, tzMarkerPos, durationSemicolon, durationHi, tzContentHi,
                 dayFilterMask, exchangeSchedule, numericTzOffset, tzRules,
-                position, irList, parseSink, tmp, epochType
+                position, irList, parseSink, tmp, epochType, maxIntervalsAfterMerge
         );
 
         // Phase 5: Finalize header and counts
@@ -350,7 +352,8 @@ public final class IntervalUtils {
                 seq.subSequence(lo, lim),
                 tzRules,
                 configuration.getDefaultDateLocale(),
-                exchangeSchedule
+                exchangeSchedule,
+                maxIntervalsAfterMerge
         );
     }
 
@@ -830,10 +833,31 @@ public final class IntervalUtils {
             long nowTimestamp,
             int epochType
     ) throws SqlException {
+        parseTickExpr(timestampDriver, configuration, seq, lo, lim, position, out, sink, nowTimestamp, epochType, NanosTimestampDriver.INSTANCE);
+    }
+
+    /**
+     * Overload of {@link #parseTickExpr(TimestampDriver, CairoConfiguration, CharSequence, int, int, int, LongList, StringSink, long, int)}
+     * allowing callers (such as DELETE predicate compilation) to supply a checked nanosecond driver
+     * for sub-microsecond precision expressions.
+     */
+    public static void parseTickExpr(
+            TimestampDriver timestampDriver,
+            CairoConfiguration configuration,
+            CharSequence seq,
+            int lo,
+            int lim,
+            int position,
+            LongList out,
+            StringSink sink,
+            long nowTimestamp,
+            int epochType,
+            TimestampDriver subPrecisionDriver
+    ) throws SqlException {
         assert configuration.getSqlIntervalMaxIntervalsAfterMerge() > configuration.getSqlIntervalIncrementalMergeThreshold()
                 : "sqlIntervalMaxIntervalsAfterMerge must be greater than sqlIntervalIncrementalMergeThreshold";
         if (hasSubPrecisionDigits(timestampDriver, seq, lo, lim)) {
-            parseSubPrecisionTickExpr(timestampDriver, configuration, seq, lo, lim, position, out, sink, nowTimestamp, epochType);
+            parseSubPrecisionTickExpr(timestampDriver, configuration, seq, lo, lim, position, out, sink, nowTimestamp, epochType, subPrecisionDriver);
             return;
         }
         // Skip leading whitespace
@@ -894,41 +918,10 @@ public final class IntervalUtils {
             int outSize = out.size();
             StringSink dateSink = dayFilterMarkerPos >= 0 ? tlSink1.get() : sink;
             dateSink.clear();
-            try {
-                // When global exchange schedule + duration, exclude duration from date list expansion
-                // (duration will be applied after the exchange filter by applyExchangeFilterAndDuration)
-                int expandDateListLim = effectiveSeqLim;
-                int globalSemicolon = -1;
-                if (exchangeSchedule != null) {
-                    globalSemicolon = findDurationSemicolon(effectiveSeq, effectiveSeqLo, effectiveSeqLim);
-                    if (globalSemicolon >= 0) {
-                        expandDateListLim = globalSemicolon;
-                    }
-                }
-                expandDateList(
-                        timestampDriver,
-                        configuration,
-                        effectiveSeq,
-                        effectiveSeqLo,
-                        expandDateListLim,
-                        position,
-                        out,
-                        dateSink,
-                        outSize,
-                        dayFilterMask,
-                        nowTimestamp, epochType
-                );
-                // Apply tick calendar filter if specified
-                if (exchangeSchedule != null) {
-                    applyExchangeFilterAndDuration(timestampDriver, exchangeSchedule, out, outSize, effectiveSeq,
-                            globalSemicolon >= 0 ? globalSemicolon + 1 : -1, effectiveSeqLim, position);
-                }
-                // Union all bracket-expanded intervals and validate count
-                mergeAndValidateIntervals(configuration, out, outSize, position);
-            } catch (SqlException e) {
-                out.setPos(outSize);
-                throw e;
-            }
+            expandDateListWithExchange(
+                    timestampDriver, configuration, effectiveSeq, effectiveSeqLo, effectiveSeqLim,
+                    position, out, dateSink, outSize, dayFilterMask, exchangeSchedule, nowTimestamp, epochType
+            );
             return;
         }
 
@@ -975,31 +968,10 @@ public final class IntervalUtils {
                 wrappedSink.put(effectiveSeq, exprEnd, effectiveSeqLim);
             }
 
-            try {
-                expandDateList(
-                        timestampDriver,
-                        configuration,
-                        wrappedSink,
-                        0,
-                        wrappedSink.length(),
-                        position,
-                        out,
-                        dateSink,
-                        outSize,
-                        dayFilterMask,
-                        nowTimestamp, epochType
-                );
-                // Apply tick calendar filter if specified
-                if (exchangeSchedule != null) {
-                    int semicolon = findDurationSemicolon(wrappedSink, 0, wrappedSink.length());
-                    applyExchangeFilterAndDuration(timestampDriver, exchangeSchedule, out, outSize, wrappedSink,
-                            semicolon >= 0 ? semicolon + 1 : -1, wrappedSink.length(), position);
-                }
-                mergeAndValidateIntervals(configuration, out, outSize, position);
-            } catch (SqlException e) {
-                out.setPos(outSize);
-                throw e;
-            }
+            expandDateListWithExchange(
+                    timestampDriver, configuration, wrappedSink, 0, wrappedSink.length(),
+                    position, out, dateSink, outSize, dayFilterMask, exchangeSchedule, nowTimestamp, epochType
+            );
             return;
         }
 
@@ -1033,22 +1005,10 @@ public final class IntervalUtils {
                 wrappedSink.put(effectiveSeq, effectiveSeqLo, suffixSplitPos);
                 wrappedSink.putAscii(']');
                 wrappedSink.put(effectiveSeq, suffixSplitPos, effectiveSeqLim);
-                try {
-                    expandDateList(
-                            timestampDriver, configuration, wrappedSink, 0, wrappedSink.length(),
-                            position, out, dateSink, outSize,
-                            dayFilterMask, nowTimestamp, epochType
-                    );
-                    if (exchangeSchedule != null) {
-                        int semicolon = findDurationSemicolon(wrappedSink, 0, wrappedSink.length());
-                        applyExchangeFilterAndDuration(timestampDriver, exchangeSchedule, out, outSize, wrappedSink,
-                                semicolon >= 0 ? semicolon + 1 : -1, wrappedSink.length(), position);
-                    }
-                    mergeAndValidateIntervals(configuration, out, outSize, position);
-                } catch (SqlException e) {
-                    out.setPos(outSize);
-                    throw e;
-                }
+                expandDateListWithExchange(
+                        timestampDriver, configuration, wrappedSink, 0, wrappedSink.length(),
+                        position, out, dateSink, outSize, dayFilterMask, exchangeSchedule, nowTimestamp, epochType
+                );
                 return;
             }
         }
@@ -1486,23 +1446,36 @@ public final class IntervalUtils {
         return timestamp;
     }
 
-    private static void addLinearInterval(long period, int count, LongList out) {
+    private static void addLinearInterval(TimestampDriver timestampDriver, char periodType, int period, int count, LongList out) {
         int k = out.size();
         long lo = out.getQuick(k - 2);
         long hi = out.getQuick(k - 1);
         int n = count - 1;
         if (period < 0) {
-            lo += period * n;
-            hi += period * n;
+            for (int i = 0; i < n; i++) {
+                lo = timestampDriver.add(lo, periodType, period);
+                hi = timestampDriver.add(hi, periodType, period);
+            }
             out.setQuick(k - 2, lo);
             out.setQuick(k - 1, hi);
-            period = -period;
+            int writePoint = k / 2;
+            for (int i = 0; i < n; i++) {
+                if (period == Integer.MIN_VALUE) {
+                    lo = timestampDriver.add(timestampDriver.add(lo, periodType, Integer.MAX_VALUE), periodType, 1);
+                    hi = timestampDriver.add(timestampDriver.add(hi, periodType, Integer.MAX_VALUE), periodType, 1);
+                } else {
+                    lo = timestampDriver.add(lo, periodType, -period);
+                    hi = timestampDriver.add(hi, periodType, -period);
+                }
+                writePoint = append(out, writePoint, lo, hi);
+            }
+            return;
         }
         int writePoint = k / 2;
 
         for (int i = 0; i < n; i++) {
-            lo += period;
-            hi += period;
+            lo = timestampDriver.add(lo, periodType, period);
+            hi = timestampDriver.add(hi, periodType, period);
             writePoint = append(out, writePoint, lo, hi);
         }
     }
@@ -1513,20 +1486,20 @@ public final class IntervalUtils {
         long baseHi = out.getQuick(k - 1);
         int writePoint = k / 2;
         int n = count - 1;
-        int startOffset;
-        int step;
+        long startOffset;
+        long step;
         if (period < 0) {
-            startOffset = period * n;
-            step = -period;
-            out.setQuick(k - 2, timestampDriver.addMonths(baseLo, startOffset));
-            out.setQuick(k - 1, timestampDriver.addMonths(baseHi, startOffset));
+            startOffset = (long) period * n;
+            step = -(long) period;
+            out.setQuick(k - 2, timestampDriver.addMonths(baseLo, clampToInt(startOffset)));
+            out.setQuick(k - 1, timestampDriver.addMonths(baseHi, clampToInt(startOffset)));
         } else {
             startOffset = 0;
             step = period;
         }
 
         for (int i = 1; i <= n; i++) {
-            int months = startOffset + step * i;
+            int months = clampToInt(startOffset + step * i);
             writePoint = append(out, writePoint,
                     timestampDriver.addMonths(baseLo, months),
                     timestampDriver.addMonths(baseHi, months));
@@ -1539,24 +1512,34 @@ public final class IntervalUtils {
         long baseHi = out.getQuick(k - 1);
         int writePoint = k / 2;
         int n = count - 1;
-        int startOffset;
-        int step;
+        long startOffset;
+        long step;
         if (period < 0) {
-            startOffset = period * n;
-            step = -period;
-            out.setQuick(k - 2, timestampDriver.addYears(baseLo, startOffset));
-            out.setQuick(k - 1, timestampDriver.addYears(baseHi, startOffset));
+            startOffset = (long) period * n;
+            step = -(long) period;
+            out.setQuick(k - 2, timestampDriver.addYears(baseLo, clampToInt(startOffset)));
+            out.setQuick(k - 1, timestampDriver.addYears(baseHi, clampToInt(startOffset)));
         } else {
             startOffset = 0;
             step = period;
         }
 
         for (int i = 1; i <= n; i++) {
-            int years = startOffset + step * i;
+            int years = clampToInt(startOffset + step * i);
             writePoint = append(out, writePoint,
                     timestampDriver.addYears(baseLo, years),
                     timestampDriver.addYears(baseHi, years));
         }
+    }
+
+    private static int clampToInt(long value) {
+        if (value > Integer.MAX_VALUE) {
+            return Integer.MAX_VALUE;
+        }
+        if (value < Integer.MIN_VALUE) {
+            return Integer.MIN_VALUE;
+        }
+        return (int) value;
     }
 
     private static void appendPaddedInt(StringSink sink, int value, int padWidth) {
@@ -1580,7 +1563,7 @@ public final class IntervalUtils {
 
     private static void apply(TimestampDriver timestampDriver, LongList temp, long lo, long hi, int period, char periodType, int count) {
         temp.add(lo, hi);
-        if (count > 1) {
+        if (count > 1 && lo <= hi) {
             switch (periodType) {
                 case PeriodType.YEAR:
                     addYearIntervals(timestampDriver, period, count, temp);
@@ -1589,16 +1572,10 @@ public final class IntervalUtils {
                     addMonthInterval(timestampDriver, period, count, temp);
                     break;
                 case PeriodType.HOUR:
-                    addLinearInterval(timestampDriver.fromHours(period), count, temp);
-                    break;
                 case PeriodType.MINUTE:
-                    addLinearInterval(timestampDriver.fromMinutes(period), count, temp);
-                    break;
                 case PeriodType.SECOND:
-                    addLinearInterval(timestampDriver.fromSeconds(period), count, temp);
-                    break;
                 case PeriodType.DAY:
-                    addLinearInterval(timestampDriver.fromDays(period), count, temp);
+                    addLinearInterval(timestampDriver, periodType, period, count, temp);
                     break;
             }
         }
@@ -1637,11 +1614,20 @@ public final class IntervalUtils {
             long lo = out.getQuick(readIdx);
             long hi = out.getQuick(readIdx + 1);
 
+            if (ignoreMultiDay || lo > hi) {
+                // Precise date with duration OR empty interval - just check if start day matches
+                int dayOfWeek = timestampDriver.getDayOfWeek(lo) - 1; // 0-6
+                if ((dayFilterMask & (1 << dayOfWeek)) != 0) {
+                    totalIntervals++;
+                }
+                continue;
+            }
+
             long loDay = timestampDriver.startOfDay(lo, 0);
             long hiDay = timestampDriver.startOfDay(hi, 0);
 
-            if (loDay == hiDay || ignoreMultiDay) {
-                // Single day OR precise date with duration - just check if start day matches
+            if (loDay == hiDay) {
+                // Single day - just check if start day matches
                 int dayOfWeek = timestampDriver.getDayOfWeek(lo) - 1; // 0-6
                 if ((dayFilterMask & (1 << dayOfWeek)) != 0) {
                     totalIntervals++;
@@ -1661,11 +1647,21 @@ public final class IntervalUtils {
             long lo = out.getQuick(readIdx);
             long hi = out.getQuick(readIdx + 1);
 
+            if (ignoreMultiDay || lo > hi) {
+                // Precise date with duration OR empty interval - keep entire interval if start day matches
+                int dayOfWeek = timestampDriver.getDayOfWeek(lo) - 1; // 0-6
+                if ((dayFilterMask & (1 << dayOfWeek)) != 0) {
+                    out.setQuick(writeIdx++, lo);
+                    out.setQuick(writeIdx++, hi);
+                }
+                continue;
+            }
+
             long loDay = timestampDriver.startOfDay(lo, 0);
             long hiDay = timestampDriver.startOfDay(hi, 0);
 
-            if (loDay == hiDay || ignoreMultiDay) {
-                // Single day OR precise date with duration - keep entire interval if start day matches
+            if (loDay == hiDay) {
+                // Single day - keep entire interval if start day matches
                 int dayOfWeek = timestampDriver.getDayOfWeek(lo) - 1; // 0-6
                 if ((dayFilterMask & (1 << dayOfWeek)) != 0) {
                     out.setQuick(writeIdx++, lo);
@@ -1675,15 +1671,22 @@ public final class IntervalUtils {
                 // Multi-day imprecise interval (year/month) - expand using strides
                 // For imprecise dates: lo is at midnight, hi is at end of last day
                 // No clamping needed since currentDay is always within [loDay, hiDay]
+                final long dayUnit = timestampDriver.fromDays(1);
                 int startDow = timestampDriver.getDayOfWeek(loDay) - 1; // 0-6
-                long currentDay = timestampDriver.addDays(loDay, daysToFirstMatch(startDow, dayFilterMask));
+                int firstStride = daysToFirstMatch(startDow, dayFilterMask);
+                if (loDay <= hiDay && Long.divideUnsigned(hiDay - loDay, dayUnit) >= firstStride) {
+                    long currentDay = timestampDriver.addDays(loDay, firstStride);
+                    while (true) {
+                        out.setQuick(writeIdx++, currentDay);
+                        out.setQuick(writeIdx++, timestampDriver.endOfDay(currentDay));
 
-                while (currentDay <= hiDay) {
-                    out.setQuick(writeIdx++, currentDay);
-                    out.setQuick(writeIdx++, timestampDriver.endOfDay(currentDay));
-
-                    int currentDow = timestampDriver.getDayOfWeek(currentDay) - 1;
-                    currentDay = timestampDriver.addDays(currentDay, nextMatchingDayStride(currentDow, dayFilterMask));
+                        int currentDow = timestampDriver.getDayOfWeek(currentDay) - 1;
+                        int stride = nextMatchingDayStride(currentDow, dayFilterMask);
+                        if (Long.divideUnsigned(hiDay - currentDay, dayUnit) < stride) {
+                            break;
+                        }
+                        currentDay = timestampDriver.addDays(currentDay, stride);
+                    }
                 }
             }
         }
@@ -1781,19 +1784,20 @@ public final class IntervalUtils {
         int currentSize = out.size();
 
         // Pre-parse timezone once outside the loop to avoid repeated parsing
-        long numericOffset;
         TimeZoneRules tzRules;
         DateLocale dateLocale = configuration.getDefaultDateLocale();
 
         try {
             long l = Dates.parseOffset(tz, tzLo, tzHi);
             if (l != Long.MIN_VALUE) {
-                // Numeric offset - convert minutes to timestamp units
-                numericOffset = timestampDriver.fromMinutes(Numbers.decodeLowInt(l));
-                // Numeric offset - simple subtraction loop
+                // Numeric offset - subtract offset minutes through timestampDriver so checked drivers catch overflow
+                final int offsetMinutes = Numbers.decodeLowInt(l);
                 for (int i = outSizeBeforeConversion; i < currentSize; i += 2) {
-                    out.setQuick(i, out.getQuick(i) - numericOffset);
-                    out.setQuick(i + 1, out.getQuick(i + 1) - numericOffset);
+                    long lo = out.getQuick(i);
+                    long hi = out.getQuick(i + 1);
+                    long shiftedLo = timestampDriver.add(lo, 'm', -offsetMinutes);
+                    out.setQuick(i, shiftedLo);
+                    out.setQuick(i + 1, lo > hi ? shiftedLo - 1 : timestampDriver.add(hi, 'm', -offsetMinutes));
                 }
             } else {
                 // Named timezone - get timezone rules
@@ -1807,22 +1811,30 @@ public final class IntervalUtils {
                     long hi = out.getQuick(i + 1);
 
                     long adjustedLo = lo;
-                    long adjustedHi = hi;
                     long gapDuration = tzRules.getDstGapOffset(lo);
                     if (gapDuration != 0) {
-                        // lo is in a DST gap - adjust both lo and hi forward by the same amount
-                        adjustedLo = lo + gapDuration;
-                        adjustedHi = hi + gapDuration;
-                    } else {
-                        // lo is not in a gap, but hi might be (edge case: interval spans gap boundary)
-                        gapDuration = tzRules.getDstGapOffset(hi);
-                        if (gapDuration != 0) {
-                            adjustedHi = hi + gapDuration;
-                        }
+                        // lo is in a DST gap - adjust lo forward
+                        adjustedLo = addSignedOffset(timestampDriver, lo, gapDuration);
                     }
-
-                    out.setQuick(i, timestampDriver.toUTC(adjustedLo, tzRules));
-                    out.setQuick(i + 1, timestampDriver.toUTC(adjustedHi, tzRules));
+                    long utcLo = timestampDriver.toUTC(adjustedLo, tzRules);
+                    out.setQuick(i, utcLo);
+                    if (lo > hi) {
+                        // Preserve empty interval at the converted UTC anchor without shifting hi == LONG_NULL
+                        out.setQuick(i + 1, utcLo - 1);
+                    } else {
+                        long adjustedHi = hi;
+                        if (gapDuration != 0) {
+                            // lo was in a DST gap - shift hi forward by the same amount to preserve width
+                            adjustedHi = addSignedOffset(timestampDriver, hi, gapDuration);
+                        } else {
+                            // lo is not in a gap, but hi might be (edge case: interval spans gap boundary)
+                            gapDuration = tzRules.getDstGapOffset(hi);
+                            if (gapDuration != 0) {
+                                adjustedHi = addSignedOffset(timestampDriver, hi, gapDuration);
+                            }
+                        }
+                        out.setQuick(i + 1, timestampDriver.toUTC(adjustedHi, tzRules));
+                    }
                 }
             }
         } catch (NumericException e) {
@@ -1909,7 +1921,8 @@ public final class IntervalUtils {
             LongList irList,
             StringSink parseSink,
             LongList tmp,
-            int epochType
+            int epochType,
+            int maxIntervalsAfterMerge
     ) throws SqlException {
         // Every evaluate() emits all static intervals of the list, so the list keeps at most the cap
         // of them, as parseTickExpr() keeps a list within the cap.
@@ -1923,7 +1936,6 @@ public final class IntervalUtils {
         dateVarElements.clear();
         final int dateVarIntervalsPerElement = Math.max(1, timeOverrideCount);
         long dateVarIntervalCount = 0;
-        final int maxIntervalsAfterMerge = configuration.getSqlIntervalMaxIntervalsAfterMerge();
         final int mergeThreshold = configuration.getSqlIntervalIncrementalMergeThreshold();
         int elemCount = 0;
         int depth = 0;
@@ -2059,7 +2071,8 @@ public final class IntervalUtils {
             LongList irList,
             StringSink parseSink,
             LongList tmp,
-            int epochType
+            int epochType,
+            int maxIntervalsAfterMerge
     ) throws SqlException {
         if (isBareVar) {
             compileBareVarElement(effectiveSeq, elemListLo, elemListHi, position, irList);
@@ -2070,7 +2083,7 @@ public final class IntervalUtils {
                 elemListLo, elemListHi,
                 timeLo, timeHi, timeOverrideCount, tzMarkerPos, durationSemicolon, durationHi, tzContentHi,
                 dayFilterMask, exchangeSchedule, numericTzOffset, tzRules,
-                position, irList, parseSink, tmp, epochType
+                position, irList, parseSink, tmp, epochType, maxIntervalsAfterMerge
         );
     }
 
@@ -2204,10 +2217,16 @@ public final class IntervalUtils {
             long hi = tmp.getQuick(r + 1);
             long loDay = timestampDriver.startOfDay(lo, 0);
             long hiDay = timestampDriver.startOfDay(hi, 0);
+            if (loDay == Numbers.LONG_NULL) {
+                loDay = timestampDriver.addDays(loDay, 0);
+            }
             long currentDay = loDay;
             while (currentDay <= hiDay) {
                 if (effectiveDayMask == 0 || (effectiveDayMask & (1 << (timestampDriver.getDayOfWeek(currentDay) - 1))) != 0) {
                     tmp.add(currentDay);
+                }
+                if (currentDay >= hiDay) {
+                    break;
                 }
                 currentDay = timestampDriver.addDays(currentDay, 1);
             }
@@ -2235,15 +2254,16 @@ public final class IntervalUtils {
             parseSink.put('-');
             appendPaddedInt(parseSink, dayOfMonth, 2);
 
-            // Append time override (same suffix logic as compileStaticElement)
+            // Append time override (same suffix logic as compileStaticElement).
+            // When an exchange schedule is present, duration is applied in Phase 4 after filtering.
             if (tzMarkerPos >= 0) {
                 parseSink.put(effectiveSeq, timeLo, tzMarkerPos);
-            } else if (durationSemicolon >= 0) {
+            } else if (durationSemicolon >= 0 && exchangeSchedule == null) {
                 parseSink.put(effectiveSeq, timeLo, durationHi);
             } else {
                 parseSink.put(effectiveSeq, timeLo, timeHi);
             }
-            if (durationSemicolon >= 0 && tzMarkerPos >= 0) {
+            if (durationSemicolon >= 0 && tzMarkerPos >= 0 && exchangeSchedule == null) {
                 parseSink.put(effectiveSeq, tzContentHi, durationHi);
             }
 
@@ -2366,23 +2386,26 @@ public final class IntervalUtils {
             return;
         }
 
-        // Build the full element string: date + time override + duration suffix
+        // Build the full element string: date + time override + optional duration suffix.
+        // When an exchange schedule is present, Phase 4 applies duration after filtering.
         parseSink.clear();
         parseSink.put(effectiveSeq, es, ee);
         int dateLimInSink = parseSink.length();
         if (timeLo < timeHi) {
             if (tzMarkerPos >= 0) {
                 parseSink.put(effectiveSeq, timeLo, tzMarkerPos);
-            } else if (durationSemicolon >= 0) {
+            } else if (durationSemicolon >= 0 && exchangeSchedule == null) {
                 parseSink.put(effectiveSeq, timeLo, durationHi);
             } else {
                 parseSink.put(effectiveSeq, timeLo, timeHi);
             }
         }
-        if (durationSemicolon >= 0 && tzMarkerPos >= 0) {
-            parseSink.put(effectiveSeq, tzContentHi, durationHi);
-        } else if (durationSemicolon >= 0 && timeLo >= timeHi) {
-            parseSink.put(effectiveSeq, durationSemicolon, durationHi);
+        if (exchangeSchedule == null) {
+            if (durationSemicolon >= 0 && tzMarkerPos >= 0) {
+                parseSink.put(effectiveSeq, tzContentHi, durationHi);
+            } else if (durationSemicolon >= 0 && timeLo >= timeHi) {
+                parseSink.put(effectiveSeq, durationSemicolon, durationHi);
+            }
         }
 
         // the intervals of the element start after those of the earlier static elements
@@ -2580,8 +2603,17 @@ public final class IntervalUtils {
             long hiDay,
             int dayFilterMask
     ) {
+        if (loDay == Numbers.LONG_NULL) {
+            loDay = timestampDriver.addDays(loDay, 0);
+        }
+        if (hiDay == Numbers.LONG_NULL) {
+            hiDay = timestampDriver.addDays(hiDay, 0);
+        }
+        if (loDay > hiDay) {
+            return 0;
+        }
         // Total days in range (inclusive)
-        int totalDays = (int) ((hiDay - loDay) / timestampDriver.fromDays(1)) + 1;
+        int totalDays = (int) Long.divideUnsigned(hiDay - loDay, timestampDriver.fromDays(1)) + 1;
 
         // Full weeks contribute Integer.bitCount(mask) matching days each
         int fullWeeks = totalDays / 7;
@@ -3568,7 +3600,7 @@ public final class IntervalUtils {
         }
 
         // Day-based range: iterate from start to end by days
-        startTimestamp = startDay;
+        startTimestamp = startDay == Numbers.LONG_NULL ? timestampDriver.addDays(startDay, 0) : startDay;
         endTimestamp = endDay;
 
         // Determine if business day range (end expression ends with "bd")
@@ -3582,20 +3614,50 @@ public final class IntervalUtils {
             suffixAfterRangeHi = elementEnd;
         }
 
+        // O(1) fast path for contiguous whole-day ranges (mirroring CompiledTickExpression.emitRange):
+        // either no suffix at all, or only a fixed numeric timezone offset (e.g., @+02:00).
+        if (!isBusinessDayRange && suffixAfterRangeLo < 0 && dayFilterMask == 0 && startTimestamp <= endTimestamp) {
+            if (suffixStart >= lim && globalTzMarker < 0) {
+                out.add(startTimestamp, timestampDriver.endOfDay(endTimestamp));
+                return;
+            }
+            if (globalTzMarker == suffixStart && globalTzHi == lim
+                    && Dates.parseOffset(seq, globalTzLo, globalTzHi) != Long.MIN_VALUE) {
+                final int outSizeBeforeInterval = out.size();
+                out.add(startTimestamp, timestampDriver.endOfDay(endTimestamp));
+                applyTimezoneToIntervals(timestampDriver, configuration, out, outSizeBeforeInterval, seq, globalTzLo, globalTzHi, errorPos);
+                return;
+            }
+        }
+
         // Iterate from start to end, generating dates
         StringSink dateVarSink = tlDateVarSink.get();
         long currentTimestamp = startTimestamp;
         long previousTimestamp = currentTimestamp - 1; // For infinite loop protection
+        long processedDays = 0;
 
         while (currentTimestamp <= endTimestamp) {
             // Safety check: addDays always advances the timestamp, so this should never trigger
             assert currentTimestamp > previousTimestamp : "Date range iteration not advancing";
             previousTimestamp = currentTimestamp;
 
+            // Cap raw day iterations so huge non-contiguous ranges (e.g. @TZ, #Mon, per-element #XNYS,
+            // or bd ranges whose incremental merge keeps intervalCount small) cannot hang CPU.
+            if (++processedDays > 8192L) {
+                final int maxIntervalsAfterMerge = configuration.getSqlIntervalMaxIntervalsAfterMerge();
+                if (processedDays > Math.max((long) maxIntervalsAfterMerge, 1024L) * 8L) {
+                    throw SqlException.$(errorPos, "Date range expansion produces too many intervals (max ")
+                            .put(maxIntervalsAfterMerge).put(')');
+                }
+            }
+
             int dow = timestampDriver.getDayOfWeek(currentTimestamp);
 
             // For business day ranges, skip weekends
             if (isBusinessDayRange && (dow == SATURDAY || dow == SUNDAY)) {
+                if (currentTimestamp >= endTimestamp) {
+                    break;
+                }
                 currentTimestamp = timestampDriver.addDays(currentTimestamp, 1);
                 continue;
             }
@@ -3790,6 +3852,9 @@ public final class IntervalUtils {
             }
 
             // Move to next day
+            if (currentTimestamp >= endTimestamp) {
+                break;
+            }
             currentTimestamp = timestampDriver.addDays(currentTimestamp, 1);
         }
     }
@@ -4833,6 +4898,45 @@ public final class IntervalUtils {
         throw SqlException.$(position, "Invalid day name: ").put(seq, lo, hi);
     }
 
+    private static void expandDateListWithExchange(
+            TimestampDriver timestampDriver,
+            CairoConfiguration configuration,
+            CharSequence seq,
+            int lo,
+            int lim,
+            int position,
+            LongList out,
+            StringSink dateSink,
+            int outSize,
+            int dayFilterMask,
+            @Nullable LongList exchangeSchedule,
+            long nowTimestamp,
+            int epochType
+    ) throws SqlException {
+        int expandLim = lim;
+        int globalSemicolon = -1;
+        if (exchangeSchedule != null) {
+            globalSemicolon = findDurationSemicolon(seq, lo, lim);
+            if (globalSemicolon >= 0) {
+                expandLim = globalSemicolon;
+            }
+        }
+        try {
+            expandDateList(
+                    timestampDriver, configuration, seq, lo, expandLim,
+                    position, out, dateSink, outSize, dayFilterMask, nowTimestamp, epochType
+            );
+            if (exchangeSchedule != null) {
+                applyExchangeFilterAndDuration(timestampDriver, exchangeSchedule, out, outSize, seq,
+                        globalSemicolon >= 0 ? globalSemicolon + 1 : -1, lim, position);
+            }
+            mergeAndValidateIntervals(configuration, out, outSize, position);
+        } catch (SqlException e) {
+            out.setPos(outSize);
+            throw e;
+        }
+    }
+
     private static void parseSubPrecisionTickExpr(
             TimestampDriver timestampDriver,
             CairoConfiguration configuration,
@@ -4843,12 +4947,12 @@ public final class IntervalUtils {
             LongList out,
             StringSink sink,
             long nowTimestamp,
-            int epochType
+            int epochType,
+            TimestampDriver subPrecisionDriver
     ) throws SqlException {
         final int outSize = out.size();
-        final TimestampDriver nanos = NanosTimestampDriver.INSTANCE;
-        parseTickExpr(nanos, configuration, seq, lo, lim, position, out, sink,
-                nanos.from(nowTimestamp, timestampDriver.getTimestampType()), epochType);
+        parseTickExpr(subPrecisionDriver, configuration, seq, lo, lim, position, out, sink,
+                subPrecisionDriver.from(nowTimestamp, timestampDriver.getTimestampType()), epochType, subPrecisionDriver);
         int write = outSize;
         for (int read = outSize, n = out.size(); read < n; read += 2) {
             final long ceil = timestampDriver.ceilFrom(out.getQuick(read), ColumnType.TIMESTAMP_NANO);
@@ -4859,6 +4963,56 @@ public final class IntervalUtils {
             }
         }
         out.setPos(write);
+    }
+
+    /**
+     * Adds business days (skipping Saturday=6 and Sunday=7) in O(1) time.
+     */
+    static long addBusinessDays(TimestampDriver timestampDriver, long timestamp, int businessDays) {
+        if (timestamp == Numbers.LONG_NULL) {
+            return timestampDriver.addDays(timestamp, 0);
+        }
+        if (businessDays == 0) {
+            return timestamp;
+        }
+        final int direction = businessDays > 0 ? 1 : -1;
+        long remaining = Math.abs((long) businessDays);
+        long result = timestamp;
+        int dow = timestampDriver.getDayOfWeek(result);
+        if (dow == 6 || dow == 7) {
+            final int step = direction > 0 ? (dow == 6 ? 2 : 1) : (dow == 6 ? -1 : -2);
+            result = timestampDriver.addDays(result, step);
+            dow = direction > 0 ? 1 : 5;
+            remaining--;
+        }
+        // From any weekday (1..5), every 5 business days is 1 calendar week (7 days).
+        final long fullWeeks = remaining / 5L;
+        if (fullWeeks > 0) {
+            result = timestampDriver.addWeeks(result, (int) (direction * fullWeeks));
+        }
+        final int tail = (int) (remaining % 5L);
+        if (tail > 0) {
+            final int calDays = direction > 0
+                    ? (dow + tail > 5 ? tail + 2 : tail)
+                    : (dow - tail < 1 ? -(tail + 2) : -tail);
+            result = timestampDriver.addDays(result, calDays);
+        }
+        return result;
+    }
+
+    static long addSignedOffset(TimestampDriver timestampDriver, long ts, long offset) {
+        if (offset == 0 && ts != Numbers.LONG_NULL) {
+            return ts;
+        }
+        final long secUnit = timestampDriver.fromSeconds(1);
+        final int secs = (int) (offset / secUnit);
+        final int rem = (int) (offset % secUnit);
+        long adjusted = (secs != 0 || rem == 0) ? timestampDriver.add(ts, 's', secs) : ts;
+        if (rem != 0) {
+            final char subSecUnit = ColumnType.isTimestampNano(timestampDriver.getTimestampType()) ? 'n' : 'u';
+            adjusted = timestampDriver.add(adjusted, subSecUnit, rem);
+        }
+        return adjusted;
     }
 
     static int append(LongList list, int writePoint, long lo, long hi) {
@@ -4917,7 +5071,7 @@ public final class IntervalUtils {
         // Schedule is sorted chronologically as [lo0, hi0, lo1, hi1, ...] in microseconds.
         // We need the first interval whose hi >= queryLo (after conversion) and
         // the last interval whose lo <= queryHi (after conversion).
-        boolean isNanos = timestampDriver == NanosTimestampDriver.INSTANCE;
+        boolean isNanos = ColumnType.isTimestampNano(timestampDriver.getTimestampType());
         // Convert query bounds to microseconds for comparison with the schedule.
         // queryLo: round down (floor) so we don't miss an overlapping schedule interval.
         // queryHi: round up (ceil) so we don't miss a schedule interval that starts

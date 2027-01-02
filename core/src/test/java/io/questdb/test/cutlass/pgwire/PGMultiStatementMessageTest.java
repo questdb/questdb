@@ -229,7 +229,7 @@ public class PGMultiStatementMessageTest extends BasePGTest {
                     );
                     Assert.fail();
                 } catch (PSQLException e) {
-                    TestUtils.assertContains(e.getMessage(), "ERROR: unexpected token [test]");
+                    TestUtils.assertContains(e.getMessage(), "ERROR: FROM expected");
                 }
 
                 boolean hasResult = statement.execute("select * from test; ");
@@ -253,7 +253,7 @@ public class PGMultiStatementMessageTest extends BasePGTest {
                             "DELETE FROM testB;");
                     assertExceptionNoLeakCheck("PSQLException should be thrown");
                 } catch (PSQLException e) {
-                    TestUtils.assertContains(e.getMessage(), "ERROR: unexpected token [FROM]");
+                    TestUtils.assertContains(e.getMessage(), "ERROR: WHERE expected");
                 }
 
                 boolean hasResult = statement.execute("select * from testA; select  *from testB;");
@@ -519,8 +519,8 @@ public class PGMultiStatementMessageTest extends BasePGTest {
                         "DELETE FROM mytable3;");
                 Assert.fail();
             } catch (PSQLException e) {
-                int expectedPos = mode == SIMPLE || mode == EXTENDED_FOR_PREPARED ? 115 : 9;
-                assertEquals("ERROR: unexpected token [FROM]\n  Position: " + expectedPos, e.getMessage());
+                int expectedPos = mode == SIMPLE || mode == EXTENDED_FOR_PREPARED ? 128 : 22;
+                assertEquals("ERROR: WHERE expected\n  Position: " + expectedPos, e.getMessage());
             }
             boolean hasResult = statement.execute("select * from mytable;");
             assertResults(statement, hasResult, data(row(1L), row(2L)));
@@ -590,8 +590,8 @@ public class PGMultiStatementMessageTest extends BasePGTest {
                         "INSERT INTO test VALUES (21, 'x');");
                 assertExceptionNoLeakCheck("PSQLException should be thrown");
             } catch (PSQLException e) {
-                int expectedPos = mode == SIMPLE || mode == EXTENDED_FOR_PREPARED ? 94 : 9;
-                assertEquals("ERROR: unexpected token [FROM]\n  Position: " + expectedPos, e.getMessage());
+                int expectedPos = mode == SIMPLE || mode == EXTENDED_FOR_PREPARED ? 103 : 18;
+                assertEquals("ERROR: WHERE expected\n  Position: " + expectedPos, e.getMessage());
             }
 
             boolean hasResult = statement.execute("select * from test; ");
@@ -616,8 +616,8 @@ public class PGMultiStatementMessageTest extends BasePGTest {
                         "INSERT INTO testA VALUES (21, 'x');");
                 assertExceptionNoLeakCheck("PSQLException should be thrown");
             } catch (PSQLException e) {
-                int expectedPos = mode == SIMPLE || mode == EXTENDED_FOR_PREPARED ? 178 : 9;
-                assertEquals("ERROR: unexpected token [FROM]\n  Position: " + expectedPos, e.getMessage());
+                int expectedPos = mode == SIMPLE || mode == EXTENDED_FOR_PREPARED ? 188 : 19;
+                assertEquals("ERROR: WHERE expected\n  Position: " + expectedPos, e.getMessage());
             }
 
             boolean hasResult = statement.execute("select * from testA; select * from testB; ");
@@ -762,8 +762,8 @@ public class PGMultiStatementMessageTest extends BasePGTest {
                         "COMMIT; " +
                         "INSERT INTO test VALUES (20, 'z');");
             } catch (PSQLException e) {
-                int expectedPos = mode == SIMPLE || mode == EXTENDED_FOR_PREPARED ? 86 : 9;
-                assertEquals("ERROR: unexpected token [FROM]\n  Position: " + expectedPos, e.getMessage());
+                int expectedPos = mode == SIMPLE || mode == EXTENDED_FOR_PREPARED ? 95 : 18;
+                assertEquals("ERROR: WHERE expected\n  Position: " + expectedPos, e.getMessage());
             }
 
             boolean hasResult = statement.execute("select * from test; ");
@@ -786,8 +786,8 @@ public class PGMultiStatementMessageTest extends BasePGTest {
                         "DELETE FROM testA; " +
                         "INSERT INTO testA VALUES (20, 'z');");
             } catch (PSQLException e) {
-                int expectedPos = mode == SIMPLE || mode == EXTENDED_FOR_PREPARED ? 158 : 9;
-                assertEquals("ERROR: unexpected token [FROM]\n  Position: " + expectedPos, e.getMessage());
+                int expectedPos = mode == SIMPLE || mode == EXTENDED_FOR_PREPARED ? 168 : 19;
+                assertEquals("ERROR: WHERE expected\n  Position: " + expectedPos, e.getMessage());
             }
 
             boolean hasResult = statement.execute("select * from testA; select * from testB;");

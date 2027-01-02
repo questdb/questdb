@@ -1041,6 +1041,13 @@ public class QueryModel implements Mutable, ExecutionModel, Sinkable {
             toSink0(sink, false);
         } else if (modelType == ExecutionModel.UPDATE) {
             updateToSink(sink);
+        } else if (modelType == ExecutionModel.DELETE) {
+            sink.putAscii("delete from ");
+            tableNameExpr.toSink(sink);
+            if (nestedModel != null && nestedModel.getWhereClause() != null) {
+                sink.putAscii(" where ");
+                nestedModel.getWhereClause().toSink(sink);
+            }
         }
     }
 

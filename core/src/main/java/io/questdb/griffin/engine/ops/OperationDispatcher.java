@@ -268,27 +268,31 @@ public abstract class OperationDispatcher<T extends AbstractOperation> {
         if (isWriteRefused(forceWalBypass)) {
             throw CairoException.readOnlyAccess();
         }
-        if (!SuspensionScope.hasAnyRoleSwitchLock()) {
-            writer.awaitPublicationReady();
+        try {
+            if (!SuspensionScope.hasAnyRoleSwitchLock()) {
+                writer.awaitPublicationReady();
+            }
+            return engine.getDeltaTableCoordinator().runUnderRoleFence(
+                    () -> {
+                        // Authoritative in-lock re-check against the role flip, which holds the WRITE side of this
+                        // lock around the REPLICA flag publish. apply() runs inside the read hold so the flip cannot
+                        // interleave (its write acquire waits), while other commits share the read side.
+                        if (isWriteRefused(forceWalBypass)) {
+                            throw CairoException.readOnlyAccess();
+                        }
+                        firePreApplyObserver();
+                        if (forceWalBypass && writer instanceof TableWriter tableWriter
+                                && tableWriter.getTableToken().isWal()
+                                && tableWriter.getMetadata().getWriteMode() == TableWriteMode.DELTA_RUNS) {
+                            throw CairoException.nonCritical().put("force WAL bypass is not supported for Delta tables");
+                        }
+                        return apply(operation, writer);
+                    },
+                    writer::awaitPublicationReady
+            );
+        } finally {
+            writer.cancelPublicationWait();
         }
-        return engine.getDeltaTableCoordinator().runUnderRoleFence(
-                () -> {
-                    // Authoritative in-lock re-check against the role flip, which holds the WRITE side of this
-                    // lock around the REPLICA flag publish. apply() runs inside the read hold so the flip cannot
-                    // interleave (its write acquire waits), while other commits share the read side.
-                    if (isWriteRefused(forceWalBypass)) {
-                        throw CairoException.readOnlyAccess();
-                    }
-                    firePreApplyObserver();
-                    if (forceWalBypass && writer instanceof TableWriter tableWriter
-                            && tableWriter.getTableToken().isWal()
-                            && tableWriter.getMetadata().getWriteMode() == TableWriteMode.DELTA_RUNS) {
-                        throw CairoException.nonCritical().put("force WAL bypass is not supported for Delta tables");
-                    }
-                    return apply(operation, writer);
-                },
-                writer::awaitPublicationReady
-        );
     }
 
     private boolean isWriteRefused(boolean forceWalBypass) {

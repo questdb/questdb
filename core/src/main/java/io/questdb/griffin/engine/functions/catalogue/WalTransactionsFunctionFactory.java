@@ -55,6 +55,7 @@ import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 
 import static io.questdb.cairo.wal.WalUtils.WAL_SEQUENCER_FORMAT_VERSION_V2;
+import static io.questdb.cairo.wal.seq.TableTransactionLogFile.STRUCTURAL_CHANGE_WAL_ID;
 
 public class WalTransactionsFunctionFactory implements FunctionFactory {
     private static final RecordMetadata METADATA;
@@ -311,8 +312,11 @@ public class WalTransactionsFunctionFactory implements FunctionFactory {
 
                 @Override
                 public short getShort(int col) {
-                    if (col == alterCommandTypeColumn && logCursor.getVersion() == WAL_SEQUENCER_FORMAT_VERSION_V2
-                            && logCursor.getTxnRowCount() == 0) {
+                    if (col == alterCommandTypeColumn
+                            && logCursor.getVersion() == WAL_SEQUENCER_FORMAT_VERSION_V2
+                            && logCursor.getTxnRowCount() == 0
+                            && (logCursor.getWalId() == STRUCTURAL_CHANGE_WAL_ID
+                            || (logCursor.isPacked() && logCursor.getTxnMaxTimestamp() == 0L && logCursor.getTxnMinTimestamp() > 0L))) {
                         return (short) logCursor.getTxnMinTimestamp();
                     }
 

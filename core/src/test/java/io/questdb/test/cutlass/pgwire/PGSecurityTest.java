@@ -148,17 +148,9 @@ public class PGSecurityTest extends BasePGTest {
 
     @Test
     public void testDisallowDelete() throws Exception {
-        // we don't support DELETE yet. this test exists as a reminder to check read-only security context is honoured
-        // when/if DELETE is implemented.
         assertMemoryLeak(() -> {
             execute("create table src (ts TIMESTAMP)");
-            try {
-                executeWithPg("delete from src");
-                assertExceptionNoLeakCheck("It appears delete are implemented. Please change this test to check DELETE are refused with the read-only context");
-            } catch (PSQLException e) {
-                // the parser does not support DELETE
-                assertContains(e.getMessage(), "unexpected token [from]");
-            }
+            assertQueryDisallowed("delete from src where ts = 0");
         });
     }
 

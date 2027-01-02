@@ -40,6 +40,7 @@ import io.questdb.test.griffin.fuzz.types.SymbolType;
 import io.questdb.test.griffin.fuzz.types.TimestampType;
 import io.questdb.test.griffin.fuzz.types.VarcharKeyType;
 import io.questdb.test.griffin.fuzz.types.VarcharType;
+import org.junit.Assert;
 
 import java.time.LocalDate;
 import java.time.ZoneOffset;
@@ -130,6 +131,16 @@ public final class FuzzTableFactory {
     }
 
     public FuzzTable create(Rnd rnd, String primaryName, SqlExecutor executor, Runnable drainWal) throws SqlException {
+        return create(rnd, primaryName, executor, drainWal, null);
+    }
+
+    public FuzzTable create(
+            Rnd rnd,
+            String primaryName,
+            SqlExecutor executor,
+            Runnable drainWal,
+            DeltaShadowHooks shadowHooks
+    ) throws SqlException {
         String shadowName = primaryName + "_shadow";
         ObjList<FuzzColumn> primaryColumns = buildColumnList(rnd);
         ObjList<FuzzColumn> shadowColumns = mirrorColumns(rnd, primaryColumns);
@@ -171,7 +182,7 @@ public final class FuzzTableFactory {
         } else {
             applyParquetConversion(primaryName, primaryParquet, executor);
             drainWal.run();
-            copyIntoDeltaShadow(shadowRnd, primaryName, shadowName, executor, drainWal);
+            copyIntoDeltaShadow(shadowRnd, primaryName, shadowName, shadowColumns, executor, drainWal, shadowHooks);
             shadowParquet = new ParquetConversion(ParquetMode.NONE, null);
         }
 
@@ -422,16 +433,53 @@ public final class FuzzTableFactory {
         return dml.toString();
     }
 
+    private String buildExtraDeleteInsertDml(
+            String tableName,
+            ObjList<FuzzColumn> columns,
+            long tsOffsetMicros,
+            long tsStepMicros,
+            int rowCount,
+            String markerColumn,
+            String markerLiteral
+    ) {
+        StringSink dml = new StringSink();
+        dml.put("INSERT INTO ").put(tableName).put(" SELECT ");
+        for (int i = 0, n = columns.size(); i < n; i++) {
+            if (i > 0) {
+                dml.put(", ");
+            }
+            FuzzColumn c = columns.getQuick(i);
+            if (c.getName().equals(TS_COLUMN)) {
+                dml.put("timestamp_sequence(to_timestamp('").put(config.getTsStart())
+                        .put("', 'yyyy-MM-dd') + ").put(tsOffsetMicros).put("L, ")
+                        .put(tsStepMicros).put("L)");
+            } else if (c.getName().equals(markerColumn)) {
+                dml.put(markerLiteral);
+            } else {
+                dml.put(c.getType().getRndCall());
+            }
+            dml.put(' ').put(c.getName());
+        }
+        dml.put(" FROM long_sequence(").put(rowCount).put(')');
+        return dml.toString();
+    }
+
     /**
      * Copies the primary's rows into the Delta shadow as 3 to 8 transactions over shuffled timestamp
-     * ranges, so a partition gets several Runs and late rows land in earlier days.
+     * ranges, so a partition gets several Runs and late rows land in earlier days. When shadow
+     * DELETE fuzzing is enabled, also inserts extra rows on quarter-step timestamps (disjoint from
+     * the primary's whole-step and half-step timestamps) and deletes them between chunks and at
+     * the tail so every query reads through pending DELETEs (over compacted Base rows as well as
+     * residual Runs when {@code shadowHooks} compacts first).
      */
     private void copyIntoDeltaShadow(
             Rnd rnd,
             String primaryName,
             String shadowName,
+            ObjList<FuzzColumn> shadowColumns,
             SqlExecutor executor,
-            Runnable drainWal
+            Runnable drainWal,
+            DeltaShadowHooks shadowHooks
     ) throws SqlException {
         int numRows = config.getRowsPerTable();
         int numChunks = 3 + rnd.nextInt(6);
@@ -462,6 +510,10 @@ public final class FuzzTableFactory {
             order[j] = tmp;
         }
 
+        final boolean isDeleteEnabled = config.isShadowDeltaDeleteEnabled();
+        final int deleteAfterChunk = isDeleteEnabled ? rnd.nextInt(numChunks - 1) : -1;
+        final boolean isCompactBeforeDelete = isDeleteEnabled && shadowHooks != null && rnd.nextBoolean();
+
         for (int i = 0; i < numChunks; i++) {
             int chunk = order[i];
             // Boundaries sit on row steps; the first and last chunks are open-ended.
@@ -477,6 +529,86 @@ public final class FuzzTableFactory {
             }
             executor.execute("INSERT INTO " + shadowName + " SELECT * FROM " + primaryName + where);
             drainWal.run();
+
+            if (i == deleteAfterChunk) {
+                insertAndDeleteShadowExtras(
+                        rnd,
+                        shadowName,
+                        shadowColumns,
+                        numRows,
+                        config.getStepMicros() / 4,
+                        INT_JOIN_KEY_COLUMN,
+                        "-1",
+                        isCompactBeforeDelete,
+                        executor,
+                        drainWal,
+                        shadowHooks
+                );
+            }
+        }
+
+        if (isDeleteEnabled) {
+            // Second pending DELETE after the remaining chunks so post-compaction Run rows are covered too.
+            insertAndDeleteShadowExtras(
+                    rnd,
+                    shadowName,
+                    shadowColumns,
+                    numRows,
+                    3L * (config.getStepMicros() / 4),
+                    LONG_JOIN_KEY_COLUMN,
+                    "-1L",
+                    false,
+                    executor,
+                    drainWal,
+                    shadowHooks
+            );
+        }
+    }
+
+    private void insertAndDeleteShadowExtras(
+            Rnd rnd,
+            String shadowName,
+            ObjList<FuzzColumn> shadowColumns,
+            int numRows,
+            long quarterOffsetMicros,
+            String markerColumn,
+            String markerLiteral,
+            boolean isCompactBeforeDelete,
+            SqlExecutor executor,
+            Runnable drainWal,
+            DeltaShadowHooks shadowHooks
+    ) throws SqlException {
+        final int stride = Math.max(1, numRows / (4 + rnd.nextInt(8)));
+        final int extraRows = (numRows + stride - 1) / stride;
+        final long rowsBefore = shadowHooks != null ? shadowHooks.countRows(shadowName) : -1;
+        executor.execute(buildExtraDeleteInsertDml(
+                shadowName,
+                shadowColumns,
+                quarterOffsetMicros,
+                (long) stride * config.getStepMicros(),
+                extraRows,
+                markerColumn,
+                markerLiteral
+        ));
+        drainWal.run();
+        if (shadowHooks != null) {
+            Assert.assertEquals(
+                    "extra shadow rows before DELETE [table=" + shadowName + ']',
+                    rowsBefore + extraRows,
+                    shadowHooks.countRows(shadowName)
+            );
+            if (isCompactBeforeDelete) {
+                shadowHooks.compact(shadowName);
+            }
+        }
+        executor.execute("DELETE FROM " + shadowName + " WHERE " + markerColumn + " = -1");
+        drainWal.run();
+        if (shadowHooks != null) {
+            Assert.assertEquals(
+                    "shadow rows hidden by DELETE [table=" + shadowName + ", expectedRemoved=" + extraRows + ']',
+                    rowsBefore,
+                    shadowHooks.countRows(shadowName)
+            );
         }
     }
 
@@ -601,6 +733,12 @@ public final class FuzzTableFactory {
         return LocalDate.parse(config.getTsStart(), DateTimeFormatter.ISO_LOCAL_DATE)
                 .atStartOfDay().toInstant(ZoneOffset.UTC)
                 .plusMillis(config.getStepMicros() / 1000 * row).toString();
+    }
+
+    public interface DeltaShadowHooks {
+        void compact(String tableName) throws SqlException;
+
+        long countRows(String tableName) throws SqlException;
     }
 
     @FunctionalInterface

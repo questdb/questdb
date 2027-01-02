@@ -108,6 +108,8 @@ import io.questdb.griffin.engine.ops.CreateTableOperation;
 import io.questdb.griffin.engine.ops.CreateTableOperationBuilder;
 import io.questdb.griffin.engine.ops.CreateViewOperation;
 import io.questdb.griffin.engine.ops.CreateViewOperationBuilder;
+import io.questdb.griffin.engine.ops.DeleteOperation;
+import io.questdb.griffin.engine.ops.DeletePredicatePlan;
 import io.questdb.griffin.engine.ops.DropAllOperation;
 import io.questdb.griffin.engine.ops.GenericDropOperation;
 import io.questdb.griffin.engine.ops.GenericDropOperationBuilder;
@@ -263,6 +265,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     private boolean closed = false;
     // Created on first use, see isColumnNamedInExpiryPolicy().
     private GenericLexer expiryPolicyLexer;
+    private boolean inLegacyCompileBatch;
     // Test switches of the code generator, which legacyCompiler() passes on to every legacy compiler this one leases.
     private boolean isFullFatJoins = false;
     private boolean isJitNullChecksEnabled = true;
@@ -572,11 +575,9 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
 
     @Override
     public void clear() {
-        remainingRecompileAttempts = maxRecompileAttempts;
         try {
-            clearExceptSqlText();
+            clearKeepingLegacyCompiler();
         } finally {
-            sqlText = null;
             legacyCompiler = Misc.free(legacyCompiler);
         }
     }
@@ -690,10 +691,15 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     @Override
     @NotNull
     public CompiledQuery compile(@NotNull CharSequence sqlText, @NotNull SqlExecutionContext executionContext) throws SqlException {
-        if (configuration.isSqlLegacyPlannerEnabled()) {
+        if (!inLegacyCompileBatch && configuration.isSqlLegacyPlannerEnabled() && !isDeleteStatement(sqlText)) {
             return legacyCompiler().compile(sqlText, executionContext);
         }
-        clear();
+        if (inLegacyCompileBatch) {
+            // Preserve the active legacyCompiler lease when legacy.compileBatch() delegates a DELETE back to owner.
+            clearKeepingLegacyCompiler();
+        } else {
+            clear();
+        }
         // these are quick executions that do not require building of a model
         lexer.of(sqlText);
         isSingleQueryMode = true;
@@ -742,7 +748,12 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             BatchCallback batchCallback
     ) throws Exception {
         if (configuration.isSqlLegacyPlannerEnabled()) {
-            legacyCompiler().compileBatch(batchText, executionContext, batchCallback, this);
+            inLegacyCompileBatch = true;
+            try {
+                legacyCompiler().compileBatch(batchText, executionContext, batchCallback, this);
+            } finally {
+                inLegacyCompileBatch = false;
+            }
             return;
         }
         clear();
@@ -3883,6 +3894,15 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         CairoException.rethrowCleanupFailure(failure);
     }
 
+    private void clearKeepingLegacyCompiler() {
+        remainingRecompileAttempts = maxRecompileAttempts;
+        try {
+            clearExceptSqlText();
+        } finally {
+            sqlText = null;
+        }
+    }
+
     // Reads from the bound plan of a materialized view's query what CREATE MATERIALIZED VIEW without a column list, a
     // TIMESTAMP clause or an INDEX clause takes from it besides its columns' names and types, for
     // putMatViewCreateColumns(), as CREATE reads it before optimisation. The view's SQL is passthrough for CREATE as it
@@ -5362,6 +5382,22 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                     rejectUpdateOnParquetPartitions(executionContext, tableToken, queryModel.getModelPosition());
                 }
                 break;
+            case ExecutionModel.DELETE: {
+                final QueryModel deleteQueryModel = (QueryModel) model;
+                executionContext.setStatementTargetTableName(deleteQueryModel.getTableName());
+                final TableToken deleteTableToken = executionContext.getTableToken(deleteQueryModel.getTableName());
+                if (!executionContext.getSecurityContext().isTableVisible(deleteTableToken)) {
+                    throw CairoException.tableDoesNotExist(deleteQueryModel.getTableName());
+                }
+                executionContext.getSecurityContext().authorizeTableDelete(deleteTableToken);
+                if (!deleteTableToken.isDelta()) {
+                    throw SqlException.position(deleteQueryModel.getModelPosition())
+                            .put("DELETE is only supported on Delta tables [table=")
+                            .put(deleteTableToken.getTableName())
+                            .put(']');
+                }
+                break;
+            }
             default:
                 break;
         }
@@ -5580,7 +5616,8 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             compileUsingModel(executionContext, beginNanos, generateProgressLogger);
         }
         final short type = compiledQuery.getType();
-        if ((type == CompiledQuery.ALTER || type == CompiledQuery.UPDATE) && !executionContext.isWalApplication()) {
+        if ((type == CompiledQuery.ALTER || type == CompiledQuery.UPDATE || type == CompiledQuery.DELETE)
+                && !executionContext.isWalApplication()) {
             compiledQuery.withSqlText(Chars.toString(sqlText));
         }
         compiledQuery.withContext(executionContext);
@@ -6513,17 +6550,21 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                             if (engine.isReadOnlyMode()) {
                                 throw CairoException.readOnlyAccess();
                             }
-                            engine.getDeltaTableCoordinator().runUnderRoleFence(
-                                    () -> {
-                                        if (engine.isReadOnlyMode()) {
-                                            throw CairoException.readOnlyAccess();
-                                        }
-                                        engine.fireRoleSwitchMintObserver();
-                                        writer.truncateSoft();
-                                        return null;
-                                    },
-                                    writer::awaitPublicationReady
-                            );
+                            try {
+                                engine.getDeltaTableCoordinator().runUnderRoleFence(
+                                        () -> {
+                                            if (engine.isReadOnlyMode()) {
+                                                throw CairoException.readOnlyAccess();
+                                            }
+                                            engine.fireRoleSwitchMintObserver();
+                                            writer.truncateSoft();
+                                            return null;
+                                        },
+                                        writer::awaitPublicationReady
+                                );
+                            } finally {
+                                writer.cancelPublicationWait();
+                            }
                         } else {
                             // TRUNCATE queues no compile of the views over the table: a compile over the
                             // emptied table fails a view whose compile reads the rows, such as a PIVOT IN
@@ -6730,6 +6771,16 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                     ));
                     QueryProgress.logEnd(sqlId, sqlText, executionContext, beginNanos);
                     // update is delayed until operation execution (for non-wal tables) or pushed to wal job completely
+                    break;
+                case ExecutionModel.DELETE:
+                    QueryProgress.logStart(sqlId, sqlText, executionContext, false);
+                    checkVisibleViewModification(executionModel, executionContext);
+                    final QueryModel deleteQueryModel = (QueryModel) executionModel;
+                    final TableToken deleteTableToken = executionContext.getTableToken(deleteQueryModel.getTableName());
+                    try (TableRecordMetadata metadata = executionContext.getMetadataForWrite(deleteTableToken)) {
+                        compiledQuery.ofDelete(generateDelete(deleteQueryModel, executionContext, metadata));
+                    }
+                    QueryProgress.logEnd(sqlId, sqlText, executionContext, beginNanos);
                     break;
                 case ExecutionModel.EXPLAIN:
                     QueryProgress.logStart(sqlId, sqlText, executionContext, false);
@@ -7887,6 +7938,34 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         return planner.generateExplain(innerModel, factory, model.getFormat());
     }
 
+    private DeleteOperation generateDelete(
+            QueryModel deleteQueryModel,
+            SqlExecutionContext executionContext,
+            TableRecordMetadata metadata
+    ) throws SqlException {
+        final TableToken tableToken = metadata.getTableToken();
+        DeletePredicatePlan predicatePlan = null;
+        try {
+            predicatePlan = DeletePredicatePlan.compile(
+                    functionParser,
+                    deleteQueryModel.getNestedModel().getWhereClause(),
+                    metadata,
+                    executionContext
+            );
+            final DeleteOperation operation = new DeleteOperation(
+                    tableToken,
+                    metadata.getTableId(),
+                    metadata.getMetadataVersion(),
+                    deleteQueryModel.getModelPosition(),
+                    predicatePlan
+            );
+            predicatePlan = null;
+            return operation;
+        } finally {
+            Misc.free(predicatePlan);
+        }
+    }
+
     // Master's planner throws TableReferenceOutOfDateException when a table it reads changes while
     // it optimises the view's SQL, and master's ViewCompilerJob compiled the view again on it.
     private RecordCursorFactory generateLegacyViewFactory(CharSequence viewSql, SqlExecutionContext executionContext) throws SqlException {
@@ -8068,6 +8147,12 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
 
     private boolean isCompatibleColumnTypeChange(int from, int to) {
         return columnConversionSupport[ColumnType.tagOf(from)][ColumnType.tagOf(to)];
+    }
+
+    private boolean isDeleteStatement(CharSequence sqlText) throws SqlException {
+        lexer.of(sqlText);
+        final CharSequence tok = SqlUtil.fetchNext(lexer);
+        return tok != null && isDeleteKeyword(tok);
     }
 
     // True when the SQL of a materialized view compiles under the explicit column name rules of CREATE

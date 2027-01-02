@@ -85,6 +85,7 @@ public class CompiledQueryTypeCodeTest {
         Assert.assertEquals(39, CompiledQuery.CREATE_LIVE_VIEW);
         Assert.assertEquals(40, CompiledQuery.EMPTY);
         Assert.assertEquals(41, CompiledQuery.COMPACT);
-        Assert.assertEquals(CompiledQuery.COMPACT, CompiledQuery.TYPES_COUNT);
+        Assert.assertEquals(42, CompiledQuery.DELETE);
+        Assert.assertEquals(CompiledQuery.DELETE, CompiledQuery.TYPES_COUNT);
     }
 }
