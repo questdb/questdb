@@ -46,6 +46,15 @@ final class ReadMemory {
         this.tracker = tracker;
     }
 
+    static long alignedSize(long bytes, long alignment) {
+        if (bytes <= 0) {
+            return 0;
+        }
+        // any memory starts at a multiple of a long
+        final long slack = alignment > Long.BYTES ? alignment : 0;
+        return (bytes + slack + SIZE_GRANULARITY - 1) & -SIZE_GRANULARITY;
+    }
+
     /**
      * Takes memory for {@code bytes}, from an address aligned to {@code alignment}: the same memory as before for a read
      * that takes half of it or more, new memory otherwise.
@@ -55,9 +64,7 @@ final class ReadMemory {
             free();
             return;
         }
-        // any memory starts at a multiple of a long
-        final long slack = alignment > Long.BYTES ? alignment : 0;
-        final long size = (bytes + slack + SIZE_GRANULARITY - 1) & -SIZE_GRANULARITY;
+        final long size = alignedSize(bytes, alignment);
         if (rawSize < size || rawSize > SHRINK_RATIO * size) {
             free();
             raw = Unsafe.malloc(size, MemoryTag.NATIVE_TABLE_READER, tracker);

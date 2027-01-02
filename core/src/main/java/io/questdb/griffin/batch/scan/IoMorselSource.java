@@ -674,13 +674,13 @@ final class IoMorselSource extends MorselReaderBase implements FileWindow.Listen
     public void limitWindowBytes(long bytes) {
         final long raw = budget.limit(bytes);
         if (raw >= 0L) {
-            storages.setByteLimit(raw);
+            storages.setByteLimit(warmStorageByteLimit(raw));
         }
     }
 
     @Override
     public void setWindowByteLimit(long bytes) {
-        storages.setByteLimit(budget.setBase(bytes));
+        storages.setByteLimit(warmStorageByteLimit(budget.setBase(bytes)));
     }
 
     @Override
@@ -1427,9 +1427,24 @@ final class IoMorselSource extends MorselReaderBase implements FileWindow.Listen
         ColumnWindow before = current != null ? current.window : null;
         if (before != null && served == before.getRowCount() && (!hasRoomAhead() || current.oversizedBytes > 0)) {
             // the window takes the memory of the one the source served, as the budget does not hold both
-            rest.of(scan.getIoReader(), scan.getQueue(), tracker, this, scan.isBackward(), 0, 0);
-            rest.keepRest(before);
-            before = rest;
+            final long restBytes = before.keepRestBytes();
+            if (restBytes > 0 && (!isMemoryLimited() || restBytes <= tracker.getAvailableBytes())) {
+                rest.of(scan.getIoReader(), scan.getQueue(), tracker, this, scan.isBackward(), 0, 0);
+                try {
+                    rest.keepRest(before);
+                    before = rest;
+                } catch (CairoException e) {
+                    if (isMemoryLimited() && e.isOutOfMemory()) {
+                        rest.close();
+                        before = null;
+                    } else {
+                        throw e;
+                    }
+                }
+            } else {
+                rest.close();
+                before = null;
+            }
             releaseCurrent();
         }
         final WindowStorage storage = takeStorage(byteLimit);
@@ -1861,6 +1876,15 @@ final class IoMorselSource extends MorselReaderBase implements FileWindow.Listen
         storage.open(tracker);
         storage.window.of(scan.getIoReader(), scan.getQueue(), tracker, this, scan.isBackward(), byteLimit, batchRows);
         return storage;
+    }
+
+    private long warmStorageByteLimit(long raw) {
+        if (raw <= 0L || isMemoryLimited()) {
+            return raw;
+        }
+        // Unlimited scans can overlap three half-budget windows (current, ahead, ahead2) whose aligned buffers
+        // exceed 1x raw; allow 2x raw in the warm pool so all three storages recycle without morsel-boundary thrash.
+        return raw > Long.MAX_VALUE / 2L ? Long.MAX_VALUE : raw * 2L;
     }
 
     /**

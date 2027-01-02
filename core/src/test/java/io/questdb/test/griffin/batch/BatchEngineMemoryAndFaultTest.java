@@ -1752,7 +1752,7 @@ public class BatchEngineMemoryAndFaultTest extends AbstractBatchEngineTest {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t (ts TIMESTAMP, k SYMBOL INDEX TYPE POSTING INCLUDE (s), s VARCHAR)"
                     + " TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
-            execute("INSERT INTO t SELECT timestamp_sequence(0, 1), 'A', lpad(x::varchar, 256, 'x') FROM long_sequence(20000)");
+            execute("INSERT INTO t SELECT timestamp_sequence(0, 1), CASE WHEN x <= 20000 THEN 'A' ELSE 'B' END, lpad(x::varchar, 256, 'x') FROM long_sequence(45000)");
             sqlExecutionContext.changePageFrameSizes(100_000, 100_000);
             final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
             sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
@@ -2736,8 +2736,17 @@ public class BatchEngineMemoryAndFaultTest extends AbstractBatchEngineTest {
                 ((SqlExecutionContextImpl) sqlExecutionContext).with(previous);
                 sqlExecutionContext.setQueryEngine(previousEngine);
             }
-            // the key and the row id of each of the 5,000 winners stay in memory, while the input streams through
-            assertBatchMemoryLimitCharged(sql, "SELECT * FROM t", explicitReadLimit(engine, "t", 5_000 * 2 * Long.BYTES, 1), expected, false);
+            // the key and the row id of each of the 5,000 winners stay in memory, while the input streams through;
+            // LATEST ON defers wide v via late read while the full-table baseline reads every column eagerly
+            final long winnerLimit = 5_000 * 2 * Long.BYTES;
+            assertBatchMemoryLimitCharged(
+                    sql,
+                    "SELECT * FROM t",
+                    explicitReadLimit(engine, "t", winnerLimit, 1),
+                    isExplicitRead() ? winnerLimit + 64 * 1024 : winnerLimit,
+                    expected,
+                    false
+            );
         });
     }
 
@@ -5436,16 +5445,21 @@ public class BatchEngineMemoryAndFaultTest extends AbstractBatchEngineTest {
                 final long mallocs = Unsafe.getMallocCount();
                 final long warmWindows = metrics.get(PlanAnalysis.Metric.DECODE_WINDOWS);
                 final long warmFresh = metrics.get(PlanAnalysis.Metric.FRESH_STORAGES);
+                final long warmBuilt = metrics.get(PlanAnalysis.Metric.BUILT_STORAGES);
                 while (cursor.hasNext()) {
                     Assert.assertEquals(++id, cursor.getRecord().getLong(0));
                 }
                 if (isExplicitRead()) {
-                    // explicit reads keep a storage for each window in flight, which grows with the windows that
-                    // follow the first: past the warm-up the windows mostly read into storages released windows
-                    // returned, and each driver takes at most one more, however many windows it reads
-                    Assert.assertTrue(metrics.get(PlanAnalysis.Metric.DECODE_WINDOWS) > warmWindows);
+                    // Explicit reads keep a storage for each window in flight. Warm L2 windows (512 KiB) split each
+                    // 122_880-row morsel of l into 5 windows, so an OrderedGather with 2 * drivers morsels in flight
+                    // can concurrently pin multiple 512 KiB storages per driver. Once built, every released storage
+                    // must return warm to its pool without eviction thrash, and most windows must reuse warm storages.
+                    final long windows = metrics.get(PlanAnalysis.Metric.DECODE_WINDOWS) - warmWindows;
                     final long fresh = metrics.get(PlanAnalysis.Metric.FRESH_STORAGES) - warmFresh;
-                    Assert.assertTrue("fresh " + fresh, fresh <= drivers);
+                    final long built = metrics.get(PlanAnalysis.Metric.BUILT_STORAGES) - warmBuilt;
+                    Assert.assertTrue("windows " + windows, windows > 0);
+                    Assert.assertEquals("warm storages evicted: fresh=" + fresh + ", built=" + built, built, fresh);
+                    Assert.assertTrue("fresh " + fresh + ", windows " + windows, fresh <= drivers * 6L && fresh * 4L < windows);
                 } else {
                     Assert.assertEquals(0, Unsafe.getMallocCount() - mallocs);
                 }
@@ -6651,8 +6665,9 @@ public class BatchEngineMemoryAndFaultTest extends AbstractBatchEngineTest {
                 }
             }
             // the fill keeps the aggregated rows, about 9,700 of 28 bytes and more, and the same query without it one
-            // bucket's groups
-            assertBatchMemoryLimitCharged(prev + " FILL(PREV)", prev, 256 * 1024, model.expectedPrev, true);
+            // bucket's groups (explicit IO also holds a read window for the 4 scanned columns)
+            final long prevLimit = isExplicitRead() ? 384 * 1024 : 256 * 1024;
+            assertBatchMemoryLimitCharged(prev + " FILL(PREV)", prev, prevLimit, model.expectedPrev, true);
             assertBatchLinearMemoryLimitCharged(linear + " FILL(LINEAR) ALIGN TO FIRST OBSERVATION", linear + " ALIGN TO FIRST OBSERVATION", 256 * 1024, model.expectedLinear);
         });
     }

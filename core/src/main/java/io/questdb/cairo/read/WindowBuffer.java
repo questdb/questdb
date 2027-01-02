@@ -195,6 +195,21 @@ final class WindowBuffer {
     }
 
     /**
+     * Returns the native bytes that {@link #keepRest(WindowBuffer, boolean)} would allocate from this buffer,
+     * or {@code 0} when no trailing bytes remain to carry.
+     */
+    long keepRestBytes(boolean isBackward) {
+        if (heldLo == heldHi) {
+            return 0;
+        }
+        final long requestedLo = getRequestedLo(0);
+        final long requestedHi = getRequestedHi(0);
+        final long lo = isBackward ? heldLo : Math.max(heldLo, requestedHi);
+        final long hi = isBackward ? Math.min(heldHi, requestedLo) : heldHi;
+        return lo < hi ? ReadMemory.alignedSize(hi - lo, Long.BYTES) : 0;
+    }
+
+    /**
      * The address of the first byte of the range of a buffer of every row.
      */
     long payload() {

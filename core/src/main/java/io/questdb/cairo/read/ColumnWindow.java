@@ -287,6 +287,21 @@ public final class ColumnWindow extends FileWindow {
     }
 
     /**
+     * Returns the native bytes that {@link #keepRest(ColumnWindow)} would allocate to preserve trailing unread bytes
+     * from this ready window, or {@code 0} when there are none.
+     */
+    public long keepRestBytes() {
+        assert phase == PHASE_READY && rows == null;
+        long bytes = 0;
+        for (int i = 0, n = columns.size(); i < n; i++) {
+            final WindowColumn column = columns.getQuick(i);
+            bytes += column.aux.keepRestBytes(isBackward);
+            bytes += column.data.keepRestBytes(isBackward);
+        }
+        return bytes;
+    }
+
+    /**
      * Binds the window to the columns of {@code reader}, read through {@code queue} into buffers that {@code tracker}
      * charges; {@code listener} learns when the reads of a phase complete. A scan that reads the rows of the windows
      * from the last to the first is {@code isBackward}; the rows of a window of every row of its range take at most

@@ -185,6 +185,7 @@ public class ColumnWindowTest extends AbstractCairoTest {
                 final ColumnWindow aligned = fixture.newWindow();
                 aligned.read(fixture.partition, 0, 1_024, columnSet(L), null);
                 await(aligned);
+                Assert.assertEquals(0L, aligned.keepRestBytes());
 
                 rest.keepRest(aligned);
                 // M4-M3: empty rest must release rest's previous native buffers and clear stale selected rows/slots.
@@ -193,6 +194,20 @@ public class ColumnWindowTest extends AbstractCairoTest {
                 Assert.assertEquals(0L, rest.getSlotAddress(I));
                 Assert.assertEquals(0L, rest.getSlotAddress(L));
                 Assert.assertEquals(aligned.getCapacity(), fixture.tracker.getUsed());
+
+                // Narrowed window with unread trailing aux bytes: keepRestBytes() must match rest.getCapacity()
+                // after keepRest(), for both forward and backward scan directions.
+                for (boolean isBackward : new boolean[]{false, true}) {
+                    final ColumnWindow narrowed = fixture.newWindow(isBackward, 512, 1);
+                    narrowed.read(fixture.partition, 0, 1_024, columnSet(V, S), null);
+                    await(narrowed);
+                    Assert.assertTrue(narrowed.getRowCount() < 1_024L);
+                    final long expectedRestBytes = narrowed.keepRestBytes();
+                    Assert.assertTrue("expected non-zero keepRestBytes for narrowed window", expectedRestBytes > 0);
+                    final ColumnWindow copy = fixture.newWindow(isBackward, 0, 0);
+                    copy.keepRest(narrowed);
+                    Assert.assertEquals(expectedRestBytes, copy.getCapacity());
+                }
             }
         });
     }
