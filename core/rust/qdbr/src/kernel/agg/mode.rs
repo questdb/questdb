@@ -41,8 +41,9 @@ use crate::allocator::{AcVec, QdbAllocator};
 use crate::kernel::agg::fold::{argument, each_pair, each_row, Column, Fold};
 use crate::kernel::agg::heap::Heap;
 use crate::kernel::agg::runs::count;
-use crate::kernel::agg::sets::{add_elements, Set, SetMergeStep, Slot};
+use crate::kernel::agg::sets::{add_elements, Set, SetMergeStep, Slot, AHEAD};
 use crate::kernel::agg::types::{numbers, Bool, Nullable, Source, LONG_NULL};
+use crate::kernel::agg::union::{ModeUnionResult, PartRuns, Union, MAX_PART_TASKS};
 use crate::kernel::agg::words::{Kept, Word};
 use crate::kernel::agg::{
     Aggregate, Finish, FinishStep, Groups, MergeStep, SharedState, SharedStates, State, States,
@@ -51,6 +52,7 @@ use crate::kernel::error::{KernelError, KernelResult};
 use crate::kernel::expr::errors::CellErrors;
 use crate::kernel::expr::vector::{OwnedVector, Sel, Value, Vector};
 use crate::kernel::expr::view::{Encoding, View};
+use crate::kernel::prefetch::prefetch_read;
 use crate::kernel::simd::Simd as IsaSimd;
 use std::any::Any;
 use std::hint::select_unpredictable;
@@ -160,17 +162,36 @@ impl Slot for Number {
     }
 
     #[inline(always)]
+    fn hash_all(elements: &[Self], hashes: &mut [u64; AHEAD]) {
+        const MULT: Simd<u64, 8> = Simd::splat(0x1656_6791_9E37_79F9);
+        const S37: Simd<u64, 8> = Simd::splat(37);
+        const S32: Simd<u64, 8> = Simd::splat(32);
+        let (lanes, _) = hashes.as_chunks_mut::<8>();
+        let (eights, rest) = elements.as_chunks::<8>();
+        for (elems, out) in eights.iter().zip(&mut *lanes) {
+            let k = Simd::from_array(elems.map(|e| e.key as u64));
+            let h = (k ^ (k >> S37)) * MULT;
+            *out = (h ^ (h >> S32)).to_array();
+        }
+        if let (Some(out), false) = (lanes.get_mut(eights.len()), rest.is_empty()) {
+            let mut keys = [0u64; 8];
+            for (dst, elem) in keys.iter_mut().zip(rest) {
+                *dst = elem.key as u64;
+            }
+            let k = Simd::from_array(keys);
+            let h = (k ^ (k >> S37)) * MULT;
+            *out = (h ^ (h >> S32)).to_array();
+        }
+    }
+
+    #[inline(always)]
     fn hash_seeded(&self, _seed: u64) -> u64 {
         // `Number` has `IS_LEGACY = true` and preserves the legacy table probe order for ties.
         self.hash()
     }
 
     #[inline(always)]
-    fn hash_all_seeded(
-        elements: &[Self],
-        _seed: u64,
-        hashes: &mut [u64; crate::kernel::agg::sets::AHEAD],
-    ) {
+    fn hash_all_seeded(elements: &[Self], _seed: u64, hashes: &mut [u64; AHEAD]) {
         Self::hash_all(elements, hashes);
     }
 
@@ -248,6 +269,15 @@ impl<E: Encoding + Send + Sync> Slot for Text<E> {
     #[inline(always)]
     fn hash(&self) -> u64 {
         self.word.hash()
+    }
+
+    #[inline(always)]
+    fn hash_all_seeded(elements: &[Self], seed: u64, hashes: &mut [u64; AHEAD]) {
+        // SAFETY: `Text<E>` is `#[repr(transparent)]` over `Word<Tally>`.
+        let words = unsafe {
+            std::slice::from_raw_parts(elements.as_ptr().cast::<Word<Tally>>(), elements.len())
+        };
+        Word::<Tally>::hash_all_seeded(words, seed, hashes);
     }
 
     #[inline(always)]
@@ -515,12 +545,52 @@ impl<V: Values> Mode<V> {
         Ok(())
     }
 
+    #[inline(always)]
+    fn tally_of(element: &V::Element) -> (i64, i64) {
+        let tally = element.tally();
+        (tally.rows, tally.first)
+    }
+
     /// The element with the most rows, and of several the one that [`Ties`] tells.
     fn winner<'a>(
         &self,
         tallies: Tallies<V::Element>,
-        order: &mut MapOrder<'a, V::Element>,
+        order: &mut MapOrder<V::Element>,
     ) -> KernelResult<Option<&'a V::Element>> {
+        if let Some(union_ptr) = tallies.values.union() {
+            // SAFETY: the heap owns the union and all parallel merge tasks finished.
+            let union = unsafe { union_ptr.as_ref() };
+            let result = union
+                .mode_result()
+                .ok_or_else(|| KernelError::invalid("the tasks of a union did not run"))?;
+            return match result {
+                ModeUnionResult::Winner(winner) => Ok(winner),
+                ModeUnionResult::Tied { most, runs, .. } => match self.ties {
+                    Ties::Map(first_table) => {
+                        let ptr = order.winner_from_runs(runs, most, first_table)?;
+                        // SAFETY: `ptr` points into `union`'s finalized `PartElements`, alive
+                        // for the lifetime of the heap.
+                        Ok(ptr.map(|p| unsafe { p.as_ref() }))
+                    }
+                    Ties::FirstRow => {
+                        let mut best: Option<&'a V::Element> = None;
+                        let mut best_first = i64::MAX;
+                        for part in runs.iter() {
+                            for elem in part.items.as_slice() {
+                                let tally = elem.tally();
+                                if tally.rows == most
+                                    && (best.is_none() || tally.first < best_first)
+                                {
+                                    best = Some(elem);
+                                    best_first = tally.first;
+                                }
+                            }
+                        }
+                        Ok(best)
+                    }
+                },
+            };
+        }
         let (mut winner, mut most, mut has_others) = (None, 0, false);
         for element in tallies.values.iter::<'a>() {
             let rows = element.tally().rows;
@@ -545,92 +615,329 @@ impl<V: Values> Mode<V> {
                 Ok(winner)
             }
             Ties::Map(first_table) => {
-                order.fill(tallies.values, first_table)?;
-                Ok(order.iter().find(with_most))
+                let ptr = order.winner_from_set(tallies.values, most, first_table)?;
+                // SAFETY: `ptr` points into `tallies.values`, alive for `'a`.
+                Ok(ptr.map(|p| unsafe { p.as_ref() }))
             }
         }
     }
 }
 
-/// An element of the map of the row-by-row engine, with its hash there.
-type Placed<'a, S> = (u64, &'a S);
-
-/// The order of the elements of a group in the map of the row-by-row engine.
-struct MapOrder<'a, S> {
-    /// The elements behind the tokens of their first rows. Everything that the map asks
-    /// for lies in place: the elements themselves are all over the memory.
-    elements: AcVec<(i64, Placed<'a, S>)>,
-    slots: AcVec<Option<Placed<'a, S>>>,
-    /// The slots of the smaller map that the map grows from.
-    old: AcVec<Option<Placed<'a, S>>>,
+/// Compact 8-byte slot for legacy map-order tie-breaking: `(low32(legacy_hash), tag)`.
+/// `tag == EMPTY_SLOT` marks an empty slot; `tag == NON_WINNER_SLOT` marks an occupied
+/// non-winning slot; `tag < NON_WINNER_SLOT` indexes `candidates`.
+#[derive(Copy, Clone, PartialEq, Eq)]
+#[repr(C)]
+struct CompactSlot {
+    hash: u32,
+    tag: u32,
 }
 
-impl<'a, S: Counted> MapOrder<'a, S> {
+const EMPTY_SLOT: u32 = u32::MAX;
+const NON_WINNER_SLOT: u32 = u32::MAX - 1;
+const EMPTY_COMPACT: CompactSlot = CompactSlot { hash: EMPTY_SLOT, tag: EMPTY_SLOT };
+
+/// Maximum table capacity representable by 32-bit low hashes in [`CompactSlot`].
+const MAX_COMPACT_CAPACITY: usize = 1usize << 32;
+
+/// Appends `take` [`EMPTY_COMPACT`] slots to `slots` using a fast byte fill.
+fn fill_empty_compact(slots: &mut AcVec<CompactSlot>, take: usize) -> KernelResult<()> {
+    let old_len = slots.len();
+    slots.reserve(take)?;
+    // SAFETY: `CompactSlot` is `#[repr(C)]` of two `u32`s; `0xFF` bytes equal `EMPTY_COMPACT`.
+    unsafe {
+        slots
+            .as_mut_ptr()
+            .add(old_len)
+            .cast::<u8>()
+            .write_bytes(0xFF, take * size_of::<CompactSlot>());
+        slots.set_len(old_len + take);
+    }
+    Ok(())
+}
+
+/// Inserts `entry` into the first free slot from `entry.hash & (slots.len() - 1)` on.
+#[inline(always)]
+fn put_compact(slots: &mut [CompactSlot], entry: CompactSlot) {
+    let mask = slots.len() - 1;
+    let mut idx = entry.hash as usize & mask;
+    loop {
+        // SAFETY: `idx <= mask < slots.len()` and the table always has a free slot.
+        let slot = unsafe { slots.get_unchecked_mut(idx) };
+        if slot.tag == EMPTY_SLOT {
+            *slot = entry;
+            return;
+        }
+        idx = (idx + 1) & mask;
+    }
+}
+
+/// Prefetches the target slots for `entries` and inserts them strictly in order.
+#[inline(always)]
+fn put_compact_batch(slots: &mut [CompactSlot], entries: &[CompactSlot]) {
+    let mask = slots.len() - 1;
+    let base = slots.as_ptr();
+    for entry in entries {
+        // SAFETY: `(entry.hash as usize & mask) < slots.len()`.
+        prefetch_read(unsafe { base.add(entry.hash as usize & mask) });
+    }
+    for &entry in entries {
+        put_compact(slots, entry);
+    }
+}
+
+/// Rehashes every occupied slot in `old` into `dst` in order with 32-way software prefetching.
+#[inline(always)]
+fn rehash_compact_range(old: &[CompactSlot], dst: &mut [CompactSlot]) -> usize {
+    let mut buf = [EMPTY_COMPACT; AHEAD];
+    let mut moved = 0usize;
+    for chunk in old.chunks(AHEAD) {
+        let mut n = 0usize;
+        for &slot in chunk {
+            if slot.tag != EMPTY_SLOT {
+                buf[n] = slot;
+                n += 1;
+            }
+        }
+        if n > 0 {
+            put_compact_batch(dst, &buf[..n]);
+            moved += n;
+        }
+    }
+    moved
+}
+
+/// Cursor entry in the L1-hot binary min-heap merging pre-sorted parallel partition runs by
+/// first-row token.
+#[derive(Copy, Clone)]
+struct RunCursor {
+    first: i64,
+    run: u16,
+    pos: u32,
+}
+
+impl RunCursor {
+    const EMPTY: Self = Self { first: 0, run: 0, pos: 0 };
+}
+
+#[inline(always)]
+fn sift_down_runs(heap: &mut [RunCursor], mut idx: usize) {
+    let len = heap.len();
+    let item = heap[idx];
+    loop {
+        let left = idx * 2 + 1;
+        if left >= len {
+            break;
+        }
+        let right = left + 1;
+        let child = if right < len && heap[right].first < heap[left].first {
+            right
+        } else {
+            left
+        };
+        if item.first <= heap[child].first {
+            break;
+        }
+        heap[idx] = heap[child];
+        idx = child;
+    }
+    heap[idx] = item;
+}
+
+/// Initializes a min-heap over the non-empty runs of `runs` and returns the active heap length.
+fn init_run_heap<S: Counted>(
+    runs: PartRuns<'_, S>,
+    heap: &mut [RunCursor; MAX_PART_TASKS],
+) -> usize {
+    let mut len = 0usize;
+    for (run_idx, part) in runs.iter().enumerate() {
+        if let Some(first_elem) = part.items.as_slice().first() {
+            heap[len] = RunCursor {
+                first: first_elem.tally().first,
+                run: run_idx as u16,
+                pos: 0,
+            };
+            len += 1;
+        }
+    }
+    for idx in (0..len / 2).rev() {
+        sift_down_runs(&mut heap[..len], idx);
+    }
+    len
+}
+
+/// Pops the next element in ascending `first`-token order from `runs` via `heap[..*len]`.
+#[inline(always)]
+fn pop_run_heap<'a, S: Counted>(
+    runs: PartRuns<'a, S>,
+    heap: &mut [RunCursor; MAX_PART_TASKS],
+    len: &mut usize,
+) -> Option<&'a S> {
+    if *len == 0 {
+        return None;
+    }
+    let top = heap[0];
+    let slice = runs.part(top.run as usize)?.items.as_slice();
+    let elem = &slice[top.pos as usize];
+    let next_pos = top.pos as usize + 1;
+    if next_pos < slice.len() {
+        heap[0] = RunCursor {
+            first: slice[next_pos].tally().first,
+            run: top.run,
+            pos: next_pos as u32,
+        };
+        sift_down_runs(&mut heap[..*len], 0);
+    } else {
+        *len -= 1;
+        if *len > 0 {
+            heap[0] = heap[*len];
+            sift_down_runs(&mut heap[..*len], 0);
+        }
+    }
+    Some(elem)
+}
+
+/// Registers an element for compact legacy map insertion: returns `NON_WINNER_SLOT` if its count
+/// is below `most`, or appends its pointer to `candidates` and returns its candidate index.
+#[inline(always)]
+fn tag_element<S: Counted>(
+    elem: &S,
+    most: i64,
+    candidates: &mut AcVec<NonNull<S>>,
+) -> KernelResult<u32> {
+    if elem.tally().rows != most {
+        return Ok(NON_WINNER_SLOT);
+    }
+    let idx = candidates.len();
+    if idx >= NON_WINNER_SLOT as usize {
+        return Err(KernelError::invalid("too many tied mode candidates"));
+    }
+    candidates.push(NonNull::from(elem))?;
+    Ok(idx as u32)
+}
+
+/// The order of the elements of a group in the map of the row-by-row engine.
+struct MapOrder<S> {
+    elements: AcVec<(i64, u32, u32)>,
+    candidates: AcVec<NonNull<S>>,
+    slots: AcVec<CompactSlot>,
+    /// The slots of the smaller map that the map grows from.
+    old: AcVec<CompactSlot>,
+}
+
+impl<S: Counted> MapOrder<S> {
     fn new(heap: &Heap) -> Self {
         Self {
             elements: AcVec::new_in(heap.allocator().clone()),
+            candidates: AcVec::new_in(heap.allocator().clone()),
             slots: AcVec::new_in(heap.allocator().clone()),
             old: AcVec::new_in(heap.allocator().clone()),
         }
     }
 
-    /// Adds the elements of `set` to the map one by one, in the order of their first
-    /// rows, as `GroupByLongLongHashMap` and the maps of texts do.
-    fn fill(&mut self, set: Set<S>, first: FirstTable) -> KernelResult<()> {
+    /// Simulates inserting `set`'s elements one by one in `first`-row order into the legacy hash
+    /// map and returns the first slot whose element has `rows == most`.
+    fn winner_from_set(
+        &mut self,
+        set: Set<S>,
+        most: i64,
+        first: FirstTable,
+    ) -> KernelResult<Option<NonNull<S>>> {
         self.elements.clear();
-        self.elements.extend(
-            set.iter::<'a>()
-                .map(|element| (element.tally().first, (element.legacy_hash(), element))),
-        )?;
-        self.elements.sort_unstable_by_key(|&(first, _)| first);
+        self.candidates.clear();
+        self.elements.reserve(set.count)?;
+        for element in set.iter() {
+            let tag = tag_element(element, most, &mut self.candidates)?;
+            self.elements
+                .push((element.tally().first, element.legacy_hash() as u32, tag))?;
+        }
+        self.elements.sort_unstable_by_key(|&(first, _, _)| first);
         let FirstTable { mut capacity, mut limit } = first;
         self.slots.clear();
-        self.slots.extend(repeat_n(None, capacity))?;
-        for (index, &(_, element)) in self.elements.iter().enumerate() {
-            put(&mut self.slots, element);
-            if index + 1 >= limit {
-                capacity *= 2;
+        fill_empty_compact(&mut self.slots, capacity)?;
+        let len = self.elements.len();
+        let mut idx = 0usize;
+        let mut batch = [EMPTY_COMPACT; AHEAD];
+        while idx < len {
+            let take = (len - idx).min(limit.saturating_sub(idx)).min(AHEAD);
+            for (dst, &(_, hash, tag)) in batch.iter_mut().zip(&self.elements[idx..idx + take]) {
+                *dst = CompactSlot { hash, tag };
+            }
+            put_compact_batch(&mut self.slots, &batch[..take]);
+            idx += take;
+            if idx >= limit {
+                capacity = capacity
+                    .checked_mul(2)
+                    .filter(|&c| c <= MAX_COMPACT_CAPACITY)
+                    .ok_or_else(|| KernelError::invalid("mode map capacity overflow"))?;
                 limit *= 2;
                 std::mem::swap(&mut self.slots, &mut self.old);
                 self.slots.clear();
-                self.slots.extend(repeat_n(None, capacity))?;
-                for &element in self.old.iter().flatten() {
-                    put(&mut self.slots, element);
-                }
+                fill_empty_compact(&mut self.slots, capacity)?;
+                rehash_compact_range(&self.old, &mut self.slots);
             }
         }
-        Ok(())
+        Ok(self
+            .slots
+            .iter()
+            .find(|slot| slot.tag < NON_WINNER_SLOT)
+            .map(|slot| self.candidates[slot.tag as usize]))
     }
 
-    fn iter(&self) -> impl Iterator<Item = &'a S> + '_ {
-        self.slots.iter().flatten().map(|&(_, element)| element)
+    /// Streams pre-sorted parallel partition runs directly into the compact legacy hash map
+    /// without allocating or sorting a monolithic `elements` vector.
+    fn winner_from_runs(
+        &mut self,
+        runs: PartRuns<'_, S>,
+        most: i64,
+        first: FirstTable,
+    ) -> KernelResult<Option<NonNull<S>>> {
+        self.candidates.clear();
+        let mut heap_arr = [RunCursor::EMPTY; MAX_PART_TASKS];
+        let mut heap_len = init_run_heap(runs, &mut heap_arr);
+        let FirstTable { mut capacity, mut limit } = first;
+        self.slots.clear();
+        fill_empty_compact(&mut self.slots, capacity)?;
+        let mut idx = 0usize;
+        let mut batch = [EMPTY_COMPACT; AHEAD];
+        while heap_len > 0 {
+            let max_take = limit.saturating_sub(idx).clamp(1, AHEAD);
+            let mut n = 0usize;
+            while n < max_take {
+                let Some(elem) = pop_run_heap(runs, &mut heap_arr, &mut heap_len) else {
+                    break;
+                };
+                let tag = tag_element(elem, most, &mut self.candidates)?;
+                batch[n] = CompactSlot { hash: elem.legacy_hash() as u32, tag };
+                n += 1;
+            }
+            put_compact_batch(&mut self.slots, &batch[..n]);
+            idx += n;
+            if idx >= limit {
+                capacity = capacity
+                    .checked_mul(2)
+                    .filter(|&c| c <= MAX_COMPACT_CAPACITY)
+                    .ok_or_else(|| KernelError::invalid("mode map capacity overflow"))?;
+                limit *= 2;
+                std::mem::swap(&mut self.slots, &mut self.old);
+                self.slots.clear();
+                fill_empty_compact(&mut self.slots, capacity)?;
+                rehash_compact_range(&self.old, &mut self.slots);
+            }
+        }
+        Ok(self
+            .slots
+            .iter()
+            .find(|slot| slot.tag < NON_WINNER_SLOT)
+            .map(|slot| self.candidates[slot.tag as usize]))
     }
 }
 
-/// Puts `element` into the first free slot from that of its hash on. There is one: the
-/// map grows before it is full.
-fn put<'a, S>(slots: &mut [Option<Placed<'a, S>>], element: Placed<'a, S>) {
-    let start = element.0 as usize & (slots.len() - 1);
-    let (before, from) = slots.split_at_mut(start);
-    let mut found = from.iter_mut().chain(before);
-    if let Some(slot) = found.find(|slot| slot.is_none()) {
-        *slot = Some(element);
-    }
-}
+type TimedCompact = (i64, CompactSlot);
 
-type PlacedRaw<S> = (u64, NonNull<S>);
-type TimedRaw<S> = (i64, PlacedRaw<S>);
-
-/// Puts raw `(hash, ptr)` into the first free slot from that of its hash on.
-fn put_raw<S>(slots: &mut [Option<PlacedRaw<S>>], element: PlacedRaw<S>) {
-    let start = element.0 as usize & (slots.len() - 1);
-    let (before, from) = slots.split_at_mut(start);
-    let mut found = from.iter_mut().chain(before);
-    if let Some(slot) = found.find(|slot| slot.is_none()) {
-        *slot = Some(element);
-    }
-}
-
+/// Distinct elements per source above which `Mode::merge` and `Mode::merge_step` defer to a
+/// parallel hash-partitioned [`Union`] when `heap.waiting` is enabled.
+const PARALLEL_MERGE_THRESHOLD: usize = 16_384;
 /// Element count below which `Mode::finish_step` and `Mode::merge_step` run inline in one shot
 /// with zero resume-state overhead.
 const FAST_STEP_THRESHOLD: usize = 4_096;
@@ -702,6 +1009,7 @@ enum FinishPhase<S> {
         limit: usize,
         rehash_idx: Option<usize>,
         most: i64,
+        from_runs: bool,
     },
     Fill {
         elem_idx: usize,
@@ -710,23 +1018,32 @@ enum FinishPhase<S> {
         rehash_idx: Option<usize>,
         most: i64,
     },
+    FillRuns {
+        elem_idx: usize,
+        capacity: usize,
+        limit: usize,
+        rehash_idx: Option<usize>,
+        most: i64,
+    },
     FindWinner {
         slot_idx: usize,
-        most: i64,
     },
 }
 
 /// Resumable state for finalizing a batch of [`Mode`] groups across bounded `Progress::NotDone`
 /// calls. Every buffer is allocated through `QdbAllocator` so cancellation or drop mid-step frees
-/// all memory cleanly with zero leaks. `NonNull` gives `Option<(u64, NonNull<S>)>` a 16-byte
-/// niche layout instead of 24 bytes.
+/// all memory cleanly with zero leaks. Uses 8-byte [`CompactSlot`] tables and 32-way software
+/// prefetching for fast legacy map-order tie-breaking.
 struct ModeFinishState<V: Values> {
     row_idx: usize,
     results: AcVec<V::Result>,
-    elements: AcVec<TimedRaw<V::Element>>,
-    sort_buf: AcVec<TimedRaw<V::Element>>,
-    slots: AcVec<Option<PlacedRaw<V::Element>>>,
-    old: AcVec<Option<PlacedRaw<V::Element>>>,
+    elements: AcVec<TimedCompact>,
+    sort_buf: AcVec<TimedCompact>,
+    candidates: AcVec<NonNull<V::Element>>,
+    slots: AcVec<CompactSlot>,
+    old: AcVec<CompactSlot>,
+    kway: [RunCursor; MAX_PART_TASKS],
+    kway_len: usize,
     phase: FinishPhase<V::Element>,
 }
 
@@ -749,8 +1066,11 @@ impl<V: Values> ModeFinishState<V> {
             results,
             elements: AcVec::new_in(allocator.clone()),
             sort_buf: AcVec::new_in(allocator.clone()),
+            candidates: AcVec::new_in(allocator.clone()),
             slots: AcVec::new_in(allocator.clone()),
             old: AcVec::new_in(allocator.clone()),
+            kway: [RunCursor::EMPTY; MAX_PART_TASKS],
+            kway_len: 0,
             phase: FinishPhase::Scan {
                 slot_idx: 0,
                 winner: None,
@@ -763,8 +1083,10 @@ impl<V: Values> ModeFinishState<V> {
     fn reset_row(&mut self) {
         self.elements.clear();
         self.sort_buf.clear();
+        self.candidates.clear();
         self.slots.clear();
         self.old.clear();
+        self.kway_len = 0;
         self.phase = FinishPhase::Scan {
             slot_idx: 0,
             winner: None,
@@ -781,9 +1103,68 @@ impl<V: Values> ModeFinishState<V> {
                 .get(self.row_idx)
                 .ok_or_else(|| KernelError::invalid("mode finish state index out of bounds"))?;
             let tallies: Tallies<V::Element> = state.read();
-            let set_slots = tallies.values.slots();
+            let union_ptr = tallies.values.union();
+            let set_slots = if union_ptr.is_some() {
+                &[]
+            } else {
+                tallies.values.slots()
+            };
             match self.phase {
                 FinishPhase::Scan { mut slot_idx, mut winner, mut most, mut has_others } => {
+                    if let Some(uptr) = union_ptr {
+                        // SAFETY: the heap owns the union and all parallel tasks finished.
+                        let union = unsafe { uptr.as_ref() };
+                        let result = union.mode_result().ok_or_else(|| {
+                            KernelError::invalid("the tasks of a union did not run")
+                        })?;
+                        match result {
+                            ModeUnionResult::Winner(opt_elem) => {
+                                let res = V::result(opt_elem)?;
+                                self.results.push(res)?;
+                                self.row_idx += 1;
+                                self.reset_row();
+                                budget = budget.saturating_sub(1);
+                            }
+                            ModeUnionResult::Tied { most, runs, .. } => match ties {
+                                Ties::Map(first_table) => {
+                                    self.candidates.clear();
+                                    self.kway_len = init_run_heap(runs, &mut self.kway);
+                                    self.slots.clear();
+                                    self.slots.reserve(first_table.capacity)?;
+                                    self.phase = FinishPhase::FillZero {
+                                        elem_idx: 0,
+                                        capacity: first_table.capacity,
+                                        limit: first_table.limit,
+                                        rehash_idx: None,
+                                        most,
+                                        from_runs: true,
+                                    };
+                                    budget = budget.saturating_sub(1);
+                                }
+                                Ties::FirstRow => {
+                                    let mut best: Option<&V::Element> = None;
+                                    let mut best_first = i64::MAX;
+                                    for part in runs.iter() {
+                                        for elem in part.items.as_slice() {
+                                            let tally = elem.tally();
+                                            if tally.rows == most
+                                                && (best.is_none() || tally.first < best_first)
+                                            {
+                                                best = Some(elem);
+                                                best_first = tally.first;
+                                            }
+                                        }
+                                    }
+                                    let res = V::result(best)?;
+                                    self.results.push(res)?;
+                                    self.row_idx += 1;
+                                    self.reset_row();
+                                    budget = budget.saturating_sub(1);
+                                }
+                            },
+                        }
+                        continue;
+                    }
                     let step_slots = budget.saturating_mul(2);
                     let end = slot_idx.saturating_add(step_slots).min(set_slots.len());
                     for slot in &set_slots[slot_idx..end] {
@@ -825,6 +1206,7 @@ impl<V: Values> ModeFinishState<V> {
                             }
                             Ties::Map(first_table) => {
                                 self.elements.clear();
+                                self.candidates.clear();
                                 self.elements.reserve(tallies.values.count)?;
                                 self.phase =
                                     FinishPhase::Collect { slot_idx: 0, most, first_table };
@@ -862,9 +1244,10 @@ impl<V: Values> ModeFinishState<V> {
                     let end = slot_idx.saturating_add(step_slots).min(set_slots.len());
                     for slot in &set_slots[slot_idx..end] {
                         if !slot.is_free() {
+                            let tag = tag_element(slot, most, &mut self.candidates)?;
                             self.elements.push((
                                 slot.tally().first,
-                                (slot.legacy_hash(), NonNull::from(slot)),
+                                CompactSlot { hash: slot.legacy_hash() as u32, tag },
                             ))?;
                         }
                     }
@@ -897,6 +1280,7 @@ impl<V: Values> ModeFinishState<V> {
                             limit: first_table.limit,
                             rehash_idx: None,
                             most,
+                            from_runs: false,
                         };
                     } else {
                         self.sort_buf.clear();
@@ -908,8 +1292,7 @@ impl<V: Values> ModeFinishState<V> {
                     let len = self.elements.len();
                     let rem = len - self.sort_buf.len();
                     let take = rem.min(budget.saturating_mul(4));
-                    self.sort_buf
-                        .extend(repeat_n((0, (0, NonNull::dangling())), take))?;
+                    self.sort_buf.extend(repeat_n((0, EMPTY_COMPACT), take))?;
                     budget = budget.saturating_sub(take.div_ceil(4).max(1));
                     if self.sort_buf.len() >= len {
                         self.phase = FinishPhase::MergePass {
@@ -1010,17 +1393,28 @@ impl<V: Values> ModeFinishState<V> {
                             limit: first_table.limit,
                             rehash_idx: None,
                             most,
+                            from_runs: false,
                         };
                     }
                 }
-                FinishPhase::FillZero { elem_idx, capacity, limit, rehash_idx, most } => {
+                FinishPhase::FillZero {
+                    elem_idx,
+                    capacity,
+                    limit,
+                    rehash_idx,
+                    most,
+                    from_runs,
+                } => {
                     let rem = capacity - self.slots.len();
-                    let take = rem.min(budget.saturating_mul(4));
-                    self.slots.extend(repeat_n(None, take))?;
-                    budget = budget.saturating_sub(take.div_ceil(4).max(1));
+                    let take = rem.min(budget.saturating_mul(8));
+                    fill_empty_compact(&mut self.slots, take)?;
+                    budget = budget.saturating_sub(take.div_ceil(8).max(1));
                     if self.slots.len() >= capacity {
-                        self.phase =
-                            FinishPhase::Fill { elem_idx, capacity, limit, rehash_idx, most };
+                        self.phase = if from_runs {
+                            FinishPhase::FillRuns { elem_idx, capacity, limit, rehash_idx, most }
+                        } else {
+                            FinishPhase::Fill { elem_idx, capacity, limit, rehash_idx, most }
+                        };
                     }
                 }
                 FinishPhase::Fill {
@@ -1032,18 +1426,13 @@ impl<V: Values> ModeFinishState<V> {
                 } => {
                     let elem_len = self.elements.len();
                     let mut grew = false;
+                    let mut batch = [EMPTY_COMPACT; AHEAD];
                     while budget > 0 {
                         if let Some(mut ri) = rehash_idx {
                             let old_len = self.old.len();
                             let step = budget.div_ceil(2);
                             let end = ri.saturating_add(step).min(old_len);
-                            let mut probes = 0usize;
-                            for slot in &self.old[ri..end] {
-                                if let Some(element) = *slot {
-                                    put_raw(&mut self.slots, element);
-                                    probes += 1;
-                                }
-                            }
+                            let probes = rehash_compact_range(&self.old[ri..end], &mut self.slots);
                             let done = end - ri;
                             ri = end;
                             budget =
@@ -1059,12 +1448,26 @@ impl<V: Values> ModeFinishState<V> {
                         if elem_idx >= elem_len || budget == 0 {
                             break;
                         }
-                        let element = self.elements[elem_idx].1;
-                        put_raw(&mut self.slots, element);
-                        elem_idx += 1;
-                        budget = budget.saturating_sub(2);
+                        let take = (elem_len - elem_idx)
+                            .min(limit.saturating_sub(elem_idx))
+                            .min(budget.div_ceil(2))
+                            .clamp(1, AHEAD);
+                        for (dst, &(_, entry)) in batch
+                            .iter_mut()
+                            .zip(&self.elements[elem_idx..elem_idx + take])
+                        {
+                            *dst = entry;
+                        }
+                        put_compact_batch(&mut self.slots, &batch[..take]);
+                        elem_idx += take;
+                        budget = budget.saturating_sub(take.saturating_mul(2));
                         if elem_idx >= limit {
-                            capacity *= 2;
+                            capacity = capacity
+                                .checked_mul(2)
+                                .filter(|&c| c <= MAX_COMPACT_CAPACITY)
+                                .ok_or_else(|| {
+                                    KernelError::invalid("mode map capacity overflow")
+                                })?;
                             limit *= 2;
                             std::mem::swap(&mut self.slots, &mut self.old);
                             self.slots.clear();
@@ -1075,6 +1478,7 @@ impl<V: Values> ModeFinishState<V> {
                                 limit,
                                 rehash_idx: Some(0),
                                 most,
+                                from_runs: false,
                             };
                             grew = true;
                             break;
@@ -1085,38 +1489,133 @@ impl<V: Values> ModeFinishState<V> {
                             let allocator = self.elements.allocator().clone();
                             self.elements = AcVec::new_in(allocator.clone());
                             self.old = AcVec::new_in(allocator);
-                            self.phase = FinishPhase::FindWinner { slot_idx: 0, most };
+                            self.phase = FinishPhase::FindWinner { slot_idx: 0 };
                         } else {
                             self.phase =
                                 FinishPhase::Fill { elem_idx, capacity, limit, rehash_idx, most };
                         }
                     }
                 }
-                FinishPhase::FindWinner { mut slot_idx, most } => {
+                FinishPhase::FillRuns {
+                    mut elem_idx,
+                    mut capacity,
+                    mut limit,
+                    mut rehash_idx,
+                    most,
+                } => {
+                    let uptr = union_ptr.ok_or_else(|| {
+                        KernelError::invalid("missing union in mode FillRuns phase")
+                    })?;
+                    // SAFETY: the heap owns the union and all parallel tasks finished.
+                    let runs = match unsafe { uptr.as_ref() }.mode_result() {
+                        Some(ModeUnionResult::Tied { runs, .. }) => runs,
+                        _ => {
+                            return Err(KernelError::invalid(
+                                "expected tied union in mode FillRuns phase",
+                            ))
+                        }
+                    };
+                    let mut grew = false;
+                    let mut batch = [EMPTY_COMPACT; AHEAD];
+                    while budget > 0 {
+                        if let Some(mut ri) = rehash_idx {
+                            let old_len = self.old.len();
+                            let step = budget.div_ceil(2);
+                            let end = ri.saturating_add(step).min(old_len);
+                            let probes = rehash_compact_range(&self.old[ri..end], &mut self.slots);
+                            let done = end - ri;
+                            ri = end;
+                            budget =
+                                budget.saturating_sub(probes.saturating_mul(2).max(done).max(1));
+                            if ri >= old_len {
+                                self.old.clear();
+                                rehash_idx = None;
+                            } else {
+                                rehash_idx = Some(ri);
+                                break;
+                            }
+                        }
+                        if self.kway_len == 0 || budget == 0 {
+                            break;
+                        }
+                        let max_take = limit
+                            .saturating_sub(elem_idx)
+                            .min(budget.div_ceil(2))
+                            .clamp(1, AHEAD);
+                        let mut n = 0usize;
+                        while n < max_take {
+                            let Some(elem) = pop_run_heap(runs, &mut self.kway, &mut self.kway_len)
+                            else {
+                                break;
+                            };
+                            let tag = tag_element(elem, most, &mut self.candidates)?;
+                            batch[n] = CompactSlot { hash: elem.legacy_hash() as u32, tag };
+                            n += 1;
+                        }
+                        put_compact_batch(&mut self.slots, &batch[..n]);
+                        elem_idx += n;
+                        budget = budget.saturating_sub(n.saturating_mul(2));
+                        if elem_idx >= limit {
+                            capacity = capacity
+                                .checked_mul(2)
+                                .filter(|&c| c <= MAX_COMPACT_CAPACITY)
+                                .ok_or_else(|| {
+                                    KernelError::invalid("mode map capacity overflow")
+                                })?;
+                            limit *= 2;
+                            std::mem::swap(&mut self.slots, &mut self.old);
+                            self.slots.clear();
+                            self.slots.reserve(capacity)?;
+                            self.phase = FinishPhase::FillZero {
+                                elem_idx,
+                                capacity,
+                                limit,
+                                rehash_idx: Some(0),
+                                most,
+                                from_runs: true,
+                            };
+                            grew = true;
+                            break;
+                        }
+                    }
+                    if !grew {
+                        if rehash_idx.is_none() && self.kway_len == 0 {
+                            let allocator = self.old.allocator().clone();
+                            self.old = AcVec::new_in(allocator);
+                            self.phase = FinishPhase::FindWinner { slot_idx: 0 };
+                        } else {
+                            self.phase = FinishPhase::FillRuns {
+                                elem_idx,
+                                capacity,
+                                limit,
+                                rehash_idx,
+                                most,
+                            };
+                        }
+                    }
+                }
+                FinishPhase::FindWinner { mut slot_idx } => {
                     let slot_len = self.slots.len();
-                    let step_slots = budget.saturating_mul(2);
+                    let step_slots = budget.saturating_mul(4);
                     let end = slot_idx.saturating_add(step_slots).min(slot_len);
                     let mut found: Option<NonNull<V::Element>> = None;
                     for slot in &self.slots[slot_idx..end] {
-                        if let Some((_, ptr)) = *slot {
-                            // SAFETY: `ptr` points into `tallies.values`, alive for this call.
-                            if unsafe { ptr.as_ref() }.tally().rows == most {
-                                found = Some(ptr);
-                                break;
-                            }
+                        if slot.tag < NON_WINNER_SLOT {
+                            found = Some(self.candidates[slot.tag as usize]);
+                            break;
                         }
                     }
                     let done = end - slot_idx;
                     slot_idx = end;
-                    budget = budget.saturating_sub(done.div_ceil(2).max(1));
+                    budget = budget.saturating_sub(done.div_ceil(4).max(1));
                     if found.is_some() || slot_idx >= slot_len {
-                        // SAFETY: `found` points into `tallies.values`, alive for this call.
+                        // SAFETY: `found` points into `tallies.values` or `union`, alive for this call.
                         let res = V::result(found.map(|ptr| unsafe { ptr.as_ref() }))?;
                         self.results.push(res)?;
                         self.row_idx += 1;
                         self.reset_row();
                     } else {
-                        self.phase = FinishPhase::FindWinner { slot_idx, most };
+                        self.phase = FinishPhase::FindWinner { slot_idx };
                     }
                 }
             }
@@ -1184,8 +1683,28 @@ impl<V: Values> Aggregate for Mode<V> {
     }
 
     fn merge(&self, into: States, from: SharedStates, heap: &mut Heap) -> KernelResult<()> {
+        let tie_by_first = matches!(self.ties, Ties::FirstRow);
         each_pair(into, from, |into, from| {
-            let (tallies, other): (Tallies<V::Element>, _) = (into.read(), from.read());
+            let (tallies, other): (Tallies<V::Element>, Tallies<V::Element>) =
+                (into.read(), from.read());
+            if other.values.count == 0 {
+                return Ok(());
+            }
+            if tallies.values.count == 0 {
+                into.write(other);
+                return Ok(());
+            }
+            if let Some(values) = Union::of_mode(
+                tallies.values,
+                other.values,
+                tie_by_first,
+                Self::tally_of,
+                PARALLEL_MERGE_THRESHOLD,
+                heap,
+            )? {
+                into.write(Tallies { values, last: Tallies::<V::Element>::UNORDERED });
+                return Ok(());
+            }
             into.write(tallies.merge(other, heap)?);
             Ok(())
         })
@@ -1201,6 +1720,24 @@ impl<V: Values> Aggregate for Mode<V> {
         if resume.is_none() {
             let (tallies, other): (Tallies<V::Element>, Tallies<V::Element>) =
                 (into.read(), from.read());
+            if other.values.count == 0 {
+                return Ok(true);
+            }
+            if tallies.values.count == 0 {
+                into.write(other);
+                return Ok(true);
+            }
+            if let Some(values) = Union::of_mode(
+                tallies.values,
+                other.values,
+                matches!(self.ties, Ties::FirstRow),
+                Self::tally_of,
+                PARALLEL_MERGE_THRESHOLD,
+                heap,
+            )? {
+                into.write(Tallies { values, last: Tallies::<V::Element>::UNORDERED });
+                return Ok(true);
+            }
             let (into_set, less_set) = if tallies.values.count < other.values.count {
                 (other.values, tallies.values)
             } else {
@@ -1269,7 +1806,15 @@ impl<V: Values> Finish for Mode<V> {
         if resume.is_none() {
             let mut total = 0usize;
             for state in states.iter() {
-                total = total.saturating_add(state.read::<Tallies<V::Element>>().values.count);
+                let values = state.read::<Tallies<V::Element>>().values;
+                let work = match values.union() {
+                    None => values.count,
+                    // SAFETY: the heap owns the union and all parallel tasks finished.
+                    Some(uptr) => unsafe { uptr.as_ref() }
+                        .mode_finish_work()
+                        .ok_or_else(|| KernelError::invalid("the tasks of a union did not run"))?,
+                };
+                total = total.saturating_add(work);
                 if total > FAST_STEP_THRESHOLD {
                     break;
                 }
@@ -1308,5 +1853,993 @@ impl<V: Values> Finish for Mode<V> {
             return Ok(());
         }
         self.finish(states, out, heap, errors)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::allocator::TestAllocatorState;
+    use crate::kernel::agg::create::{aggregate, Call, Function};
+    use crate::kernel::agg::types::Views;
+    use crate::kernel::expr::input::{layout, ColumnDesc};
+    use crate::kernel::expr::types::SqlType;
+    use crate::kernel::expr::view::Utf16;
+    use crate::kernel::group::{
+        AggregateCall, GroupDriver, GroupInput, GroupReader, GroupSpec, Grouping,
+    };
+    use crate::kernel::progress::Progress;
+    use crate::kernel::row_store::{ColumnReader, RowBatch};
+    use crate::kernel::simd::Tier;
+    use crate::kernel::tokens::Tokens;
+    use crate::kernel::BATCH_ROWS;
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    struct SendDriver(GroupDriver);
+    // SAFETY: moved to one worker thread at a time.
+    unsafe impl Send for SendDriver {}
+
+    #[inline(always)]
+    fn mix(mut x: u64) -> u64 {
+        x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        x ^ (x >> 31)
+    }
+
+    fn vec_from_slice<T: crate::kernel::expr::vector::Value>(slice: &[T]) -> Vector {
+        let mut v = Vector::new(size_of::<T>());
+        // SAFETY: `slice` stays valid for the call.
+        unsafe { v.borrow(slice.as_ptr() as *const u8, slice.len(), false) };
+        v
+    }
+
+    fn read_fixed_col<T: crate::kernel::expr::vector::Value + Copy>(
+        batch: &RowBatch,
+        col: usize,
+        ty: SqlType,
+        alloc: &QdbAllocator,
+    ) -> Vec<T> {
+        let rows = batch.rows();
+        if rows == 0 {
+            return vec![];
+        }
+        let mut cr = ColumnReader::new(ty, alloc).unwrap();
+        // SAFETY: `batch` owns readable data for the call.
+        unsafe { cr.read(&batch.columns()[col], col as u32, rows, Tier::detect()) }.unwrap();
+        cr.vector().values::<T>().unwrap().to_vec()
+    }
+
+    fn read_var_col(
+        batch: &RowBatch,
+        col: usize,
+        ty: SqlType,
+        alloc: &QdbAllocator,
+    ) -> Vec<Option<Vec<u8>>> {
+        let rows = batch.rows();
+        if rows == 0 {
+            return vec![];
+        }
+        let mut cr = ColumnReader::new(ty, alloc).unwrap();
+        // SAFETY: `batch` owns or borrows readable bytes for the call.
+        unsafe { cr.read(&batch.columns()[col], col as u32, rows, Tier::detect()) }.unwrap();
+        let views = cr.vector().values::<View>().unwrap();
+        views
+            .iter()
+            .map(|&view| {
+                // SAFETY: `cr` and `batch` stay live during this copy.
+                (!view.is_null()).then(|| unsafe { view.bytes(ty) }.to_vec())
+            })
+            .collect()
+    }
+
+    fn run_mode_fixed<T: crate::kernel::expr::vector::Value + Copy + Sync>(
+        ty: SqlType,
+        keys: Option<&[i32]>,
+        vals: &[T],
+        load_factor: f64,
+        is_computed_symbol: bool,
+        threads: usize,
+        alloc: &QdbAllocator,
+    ) -> (BTreeMap<i32, T>, usize) {
+        let rows = vals.len();
+        let params = [load_factor.to_bits() as i64, i64::from(is_computed_symbol)];
+        let val_col = if keys.is_some() { 1u32 } else { 0u32 };
+        let key_cols: Vec<(u32, SqlType)> = if keys.is_some() {
+            vec![(0, SqlType::INT)]
+        } else {
+            vec![]
+        };
+        let calls = [AggregateCall {
+            function: Function::Mode,
+            args: &[(val_col, ty)],
+            result: ty,
+            params: &params,
+            condition: None,
+            position: 0,
+        }];
+        let spec = Arc::new_in(
+            GroupSpec::new(&key_cols, &calls, alloc).unwrap(),
+            alloc.clone(),
+        );
+        let grouping = Grouping::new(Arc::clone(&spec), threads, 0, 0, alloc).unwrap();
+        let mut workers: Vec<SendDriver> = (0..threads)
+            .map(|_| SendDriver(GroupDriver::new(Arc::clone(&spec), alloc).unwrap()))
+            .collect();
+        const MORSEL: usize = 16_384;
+        let morsels = rows.div_ceil(MORSEL).max(1);
+        let next = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for w in &mut workers {
+                let grouping = &grouping;
+                let next = &next;
+                s.spawn(move || {
+                    let mut descs = Vec::with_capacity(2);
+                    loop {
+                        let m = next.fetch_add(1, Ordering::Relaxed);
+                        if m >= morsels {
+                            break;
+                        }
+                        if keys.is_none() {
+                            w.0.begin(m).unwrap();
+                        }
+                        let start = m * MORSEL;
+                        let end = (start + MORSEL).min(rows);
+                        if start >= end {
+                            continue;
+                        }
+                        for first in (start..end).step_by(BATCH_ROWS) {
+                            let len = BATCH_ROWS.min(end - first);
+                            descs.clear();
+                            if let Some(ks) = keys {
+                                descs.push(ColumnDesc {
+                                    layout: layout::FIXED,
+                                    ty: SqlType::INT.code(),
+                                    data: ks.as_ptr() as u64,
+                                    data_size: (ks.len() * 4) as u64,
+                                    identity_start: first as i32,
+                                    identity_step: 1,
+                                    ..ColumnDesc::default()
+                                });
+                            }
+                            descs.push(ColumnDesc {
+                                layout: layout::FIXED,
+                                ty: ty.code(),
+                                data: vals.as_ptr() as u64,
+                                data_size: std::mem::size_of_val(vals) as u64,
+                                identity_start: first as i32,
+                                identity_step: 1,
+                                ..ColumnDesc::default()
+                            });
+                            let input = GroupInput {
+                                columns: &descs,
+                                rows: len,
+                                tokens: Tokens::From(first as u64),
+                                lasting: &[],
+                            };
+                            // SAFETY: slices outlive push.
+                            unsafe { w.0.push(grouping, &input) }.unwrap();
+                        }
+                    }
+                    grouping.finish(&mut w.0).unwrap();
+                });
+            }
+        });
+        let mut total_tasks = 0usize;
+        loop {
+            let tasks = grouping.next_round().unwrap();
+            if tasks == 0 {
+                break;
+            }
+            total_tasks += tasks;
+            let next = AtomicUsize::new(0);
+            std::thread::scope(|s| {
+                for w in &mut workers {
+                    let grouping = &grouping;
+                    let next = &next;
+                    s.spawn(move || loop {
+                        let task = next.fetch_add(1, Ordering::Relaxed);
+                        if task >= tasks {
+                            break;
+                        }
+                        grouping.merge(&mut w.0, task).unwrap();
+                    });
+                }
+            });
+        }
+        let mut out_map = BTreeMap::new();
+        let mut reader = GroupReader::new(Arc::clone(&spec), None, alloc).unwrap();
+        let mut batch = RowBatch::new(alloc);
+        for part in 0..grouping.parts().unwrap() {
+            reader.begin(part);
+            loop {
+                // SAFETY: grouping stays live.
+                let p = unsafe { reader.next(&grouping, &mut batch) }.unwrap();
+                let vals = read_fixed_col::<T>(&batch, usize::from(keys.is_some()), ty, alloc);
+                let ks = if keys.is_some() {
+                    read_fixed_col::<i32>(&batch, 0, SqlType::INT, alloc)
+                } else {
+                    vec![0; vals.len()]
+                };
+                for (k, val) in ks.into_iter().zip(vals) {
+                    out_map.insert(k, val);
+                }
+                if p == Progress::NeedsInput {
+                    break;
+                }
+            }
+        }
+        (out_map, total_tasks)
+    }
+
+    fn run_mode_varchar(
+        entries: &[u64],
+        rows: usize,
+        load_factor: f64,
+        threads: usize,
+        alloc: &QdbAllocator,
+    ) -> (Option<Vec<u8>>, usize) {
+        let params = [load_factor.to_bits() as i64, 0];
+        let calls = [AggregateCall {
+            function: Function::Mode,
+            args: &[(0, SqlType::VARCHAR)],
+            result: SqlType::VARCHAR,
+            params: &params,
+            condition: None,
+            position: 0,
+        }];
+        let spec = Arc::new_in(GroupSpec::new(&[], &calls, alloc).unwrap(), alloc.clone());
+        let grouping = Grouping::new(Arc::clone(&spec), threads, 0, 0, alloc).unwrap();
+        let mut workers: Vec<SendDriver> = (0..threads)
+            .map(|_| SendDriver(GroupDriver::new(Arc::clone(&spec), alloc).unwrap()))
+            .collect();
+        const MORSEL: usize = 16_384;
+        let morsels = rows.div_ceil(MORSEL).max(1);
+        let next = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for w in &mut workers {
+                let grouping = &grouping;
+                let next = &next;
+                s.spawn(move || {
+                    loop {
+                        let m = next.fetch_add(1, Ordering::Relaxed);
+                        if m >= morsels {
+                            break;
+                        }
+                        w.0.begin(m).unwrap();
+                        let start = m * MORSEL;
+                        let end = (start + MORSEL).min(rows);
+                        if start >= end {
+                            continue;
+                        }
+                        for first in (start..end).step_by(BATCH_ROWS) {
+                            let len = BATCH_ROWS.min(end - first);
+                            let desc = [ColumnDesc {
+                                layout: layout::VARCHAR_SLICE,
+                                ty: SqlType::VARCHAR.code(),
+                                aux: entries.as_ptr() as u64,
+                                aux_size: (entries.len() * 8) as u64,
+                                identity_start: first as i32,
+                                identity_step: 1,
+                                ..ColumnDesc::default()
+                            }];
+                            let input = GroupInput {
+                                columns: &desc,
+                                rows: len,
+                                tokens: Tokens::From(first as u64),
+                                lasting: &[],
+                            };
+                            // SAFETY: entries outlive push.
+                            unsafe { w.0.push(grouping, &input) }.unwrap();
+                        }
+                    }
+                    grouping.finish(&mut w.0).unwrap();
+                });
+            }
+        });
+        let mut total_tasks = 0usize;
+        loop {
+            let tasks = grouping.next_round().unwrap();
+            if tasks == 0 {
+                break;
+            }
+            total_tasks += tasks;
+            let next = AtomicUsize::new(0);
+            std::thread::scope(|s| {
+                for w in &mut workers {
+                    let grouping = &grouping;
+                    let next = &next;
+                    s.spawn(move || loop {
+                        let task = next.fetch_add(1, Ordering::Relaxed);
+                        if task >= tasks {
+                            break;
+                        }
+                        grouping.merge(&mut w.0, task).unwrap();
+                    });
+                }
+            });
+        }
+        let mut reader = GroupReader::new(Arc::clone(&spec), None, alloc).unwrap();
+        let mut batch = RowBatch::new(alloc);
+        reader.begin(0);
+        // SAFETY: grouping stays live.
+        unsafe { reader.next(&grouping, &mut batch) }.unwrap();
+        let bytes = read_var_col(&batch, 0, SqlType::VARCHAR, alloc)
+            .into_iter()
+            .next()
+            .unwrap();
+        (bytes, total_tasks)
+    }
+
+    #[test]
+    fn parallel_mode_high_card_parity_1t_4t_8t_unique_tied_and_special_values() {
+        let tas = TestAllocatorState::new();
+        {
+            let alloc = tas.allocator();
+            // 1. LONG: 120_000 distinct values, unique winner + NULLs (i64::MIN).
+            let rows = 320_000usize;
+            let distinct = 120_000usize;
+            let vals_unique: Vec<i64> = (0..rows)
+                .map(|r| {
+                    if r % 11 == 0 {
+                        LONG_NULL
+                    } else if r % 1_000 == 7 {
+                        999_999_999i64
+                    } else {
+                        (mix(r as u64) as usize % distinct) as i64 + 1
+                    }
+                })
+                .collect();
+            let (ref_u, _) =
+                run_mode_fixed(SqlType::LONG, None, &vals_unique, 0.7, false, 1, &alloc);
+            assert_eq!(ref_u[&0], 999_999_999);
+            for threads in [4, 8] {
+                let (got, tasks) = run_mode_fixed(
+                    SqlType::LONG,
+                    None,
+                    &vals_unique,
+                    0.7,
+                    false,
+                    threads,
+                    &alloc,
+                );
+                assert!(
+                    tasks >= 16,
+                    "expected parallel Mode union tasks at {threads}T, got {tasks}"
+                );
+                assert_eq!(got[&0], ref_u[&0]);
+            }
+
+            // 2. LONG TIED (all 120_000 distinct values appear exactly twice -> exercises Round 2
+            //    ModeMaterialize + parallel sort + CompactSlot k-way FillRuns!) across load factors.
+            let vals_tied: Vec<i64> = (0..240_000)
+                .map(|r| mix((r % distinct) as u64) as i64)
+                .collect();
+            for lf in [0.7, 0.5, 0.9] {
+                let (ref_t, _) =
+                    run_mode_fixed(SqlType::LONG, None, &vals_tied, lf, false, 1, &alloc);
+                for threads in [4, 8] {
+                    let (got, tasks) =
+                        run_mode_fixed(SqlType::LONG, None, &vals_tied, lf, false, threads, &alloc);
+                    assert!(
+                        tasks >= 32,
+                        "expected 2 parallel rounds (>=32 tasks) for tied Mode at {threads}T lf={lf}, got {tasks}"
+                    );
+                    assert_eq!(
+                        got[&0], ref_t[&0],
+                        "tied mode(LONG) parity mismatch at {threads}T lf={lf}"
+                    );
+                }
+            }
+
+            // 3. DOUBLE: -0.0 / +0.0 canonicalization, NaN NULL exclusion, +/-Inf, unique + tied.
+            let mut doubles = Vec::with_capacity(220_000);
+            for r in 0..220_000usize {
+                if r % 9 == 0 {
+                    doubles.push(f64::NAN);
+                } else if r % 100 == 1 {
+                    doubles.push(-0.0);
+                } else if r % 100 == 2 {
+                    doubles.push(0.0);
+                } else if r % 100 == 3 {
+                    doubles.push(f64::INFINITY);
+                } else if r % 100 == 4 {
+                    doubles.push(f64::NEG_INFINITY);
+                } else {
+                    doubles.push((r % 100_000) as f64 + 0.5);
+                }
+            }
+            // -0.0 + +0.0 combine into 0.0 (4400 times vs 2200 for +Inf/-Inf), must return +0.0!
+            let (ref_d, _) = run_mode_fixed(SqlType::DOUBLE, None, &doubles, 0.7, false, 1, &alloc);
+            assert_eq!(ref_d[&0].to_bits(), 0.0f64.to_bits());
+            for threads in [4, 8] {
+                let (got, tasks) =
+                    run_mode_fixed(SqlType::DOUBLE, None, &doubles, 0.7, false, threads, &alloc);
+                assert!(tasks >= 16);
+                assert_eq!(got[&0].to_bits(), 0.0f64.to_bits());
+            }
+
+            // 4. Computed SYMBOL (`Ties::FirstRow`): all 100_000 keys appear twice -> 1-round
+            //    parallel winner is the first non-null key (row 1, since row 0 is NULL).
+            let sym_tied: Vec<i32> = (0..200_000)
+                .map(|r| {
+                    if r == 0 || r == 100_000 {
+                        i32::MIN
+                    } else {
+                        (r % 100_000) + 10
+                    }
+                })
+                .collect();
+            let (ref_cs, _) =
+                run_mode_fixed(SqlType::SYMBOL, None, &sym_tied, 0.7, true, 1, &alloc);
+            assert_eq!(ref_cs[&0], 11); // row 1 has key (1 % 100_000) + 10 = 11
+            for threads in [4, 8] {
+                let (got, tasks) =
+                    run_mode_fixed(SqlType::SYMBOL, None, &sym_tied, 0.7, true, threads, &alloc);
+                assert!(tasks >= 16);
+                assert_eq!(got[&0], ref_cs[&0]);
+            }
+
+            // 5. VARCHAR: unique winner (empty string "" + multi-byte + 4-byte UTF-8) AND tied!
+            let vc_distinct = 80_000usize;
+            let mut dict = Vec::with_capacity(vc_distinct);
+            dict.push(String::new());
+            dict.push("café_🚀".to_string());
+            for i in 2..vc_distinct {
+                dict.push(format!("m_{i:06}"));
+            }
+            let vc_rows = 200_000usize;
+            let mut vc_entries = Vec::with_capacity(vc_rows * 2);
+            for r in 0..vc_rows {
+                if r % 13 == 0 {
+                    vc_entries.push(4u64);
+                    vc_entries.push(0u64);
+                } else {
+                    let idx = if r % 200 == 5 { 1 } else { r % vc_distinct };
+                    let s = &dict[idx];
+                    let is_ascii = s.is_ascii() as u64;
+                    vc_entries.push(((s.len() as u64) << 4) | (is_ascii << 1));
+                    vc_entries.push(s.as_ptr() as u64);
+                }
+            }
+            let (ref_vc, _) = run_mode_varchar(&vc_entries, vc_rows, 0.7, 1, &alloc);
+            assert_eq!(ref_vc.as_deref(), Some("café_🚀".as_bytes()));
+            for threads in [4, 8] {
+                let (got, tasks) = run_mode_varchar(&vc_entries, vc_rows, 0.7, threads, &alloc);
+                assert!(tasks >= 16);
+                assert_eq!(got, ref_vc);
+            }
+
+            // VARCHAR TIED: every value in `0..vc_distinct` appears exactly twice.
+            let mut vc_tied = Vec::with_capacity(vc_distinct * 4);
+            for r in 0..(vc_distinct * 2) {
+                let s = &dict[r % vc_distinct];
+                let is_ascii = s.is_ascii() as u64;
+                vc_tied.push(((s.len() as u64) << 4) | (is_ascii << 1));
+                vc_tied.push(s.as_ptr() as u64);
+            }
+            let (ref_vct, _) = run_mode_varchar(&vc_tied, vc_distinct * 2, 0.7, 1, &alloc);
+            for threads in [4, 8] {
+                let (got, tasks) =
+                    run_mode_varchar(&vc_tied, vc_distinct * 2, 0.7, threads, &alloc);
+                assert!(tasks >= 32, "expected 2 rounds for tied VARCHAR mode");
+                assert_eq!(got, ref_vct, "tied VARCHAR mode mismatch at {threads}T");
+            }
+
+            // 6. All-NULL and empty input -> NULL.
+            let all_null_long = vec![LONG_NULL; 64_000];
+            let (got_null, _) =
+                run_mode_fixed(SqlType::LONG, None, &all_null_long, 0.7, false, 4, &alloc);
+            assert_eq!(got_null[&0], LONG_NULL);
+            let empty_long: Vec<i64> = vec![];
+            let (got_empty, _) =
+                run_mode_fixed(SqlType::LONG, None, &empty_long, 0.7, false, 4, &alloc);
+            assert_eq!(got_empty[&0], LONG_NULL);
+
+            // 7. Multi-group (4 groups: unique, tied, all-NULL, single value) across 1T/4T/8T.
+            let mg_rows = 320_000usize;
+            let mut mg_keys = Vec::with_capacity(mg_rows);
+            let mut mg_vals = Vec::with_capacity(mg_rows);
+            for r in 0..mg_rows {
+                let g = (r % 4) as i32;
+                mg_keys.push(g);
+                match g {
+                    0 => mg_vals.push(if r % 400 == 0 {
+                        777
+                    } else {
+                        (r / 4) as i64 % 30_000
+                    }),
+                    1 => mg_vals.push((r / 4) as i64 % 40_000), // exact 2x tie across 40K values
+                    2 => mg_vals.push(LONG_NULL),
+                    _ => mg_vals.push(55),
+                }
+            }
+            let (mg_1t, _) = run_mode_fixed(
+                SqlType::LONG,
+                Some(&mg_keys),
+                &mg_vals,
+                0.7,
+                false,
+                1,
+                &alloc,
+            );
+            assert_eq!(mg_1t[&0], 777);
+            assert_eq!(mg_1t[&2], LONG_NULL);
+            assert_eq!(mg_1t[&3], 55);
+            for threads in [4, 8] {
+                let (mg_par, tasks) = run_mode_fixed(
+                    SqlType::LONG,
+                    Some(&mg_keys),
+                    &mg_vals,
+                    0.7,
+                    false,
+                    threads,
+                    &alloc,
+                );
+                assert!(tasks >= 16);
+                assert_eq!(
+                    mg_par, mg_1t,
+                    "multi-group mode parity mismatch at {threads}T"
+                );
+            }
+        }
+        assert_eq!(tas.rss_mem_used(), 0);
+    }
+
+    #[test]
+    fn parallel_mode_union_absorption_small_sets_mid_drop_oom_and_renew() {
+        let tas = TestAllocatorState::new();
+        {
+            let alloc = tas.allocator();
+            // 1. Direct Mode union-into-union + small-set absorption + mid-step ModeFinishState
+            //    drop on a tied 40K union (both LONG and STRING UTF-16).
+            let params = [0.7f64.to_bits() as i64, 0];
+            let call = Call {
+                function: Function::Mode,
+                args: &[SqlType::LONG],
+                result: SqlType::LONG,
+                params: &params,
+                allocator: &alloc,
+            };
+            let agg = aggregate::<Views>(&call, Tier::detect()).unwrap();
+            let mut heaps: Vec<Heap> = (0..5).map(|_| Heap::new(alloc.clone())).collect();
+            let mut raw = [[0u64; 3]; 5]; // Tallies<Number> = 24 bytes
+            let ranges: [(i64, i64); 5] = [
+                (0, 20_000),
+                (20_000, 40_000),
+                (40_000, 60_000),
+                (60_000, 80_000),
+                (80_000, 80_300), // small set absorbed into union.small
+            ];
+            for (i, &(lo, hi)) in ranges.iter().enumerate() {
+                let vals: Vec<i64> = (lo..hi).collect();
+                let toks: Vec<i64> = (lo..hi).collect();
+                let v = vec_from_slice(&vals);
+                let t = vec_from_slice(&toks);
+                let addr = [raw[i].as_mut_ptr() as u64];
+                // SAFETY: 24-byte `Tallies<Number>` state.
+                let st = unsafe { States::new(&addr, 0) };
+                agg.init(st);
+                agg.update_all(
+                    &[v, t],
+                    Sel::All(vals.len()),
+                    st.get(0).unwrap(),
+                    &mut heaps[i],
+                )
+                .unwrap();
+            }
+            let mut merge_heap = Heap::new(alloc.clone());
+            merge_heap.defer_large_merges();
+            let merge_pair = |a: &mut [u64; 3], b: &[u64; 3], h: &mut Heap| {
+                let dst = [a.as_mut_ptr() as u64];
+                let src = [b.as_ptr() as u64];
+                // SAFETY: distinct `Tallies<Number>` states.
+                unsafe { agg.merge(States::new(&dst, 0), SharedStates::new(&src, 0), h) }.unwrap();
+            };
+            let (left, right) = raw.split_at_mut(2);
+            let (s0, s1) = left.split_at_mut(1);
+            merge_pair(&mut s0[0], &s1[0], &mut merge_heap);
+            let (s2, rest) = right.split_at_mut(1);
+            let (s3, s4) = rest.split_at_mut(1);
+            merge_pair(&mut s2[0], &s3[0], &mut merge_heap);
+            merge_pair(&mut s0[0], &s2[0], &mut merge_heap);
+            merge_pair(&mut s0[0], &s4[0], &mut merge_heap);
+
+            let mut scratch = AcVec::new_in(alloc.clone());
+            let mut rounds = 0usize;
+            loop {
+                let mut tasks = Vec::new();
+                for &w in merge_heap.waiting.as_ref().unwrap().iter() {
+                    // SAFETY: `merge_heap` is live.
+                    for t in 0..unsafe { w.plan() } {
+                        tasks.push((w, t));
+                    }
+                }
+                if tasks.is_empty() {
+                    break;
+                }
+                rounds += 1;
+                for (w, t) in tasks {
+                    // SAFETY: `merge_heap` is live.
+                    unsafe { w.run(Tier::detect(), t, &mut scratch) }.unwrap();
+                }
+            }
+            assert_eq!(
+                rounds, 2,
+                "tied 80.3K Mode union must run Round 1 + Round 2"
+            );
+
+            let dst = [s0[0].as_mut_ptr() as u64];
+            // SAFETY: `s0[0]` holds finalized `Tallies<Number>`.
+            let final_states = unsafe { States::new(&dst, 0) };
+            // Mid-step drop of `ModeFinishState` during `FillRuns` must leak 0 bytes.
+            {
+                let mut drop_resume: Option<Box<dyn FinishStep, QdbAllocator>> = None;
+                let done = agg
+                    .prepare_finish_step(final_states, &mut merge_heap, &mut drop_resume)
+                    .unwrap();
+                assert!(
+                    !done,
+                    "expected NotDone on first step of 80.3K tied Mode union finish"
+                );
+                assert!(drop_resume.is_some());
+                drop(drop_resume);
+            }
+            // Complete stepped finish and compare against direct finish + single-shot reference.
+            let mut step_resume: Option<Box<dyn FinishStep, QdbAllocator>> = None;
+            let mut steps = 0usize;
+            loop {
+                steps += 1;
+                if agg
+                    .prepare_finish_step(final_states, &mut merge_heap, &mut step_resume)
+                    .unwrap()
+                {
+                    break;
+                }
+            }
+            assert!(
+                steps >= 3,
+                "expected multiple bounded NotDone steps, got {steps}"
+            );
+            let mut out_step = OwnedVector::new(size_of::<i64>(), alloc.clone());
+            let mut out_direct = OwnedVector::new(size_of::<i64>(), alloc.clone());
+            let mut errs = CellErrors::new(alloc.clone());
+            agg.complete_finish_step(
+                final_states,
+                &mut out_step,
+                &mut merge_heap,
+                &mut errs,
+                &mut step_resume,
+            )
+            .unwrap();
+            agg.finish(final_states, &mut out_direct, &mut merge_heap, &mut errs)
+                .unwrap();
+
+            // Reference single-shot ordered insert of 0..80_300 (hits LEGACY_MAP shortcut).
+            let mut ref_heap = Heap::new(alloc.clone());
+            let mut ref_raw = [0u64; 3];
+            let ref_addr = [ref_raw.as_mut_ptr() as u64];
+            let all_vals: Vec<i64> = (0..80_300i64).collect();
+            let v_all = vec_from_slice(&all_vals);
+            let t_all = vec_from_slice(&all_vals);
+            // SAFETY: 24-byte `Tallies<Number>`.
+            let ref_st = unsafe { States::new(&ref_addr, 0) };
+            agg.init(ref_st);
+            agg.update_all(
+                &[v_all, t_all],
+                Sel::All(all_vals.len()),
+                ref_st.get(0).unwrap(),
+                &mut ref_heap,
+            )
+            .unwrap();
+            let mut out_ref = OwnedVector::new(size_of::<i64>(), alloc.clone());
+            agg.finish(ref_st, &mut out_ref, &mut ref_heap, &mut errs)
+                .unwrap();
+            let expected = out_ref.values::<i64>().unwrap()[0];
+            assert_eq!(out_step.values::<i64>().unwrap()[0], expected);
+            assert_eq!(out_direct.values::<i64>().unwrap()[0], expected);
+
+            // 2. STRING (UTF-16) parallel Mode union parity (unique + tied).
+            let call_str = Call {
+                function: Function::Mode,
+                args: &[SqlType::STRING],
+                result: SqlType::STRING,
+                params: &params,
+                allocator: &alloc,
+            };
+            let agg_str = aggregate::<Views>(&call_str, Tier::detect()).unwrap();
+            let n_str = 36_000usize;
+            let raw_s: Vec<String> = (0..n_str).map(|i| format!("str_{i:05}")).collect();
+            let u16s: Vec<Vec<[u8; 2]>> = raw_s
+                .iter()
+                .map(|s| s.encode_utf16().map(u16::to_le_bytes).collect())
+                .collect();
+            let views: Vec<View> = raw_s
+                .iter()
+                .zip(&u16s)
+                .map(|(s, u)| View::text::<Utf16>(u, s.is_ascii()).unwrap())
+                .collect();
+            let mut sh = [Heap::new(alloc.clone()), Heap::new(alloc.clone())];
+            let mut ss = [[0u64; 3]; 2];
+            for (idx, range) in [(0, 0..18_000usize), (1, 18_000..36_000usize)] {
+                let toks: Vec<i64> = range.clone().map(|x| x as i64).collect();
+                let vv = vec_from_slice(&views[range]);
+                let tv = vec_from_slice(&toks);
+                let addr = [ss[idx].as_mut_ptr() as u64];
+                // SAFETY: 24-byte `Tallies<Text<Utf16>>`.
+                let st = unsafe { States::new(&addr, 0) };
+                agg_str.init(st);
+                agg_str
+                    .update_all(
+                        &[vv, tv],
+                        Sel::All(toks.len()),
+                        st.get(0).unwrap(),
+                        &mut sh[idx],
+                    )
+                    .unwrap();
+            }
+            let mut smh = Heap::new(alloc.clone());
+            smh.defer_large_merges();
+            let (sa, sb) = ss.split_at_mut(1);
+            let da = [sa[0].as_mut_ptr() as u64];
+            let db = [sb[0].as_ptr() as u64];
+            // SAFETY: distinct `Tallies<Text<Utf16>>` states.
+            unsafe { agg_str.merge(States::new(&da, 0), SharedStates::new(&db, 0), &mut smh) }
+                .unwrap();
+            loop {
+                let mut tasks = Vec::new();
+                for &w in smh.waiting.as_ref().unwrap().iter() {
+                    // SAFETY: `smh` is live.
+                    for t in 0..unsafe { w.plan() } {
+                        tasks.push((w, t));
+                    }
+                }
+                if tasks.is_empty() {
+                    break;
+                }
+                for (w, t) in tasks {
+                    // SAFETY: `smh` is live.
+                    unsafe { w.run(Tier::detect(), t, &mut scratch) }.unwrap();
+                }
+            }
+            let mut out_s = OwnedVector::new(size_of::<View>(), alloc.clone());
+            // SAFETY: finalized state.
+            agg_str
+                .finish(
+                    unsafe { States::new(&da, 0) },
+                    &mut out_s,
+                    &mut smh,
+                    &mut errs,
+                )
+                .unwrap();
+            let mut ref_sh = Heap::new(alloc.clone());
+            let mut ref_ss = [0u64; 3];
+            let ref_da = [ref_ss.as_mut_ptr() as u64];
+            let all_toks: Vec<i64> = (0..n_str as i64).collect();
+            let vv_all = vec_from_slice(&views);
+            let tv_all = vec_from_slice(&all_toks);
+            // SAFETY: 24-byte `Tallies<Text<Utf16>>`.
+            let ref_sst = unsafe { States::new(&ref_da, 0) };
+            agg_str.init(ref_sst);
+            agg_str
+                .update_all(
+                    &[vv_all, tv_all],
+                    Sel::All(n_str),
+                    ref_sst.get(0).unwrap(),
+                    &mut ref_sh,
+                )
+                .unwrap();
+            let mut out_s_ref = OwnedVector::new(size_of::<View>(), alloc.clone());
+            agg_str
+                .finish(ref_sst, &mut out_s_ref, &mut ref_sh, &mut errs)
+                .unwrap();
+            // SAFETY: `smh` and `ref_sh` stay live.
+            assert_eq!(
+                unsafe { out_s.values::<View>().unwrap()[0].bytes(SqlType::STRING) },
+                unsafe { out_s_ref.values::<View>().unwrap()[0].bytes(SqlType::STRING) },
+                "tied UTF-16 STRING parallel mode mismatch"
+            );
+        }
+        assert_eq!(tas.rss_mem_used(), 0);
+
+        // 3. OOM limit sweep across Mode parallel Union Round 1, Round 2, and ModeFinishState.
+        let oom_tas = TestAllocatorState::new().with_memory_tracker();
+        {
+            let alloc = oom_tas.allocator();
+            let params = [0.7f64.to_bits() as i64, 0];
+            let calls = [AggregateCall {
+                function: Function::Mode,
+                args: &[(0, SqlType::LONG)],
+                result: SqlType::LONG,
+                params: &params,
+                condition: None,
+                position: 0,
+            }];
+            let spec = Arc::new_in(GroupSpec::new(&[], &calls, &alloc).unwrap(), alloc.clone());
+            let vals: Vec<i64> = (0..40_000i64).collect(); // all unique -> tied -> Round 1 + Round 2 + FillRuns
+            let mut hit_oom = false;
+            for limit in [
+                512 * 1024,
+                1024 * 1024,
+                1536 * 1024,
+                2 * 1024 * 1024,
+                3 * 1024 * 1024,
+            ] {
+                oom_tas.set_tracker_limit(limit);
+                let res: KernelResult<()> = (|| {
+                    let grouping = Grouping::new(Arc::clone(&spec), 2, 0, 0, &alloc)?;
+                    let mut d0 = GroupDriver::new(Arc::clone(&spec), &alloc)?;
+                    let mut d1 = GroupDriver::new(Arc::clone(&spec), &alloc)?;
+                    for (m, (driver, range)) in [(&mut d0, 0..20_000), (&mut d1, 20_000..40_000)]
+                        .into_iter()
+                        .enumerate()
+                    {
+                        driver.begin(m)?;
+                        for first in range.clone().step_by(BATCH_ROWS) {
+                            let len = BATCH_ROWS.min(range.end - first);
+                            let desc = [ColumnDesc {
+                                layout: layout::FIXED,
+                                ty: SqlType::LONG.code(),
+                                data: vals.as_ptr() as u64,
+                                data_size: (vals.len() * 8) as u64,
+                                identity_start: first as i32,
+                                identity_step: 1,
+                                ..ColumnDesc::default()
+                            }];
+                            let input = GroupInput {
+                                columns: &desc,
+                                rows: len,
+                                tokens: Tokens::From(first as u64),
+                                lasting: &[],
+                            };
+                            // SAFETY: `vals` stays live.
+                            unsafe { driver.push(&grouping, &input) }?;
+                        }
+                        grouping.finish(driver)?;
+                    }
+                    loop {
+                        let tasks = grouping.next_round()?;
+                        if tasks == 0 {
+                            break;
+                        }
+                        for t in 0..tasks {
+                            grouping.merge(&mut d0, t)?;
+                        }
+                    }
+                    let mut reader = GroupReader::new(Arc::clone(&spec), None, &alloc)?;
+                    let mut batch = RowBatch::new(&alloc);
+                    for p in 0..grouping.parts()? {
+                        reader.begin(p);
+                        loop {
+                            // SAFETY: grouping stays live.
+                            if unsafe { reader.next(&grouping, &mut batch) }?
+                                == Progress::NeedsInput
+                            {
+                                break;
+                            }
+                        }
+                    }
+                    Ok(())
+                })();
+                if res.is_err() {
+                    hit_oom = true;
+                }
+                oom_tas.set_tracker_limit(usize::MAX);
+            }
+            assert!(hit_oom, "expected OOM failure under tight tracker limits");
+            drop(spec);
+        }
+        assert_eq!(oom_tas.rss_mem_used(), 0);
+        assert_eq!(oom_tas.tracker_used(), 0);
+
+        // 4. `Grouping::renew()` across 3 rounds (unique winner, tied, empty) -> 0 leaks.
+        let renew_tas = TestAllocatorState::new();
+        {
+            let alloc = renew_tas.allocator();
+            let params = [0.7f64.to_bits() as i64, 0];
+            let calls = [AggregateCall {
+                function: Function::Mode,
+                args: &[(0, SqlType::LONG)],
+                result: SqlType::LONG,
+                params: &params,
+                condition: None,
+                position: 0,
+            }];
+            let spec = Arc::new_in(GroupSpec::new(&[], &calls, &alloc).unwrap(), alloc.clone());
+            let mut grouping = Grouping::new(Arc::clone(&spec), 2, 0, 0, &alloc).unwrap();
+            let mut d0 = GroupDriver::new(Arc::clone(&spec), &alloc).unwrap();
+            let mut d1 = GroupDriver::new(Arc::clone(&spec), &alloc).unwrap();
+            let mut reader = GroupReader::new(Arc::clone(&spec), None, &alloc).unwrap();
+            let mut batch = RowBatch::new(&alloc);
+
+            let vals_unique: Vec<i64> = (0..40_000i64)
+                .map(|r| if r % 1_000 == 0 { 123_456 } else { r })
+                .collect();
+            let vals_tied: Vec<i64> = (0..40_000i64).collect();
+            let (exp_tied, _) =
+                run_mode_fixed(SqlType::LONG, None, &vals_tied, 0.7, false, 1, &alloc);
+
+            for round in 0..3 {
+                if round > 0 {
+                    let mut excess = crate::kernel::lists::Excess::new(0);
+                    grouping.renew(2, &mut excess);
+                    d0.renew(&mut grouping, &mut excess);
+                    d1.renew(&mut grouping, &mut excess);
+                }
+                let src: &[i64] = match round {
+                    0 => &vals_unique,
+                    1 => &vals_tied,
+                    _ => &[LONG_NULL; 4],
+                };
+                if round == 2 {
+                    d0.begin(0).unwrap();
+                    let desc = [ColumnDesc {
+                        layout: layout::FIXED,
+                        ty: SqlType::LONG.code(),
+                        data: src.as_ptr() as u64,
+                        data_size: (src.len() * 8) as u64,
+                        identity_step: 1,
+                        ..ColumnDesc::default()
+                    }];
+                    let input = GroupInput {
+                        columns: &desc,
+                        rows: src.len(),
+                        tokens: Tokens::From(0),
+                        lasting: &[],
+                    };
+                    // SAFETY: `src` stays live.
+                    unsafe { d0.push(&grouping, &input) }.unwrap();
+                    grouping.finish(&mut d0).unwrap();
+                } else {
+                    for (m, (driver, range)) in [(&mut d0, 0..20_000), (&mut d1, 20_000..40_000)]
+                        .into_iter()
+                        .enumerate()
+                    {
+                        driver.begin(m).unwrap();
+                        for first in range.clone().step_by(BATCH_ROWS) {
+                            let len = BATCH_ROWS.min(range.end - first);
+                            let desc = [ColumnDesc {
+                                layout: layout::FIXED,
+                                ty: SqlType::LONG.code(),
+                                data: src.as_ptr() as u64,
+                                data_size: (src.len() * 8) as u64,
+                                identity_start: first as i32,
+                                identity_step: 1,
+                                ..ColumnDesc::default()
+                            }];
+                            let input = GroupInput {
+                                columns: &desc,
+                                rows: len,
+                                tokens: Tokens::From(first as u64),
+                                lasting: &[],
+                            };
+                            // SAFETY: `src` stays live.
+                            unsafe { driver.push(&grouping, &input) }.unwrap();
+                        }
+                        grouping.finish(driver).unwrap();
+                    }
+                }
+                loop {
+                    let tasks = grouping.next_round().unwrap();
+                    if tasks == 0 {
+                        break;
+                    }
+                    for t in 0..tasks {
+                        grouping.merge(&mut d0, t).unwrap();
+                    }
+                }
+                reader.begin(0);
+                // SAFETY: grouping stays live.
+                unsafe { reader.next(&grouping, &mut batch) }.unwrap();
+                let got = read_fixed_col::<i64>(&batch, 0, SqlType::LONG, &alloc)[0];
+                match round {
+                    0 => assert_eq!(got, 123_456),
+                    1 => assert_eq!(got, exp_tied[&0]),
+                    _ => assert_eq!(got, LONG_NULL),
+                }
+            }
+        }
+        assert_eq!(renew_tas.rss_mem_used(), 0);
     }
 }

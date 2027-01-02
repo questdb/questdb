@@ -372,15 +372,27 @@ impl Heap {
         Ok(())
     }
 
+    /// Drops any deferred merge structs allocated inside this heap before its backing chunks and
+    /// large blocks are reused or freed.
+    fn drop_waiting(&mut self) {
+        if let Some(waiting) = self.waiting.take() {
+            for &merge in waiting.iter() {
+                // SAFETY: all parallel tasks finished (or were aborted) and this heap's chunks
+                // and large blocks stay live until after this loop completes.
+                unsafe { merge.drop_in_place() };
+            }
+        }
+    }
+
     /// Frees every block. Keeps the chunks for the next states, unless the heap is to hold
     /// nothing.
     pub fn clear(&mut self, is_kept: bool) {
+        self.drop_waiting();
         self.generation = self.generation.wrapping_add(1);
         self.text_bytes = 0;
         self.reown_on_merge = false;
         self.texts.clear();
         self.dictionary = None;
-        self.waiting = None;
         self.large.clear();
         self.allocated = 0;
         self.used = 0;
@@ -391,6 +403,12 @@ impl Heap {
             self.chunks = AcVec::new_in(self.allocator().clone());
             self.texts = AcVec::new_in(self.allocator().clone());
         }
+    }
+}
+
+impl Drop for Heap {
+    fn drop(&mut self) {
+        self.drop_waiting();
     }
 }
 

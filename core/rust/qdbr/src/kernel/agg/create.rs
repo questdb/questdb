@@ -598,7 +598,7 @@ pub fn aggregate<L: Layout + Send + Sync + 'static>(
             tag::LONG => fold(SumCounted::<i64>::default(), tier),
             _ => unsupported(),
         },
-        Function::Twap => Ok(Box::new(Lists(Twap))),
+        Function::Twap => Ok(Box::new(Twap)),
         Function::VarPop => fold(Statistic::new(Variance, Variance::population), tier),
         Function::VarSamp => fold(Statistic::new(Variance, Variance::sample), tier),
         Function::Vwap => fold(Vwap, tier),

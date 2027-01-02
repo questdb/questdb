@@ -29,7 +29,7 @@ use crate::allocator::AcVec;
 use crate::kernel::agg::fold::{argument, each_pair, Column};
 use crate::kernel::agg::heap::Heap;
 use crate::kernel::agg::lists::{List, Listed, Lists, Placed, Sorter};
-use crate::kernel::agg::sets::each_element;
+use crate::kernel::agg::sets::{each_element, Block};
 use crate::kernel::agg::types::{Source, LONG_NULL};
 use crate::kernel::agg::{fail_cell, Aggregate, Finish, SharedStates, State, States};
 use crate::kernel::error::{KernelError, KernelResult};
@@ -39,6 +39,8 @@ use crate::kernel::expr::types::SqlType;
 use crate::kernel::expr::vector::{OwnedVector, Sel, Vector};
 use crate::kernel::expr::view::{copy_bytes, units_of, Encoding, View};
 use std::marker::PhantomData;
+use std::simd::cmp::SimdPartialEq;
+use std::simd::Simd;
 
 /// A DOUBLE and the token of its row.
 #[derive(Copy, Clone)]
@@ -261,6 +263,7 @@ impl<V: Source> Finish for ArrayAggArrays<V> {
 
 /// A price at a time.
 #[derive(Copy, Clone)]
+#[repr(C)]
 pub struct Quote {
     token: i64,
     time: i64,
@@ -274,48 +277,689 @@ impl Placed for Quote {
     }
 }
 
+/// A contiguous token interval `[first_token ..= end_token]` of valid quotes folded into its
+/// exact TWAP partial sums and endpoint quotes.
+///
+/// Any two rows within a strictly consecutive `+1` batch (or consecutive adjacent batches) can
+/// never have a row from another worker strictly between them, so folding them in place collapses
+/// a 65K-row morsel from ~1.5 MB of [`Quote`] entries into a single 80-byte segment.
+#[derive(Copy, Clone)]
+#[repr(C)]
+struct TwapSegment {
+    first_token: i64,
+    end_token: i64,
+    first_time: i64,
+    last_time: i64,
+    first_price: f64,
+    last_price: f64,
+    area: f64,
+    prices: f64,
+    covered: i64,
+    count: u64,
+}
+
+impl Placed for TwapSegment {
+    #[inline(always)]
+    fn token(&self) -> i64 {
+        self.first_token
+    }
+}
+
+impl TwapSegment {
+    #[inline(always)]
+    fn of_quote(quote: Quote) -> Self {
+        Self::new(quote.token, quote.token, quote.time, quote.price)
+    }
+
+    #[inline(always)]
+    fn new(first_token: i64, end_token: i64, time: i64, price: f64) -> Self {
+        Self {
+            first_token,
+            end_token,
+            first_time: time,
+            last_time: time,
+            first_price: price,
+            last_price: price,
+            area: 0.0,
+            prices: price,
+            covered: 0,
+            count: 1,
+        }
+    }
+
+    #[inline(always)]
+    fn push_valid(&mut self, time: i64, price: f64, end_token: i64) {
+        let dt = time.wrapping_sub(self.last_time);
+        self.area += self.last_price * dt as f64;
+        self.covered = self.covered.wrapping_add(dt);
+        self.prices += price;
+        self.last_time = time;
+        self.last_price = price;
+        self.count += 1;
+        self.end_token = end_token;
+    }
+
+    #[inline(always)]
+    fn append_segment(&mut self, other: &Self) {
+        let dt = other.first_time.wrapping_sub(self.last_time);
+        self.area += self.last_price * dt as f64 + other.area;
+        self.covered = self.covered.wrapping_add(dt).wrapping_add(other.covered);
+        self.prices += other.prices;
+        self.last_time = other.last_time;
+        self.last_price = other.last_price;
+        self.count += other.count;
+        self.end_token = other.end_token;
+    }
+
+    #[inline(always)]
+    fn finish(self) -> f64 {
+        if self.count == 1 {
+            self.first_price
+        } else if self.covered > 0 {
+            self.area / self.covered as f64
+        } else {
+            self.prices / self.count as f64
+        }
+    }
+}
+
+/// Bit 63 of [`TwapState::len`] marks `Block<TwapSegment>` mode; when 0, the block holds compact
+/// 24-byte [`Quote`] entries for small or non-contiguous groups.
+const TWAP_SEGMENTS_BIT: usize = 1 << 63;
+/// Per-group quote count at which an active keyed group in a contiguous batch promotes from
+/// `Quote` entries to folded [`TwapSegment`]s.
+const TWAP_PROMOTE_QUOTES: usize = 8;
+
+/// 16-byte state of `twap`, matching `List<Quote>` size so high-cardinality GROUP BY pays zero
+/// extra state overhead.
+#[derive(Copy, Clone)]
+#[repr(C)]
+struct TwapState {
+    len: usize,
+    block: Block<u8>,
+}
+
+impl TwapState {
+    const EMPTY: Self = Self { len: 0, block: Block::NONE };
+
+    #[inline(always)]
+    fn is_segments(self) -> bool {
+        self.len & TWAP_SEGMENTS_BIT != 0
+    }
+
+    #[inline(always)]
+    fn count(self) -> usize {
+        self.len & !TWAP_SEGMENTS_BIT
+    }
+
+    #[inline(always)]
+    fn quote_block(self) -> Block<Quote> {
+        Block::of_word(self.block.word())
+    }
+
+    #[inline(always)]
+    fn segment_block(self) -> Block<TwapSegment> {
+        Block::of_word(self.block.word())
+    }
+
+    #[inline(always)]
+    fn quotes(&self) -> &[Quote] {
+        debug_assert!(!self.is_segments());
+        let len = self.count();
+        if len == 0 {
+            &[]
+        } else {
+            // SAFETY: `self.quote_block()` holds `len` initialized `Quote` values.
+            unsafe { std::slice::from_raw_parts(self.quote_block().values(), len) }
+        }
+    }
+
+    #[inline(always)]
+    fn quotes_mut(&mut self) -> &mut [Quote] {
+        debug_assert!(!self.is_segments());
+        let len = self.count();
+        if len == 0 {
+            &mut []
+        } else {
+            // SAFETY: `self.quote_block()` holds `len` initialized `Quote` values.
+            unsafe { std::slice::from_raw_parts_mut(self.quote_block().values(), len) }
+        }
+    }
+
+    #[inline(always)]
+    fn segments(&self) -> &[TwapSegment] {
+        debug_assert!(self.is_segments());
+        let len = self.count();
+        if len == 0 {
+            &[]
+        } else {
+            // SAFETY: `self.segment_block()` holds `len` initialized `TwapSegment` values.
+            unsafe { std::slice::from_raw_parts(self.segment_block().values(), len) }
+        }
+    }
+
+    #[inline(always)]
+    fn segments_mut(&mut self) -> &mut [TwapSegment] {
+        debug_assert!(self.is_segments());
+        let len = self.count();
+        if len == 0 {
+            &mut []
+        } else {
+            // SAFETY: `self.segment_block()` holds `len` initialized `TwapSegment` values.
+            unsafe { std::slice::from_raw_parts_mut(self.segment_block().values(), len) }
+        }
+    }
+
+    #[inline(always)]
+    fn prefetch_end(self) {
+        let len = self.count();
+        if self.is_segments() {
+            crate::kernel::prefetch::prefetch_read(self.segment_block().values().wrapping_add(len));
+        } else {
+            crate::kernel::prefetch::prefetch_read(self.quote_block().values().wrapping_add(len));
+        }
+    }
+
+    #[inline(always)]
+    fn push_quote(&mut self, quote: Quote, heap: &mut Heap) -> KernelResult<()> {
+        if self.is_segments() {
+            return self.push_segment(TwapSegment::of_quote(quote), heap);
+        }
+        let len = self.count();
+        let block = self.quote_block().with_room(len + 1, heap)?;
+        // SAFETY: `block` has room for `len + 1` quotes.
+        unsafe { block.values().add(len).write(quote) };
+        self.block = Block::of_word(block.word());
+        self.len = len + 1;
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn push_segment(&mut self, seg: TwapSegment, heap: &mut Heap) -> KernelResult<()> {
+        debug_assert!(self.is_segments());
+        let len = self.count();
+        let block = self.segment_block().with_room(len + 1, heap)?;
+        // SAFETY: `block` has room for `len + 1` segments.
+        unsafe { block.values().add(len).write(seg) };
+        self.block = Block::of_word(block.word());
+        self.len = TWAP_SEGMENTS_BIT | (len + 1);
+        Ok(())
+    }
+
+    /// Promotes a `Quote`-mode state to `TwapSegment` mode, preserving every existing quote.
+    #[cold]
+    fn promote_to_segments(&mut self, heap: &mut Heap) -> KernelResult<()> {
+        if self.is_segments() {
+            return Ok(());
+        }
+        let len = self.count();
+        if len == 0 {
+            self.len = TWAP_SEGMENTS_BIT;
+            self.block = Block::NONE;
+            return Ok(());
+        }
+        let old_block = self.quote_block();
+        let new_block = Block::<TwapSegment>::NONE.with_room(len, heap)?;
+        // SAFETY: `old_block` holds `len` quotes and `new_block` has room for `len` segments.
+        unsafe {
+            let src = std::slice::from_raw_parts(old_block.values(), len);
+            for (i, &q) in src.iter().enumerate() {
+                new_block.values().add(i).write(TwapSegment::of_quote(q));
+            }
+        }
+        old_block.free(heap);
+        self.block = Block::of_word(new_block.word());
+        self.len = TWAP_SEGMENTS_BIT | len;
+        Ok(())
+    }
+
+    /// Appends or fuses a contiguous-batch segment `[batch_first ..= batch_last]`.
+    #[inline(always)]
+    fn fold_contiguous_segment(
+        &mut self,
+        seg: TwapSegment,
+        batch_first: i64,
+        heap: &mut Heap,
+    ) -> KernelResult<()> {
+        if !self.is_segments() {
+            self.promote_to_segments(heap)?;
+        }
+        if let Some(last) = self.segments_mut().last_mut() {
+            if last.end_token.checked_add(1) == Some(batch_first) {
+                last.append_segment(&seg);
+                return Ok(());
+            }
+        }
+        self.push_segment(seg, heap)
+    }
+
+    /// Extends the last segment's contiguous end token across an all-NULL batch when adjacent.
+    #[inline(always)]
+    fn advance_empty_contiguous(&mut self, batch_first: i64, batch_last: i64) {
+        if self.is_segments() {
+            if let Some(last) = self.segments_mut().last_mut() {
+                if last.end_token.checked_add(1) == Some(batch_first) {
+                    last.end_token = batch_last;
+                }
+            }
+        }
+    }
+
+    fn append_quotes(&mut self, other: Self, heap: &mut Heap) -> KernelResult<()> {
+        debug_assert!(!self.is_segments() && !other.is_segments());
+        let other_len = other.count();
+        if other_len == 0 {
+            return Ok(());
+        }
+        let len = self.count();
+        let block = self.quote_block().with_room(len + other_len, heap)?;
+        // SAFETY: `block` has room for `len + other_len` quotes, disjoint from `other`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                other.quote_block().values(),
+                block.values().add(len),
+                other_len,
+            );
+        }
+        self.block = Block::of_word(block.word());
+        self.len = len + other_len;
+        other.quote_block().free(heap);
+        Ok(())
+    }
+
+    fn append_segments(&mut self, other: Self, heap: &mut Heap) -> KernelResult<()> {
+        debug_assert!(self.is_segments() && other.is_segments());
+        let other_len = other.count();
+        if other_len == 0 {
+            return Ok(());
+        }
+        let len = self.count();
+        let block = self.segment_block().with_room(len + other_len, heap)?;
+        // SAFETY: `block` has room for `len + other_len` segments, disjoint from `other`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                other.segment_block().values(),
+                block.values().add(len),
+                other_len,
+            );
+        }
+        self.block = Block::of_word(block.word());
+        self.len = TWAP_SEGMENTS_BIT | (len + other_len);
+        other.segment_block().free(heap);
+        Ok(())
+    }
+
+    fn append_quotes_as_segments(&mut self, other: Self, heap: &mut Heap) -> KernelResult<()> {
+        debug_assert!(self.is_segments() && !other.is_segments());
+        let other_len = other.count();
+        if other_len == 0 {
+            return Ok(());
+        }
+        let len = self.count();
+        let block = self.segment_block().with_room(len + other_len, heap)?;
+        // SAFETY: `block` has room for `len + other_len` segments and `other` holds `other_len` quotes.
+        unsafe {
+            let src = std::slice::from_raw_parts(other.quote_block().values(), other_len);
+            for (i, &q) in src.iter().enumerate() {
+                block.values().add(len + i).write(TwapSegment::of_quote(q));
+            }
+        }
+        self.block = Block::of_word(block.word());
+        self.len = TWAP_SEGMENTS_BIT | (len + other_len);
+        other.quote_block().free(heap);
+        Ok(())
+    }
+
+    fn merge(self, other: Self, heap: &mut Heap) -> KernelResult<Self> {
+        if other.count() == 0 {
+            return Ok(self);
+        }
+        if heap.reown_on_merge {
+            let mut into = self;
+            match (into.is_segments(), other.is_segments()) {
+                (false, false) => into.append_quotes(other, heap)?,
+                (true, true) => into.append_segments(other, heap)?,
+                (false, true) => {
+                    into.promote_to_segments(heap)?;
+                    into.append_segments(other, heap)?;
+                }
+                (true, false) => into.append_quotes_as_segments(other, heap)?,
+            }
+            return Ok(into);
+        }
+        if self.count() == 0 {
+            return Ok(other);
+        }
+        match (self.is_segments(), other.is_segments()) {
+            (false, false) => {
+                let (mut more, less) = if self.count() < other.count() {
+                    (other, self)
+                } else {
+                    (self, other)
+                };
+                more.append_quotes(less, heap)?;
+                Ok(more)
+            }
+            (true, true) => {
+                let (mut more, less) = if self.count() < other.count() {
+                    (other, self)
+                } else {
+                    (self, other)
+                };
+                more.append_segments(less, heap)?;
+                Ok(more)
+            }
+            (true, false) => {
+                let mut into = self;
+                into.append_quotes_as_segments(other, heap)?;
+                Ok(into)
+            }
+            (false, true) => {
+                let mut into = other;
+                into.append_quotes_as_segments(self, heap)?;
+                Ok(into)
+            }
+        }
+    }
+}
+
+/// Returns `Some((first, last))` when `sel` is dense (`Sel::All(n)` with `n >= 2`) and `tokens`
+/// holds strictly consecutive `+1` integer tokens `first, first + 1, ..., last` without overflow.
+#[inline(always)]
+fn contiguous_tokens(tokens: &Column<i64>, sel: Sel) -> Option<(i64, i64)> {
+    let (Sel::All(len), Some(slice)) = (sel, tokens.dense()) else {
+        return None;
+    };
+    let slice = slice.get(..len)?;
+    if len < 2 {
+        return None;
+    }
+    let first = slice[0];
+    let last = first.checked_add((len - 1) as i64)?;
+    if slice[len - 1] != last {
+        return None;
+    }
+    const STEP: Simd<i64, 8> = Simd::from_array([0, 1, 2, 3, 4, 5, 6, 7]);
+    let (chunks, tail) = slice.as_chunks::<8>();
+    let mut expected = Simd::splat(first) + STEP;
+    let eight = Simd::splat(8);
+    for chunk in chunks {
+        if Simd::from_array(*chunk).simd_ne(expected).any() {
+            return None;
+        }
+        expected += eight;
+    }
+    let tail_base = first + (chunks.len() * 8) as i64;
+    for (i, &tok) in tail.iter().enumerate() {
+        if tok != tail_base + i as i64 {
+            return None;
+        }
+    }
+    Some((first, last))
+}
+
+/// Folds a contiguous range `from..to` (with consecutive tokens `base_token + from..to`) into a
+/// single [`TwapSegment`] in registers, returning `None` if all rows in the range are NULL.
+#[inline(always)]
+fn fold_run_segment(
+    prices: &Column<f64>,
+    times: &Column<i64>,
+    base_token: i64,
+    from: usize,
+    to: usize,
+) -> Option<TwapSegment> {
+    let end_token = base_token + (to - 1) as i64;
+    if let (Some(p_slice), Some(t_slice)) = (prices.dense(), times.dense()) {
+        if let (Some(ps), Some(ts)) = (p_slice.get(from..to), t_slice.get(from..to)) {
+            let mut idx = 0usize;
+            while idx < ps.len() {
+                let price = ps[idx];
+                let time = ts[idx];
+                if !price.is_nan() && time != LONG_NULL {
+                    let mut seg =
+                        TwapSegment::new(base_token + (from + idx) as i64, end_token, time, price);
+                    idx += 1;
+                    while idx < ps.len() {
+                        let p = ps[idx];
+                        let t = ts[idx];
+                        if !p.is_nan() && t != LONG_NULL {
+                            let dt = t.wrapping_sub(seg.last_time);
+                            seg.area += seg.last_price * dt as f64;
+                            seg.covered = seg.covered.wrapping_add(dt);
+                            seg.prices += p;
+                            seg.last_time = t;
+                            seg.last_price = p;
+                            seg.count += 1;
+                        }
+                        idx += 1;
+                    }
+                    return Some(seg);
+                }
+                idx += 1;
+            }
+            return None;
+        }
+    }
+    let mut seg: Option<TwapSegment> = None;
+    for row in from..to {
+        let price = prices.at(row);
+        let time = times.at(row);
+        if !price.is_nan() && time != LONG_NULL {
+            match &mut seg {
+                Some(s) => s.push_valid(time, price, end_token),
+                None => {
+                    seg = Some(TwapSegment::new(
+                        base_token + row as i64,
+                        end_token,
+                        time,
+                        price,
+                    ))
+                }
+            }
+        }
+    }
+    seg
+}
+
 /// `twap` of a DOUBLE price over a TIMESTAMP: the area under the prices, each of which
 /// holds until the next one, over the time they cover, or their mean when that is none.
 #[derive(Copy, Clone, Default)]
 pub struct Twap;
 
-impl Listed for Twap {
-    type Entry = Quote;
+impl Aggregate for Twap {
+    fn state_size(&self) -> usize {
+        size_of::<TwapState>()
+    }
 
-    /// A row without a price or a time is none.
-    #[inline(always)]
-    fn entries<'a>(
-        args: &'a [Vector],
+    fn grows(&self) -> bool {
+        true
+    }
+
+    fn init(&self, states: States) {
+        states
+            .iter()
+            .for_each(|state| state.write(TwapState::EMPTY));
+    }
+
+    fn update(
+        &self,
+        args: &[Vector],
         sel: Sel,
-    ) -> KernelResult<impl Fn(usize) -> (Quote, bool) + 'a> {
+        states: States,
+        heap: &mut Heap,
+    ) -> KernelResult<()> {
         let prices = Column::<f64>::of(argument(args, 0)?, sel)?;
         let times = Column::<i64>::of(argument(args, 1)?, sel)?;
         let tokens = Column::<i64>::of(argument(args, 2)?, sel)?;
-        Ok(
+        if let Some((batch_first, batch_last)) = contiguous_tokens(&tokens, sel) {
+            states.check(sel.len())?;
+            if states.has_runs() {
+                let mut result = Ok(());
+                states.for_each_run(|state, from, to| {
+                    if result.is_err() {
+                        return;
+                    }
+                    let run_first = batch_first + from as i64;
+                    let run_last = batch_first + (to - 1) as i64;
+                    let mut st: TwapState = state.read();
+                    match fold_run_segment(&prices, &times, batch_first, from, to) {
+                        Some(seg) => {
+                            result = st.fold_contiguous_segment(seg, run_first, heap);
+                            state.write(st);
+                        }
+                        None => {
+                            st.advance_empty_contiguous(run_first, run_last);
+                            state.write(st);
+                        }
+                    }
+                });
+                return result;
+            }
+            return each_element(
+                states,
+                sel,
+                heap,
+                #[inline(always)]
+                |row| {
+                    let (price, time) = (prices.at(row), times.at(row));
+                    Ok((!price.is_nan() && time != LONG_NULL).then(|| Quote {
+                        token: batch_first + row as i64,
+                        time,
+                        price,
+                    }))
+                },
+                #[inline(always)]
+                |state, _| state.read::<TwapState>().prefetch_end(),
+                #[inline(always)]
+                |state, &quote, heap| {
+                    let mut st: TwapState = state.read();
+                    if st.is_segments() {
+                        if let Some(last) = st.segments_mut().last_mut() {
+                            if last.end_token == batch_last
+                                || last.end_token.checked_add(1) == Some(batch_first)
+                            {
+                                last.push_valid(quote.time, quote.price, batch_last);
+                                return Ok(());
+                            }
+                        }
+                        st.push_segment(
+                            TwapSegment::new(quote.token, batch_last, quote.time, quote.price),
+                            heap,
+                        )?;
+                        state.write(st);
+                        return Ok(());
+                    }
+                    if st.count() >= TWAP_PROMOTE_QUOTES {
+                        st.promote_to_segments(heap)?;
+                        st.push_segment(
+                            TwapSegment::new(quote.token, batch_last, quote.time, quote.price),
+                            heap,
+                        )?;
+                    } else {
+                        st.push_quote(quote, heap)?;
+                    }
+                    state.write(st);
+                    Ok(())
+                },
+            );
+        }
+        each_element(
+            states,
+            sel,
+            heap,
             #[inline(always)]
-            move |row| {
+            |row| {
                 let (price, time) = (prices.at(row), times.at(row));
-                let quote = Quote { token: tokens.at(row), time, price };
-                (quote, !price.is_nan() & (time != LONG_NULL))
+                Ok((!price.is_nan() && time != LONG_NULL).then(|| Quote {
+                    token: tokens.at(row),
+                    time,
+                    price,
+                }))
+            },
+            #[inline(always)]
+            |state, _| state.read::<TwapState>().prefetch_end(),
+            #[inline(always)]
+            |state, &quote, heap| {
+                let mut st: TwapState = state.read();
+                st.push_quote(quote, heap)?;
+                state.write(st);
+                Ok(())
             },
         )
     }
 
+    fn update_all(
+        &self,
+        args: &[Vector],
+        sel: Sel,
+        state: State,
+        heap: &mut Heap,
+    ) -> KernelResult<()> {
+        let prices = Column::<f64>::of(argument(args, 0)?, sel)?;
+        let times = Column::<i64>::of(argument(args, 1)?, sel)?;
+        let tokens = Column::<i64>::of(argument(args, 2)?, sel)?;
+        let mut st: TwapState = state.read();
+        if let Some((batch_first, batch_last)) = contiguous_tokens(&tokens, sel) {
+            match fold_run_segment(&prices, &times, batch_first, 0, sel.len()) {
+                Some(seg) => st.fold_contiguous_segment(seg, batch_first, heap)?,
+                None => st.advance_empty_contiguous(batch_first, batch_last),
+            }
+            state.write(st);
+            return Ok(());
+        }
+        sel.try_for_each(|row| {
+            let (price, time) = (prices.at(row), times.at(row));
+            if !price.is_nan() && time != LONG_NULL {
+                st.push_quote(Quote { token: tokens.at(row), time, price }, heap)?;
+            }
+            Ok(())
+        })?;
+        state.write(st);
+        Ok(())
+    }
+
+    fn merge(&self, into: States, from: SharedStates, heap: &mut Heap) -> KernelResult<()> {
+        each_pair(into, from, |into, from| {
+            let merged = into.read::<TwapState>().merge(from.read(), heap)?;
+            into.write(merged);
+            Ok(())
+        })
+    }
+}
+
+impl Finish for Twap {
     fn finish(
         &self,
-        lists: impl ExactSizeIterator<Item = List<Quote>>,
+        states: States,
         out: &mut OwnedVector,
-        heap: &Heap,
+        heap: &mut Heap,
         _errors: &mut CellErrors,
     ) -> KernelResult<()> {
-        let mut sorter = Sorter::new(heap);
-        let out = out.dense::<f64>(lists.len())?;
-        for (mut list, out) in lists.zip(out) {
-            sorter.sort(list.values_mut())?;
-            *out = match list.values() {
-                [] => f64::NAN,
-                [quote] => quote.price,
-                quotes => twap(quotes),
+        let mut quote_sorter = Sorter::<Quote>::new(heap);
+        let mut seg_sorter = Sorter::<TwapSegment>::new(heap);
+        let out = out.dense::<f64>(states.len())?;
+        for (state, out) in states.iter().zip(out) {
+            let mut st: TwapState = state.read();
+            *out = if st.is_segments() {
+                seg_sorter.sort(st.segments_mut())?;
+                match st.segments() {
+                    [] => f64::NAN,
+                    [seg] => seg.finish(),
+                    [first, rest @ ..] => {
+                        let mut acc = *first;
+                        for seg in rest {
+                            acc.append_segment(seg);
+                        }
+                        acc.finish()
+                    }
+                }
+            } else {
+                quote_sorter.sort(st.quotes_mut())?;
+                match st.quotes() {
+                    [] => f64::NAN,
+                    [quote] => quote.price,
+                    quotes => twap(quotes),
+                }
             };
         }
         Ok(())
@@ -715,5 +1359,378 @@ impl<E: Encoding + Send + Sync, V: Source> Finish for StringAgg<E, V> {
             };
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::allocator::TestAllocatorState;
+    use crate::kernel::agg::create::Function;
+    use crate::kernel::expr::input::{layout, ColumnDesc};
+    use crate::kernel::group::{
+        AggregateCall, GroupDriver, GroupInput, GroupReader, GroupSpec, Grouping,
+    };
+    use crate::kernel::progress::Progress;
+    use crate::kernel::row_store::{ColumnReader, RowBatch};
+    use crate::kernel::simd::Tier;
+    use crate::kernel::tokens::Tokens;
+    use crate::kernel::BATCH_ROWS;
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    struct SendDriver(GroupDriver);
+    // SAFETY: moved to one worker thread at a time.
+    unsafe impl Send for SendDriver {}
+
+    fn ref_twap(prices: &[f64], times: &[i64], keys: Option<&[i32]>) -> BTreeMap<i32, f64> {
+        let mut by_key: BTreeMap<i32, Vec<(i64, f64)>> = BTreeMap::new();
+        for i in 0..prices.len() {
+            let k = keys.map_or(0, |ks| ks[i]);
+            let entry = by_key.entry(k).or_default();
+            if !prices[i].is_nan() && times[i] != LONG_NULL {
+                entry.push((times[i], prices[i]));
+            }
+        }
+        by_key
+            .into_iter()
+            .map(|(k, qs)| {
+                let res = match qs.as_slice() {
+                    [] => f64::NAN,
+                    [(_, p)] => *p,
+                    slice => {
+                        let (mut area, mut sum_p, mut covered) = (0.0, 0.0, 0i64);
+                        for (idx, &(t, p)) in slice.iter().enumerate() {
+                            sum_p += p;
+                            if let Some(&(nt, _)) = slice.get(idx + 1) {
+                                let dt = nt.wrapping_sub(t);
+                                area += p * dt as f64;
+                                covered = covered.wrapping_add(dt);
+                            }
+                        }
+                        if covered > 0 {
+                            area / covered as f64
+                        } else {
+                            sum_p / slice.len() as f64
+                        }
+                    }
+                };
+                (k, res)
+            })
+            .collect()
+    }
+
+    fn run_twap_grouping(
+        keys: Option<&[i32]>,
+        prices: &[f64],
+        times: &[i64],
+        threads: usize,
+        alloc: &crate::allocator::QdbAllocator,
+    ) -> BTreeMap<i32, f64> {
+        let rows = prices.len();
+        let (p_col, t_col) = if keys.is_some() {
+            (1u32, 2u32)
+        } else {
+            (0u32, 1u32)
+        };
+        let key_cols: Vec<(u32, SqlType)> = if keys.is_some() {
+            vec![(0, SqlType::INT)]
+        } else {
+            vec![]
+        };
+        let calls = [AggregateCall {
+            function: Function::Twap,
+            args: &[(p_col, SqlType::DOUBLE), (t_col, SqlType::TIMESTAMP_MICRO)],
+            result: SqlType::DOUBLE,
+            params: &[],
+            condition: None,
+            position: 0,
+        }];
+        let spec = Arc::new_in(
+            GroupSpec::new(&key_cols, &calls, alloc).unwrap(),
+            alloc.clone(),
+        );
+        let grouping = Grouping::new(Arc::clone(&spec), threads, 0, 0, alloc).unwrap();
+        let mut workers: Vec<SendDriver> = (0..threads)
+            .map(|_| SendDriver(GroupDriver::new(Arc::clone(&spec), alloc).unwrap()))
+            .collect();
+        const MORSEL: usize = 8_192;
+        let morsels = rows.div_ceil(MORSEL).max(1);
+        let next = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for w in &mut workers {
+                let grouping = &grouping;
+                let next = &next;
+                s.spawn(move || {
+                    let mut descs = Vec::with_capacity(3);
+                    loop {
+                        let m = next.fetch_add(1, Ordering::Relaxed);
+                        if m >= morsels {
+                            break;
+                        }
+                        if keys.is_none() {
+                            w.0.begin(m).unwrap();
+                        }
+                        let start = m * MORSEL;
+                        let end = (start + MORSEL).min(rows);
+                        for first in (start..end).step_by(BATCH_ROWS) {
+                            let len = BATCH_ROWS.min(end - first);
+                            descs.clear();
+                            if let Some(ks) = keys {
+                                descs.push(ColumnDesc {
+                                    layout: layout::FIXED,
+                                    ty: SqlType::INT.code(),
+                                    data: ks.as_ptr() as u64,
+                                    data_size: (ks.len() * 4) as u64,
+                                    identity_start: first as i32,
+                                    identity_step: 1,
+                                    ..ColumnDesc::default()
+                                });
+                            }
+                            descs.push(ColumnDesc {
+                                layout: layout::FIXED,
+                                ty: SqlType::DOUBLE.code(),
+                                data: prices.as_ptr() as u64,
+                                data_size: (prices.len() * 8) as u64,
+                                identity_start: first as i32,
+                                identity_step: 1,
+                                ..ColumnDesc::default()
+                            });
+                            descs.push(ColumnDesc {
+                                layout: layout::FIXED,
+                                ty: SqlType::TIMESTAMP_MICRO.code(),
+                                data: times.as_ptr() as u64,
+                                data_size: (times.len() * 8) as u64,
+                                identity_start: first as i32,
+                                identity_step: 1,
+                                ..ColumnDesc::default()
+                            });
+                            let input = GroupInput {
+                                columns: &descs,
+                                rows: len,
+                                tokens: Tokens::From(first as u64),
+                                lasting: &[],
+                            };
+                            // SAFETY: input buffers outlive push.
+                            unsafe { w.0.push(grouping, &input) }.unwrap();
+                        }
+                    }
+                    grouping.finish(&mut w.0).unwrap();
+                });
+            }
+        });
+        loop {
+            let tasks = grouping.next_round().unwrap();
+            if tasks == 0 {
+                break;
+            }
+            let next = AtomicUsize::new(0);
+            std::thread::scope(|s| {
+                for w in &mut workers {
+                    let grouping = &grouping;
+                    let next = &next;
+                    s.spawn(move || loop {
+                        let task = next.fetch_add(1, Ordering::Relaxed);
+                        if task >= tasks {
+                            break;
+                        }
+                        grouping.merge(&mut w.0, task).unwrap();
+                    });
+                }
+            });
+        }
+        let mut out_map = BTreeMap::new();
+        let mut reader = GroupReader::new(Arc::clone(&spec), None, alloc).unwrap();
+        let mut batch = RowBatch::new(alloc);
+        for part in 0..grouping.parts().unwrap() {
+            reader.begin(part);
+            loop {
+                // SAFETY: grouping stays live.
+                let p = unsafe { reader.next(&grouping, &mut batch) }.unwrap();
+                let rows_out = batch.rows();
+                if rows_out > 0 {
+                    let mut val_cr = ColumnReader::new(SqlType::DOUBLE, alloc).unwrap();
+                    let val_col = usize::from(keys.is_some());
+                    // SAFETY: `batch` owns readable data for the call.
+                    unsafe {
+                        val_cr.read(
+                            &batch.columns()[val_col],
+                            val_col as u32,
+                            rows_out,
+                            Tier::detect(),
+                        )
+                    }
+                    .unwrap();
+                    let vals = val_cr.vector().values::<f64>().unwrap();
+                    if keys.is_some() {
+                        let mut key_cr = ColumnReader::new(SqlType::INT, alloc).unwrap();
+                        // SAFETY: `batch` owns readable data for the call.
+                        unsafe { key_cr.read(&batch.columns()[0], 0, rows_out, Tier::detect()) }
+                            .unwrap();
+                        let ks = key_cr.vector().values::<i32>().unwrap();
+                        for (&k, &val) in ks.iter().zip(vals) {
+                            out_map.insert(k, val);
+                        }
+                    } else {
+                        out_map.insert(0, vals[0]);
+                    }
+                }
+                if p == Progress::NeedsInput {
+                    break;
+                }
+            }
+        }
+        out_map
+    }
+
+    #[test]
+    fn twap_segment_folding_parity_1t_4t_8t_and_reown() {
+        let tas = TestAllocatorState::new();
+        {
+            let alloc = tas.allocator();
+            let rows = 80_000usize;
+            // Exact binary fractions so floating-point addition is exact across any split.
+            let prices: Vec<f64> = (0..rows)
+                .map(|r| {
+                    if r % 19 == 0 {
+                        f64::NAN
+                    } else {
+                        ((r % 64) as i64 - 32) as f64 * 0.25
+                    }
+                })
+                .collect();
+            let times: Vec<i64> = (0..rows)
+                .map(|r| {
+                    if r % 23 == 0 {
+                        LONG_NULL
+                    } else {
+                        (r as i64) * 16
+                    }
+                })
+                .collect();
+
+            // 1. Ungrouped, 1-key (`k = 0`), 10-key (`k % 10`), and 5000-key (`k % 5000`).
+            let exp_all = ref_twap(&prices, &times, None);
+            for threads in [1, 4, 8] {
+                let got = run_twap_grouping(None, &prices, &times, threads, &alloc);
+                assert_eq!(
+                    got[&0].to_bits(),
+                    exp_all[&0].to_bits(),
+                    "ungrouped {threads}T"
+                );
+            }
+
+            let one_key = vec![0i32; rows];
+            for threads in [1, 4, 8] {
+                let got = run_twap_grouping(Some(&one_key), &prices, &times, threads, &alloc);
+                assert_eq!(got[&0].to_bits(), exp_all[&0].to_bits(), "1-key {threads}T");
+            }
+
+            let ten_keys: Vec<i32> = (0..rows).map(|r| (r % 10) as i32).collect();
+            let exp_ten = ref_twap(&prices, &times, Some(&ten_keys));
+            for threads in [1, 4, 8] {
+                let got = run_twap_grouping(Some(&ten_keys), &prices, &times, threads, &alloc);
+                for k in 0..10i32 {
+                    assert_eq!(
+                        got[&k].to_bits(),
+                        exp_ten[&k].to_bits(),
+                        "10-key k={k} {threads}T"
+                    );
+                }
+            }
+
+            let many_keys: Vec<i32> = (0..rows).map(|r| (r % 5_000) as i32).collect();
+            let exp_many = ref_twap(&prices, &times, Some(&many_keys));
+            let got_many = run_twap_grouping(Some(&many_keys), &prices, &times, 4, &alloc);
+            for k in 0..5_000i32 {
+                assert_eq!(
+                    got_many[&k].to_bits(),
+                    exp_many[&k].to_bits(),
+                    "5000-key k={k}"
+                );
+            }
+
+            // 2. Special edge cases: all-NULL, single valid row, constant timestamps (covered == 0),
+            //    backwards timestamps (covered < 0), and all-NULL middle batch.
+            let mut spec_keys = Vec::new();
+            let mut spec_prices = Vec::new();
+            let mut spec_times = Vec::new();
+            for r in 0..20_000usize {
+                let g = (r % 4) as i32;
+                spec_keys.push(g);
+                match g {
+                    0 => {
+                        spec_prices.push(f64::NAN);
+                        spec_times.push(r as i64 * 10);
+                    }
+                    1 => {
+                        spec_prices.push(if r == 1 { 12.5 } else { f64::NAN });
+                        spec_times.push(1_000);
+                    }
+                    2 => {
+                        spec_prices.push(((r % 8) as f64) * 0.5);
+                        spec_times.push(777); // constant timestamp -> covered == 0 -> mean
+                    }
+                    _ => {
+                        spec_prices.push(((r % 8) as f64) * 0.5);
+                        spec_times.push(100_000 - r as i64); // backwards -> covered < 0 -> mean
+                    }
+                }
+            }
+            let exp_spec = ref_twap(&spec_prices, &spec_times, Some(&spec_keys));
+            let got_spec =
+                run_twap_grouping(Some(&spec_keys), &spec_prices, &spec_times, 4, &alloc);
+            assert!(got_spec[&0].is_nan());
+            assert_eq!(got_spec[&1], 12.5);
+            assert_eq!(got_spec[&2].to_bits(), exp_spec[&2].to_bits());
+            assert_eq!(got_spec[&3].to_bits(), exp_spec[&3].to_bits());
+
+            // 3. `reown_on_merge = true` across all 4 (Quotes/Segments) x (Quotes/Segments) pairs.
+            for (dst_seg, src_seg) in [(false, false), (false, true), (true, false), (true, true)] {
+                let mut h_dst = Heap::new(alloc.clone());
+                let mut h_src = Heap::new(alloc.clone());
+                let mut s_dst = TwapState::EMPTY;
+                let mut s_src = TwapState::EMPTY;
+                if dst_seg {
+                    s_dst
+                        .fold_contiguous_segment(TwapSegment::new(0, 1, 100, 2.0), 0, &mut h_dst)
+                        .unwrap();
+                } else {
+                    s_dst
+                        .push_quote(Quote { token: 0, time: 100, price: 2.0 }, &mut h_dst)
+                        .unwrap();
+                }
+                if src_seg {
+                    s_src
+                        .fold_contiguous_segment(TwapSegment::new(2, 3, 200, 6.0), 2, &mut h_src)
+                        .unwrap();
+                } else {
+                    s_src
+                        .push_quote(Quote { token: 2, time: 200, price: 6.0 }, &mut h_src)
+                        .unwrap();
+                }
+                h_dst.adopt_large(&mut h_src).unwrap();
+                h_dst.reown_on_merge = true;
+                let merged = s_dst.merge(s_src, &mut h_dst).unwrap();
+                h_dst.reown_on_merge = false;
+                // Drop source heap BEFORE reading merged state to prove zero dangling pointers!
+                drop(h_src);
+                let mut cell = merged;
+                let addr = [(&mut cell as *mut TwapState) as u64];
+                let mut out = OwnedVector::new(size_of::<f64>(), alloc.clone());
+                let mut errs = CellErrors::new(alloc.clone());
+                // SAFETY: `cell` holds a valid `TwapState`.
+                Twap.finish(
+                    unsafe { States::new(&addr, 0) },
+                    &mut out,
+                    &mut h_dst,
+                    &mut errs,
+                )
+                .unwrap();
+                assert_eq!(out.values::<f64>().unwrap()[0], 2.0);
+            }
+        }
+        assert_eq!(tas.rss_mem_used(), 0);
     }
 }

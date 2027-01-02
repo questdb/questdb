@@ -46,6 +46,7 @@ use crate::kernel::agg::sets::{pack, Block, Set, Slot, AHEAD};
 use crate::kernel::error::{KernelError, KernelResult};
 use crate::kernel::prefetch::prefetch_read;
 use crate::kernel::simd::{dispatch, Simd as IsaSimd, SimdTask, Tier};
+use std::cell::UnsafeCell;
 use std::ptr::NonNull;
 use std::simd::num::SimdUint;
 use std::simd::Simd;
@@ -60,11 +61,17 @@ const LARGE_BYTES: usize = 1 << 16;
 /// busy on multi-driver merges.
 const TARGET_SCRATCH_BYTES: usize = 1 << 18;
 const MIN_SLOT_TASKS: usize = 16;
+/// Maximum parallel partition tasks for element-retaining unions (`string_distinct_agg` and
+/// `mode`), keeping per-union output metadata compact and k-way merge L1-resident.
+pub const MAX_PART_TASKS: usize = 64;
 const PART_SLOTS: usize = 1 << 16;
 const PART_BYTES: usize = 1 << 18;
 
 /// The least slots of a table that a task reads one after another, a multiple of every bucket.
 const MIN_RANGE: usize = 1 << 6;
+/// Minimum table capacity pushed directly into `Collect`/`Mode` unions so `min_slots / MIN_RANGE`
+/// never degrades below `MAX_PART_TASKS`.
+const MIN_UNION_TABLE_CAP: usize = MIN_RANGE * MAX_PART_TASKS;
 
 /// A merge that is too large for one thread.
 trait LargeMerge: Send + Sync {
@@ -100,6 +107,17 @@ impl Waiting {
         // SAFETY: forwarded to the caller.
         unsafe { self.0.as_ref() }.run(tier, task, memory)
     }
+
+    /// Drops the deferred merge in place so any `QdbAllocator`-backed buffers it owns are freed
+    /// before its owning [`Heap`] clears or drops.
+    ///
+    /// # Safety
+    /// Called at most once per `Waiting`, after all `plan`/`run` calls have completed and while
+    /// the owning `Heap`'s memory backing the merge is still live.
+    pub unsafe fn drop_in_place(self) {
+        // SAFETY: forwarded to the caller.
+        unsafe { std::ptr::drop_in_place(self.0.as_ptr()) };
+    }
 }
 
 /// Whether a set waits for the others.
@@ -117,24 +135,148 @@ fn flags_of<'a, S: Slot>(set: Set<S>) -> &'a [u8] {
     unsafe { std::slice::from_raw_parts(bytes.values(), bytes.capacity()) }
 }
 
+/// One parallel partition's merged, token-sorted elements and summary metadata.
+/// Padded to at least a 64-byte cache line (with 8-byte alignment for [`Heap::allocate`]) so
+/// worker threads writing disjoint partitions never false-share.
+#[repr(C)]
+pub struct PartElements<S> {
+    pub items: AcVec<S>,
+    pub total_bytes: usize,
+    pub all_ascii: bool,
+    _pad: [u64; 2],
+}
+
+impl<S> PartElements<S> {
+    fn new(allocator: &crate::allocator::QdbAllocator) -> Self {
+        Self {
+            items: AcVec::new_in(allocator.clone()),
+            total_bytes: 0,
+            all_ascii: true,
+            _pad: [0; 2],
+        }
+    }
+}
+
+/// One parallel partition's `mode()` summary from Round 1.
+/// Padded to at least a 64-byte cache line with 8-byte alignment.
+#[derive(Copy, Clone)]
+#[repr(C)]
+struct PartSummary<S> {
+    winner: S,
+    count: usize,
+    most: i64,
+    has_tie: bool,
+    _pad: [u64; 2],
+}
+
+impl<S: Slot> PartSummary<S> {
+    const EMPTY: Self = Self {
+        winner: S::FREE,
+        count: 0,
+        most: 0,
+        has_tie: false,
+        _pad: [0; 2],
+    };
+}
+
+/// Read-only view over finalized per-partition sorted runs produced by a parallel [`Union`].
+#[derive(Copy, Clone)]
+pub struct PartRuns<'a, S> {
+    parts: &'a [UnsafeCell<PartElements<S>>],
+}
+
+impl<'a, S> PartRuns<'a, S> {
+    #[inline(always)]
+    pub fn part(&self, index: usize) -> Option<&'a PartElements<S>> {
+        // SAFETY: `PartRuns` is only constructed after `Stage::Counted` when all parallel tasks
+        // have finished and no writer exists.
+        self.parts.get(index).map(|cell| unsafe { &*cell.get() })
+    }
+
+    #[inline(always)]
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = &'a PartElements<S>> + 'a {
+        // SAFETY: as in `part`.
+        self.parts.iter().map(|cell| unsafe { &*cell.get() })
+    }
+}
+
+/// Finalized result of a parallel `mode()` [`Union`].
+pub enum ModeUnionResult<'a, S> {
+    /// Resolved in one parallel round (unique winner, `Ties::FirstRow`, or empty).
+    Winner(Option<&'a S>),
+    /// Tied for `most` under legacy map order: `runs` holds `<= MAX_PART_TASKS` partitions,
+    /// each already sorted ascending by first-row token.
+    Tied { most: i64, runs: PartRuns<'a, S> },
+}
+
+/// What a [`Union`] computes across its deferred source sets.
+enum Goal<S> {
+    /// `count_distinct`: counts distinct elements across byte sets and hash tables.
+    Count { count: AtomicUsize },
+    /// `string_distinct_agg`: merges elements with [`Slot::combine`] and retains per-partition
+    /// token-sorted [`AcVec`] runs.
+    Collect {
+        parts: NonNull<[UnsafeCell<PartElements<S>>; MAX_PART_TASKS]>,
+        sort_key: fn(&S) -> i64,
+        byte_len: fn(&S) -> usize,
+        is_ascii: fn(&S) -> bool,
+        active_parts: usize,
+    },
+    /// `mode`: merges tallies in Round 1 to find per-partition winners; only runs Round 2 to
+    /// materialize sorted elements when there is a true tie requiring legacy `MapOrder`.
+    Mode {
+        tie_by_first: bool,
+        tally_of: fn(&S) -> (i64, i64),
+        summaries: NonNull<[UnsafeCell<PartSummary<S>>; MAX_PART_TASKS]>,
+        parts: NonNull<[UnsafeCell<PartElements<S>>; MAX_PART_TASKS]>,
+        winner: Option<S>,
+        tied: Option<(i64, usize)>,
+        active_parts: usize,
+    },
+}
+
 /// The sets of a group that wait for their union. The heap has them, and the list.
 pub struct Union<S> {
     sets: Block<Set<S>>,
     len: usize,
+    /// Small sets (`table.capacity() < MIN_UNION_TABLE_CAP`) absorbed into an active `Collect` or
+    /// `Mode` union, keeping `min_slots` large and avoiding giant single-threaded rehashes.
+    small: Set<S>,
     seed: u64,
     stage: Stage,
-    /// The elements that the tasks counted.
-    count: AtomicUsize,
+    goal: Goal<S>,
+}
+
+// SAFETY: During `Collecting`, only the merging thread mutates `Union`. During `plan`, only the
+// coordinator thread holds `&mut self`. During `run`, workers only read immutable fields (`sets`,
+// `small`, `seed`, `stage`) and write strictly disjoint `task` indices in `summaries`/`parts` or
+// atomically add to `count`.
+unsafe impl<S: Send + Sync> Send for Union<S> {}
+unsafe impl<S: Send + Sync> Sync for Union<S> {}
+
+impl<S> Drop for Union<S> {
+    fn drop(&mut self) {
+        match self.goal {
+            Goal::Count { .. } => {}
+            Goal::Collect { parts, .. } | Goal::Mode { parts, .. } => {
+                // SAFETY: `parts` was allocated and initialized in the same `Heap` as `self`,
+                // which stays live until `Heap::drop_waiting` completes.
+                unsafe { std::ptr::drop_in_place(parts.as_ptr()) };
+            }
+        }
+    }
 }
 
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum Stage {
     /// Sets come.
     Collecting,
-    /// Tasks set the bytes of the numbers in tables.
+    /// Tasks set the bytes of the numbers in tables (`Goal::Count` mixed mode).
     Marking(Parts),
-    /// Tasks count.
+    /// Tasks count (`Goal::Count`), collect & sort (`Goal::Collect`), or reduce Round 1 (`Goal::Mode`).
     Counting(Parts),
+    /// Round 2 of `Goal::Mode` on a legacy `MapOrder` tie: materialize & sort elements per part.
+    ModeMaterialize(Parts),
     Counted,
 }
 
@@ -156,6 +298,12 @@ struct Parts {
 }
 
 impl Parts {
+    /// The partition index `0..self.slot_tasks` that owns `hash`.
+    #[inline(always)]
+    fn part_of(&self, hash: u64) -> usize {
+        ((hash as usize) >> self.range.trailing_zeros()) & (self.slot_tasks - 1)
+    }
+
     /// The place where a search for `hash` begins in the table of a part: all hashes of the
     /// part have the bits in between.
     #[inline(always)]
@@ -178,11 +326,47 @@ impl Parts {
     }
 }
 
+/// Allocates and initializes an array of `MAX_PART_TASKS` empty [`PartElements`] slots in `heap`.
+fn alloc_parts<S>(
+    heap: &mut Heap,
+) -> KernelResult<NonNull<[UnsafeCell<PartElements<S>>; MAX_PART_TASKS]>> {
+    const { assert!(align_of::<UnsafeCell<PartElements<S>>>() <= 8) };
+    let allocator = heap.allocator().clone();
+    let raw = heap.allocate(size_of::<[UnsafeCell<PartElements<S>>; MAX_PART_TASKS]>())?
+        as *mut UnsafeCell<PartElements<S>>;
+    let ptr = NonNull::new(raw as *mut [UnsafeCell<PartElements<S>>; MAX_PART_TASKS])
+        .ok_or_else(|| KernelError::invalid("a block without an address"))?;
+    for i in 0..MAX_PART_TASKS {
+        // SAFETY: `raw` points to `MAX_PART_TASKS` 8-byte-aligned slots in `heap`.
+        unsafe {
+            raw.add(i)
+                .write(UnsafeCell::new(PartElements::new(&allocator)))
+        };
+    }
+    Ok(ptr)
+}
+
+/// Allocates and initializes an array of `MAX_PART_TASKS` empty [`PartSummary`] slots in `heap`.
+fn alloc_summaries<S: Slot>(
+    heap: &mut Heap,
+) -> KernelResult<NonNull<[UnsafeCell<PartSummary<S>>; MAX_PART_TASKS]>> {
+    const { assert!(align_of::<UnsafeCell<PartSummary<S>>>() <= 8) };
+    let raw = heap.allocate(size_of::<[UnsafeCell<PartSummary<S>>; MAX_PART_TASKS]>())?
+        as *mut UnsafeCell<PartSummary<S>>;
+    let ptr = NonNull::new(raw as *mut [UnsafeCell<PartSummary<S>>; MAX_PART_TASKS])
+        .ok_or_else(|| KernelError::invalid("a block without an address"))?;
+    for i in 0..MAX_PART_TASKS {
+        // SAFETY: `raw` points to `MAX_PART_TASKS` 8-byte-aligned slots in `heap`.
+        unsafe { raw.add(i).write(UnsafeCell::new(PartSummary::EMPTY)) };
+    }
+    Ok(ptr)
+}
+
 impl<S: Slot> Union<S> {
-    /// The merge of two sets when it is one for tasks, else `None`.
+    /// The merge of two sets when it is one for tasks (`count_distinct`), else `None`.
     #[inline]
     pub fn of(set: Set<S>, other: Set<S>, heap: &mut Heap) -> KernelResult<Option<Set<S>>> {
-        if heap.waiting.is_none() || set.is_counted() || other.is_counted() {
+        if heap.waiting.is_none() || heap.reown_on_merge || set.is_counted() || other.is_counted() {
             return Ok(None);
         }
         let (into, from) = match other.union() {
@@ -192,20 +376,135 @@ impl<S: Slot> Union<S> {
         if into.union().is_none() && !(is_large(into) && is_large(from)) {
             return Ok(None);
         }
-        Self::join(into, from, heap).map(Some)
+        Self::join_with(
+            into,
+            from,
+            |_| Ok(Goal::Count { count: AtomicUsize::new(0) }),
+            heap,
+        )
+        .map(Some)
+    }
+
+    /// Deferred parallel union that combines duplicate elements via [`Slot::combine`] and retains
+    /// per-partition sorted element runs (used by `string_distinct_agg`).
+    #[inline]
+    pub fn of_collected(
+        set: Set<S>,
+        other: Set<S>,
+        sort_key: fn(&S) -> i64,
+        byte_len: fn(&S) -> usize,
+        is_ascii: fn(&S) -> bool,
+        heap: &mut Heap,
+    ) -> KernelResult<Option<Set<S>>> {
+        if heap.waiting.is_none() || heap.reown_on_merge || set.is_counted() || other.is_counted() {
+            if set.union().is_some() || other.union().is_some() {
+                return Err(KernelError::invalid(
+                    "cannot merge deferred union without waiting queue",
+                ));
+            }
+            return Ok(None);
+        }
+        if other.count == 0 {
+            return Ok(set.union().map(|_| set));
+        }
+        if set.count == 0 {
+            return Ok(other.union().map(|_| other));
+        }
+        let (into, from) = match other.union() {
+            Some(_) => (other, set),
+            None => (set, other),
+        };
+        if into.union().is_none() && !(into.count >= LARGE && from.count >= LARGE) {
+            return Ok(None);
+        }
+        Self::join_with(
+            into,
+            from,
+            |heap| {
+                let parts = alloc_parts::<S>(heap)?;
+                Ok(Goal::Collect {
+                    parts,
+                    sort_key,
+                    byte_len,
+                    is_ascii,
+                    active_parts: 0,
+                })
+            },
+            heap,
+        )
+        .map(Some)
+    }
+
+    /// Deferred parallel union for `mode()`, merging frequency tables across parallel partitions
+    /// when both sources hold at least `threshold` distinct elements (or one is already a union).
+    #[inline]
+    pub fn of_mode(
+        set: Set<S>,
+        other: Set<S>,
+        tie_by_first: bool,
+        tally_of: fn(&S) -> (i64, i64),
+        threshold: usize,
+        heap: &mut Heap,
+    ) -> KernelResult<Option<Set<S>>> {
+        if heap.waiting.is_none() || heap.reown_on_merge || set.is_counted() || other.is_counted() {
+            if set.union().is_some() || other.union().is_some() {
+                return Err(KernelError::invalid(
+                    "cannot merge deferred union without waiting queue",
+                ));
+            }
+            return Ok(None);
+        }
+        if other.count == 0 {
+            return Ok(set.union().map(|_| set));
+        }
+        if set.count == 0 {
+            return Ok(other.union().map(|_| other));
+        }
+        let (into, from) = match other.union() {
+            Some(_) => (other, set),
+            None => (set, other),
+        };
+        if into.union().is_none() && !(into.count >= threshold && from.count >= threshold) {
+            return Ok(None);
+        }
+        Self::join_with(
+            into,
+            from,
+            |heap| {
+                let summaries = alloc_summaries::<S>(heap)?;
+                let parts = alloc_parts::<S>(heap)?;
+                Ok(Goal::Mode {
+                    tie_by_first,
+                    tally_of,
+                    summaries,
+                    parts,
+                    winner: None,
+                    tied: None,
+                    active_parts: 0,
+                })
+            },
+            heap,
+        )
+        .map(Some)
     }
 
     #[cold]
-    fn join(into: Set<S>, from: Set<S>, heap: &mut Heap) -> KernelResult<Set<S>> {
+    fn join_with(
+        into: Set<S>,
+        from: Set<S>,
+        make_goal: impl FnOnce(&mut Heap) -> KernelResult<Goal<S>>,
+        heap: &mut Heap,
+    ) -> KernelResult<Set<S>> {
         let result = match into.union() {
             Some(_) => into,
-            None => Self::begin(into, heap)?,
+            None => Self::begin(into, make_goal(heap)?, heap)?,
         };
         let Some(union_ptr) = result.union() else {
             return Err(KernelError::invalid("a set without its union"));
         };
         // SAFETY: only the thread that merges knows the union until its first round.
         let union = unsafe { &mut *union_ptr.as_ptr() };
+        let is_count = matches!(union.goal, Goal::Count { .. });
         match from.union() {
             Some(other_ptr) => {
                 if other_ptr == union_ptr {
@@ -226,38 +525,76 @@ impl<S: Slot> Union<S> {
                     );
                 }
                 union.len += count;
+                if other.small.count > 0 {
+                    let other_small = other.small;
+                    other.small = Set::EMPTY;
+                    union.add_small(other_small, heap)?;
+                }
                 // Disarm `other` immediately so `heap.waiting` does not visit its absorbed sets.
                 other.len = 0;
                 other.stage = Stage::Counted;
             }
-            None if is_large(from) => union.push(from, heap)?,
-            None => {
-                if let Some(last) = union.sets_mut().last_mut() {
+            None if is_count => {
+                if is_large(from) {
+                    union.push(from, heap)?;
+                } else if let Some(last) = union.sets_mut().last_mut() {
                     *last = last.merge(from, heap)?;
+                }
+            }
+            None => {
+                if !from.has_bytes() && from.table.capacity() >= MIN_UNION_TABLE_CAP {
+                    union.push(from, heap)?;
+                } else if from.count > 0 {
+                    union.add_small(from, heap)?;
                 }
             }
         }
         Ok(result)
     }
 
+    /// Merges a small set (`table.capacity() < MIN_UNION_TABLE_CAP`) into `self.small`, promoting
+    /// it into `self.sets` once its capacity reaches `MIN_UNION_TABLE_CAP`.
+    fn add_small(&mut self, from: Set<S>, heap: &mut Heap) -> KernelResult<()> {
+        if from.count == 0 {
+            return Ok(());
+        }
+        self.small = self.small.merge(from, heap)?;
+        if !self.small.has_bytes() && self.small.table.capacity() >= MIN_UNION_TABLE_CAP {
+            let promoted = self.small;
+            self.small = Set::EMPTY;
+            self.push(promoted, heap)?;
+        }
+        Ok(())
+    }
+
     /// The set that stands for the union of `set` with others.
-    fn begin(set: Set<S>, heap: &mut Heap) -> KernelResult<Set<S>> {
+    fn begin(set: Set<S>, goal: Goal<S>, heap: &mut Heap) -> KernelResult<Set<S>> {
+        const { assert!(align_of::<Self>() <= 8) };
         let address = heap.allocate(size_of::<Self>())? as *mut Self;
         let union = NonNull::new(address)
             .ok_or_else(|| KernelError::invalid("a block without an address"))?;
         let empty = Self {
             sets: Block::NONE,
             len: 0,
+            small: Set::EMPTY,
             seed: heap.hash_seed(),
             stage: Stage::Collecting,
-            count: AtomicUsize::new(0),
+            goal,
         };
         // SAFETY: the block has room for the union, at an address that is a multiple of 8.
         unsafe { union.write(empty) };
         // SAFETY: as above, and nobody else knows it.
-        unsafe { &mut *address }.push(set, heap)?;
+        if let Err(err) = unsafe { &mut *address }.push(set, heap) {
+            // SAFETY: initialized above and not registered in `heap.waiting` yet.
+            unsafe { std::ptr::drop_in_place(address) };
+            return Err(err);
+        }
         if let Some(waiting) = &mut heap.waiting {
-            waiting.push(Waiting(union))?;
+            if let Err(err) = waiting.push(Waiting(union)) {
+                // SAFETY: initialized above and not registered in `heap.waiting` yet.
+                unsafe { std::ptr::drop_in_place(address) };
+                return Err(err.into());
+            }
         }
         Ok(Set::of_union(union))
     }
@@ -280,12 +617,64 @@ impl<S: Slot> Union<S> {
         unsafe { std::slice::from_raw_parts_mut(self.sets.values(), self.len) }
     }
 
-    /// The number of elements, once the tasks counted them.
+    /// The number of elements, once the tasks counted them (`Goal::Count`).
     pub fn elements(&self) -> Option<usize> {
-        (self.stage == Stage::Counted).then(|| self.count.load(Ordering::Relaxed))
+        if self.stage != Stage::Counted {
+            return None;
+        }
+        match &self.goal {
+            Goal::Count { count } => Some(count.load(Ordering::Relaxed)),
+            _ => None,
+        }
+    }
+
+    /// Finalized per-partition sorted element runs (`Goal::Collect`).
+    pub fn collected_runs(&self) -> Option<PartRuns<'_, S>> {
+        if self.stage != Stage::Counted {
+            return None;
+        }
+        match &self.goal {
+            Goal::Collect { parts, active_parts, .. } => {
+                // SAFETY: `parts` lives in the same heap as `self` and `active_parts <= MAX_PART_TASKS`.
+                let slice = unsafe { &parts.as_ref()[..*active_parts] };
+                Some(PartRuns { parts: slice })
+            }
+            _ => None,
+        }
+    }
+
+    /// Finalized result for `mode()` (`Goal::Mode`).
+    pub fn mode_result(&self) -> Option<ModeUnionResult<'_, S>> {
+        if self.stage != Stage::Counted {
+            return None;
+        }
+        match &self.goal {
+            Goal::Mode { winner, tied, parts, active_parts, .. } => match *tied {
+                None => Some(ModeUnionResult::Winner(winner.as_ref())),
+                Some((most, _)) => {
+                    // SAFETY: `parts` lives in the same heap as `self` and `active_parts <= MAX_PART_TASKS`.
+                    let slice = unsafe { &parts.as_ref()[..*active_parts] };
+                    Some(ModeUnionResult::Tied { most, runs: PartRuns { parts: slice } })
+                }
+            },
+            _ => None,
+        }
+    }
+
+    /// Estimated remaining work for `Mode::prepare_finish_step`: `0` when already resolved to a
+    /// winner, or `total_count` when legacy `MapOrder` tie-breaking must run.
+    pub fn mode_finish_work(&self) -> Option<usize> {
+        if self.stage != Stage::Counted {
+            return None;
+        }
+        match &self.goal {
+            Goal::Mode { tied, .. } => Some(tied.map_or(0, |(_, total)| total)),
+            _ => None,
+        }
     }
 
     fn parts(&mut self) -> Parts {
+        let is_count = matches!(self.goal, Goal::Count { .. });
         let sets = self.sets_mut();
         sets.sort_unstable_by_key(|set| match set.has_bytes() {
             true => (0, usize::MAX - flags_of(*set).len()),
@@ -300,6 +689,7 @@ impl<S: Slot> Union<S> {
         }
         if let Some(min_slots) = tables.iter().map(|table| table.slots().len()).min() {
             let elements: usize = tables.iter().map(|table| table.elements()).sum();
+            let max_single = tables.first().map_or(0, |t| t.elements());
             parts.slots = min_slots;
             let most = (parts.slots / MIN_RANGE).max(1);
             let part_elements = (TARGET_SCRATCH_BYTES / size_of::<S>() / 2).clamp(2_048, 16_384);
@@ -307,10 +697,17 @@ impl<S: Slot> Union<S> {
                 .div_ceil(part_elements)
                 .max(MIN_SLOT_TASKS)
                 .next_power_of_two();
-            parts.slot_tasks = tasks.min(most);
+            parts.slot_tasks = if is_count {
+                tasks.min(most)
+            } else {
+                tasks.min(most).min(MAX_PART_TASKS)
+            };
             parts.range = parts.slots / parts.slot_tasks;
-            let expected = elements.div_ceil(parts.slot_tasks);
-            parts.initial_elements = expected + expected / 4 + 32;
+            // Size initial scratch table from the largest single source table (stays L2-hot when
+            // drivers share overlapping keys, and grows via `grow_scratch_table` if disjoint).
+            let base = max_single.div_ceil(parts.slot_tasks);
+            let sum_per_part = elements.div_ceil(parts.slot_tasks);
+            parts.initial_elements = (base + base / 2 + 32).min(sum_per_part + 32);
         }
         parts
     }
@@ -481,6 +878,196 @@ impl<S: Slot> Union<S> {
         }
         Ok(table.count)
     }
+
+    /// Merges partition `part` of all tables (plus `self.small`, if non-empty) into an L2-hot
+    /// scratch table inside `memory`, combining duplicate keys via [`Slot::combine`].
+    #[inline(always)]
+    fn merge_part(
+        &self,
+        parts: Parts,
+        part: usize,
+        memory: &mut AcVec<u64>,
+    ) -> KernelResult<Set<S>> {
+        let mut table = empty_table::<S>(parts.initial_elements, memory)?;
+        let mut tables = self.tables(parts);
+        let seed = self.seed;
+        if let Some(first) = tables.next() {
+            each_of_part_in_table::<S, false>(
+                first,
+                parts,
+                part,
+                seed,
+                #[inline(always)]
+                |batch| {
+                    if table.is_full(batch.len()) {
+                        grow_scratch_table(&mut table, parts, seed, batch.len(), memory)?;
+                    }
+                    let places = parts.places(batch, seed, &table);
+                    for (slot, &place) in batch.iter().zip(&places) {
+                        // SAFETY: `table` has room for `batch.len()` distinct elements.
+                        unsafe { *table.find_free(place) = *slot };
+                    }
+                    table.count += batch.len();
+                    Ok(())
+                },
+            )?;
+        }
+        for src in tables {
+            each_of_part_in_table::<S, false>(
+                src,
+                parts,
+                part,
+                seed,
+                #[inline(always)]
+                |batch| {
+                    if table.is_full(batch.len()) {
+                        grow_scratch_table(&mut table, parts, seed, batch.len(), memory)?;
+                    }
+                    let places = parts.places(batch, seed, &table);
+                    for (slot, &place) in batch.iter().zip(&places) {
+                        // SAFETY: `table` has room for `batch.len()` more elements.
+                        let target = unsafe { &mut *table.find(slot, place) };
+                        if target.is_free() {
+                            *target = *slot;
+                            table.count += 1;
+                        } else {
+                            target.combine(slot);
+                        }
+                    }
+                    Ok(())
+                },
+            )?;
+        }
+        if self.small.count > 0 {
+            self.small.for_each_element(|slot| {
+                let hash = slot.hash_seeded(seed);
+                if parts.part_of(hash) == part {
+                    if table.is_full(1) {
+                        grow_scratch_table(&mut table, parts, seed, 1, memory)?;
+                    }
+                    let place = parts.place(hash);
+                    // SAFETY: `table` has room for at least one more element.
+                    let target = unsafe { &mut *table.find(&slot, place) };
+                    if target.is_free() {
+                        *target = slot;
+                        table.count += 1;
+                    } else {
+                        target.combine(&slot);
+                    }
+                }
+                Ok(())
+            })?;
+        }
+        Ok(table)
+    }
+
+    /// Merges partition `part`, compacts its distinct elements, computes byte/ASCII summaries,
+    /// and sorts them ascending by `sort_key` in parallel.
+    #[inline(always)]
+    fn collect_part(&self, parts: Parts, part: usize, memory: &mut AcVec<u64>) -> KernelResult<()> {
+        let Goal::Collect { parts: out_parts, sort_key, byte_len, is_ascii, .. } = self.goal else {
+            return Err(no_task(part));
+        };
+        if part >= parts.slot_tasks || part >= MAX_PART_TASKS {
+            return Err(no_task(part));
+        }
+        let table = self.merge_part(parts, part, memory)?;
+        // SAFETY: each `part` task runs at most once per round, so `out_parts[part]` is unaliased.
+        let out = unsafe { &mut *out_parts.as_ref()[part].get() };
+        out.items.clear();
+        out.items.reserve(table.count)?;
+        let mut total_bytes = 0usize;
+        let mut all_ascii = true;
+        for slot in table.slots() {
+            if !slot.is_free() {
+                total_bytes += byte_len(slot);
+                all_ascii &= is_ascii(slot);
+                out.items.push(*slot)?;
+            }
+        }
+        out.items.sort_unstable_by_key(sort_key);
+        out.total_bytes = total_bytes;
+        out.all_ascii = all_ascii;
+        Ok(())
+    }
+
+    /// Round 1 of `Goal::Mode`: merges partition `part` and writes its max-frequency summary.
+    #[inline(always)]
+    fn mode_reduce_part(
+        &self,
+        parts: Parts,
+        part: usize,
+        summaries: NonNull<[UnsafeCell<PartSummary<S>>; MAX_PART_TASKS]>,
+        tally_of: fn(&S) -> (i64, i64),
+        memory: &mut AcVec<u64>,
+    ) -> KernelResult<()> {
+        if part >= parts.slot_tasks || part >= MAX_PART_TASKS {
+            return Err(no_task(part));
+        }
+        let table = self.merge_part(parts, part, memory)?;
+        let mut most = 0i64;
+        let mut winner = S::FREE;
+        let mut winner_first = i64::MAX;
+        let mut has_tie = false;
+        for slot in table.slots() {
+            if !slot.is_free() {
+                let (rows, first) = tally_of(slot);
+                if rows > most {
+                    most = rows;
+                    winner = *slot;
+                    winner_first = first;
+                    has_tie = false;
+                } else if rows == most && most > 0 {
+                    has_tie = true;
+                    if first < winner_first {
+                        winner = *slot;
+                        winner_first = first;
+                    }
+                }
+            }
+        }
+        // SAFETY: each `part` task runs at most once per round, so `summaries[part]` is unaliased.
+        unsafe {
+            *summaries.as_ref()[part].get() = PartSummary {
+                winner,
+                count: table.count,
+                most,
+                has_tie,
+                _pad: [0; 2],
+            };
+        }
+        Ok(())
+    }
+
+    /// Round 2 of `Goal::Mode` (only on a true legacy `MapOrder` tie): materializes partition
+    /// `part`'s merged elements sorted ascending by `first` row token.
+    #[inline(always)]
+    fn mode_materialize_part(
+        &self,
+        parts: Parts,
+        part: usize,
+        out_parts: NonNull<[UnsafeCell<PartElements<S>>; MAX_PART_TASKS]>,
+        tally_of: fn(&S) -> (i64, i64),
+        memory: &mut AcVec<u64>,
+    ) -> KernelResult<()> {
+        if part >= parts.slot_tasks || part >= MAX_PART_TASKS {
+            return Err(no_task(part));
+        }
+        let table = self.merge_part(parts, part, memory)?;
+        // SAFETY: each `part` task runs at most once per round, so `out_parts[part]` is unaliased.
+        let out = unsafe { &mut *out_parts.as_ref()[part].get() };
+        out.items.clear();
+        out.items.reserve(table.count)?;
+        for slot in table.slots() {
+            if !slot.is_free() {
+                out.items.push(*slot)?;
+            }
+        }
+        out.items.sort_unstable_by_key(|slot| tally_of(slot).1);
+        out.total_bytes = 0;
+        out.all_ascii = false;
+        Ok(())
+    }
 }
 
 /// Calls `f` with up to [`AHEAD`] elements at a time of part `part` of `table`.
@@ -495,6 +1082,20 @@ fn each_of_part_in_table<S: Slot, const HAS_BYTES: bool>(
     let Parts { bytes, slots, range, .. } = parts;
     let mask = table.len() - 1;
     let mut batch = [S::FREE; AHEAD];
+    if range >= table.len() {
+        for own in table.chunks(AHEAD) {
+            let count = pack(
+                own,
+                &mut batch,
+                #[inline(always)]
+                |slot| !slot.is_free() & (!HAS_BYTES || !slot.is_below(bytes)),
+            );
+            if count > 0 {
+                f(&batch[..count])?;
+            }
+        }
+        return Ok(());
+    }
     let mut edge = [S::FREE; AHEAD];
     let mut edge_len = 0;
     for from in (part * range..table.len()).step_by(slots) {
@@ -573,9 +1174,12 @@ fn grow_scratch_table<S: Slot>(
 /// A table in `memory` without an element, for up to `elements` of them.
 fn empty_table<S: Slot>(elements: usize, memory: &mut AcVec<u64>) -> KernelResult<Set<S>> {
     const { assert!(align_of::<S>() <= align_of::<u64>()) };
-    let capacity = (elements + elements / 3 + 1)
+    let mut capacity = (elements + elements / 3 + 1)
         .next_power_of_two()
         .max(S::BUCKET);
+    while elements >= S::limit(capacity) {
+        capacity *= 2;
+    }
     memory.clear();
     memory.reserve((capacity * size_of::<S>()).div_ceil(size_of::<u64>()))?;
     let slots = memory.as_mut_ptr() as *mut S;
@@ -615,34 +1219,159 @@ impl<S: Slot> SimdTask for Count<'_, S> {
     }
 }
 
+/// A task of a `Collect` or `Mode` union, compiled for the CPU's SIMD tier.
+struct MergePartTask<'a, S> {
+    union: &'a Union<S>,
+    parts: Parts,
+    task: usize,
+    materialize: bool,
+    memory: &'a mut AcVec<u64>,
+}
+
+impl<S: Slot> SimdTask for MergePartTask<'_, S> {
+    type Output = KernelResult<()>;
+
+    #[inline(always)]
+    fn run<I: IsaSimd>(self, _simd: I) -> KernelResult<()> {
+        let Self { union, parts, task, materialize, memory } = self;
+        match union.goal {
+            Goal::Collect { .. } => union.collect_part(parts, task, memory),
+            Goal::Mode { summaries, parts: out_parts, tally_of, .. } => {
+                if materialize {
+                    union.mode_materialize_part(parts, task, out_parts, tally_of, memory)
+                } else {
+                    union.mode_reduce_part(parts, task, summaries, tally_of, memory)
+                }
+            }
+            Goal::Count { .. } => Err(no_task(task)),
+        }
+    }
+}
+
 impl<S: Slot> LargeMerge for Union<S> {
     fn plan(&mut self) -> usize {
-        let parts = match self.stage {
-            Stage::Collecting => self.parts(),
-            Stage::Marking(parts) => parts,
-            Stage::Counting(_) | Stage::Counted => {
-                self.stage = Stage::Counted;
-                return 0;
+        match self.stage {
+            Stage::Collecting => {
+                if self.len == 0 {
+                    self.stage = Stage::Counted;
+                    return 0;
+                }
+                let parts = self.parts();
+                match &mut self.goal {
+                    Goal::Count { .. } => {
+                        let has_both = parts.byte_tasks > 0 && parts.slot_tasks > 0;
+                        if has_both {
+                            self.stage = Stage::Marking(parts);
+                            let tasks = |table: &[S]| table.len().div_ceil(PART_SLOTS);
+                            return self.tables(parts).map(tasks).sum();
+                        }
+                        self.stage = Stage::Counting(parts);
+                        parts.byte_tasks + parts.slot_tasks
+                    }
+                    Goal::Collect { active_parts, .. } | Goal::Mode { active_parts, .. } => {
+                        *active_parts = parts.slot_tasks;
+                        self.stage = Stage::Counting(parts);
+                        parts.slot_tasks
+                    }
+                }
             }
-        };
-        let has_both = parts.byte_tasks > 0 && parts.slot_tasks > 0;
-        if has_both && self.stage == Stage::Collecting {
-            self.stage = Stage::Marking(parts);
-            let tasks = |table: &[S]| table.len().div_ceil(PART_SLOTS);
-            return self.tables(parts).map(tasks).sum();
+            Stage::Marking(parts) => {
+                self.stage = Stage::Counting(parts);
+                parts.byte_tasks + parts.slot_tasks
+            }
+            Stage::Counting(parts) => {
+                if let Goal::Mode {
+                    tie_by_first, tally_of, summaries, winner, tied, ..
+                } = &mut self.goal
+                {
+                    let n = parts.slot_tasks.min(MAX_PART_TASKS);
+                    let mut global_most = 0i64;
+                    let mut best = S::FREE;
+                    let mut best_first = i64::MAX;
+                    let mut has_global_tie = false;
+                    let mut total_count = 0usize;
+                    // SAFETY: all Round 1 tasks finished before `plan(&mut self)` runs.
+                    let summaries = unsafe { &summaries.as_ref()[..n] };
+                    for cell in summaries {
+                        // SAFETY: no concurrent tasks run during `plan`.
+                        let s = unsafe { *cell.get() };
+                        total_count += s.count;
+                        if s.most > global_most {
+                            global_most = s.most;
+                            best = s.winner;
+                            best_first = if s.most > 0 {
+                                tally_of(&s.winner).1
+                            } else {
+                                i64::MAX
+                            };
+                            has_global_tie = s.has_tie;
+                        } else if s.most == global_most && global_most > 0 {
+                            has_global_tie = true;
+                            let s_first = tally_of(&s.winner).1;
+                            if s_first < best_first {
+                                best = s.winner;
+                                best_first = s_first;
+                            }
+                        }
+                    }
+                    if global_most == 0 {
+                        *winner = None;
+                        *tied = None;
+                        self.stage = Stage::Counted;
+                        return 0;
+                    }
+                    if !has_global_tie || *tie_by_first {
+                        *winner = Some(best);
+                        *tied = None;
+                        self.stage = Stage::Counted;
+                        return 0;
+                    }
+                    // True tie under legacy `MapOrder`: launch Round 2 to materialize sorted runs.
+                    *winner = None;
+                    *tied = Some((global_most, total_count));
+                    self.stage = Stage::ModeMaterialize(parts);
+                    return parts.slot_tasks;
+                }
+                self.stage = Stage::Counted;
+                0
+            }
+            Stage::ModeMaterialize(_) | Stage::Counted => {
+                self.stage = Stage::Counted;
+                0
+            }
         }
-        self.stage = Stage::Counting(parts);
-        parts.byte_tasks + parts.slot_tasks
     }
 
     fn run(&self, tier: Tier, task: usize, memory: &mut AcVec<u64>) -> KernelResult<()> {
         match self.stage {
             Stage::Marking(parts) => self.mark(parts, task),
-            Stage::Counting(parts) => {
-                let count = dispatch(tier, Count { union: self, parts, task, memory })?;
-                self.count.fetch_add(count, Ordering::Relaxed);
-                Ok(())
-            }
+            Stage::Counting(parts) => match &self.goal {
+                Goal::Count { count } => {
+                    let found = dispatch(tier, Count { union: self, parts, task, memory })?;
+                    count.fetch_add(found, Ordering::Relaxed);
+                    Ok(())
+                }
+                Goal::Collect { .. } | Goal::Mode { .. } => dispatch(
+                    tier,
+                    MergePartTask {
+                        union: self,
+                        parts,
+                        task,
+                        materialize: false,
+                        memory,
+                    },
+                ),
+            },
+            Stage::ModeMaterialize(parts) => dispatch(
+                tier,
+                MergePartTask {
+                    union: self,
+                    parts,
+                    task,
+                    materialize: true,
+                    memory,
+                },
+            ),
             Stage::Collecting | Stage::Counted => Err(no_task(task)),
         }
     }

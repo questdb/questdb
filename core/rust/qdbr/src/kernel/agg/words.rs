@@ -27,14 +27,14 @@
 use crate::allocator::AcVec;
 use crate::kernel::agg::fold::Column;
 use crate::kernel::agg::heap::Heap;
-use crate::kernel::agg::sets::Slot;
+use crate::kernel::agg::sets::{Slot, AHEAD};
 use crate::kernel::agg::types::Source;
 use crate::kernel::error::{KernelError, KernelResult};
 use crate::kernel::expr::ops::text::utf::equal_bytes;
 use crate::kernel::expr::symbols::Symbols;
 use crate::kernel::expr::vector::Sel;
 use crate::kernel::expr::view::{copy_bytes, Encoding, Utf16, View};
-use crate::kernel::hash::hash_var;
+use crate::kernel::hash::{hash_lanes_seeded, hash_var};
 
 /// The bit of a size that says that the text is ASCII for certain. No text has as many
 /// bytes.
@@ -99,6 +99,22 @@ impl<X: Kept> Slot for Word<X> {
     #[inline(always)]
     fn hash(&self) -> u64 {
         self.hash as u64
+    }
+
+    #[inline(always)]
+    fn hash_all_seeded(elements: &[Self], seed: u64, hashes: &mut [u64; AHEAD]) {
+        let (lanes, _) = hashes.as_chunks_mut::<8>();
+        let (eights, rest) = elements.as_chunks::<8>();
+        for (elems, out) in eights.iter().zip(&mut *lanes) {
+            *out = hash_lanes_seeded(&elems.map(|word| word.hash as u64), seed);
+        }
+        if let (Some(out), false) = (lanes.get_mut(eights.len()), rest.is_empty()) {
+            let mut words = [0u64; 8];
+            for (dst, elem) in words.iter_mut().zip(rest) {
+                *dst = elem.hash as u64;
+            }
+            *out = hash_lanes_seeded(&words, seed);
+        }
     }
 
     #[inline(always)]
