@@ -1064,6 +1064,13 @@ public final class IndexScan implements QuietCloseable {
     void recount(TablePageFrameCursor cursor, SqlExecutionContext executionContext) throws SqlException {
         assert !isLatest;
         closeActiveSourceCursor();
+        for (int i = 0, n = frozenPostingReaders.size(); i < n; i++) {
+            final AbstractPostingIndexReader reader = frozenPostingReaders.getQuick(i);
+            if (reader != null) {
+                reader.setFrozen(false);
+            }
+        }
+        frozenPostingReaders.clear();
         lastDeltaPartition = -1;
         lastDeltaTsLo = Long.MIN_VALUE;
         lastDeltaTsHi = Long.MAX_VALUE;

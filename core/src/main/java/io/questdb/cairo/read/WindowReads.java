@@ -114,12 +114,15 @@ final class WindowReads implements FileReadListener {
         batchTail = null;
         batchCount = 0;
         batchReadBytes = 0;
-        if (count > 0) {
-            readBytes += bytes;
-            state.addAndGet(READ * count);
-            queue.submitBatch(head, tail, count);
+        try {
+            if (count > 0) {
+                readBytes += bytes;
+                state.addAndGet(READ * count);
+                queue.submitBatch(head, tail, count);
+            }
+        } finally {
+            complete(1);
         }
-        complete(1);
     }
 
     FileReadQueue getQueue() {

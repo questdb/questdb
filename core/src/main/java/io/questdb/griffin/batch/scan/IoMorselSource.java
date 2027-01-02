@@ -400,6 +400,9 @@ final class IoMorselSource extends MorselReaderBase implements FileWindow.Listen
                 releaseCurrent();
                 return null;
             }
+            if (current != null && (isMemoryLimited() || current.oversizedBytes > 0 || (payload != null && payload.oversizedBytes > 0))) {
+                releaseCurrentBeforeAdvanceAhead();
+            }
             if (isAheadStarted) {
                 isAheadStarted = false;
                 awaitStartedAhead(startVersion);
@@ -419,9 +422,10 @@ final class IoMorselSource extends MorselReaderBase implements FileWindow.Listen
             prefilterState = PREFILTER_NONE;
             measure(current);
             if (current.isPrefilter) {
+                beginPrefilterWindow();
                 planFollowingWindow();
                 final boolean isWarmInline = scan.getQueue().isWarmNonBlocking();
-                if (!isWarmInline && !isMemoryLimited()) {
+                if (!isWarmInline && !isMemoryLimited() && !scan.isSinkAdmitting() && prefilterState != PREFILTER_EMIT_FULL) {
                     if (ahead == null && readLo < readHi && hasRoomAhead()) {
                         startWindow();
                     }
@@ -429,7 +433,6 @@ final class IoMorselSource extends MorselReaderBase implements FileWindow.Listen
                         startSecondAhead();
                     }
                 }
-                beginPrefilterWindow();
                 if (served == current.window.getRowCount()) {
                     if (ahead == null) {
                         releaseCurrent();
@@ -1038,6 +1041,46 @@ final class IoMorselSource extends MorselReaderBase implements FileWindow.Listen
         return lo;
     }
 
+    private int fixedBatchBucketCount(DirectIntList rows, int first, int maxCount, boolean isBackward) {
+        final long windowLo = current.window.getRowLo();
+        if (isBackward) {
+            final long firstFileRow = windowLo + rows.get(first);
+            final long distFromTop = (claimedHi - 1L) - firstFileRow;
+            final long bucketLo = (claimedHi - ((distFromTop / batchRows) + 1L) * batchRows) - windowLo;
+            if (rows.get(first - (maxCount - 1)) >= bucketLo) {
+                return maxCount;
+            }
+            int lo = 1;
+            int hi = maxCount - 1;
+            while (lo < hi) {
+                final int mid = (lo + hi) >>> 1;
+                if (rows.get(first - mid) >= bucketLo) {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            return lo;
+        }
+        final long windowOffset = windowLo - claimedLo;
+        final long firstMorselRow = windowOffset + rows.get(first);
+        final long bucketEnd = ((firstMorselRow / batchRows) + 1L) * batchRows - windowOffset;
+        if (rows.get(first + maxCount - 1) < bucketEnd) {
+            return maxCount;
+        }
+        int lo = 1;
+        int hi = maxCount - 1;
+        while (lo < hi) {
+            final int mid = (lo + hi) >>> 1;
+            if (rows.get(first + mid) < bucketEnd) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        return lo;
+    }
+
     /**
      * The rows of a first window of columns of fixed size, in whole batches: those that read
      * {@link #FIRST_WINDOW_BLOCKS} aligned blocks of the narrowest column, as far as half the window budget holds them.
@@ -1321,6 +1364,34 @@ final class IoMorselSource extends MorselReaderBase implements FileWindow.Listen
         }
         batch.setRowCount(rowCount);
         served += rowCount;
+    }
+
+    private void releaseCurrentBeforeAdvanceAhead() {
+        final ColumnWindow before = current.window;
+        if (ahead.window.isPrevious(before)) {
+            final long restBytes = before.keepRestBytes();
+            if (restBytes > 0 && (!isMemoryLimited() || restBytes <= tracker.getAvailableBytes())) {
+                rest.of(scan.getIoReader(), scan.getQueue(), tracker, this, scan.isBackward(), 0, 0);
+                try {
+                    rest.keepRest(before);
+                    ahead.window.replacePrevious(rest);
+                } catch (CairoException e) {
+                    if (isMemoryLimited() && e.isOutOfMemory()) {
+                        rest.close();
+                        ahead.window.replacePrevious(null);
+                    } else {
+                        throw e;
+                    }
+                }
+            } else {
+                rest.close();
+                ahead.window.replacePrevious(null);
+            }
+        }
+        releaseCurrent();
+        if (isMemoryLimited()) {
+            CairoException.rethrowCleanupFailure(storages.freeWarm(null));
+        }
     }
 
     /**
@@ -1642,7 +1713,10 @@ final class IoMorselSource extends MorselReaderBase implements FileWindow.Listen
         }
         final int first = isBackward ? size - 1 - prefilterEmitted : prefilterEmitted;
         final ColumnWindow payloadWindow = advancePrefilterSparsePayload(first);
-        final int count = Math.min(batchRows, isBackward ? first - payloadLo + 1 : payloadHi - first);
+        int count = Math.min(batchRows, isBackward ? first - payloadLo + 1 : payloadHi - first);
+        if (scan.isFrameSplitFixed && count > 1) {
+            count = fixedBatchBucketCount(prefilterRows, first, count, isBackward);
+        }
         final int step = isBackward ? -1 : 1;
         final BatchMapping rowIndices = batch.getIntList(0);
         rowIndices.clear();

@@ -84,12 +84,20 @@ public class ParquetTimestampFinder implements TimestampFinder, Mutable, QuietCl
         if (rowLo > rowHi) {
             return rowLo;
         }
-        // Row group statistics answer whole-partition bounds without a native search.
-        if (rowCount == 0 || timestamp == Long.MIN_VALUE || minTimestampExact() >= timestamp) {
+        // Row group statistics answer whole-partition bounds without a native search when inlined stats exist.
+        if (rowCount == 0 || timestamp == Long.MIN_VALUE) {
             return 0;
         }
-        if (maxTimestampExact() < timestamp) {
-            return rowCount;
+        final ParquetMetaFileReader meta = partitionDecoder.metadata();
+        final int tsCol = timestampIdAndType.get(0);
+        final int rowGroupCount = meta.getRowGroupCount();
+        if (rowGroupCount > 0) {
+            if (meta.hasInlinedMinStat(0, tsCol) && minTimestampExact() >= timestamp) {
+                return 0;
+            }
+            if (meta.hasInlinedMaxStat(rowGroupCount - 1, tsCol) && maxTimestampExact() < timestamp) {
+                return rowCount;
+            }
         }
         return findTimestamp(timestamp - 1, rowLo, rowHi) + 1;
     }
@@ -107,12 +115,17 @@ public class ParquetTimestampFinder implements TimestampFinder, Mutable, QuietCl
         if (rowCount == 0) {
             return 0;
         }
-        if (maxTimestampExact() <= timestamp) {
-            return rowCount;
-        }
-        // Row group statistics show no row at or before the bound, e.g. an interval before the rows.
-        if (minTimestampExact() > timestamp) {
-            return 0;
+        final ParquetMetaFileReader meta = partitionDecoder.metadata();
+        final int tsCol = timestampIdAndType.get(0);
+        final int rowGroupCount = meta.getRowGroupCount();
+        if (rowGroupCount > 0) {
+            if (meta.hasInlinedMaxStat(rowGroupCount - 1, tsCol) && maxTimestampExact() <= timestamp) {
+                return rowCount;
+            }
+            // Row group statistics show no row at or before the bound, e.g. an interval before the rows.
+            if (meta.hasInlinedMinStat(0, tsCol) && minTimestampExact() > timestamp) {
+                return 0;
+            }
         }
         return findTimestamp(timestamp, rowLo, rowHi) + 1;
     }

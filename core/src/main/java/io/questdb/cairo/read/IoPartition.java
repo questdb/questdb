@@ -552,11 +552,6 @@ public final class IoPartition implements ChunkSource {
         this.fdCache = fdCache;
     }
 
-    void setFiles(int columnIndex, long dataFd, long auxFd) {
-        setDataFile(columnIndex, dataFd, null);
-        setAuxFile(columnIndex, auxFd, null);
-    }
-
     /**
      * The partition holds its columns in a Parquet file, of {@code fileSize} bytes in the snapshot.
      */

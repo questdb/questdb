@@ -238,8 +238,9 @@ public final class ChunkWindow extends FileWindow {
      * nothing may read what it held before.
      */
     public void open(IoPartition partition, int rowGroup, IntHashSet columns) {
-        this.partition = partition;
+        this.partition = null;
         openSource(partition, rowGroup, columns);
+        this.partition = partition;
     }
 
     /**
@@ -269,17 +270,20 @@ public final class ChunkWindow extends FileWindow {
             header.set(HEADER_MISSING_COUNT, 0);
             return;
         }
-        this.source = source;
-        this.rowGroup = rowGroup;
-        lastOpenFileId = openId;
+        this.source = null;
+        lastOpenFileId = 0;
         lastOpenedColumns.clear();
-        lastOpenedColumns.addAll(columns);
         neededBytes = 0;
         prefetchedColumns.clear();
         reads.resetReadBytes();
         readRanges.clear();
-        planExtents(source, rowGroup, columns);
+        extents.clear();
         header.zero();
+        planExtents(source, rowGroup, columns);
+        this.source = source;
+        this.rowGroup = rowGroup;
+        lastOpenFileId = openId;
+        lastOpenedColumns.addAll(columns);
         header.set(HEADER_EXTENTS, extents.getAddress());
         header.set(HEADER_EXTENT_COUNT, extents.size() / NativeRanges.EXTENT_LONGS);
         header.set(HEADER_GAP_BYTES, gapBytes);
@@ -507,8 +511,7 @@ public final class ChunkWindow extends FileWindow {
         return false;
     }
 
-    private CairoException invalidChunk(int column, long lo, long size) {
-        assert source != null;
+    private CairoException invalidChunk(ChunkSource source, int rowGroup, int column, long lo, long size) {
         final CairoException ex = CairoException.critical(0).put(source.invalidChunkPrefix());
         source.appendErrorDetails(ex);
         return ex.put(", rowGroup=").put(rowGroup)
@@ -530,7 +533,7 @@ public final class ChunkWindow extends FileWindow {
             final long lo = source.getChunkOffset(rowGroup, column);
             final long size = source.getChunkSize(rowGroup, column);
             if (lo < 0 || size < 0 || lo > fileSize - size) {
-                throw invalidChunk(column, lo, size);
+                throw invalidChunk(source, rowGroup, column, lo, size);
             }
             if (size == 0) {
                 continue;

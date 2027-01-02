@@ -24,6 +24,7 @@
 
 package io.questdb.cairo.read;
 
+import io.questdb.std.ObjList;
 import io.questdb.std.QuietCloseable;
 import org.jetbrains.annotations.Nullable;
 
@@ -145,6 +146,33 @@ public final class FileReadQueue implements QuietCloseable {
      */
     public void submit(FileTask task) {
         pool.submit(this, task);
+    }
+
+    /**
+     * Submits all non-null reads in {@code reads} as a single intrusive batch under one queue operation.
+     */
+    public void submitBatch(ObjList<FileRead> reads) {
+        FileRead head = null;
+        FileRead tail = null;
+        int count = 0;
+        for (int i = 0, n = reads.size(); i < n; i++) {
+            final FileRead read = reads.getQuick(i);
+            if (read == null) {
+                continue;
+            }
+            assert !read.isPending && read.prev == null && read.next == null : "file read already linked or pending";
+            if (tail == null) {
+                head = read;
+            } else {
+                tail.next = read;
+                read.prev = tail;
+            }
+            tail = read;
+            count++;
+        }
+        if (count > 0) {
+            pool.submitBatch(this, head, tail, count);
+        }
     }
 
     void submitBatch(FileRead head, FileRead tail, int count) {

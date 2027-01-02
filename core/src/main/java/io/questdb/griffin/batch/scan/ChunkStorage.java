@@ -39,7 +39,6 @@ import io.questdb.griffin.engine.table.parquet.ParquetPartitionDecoder;
 import io.questdb.std.IntHashSet;
 import io.questdb.std.IntList;
 import io.questdb.std.MemoryTag;
-import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
 import org.jetbrains.annotations.Nullable;
 
@@ -138,8 +137,7 @@ final class ChunkStorage extends ReadStorage<ChunkWindow> {
 
     @Override
     boolean isParkable() {
-        final MemoryTracker t = tracker;
-        return t == null || t.getEffectiveLimit() <= 0;
+        return true;
     }
 
     @Override

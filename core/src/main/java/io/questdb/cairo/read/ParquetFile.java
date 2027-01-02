@@ -998,17 +998,20 @@ public final class ParquetFile {
         IoFdCache.CachedFd fdHit = fdCache.tryAcquire(ff, dataFile, isDirect, statBuf);
         if (fdHit != null) {
             final long actualSize;
+            final int dataErrno;
             final long dataDev;
             final long dataIno;
             final boolean hasDataIdentity;
             if (statBuf != 0) {
                 actualSize = IoFdCache.statSizeFromBuf(statBuf);
+                dataErrno = actualSize < 0 ? ff.errno() : 0;
                 dataDev = Unsafe.getLong(statBuf);
                 dataIno = Unsafe.getLong(statBuf + Long.BYTES);
                 hasDataIdentity = true;
             } else {
                 try {
                     actualSize = ff.length(fdHit.getFd());
+                    dataErrno = actualSize < 0 ? ff.errno() : 0;
                 } catch (Throwable th) {
                     CairoException.rethrowCleanupFailure(fdHit.release(th));
                     return;
@@ -1035,7 +1038,7 @@ public final class ParquetFile {
                     final long metaCtimeNsec = hasMetaIdentity ? Unsafe.getLong(statBuf + 6L * Long.BYTES) : 0;
                     if (actualSize < 0) {
                         final LPSZ dataPath = path.trimTo(partitionPathLen).concat(TableUtils.PARQUET_PARTITION_NAME).$();
-                        throw CairoException.critical(ff.errno()).put("parquet partition data file missing [path=").put(dataPath).put(']');
+                        throw CairoException.critical(dataErrno).put("parquet partition data file missing [path=").put(dataPath).put(']');
                     }
                     final long expectedSize = meta.getParquetFileSize();
                     if (expectedSize > actualSize) {
@@ -1063,7 +1066,7 @@ public final class ParquetFile {
                 } else {
                     if (actualSize < 0) {
                         final LPSZ dataPath = path.trimTo(partitionPathLen).concat(TableUtils.PARQUET_PARTITION_NAME).$();
-                        throw CairoException.critical(ff.errno()).put("parquet partition data file missing [path=").put(dataPath).put(']');
+                        throw CairoException.critical(dataErrno).put("parquet partition data file missing [path=").put(dataPath).put(']');
                     }
                     final long expectedSize = meta.getParquetFileSize();
                     if (expectedSize > actualSize) {

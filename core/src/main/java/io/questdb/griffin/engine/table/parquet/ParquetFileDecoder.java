@@ -1640,16 +1640,6 @@ public class ParquetFileDecoder implements ParquetDecoder, ParquetRowGroupSkippe
 
     private static native void destroy(long impl);
 
-    private static native long findRowGroupByTimestamp(
-            long decoderPtr,
-            long fileAddr,
-            long fileSize,
-            long timestamp,
-            long rowLo,
-            long rowHi,
-            int timestampIndex
-    ) throws CairoException;
-
     private static native long rowCountOffset();
 
     private static native boolean rowGroupColumnHasEncoding(

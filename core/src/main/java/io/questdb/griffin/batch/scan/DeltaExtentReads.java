@@ -685,6 +685,7 @@ final class DeltaExtentReads extends BufferOwner implements FileReadListener {
                 }
             }
             reads.clear();
+            int batchCount = 0;
             for (int i = 0; i < extentCount; i++) {
                 final long fileOffset = extentOffsets.getQuick(i);
                 final long endOffset = extentEndOffsets.getQuick(i);
@@ -704,19 +705,11 @@ final class DeltaExtentReads extends BufferOwner implements FileReadListener {
                 final FileRead read = takeRead().of(fd, dstAddr, alignedLen, alignedOffset, this);
                 reads.add(read);
                 readBytes += alignedLen;
-                readState.addAndGet(READ_HOLD);
-                boolean isSubmitted = false;
-                try {
-                    queue.submit(read);
-                    isSubmitted = true;
-                } finally {
-                    if (!isSubmitted) {
-                        readBytes -= alignedLen;
-                        reads.setQuick(i, null);
-                        spareReads.add(read);
-                        readState.addAndGet(-READ_HOLD);
-                    }
-                }
+                batchCount++;
+            }
+            if (batchCount > 0) {
+                readState.addAndGet(READ_HOLD * batchCount);
+                queue.submitBatch(reads);
             }
         } catch (Throwable th) {
             isSubmitFailed = true;

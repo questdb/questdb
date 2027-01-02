@@ -853,7 +853,7 @@ public final class IoTableReader implements QuietCloseable {
                     try {
                         close();
                     } finally {
-                        final FileTask.ReleaseObserver observer = released.getTaskReleaseObserver();
+                        final FileTask.ReleaseObserver observer = released != null ? released.getTaskReleaseObserver() : null;
                         if (observer != null) {
                             observer.onSettled(this);
                         }
@@ -979,7 +979,7 @@ public final class IoTableReader implements QuietCloseable {
          * false when it runs, which then closes the file and frees itself as it completes.
          */
         private synchronized boolean release() {
-            if (isPending() && !queue.cancel(this)) {
+            if (queue != null && (!isPending() || !queue.cancel(this))) {
                 isHandedOff = true;
                 final FileTask.ReleaseObserver observer = queue.getTaskReleaseObserver();
                 if (observer != null) {

@@ -63,7 +63,7 @@ import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
 
 import java.util.Arrays;
-import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicLongFieldUpdater;
 import java.util.concurrent.atomic.AtomicReferenceArray;
 
 public abstract class AbstractPostingIndexReader implements IndexReader {
@@ -531,6 +531,13 @@ public abstract class AbstractPostingIndexReader implements IndexReader {
         // Capture the compiling/producer thread's test observer into the reader instance shared with frozen
         // workers. Assign null too, so a reused reader cannot retain an observer after the test seam clears.
         sidecarPrefixSum.setFrozenBaseOrdinalObserver(observer);
+        populateCacheForKeyInternal(key);
+    }
+
+    private void populateCacheForKeyInternal(int key) {
+        if (key < 0 || !genLookup.anySparseGen()) {
+            return;
+        }
         cacheBuilderEntries.clear();
         for (int g = 0; g < genCount; g++) {
             if (genLookup.getGenKeyCount(g) >= 0) {
@@ -703,10 +710,13 @@ public abstract class AbstractPostingIndexReader implements IndexReader {
         if (requiredCoverColumns != null && coverCount > 0 && !allRequiredSidecarsOpen(requiredCoverColumns)) {
             openRequiredSidecars(requiredCoverColumns);
         }
+        if (coverCount > 0 && genLookup.anySparseGen()) {
+            sidecarPrefixSum.prepareForFreeze(genLookup.getCacheVersion(), genCount, TEST_FROZEN_BASE_ORDINAL_OBSERVER.get());
+        }
         if (key >= 0
                 && genLookup.anySparseGen()
                 && genLookup.cacheLookup(key) == PostingGenLookup.CACHE_NOT_PRESENT) {
-            populateCacheForKey(key);
+            populateCacheForKeyInternal(key);
         }
     }
 
@@ -2207,7 +2217,7 @@ public abstract class AbstractPostingIndexReader implements IndexReader {
         if (coverCount > 0 && genLookup.anySparseGen()) {
             sidecarPrefixSum.prepareForFreeze(genLookup.getCacheVersion(), genCount, TEST_FROZEN_BASE_ORDINAL_OBSERVER.get());
             for (long i = 0, n = keys.size(); i < n; i++) {
-                populateCacheForKey(keys.get(i));
+                populateCacheForKeyInternal(keys.get(i));
             }
         }
     }
@@ -2217,7 +2227,7 @@ public abstract class AbstractPostingIndexReader implements IndexReader {
         if (coverCount > 0 && genLookup.anySparseGen()) {
             sidecarPrefixSum.prepareForFreeze(genLookup.getCacheVersion(), genCount, TEST_FROZEN_BASE_ORDINAL_OBSERVER.get());
             for (int i = 0; i < keyCount; i++) {
-                populateCacheForKey(keys[i]);
+                populateCacheForKeyInternal(keys[i]);
             }
         }
     }
@@ -3925,11 +3935,16 @@ public abstract class AbstractPostingIndexReader implements IndexReader {
      * on the parallel-decode path this memo removes.
      */
     public static final class SparseGenSidecarPrefixSum {
+        private static final AtomicLongFieldUpdater<SparseGenSidecarPrefixSum> COMPUTE_ORDINAL_CALLS_UPDATER =
+                AtomicLongFieldUpdater.newUpdater(SparseGenSidecarPrefixSum.class, "computeOrdinalCalls");
         private static final int FULL_PREFIX_PROMOTION_SLOTS = 16;
+        private static final int MAX_ACTIVE_KEY_COUNT = 1 << 29;
+        // Gated off in production so normal queries execute zero atomic RMWs; enabled when test diagnostics inspect it.
+        private static volatile boolean trackComputeOrdinalCalls;
         // Sparse rows hold (slot, ordinal) pairs. After enough distinct requests, a row is promoted
         // to a full prefix array. This keeps a selective slot-zero lookup bounded and allocation-small.
-        private final AtomicLong computeOrdinalCalls = new AtomicLong();
-        private FrozenBaseOrdinalObserver frozenBaseOrdinalObserver;
+        private volatile long computeOrdinalCalls;
+        private volatile @Nullable FrozenBaseOrdinalObserver frozenBaseOrdinalObserver;
         // Lazily promoted immutable full prefix arrays created on the first unprimed lookup while frozen.
         // Stays null when all lookups hit primed slots, preserving zero allocation for tiny selective probes.
         private volatile @Nullable AtomicReferenceArray<int[]> frozenFullPrefixes;
@@ -3938,6 +3953,11 @@ public abstract class AbstractPostingIndexReader implements IndexReader {
         private int[] slotCounts;
         // getCacheVersion() the memo was last (re)built against. A mismatch drops every cached row.
         private long version = -1;
+
+        @TestOnly
+        public static void setTrackComputeOrdinalCallsForTesting(boolean enabled) {
+            trackComputeOrdinalCalls = enabled;
+        }
 
         public int baseOrdinal(
                 long cacheVersion,
@@ -3961,17 +3981,23 @@ public abstract class AbstractPostingIndexReader implements IndexReader {
             if (slot == 0) {
                 return 0;
             }
+            if (slot < 0 || gen < 0 || activeKeyCount <= 0 || activeKeyCount >= MAX_ACTIVE_KEY_COUNT || slot >= activeKeyCount) {
+                throw CairoException.critical(0)
+                        .put("corrupt posting index: invalid sparse sidecar slot [gen=").put(gen)
+                        .put(", slot=").put(slot)
+                        .put(", activeKeyCount=").put(activeKeyCount).put(']');
+            }
             if (isFrozen) {
                 if (version == cacheVersion && perGen != null && gen < perGen.length) {
                     final int[] memo = perGen[gen];
                     if (memo != null && isFullPrefix[gen]) {
-                        return memo[slot];
+                        return readPrefixAt(memo, gen, slot);
                     }
                     final AtomicReferenceArray<int[]> promoted = frozenFullPrefixes;
                     if (promoted != null && gen < promoted.length()) {
                         final int[] full = promoted.get(gen);
                         if (full != null) {
-                            return full[slot];
+                            return readPrefixAt(full, gen, slot);
                         }
                     }
                     if (memo != null) {
@@ -3981,19 +4007,27 @@ public abstract class AbstractPostingIndexReader implements IndexReader {
                             }
                         }
                     }
-                    if (slot < activeKeyCount) {
-                        return promoteFrozenGen(cacheVersion, genCount, gen, slot, countsBase, activeKeyCount);
-                    }
+                    return promoteFrozenGen(cacheVersion, genCount, gen, slot, countsBase, activeKeyCount);
                 }
-                computeOrdinalCalls.incrementAndGet();
+                recordComputeOrdinalCall();
                 return computeOrdinal(slot, countsBase);
             }
             ensureSnapshot(cacheVersion, genCount, false);
             int[] memo = perGen[gen];
-            if (memo != null) {
-                if (isFullPrefix[gen]) {
-                    return memo[slot];
+            if (memo != null && isFullPrefix[gen]) {
+                return readPrefixAt(memo, gen, slot);
+            }
+            final AtomicReferenceArray<int[]> promoted = frozenFullPrefixes;
+            if (promoted != null && gen < promoted.length()) {
+                final int[] full = promoted.get(gen);
+                if (full != null) {
+                    perGen[gen] = full;
+                    isFullPrefix[gen] = true;
+                    slotCounts[gen] = full.length;
+                    return readPrefixAt(full, gen, slot);
                 }
+            }
+            if (memo != null) {
                 for (int i = 0, n = slotCounts[gen]; i < n; i++) {
                     if (memo[2 * i] == slot) {
                         return memo[2 * i + 1];
@@ -4001,7 +4035,7 @@ public abstract class AbstractPostingIndexReader implements IndexReader {
                 }
             }
 
-            computeOrdinalCalls.incrementAndGet();
+            recordComputeOrdinalCall();
             final int ordinal = computeOrdinal(slot, countsBase);
             final int slotCount = slotCounts[gen];
             if (slotCount + 1 >= Math.min(activeKeyCount, FULL_PREFIX_PROMOTION_SLOTS)) {
@@ -4041,7 +4075,8 @@ public abstract class AbstractPostingIndexReader implements IndexReader {
 
         @TestOnly
         public long getComputeOrdinalCalls() {
-            return computeOrdinalCalls.get();
+            trackComputeOrdinalCalls = true;
+            return computeOrdinalCalls;
         }
 
         @TestOnly
@@ -4079,25 +4114,14 @@ public abstract class AbstractPostingIndexReader implements IndexReader {
             return bytes;
         }
 
-        void setFrozenBaseOrdinalObserver(FrozenBaseOrdinalObserver observer) {
+        void setFrozenBaseOrdinalObserver(@Nullable FrozenBaseOrdinalObserver observer) {
             frozenBaseOrdinalObserver = observer;
         }
 
         public void prepareForFreeze(long cacheVersion, int genCount, @Nullable FrozenBaseOrdinalObserver observer) {
             frozenBaseOrdinalObserver = observer;
             ensureSnapshot(cacheVersion, genCount, false);
-            final AtomicReferenceArray<int[]> promoted = frozenFullPrefixes;
-            if (promoted != null) {
-                for (int g = 0, n = Math.min(promoted.length(), perGen.length); g < n; g++) {
-                    final int[] full = promoted.get(g);
-                    if (full != null) {
-                        perGen[g] = full;
-                        isFullPrefix[g] = true;
-                        slotCounts[g] = full.length;
-                    }
-                }
-                frozenFullPrefixes = null;
-            }
+            foldFrozenPromotions();
         }
 
         void prime(long cacheVersion, int genCount, int gen, int slot, long countsBase, int activeKeyCount) {
@@ -4110,6 +4134,16 @@ public abstract class AbstractPostingIndexReader implements IndexReader {
                 ordinal += Unsafe.getInt(countsBase + (long) i * Integer.BYTES);
             }
             return ordinal;
+        }
+
+        private static int readPrefixAt(int[] prefix, int gen, int slot) {
+            if (slot < 0 || slot >= prefix.length) {
+                throw CairoException.critical(0)
+                        .put("corrupt posting index: sparse sidecar prefix length mismatch [gen=").put(gen)
+                        .put(", slot=").put(slot)
+                        .put(", len=").put(prefix.length).put(']');
+            }
+            return prefix[slot];
         }
 
         private void ensureSnapshot(long cacheVersion, int genCount, boolean isFrozen) {
@@ -4128,6 +4162,22 @@ public abstract class AbstractPostingIndexReader implements IndexReader {
                 perGen = perGen == null ? new int[genCount][] : Arrays.copyOf(perGen, genCount);
                 isFullPrefix = isFullPrefix == null ? new boolean[genCount] : Arrays.copyOf(isFullPrefix, genCount);
                 slotCounts = slotCounts == null ? new int[genCount] : Arrays.copyOf(slotCounts, genCount);
+                foldFrozenPromotions();
+            }
+        }
+
+        private void foldFrozenPromotions() {
+            final AtomicReferenceArray<int[]> promoted = frozenFullPrefixes;
+            if (promoted != null) {
+                for (int g = 0, n = Math.min(promoted.length(), perGen.length); g < n; g++) {
+                    final int[] full = promoted.get(g);
+                    if (full != null) {
+                        perGen[g] = full;
+                        isFullPrefix[g] = true;
+                        slotCounts[g] = full.length;
+                    }
+                }
+                frozenFullPrefixes = null;
             }
         }
 
@@ -4141,28 +4191,21 @@ public abstract class AbstractPostingIndexReader implements IndexReader {
         ) {
             synchronized (this) {
                 if (version != cacheVersion || perGen == null || gen >= perGen.length || slot >= activeKeyCount) {
-                    computeOrdinalCalls.incrementAndGet();
+                    recordComputeOrdinalCall();
                     return computeOrdinal(slot, countsBase);
                 }
                 if (isFullPrefix[gen]) {
-                    return perGen[gen][slot];
+                    return readPrefixAt(perGen[gen], gen, slot);
                 }
                 AtomicReferenceArray<int[]> promoted = frozenFullPrefixes;
-                final int len = Math.max(genCount, perGen.length);
                 if (promoted == null) {
-                    promoted = new AtomicReferenceArray<>(len);
-                    frozenFullPrefixes = promoted;
-                } else if (gen >= promoted.length()) {
-                    final AtomicReferenceArray<int[]> grown = new AtomicReferenceArray<>(len);
-                    for (int i = 0, n = promoted.length(); i < n; i++) {
-                        grown.set(i, promoted.get(i));
-                    }
-                    promoted = grown;
+                    promoted = new AtomicReferenceArray<>(Math.max(genCount, perGen.length));
                     frozenFullPrefixes = promoted;
                 }
+                assert gen < promoted.length() : "frozenFullPrefixes shorter than perGen";
                 int[] full = promoted.get(gen);
                 if (full != null) {
-                    return full[slot];
+                    return readPrefixAt(full, gen, slot);
                 }
                 full = new int[activeKeyCount];
                 int acc = 0;
@@ -4172,6 +4215,12 @@ public abstract class AbstractPostingIndexReader implements IndexReader {
                 }
                 promoted.set(gen, full);
                 return full[slot];
+            }
+        }
+
+        private void recordComputeOrdinalCall() {
+            if (trackComputeOrdinalCalls) {
+                COMPUTE_ORDINAL_CALLS_UPDATER.incrementAndGet(this);
             }
         }
     }

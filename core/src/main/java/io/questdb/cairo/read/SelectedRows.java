@@ -24,6 +24,7 @@
 
 package io.questdb.cairo.read;
 
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnTypeDriver;
 import io.questdb.std.DirectIntList;
 import io.questdb.std.ObjList;
@@ -181,7 +182,14 @@ final class SelectedRows {
             while (lo >= buffer.getRequestedHi(extent)) {
                 extent++;
             }
-            slots.add((int) ((buffer.addressOf(extent, lo) - buffer.getAddress()) >> column.slotShift));
+            final long slot = (buffer.addressOf(extent, lo) - buffer.getAddress()) >> column.slotShift;
+            if (slot < 0 || slot > Integer.MAX_VALUE) {
+                throw CairoException.critical(0)
+                        .put("selected row slot offset overflow [slot=").put(slot)
+                        .put(", column=").put(column.index)
+                        .put(']');
+            }
+            slots.add((int) slot);
         }
         buffer.submit(fd, reads);
     }

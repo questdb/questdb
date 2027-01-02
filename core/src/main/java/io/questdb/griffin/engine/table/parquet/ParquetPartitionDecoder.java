@@ -91,6 +91,7 @@ public class ParquetPartitionDecoder implements ParquetDecoder, QuietCloseable {
     private long boundPageIndexPtr;
     // tells a file that is not mapped from the one whose metadata had the same place in memory before
     private long fileId;
+    private final Object handedLocalResourcesLock = new Object();
     private @Nullable LongList handedLocalResources;
     private @Nullable ObjList<MemoryTracker> handedLocalTrackers;
     private boolean isDecodeContextStale;
@@ -1062,13 +1063,15 @@ public class ParquetPartitionDecoder implements ParquetDecoder, QuietCloseable {
             return;
         }
         MemoryTracker tracker = null;
-        if (handedLocalResources != null) {
-            for (int i = handedLocalResources.size() - 1; i >= 0; i--) {
-                if (handedLocalResources.getQuick(i) == resource) {
-                    tracker = handedLocalTrackers.getQuick(i);
-                    handedLocalResources.removeIndex(i);
-                    handedLocalTrackers.remove(i);
-                    break;
+        synchronized (handedLocalResourcesLock) {
+            if (handedLocalResources != null) {
+                for (int i = handedLocalResources.size() - 1; i >= 0; i--) {
+                    if (handedLocalResources.getQuick(i) == resource) {
+                        tracker = handedLocalTrackers.getQuick(i);
+                        handedLocalResources.removeIndex(i);
+                        handedLocalTrackers.remove(i);
+                        break;
+                    }
                 }
             }
         }
@@ -1082,12 +1085,14 @@ public class ParquetPartitionDecoder implements ParquetDecoder, QuietCloseable {
         pendingLocalResource = 0;
         pendingLocalTracker = null;
         if (resource != 0 && tracker != null) {
-            if (handedLocalResources == null) {
-                handedLocalResources = new LongList(4);
-                handedLocalTrackers = new ObjList<>(4);
+            synchronized (handedLocalResourcesLock) {
+                if (handedLocalResources == null) {
+                    handedLocalResources = new LongList(4);
+                    handedLocalTrackers = new ObjList<>(4);
+                }
+                handedLocalResources.add(resource);
+                handedLocalTrackers.add(tracker);
             }
-            handedLocalResources.add(resource);
-            handedLocalTrackers.add(tracker);
         }
         return resource;
     }

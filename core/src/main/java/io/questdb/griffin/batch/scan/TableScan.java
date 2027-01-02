@@ -1111,6 +1111,8 @@ public final class TableScan extends AbstractTableScan {
         }
         coveredReader = null;
         frame = null;
+        atomicFrameCache.clear();
+        atomicFrameNext = 0;
         isSingleFrameBound = false;
         clearPeeked();
         if (index != null) {

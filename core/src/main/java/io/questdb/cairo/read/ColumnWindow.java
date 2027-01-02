@@ -161,10 +161,13 @@ public final class ColumnWindow extends FileWindow {
         if (reads.isComplete()) {
             return;
         }
+        final int activePhase = phase;
         phase = PHASE_IDLE;
         for (int i = 0, n = columns.size(); i < n; i++) {
             final WindowColumn column = columns.getQuick(i);
-            column.aux.dropQueuedReads(reads);
+            if (activePhase == PHASE_FIXED_AND_AUX) {
+                column.aux.dropQueuedReads(reads);
+            }
             column.data.dropQueuedReads(reads);
         }
     }
@@ -260,6 +263,10 @@ public final class ColumnWindow extends FileWindow {
     /**
      * Whether the window read the column, whose buffers then hold its values unless it is absent.
      */
+    public boolean isPrevious(@Nullable ColumnWindow window) {
+        return window != null && previous == window;
+    }
+
     public boolean isRead(int columnIndex) {
         return columns.getQuick(columnIndex).isRead;
     }
@@ -428,6 +435,10 @@ public final class ColumnWindow extends FileWindow {
     public void readRows(IoPartition partition, long rowLo, long rowHi, @Nullable IntHashSet columnSet, DirectIntList rows) {
         assert SelectedRows.isSelection(rows, rowHi - rowLo) : "rows do not ascend within the range";
         begin(partition, rowLo, rowHi, columnSet, null, null, rows);
+    }
+
+    public void replacePrevious(@Nullable ColumnWindow replacement) {
+        previous = replacement;
     }
 
     @Override

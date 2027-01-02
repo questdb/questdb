@@ -143,6 +143,7 @@ public class PostingIndexFwdReader extends AbstractPostingIndexReader {
             } else {
                 nc = new NullCursor(this);
             }
+            nc.isSkippingSidecarCache = requiredCoverColumns == null || requiredCoverColumns.length == 0;
             // of() can throw (e.g. OOM growing the block buffer). The cursor has
             // been popped from the pool (or freshly created) but is not yet owned
             // by the caller, so release its retained native buffers on failure;
@@ -169,6 +170,7 @@ public class PostingIndexFwdReader extends AbstractPostingIndexReader {
             } else {
                 c = new Cursor(this);
             }
+            c.isSkippingSidecarCache = requiredCoverColumns == null || requiredCoverColumns.length == 0;
             // See the NullCursor branch above: release the cursor's native buffers
             // if of() throws so a mid-of() failure cannot strand them.
             try {
@@ -210,9 +212,12 @@ public class PostingIndexFwdReader extends AbstractPostingIndexReader {
 
     @Override
     public CoveringRowCursor getDetachedCursor(int key, long minValue, long maxValue, int[] requiredCoverColumns, @Nullable CoveringRowCursor reused) {
-        reloadConditionally();
+        final boolean isFrozen = isFrozen();
+        if (!isFrozen) {
+            reloadConditionally();
+        }
         final boolean hasImplicitNulls = hasImplicitNulls(key, minValue);
-        if (key < keyCount) {
+        if (!isFrozen && key < keyCount) {
             openRequiredSidecars(requiredCoverColumns);
         }
         // a null cursor also reads the keys without implicit nulls, so that a read of several keys keeps one cursor
@@ -224,6 +229,7 @@ public class PostingIndexFwdReader extends AbstractPostingIndexReader {
             cursor = hasImplicitNulls ? new NullCursor(this) : new Cursor(this);
         }
         cursor.isDetached = true;
+        cursor.isSkippingSidecarCache = requiredCoverColumns == null || requiredCoverColumns.length == 0;
         // of() can throw (e.g. OOM growing the block buffer). A detached cursor is never in the reader's free list, so
         // nothing else would reclaim a new one; release its native scratch (mirrors getCursor).
         try {
@@ -631,7 +637,9 @@ public class PostingIndexFwdReader extends AbstractPostingIndexReader {
             if (genFileOffset + genDataSize > fwdOwner.valueMem.size()) {
                 throw CairoException.critical(0).put("covering gen data exceeds mapped valueMem [off=").put(genFileOffset).put(", len=").put(genDataSize).put(", size=").put(fwdOwner.valueMem.size()).put(']');
             }
-            Unsafe.loadFence();
+            if (!fwdOwner.isFrozen()) {
+                Unsafe.loadFence();
+            }
             long genAddr = fwdOwner.valueMem.addressOf(genFileOffset);
 
             this.isFlatMode = false;
@@ -740,7 +748,7 @@ public class PostingIndexFwdReader extends AbstractPostingIndexReader {
             this.totalValueCount = Unsafe.getInt(countsAddr + (long) localKey * Integer.BYTES);
             this.sidecarStrideKeyStart = 0;
             this.sidecarOrdinal = 0;
-            if (fwdOwner.coverCount > 0) {
+            if (fwdOwner.hasVarCoverColumns && !isSkippingSidecarCache) {
                 int deltaKeyStartCount = 0;
                 for (int k = 0; k < localKey; k++) {
                     deltaKeyStartCount += Unsafe.getInt(countsAddr + (long) k * Integer.BYTES);
@@ -758,7 +766,9 @@ public class PostingIndexFwdReader extends AbstractPostingIndexReader {
         private void loadSparseGenByPrefixSum(int gen) {
             this.isCurrentGenDense = false;
             this.bufferRangeChecked = false;
-            computePerColumnSidecarOffsets(gen);
+            if (!isSkippingSidecarCache) {
+                computePerColumnSidecarOffsets(gen);
+            }
             long genFileOffset = fwdOwner.genLookup.getGenFileOffset(gen);
             long genDataSize = fwdOwner.genLookup.getGenDataSize(gen);
             int genKeyCount = fwdOwner.genLookup.getGenKeyCount(gen);
@@ -775,7 +785,9 @@ public class PostingIndexFwdReader extends AbstractPostingIndexReader {
             if (genFileOffset + genDataSize > fwdOwner.valueMem.size()) {
                 throw CairoException.critical(0).put("covering gen data exceeds mapped valueMem [off=").put(genFileOffset).put(", len=").put(genDataSize).put(", size=").put(fwdOwner.valueMem.size()).put(']');
             }
-            Unsafe.loadFence();
+            if (!fwdOwner.isFrozen()) {
+                Unsafe.loadFence();
+            }
             long genAddr = fwdOwner.valueMem.addressOf(genFileOffset);
 
             int minKey = fwdOwner.genLookup.getGenMinKey(gen);
@@ -803,7 +815,7 @@ public class PostingIndexFwdReader extends AbstractPostingIndexReader {
 
             long countsBase = genAddr + (long) activeKeyCount * Integer.BYTES;
 
-            if (fwdOwner.coverCount > 0) {
+            if (fwdOwner.coverCount > 0 && !isSkippingSidecarCache) {
                 // O(1) via the reader-scoped memo instead of an O(start) scan of
                 // counts[] on every cursor open; version-guarded on the gen
                 // snapshot. See SparseGenSidecarPrefixSum.
@@ -825,7 +837,9 @@ public class PostingIndexFwdReader extends AbstractPostingIndexReader {
         private void loadSparseGenDirect(int gen, int idx) {
             this.isCurrentGenDense = false;
             this.bufferRangeChecked = false;
-            computePerColumnSidecarOffsets(gen);
+            if (!isSkippingSidecarCache) {
+                computePerColumnSidecarOffsets(gen);
+            }
             long genFileOffset = fwdOwner.genLookup.getGenFileOffset(gen);
             long genDataSize = fwdOwner.genLookup.getGenDataSize(gen);
             int genKeyCount = fwdOwner.genLookup.getGenKeyCount(gen);
@@ -842,14 +856,16 @@ public class PostingIndexFwdReader extends AbstractPostingIndexReader {
             if (genFileOffset + genDataSize > fwdOwner.valueMem.size()) {
                 throw CairoException.critical(0).put("covering gen data exceeds mapped valueMem [off=").put(genFileOffset).put(", len=").put(genDataSize).put(", size=").put(fwdOwner.valueMem.size()).put(']');
             }
-            Unsafe.loadFence();
+            if (!fwdOwner.isFrozen()) {
+                Unsafe.loadFence();
+            }
             long genAddr = fwdOwner.valueMem.addressOf(genFileOffset);
 
             this.isFlatMode = false;
 
             long countsBase = genAddr + (long) activeKeyCount * Integer.BYTES;
 
-            if (fwdOwner.coverCount > 0) {
+            if (fwdOwner.coverCount > 0 && !isSkippingSidecarCache) {
                 // O(1) via the reader-scoped memo instead of an O(idx) scan of
                 // counts[] on every cursor open; version-guarded on the gen
                 // snapshot. See SparseGenSidecarPrefixSum.

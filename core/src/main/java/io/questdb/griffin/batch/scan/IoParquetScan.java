@@ -298,7 +298,7 @@ public final class IoParquetScan extends AbstractTableScan implements ChunkScanH
     }
 
     @Override
-    public boolean applyRuntimeFilters() {
+    public synchronized boolean applyRuntimeFilters() {
         final int l1 = runtimeFilters.applyLevel1(null, null, false);
         if (l1 == ScanRuntimeFilters.LEVEL1_EMPTY) {
             markEmptyByRuntimeFilter();
@@ -734,7 +734,7 @@ public final class IoParquetScan extends AbstractTableScan implements ChunkScanH
 
     @Override
     public ChunkStorage takeChunkStorage() {
-        final ChunkStorage storage = chunkStorages.take(!isMemoryLimited());
+        final ChunkStorage storage = chunkStorages.take(true);
         storage.acquire();
         storage.open(tracker);
         return storage;
@@ -1032,7 +1032,7 @@ public final class IoParquetScan extends AbstractTableScan implements ChunkScanH
                     || skipLeft > 0 || rowsLeft < rgSize;
             final boolean isPageIndexNeeded = isSliceNeeded || (isPageIndexWanted
                     && (ioFile.hasCachedTail() || projectedRowGroupBytes(decoder, rg) >= MIN_IO_PAGE_INDEX_RG_BYTES));
-            if (!isPageIndexOom && decoder.hasPageIndex() && isPageIndexNeeded) {
+            if (isLoadingPageIndex || (!isPageIndexOom && decoder.hasPageIndex() && isPageIndexNeeded)) {
                 if (!isLoadingPageIndex) {
                     releaseAheadBefore(rg, target);
                 }
@@ -1843,7 +1843,9 @@ public final class IoParquetScan extends AbstractTableScan implements ChunkScanH
         rowGroupBytes = 0;
         resetHeldRowGroupState();
         chunkStorages.open(tracker);
-        chunkStorages.setByteLimit(isMemoryLimited() ? 0 : 16L << 20);
+        final MemoryTracker activeTracker = tracker;
+        final long limit = activeTracker != null ? activeTracker.getEffectiveLimit() : 0;
+        chunkStorages.setByteLimit(limit > 0 ? Math.min(16L << 20, limit >>> 4) : (16L << 20));
         synchronized (prefetchColumns) {
             prefetchColumns.clear();
             isPrefetchAllColumns = false;

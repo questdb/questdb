@@ -327,6 +327,7 @@ public final class FileReadPool implements QuietCloseable {
     void submit(FileReadQueue queue, FileRead read) {
         assert !read.isPending : "file read resubmitted before its listener ran";
         read.isPending = true;
+        read.setOutcome(0, 0);
         if (queue.isTryNonBlocking() && ff.isCachingSafe() && tryReadSingleNonBlocking(queue, read)) {
             completeRead(read);
             return;
@@ -362,6 +363,7 @@ public final class FileReadPool implements QuietCloseable {
         for (FileRead current = head; current != null; current = current.next) {
             assert !current.isPending : "file read resubmitted before its listener ran";
             current.isPending = true;
+            current.setOutcome(0, 0);
         }
         if (queue.isTryNonBlocking() && ff.isCachingSafe()) {
             final FileRead remaining = tryReadBatchNonBlocking(queue, head, tail);
@@ -432,7 +434,13 @@ public final class FileReadPool implements QuietCloseable {
                 // Proven warm EOF at offset + total.
                 return total;
             }
-            // NOWAIT_EAGAIN (cold tail page), NOWAIT_UNSUPPORTED, or negative I/O error.
+            if (next == NOWAIT_EAGAIN) {
+                // Preserve the already-read warm prefix in read.result so the async resubmit
+                // reads only the cold tail suffix without re-reading [offset, offset + total).
+                read.setOutcome(total, 0);
+                return NOWAIT_EAGAIN;
+            }
+            // NOWAIT_UNSUPPORTED or negative I/O error.
             return next;
         }
         return total;
@@ -478,7 +486,6 @@ public final class FileReadPool implements QuietCloseable {
             }
         }
         if (read.getLength() > INLINE_WARM_MAX_BATCH_BYTES) {
-            queue.onColdReadDetected();
             return false;
         }
         final long startNs = System.nanoTime();
@@ -511,7 +518,13 @@ public final class FileReadPool implements QuietCloseable {
                 FileRead current = head;
                 while (current != null) {
                     final long len = current.getLength();
-                    final long res = preadNowaitFull(current);
+                    final long res;
+                    try {
+                        res = preadNowaitFull(current);
+                    } catch (Throwable th) {
+                        submitSuffixAfterFailure(queue, current, tail, th);
+                        throw th;
+                    }
                     if (res == len) {
                         if (isProbeOwner) {
                             // Promote neutral probe to warm state immediately so sibling drivers proceed
@@ -567,7 +580,6 @@ public final class FileReadPool implements QuietCloseable {
         for (FileRead r = head; r != null; r = r.next) {
             totalBytes += r.getLength();
             if (totalBytes > INLINE_WARM_MAX_BATCH_BYTES) {
-                queue.onColdReadDetected();
                 return head;
             }
         }
@@ -656,10 +668,18 @@ public final class FileReadPool implements QuietCloseable {
 
     private void executeRead(FileRead read) {
         final long fd = read.getFd();
-        final long offset = read.getOffset();
+        final long prefix = read.getResult();
+        assert prefix >= 0 && prefix <= read.getLength() : "invalid partial read prefix: " + prefix;
+        final long offset = read.getOffset() + prefix;
+        final long length = read.getLength() - prefix;
+        final long address = read.getAddress() + prefix;
         try {
-            final long result = ff.read(fd, read.getAddress(), read.getLength(), offset);
-            read.setOutcome(result, result < 0 ? ff.errno() : 0);
+            final long result = ff.read(fd, address, length, offset);
+            if (result < 0) {
+                read.setOutcome(-1, ff.errno());
+            } else {
+                read.setOutcome(prefix + result, 0);
+            }
         } catch (Throwable th) {
             read.setOutcome(-1, ff.errno());
             LOG.critical().$("file read failed [fd=").$(fd).$(", offset=").$(offset).$(", error=").$(th).I$();

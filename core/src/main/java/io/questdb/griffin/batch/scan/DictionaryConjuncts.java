@@ -94,6 +94,7 @@ public final class DictionaryConjuncts {
     private @Nullable DirectIntList prefetchColumns;
     private @Nullable MmapPrefetchCoordinator prefetchCoord;
     private long prefetchFileAddr;
+    private long prefetchFileId;
     private long prefetchFileSize;
     private long prefetchMetaAddr;
     private long prefetchRfMask;
@@ -312,6 +313,7 @@ public final class DictionaryConjuncts {
      */
     void forget() {
         isApplied = false;
+        hasDroppedRows = false;
         isMorselDroppedCounted = false;
         lastMorselDroppedRows = 0;
         rfActiveBindingCount = 0;
@@ -468,6 +470,7 @@ public final class DictionaryConjuncts {
         tracker = memoryTracker;
         this.metrics = metrics;
         isApplied = false;
+        hasDroppedRows = false;
         isMorselDroppedCounted = false;
         lastMorselDroppedRows = 0;
         resetTestedRowGroup();
@@ -569,6 +572,8 @@ public final class DictionaryConjuncts {
         testedRowGroup = frameRowGroup;
         isMorselDroppedCounted = false;
         lastMorselDroppedRows = 0;
+        hasDroppedRows = false;
+        isApplied = false;
         final boolean isRfMode = rfBindings != null;
         long rfMask = 0L;
         if (isRfMode) {
@@ -621,6 +626,8 @@ public final class DictionaryConjuncts {
                     : predicate.filterByDictionaries(resolver, filter, effectiveConsumedColumns, frame, rowLo, rowHi, progress,
                     initialKeptAddr, initialKeptCount);
             if (!ok) {
+                hasDroppedRows = false;
+                isApplied = false;
                 return false;
             }
             if (metrics != null) {
@@ -677,6 +684,7 @@ public final class DictionaryConjuncts {
         isPrefetchColumnsValid = false;
         prefetchCoord = null;
         prefetchFileAddr = 0;
+        prefetchFileId = 0;
         prefetchFileSize = 0;
         prefetchMetaAddr = 0;
         prefetchRfMask = 0;
@@ -694,6 +702,7 @@ public final class DictionaryConjuncts {
             return;
         }
         final long fileAddr = decoder.getFileAddr();
+        final long fileId = decoder.getPageFrameFileId();
         final long fileSize = decoder.getFileSize();
         final long metaAddr = decoder instanceof ParquetPartitionDecoder pd ? pd.getParquetMetaAddr() : 0L;
         final boolean isRfCacheable = !isRfMode || rfBindings.size() <= 64;
@@ -701,6 +710,7 @@ public final class DictionaryConjuncts {
                 || !isRfCacheable
                 || prefetchCoord != coord
                 || prefetchFileAddr != fileAddr
+                || prefetchFileId != fileId
                 || prefetchFileSize != fileSize
                 || prefetchMetaAddr != metaAddr
                 || (isRfMode && prefetchRfMask != rfMask)) {
@@ -723,6 +733,7 @@ public final class DictionaryConjuncts {
                 isPrefetchColumnsValid = isRfCacheable;
                 prefetchCoord = coord;
                 prefetchFileAddr = fileAddr;
+                prefetchFileId = fileId;
                 prefetchFileSize = fileSize;
                 prefetchMetaAddr = metaAddr;
                 prefetchRfMask = rfMask;
@@ -737,13 +748,16 @@ public final class DictionaryConjuncts {
                 isPrefetchColumnsValid = isRfCacheable;
                 prefetchCoord = coord;
                 prefetchFileAddr = fileAddr;
+                prefetchFileId = fileId;
                 prefetchFileSize = fileSize;
                 prefetchMetaAddr = metaAddr;
                 prefetchRfMask = rfMask;
                 return;
             }
             if (prefetchColumns == null) {
-                prefetchColumns = new DirectIntList(Math.max(2L, (long) activeCount * 2L), MemoryTag.NATIVE_DEFAULT);
+                prefetchColumns = new DirectIntList(Math.max(2L, (long) activeCount * 2L), MemoryTag.NATIVE_DEFAULT, true);
+                prefetchColumns.setMemoryTracker(tracker);
+                prefetchColumns.reopen();
             }
             prefetchColumns.clear();
             final int colCount = decoder.getColumnCount();
@@ -757,6 +771,7 @@ public final class DictionaryConjuncts {
             isPrefetchColumnsValid = isRfCacheable;
             prefetchCoord = coord;
             prefetchFileAddr = fileAddr;
+            prefetchFileId = fileId;
             prefetchFileSize = fileSize;
             prefetchMetaAddr = metaAddr;
             prefetchRfMask = rfMask;

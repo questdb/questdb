@@ -251,12 +251,16 @@ final class IoRowGroups implements FileWindow.Listener, QuietCloseable {
                 boolean isFullyInInterval = hasNoBounds;
                 if (!hasNoBounds) {
                     final int timestampColumn = metadata.getDesignatedTimestampColumnIndex();
-                    final long min = metadata.getRowGroupMinTimestamp(rowGroup, timestampColumn);
-                    final long max = metadata.getRowGroupMaxTimestamp(rowGroup, timestampColumn);
-                    if (max < timestampLo || min > timestampHi) {
-                        continue;
+                    if (timestampColumn >= 0
+                            && metadata.hasInlinedMinStat(rowGroup, timestampColumn)
+                            && metadata.hasInlinedMaxStat(rowGroup, timestampColumn)) {
+                        final long min = metadata.getRowGroupMinTimestamp(rowGroup, timestampColumn);
+                        final long max = metadata.getRowGroupMaxTimestamp(rowGroup, timestampColumn);
+                        if (max < timestampLo || min > timestampHi) {
+                            continue;
+                        }
+                        isFullyInInterval = min >= timestampLo && max <= timestampHi;
                     }
-                    isFullyInInterval = min >= timestampLo && max <= timestampHi;
                 }
                 if (filterState.canSkipRowGroup(partition.getPartitionIndex(), rowGroup, metadata)) {
                     continue;
@@ -663,6 +667,10 @@ final class IoRowGroups implements FileWindow.Listener, QuietCloseable {
                 continue;
             }
             if (hasInterval) {
+                if (tsCol < 0 || !metadata.hasInlinedMinStat(rg, tsCol) || !metadata.hasInlinedMaxStat(rg, tsCol)) {
+                    // missing timestamp stats: leave it to the timestamp search
+                    return -1;
+                }
                 final long min = metadata.getRowGroupMinTimestamp(rg, tsCol);
                 final long max = metadata.getRowGroupMaxTimestamp(rg, tsCol);
                 if (max < timestampLo || min > timestampHi) {

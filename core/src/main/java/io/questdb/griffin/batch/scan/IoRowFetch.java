@@ -30,12 +30,14 @@ import io.questdb.griffin.batch.ExecutionMemory;
 import io.questdb.griffin.batch.PlanAnalysis;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.ParquetMetaFileReader;
 import io.questdb.cairo.read.ColumnWindow;
 import io.questdb.cairo.read.FileWindow;
 import io.questdb.cairo.read.IoPartition;
 import io.questdb.cairo.read.IoTableReader;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.std.IntHashSet;
 import io.questdb.std.IntList;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
@@ -66,8 +68,10 @@ final class IoRowFetch implements RowFetch, FileWindow.Listener, QuietCloseable 
     private static final int PART_PARQUET = 1;
     private final ColumnView column = new ColumnView();
     private final CairoConfiguration configuration;
+    // Parquet partitions pinned until end of batch when deferred STRING/BINARY/ARRAY texts are present
+    private final IntHashSet deferredPartitions = new IntHashSet();
     private final FetchedRows fetched;
-    // what holds the rows of the pending fetch, in the order of their places
+    // what holds the rows of the pending fetch wave, in the order of their places
     private final IntList partKinds = new IntList();
     private final IntList parts = new IntList();
     // the partitions the fetch holds, from the least recently read to the most
@@ -75,19 +79,27 @@ final class IoRowFetch implements RowFetch, FileWindow.Listener, QuietCloseable 
     private final IoFetchedRowGroups rowGroups;
     private final IoRetainedRows rows;
     private final ExplicitReadWait wait = new ExplicitReadWait();
+    private final IntHashSet waveFrames = new IntHashSet();
     private final ObjList<FetchWindow> windows = new ObjList<>();
     private SqlExecutionContext context;
     private @Nullable IoDeltaRowFetch deltaFetch;
+    private int gatherPartIndex;
+    private boolean hasDeferredTexts;
     // the memory the windows and lists of the fetch held as the last fetch returned
     private long heldBytes;
+    private boolean isOutputSet;
     private boolean isPending;
-    // whether the pending fetch grouped its rows, for which the files of its Parquet partitions have to be open
-    private boolean isPlanned;
+    // whether the active fetch wave grouped its rows, for which the files of its Parquet/Delta partitions have to be open
+    private boolean isWavePlanned;
     private int maxOpenPartitions;
     private @Nullable PlanAnalysis metrics;
+    private int nextFrame;
     private long readBytes;
     private @Nullable MemoryTracker tracker;
-    // the windows of the pending fetch
+    private int waveFrameHi;
+    private int waveFrameLo;
+    private int wavePlace;
+    // the windows of the pending fetch wave
     private int windowCount;
 
     IoRowFetch(CairoConfiguration configuration, IoRetainedRows rows, boolean isAppending, @Nullable ExecutionMemory memory) {
@@ -121,13 +133,23 @@ final class IoRowFetch implements RowFetch, FileWindow.Listener, QuietCloseable 
         while (true) {
             // an open or a read that completes once the version is observed fires the wait
             wait.observe();
-            if (advance()) {
-                break;
+            if (advanceWave()) {
+                if (!isOutputSet) {
+                    fetched.setOutput(output);
+                    isOutputSet = true;
+                }
+                if (!gatherWave()) {
+                    continue;
+                }
+                if (waveFrameHi >= fetched.getFrameCount()) {
+                    break;
+                }
+                CairoException.rethrowCleanupFailure(finishWave(null));
+                beginNextWave();
+                continue;
             }
             wait.await(context);
         }
-        fetched.setOutput(output);
-        gather();
         fetched.end(output);
         if (metrics != null) {
             metrics.addMetric(PlanAnalysis.Metric.REFETCHED_ROWS, output.getRowCount());
@@ -192,6 +214,14 @@ final class IoRowFetch implements RowFetch, FileWindow.Listener, QuietCloseable 
             final int located = rows.getLocatedColumn(i);
             if (located >= 0) {
                 fetched.addColumn(i, located, rows.getColumnType(i), rows.getSymbolTable(i));
+            }
+        }
+        hasDeferredTexts = false;
+        for (int i = 0, n = fetched.getColumnCount(); i < n; i++) {
+            final int tag = ColumnType.tagOf(fetched.getType(i));
+            if (tag == ColumnType.STRING || tag == ColumnType.BINARY || tag == ColumnType.ARRAY) {
+                hasDeferredTexts = true;
+                break;
             }
         }
         for (int i = 0, n = windows.size(); i < n; i++) {
@@ -262,33 +292,37 @@ final class IoRowFetch implements RowFetch, FileWindow.Listener, QuietCloseable 
     }
 
     /**
-     * Starts the reads of each window of the pending fetch whose partition has opened, and advances those that read;
-     * whether every window holds its rows. Throws what failed an open or a read.
+     * Starts the reads of each window of the active fetch wave whose partition has opened, and advances those that read;
+     * whether every window of the wave holds its rows. Throws what failed an open or a read.
      */
-    private boolean advance() {
-        if (!isPlanned) {
+    private boolean advanceWave() {
+        if (!isWavePlanned) {
             for (int i = 0, n = partitions.size(); i < n; i++) {
                 final IoPartition partition = partitions.getQuick(i);
                 if ((partition.isParquet() || partition.isPendingDelta() || partition.isDelta()) && partition.getPendingOpen() != null) {
                     return false;
                 }
             }
-            plan();
-            isPlanned = true;
+            planWave();
+            isWavePlanned = true;
         }
         boolean isReady = rowGroups.advance(this);
         if (deltaFetch != null) {
             isReady &= deltaFetch.advance();
         }
+        final long byteLimit = fetchWindowByteLimit();
         for (int i = 0; i < windowCount; i++) {
             final FetchWindow window = windows.getQuick(i);
+            if (window.isDone) {
+                continue;
+            }
             if (!window.isStarted) {
                 if (window.partition.getPendingOpen() != null) {
                     isReady = false;
                     continue;
                 }
                 window.partition.checkFiles();
-                window.start(rows, this);
+                window.start(rows, this, byteLimit);
             }
             isReady &= window.window.advance();
         }
@@ -296,11 +330,61 @@ final class IoRowFetch implements RowFetch, FileWindow.Listener, QuietCloseable 
     }
 
     /**
-     * Lists the rows by their partitions, and takes these, which start to open.
+     * Lists the rows by their partitions, and starts the first bounded wave of partitions, respecting
+     * {@link #maxOpenPartitions}.
      */
     private void begin() {
         fetched.begin();
-        for (int i = 0, n = fetched.getFrameCount(); i < n; i++) {
+        nextFrame = 0;
+        waveFrameLo = 0;
+        waveFrameHi = 0;
+        wavePlace = 0;
+        gatherPartIndex = 0;
+        isOutputSet = false;
+        isWavePlanned = false;
+        deferredPartitions.clear();
+        beginNextWave();
+    }
+
+    private void beginNextWave() {
+        final int frameCount = fetched.getFrameCount();
+        final int openLimit = Math.max(1, maxOpenPartitions);
+        waveFrameLo = nextFrame;
+        waveFrameHi = Math.min(frameCount, waveFrameLo + openLimit);
+        nextFrame = waveFrameHi;
+        waveFrames.clear();
+        for (int i = waveFrameLo; i < waveFrameHi; i++) {
+            waveFrames.add(fetched.getFrame(i));
+        }
+        int alreadyOpen = 0;
+        for (int i = 0, n = partitions.size(); i < n; i++) {
+            if (waveFrames.contains(partitions.getQuick(i).getPartitionIndex())) {
+                alreadyOpen++;
+            }
+        }
+        final int toOpen = (waveFrameHi - waveFrameLo) - alreadyOpen;
+        if (partitions.size() + toOpen > openLimit) {
+            Throwable failure = null;
+            for (int i = 0; i < partitions.size() && partitions.size() + toOpen > openLimit; ) {
+                final IoPartition held = partitions.getQuick(i);
+                final int partIdx = held.getPartitionIndex();
+                if (waveFrames.contains(partIdx) || deferredPartitions.contains(partIdx)) {
+                    i++;
+                    continue;
+                }
+                partitions.remove(i);
+                if (held.isParquet()) {
+                    failure = rowGroups.forget(held, failure);
+                }
+                try {
+                    held.release();
+                } catch (Throwable th) {
+                    failure = Misc.foldCleanupFailure(failure, th);
+                }
+            }
+            CairoException.rethrowCleanupFailure(failure);
+        }
+        for (int i = waveFrameLo; i < waveFrameHi; i++) {
             takePartition(fetched.getFrame(i));
         }
     }
@@ -324,25 +408,28 @@ final class IoRowFetch implements RowFetch, FileWindow.Listener, QuietCloseable 
         return failure;
     }
 
-    /**
-     * Ends the pending fetch: each window lets go of its reads, see {@link ColumnWindow#release}; one whose reads are
-     * in flight belongs to them, and the fetch takes another in its place.
-     */
-    private @Nullable Throwable endFetch(@Nullable Throwable failure) {
+    private void accountWindowRead(ColumnWindow columns) {
+        final long read = columns.getReadBytes();
+        readBytes += read;
+        if (metrics != null) {
+            metrics.addMetric(PlanAnalysis.Metric.REFETCH_BYTES, read);
+            metrics.addMetric(PlanAnalysis.Metric.REFETCH_NEEDED_BYTES, columns.getNeededBytes());
+        }
+    }
+
+    private @Nullable Throwable endWindows(@Nullable Throwable failure) {
         for (int i = 0; i < windowCount; i++) {
             final FetchWindow window = windows.getQuick(i);
             window.partition = null;
+            window.isDone = false;
+            window.placeCursor = 0;
+            window.placeHi = 0;
             if (window.isStarted) {
                 window.isStarted = false;
                 final ColumnWindow columns = window.window;
                 // the reads taken back read no bytes
                 columns.dropQueuedReads();
-                final long read = columns.getReadBytes();
-                readBytes += read;
-                if (metrics != null) {
-                    metrics.addMetric(PlanAnalysis.Metric.REFETCH_BYTES, read);
-                    metrics.addMetric(PlanAnalysis.Metric.REFETCH_NEEDED_BYTES, columns.getNeededBytes());
-                }
+                accountWindowRead(columns);
                 try {
                     if (!columns.release(window)) {
                         windows.setQuick(i, new FetchWindow(tracker));
@@ -355,28 +442,99 @@ final class IoRowFetch implements RowFetch, FileWindow.Listener, QuietCloseable 
         parts.clear();
         partKinds.clear();
         windowCount = 0;
+        gatherPartIndex = 0;
+        isWavePlanned = false;
+        return failure;
+    }
+
+    private @Nullable Throwable finishWave(@Nullable Throwable failure) {
+        failure = endWindows(failure);
+        if (!hasDeferredTexts) {
+            if (deltaFetch != null) {
+                failure = deltaFetch.endFetch(failure);
+            }
+            failure = rowGroups.endFetch(failure);
+        }
+        return failure;
+    }
+
+    /**
+     * Ends the pending fetch: each window lets go of its reads, see {@link ColumnWindow#release}; one whose reads are
+     * in flight belongs to them, and the fetch takes another in its place.
+     */
+    private @Nullable Throwable endFetch(@Nullable Throwable failure) {
+        failure = endWindows(failure);
+        deferredPartitions.clear();
+        waveFrames.clear();
         isPending = false;
-        isPlanned = false;
+        isOutputSet = false;
+        nextFrame = 0;
+        waveFrameLo = 0;
+        waveFrameHi = 0;
+        wavePlace = 0;
         if (deltaFetch != null) {
             failure = deltaFetch.endFetch(failure);
         }
         return rowGroups.endFetch(failure);
     }
 
-    /**
-     * Has the batch take the values of every row from the windows, row groups, and delta run fetches
-     * that hold them, which stay until all did.
-     */
-    private void gather() {
-        int place = 0;
-        for (int i = 0, n = parts.size(); i < n; i++) {
-            final int part = parts.getQuick(i);
-            place += switch (partKinds.getQuick(i)) {
-                case PART_PARQUET -> rowGroups.read(part, place);
-                case PART_DELTA_RUN -> deltaFetch.read(part, place);
-                default -> readWindow(windows.getQuick(part), place);
-            };
+    private long fetchWindowByteLimit() {
+        final long configured = configuration.getBatchReadWindowByteLimit();
+        long limit = configured > 0 ? Math.min(configured, MAX_ROW_GROUP_BYTES) : MAX_ROW_GROUP_BYTES;
+        if (tracker != null) {
+            final long share = tracker.getBudget().getBatchShare();
+            if (share > 0) {
+                limit = Math.min(limit, share);
+            }
         }
+        final int activeWindows = Math.max(1, windowCount);
+        return Math.max(4096L, limit / activeWindows);
+    }
+
+    /**
+     * Has the batch take the values of every row of the active wave from the windows, row groups, and delta run fetches.
+     * Returns {@code false} if a native window was truncated by {@code byteLimit} and restarted to read its remaining rows.
+     */
+    private boolean gatherWave() {
+        final boolean isLastWave = waveFrameHi >= fetched.getFrameCount();
+        while (gatherPartIndex < parts.size()) {
+            final int part = parts.getQuick(gatherPartIndex);
+            final int kind = partKinds.getQuick(gatherPartIndex);
+            if (kind == PART_PARQUET) {
+                wavePlace += rowGroups.read(part, wavePlace);
+                gatherPartIndex++;
+            } else if (kind == PART_DELTA_RUN) {
+                wavePlace += deltaFetch.read(part, wavePlace);
+                gatherPartIndex++;
+            } else {
+                final FetchWindow window = windows.getQuick(part);
+                final int count = (int) window.rows.size();
+                final boolean hasMoreWindowRows = window.placeCursor + count < window.placeHi;
+                final boolean isLasting = !hasMoreWindowRows && isLastWave;
+                wavePlace += readWindow(window, wavePlace, isLasting);
+                window.placeCursor += count;
+                if (hasMoreWindowRows) {
+                    window.isStarted = false;
+                    final ColumnWindow columns = window.window;
+                    columns.dropQueuedReads();
+                    accountWindowRead(columns);
+                    final long nextRowLo = fetched.getRow(window.placeCursor);
+                    window.rowLo = nextRowLo;
+                    final int taken = fetched.take(window.placeCursor, window.placeHi, nextRowLo, window.rowHi, window.rows);
+                    if (taken <= 0) {
+                        throw CairoException.critical(0)
+                                .put("invalid row locator continuation for partition [partitionIndex=")
+                                .put(window.partition != null ? window.partition.getPartitionIndex() : -1)
+                                .put(", row=").put(nextRowLo)
+                                .put(']');
+                    }
+                    return false;
+                }
+                window.isDone = true;
+                gatherPartIndex++;
+            }
+        }
+        return true;
     }
 
     /**
@@ -391,7 +549,7 @@ final class IoRowFetch implements RowFetch, FileWindow.Listener, QuietCloseable 
         return capacity;
     }
 
-    private FetchWindow nextWindow(IoPartition partition, long rowLo) {
+    private FetchWindow nextWindow(IoPartition partition, long rowLo, int placeLo) {
         if (windowCount == windows.size()) {
             windows.add(new FetchWindow(tracker));
         }
@@ -400,6 +558,10 @@ final class IoRowFetch implements RowFetch, FileWindow.Listener, QuietCloseable 
         final FetchWindow window = windows.getQuick(windowCount++);
         window.partition = partition;
         window.rowLo = rowLo;
+        window.placeCursor = placeLo;
+        window.placeHi = placeLo;
+        window.isDone = false;
+        window.isStarted = false;
         return window;
     }
 
@@ -417,14 +579,39 @@ final class IoRowFetch implements RowFetch, FileWindow.Listener, QuietCloseable 
         return lo;
     }
 
+    private void planNativeWindows(IoPartition partition, int place, int placeHi) {
+        while (place < placeHi) {
+            final long rowLo = fetched.getRow(place);
+            final FetchWindow window = nextWindow(partition, rowLo, place);
+            final int taken = fetched.take(place, placeHi, rowLo, windowRowHi(partition, rowLo), window.rows);
+            if (taken <= 0) {
+                throw CairoException.critical(0)
+                        .put("invalid row locator for partition [partitionIndex=").put(partition.getPartitionIndex())
+                        .put(", row=").put(rowLo)
+                        .put(", rowCount=").put(partition.getRowCount())
+                        .put(']');
+            }
+            place += taken;
+            window.placeHi = place;
+            window.rowHi = fetched.getRow(place - 1) + 1;
+        }
+    }
+
     /**
-     * Plans the reads of the rows of the fetch: groups those of each native partition into windows, each of rows of one piece
-     * of the partition that lie on one side of the top of every located column, as the morsels of the scan do, and within an
-     * int of rows of the first, those of a Parquet partition by row group, and Delta Run locators into {@link IoDeltaRowFetch}.
+     * Plans the reads of the rows of the active wave: groups those of each native partition into windows, each of rows
+     * of one piece of the partition that lie on one side of the top of every located column, as the morsels of the scan
+     * do, and within an int of rows of the first, those of a Parquet partition by row group, and Delta Run locators into
+     * {@link IoDeltaRowFetch}.
      */
-    private void plan() {
-        for (int i = 0, n = fetched.getFrameCount(); i < n; i++) {
+    private void planWave() {
+        for (int i = waveFrameLo; i < waveFrameHi; i++) {
             final IoPartition partition = takePartition(fetched.getFrame(i));
+            if (partition.getPendingOpen() == null) {
+                // Check completed opens BEFORE branching on isDelta/isParquet/native so a failed
+                // async Delta open (which cleared deltaState and left rowCount == 0) throws immediately
+                // rather than falling through to the native window loop.
+                partition.checkFiles();
+            }
             int place = fetched.getPlaceLo(i);
             final int placeHi = fetched.getPlaceHi(i);
             if (partition.isDelta()) {
@@ -432,14 +619,12 @@ final class IoRowFetch implements RowFetch, FileWindow.Listener, QuietCloseable 
                 final int runSplit = findRunLocatorSplit(place, placeHi);
                 if (place < runSplit) {
                     if (partition.isParquet()) {
+                        if (hasDeferredTexts) {
+                            deferredPartitions.add(partition.getPartitionIndex());
+                        }
                         planRowGroups(partition, place, runSplit);
                     } else {
-                        while (place < runSplit) {
-                            final long rowLo = fetched.getRow(place);
-                            final FetchWindow window = nextWindow(partition, rowLo);
-                            place += fetched.take(place, runSplit, rowLo, windowRowHi(partition, rowLo), window.rows);
-                            window.rowHi = fetched.getRow(place - 1) + 1;
-                        }
+                        planNativeWindows(partition, place, runSplit);
                     }
                 }
                 if (runSplit < placeHi) {
@@ -451,15 +636,13 @@ final class IoRowFetch implements RowFetch, FileWindow.Listener, QuietCloseable 
                 continue;
             }
             if (partition.isParquet()) {
+                if (hasDeferredTexts) {
+                    deferredPartitions.add(partition.getPartitionIndex());
+                }
                 planRowGroups(partition, place, placeHi);
                 continue;
             }
-            while (place < placeHi) {
-                final long rowLo = fetched.getRow(place);
-                final FetchWindow window = nextWindow(partition, rowLo);
-                place += fetched.take(place, placeHi, rowLo, windowRowHi(partition, rowLo), window.rows);
-                window.rowHi = fetched.getRow(place - 1) + 1;
-            }
+            planNativeWindows(partition, place, placeHi);
         }
     }
 
@@ -486,7 +669,7 @@ final class IoRowFetch implements RowFetch, FileWindow.Listener, QuietCloseable 
         }
     }
 
-    private int readWindow(FetchWindow window, int place) {
+    private int readWindow(FetchWindow window, int place, boolean isLasting) {
         final ColumnWindow values = window.window;
         for (int i = 0, n = fetched.getColumnCount(); i < n; i++) {
             final int located = fetched.getSourceColumn(i);
@@ -500,7 +683,7 @@ final class IoRowFetch implements RowFetch, FileWindow.Listener, QuietCloseable 
             fetched.bind(i, column);
         }
         final int count = (int) window.rows.size();
-        fetched.read(place, count, true);
+        fetched.read(place, count, isLasting);
         return count;
     }
 
@@ -556,8 +739,11 @@ final class IoRowFetch implements RowFetch, FileWindow.Listener, QuietCloseable 
      * the reference over.
      */
     private static final class FetchWindow extends ReadStorage<ColumnWindow> {
+        private boolean isDone;
         private boolean isStarted;
         private @Nullable IoPartition partition;
+        private int placeCursor;
+        private int placeHi;
         // the rows of the partition the window spans, whose ascending offsets from the first the selection holds
         private long rowHi;
         private long rowLo;
@@ -577,9 +763,9 @@ final class IoRowFetch implements RowFetch, FileWindow.Listener, QuietCloseable 
          * Starts the reads of the located columns of the selected rows, whose gaps the bytes of the rows bound, as the
          * partition has opened.
          */
-        private void start(IoRetainedRows retained, FileWindow.Listener listener) {
+        private void start(IoRetainedRows retained, FileWindow.Listener listener, long byteLimit) {
             isStarted = true;
-            window.of(retained.getReader(), retained.getScan().getQueue(), tracker, listener, false, 0, 1, true);
+            window.of(retained.getReader(), retained.getScan().getQueue(), tracker, listener, false, byteLimit, 1, true);
             window.readRows(partition, rowLo, rowHi, null, rows);
         }
     }

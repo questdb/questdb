@@ -276,7 +276,7 @@ final class WindowBuffer {
             addExtent(plan.getNeededLo(extent), plan.getNeededHi(extent), alignedLo, offset, alignedLo, length);
             offset += length;
         }
-        allocate(offset, alignment);
+        allocate(offset, regionAlignment);
     }
 
     /**

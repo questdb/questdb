@@ -614,7 +614,8 @@ public final class IoDeltaMorselSource extends MorselReaderBase implements FileW
 
     @Override
     public void setBatchRows(int rows) {
-        batchRows = rows;
+        assert rows > 0;
+        batchRows = Math.min(rows, batchRowCount);
     }
 
     @Override
@@ -627,7 +628,12 @@ public final class IoDeltaMorselSource extends MorselReaderBase implements FileW
 
     @Override
     public long windowByteLimit(BufferOwner owner) {
-        return budget.effective();
+        if (owner == null) {
+            return scan == null ? budget.effective() : 0;
+        }
+        return (owner == currentSubframeLease || owner == currentPayloadLease || owner == currentWindowPin)
+                ? budget.effective()
+                : 0;
     }
 
     @Override

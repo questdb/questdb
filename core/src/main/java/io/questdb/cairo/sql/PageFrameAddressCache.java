@@ -563,6 +563,8 @@ public class PageFrameAddressCache implements QuietCloseable, Mutable {
                 if (reader != prevReader || rawKey != prevKey || includes != prevIncludes) {
                     if (rawKey != SymbolTable.VALUE_NOT_FOUND) {
                         reader.prepareForFreeze(TableUtils.toIndexKey(rawKey), includes);
+                    } else if (reader != prevReader) {
+                        reader.prepareForFreeze(-1, includes);
                     }
                     prevReader = reader;
                     prevKey = rawKey;

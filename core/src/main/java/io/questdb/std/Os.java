@@ -299,8 +299,6 @@ public final class Os {
         return type != Os.WINDOWS;
     }
 
-    public static native boolean isRustReleaseBuild();
-
     public static boolean isWindows() {
         return type == Os.WINDOWS;
     }

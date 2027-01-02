@@ -39,7 +39,9 @@ import io.questdb.std.str.Path;
 import org.jetbrains.annotations.Nullable;
 
 public class PostingIndexBwdReader extends AbstractPostingIndexReader {
+    private static final int EF_BWD_MAX_BATCH_WORDS = 16;
     private static final int EF_BWD_SIMD_MIN_WORD_BITS = 16;
+    private static final int EF_CHUNK_BATCH_SIZE = 512;
     private static final int MIN_BUFFER_CAPACITY = 4;
     private final ObjList<Cursor> freeCursors = new ObjList<>();
     private final ObjList<NullCursor> freeNullCursors = new ObjList<>();
@@ -261,6 +263,7 @@ public class PostingIndexBwdReader extends AbstractPostingIndexReader {
             }
         }
 
+        private int blockBufferMinPos;
         private int blockBufferPos;
         private boolean bufferRangeChecked;
         private int cacheReplayEnd;
@@ -271,6 +274,9 @@ public class PostingIndexBwdReader extends AbstractPostingIndexReader {
         private long constantDeltaValue;
         private int currentBlock;
         private int currentGen;
+        private int efBatchLoWord = Integer.MAX_VALUE;
+        private long efBatchRankBeforeWord;
+        private int efBatchStartRank;
         private long efBlobOffset;
         private int efBlobSize;
         private long efHighOffset;
@@ -448,18 +454,18 @@ public class PostingIndexBwdReader extends AbstractPostingIndexReader {
                             if (efTotalCount < 0) {
                                 throw CairoException.critical(0).put(INDEX_CORRUPT).put(": negative EF total count [count=").put(efTotalCount).put(']');
                             }
-                            if (bitsL > 64) {
+                            if (bitsL > 63) {
                                 throw CairoException.critical(0).put(INDEX_CORRUPT).put(": invalid EF bitsL [bitsL=").put(bitsL).put(']');
                             }
                             if (efTotalCount > 0 && efTotalCount == totalValueCount) {
-                                final long lowMask = (bitsL < 64) ? (1L << bitsL) - 1 : -1L;
+                                final long lowMask = (1L << bitsL) - 1;
                                 final long lowOffset = pos;
                                 final long lowBytes = PostingIndexUtils.efLowBytesAligned(efTotalCount, bitsL);
                                 if (lowBytes < 0 || lowBytes > strideEndOffset - pos) {
                                     throw CairoException.critical(0).put(INDEX_CORRUPT).put(": EF low bits exceed stride");
                                 }
                                 final long highOffset = pos + lowBytes;
-                                final long highMax = bitsL == 64 ? 0L : (u >>> bitsL);
+                                final long highMax = u >>> bitsL;
                                 final long highBits = (long) efTotalCount + highMax;
                                 if (highMax < 0 || highBits < 0 || highBits > Long.MAX_VALUE - 63L) {
                                     throw CairoException.critical(0).put(INDEX_CORRUPT).put(": EF high bit count overflow");
@@ -478,7 +484,7 @@ public class PostingIndexBwdReader extends AbstractPostingIndexReader {
                                     final int bit = 63 - Long.numberOfLeadingZeros(word);
                                     final long highValue = w * 64L + bit - globalIdx;
                                     final long low = PostingIndexUtils.readBitsWord(baseAddr + lowOffset, (long) globalIdx * bitsL, bitsL) & lowMask;
-                                    final long lastVal = (bitsL == 64 ? 0L : (highValue << bitsL)) | low;
+                                    final long lastVal = (highValue << bitsL) | low;
                                     if (lastVal < minValue) {
                                         return -1;
                                     }
@@ -677,7 +683,7 @@ public class PostingIndexBwdReader extends AbstractPostingIndexReader {
 
                 // Serve from block buffer in reverse
                 if (bufferRangeChecked) {
-                    if (blockBufferPos >= 0) {
+                    if (blockBufferPos >= blockBufferMinPos) {
                         this.next = Unsafe.getLong(blockBufferAddr + (long) blockBufferPos * Long.BYTES);
                         blockBufferPos--;
                         if (bwdOwner.coverCount > 0) {
@@ -689,10 +695,12 @@ public class PostingIndexBwdReader extends AbstractPostingIndexReader {
                         return true;
                     }
                 } else {
-                    while (blockBufferPos >= 0) {
+                    while (blockBufferPos >= blockBufferMinPos) {
                         long value = Unsafe.getLong(blockBufferAddr + (long) blockBufferPos * Long.BYTES);
                         if (value < minValue) {
                             blockBufferPos = -1;
+                            blockBufferMinPos = 0;
+                            efBatchLoWord = Integer.MAX_VALUE;
                             return false;
                         }
                         blockBufferPos--;
@@ -805,10 +813,14 @@ public class PostingIndexBwdReader extends AbstractPostingIndexReader {
             this.currentBlock = -1;
             this.minBlock = 0;
             this.blockBufferPos = -1;
+            this.blockBufferMinPos = 0;
             this.constantDeltaRemaining = 0;
             this.isEFMode = false;
             this.isEFRanked = false;
             this.efHighWordIdx = -1;
+            this.efBatchLoWord = Integer.MAX_VALUE;
+            this.efBatchStartRank = 0;
+            this.efBatchRankBeforeWord = 0;
             this.efLowBytes = 0;
             this.efNumHighWords = 0;
             this.efTotalCount = 0;
@@ -897,90 +909,183 @@ public class PostingIndexBwdReader extends AbstractPostingIndexReader {
                     }
                 }
             }
+            blockBufferMinPos = 0;
+            efBatchLoWord = Integer.MAX_VALUE;
             blockBufferPos = count - 1;
             bufferRangeChecked = false;
         }
 
         private void decodeNextEFChunkReverse() {
-            ensureBuffer(PostingIndexUtils.PACKED_BATCH_SIZE);
-            long baseAddr = bwdOwner.valueMem.addressOf(0);
+            final long baseAddr = bwdOwner.valueMem.addressOf(0);
+            final long highBase = baseAddr + efHighOffset;
+
+            // Fast path: advance through high words already decoded in blockBufferAddr without FFM calls.
+            if (efBatchLoWord <= efHighWordIdx && selectNextEFWordFromBatch(highBase)) {
+                return;
+            }
+
+            final int targetCap = Math.min(Math.max(efTotalCount, PostingIndexUtils.PACKED_BATCH_SIZE), EF_CHUNK_BATCH_SIZE);
+            ensureBuffer(targetCap);
+
             while (efHighWordIdx >= 0) {
-                long word = Unsafe.getLong(baseAddr + efHighOffset + (long) efHighWordIdx * 8);
-                final int rankBefore;
-                if (isEFRanked) {
-                    final int checkpoint = efHighWordIdx >>> PostingIndexUtils.EF_RANK_CHECKPOINT_SHIFT;
-                    if (checkpoint != efRankedCheckpoint) {
-                        efRankBeforeHighWord = PostingIndexUtils.efRankBeforeHighWord(
-                                baseAddr + efBlobOffset,
-                                efBlobSize,
-                                efHighWordIdx
-                        );
-                        if (efRankBeforeHighWord < 0) {
-                            throw CairoException.critical(0).put("corrupt ranked EF trailer");
-                        }
-                        efRankedCheckpoint = checkpoint;
-                    } else {
-                        efRankBeforeHighWord -= Long.bitCount(word);
-                        if (efRankBeforeHighWord < 0) {
-                            throw CairoException.critical(0).put("corrupt ranked EF trailer");
+                final long topWord = Unsafe.getLong(highBase + (long) efHighWordIdx * Long.BYTES);
+                if (topWord == 0L) {
+                    if (isEFRanked) {
+                        final int checkpoint = efHighWordIdx >>> PostingIndexUtils.EF_RANK_CHECKPOINT_SHIFT;
+                        if (checkpoint != efRankedCheckpoint) {
+                            final int r = PostingIndexUtils.efRankBeforeHighWord(
+                                    baseAddr + efBlobOffset,
+                                    efBlobSize,
+                                    efHighWordIdx
+                            );
+                            if (r < 0) {
+                                throw CairoException.critical(0).put("corrupt ranked EF trailer");
+                            }
+                            efRankBeforeHighWord = r;
+                            efRankedCheckpoint = checkpoint;
                         }
                     }
-                    rankBefore = efRankBeforeHighWord;
-                } else {
-                    if (word == 0) {
-                        efHighWordIdx--;
-                        continue;
-                    }
-                    rankBefore = Unsafe.getInt(efRankDirAddr + (long) efHighWordIdx * Integer.BYTES);
-                    if (rankBefore < 0) {
-                        throw CairoException.critical(0).put(INDEX_CORRUPT).put(": negative EF rank");
-                    }
-                }
-                if (word == 0) {
                     efHighWordIdx--;
                     continue;
                 }
-                final int wordPop = Long.bitCount(word);
-                int bufIdx;
-                if (efL <= 63 && wordPop >= EF_BWD_SIMD_MIN_WORD_BITS && rankBefore < efTotalCount) {
+
+                final int windowHi = efHighWordIdx;
+                int windowLo;
+                int rankAtWindowLo;
+                int totalWindowBits;
+                if (isEFRanked) {
+                    // Decode up to one full rank checkpoint (8 high words, <= 512 values) per FFM call.
+                    final int checkpoint = windowHi >>> PostingIndexUtils.EF_RANK_CHECKPOINT_SHIFT;
+                    windowLo = checkpoint << PostingIndexUtils.EF_RANK_CHECKPOINT_SHIFT;
+                    rankAtWindowLo = PostingIndexUtils.efRankBeforeHighWord(
+                            baseAddr + efBlobOffset,
+                            efBlobSize,
+                            windowLo
+                    );
+                    if (rankAtWindowLo < 0) {
+                        throw CairoException.critical(0).put("corrupt ranked EF trailer");
+                    }
+                    totalWindowBits = 0;
+                    for (int w = windowLo; w <= windowHi; w++) {
+                        totalWindowBits += Long.bitCount(Unsafe.getLong(highBase + (long) w * Long.BYTES));
+                    }
+                    while (totalWindowBits > blockBufferCapacity && windowLo < windowHi) {
+                        final int dropped = Long.bitCount(Unsafe.getLong(highBase + (long) windowLo * Long.BYTES));
+                        totalWindowBits -= dropped;
+                        rankAtWindowLo += dropped;
+                        windowLo++;
+                    }
+                    if (rankAtWindowLo >= efTotalCount) {
+                        efRankBeforeHighWord = rankAtWindowLo;
+                        efRankedCheckpoint = checkpoint;
+                        efHighWordIdx = windowLo - 1;
+                        continue;
+                    }
+                } else {
+                    windowLo = windowHi;
+                    totalWindowBits = Long.bitCount(topWord);
+                    final int minWord = Math.max(0, windowHi - EF_BWD_MAX_BATCH_WORDS + 1);
+                    while (windowLo > minWord) {
+                        final int prevBits = Long.bitCount(Unsafe.getLong(highBase + (long) (windowLo - 1) * Long.BYTES));
+                        if (totalWindowBits + prevBits > blockBufferCapacity) {
+                            break;
+                        }
+                        totalWindowBits += prevBits;
+                        windowLo--;
+                    }
+                    rankAtWindowLo = Unsafe.getInt(efRankDirAddr + (long) windowLo * Integer.BYTES);
+                    if (rankAtWindowLo < 0) {
+                        throw CairoException.critical(0).put(INDEX_CORRUPT).put(": negative EF rank");
+                    }
+                    if (rankAtWindowLo >= efTotalCount) {
+                        efHighWordIdx = windowLo - 1;
+                        continue;
+                    }
+                }
+
+                final int expectedDecoded = Math.min(totalWindowBits, efTotalCount - rankAtWindowLo);
+                if (expectedDecoded <= 0) {
+                    efHighWordIdx = windowLo - 1;
+                    continue;
+                }
+
+                if (expectedDecoded >= EF_BWD_SIMD_MIN_WORD_BITS) {
                     final long packed = NativeEliasFano.decodeChunk(
                             baseAddr + efLowOffset,
                             efLowBytes,
-                            baseAddr + efHighOffset,
+                            highBase,
                             efNumHighWords,
                             efTotalCount,
                             efL,
-                            efHighWordIdx,
-                            rankBefore,
-                            1,
+                            windowLo,
+                            rankAtWindowLo,
+                            windowHi - windowLo + 1,
                             blockBufferAddr,
                             blockBufferCapacity
                     );
-                    bufIdx = NativeEliasFano.unpackDecodedCount(packed);
+                    final int decoded = NativeEliasFano.unpackDecodedCount(packed);
+                    if (decoded != expectedDecoded) {
+                        throw CairoException.critical(0).put(INDEX_CORRUPT).put(": EF chunk decode mismatch");
+                    }
                 } else {
-                    bufIdx = 0;
-                    long w = word;
-                    while (w != 0 && rankBefore + bufIdx < efTotalCount) {
-                        int trail = Long.numberOfTrailingZeros(w);
-                        int globalIdx = rankBefore + bufIdx;
-                        long highValue = (long) efHighWordIdx * 64 + trail - globalIdx;
-                        long low = PostingIndexUtils.readBitsWord(baseAddr + efLowOffset, (long) globalIdx * efL, efL) & efLowMask;
-                        Unsafe.putLong(blockBufferAddr + (long) bufIdx * Long.BYTES, (efL == 64 ? 0L : (highValue << efL)) | low);
-                        bufIdx++;
-                        w &= w - 1;
+                    int bufIdx = 0;
+                    for (int w = windowLo; w <= windowHi && rankAtWindowLo + bufIdx < efTotalCount; w++) {
+                        long wordBits = Unsafe.getLong(highBase + (long) w * Long.BYTES);
+                        while (wordBits != 0L && rankAtWindowLo + bufIdx < efTotalCount) {
+                            final int trail = Long.numberOfTrailingZeros(wordBits);
+                            final int globalIdx = rankAtWindowLo + bufIdx;
+                            final long highValue = (long) w * 64 + trail - globalIdx;
+                            final long low = PostingIndexUtils.readBitsWord(baseAddr + efLowOffset, (long) globalIdx * efL, efL) & efLowMask;
+                            Unsafe.putLong(blockBufferAddr + (long) bufIdx * Long.BYTES, (highValue << efL) | low);
+                            bufIdx++;
+                            wordBits &= wordBits - 1;
+                        }
                     }
                 }
-                if (bufIdx == 0) {
+
+                efBatchLoWord = windowLo;
+                efBatchStartRank = rankAtWindowLo;
+                efBatchRankBeforeWord = (long) rankAtWindowLo + totalWindowBits;
+                if (selectNextEFWordFromBatch(highBase)) {
+                    return;
+                }
+            }
+            blockBufferPos = -1;
+            blockBufferMinPos = 0;
+            efBatchLoWord = Integer.MAX_VALUE;
+            bufferRangeChecked = false;
+        }
+
+        private boolean selectNextEFWordFromBatch(long highBase) {
+            while (efHighWordIdx >= efBatchLoWord) {
+                final long word = Unsafe.getLong(highBase + (long) efHighWordIdx * Long.BYTES);
+                final int wordPop = Long.bitCount(word);
+                efBatchRankBeforeWord -= wordPop;
+                if (efBatchRankBeforeWord < 0 || efBatchRankBeforeWord > Integer.MAX_VALUE) {
+                    throw CairoException.critical(0).put(isEFRanked ? "corrupt ranked EF trailer" : INDEX_CORRUPT);
+                }
+                final int rankBefore = (int) efBatchRankBeforeWord;
+                if (isEFRanked) {
+                    efRankBeforeHighWord = rankBefore;
+                    efRankedCheckpoint = efHighWordIdx >>> PostingIndexUtils.EF_RANK_CHECKPOINT_SHIFT;
+                }
+                if (word == 0L || rankBefore >= efTotalCount) {
                     efHighWordIdx--;
                     continue;
                 }
-                blockBufferPos = bufIdx - 1;
+                final int decodedInWord = Math.min(wordPop, efTotalCount - rankBefore);
+                if (decodedInWord <= 0) {
+                    efHighWordIdx--;
+                    continue;
+                }
+                blockBufferMinPos = rankBefore - efBatchStartRank;
+                blockBufferPos = blockBufferMinPos + decodedInWord - 1;
                 bufferRangeChecked = false;
                 efHighWordIdx--;
-                return;
+                return true;
             }
-            blockBufferPos = -1;
-            bufferRangeChecked = false;
+            efBatchLoWord = Integer.MAX_VALUE;
+            return false;
         }
 
         private void decodeNextFlatBatchReverse() {
@@ -991,6 +1096,8 @@ public class PostingIndexBwdReader extends AbstractPostingIndexReader {
             BitpackUtils.unpackValuesFrom(baseAddr + flatDataOffset, batchStart, batch, flatBitWidth, flatBaseValue, blockBufferAddr);
             flatStartIdx = batchStart;
             flatRemaining -= batch;
+            blockBufferMinPos = 0;
+            efBatchLoWord = Integer.MAX_VALUE;
             blockBufferPos = batch - 1;
             bufferRangeChecked = true;
         }
@@ -1013,6 +1120,8 @@ public class PostingIndexBwdReader extends AbstractPostingIndexReader {
             // See loadSparseGenByPrefixSum: clear the EF flag and constant-delta
             // state so a previous gen cannot leak past this gen's empty early returns.
             this.isEFMode = false;
+            this.blockBufferMinPos = 0;
+            this.efBatchLoWord = Integer.MAX_VALUE;
             this.constantDeltaRemaining = 0;
             long genFileOffset = bwdOwner.genLookup.getGenFileOffset(gen);
             long genDataSize = bwdOwner.genLookup.getGenDataSize(gen);
@@ -1156,6 +1265,8 @@ public class PostingIndexBwdReader extends AbstractPostingIndexReader {
                 int batchStart = effectiveStart + effectiveCount - batch;
                 ensureBuffer(batch);
                 BitpackUtils.unpackValuesFrom(dataAddr, batchStart, batch, bitWidth, baseValue, blockBufferAddr);
+                this.blockBufferMinPos = 0;
+                this.efBatchLoWord = Integer.MAX_VALUE;
                 this.blockBufferPos = batch - 1;
                 this.flatStartIdx = batchStart;
                 this.flatRemaining = effectiveCount - batch;
@@ -1207,6 +1318,8 @@ public class PostingIndexBwdReader extends AbstractPostingIndexReader {
             // (or an out-of-bounds offset). readDeltaBlockMetadata sets the flag
             // correctly when this gen actually has data.
             this.isEFMode = false;
+            this.blockBufferMinPos = 0;
+            this.efBatchLoWord = Integer.MAX_VALUE;
             this.constantDeltaRemaining = 0;
             if (!isSkippingSidecarCache) {
                 computePerColumnSidecarOffsets(gen);
@@ -1299,6 +1412,8 @@ public class PostingIndexBwdReader extends AbstractPostingIndexReader {
             // state so a previous gen cannot leak past this gen's empty
             // (totalValueCount == 0) early return and make hasNext re-decode the prior gen.
             this.isEFMode = false;
+            this.blockBufferMinPos = 0;
+            this.efBatchLoWord = Integer.MAX_VALUE;
             this.constantDeltaRemaining = 0;
             if (!isSkippingSidecarCache) {
                 computePerColumnSidecarOffsets(gen);
@@ -1380,10 +1495,10 @@ public class PostingIndexBwdReader extends AbstractPostingIndexReader {
                 if (efTotalCount < 0) {
                     throw CairoException.critical(0).put(INDEX_CORRUPT).put(": negative EF total count [count=").put(efTotalCount).put(']');
                 }
-                if (efL > 64) {
+                if (efL > 63) {
                     throw CairoException.critical(0).put(INDEX_CORRUPT).put(": invalid EF bitsL [bitsL=").put(efL).put(']');
                 }
-                efLowMask = (efL < 64) ? (1L << efL) - 1 : -1L;
+                efLowMask = (1L << efL) - 1;
                 efLowOffset = pos;
                 int lowBytes = PostingIndexUtils.efLowBytesAligned(efTotalCount, efL);
                 if (lowBytes < 0 || lowBytes > memSize - pos) {
@@ -1392,7 +1507,7 @@ public class PostingIndexBwdReader extends AbstractPostingIndexReader {
                 this.efLowBytes = lowBytes;
                 this.efTotalCount = efTotalCount;
                 efHighOffset = pos + lowBytes;
-                final long highMax = efL == 64 ? 0L : (u >>> efL);
+                final long highMax = u >>> efL;
                 final long highBits = (long) efTotalCount + highMax;
                 if (highMax < 0 || highBits < 0 || highBits > Long.MAX_VALUE - 63L) {
                     throw CairoException.critical(0).put(INDEX_CORRUPT).put(": EF high bit count overflow");
@@ -1414,7 +1529,7 @@ public class PostingIndexBwdReader extends AbstractPostingIndexReader {
                         int bit = 63 - Long.numberOfLeadingZeros(word);
                         long highValue = (long) w * 64 + bit - globalIdx;
                         long low = PostingIndexUtils.readBitsWord(baseAddr + efLowOffset, (long) globalIdx * efL, efL) & efLowMask;
-                        long lastVal = (efL == 64 ? 0L : (highValue << efL)) | low;
+                        long lastVal = (highValue << efL) | low;
                         if (lastVal < minValue) {
                             isEFMode = false;
                             isEFRanked = false;
@@ -1467,10 +1582,14 @@ public class PostingIndexBwdReader extends AbstractPostingIndexReader {
                     }
                 }
                 efHighWordIdx = efNumHighWords - 1;
+                efBatchLoWord = Integer.MAX_VALUE;
+                efBatchStartRank = 0;
+                efBatchRankBeforeWord = 0;
                 isEFMode = true;
                 encodedBlockCount = 0;
                 isFlatMode = false;
                 currentBlock = -1;
+                blockBufferMinPos = 0;
                 blockBufferPos = -1;
                 return;
             }
@@ -1545,6 +1664,8 @@ public class PostingIndexBwdReader extends AbstractPostingIndexReader {
             this.encodedBlockCount = endBlock;
             this.currentBlock = endBlock - 1;
             this.minBlock = startBlock;
+            this.blockBufferMinPos = 0;
+            this.efBatchLoWord = Integer.MAX_VALUE;
             this.blockBufferPos = -1;
         }
 
@@ -1564,7 +1685,7 @@ public class PostingIndexBwdReader extends AbstractPostingIndexReader {
                 constantDeltaRemaining -= taken;
             } else {
                 final long values = blockBufferAddr + ((long) blockBufferPos << 3);
-                taken = Math.min(count, blockBufferPos + 1);
+                taken = Math.min(count, Math.max(0, blockBufferPos - blockBufferMinPos + 1));
                 // the last row was in the range, so those before it are not behind its end
                 while (!bufferRangeChecked && taken > 0 && Unsafe.getLong(values - ((long) (taken - 1) << 3)) < minValue) {
                     taken--;
@@ -1625,6 +1746,8 @@ public class PostingIndexBwdReader extends AbstractPostingIndexReader {
                 encodedBlockCount = 0;
                 currentBlock = -1;
                 blockBufferPos = -1;
+                blockBufferMinPos = 0;
+                efBatchLoWord = Integer.MAX_VALUE;
                 constantDeltaRemaining = 0;
             }
         }

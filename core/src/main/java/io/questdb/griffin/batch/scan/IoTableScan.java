@@ -191,6 +191,10 @@ final class IoTableScan extends AbstractTableScan implements SymbolTableSource, 
     private int rangePartitionIndex;
     private TableReader reader;
     // the rows of the scan a consumer keeps by locator, or null
+    private final IntHashSet decidedReadColumns = new IntHashSet();
+    private @Nullable IntList retainedColumns;
+    private @Nullable IntHashSet retainedDecidedEarlyColumns;
+    private @Nullable IntHashSet retainedToldColumns;
     private @Nullable IoRetainedRows retainer;
     // the memory of the row group claimed last, which tells what the next one takes
     private long rowGroupBytes;
@@ -339,6 +343,11 @@ final class IoTableScan extends AbstractTableScan implements SymbolTableSource, 
         failure = Misc.freeBestEffort(failure, endpointPath);
         endpointPath = null;
         CairoException.rethrowCleanupFailure(Misc.freeBestEffort(failure, ioReader));
+    }
+
+    @Override
+    public @Nullable IntHashSet decidedEarlyColumns() {
+        return retainer != null && retainedDecidedEarlyColumns != null ? decidedReadColumns : earlyColumns();
     }
 
     /**
@@ -516,17 +525,37 @@ final class IoTableScan extends AbstractTableScan implements SymbolTableSource, 
             resetOversizedState();
             rowGroups.open(reader, conditions, tracker, PlanAnalysis.metricsOf(executionContext));
             chunkStorages.open(tracker);
-            chunkStorages.setByteLimit(isMemoryLimited() ? 0 : 16L << 20);
+            final MemoryTracker activeTracker = tracker;
+            final long limit = activeTracker != null ? activeTracker.getEffectiveLimit() : 0;
+            chunkStorages.setByteLimit(limit > 0 ? Math.min(16L << 20, limit >>> 4) : (16L << 20));
             synchronized (prefetchColumns) {
                 prefetchColumns.clear();
                 prefetchPartitionIndex = -1;
                 isPrefetchAllColumns = false;
             }
+            decidedReadColumns.clear();
             if (retainer != null) {
                 // before the drivers read: the retainer decides which columns the scan's batches leave to it, whose
                 // files the partitions then leave closed
                 retainer.bind(reader, executionContext);
-                ioReader.setReadColumns(earlyColumns());
+                final IntHashSet early = earlyColumns();
+                ioReader.setReadColumns(early);
+                if (retainedDecidedEarlyColumns != null) {
+                    for (int i = 0, n = metadata.getColumnCount(); i < n; i++) {
+                        if ((early == null || early.contains(i)) && retainedDecidedEarlyColumns.contains(i)) {
+                            decidedReadColumns.add(i);
+                        }
+                    }
+                    final int pubCount = retainedColumns != null ? retainedColumns.size() : metadata.getColumnCount();
+                    for (int i = 0; i < pubCount; i++) {
+                        final int scanCol = retainedColumns != null ? retainedColumns.getQuick(i) : i;
+                        if (scanCol >= 0 && !retainer.isLocated(i)
+                                && !(retainedToldColumns != null && retainedToldColumns.contains(i))
+                                && (early == null || early.contains(scanCol))) {
+                            decidedReadColumns.add(scanCol);
+                        }
+                    }
+                }
             }
             if (reader.getTxFile().hasDeltaState()) {
                 reader.prepareDeltaExplicitIo();
@@ -636,6 +665,9 @@ final class IoTableScan extends AbstractTableScan implements SymbolTableSource, 
         if (retainer != null) {
             throw new IllegalStateException("table scan rows are retained already");
         }
+        retainedColumns = columns;
+        retainedDecidedEarlyColumns = decidedEarlyColumns;
+        retainedToldColumns = toldColumns;
         retainer = new IoRetainedRows(this, configuration, columns, earlyColumns, publishing);
         return retainer;
     }
@@ -2003,7 +2035,7 @@ final class IoTableScan extends AbstractTableScan implements SymbolTableSource, 
      */
     @Override
     public ChunkStorage takeChunkStorage() {
-        final ChunkStorage storage = chunkStorages.take(!isMemoryLimited());
+        final ChunkStorage storage = chunkStorages.take(true);
         storage.acquire();
         storage.open(tracker);
         return storage;
@@ -2557,6 +2589,7 @@ final class IoTableScan extends AbstractTableScan implements SymbolTableSource, 
             // closes
             failure = retainer.release(failure);
         }
+        decidedReadColumns.clear();
         if (activeAnalysis != null) {
             long bytesRead = directEndpointReadBytes;
             for (int i = 0, n = readers.size(); i < n; i++) {

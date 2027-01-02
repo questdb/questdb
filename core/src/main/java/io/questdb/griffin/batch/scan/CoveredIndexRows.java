@@ -271,7 +271,6 @@ final class CoveredIndexRows implements QuietCloseable {
             final ColumnView column = output.getColumn(i);
             final SymbolTable symbolTable = symbols.getQuick(i);
             column.of(ColumnView.LAYOUT_FIXED, latestAddrs[i], (long) latestCount * latestWidths[i], 0, 0, symbolTable);
-            column.markLasting();
             if (symbolTable != null) {
                 column.setSymbolOwner(symbolOwner);
             }
