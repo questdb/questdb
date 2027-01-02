@@ -194,8 +194,10 @@ impl DriverKeys {
         let rows = buckets.iter().zip(token..);
         for (&number, (&bucket, token)) in numbers.iter().zip(rows) {
             if let Some(first) = self.firsts.get_mut(number as usize) {
-                // a key has one row in a bucket
-                let is_before = bucket < first.bucket;
+                // Compare full `(bucket, token)` order so `NO_ROW` (`i64::MAX`, `u64::MAX`) is
+                // replaced even when a key's first or only row lies in bucket `i64::MAX`.
+                let is_before =
+                    bucket < first.bucket || (bucket == first.bucket && token < first.token);
                 first.token = select_unpredictable(is_before, token, first.token);
                 first.bucket = bucket.min(first.bucket);
             }

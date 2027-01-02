@@ -84,13 +84,28 @@ pub struct LeftTexts {
 
 struct Texts {
     arena: UnsafeCell<Arena>,
+    /// Previous arena retained after an interrupted [`SharedTexts::move_on`] so rows not yet
+    /// rewritten into `arena` stay valid for as long as this `Texts` or any [`HeldTexts`]
+    /// cloned from it lives. Mutated only when uniquely owned (`Arc::get_mut`).
+    retained: Option<Shared>,
     /// Sum of bytes currently attributed to live [`HeldTexts`] handles of this arena.
     counted: AtomicUsize,
 }
 
+impl Drop for Texts {
+    fn drop(&mut self) {
+        let mut next = self.retained.take();
+        while let Some(mut shared) = next {
+            next = Arc::get_mut(&mut shared).and_then(|inner| inner.retained.take());
+        }
+    }
+}
+
 // SAFETY: the one `SharedTexts` alone reads and changes the arena, and that takes no reference to
-// it when it is shared. Whoever holds the texts does no more than to free the arena, when no one
-// else has it any more, and reads the bytes of the texts, which nobody writes.
+// it when it is shared. `retained` is mutated only under unique `Arc::get_mut` ownership and each
+// retained `Texts` has no `SharedTexts` owner, so its arena is immutable for the rest of its
+// lifetime. Whoever holds the texts does no more than to free the arena, when no one else has it
+// any more, and reads the bytes of the texts, which nobody writes.
 unsafe impl Send for Texts {}
 unsafe impl Sync for Texts {}
 
@@ -99,10 +114,36 @@ impl Texts {
         shared(
             Self {
                 arena: UnsafeCell::new(Arena::new(allocator.clone())),
+                retained: None,
                 counted: AtomicUsize::new(0),
             },
             allocator,
         )
+    }
+
+    /// Allocated arena bytes across retained predecessor arenas (excluding `size_of::<Texts>()`).
+    fn retained_arena_bytes(&self) -> usize {
+        let mut total = 0usize;
+        let mut next = self.retained.as_deref();
+        while let Some(inner) = next {
+            // SAFETY: a retained `Texts` is never owned by a `SharedTexts`, so its arena is
+            // read-only for the rest of its lifetime.
+            total += unsafe { &*inner.arena.get() }.allocated();
+            next = inner.retained.as_deref();
+        }
+        total
+    }
+
+    /// Total bytes (arena + struct overhead) across retained predecessor arenas.
+    fn retained_total_bytes(&self) -> usize {
+        let mut total = 0usize;
+        let mut next = self.retained.as_deref();
+        while let Some(inner) = next {
+            // SAFETY: as in `retained_arena_bytes`.
+            total += unsafe { &*inner.arena.get() }.allocated() + size_of::<Texts>();
+            next = inner.retained.as_deref();
+        }
+        total
     }
 
     /// Forgets the texts, unless someone holds them, and returns whether it did.
@@ -110,6 +151,7 @@ impl Texts {
         let own = Arc::get_mut(texts);
         own.map(|own| {
             debug_assert_eq!(*own.counted.get_mut(), 0);
+            own.retained = None;
             own.arena.get_mut().clear();
         })
         .is_some()
@@ -121,6 +163,11 @@ impl Renew for SharedTexts {
     fn renew(&mut self, excess: &mut Excess) {
         if let Some(own) = Arc::get_mut(&mut self.texts) {
             debug_assert_eq!(*own.counted.get_mut(), 0);
+            let retained = own.retained_total_bytes();
+            if retained > 0 {
+                let _ = excess.takes(retained);
+                own.retained = None;
+            }
             own.arena.get_mut().renew(excess);
         }
     }
@@ -143,6 +190,11 @@ impl LeftTexts {
         let mut i = 0;
         while i < self.texts.len() {
             let drop_it = if let Some(own) = Arc::get_mut(&mut self.texts[i]) {
+                let retained = own.retained_total_bytes();
+                if retained > 0 {
+                    let _ = excess.takes(retained);
+                    own.retained = None;
+                }
                 excess.takes(own.arena.get_mut().allocated() + size_of::<Texts>())
             } else {
                 // Dropping our ref while a batch still holds the arena frees 0 bytes now,
@@ -175,9 +227,13 @@ impl LeftTexts {
     }
 
     /// Takes texts that their operator does not need any more.
-    fn keep(&mut self, texts: SharedTexts) -> KernelResult<()> {
+    fn keep(&mut self, mut texts: SharedTexts) -> KernelResult<()> {
+        if let Some(own) = Arc::get_mut(&mut texts.texts) {
+            own.retained = None;
+        }
         let limit = self.texts.allocator().query_limit();
-        if limit.is_none_or(|limit| texts.arena().allocated() <= limit / LIMIT_PER_LEFT) {
+        let allocated = texts.arena().allocated() + texts.texts.retained_arena_bytes();
+        if limit.is_none_or(|limit| allocated <= limit / LIMIT_PER_LEFT) {
             self.texts.push(texts.texts)?;
         }
         Ok(())
@@ -221,6 +277,11 @@ impl SharedTexts {
     pub fn detach_into(&mut self, left: &mut LeftTexts, excess: &mut Excess) {
         if let Some(own) = Arc::get_mut(&mut self.texts) {
             debug_assert_eq!(*own.counted.get_mut(), 0);
+            let retained = own.retained_total_bytes();
+            if retained > 0 {
+                let _ = excess.takes(retained);
+                own.retained = None;
+            }
             own.arena.get_mut().renew(excess);
         } else if excess.has_more() {
             self.free();
@@ -235,6 +296,7 @@ impl SharedTexts {
     pub fn free(&mut self) {
         if let Some(own) = Arc::get_mut(&mut self.texts) {
             debug_assert_eq!(*own.counted.get_mut(), 0);
+            own.retained = None;
             let arena = own.arena.get_mut();
             *arena = arena.new_like();
         } else if let Ok(texts) = Texts::new(Arc::allocator(&self.texts)) {
@@ -249,14 +311,34 @@ impl SharedTexts {
         left: &mut LeftTexts,
         copy: impl FnOnce(&Arena, &mut Arena) -> KernelResult<()>,
     ) -> KernelResult<()> {
-        left.texts.reserve(1)?;
-        let old = mem::replace(self, Self::of(left.next()?));
-        if let Err(err) = copy(old.arena(), self.arena_mut()) {
-            // Retain `old` unconditionally so any rows not yet rewritten into `self` cannot UAF.
-            // `reserve(1)` above guarantees room without allocating.
-            let _ = left.texts.push(old.texts);
+        let mut next = left.next()?;
+        let res = {
+            let own = Arc::get_mut(&mut next)
+                .expect("arena returned by LeftTexts::next is uniquely owned");
+            debug_assert!(own.retained.is_none());
+            copy(self.arena(), own.arena.get_mut())
+        };
+        if let Err(err) = res {
+            let has_written = Arc::get_mut(&mut next)
+                .expect("arena returned by LeftTexts::next is uniquely owned")
+                .arena
+                .get_mut()
+                .taken()
+                > 0;
+            if !has_written {
+                let _ = left.keep(Self::of(next));
+            } else {
+                // Retain `old` inside the uniquely owned `next` so unrewritten rows remain valid
+                // as long as `self` or any `HeldTexts` cloned from it lives, without exposing
+                // `old` to `LeftTexts::next` or `LeftTexts::trim`.
+                let old = mem::replace(self, Self::of(next));
+                let own = Arc::get_mut(&mut self.texts)
+                    .expect("arena returned by LeftTexts::next is uniquely owned");
+                own.retained = Some(old.texts);
+            }
             return Err(err);
         }
+        let old = mem::replace(self, Self::of(next));
         left.keep(old)
     }
 
@@ -268,7 +350,7 @@ impl SharedTexts {
     /// As [`SharedTexts::hold`], for a caller that counts the memory that it keeps from going:
     /// returns the bytes of the arena, minus those that live holders already count.
     pub fn hold_counted(&mut self) -> (HeldTexts, usize) {
-        let allocated = self.arena().allocated();
+        let allocated = self.arena().allocated() + self.texts.retained_arena_bytes();
         let mut counted = 0;
         let _ = self
             .texts
@@ -536,18 +618,130 @@ mod tests {
         let mut left = LeftTexts::new(&tas.allocator());
         let p0 = add(&mut texts, b"first-row-still-in-old-arena");
         let p1 = add(&mut texts, b"second-row-still-in-old-arena");
+        let old_ptr = Arc::as_ptr(&texts.texts);
 
-        // Fail inside `copy` after copying the first row; `old` must stay alive in `left`.
+        // Fail inside `copy` after rewriting the first row; `old` must stay owned by `texts`,
+        // never exposed through `left`.
+        let mut p0_new: Option<*const [u8]> = None;
         let err = texts
             .move_on(&mut left, |_, to| {
                 // SAFETY: `p0` lives in `old`.
-                let _ = to.store(unsafe { &*p0 }, 1)?;
+                p0_new = Some(to.store(unsafe { &*p0 }, 1)? as *const [u8]);
                 Err(crate::kernel::error::KernelError::out_of_memory())
             })
             .unwrap_err();
         assert!(err.is_out_of_memory());
-        // SAFETY: `old` is retained in `left`, so `p1` must still be readable without UAF.
-        assert_eq!(unsafe { &*p1 }, b"second-row-still-in-old-arena");
+        let p0_new = p0_new.unwrap();
+
+        // `left.next()` must NOT return `old` or overwrite `p1`.
+        let mut other = left.next().unwrap();
+        assert_ne!(Arc::as_ptr(&other), old_ptr);
+        Arc::get_mut(&mut other)
+            .unwrap()
+            .arena
+            .get_mut()
+            .store(&[0xAA; 128], 1)
+            .unwrap();
+        drop(other);
+
+        // `left.trim` with unlimited excess must NOT free `old`.
+        left.trim(&mut Excess::new(usize::MAX));
+        // SAFETY: `old` is retained inside `texts`, and `p0_new` lives in `texts`.
+        unsafe {
+            assert_eq!(&*p0_new, b"first-row-still-in-old-arena");
+            assert_eq!(&*p1, b"second-row-still-in-old-arena");
+        }
+
+        // `hold()` must extend the lifetime of BOTH the new arena and the retained old arena
+        // even after `left` and `texts` are dropped.
+        let held = texts.hold();
+        drop(left);
+        drop(texts);
+        // SAFETY: `held` keeps both `next` and its retained `old` alive.
+        unsafe {
+            assert_eq!(&*p0_new, b"first-row-still-in-old-arena");
+            assert_eq!(&*p1, b"second-row-still-in-old-arena");
+        }
+        drop(held);
+        assert_eq!(tas.rss_mem_used(), 0);
+    }
+
+    #[test]
+    fn move_on_chained_errors_and_cleanup_release_retained_arenas() {
+        let tas = TestAllocatorState::new().with_memory_tracker();
+        let mut texts = SharedTexts::new(&tas.allocator()).unwrap();
+        let mut left = LeftTexts::new(&tas.allocator());
+
+        let r0 = add(&mut texts, b"arena-zero-payload");
+        let r0_ptr = Arc::as_ptr(&texts.texts);
+
+        // Failing before writing any byte keeps `texts` on the original arena with `taken() > 0`.
+        let err = texts
+            .move_on(&mut left, |_, _| {
+                Err(crate::kernel::error::KernelError::out_of_memory())
+            })
+            .unwrap_err();
+        assert!(err.is_out_of_memory());
+        assert_eq!(Arc::as_ptr(&texts.texts), r0_ptr);
+        assert!(texts.arena().taken() > 0);
+
+        // First partial OOM: arena 1 retains arena 0.
+        let mut r1: Option<*const [u8]> = None;
+        let err = texts
+            .move_on(&mut left, |_, to| {
+                r1 = Some(to.store(b"arena-one-payload", 1)? as *const [u8]);
+                Err(crate::kernel::error::KernelError::out_of_memory())
+            })
+            .unwrap_err();
+        assert!(err.is_out_of_memory());
+        let r1 = r1.unwrap();
+
+        // Second partial OOM: arena 2 retains arena 1 -> arena 0.
+        let mut r2: Option<*const [u8]> = None;
+        let err = texts
+            .move_on(&mut left, |_, to| {
+                r2 = Some(to.store(b"arena-two-payload", 1)? as *const [u8]);
+                Err(crate::kernel::error::KernelError::out_of_memory())
+            })
+            .unwrap_err();
+        assert!(err.is_out_of_memory());
+        let r2 = r2.unwrap();
+
+        // `hold_counted` accounts for current + retained arenas and decrements cleanly on drop.
+        let (counted_held, bytes) = texts.hold_counted();
+        assert!(bytes >= texts.arena().allocated() + texts.texts.retained_arena_bytes());
+        assert_eq!(texts.texts.counted.load(Ordering::Acquire), bytes);
+
+        // Clearing while held moves arena 2 (with retained chain) to `left`; trimming `left`
+        // drops `left`'s ref while `counted_held` keeps all 3 arenas readable.
+        texts.clear(&mut left).unwrap();
+        left.trim(&mut Excess::new(usize::MAX));
+        // SAFETY: `counted_held` keeps arenas 2, 1, and 0 alive.
+        unsafe {
+            assert_eq!(&*r0, b"arena-zero-payload");
+            assert_eq!(&*r1, b"arena-one-payload");
+            assert_eq!(&*r2, b"arena-two-payload");
+        }
+        drop(counted_held);
+
+        // Unheld cleanup paths (`clear`, `free`, `renew`, successful `move_on`) release retained.
+        for cleanup in 0..4 {
+            let _ = add(&mut texts, &[5u8; 4_096]);
+            let _ = texts.move_on(&mut left, |_, to| {
+                let _ = to.store(&[6u8; 512], 1)?;
+                Err(crate::kernel::error::KernelError::out_of_memory())
+            });
+            assert!(texts.texts.retained.is_some());
+            match cleanup {
+                0 => texts.clear(&mut left).unwrap(),
+                1 => texts.free(),
+                2 => texts.renew(&mut Excess::new(usize::MAX)),
+                _ => texts
+                    .move_on(&mut left, |_, to| to.store(b"ok", 1).map(|_| ()))
+                    .unwrap(),
+            }
+            assert!(texts.texts.retained.is_none());
+        }
         drop((texts, left));
         assert_eq!(tas.rss_mem_used(), 0);
     }

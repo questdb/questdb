@@ -1062,14 +1062,21 @@ impl Builder {
         program.plan(&self.builder_flags, &self.allocator)?;
         // Prune unreachable fused-away preparations (e.g. intermediate LIKE / MultiContains /
         // STRPOS / LOWER nodes) before `Program::prepare()` compiles them or drivers allocate
-        // per-kernel scratch structs for them. Preserve `ops::interns` entries because text
-        // readers bypass them at build time while existing callers/tests inspect them.
+        // per-kernel scratch structs for them. Seed reachability from both `program.roots` and
+        // `program.layout.held()` (since `Evaluator::hold` evaluates every held instruction),
+        // and preserve `ops::interns` entries because text readers bypass them at build time
+        // while existing callers/tests inspect them.
         if !program.preparations.is_empty() {
             let mut reachable =
                 AcVec::with_capacity_in(program.instrs.len(), self.allocator.clone())?;
             reachable.resize(program.instrs.len(), false)?;
             for &root in program.roots.iter() {
                 if let Some(flag) = reachable.get_mut(root as usize) {
+                    *flag = true;
+                }
+            }
+            for &held in program.layout.held() {
+                if let Some(flag) = reachable.get_mut(held as usize) {
                     *flag = true;
                 }
             }
@@ -1996,7 +2003,7 @@ mod preparation_pruning_tests {
     use super::*;
     use crate::allocator::TestAllocatorState;
     use crate::kernel::expr::tests::layouts::{utf16, Column};
-    use crate::kernel::expr::tests::{state_on, values, Writer};
+    use crate::kernel::expr::tests::{fixed, state_on, values, Writer};
 
     #[test]
     fn fused_like_or_prunes_unreachable_preparations() {
@@ -2029,5 +2036,54 @@ mod preparation_pruning_tests {
         // SAFETY: `col` outlives `evaluate`.
         unsafe { s.evaluate(&[col.desc()], 3) }.unwrap();
         assert_eq!(values::<u8>(&s.outputs()[0], 3), vec![1, 1, 0]);
+    }
+
+    #[test]
+    fn unreachable_held_prepared_op_is_not_pruned() {
+        // Test both a direct held `Op::Prepared` (`COALESCE(col_bool, col_int > 0 AND ('hello' LIKE '%ell%'))`)
+        // and an `Op::Prepared` nested beneath a held node (`... AND NOT('hello' LIKE '%ell%')`).
+        for wrap_not in [false, true] {
+            let tas = TestAllocatorState::new();
+            let mut w = Writer::default();
+            let col_bool = w.column(0, SqlType::BOOLEAN);
+            let col_int = w.column(1, SqlType::INT);
+            let zero = w.constant(SqlType::INT, &0i32.to_le_bytes());
+            let gt = w.call("LT_INT", SqlType::BOOLEAN, &[zero, col_int]);
+            let hello = w.constant(SqlType::STRING, &utf16("hello"));
+            let pat = w.constant(SqlType::STRING, &utf16("%ell%"));
+            let like = w.call("LIKE", SqlType::BOOLEAN, &[hello, pat]);
+            let rhs = if wrap_not {
+                w.call("NOT", SqlType::BOOLEAN, &[like])
+            } else {
+                like
+            };
+            let and = w.call("AND", SqlType::BOOLEAN, &[gt, rhs]);
+            // `BOOLEAN` is non-nullable, so `COALESCE` forwards `col_bool` and leaves `and`
+            // unreachable from `program.roots`, while `rhs` stays in `program.layout.held()`.
+            let coal = w.call("COALESCE", SqlType::BOOLEAN, &[col_bool, and]);
+            w.root(coal);
+
+            let program = Program::parse(&w.bytes(), tas.allocator()).unwrap();
+            assert!(
+                !program.layout().held().is_empty(),
+                "expected held instruction (wrap_not={wrap_not})"
+            );
+            assert_eq!(
+                program.preparations().len(),
+                1,
+                "preparation reachable from layout.held() must not be pruned (wrap_not={wrap_not})"
+            );
+
+            let mut s = state_on(&w, Tier::detect(), &tas);
+            s.open().unwrap();
+            let bools = [0u8, 1, 0, 1];
+            let ints = [-1i32, 0, 5, 10];
+            let cols = [fixed(SqlType::BOOLEAN, &bools), fixed(SqlType::INT, &ints)];
+            // SAFETY: `bools` and `ints` outlive `evaluate`.
+            unsafe { s.evaluate(&cols, 4) }.unwrap();
+            assert_eq!(values::<u8>(&s.outputs()[0], 4), vec![0, 1, 0, 1]);
+            drop((s, program));
+            assert_eq!(tas.rss_mem_used(), 0);
+        }
     }
 }

@@ -303,7 +303,7 @@ impl LongSet {
         let Self::Bitmap { min, max_diff, words } = self else {
             return Ok(false);
         };
-        if keys.is_scalar() || !matches!(cx.sel, Sel::All(_)) {
+        if cx.rows < 64 || keys.is_scalar() || !matches!(cx.sel, Sel::All(_)) {
             return Ok(false);
         }
         let word_count = (*max_diff as usize >> 6) + 1;
@@ -520,7 +520,7 @@ impl IntSet {
         let Self::Bitmap { min, max_diff, words } = self else {
             return Ok(false);
         };
-        if keys.is_scalar() || !matches!(cx.sel, Sel::All(_)) {
+        if cx.rows < 64 || keys.is_scalar() || !matches!(cx.sel, Sel::All(_)) {
             return Ok(false);
         }
         let word_count = (*max_diff as usize >> 6) + 1;
@@ -721,7 +721,7 @@ impl ShortSet {
         let Self::Bitmap { min, max_diff, words } = self else {
             return Ok(false);
         };
-        if keys.is_scalar() || !matches!(cx.sel, Sel::All(_)) {
+        if cx.rows < 64 || keys.is_scalar() || !matches!(cx.sel, Sel::All(_)) {
             return Ok(false);
         }
         let word_count = (*max_diff as usize >> 6) + 1;
@@ -826,7 +826,10 @@ impl ByteSet {
         keys: &Vector,
         out: &mut Vector,
     ) -> KernelResult<bool> {
-        if keys.is_scalar() || !matches!(cx.sel, Sel::All(_)) || cx.tier.reg_bitset_max_bits() < 256
+        if cx.rows < 64
+            || keys.is_scalar()
+            || !matches!(cx.sel, Sel::All(_))
+            || cx.tier.reg_bitset_max_bits() < 256
         {
             return Ok(false);
         }
@@ -1992,7 +1995,7 @@ mod tests {
                 let handled = byte_set
                     .try_probe_reg_bitset(&cx, kvec.vector_mut(), ovec.with_room(rows).unwrap())
                     .unwrap();
-                assert_eq!(handled, tier.reg_bitset_max_bits() >= 256);
+                assert_eq!(handled, rows >= 64 && tier.reg_bitset_max_bits() >= 256);
                 if handled {
                     let ks = kvec.vector_mut().values::<u8>().unwrap();
                     let os = ovec.vector_mut().values::<u8>().unwrap();
@@ -2019,6 +2022,9 @@ mod tests {
                 let handled = short_set
                     .try_probe_reg_bitset(&cx, sk.vector_mut(), so.with_room(rows).unwrap())
                     .unwrap();
+                if rows < 64 {
+                    assert!(!handled, "ShortSet reg_bitset must skip small batches");
+                }
                 if handled {
                     let ks = sk.vector_mut().values::<i16>().unwrap();
                     let os = so.vector_mut().values::<u8>().unwrap();
@@ -2045,6 +2051,9 @@ mod tests {
                 let handled = int_set
                     .try_probe_reg_bitset(&cx, ik.vector_mut(), io.with_room(rows).unwrap())
                     .unwrap();
+                if rows < 64 {
+                    assert!(!handled, "IntSet reg_bitset must skip small batches");
+                }
                 if handled {
                     let ks = ik.vector_mut().values::<i32>().unwrap();
                     let os = io.vector_mut().values::<u8>().unwrap();
@@ -2071,6 +2080,9 @@ mod tests {
                 let handled = long_set
                     .try_probe_reg_bitset(&cx, lk.vector_mut(), lo.with_room(rows).unwrap())
                     .unwrap();
+                if rows < 64 {
+                    assert!(!handled, "LongSet reg_bitset must skip small batches");
+                }
                 if handled {
                     let ks = lk.vector_mut().values::<i64>().unwrap();
                     let os = lo.vector_mut().values::<u8>().unwrap();

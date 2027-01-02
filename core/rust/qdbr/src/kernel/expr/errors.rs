@@ -552,7 +552,9 @@ impl Failures {
         self.data.clear();
         self.records.clear();
         self.held.clear();
+        self.root = 0;
         self.root_start = 0;
+        self.position = 0;
     }
 
     /// Where the data of a record lies that no other memory holds, as long as the
@@ -793,5 +795,25 @@ mod tests {
             failures.records()[0].kind,
             ErrorKind::DecimalOperation as u16
         );
+    }
+
+    #[test]
+    fn clear_resets_root_and_position() {
+        let tas = TestAllocatorState::new();
+        let mut failures = Failures::new(tas.allocator());
+        let first = RowError::new(ErrorKind::InconvertibleLong, [1, 2]);
+        let second = RowError::new(ErrorKind::DecimalOperation, [3, 4]);
+        failures.begin_root(2).unwrap();
+        failures.locate(42);
+        failures.fail(0, first).unwrap();
+        assert_eq!(failures.records()[0].root, 2);
+        assert_eq!(failures.records()[0].position, 42);
+
+        failures.clear();
+        assert_eq!(failures.position(), 0);
+        failures.fail(0, second).unwrap();
+        assert_eq!(failures.records().len(), 1);
+        assert_eq!(failures.records()[0].root, 0);
+        assert_eq!(failures.records()[0].position, 0);
     }
 }

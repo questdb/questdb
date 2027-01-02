@@ -1696,3 +1696,218 @@ fn keyed_fill_preserves_i64_max_single_and_multi_key_rows() {
         }
     }
 }
+
+#[test]
+fn unordered_keyed_fill_orders_i64_max_keys_by_first_token() {
+    let rng = &mut StdRng::seed_from_u64(0x7FFF_F222);
+    for is_nano in [false, true] {
+        let ts_ty = if is_nano {
+            SqlType::TIMESTAMP_NANO
+        } else {
+            SqlType::TIMESTAMP_MICRO
+        };
+        let unit = if is_nano { b'n' } else { b'U' };
+
+        // 1. Single unordered driver: key 200 arrives first with token 10, then key 100 arrives
+        //    with token 0 in bucket `i64::MAX`. Key 100 must sort before key 200.
+        {
+            let tas = TestAllocatorState::new();
+            let alloc = &tas.allocator();
+            let mut case = Case::new(
+                &[
+                    (SqlType::LONG, Fill::Key),
+                    (SqlType::LONG, Fill::Previous(2)),
+                ],
+                1,
+                2,
+                1,
+                0,
+                rng,
+            );
+            case.is_data_first = false;
+            case.relation.types[0] = ts_ty;
+            let spec = case.spec(alloc).unwrap();
+            let consts = case
+                .relation
+                .batch(std::slice::from_ref(&case.constants), rng);
+            // SAFETY: `consts` lives for the call.
+            let filling =
+                unsafe { Filling::new(Arc::clone(&spec), &consts.descs, 1, alloc) }.unwrap();
+            consts.end();
+            let mut driver = FillDriver::new(Arc::clone(&spec), alloc).unwrap();
+            let batch_late = case
+                .relation
+                .batch(&[vec![long(i64::MAX), long(200), long(2)]], rng);
+            // SAFETY: `batch_late` lives for the call.
+            unsafe { driver.push(&filling, &batch_late.descs, 1, 10) }.unwrap();
+            batch_late.end();
+            let batch_early = case
+                .relation
+                .batch(&[vec![long(i64::MAX), long(100), long(1)]], rng);
+            // SAFETY: `batch_early` lives for the call.
+            unsafe { driver.push(&filling, &batch_early.descs, 1, 0) }.unwrap();
+            batch_early.end();
+            filling.finish(&mut driver).unwrap();
+            assert_eq!(filling.first_bucket(), Some(i64::MAX));
+            let grid = GridSpec {
+                is_nano,
+                unit,
+                stride: 1,
+                clock: Clock::Ahead(0),
+                origin: i64::MIN,
+                first: i64::MAX,
+                end: i64::MAX,
+            };
+            filling.lay_grid(&grid).unwrap();
+            loop {
+                let tasks = filling.next_round(Some(&mut driver)).unwrap();
+                if tasks == 0 {
+                    break;
+                }
+                for task in 0..tasks {
+                    filling.merge(&mut driver, task).unwrap();
+                }
+            }
+            let parts = filling.parts().unwrap();
+            let mut reader = FillReader::new(&spec, &[], alloc).unwrap();
+            let mut outputs = Outputs::new(alloc);
+            let mut out = vec![];
+            for part in 0..parts {
+                reader.begin(&filling, part).unwrap();
+                loop {
+                    let p = reader.next(&filling, outputs.batch()).unwrap();
+                    out.extend(outputs.take());
+                    if p != Progress::HasOutput {
+                        break;
+                    }
+                }
+            }
+            outputs.end();
+            assert_eq!(
+                out,
+                vec![
+                    vec![long(i64::MAX), long(100), long(1)],
+                    vec![long(i64::MAX), long(200), long(2)],
+                ],
+                "is_nano={is_nano}"
+            );
+            drop((reader, outputs, driver, filling, spec));
+            assert_eq!(tas.rss_mem_used(), 0);
+        }
+
+        // 2. Multi-driver fill where driver 0 becomes unordered while seeing key 20's only row
+        //    at `(i64::MAX, token 1)` and driver 1 sees key 40 at `(i64::MAX, token 3)`.
+        //    Exact deterministic key order across both buckets must be `[10, 20, 30, 40]`.
+        {
+            let tas = TestAllocatorState::new();
+            let alloc = &tas.allocator();
+            let mut case = Case::new(
+                &[
+                    (SqlType::LONG, Fill::Key),
+                    (SqlType::LONG, Fill::Previous(2)),
+                ],
+                1,
+                4,
+                2,
+                0,
+                rng,
+            );
+            case.is_data_first = false;
+            case.relation.types[0] = ts_ty;
+            let spec = case.spec(alloc).unwrap();
+            let consts = case
+                .relation
+                .batch(std::slice::from_ref(&case.constants), rng);
+            // SAFETY: `consts` lives for the call.
+            let filling =
+                unsafe { Filling::new(Arc::clone(&spec), &consts.descs, 2, alloc) }.unwrap();
+            consts.end();
+            let mut d0 = FillDriver::new(Arc::clone(&spec), alloc).unwrap();
+            let mut d1 = FillDriver::new(Arc::clone(&spec), alloc).unwrap();
+
+            // Driver 0: push token 2 first, then tokens 0..2 so driver 0 switches to unordered.
+            let b0_late = case
+                .relation
+                .batch(&[vec![long(i64::MAX), long(30), long(300)]], rng);
+            // SAFETY: `b0_late` lives for the call.
+            unsafe { d0.push(&filling, &b0_late.descs, 1, 2) }.unwrap();
+            b0_late.end();
+            let b0_early = case.relation.batch(
+                &[
+                    vec![long(i64::MAX - 1), long(10), long(100)],
+                    vec![long(i64::MAX), long(20), long(200)],
+                ],
+                rng,
+            );
+            // SAFETY: `b0_early` lives for the call.
+            unsafe { d0.push(&filling, &b0_early.descs, 2, 0) }.unwrap();
+            b0_early.end();
+            filling.finish(&mut d0).unwrap();
+
+            // Driver 1: ordered push at `(i64::MAX, token 3)`.
+            let b1 = case
+                .relation
+                .batch(&[vec![long(i64::MAX), long(40), long(400)]], rng);
+            // SAFETY: `b1` lives for the call.
+            unsafe { d1.push(&filling, &b1.descs, 1, 3) }.unwrap();
+            b1.end();
+            filling.finish(&mut d1).unwrap();
+
+            assert_eq!(filling.first_bucket(), Some(i64::MAX - 1));
+            let grid = GridSpec {
+                is_nano,
+                unit,
+                stride: 1,
+                clock: Clock::Ahead(0),
+                origin: i64::MIN,
+                first: i64::MAX - 1,
+                end: i64::MAX,
+            };
+            filling.lay_grid(&grid).unwrap();
+            let mut drivers = [d0, d1];
+            loop {
+                let tasks = filling.next_round(None).unwrap();
+                if tasks == 0 {
+                    break;
+                }
+                for task in 0..tasks {
+                    filling
+                        .merge(&mut drivers[task % drivers.len()], task)
+                        .unwrap();
+                }
+            }
+            let parts = filling.parts().unwrap();
+            let mut reader = FillReader::new(&spec, &[], alloc).unwrap();
+            let mut outputs = Outputs::new(alloc);
+            let mut out = vec![];
+            for part in 0..parts {
+                reader.begin(&filling, part).unwrap();
+                loop {
+                    let p = reader.next(&filling, outputs.batch()).unwrap();
+                    out.extend(outputs.take());
+                    if p != Progress::HasOutput {
+                        break;
+                    }
+                }
+            }
+            outputs.end();
+            let null_long = null_of(SqlType::LONG);
+            assert_eq!(
+                out,
+                vec![
+                    vec![long(i64::MAX - 1), long(10), long(100)],
+                    vec![long(i64::MAX - 1), long(20), null_long.clone()],
+                    vec![long(i64::MAX - 1), long(30), null_long.clone()],
+                    vec![long(i64::MAX - 1), long(40), null_long],
+                    vec![long(i64::MAX), long(10), long(100)],
+                    vec![long(i64::MAX), long(20), long(200)],
+                    vec![long(i64::MAX), long(30), long(300)],
+                    vec![long(i64::MAX), long(40), long(400)],
+                ],
+                "is_nano={is_nano}"
+            );
+            drop((reader, outputs, drivers, filling, spec));
+            assert_eq!(tas.rss_mem_used(), 0);
+        }
+    }
+}

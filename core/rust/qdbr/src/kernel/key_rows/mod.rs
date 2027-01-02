@@ -633,7 +633,7 @@ impl SimdTask for Copy<'_> {
             }
             Direction::NewestFirst => {
                 let (out_chunks, out_tail) = self.output[..n].as_chunks_mut::<8>();
-                let rows = &self.rows[..n];
+                let rows = &self.rows[self.rows.len() - n..];
                 let mut end = n;
                 for dst in out_chunks {
                     end -= 8;
@@ -706,6 +706,44 @@ mod symbol_key_validation_tests {
                         out,
                         expected,
                         "isa={} len={len} dir={direction:?}",
+                        isa.name()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn copy_simd_truncates_from_newest_end_in_newest_first() {
+        use crate::kernel::simd::Isa;
+
+        let first = 500_000u64;
+        let total = 21usize;
+        let rows: Vec<AtomicU64> = (0..total)
+            .map(|i| AtomicU64::new(first + (i as u64) * 10 + 7))
+            .collect();
+        for &isa in Isa::ALL {
+            let Ok(tier) = Tier::new(isa) else { continue };
+            for out_len in [0usize, 1, 5, 8, 11, 16, 19, total] {
+                for direction in [Direction::OldestFirst, Direction::NewestFirst] {
+                    let mut out = vec![0xDEAD_BEEFu32; out_len];
+                    dispatch(
+                        tier,
+                        Copy { rows: &rows, first, direction, output: &mut out },
+                    );
+                    let expected: Vec<u32> = match direction {
+                        Direction::OldestFirst => {
+                            (0..out_len).map(|i| (i as u32) * 10 + 7).collect()
+                        }
+                        Direction::NewestFirst => ((total - out_len)..total)
+                            .rev()
+                            .map(|i| (i as u32) * 10 + 7)
+                            .collect(),
+                    };
+                    assert_eq!(
+                        out,
+                        expected,
+                        "isa={} out_len={out_len} dir={direction:?}",
                         isa.name()
                     );
                 }
