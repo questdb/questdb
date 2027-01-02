@@ -2081,6 +2081,7 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
     }
 
     private void rollbackAndClosePendingWriters() {
+        Throwable failure = null;
         try {
             for (ObjObjHashMap.Entry<TableToken, TableWriterAPI> pendingWriter : pendingWriters) {
                 final TableWriterAPI m = pendingWriter.value;
@@ -2088,14 +2089,21 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
                     pendingWriter.value = null;
                     try {
                         m.rollback();
+                    } catch (Throwable th) {
+                        failure = Misc.foldCleanupFailurePreferringError(failure, th);
                     } finally {
-                        Misc.free(m);
+                        try {
+                            Misc.free(m);
+                        } catch (Throwable th) {
+                            failure = Misc.foldCleanupFailurePreferringError(failure, th);
+                        }
                     }
                 }
             }
         } finally {
             pendingWriters.clear();
         }
+        CairoException.rethrowCleanupFailure(failure);
     }
 
     // Returns the select cache key of the SQL text for the current principal. The pipeline entry remembers the key,

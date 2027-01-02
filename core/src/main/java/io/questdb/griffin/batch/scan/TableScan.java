@@ -561,7 +561,8 @@ public final class TableScan extends AbstractTableScan {
             final long rows = reader.getPartitionRowCountFromMetadata(p);
             if (rows > 0) {
                 totalRows += rows;
-                if (reader.getPartitionFormat(p) == PartitionFormat.NATIVE) {
+                if (reader.getPartitionFormatFromMetadata(p) == PartitionFormat.NATIVE
+                        && !reader.getTxFile().isPartitionComposite(p)) {
                     nativeRows += rows;
                 }
             }
@@ -578,7 +579,8 @@ public final class TableScan extends AbstractTableScan {
         for (int s = 0; s < slices; s++) {
             final long targetOffset = (long) (((s + 0.5) * nativeRows) / slices);
             while (curPart < partCount) {
-                if (reader.getPartitionFormat(curPart) == PartitionFormat.NATIVE) {
+                if (reader.getPartitionFormatFromMetadata(curPart) == PartitionFormat.NATIVE
+                        && !reader.getTxFile().isPartitionComposite(curPart)) {
                     final long pRows = reader.getPartitionRowCountFromMetadata(curPart);
                     if (pRows > 0) {
                         if (targetOffset < curNativeOffset + pRows) {

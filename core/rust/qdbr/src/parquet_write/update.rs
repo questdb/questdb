@@ -1545,7 +1545,14 @@ impl ParquetUpdater {
                         let prev_len = self.copy_buffer.len();
                         let dst_data_offset = new_offset + prev_len as u64;
                         let col_offset_delta = dst_data_offset as i64 - source_data_offset as i64;
-                        self.copy_buffer.resize(prev_len + data_len_usize, 0);
+                        let new_copy_len =
+                            prev_len.checked_add(data_len_usize).ok_or_else(|| {
+                                fmt_err!(
+                                    InvalidLayout,
+                                    "copy_row_group_with_null_columns: copy buffer size overflow"
+                                )
+                            })?;
+                        self.copy_buffer.resize(new_copy_len, 0);
                         self.reader.seek(SeekFrom::Start(source_data_offset))?;
                         self.reader.read_exact(&mut self.copy_buffer[prev_len..])?;
 
@@ -1573,7 +1580,14 @@ impl ParquetUpdater {
                                 })?;
                                 let bf_prev_len = self.copy_buffer.len();
                                 let dst_bloom_offset = new_offset + bf_prev_len as u64;
-                                self.copy_buffer.resize(bf_prev_len + bloom_size_usize, 0);
+                                let bf_new_len =
+                                    bf_prev_len.checked_add(bloom_size_usize).ok_or_else(|| {
+                                        fmt_err!(
+                                            InvalidLayout,
+                                            "copy_row_group_with_null_columns: bloom copy buffer overflow"
+                                        )
+                                    })?;
+                                self.copy_buffer.resize(bf_new_len, 0);
                                 self.reader.seek(SeekFrom::Start(bf_offset as u64))?;
                                 self.reader
                                     .read_exact(&mut self.copy_buffer[bf_prev_len..])?;
@@ -1588,7 +1602,9 @@ impl ParquetUpdater {
                                     .filter(|bitset| !bitset.is_empty())
                                     .map(<[u8]>::to_vec);
                             } else {
-                                col_chunk.meta_data.as_mut().unwrap().bloom_filter_offset = None;
+                                let meta = col_chunk.meta_data.as_mut().unwrap();
+                                meta.bloom_filter_offset = None;
+                                meta.bloom_filter_length = None;
                             }
                         }
                         col_chunk.meta_data.as_mut().unwrap().path_in_schema =
@@ -2539,7 +2555,10 @@ pub fn has_unreferenced_parquet_bytes(file_bytes: &[u8]) -> bool {
             .try_into()
             .unwrap(),
     ) as usize;
-    let Some(footer_start_usize) = total_len.checked_sub(TRAILER_LEN + footer_len) else {
+    let Some(footer_start_usize) = TRAILER_LEN
+        .checked_add(footer_len)
+        .and_then(|tail| total_len.checked_sub(tail))
+    else {
         return true;
     };
     if footer_start_usize < HEADER_LEN as usize {

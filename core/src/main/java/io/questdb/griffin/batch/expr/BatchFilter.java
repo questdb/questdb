@@ -165,8 +165,8 @@ class BatchFilter implements BatchOperator, LiveViewWalInput.ScratchRetaining {
                 if (wasPipelineOpen) {
                     ensureOpen();
                 } else {
-                    np.open(tableScan.getPageFrameCursor(), context);
                     openedTemporarily = true;
+                    np.open(tableScan.getPageFrameCursor(), context);
                 }
             }
             final long[] matched = {0L};
@@ -181,7 +181,12 @@ class BatchFilter implements BatchOperator, LiveViewWalInput.ScratchRetaining {
             // Laplace-smoothed selectivity estimate avoids extreme 0 estimates from small samples.
             final long estimate = Math.round(((double) matched[0] + 0.5) / (sampled + 1.0) * inputBound);
             return Math.min(inputBound, Math.max(1L, estimate));
-        } catch (Throwable ignored) {
+        } catch (CairoException e) {
+            if (e.isInterruption()) {
+                throw e;
+            }
+            return -1L;
+        } catch (SqlException | RuntimeException ignored) {
             return -1L;
         } finally {
             if (openedTemporarily) {

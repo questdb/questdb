@@ -397,13 +397,16 @@ public abstract class AbstractMultiTenantPool<T extends PoolTenant<T>> extends A
     }
 
     private void disposeOnReturn(Entry<T> e, int index, T tenant, TableToken tableToken) {
-        LOG.info().$("close on return [table=").$(tableToken)
-                .$(", dropped=").$(tenant.getRootEntry().dropped)
-                .$(", at=").$(e.index).$(':').$(index)
-                .I$();
-        tenant.goodbye();
-        e.assignTenant(index, null);
-        Unsafe.arrayPutOrdered(e.allocations, index, UNALLOCATED);
+        try {
+            LOG.info().$("close on return [table=").$(tableToken)
+                    .$(", dropped=").$(tenant.getRootEntry().dropped)
+                    .$(", at=").$(e.index).$(':').$(index)
+                    .I$();
+            tenant.goodbye();
+        } finally {
+            e.assignTenant(index, null);
+            Unsafe.arrayPutOrdered(e.allocations, index, UNALLOCATED);
+        }
     }
 
     private T get0(TableToken tableToken, @Nullable T copyOfTenant, @Nullable ResourcePoolSupervisor<T> poolSupervisor) {
@@ -607,13 +610,16 @@ public abstract class AbstractMultiTenantPool<T extends PoolTenant<T>> extends A
 
         if (owner != UNALLOCATED && owner != DISPOSING && e.getTenant(index) == tenant
                 && Unsafe.cas(e.allocations, index, owner, DISPOSING)) {
-            LOG.debug().$("table is expelled [table=").$(tableToken)
-                    .$(", at=").$(e.index).$(':').$(index)
-                    .$(", thread=").$(thread)
-                    .I$();
-            notifyListener(thread, tableToken, PoolListener.EV_OUT_OF_POOL_CLOSE, e.index, index);
-            e.assignTenant(index, null);
-            Unsafe.arrayPutOrdered(e.allocations, index, UNALLOCATED);
+            try {
+                LOG.debug().$("table is expelled [table=").$(tableToken)
+                        .$(", at=").$(e.index).$(':').$(index)
+                        .$(", thread=").$(thread)
+                        .I$();
+                notifyListener(thread, tableToken, PoolListener.EV_OUT_OF_POOL_CLOSE, e.index, index);
+            } finally {
+                e.assignTenant(index, null);
+                Unsafe.arrayPutOrdered(e.allocations, index, UNALLOCATED);
+            }
         }
     }
 

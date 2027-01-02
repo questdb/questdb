@@ -82,6 +82,7 @@ public abstract class AbstractTextLexer implements Closeable, Mutable {
     @Override
     public void clear() {
         restart(false);
+        this.ignoreEolOnce = false;
         this.fields.clear();
         this.csPool.clear();
         errorCount = 0;
@@ -135,6 +136,7 @@ public abstract class AbstractTextLexer implements Closeable, Mutable {
         this.inQuote = false;
         this.delayedOutQuote = false;
         this.lastQuotePos = -1;
+        this.lastLineStart = 0;
         this.lineCount = 0;
         this.lineRollBufCur = lineRollBufPtr;
         this.useLineRollBuf = false;

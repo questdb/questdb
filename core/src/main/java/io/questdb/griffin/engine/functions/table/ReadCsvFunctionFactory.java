@@ -187,6 +187,11 @@ public class ReadCsvFunctionFactory implements FunctionFactory {
             rawBuf = Unsafe.malloc(rawBufSize, MemoryTag.NATIVE_TEXT_PARSER_RSS);
             final long bufAddr = alignment > 1 ? ((rawBuf + alignment - 1) & -alignment) : rawBuf;
 
+            // Capture file identity (stat metadata) before reading sample bytes so concurrent
+            // in-place overwrites advance mtime past the captured snapshot.
+            final ReadCsvRecordCursorFactory.FileIdentity fileIdentity =
+                    ReadCsvRecordCursorFactory.FileIdentity.captureFromFd(ff, fd, path.$(), fileSize, statBuf, readMode.isExplicit() && isDirect);
+
             final long bytesRead = ff.read(fd, bufAddr, readLen, 0);
             if (bytesRead < 0 || bytesRead < wantBytes) {
                 throw CairoException.critical(bytesRead < 0 ? ff.errno() : 0)
@@ -195,8 +200,6 @@ public class ReadCsvFunctionFactory implements FunctionFactory {
                         .put(", read=").put(bytesRead).put(']');
             }
             final long sampleLen = Math.min(bytesRead, wantBytes);
-            final ReadCsvRecordCursorFactory.FileIdentity fileIdentity =
-                    ReadCsvRecordCursorFactory.FileIdentity.capture(ff, fd, path.$(), fileSize, statBuf, bufAddr, sampleLen, readMode.isExplicit() && isDirect);
             final boolean isFullFile = sampleLen == fileSize;
 
             final byte finalDelim;

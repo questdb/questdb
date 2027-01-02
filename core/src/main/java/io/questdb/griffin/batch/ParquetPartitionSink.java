@@ -1567,17 +1567,23 @@ public final class ParquetPartitionSink {
             final long limit = activeTracker != null ? activeTracker.getEffectiveLimit() : 0L;
             this.effectiveMemoryLimit = limit;
             final long spillOverride = spillThresholdOverride;
+            final boolean shouldRegisterActiveSink;
+            final long registerLimit;
             if (spillOverride > 0) {
                 this.isStreamingMemoryCapEnabled = true;
                 this.isDynamicHardCap = false;
                 this.streamFlushBytes = Math.max(16L * 1024L, spillOverride >>> 1);
                 this.hardMemCapBytes = spillOverride;
+                shouldRegisterActiveSink = false;
+                registerLimit = 0L;
             } else if (limit > 0 && limit < MIN_STREAMING_LIMIT_BYTES) {
                 // Tight sub-MiB trackers (e.g. OOM enforcement tests) let MemoryTracker fail directly.
                 this.isStreamingMemoryCapEnabled = false;
                 this.isDynamicHardCap = false;
                 this.streamFlushBytes = DEFAULT_STREAM_FLUSH_BYTES;
                 this.hardMemCapBytes = Long.MAX_VALUE;
+                shouldRegisterActiveSink = false;
+                registerLimit = 0L;
             } else if (limit >= MIN_STREAMING_LIMIT_BYTES) {
                 this.isStreamingMemoryCapEnabled = true;
                 this.isDynamicHardCap = true;
@@ -1585,30 +1591,16 @@ public final class ParquetPartitionSink {
                         MIN_STREAM_FLUSH_BYTES,
                         Math.min(MAX_STREAM_FLUSH_BYTES, limit / 5L)
                 );
-                this.isRegisteredActiveSink = true;
-                final int active = ACTIVE_DIRECT_SINKS.incrementAndGet();
-                this.hardMemCapBytes = resolveHardMemCapBytes(
-                        limit,
-                        active,
-                        SHARED_RESERVED_BYTES.get(),
-                        SHARED_ALLOCATED_BYTES.get(),
-                        0L
-                );
-                updateReservation(this.hardMemCapBytes);
+                this.hardMemCapBytes = limit;
+                shouldRegisterActiveSink = true;
+                registerLimit = limit;
             } else {
                 this.isStreamingMemoryCapEnabled = true;
                 this.isDynamicHardCap = true;
                 this.streamFlushBytes = DEFAULT_STREAM_FLUSH_BYTES;
-                this.isRegisteredActiveSink = true;
-                final int active = ACTIVE_DIRECT_SINKS.incrementAndGet();
-                this.hardMemCapBytes = resolveHardMemCapBytes(
-                        0L,
-                        active,
-                        SHARED_RESERVED_BYTES.get(),
-                        SHARED_ALLOCATED_BYTES.get(),
-                        0L
-                );
-                updateReservation(this.hardMemCapBytes);
+                this.hardMemCapBytes = Long.MAX_VALUE;
+                shouldRegisterActiveSink = true;
+                registerLimit = 0L;
             }
 
             final int colCount = plan.targetColTypes.size();
@@ -1664,6 +1656,18 @@ public final class ParquetPartitionSink {
             final long colMetaBytes = (long) colCount * 4L * Long.BYTES;
             final long existingBytes = (long) existingPartitions.size() * Long.BYTES;
             try {
+                if (shouldRegisterActiveSink) {
+                    this.isRegisteredActiveSink = true;
+                    final int active = ACTIVE_DIRECT_SINKS.incrementAndGet();
+                    this.hardMemCapBytes = resolveHardMemCapBytes(
+                            registerLimit,
+                            active,
+                            SHARED_RESERVED_BYTES.get(),
+                            SHARED_ALLOCATED_BYTES.get(),
+                            0L
+                    );
+                    updateReservation(this.hardMemCapBytes);
+                }
                 this.stagedRoot = new Path();
                 this.cancelFlagAddr = Unsafe.malloc(Long.BYTES, MemoryTag.NATIVE_PARQUET_EXPORTER);
                 Unsafe.putLong(this.cancelFlagAddr, 0L);
@@ -2222,25 +2226,26 @@ public final class ParquetPartitionSink {
                     }
                 }
 
-                int status;
+                // Proactively flush/spill before appending if shared RSS pressure tightened the
+                // hard cap since the previous batch; never retry nativeAppendBatch after an OOM
+                // because append_batch mutates column buffers incrementally.
+                if (isStreamingMemoryCapEnabled && totalRows >= streamStartThreshold) {
+                    final int preStatus = maybeStreamFlushOrCap(totalRows, rowGroupSize, breaker);
+                    if (preStatus != APPEND_OK) {
+                        return preStatus;
+                    }
+                }
+                final int status;
                 try {
                     status = nativeAppendBatch(sinkPtr, descBufAddr, targetColCount, rows);
                 } catch (CairoException e) {
                     if (e.isOutOfMemory()
                             && isStreamingMemoryCapEnabled
                             && !hasStreamedPartitions
-                            && nativeGetBufferedBytes(sinkPtr) > 0) {
-                        if (totalRows < streamStartThreshold) {
-                            return APPEND_MEMORY_CAP;
-                        }
-                        if (!ensureStagingInitialized()) {
-                            return APPEND_OVERLAP;
-                        }
-                        spillBufferedPartitions(breaker);
-                        status = nativeAppendBatch(sinkPtr, descBufAddr, targetColCount, rows);
-                    } else {
-                        throw e;
+                            && totalRows < streamStartThreshold) {
+                        return APPEND_MEMORY_CAP;
                     }
+                    throw e;
                 }
                 if (status != APPEND_OK) {
                     return status;

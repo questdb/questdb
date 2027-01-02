@@ -4183,11 +4183,15 @@ public class ParquetDirectSinkTest extends AbstractCairoTest {
             }
 
             drainWalQueue();
+            final long expectedSumId = (long) rowsPerLoad * (rowsPerLoad + 1L) / 2L;
+            final long stepUs = 10L * 86_400_000_000L / rowsPerLoad;
+            final long expectedMinTs = MicrosTimestampDriver.floor("2024-01-01");
+            final long expectedMaxTs = expectedMinTs + (rowsPerLoad - 1L) * stepUs;
             for (int i = 0; i < loaders; i++) {
-                assertQuery("SELECT count() c FROM t_conc_pq_" + i)
+                assertQuery("SELECT count() c, sum(id) s, min(ts)::LONG lo, max(ts)::LONG hi FROM t_conc_pq_" + i)
                         .noLeakCheck()
                         .sizeMayVary()
-                        .returns("c\n" + rowsPerLoad + "\n");
+                        .returns("c\ts\tlo\thi\n" + rowsPerLoad + "\t" + expectedSumId + "\t" + expectedMinTs + "\t" + expectedMaxTs + "\n");
             }
             assertNoStagingDirsUnderDbRoot();
         });
