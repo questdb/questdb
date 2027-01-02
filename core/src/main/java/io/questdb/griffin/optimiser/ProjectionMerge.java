@@ -64,6 +64,16 @@ final class ProjectionMerge implements OptimiserPass {
     private final IntHashSet tmpIds;
     private final PlanRewriter columnProjectCollapses = this::collapseColumnProject;
     private ProjectPlan checkedProject;
+    private final ExpressionVisitor nonConstantProjectionCheck = expression -> {
+        if (expression instanceof ColumnExpression column) {
+            final int index = checkedProject.getOutput().getColumnIndexById(column.getColumnId());
+            assert index >= 0;
+            final BoundExpression projected = checkedProject.getExpressions().getQuick(index);
+            return projected instanceof ColumnExpression || (projected.getFunctionFlags() & BoundExpression.CONSTANT) == 0
+                    ? TreeWalk.CONTINUE : TreeWalk.STOP;
+        }
+        return TreeWalk.CONTINUE;
+    };
     private final ExpressionVisitor passedColumnCheck = expression -> {
         if (expression instanceof ColumnExpression column) {
             final int index = checkedProject.getOutput().getColumnIndexById(column.getColumnId());
@@ -501,6 +511,19 @@ final class ProjectionMerge implements OptimiserPass {
         return true;
     }
 
+    /**
+     * True when the expression reads a computed constant of the projection, whose substitution would leave an
+     * unfolded constant call or alter factory constness.
+     */
+    private boolean readsConstantProjection(BoundExpression expression, ProjectPlan project) {
+        checkedProject = project;
+        try {
+            return !expression.walk(nonConstantProjectionCheck);
+        } finally {
+            checkedProject = null;
+        }
+    }
+
     private LogicalPlan sortOverProject(ProjectPlan project, SortPlan sort) throws SqlException {
         for (int i = 0, n = sort.getColumnIds().size(); i < n; i++) {
             sort.getColumnIds().setQuick(i, project.getOutput().getColumnId(LogicalPlans.projectedUncastColumnIndex(project, sort.getColumnIds().getQuick(i))));
@@ -597,7 +620,8 @@ final class ProjectionMerge implements OptimiserPass {
         BoundExpression predicate = null;
         for (LogicalPlan plan = project.getChild(); plan != inner; plan = plan.inputAt(0)) {
             if (!(plan instanceof FilterPlan filter) || !LogicalPlans.isOrderIndependent(filter.getPredicate())
-                    || isKeyedOnComputedValue(filter.getPredicate(), inner)) {
+                    || isKeyedOnComputedValue(filter.getPredicate(), inner)
+                    || readsConstantProjection(filter.getPredicate(), inner)) {
                 return;
             }
             final BoundExpression substituted = context.getRewriter().trySubstituteProjection(filter.getPredicate(), inner);

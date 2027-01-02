@@ -179,7 +179,7 @@ public final class BoundExpressionRewriter implements Mutable {
         rewriteArguments.clear();
         columnRemap.of(null);
         projectionRemap.of(null, false);
-        projectionSubstitution.of(null);
+        projectionSubstitution.of(null, false);
         remappedCopy.of(null);
         rewrittenArguments.of(null, null, false);
         substitution.of(null, null);
@@ -551,6 +551,17 @@ public final class BoundExpressionRewriter implements Mutable {
     }
 
     /**
+     * Replaces each column with the expression the projection computes for it, marking every non-column replacement as
+     * a projected timestamp offset, see {@link FunctionExpression#isProjectedOffset}; null, for the caller to decline
+     * the rewrite, when the substitution deepens the expression past the limit, see {@link #isDeepened}. Callers must
+     * pass only expressions whose non-column replacements are valid timestamp offsets.
+     */
+    public @Nullable BoundExpression trySubstituteProjectedOffsets(BoundExpression expression, ProjectPlan projection) {
+        final BoundExpression substituted = map(expression, projectionSubstitution.of(projection, true), true);
+        return isDeepened(expression, substituted) ? null : substituted;
+    }
+
+    /**
      * Substitutes as {@link #substituteProjection} does; null, for the caller to decline the rewrite, when the
      * substitution deepens the expression past the limit, see {@link #isDeepened}.
      */
@@ -604,12 +615,12 @@ public final class BoundExpressionRewriter implements Mutable {
     }
 
     /**
-     * Replaces each column with the expression the projection computes for it: an input column or
-     * a timestamp offset. Each reference reads its own copy of the projected expression, so the projection keeps
-     * its own preparation.
+     * Replaces each column with the expression the projection computes for it, marking each valid projected timestamp
+     * offset replacement, see {@link TimestampOffsetFunctionFactory#isProjectedOffset}. Each reference reads its own
+     * copy of the projected expression, so the projection keeps its own preparation.
      */
     public BoundExpression substituteProjection(BoundExpression expression, ProjectPlan projection) {
-        return map(expression, projectionSubstitution.of(projection), true);
+        return map(expression, projectionSubstitution.of(projection, false), true);
     }
 
     /**
@@ -819,6 +830,9 @@ public final class BoundExpressionRewriter implements Mutable {
         convertTemporalText(call.getOverload(), arguments, call.getArgumentPositions(), call.isPolicyPredicate());
         final FunctionExpression rewritten = MonotonicTimestampFunctionFactory.recordOrderFacts(
                 functions.next().of(call, arguments, substitutedFlags(call, arguments)), constantArguments);
+        if (rewritten.isProjectedOffset() && !TimestampOffsetFunctionFactory.isProjectedOffset(rewritten)) {
+            rewritten.clearProjectedOffset();
+        }
         rewritten.copyFoldedSubqueriesFrom(call);
         return rewritten;
     }
@@ -1141,6 +1155,7 @@ public final class BoundExpressionRewriter implements Mutable {
 
     // Replaces each column with its own copy of the expression the projection computes for it.
     private final class ProjectionSubstitution extends ExpressionMap {
+        private boolean isStrictProjectedOffsets;
         private ProjectPlan projection;
 
         @Override
@@ -1162,13 +1177,19 @@ public final class BoundExpressionRewriter implements Mutable {
                 mapped.copyFoldedSubqueriesFrom(projectedColumn);
                 return mapped;
             }
-            final FunctionExpression mapped = ((FunctionExpression) copy(projected)).markProjectedOffset();
+            final BoundExpression mapped = copy(projected);
+            if (isStrictProjectedOffsets) {
+                ((FunctionExpression) mapped).markProjectedOffset();
+            } else if (mapped instanceof FunctionExpression call && TimestampOffsetFunctionFactory.isProjectedOffset(call)) {
+                call.markProjectedOffset();
+            }
             mapped.copyFoldedSubqueriesFrom(column);
             return mapped;
         }
 
-        private ProjectionSubstitution of(ProjectPlan projection) {
+        private ProjectionSubstitution of(ProjectPlan projection, boolean isStrictProjectedOffsets) {
             this.projection = projection;
+            this.isStrictProjectedOffsets = isStrictProjectedOffsets;
             return this;
         }
     }

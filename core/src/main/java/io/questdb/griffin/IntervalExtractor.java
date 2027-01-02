@@ -94,6 +94,20 @@ public final class IntervalExtractor implements Mutable {
         this.isNestedOffset = isNestedOffset;
     }
 
+    public static boolean isValidRangeBound(BoundExpression bound) {
+        if (bound instanceof ConstantExpression constant && constant.getSource() == null && constant.getLiteralText() != null) {
+            return false;
+        }
+        if (bound instanceof ColumnExpression || bound instanceof CursorExpression) {
+            return true;
+        }
+        return switch (ColumnType.tagOf(bound.getDataType())) {
+            case ColumnType.UNDEFINED, ColumnType.NULL, ColumnType.TIMESTAMP, ColumnType.DATE, ColumnType.STRING,
+                 ColumnType.SYMBOL, ColumnType.INT, ColumnType.LONG, ColumnType.VARCHAR -> true;
+            default -> false;
+        };
+    }
+
     public RuntimeIntrinsicIntervalModel build(int partitionBy) {
         assert timestampType != 0 : "interval extractor not initialized";
         intervals.of(timestampType, partitionBy, configuration);
@@ -153,6 +167,20 @@ public final class IntervalExtractor implements Mutable {
         return intervals.getStaticIntervals();
     }
 
+    /**
+     * Intersects a static {@code [lo, hi]} timestamp range into the accumulated intervals.
+     */
+    public void intersect(long lo, long hi) {
+        assert timestampType != 0 : "interval extractor not initialized";
+        intervals.intersect(lo, hi);
+        isIntrinsicFalse |= intervals.isEmptySet();
+    }
+
+    public void intersectEmpty() {
+        intervals.intersectEmpty();
+        isIntrinsicFalse = true;
+    }
+
     public boolean isIntrinsicFalse() {
         return isIntrinsicFalse;
     }
@@ -209,7 +237,10 @@ public final class IntervalExtractor implements Mutable {
         return null;
     }
 
-    private static boolean hasMixedProjectedOffsets(BoundExpression expression, FunctionExpression offset) {
+    private static boolean hasMixedProjectedOffsets(BoundExpression expression, FunctionExpression offset, int offsetColumnId) {
+        if (expression instanceof ColumnExpression column) {
+            return column.getColumnId() == offsetColumnId;
+        }
         if (!(expression instanceof FunctionExpression call)) {
             return false;
         }
@@ -217,7 +248,7 @@ public final class IntervalExtractor implements Mutable {
             return !isSameOffset(call, offset);
         }
         for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
-            if (hasMixedProjectedOffsets(call.argumentAt(i), offset)) {
+            if (hasMixedProjectedOffsets(call.argumentAt(i), offset, offsetColumnId)) {
                 return true;
             }
         }
@@ -374,15 +405,8 @@ public final class IntervalExtractor implements Mutable {
         if (bound instanceof ConstantExpression constant && constant.getSource() == null && constant.getLiteralText() != null) {
             throw SqlException.invalidDate(constant.getLiteralText(), bound.getPosition());
         }
-        if (bound instanceof ColumnExpression || bound instanceof CursorExpression) {
-            return;
-        }
-        switch (ColumnType.tagOf(bound.getDataType())) {
-            case ColumnType.UNDEFINED, ColumnType.NULL, ColumnType.TIMESTAMP, ColumnType.DATE, ColumnType.STRING,
-                 ColumnType.SYMBOL,
-                 ColumnType.INT, ColumnType.LONG, ColumnType.VARCHAR -> {
-            }
-            default -> throw SqlException.invalidDate(bound.getPosition());
+        if (!isValidRangeBound(bound)) {
+            throw SqlException.invalidDate(bound.getPosition());
         }
     }
 
@@ -676,11 +700,6 @@ public final class IntervalExtractor implements Mutable {
             return predicate;
         }
         return null;
-    }
-
-    private void intersectEmpty() {
-        intervals.intersectEmpty();
-        isIntrinsicFalse = true;
     }
 
     private BoundExpression intersectIn(
@@ -1067,12 +1086,13 @@ public final class IntervalExtractor implements Mutable {
             BoundExpressionRewriter rewriter,
             SqlExecutionContext executionContext
     ) throws SqlException {
-        if (hasMixedProjectedOffsets(predicate, outerOffset)) {
-            return predicate;
-        }
         FunctionExpression offset = outerOffset;
         while (offsetTimestamp(offset) instanceof FunctionExpression inner) {
             offset = inner;
+        }
+        final int offsetColumnId = ((ColumnExpression) offsetTimestamp(offset)).getColumnId();
+        if (offsetColumnId != timestampColumnId || hasMixedProjectedOffsets(predicate, outerOffset, offsetColumnId)) {
+            return predicate;
         }
         final TimestampDriver driver = ColumnType.getTimestampDriver(timestampType);
         final char unit = offsetUnit(offset);

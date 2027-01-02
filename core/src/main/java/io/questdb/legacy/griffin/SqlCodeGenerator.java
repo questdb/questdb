@@ -18989,9 +18989,9 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 }
             }
         }
-        if (tableToken.isLiveView() && !model.isUpdate()) {
-            // Wrap for read queries only; UPDATE goes through a different
-            // execution path that doesn't open the LV cursor. LiveViewRecordCursorFactory
+        if (tableToken.isLiveView() && !model.isUpdate() && !result.isEmpty()) {
+            // Wrap for non-empty read queries only; UPDATE and empty scans go through
+            // paths that don't open the LV cursor. LiveViewRecordCursorFactory
             // frees the base factory on its own constructor failure.
             return new LiveViewRecordCursorFactory(
                     executionContext.getCairoEngine(),

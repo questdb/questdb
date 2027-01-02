@@ -789,7 +789,10 @@ public class FunctionBinderDateTest extends AbstractCairoTest {
     public void testTimestampOffsetDeclaredByItsFactory() throws Exception {
         assertMemoryLeak(() -> {
             final FunctionParser parser = new FunctionParser(configuration, engine.getFunctionFactoryCache());
-            final OutputSchema input = new OutputSchema().add(71, "i", ColumnType.INT, true).add(72, "ts", ColumnType.TIMESTAMP_MICRO, true);
+            final OutputSchema input = new OutputSchema()
+                    .add(71, "i", ColumnType.INT, true)
+                    .add(72, "ts", ColumnType.TIMESTAMP_MICRO, true)
+                    .add(73, "u", ColumnType.CHAR, true);
             final ObjList<ExpressionNode> arguments = new ObjList<>();
             arguments.add(constant("'h'"));
             arguments.add(constant("-1"));
@@ -803,9 +806,50 @@ public class FunctionBinderDateTest extends AbstractCairoTest {
                 Assert.assertEquals("ts", TimestampOffsetFunctionFactory.argument(dateadd, offset.getOffsetTimestampIndex()).token);
             }
             try (FunctionBindingHarness binder = new FunctionBindingHarness(engine, parser)) {
-                final BoundExpression bound = binder.bind(call("dateadd", arguments), input, null, sqlExecutionContext);
+                final FunctionExpression bound = (FunctionExpression) binder.bind(call("dateadd", arguments), input, null, sqlExecutionContext);
                 Assert.assertNotNull(TimestampOffsetFunctionFactory.of(bound));
-                Assert.assertNull(TimestampOffsetFunctionFactory.of(binder.bind(binary("+", literal("ts"), literal("i")), input, null, sqlExecutionContext)));
+                Assert.assertTrue(TimestampOffsetFunctionFactory.isProjectedOffset(bound));
+
+                final FunctionExpression nonOffset = (FunctionExpression) binder.bind(binary("+", literal("ts"), literal("i")), input, null, sqlExecutionContext);
+                Assert.assertNull(TimestampOffsetFunctionFactory.of(nonOffset));
+                Assert.assertFalse(TimestampOffsetFunctionFactory.isProjectedOffset(nonOffset));
+
+                final ObjList<ExpressionNode> dynamicUnitArgs = new ObjList<>();
+                dynamicUnitArgs.add(literal("u"));
+                dynamicUnitArgs.add(constant("-1"));
+                dynamicUnitArgs.add(literal("ts"));
+                Assert.assertFalse(TimestampOffsetFunctionFactory.isProjectedOffset(
+                        (FunctionExpression) binder.bind(call("dateadd", dynamicUnitArgs), input, null, sqlExecutionContext)));
+
+                final ObjList<ExpressionNode> dynamicStrideArgs = new ObjList<>();
+                dynamicStrideArgs.add(constant("'h'"));
+                dynamicStrideArgs.add(literal("i"));
+                dynamicStrideArgs.add(literal("ts"));
+                Assert.assertFalse(TimestampOffsetFunctionFactory.isProjectedOffset(
+                        (FunctionExpression) binder.bind(call("dateadd", dynamicStrideArgs), input, null, sqlExecutionContext)));
+
+                final ObjList<ExpressionNode> constTimestampArgs = new ObjList<>();
+                constTimestampArgs.add(constant("'h'"));
+                constTimestampArgs.add(constant("-1"));
+                constTimestampArgs.add(call("now", new ObjList<>()));
+                Assert.assertFalse(TimestampOffsetFunctionFactory.isProjectedOffset(
+                        (FunctionExpression) binder.bind(call("dateadd", constTimestampArgs), input, null, sqlExecutionContext)));
+
+                final ObjList<BoundExpression> nonColumnArgs = new ObjList<>();
+                nonColumnArgs.add(bound.argumentAt(0));
+                nonColumnArgs.add(bound.argumentAt(1));
+                nonColumnArgs.add(ConstantExpression.FACTORY.newInstance().ofTimestamp(0L, ColumnType.TIMESTAMP_MICRO, 0));
+                Assert.assertFalse(TimestampOffsetFunctionFactory.isProjectedOffset(
+                        FunctionExpression.FACTORY.newInstance().of(bound, nonColumnArgs, bound.getFunctionFlags())));
+
+                final ObjList<ExpressionNode> nestedArgs = new ObjList<>();
+                nestedArgs.add(constant("'h'"));
+                nestedArgs.add(constant("2"));
+                nestedArgs.add(call("dateadd", arguments));
+                final FunctionExpression nested = (FunctionExpression) binder.bind(call("dateadd", nestedArgs), input, null, sqlExecutionContext);
+                Assert.assertFalse(TimestampOffsetFunctionFactory.isProjectedOffset(nested));
+                ((FunctionExpression) nested.argumentAt(2)).markProjectedOffset();
+                Assert.assertTrue(TimestampOffsetFunctionFactory.isProjectedOffset(nested));
             }
             // The time zone overload adds its stride in local time, and declares no offset.
             arguments.add(constant("'Europe/Berlin'"));

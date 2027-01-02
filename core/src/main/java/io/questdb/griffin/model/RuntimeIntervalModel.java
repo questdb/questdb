@@ -34,6 +34,7 @@ import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.ScalarSubQueryUtils;
+import io.questdb.griffin.engine.functions.constants.TimestampConstant;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.std.IntList;
@@ -43,10 +44,17 @@ import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.str.StringSink;
+import org.jetbrains.annotations.Nullable;
 
 import static io.questdb.griffin.model.IntervalUtils.STATIC_LONGS_PER_DYNAMIC_INTERVAL;
 
 public class RuntimeIntervalModel implements RuntimeIntrinsicIntervalModel {
+    /**
+     * Inert placeholder used by {@link io.questdb.griffin.IntervalAnalysis} for an upper-bound-only
+     * monotonic timestamp inverter so {@link #hasLowerBoundConstraint(LongList, ObjList)} can
+     * distinguish it from lower-bounded inverters without allocating a function.
+     */
+    public static final Function MONOTONIC_UPPER_ONLY_PLACEHOLDER = new TimestampConstant(Numbers.LONG_NULL, ColumnType.TIMESTAMP_MICRO);
     private static final Log LOG = LogFactory.getLog(RuntimeIntervalModel.class);
     private final ComparedInstant comparedInstant = new ComparedInstant();
     // Parse positions of cursor functions and interval text, in encounter order: a cursor scalar
@@ -105,6 +113,69 @@ public class RuntimeIntervalModel implements RuntimeIntrinsicIntervalModel {
         return floorMethod.floor(intervals.getQuick(0)) == floorMethod.floor(intervals.getLast());
     }
 
+    /**
+     * Returns true when an interval model with the given encoded {@code intervals} and
+     * {@code dynamicRangeList} can constrain the lower bound above {@link Numbers#LONG_NULL}
+     * (or yield an empty interval set). Upper-bound-only and pure-subtraction models return false
+     * so callers can skip pointless lower-bound pushdown.
+     */
+    public static boolean hasLowerBoundConstraint(LongList intervals, @Nullable ObjList<Function> dynamicRangeList) {
+        final int size = intervals.size();
+        if (size == 0) {
+            return true;
+        }
+        final int dynamicCount = dynamicRangeList != null ? dynamicRangeList.size() : 0;
+        final int dynamicStart = size - dynamicCount * STATIC_LONGS_PER_DYNAMIC_INTERVAL;
+        // Static prefix intervals are sorted ascending and non-overlapping, so index 0 holds the minimum lo.
+        boolean hasAccumulated = dynamicStart > 0;
+        boolean isLowerBounded = hasAccumulated && intervals.getQuick(0) > Numbers.LONG_NULL;
+
+        int dynamicIndex = 0;
+        for (int i = dynamicStart; i < size; i += STATIC_LONGS_PER_DYNAMIC_INTERVAL) {
+            final Function dynamicFunction = dynamicRangeList.getQuick(dynamicIndex);
+            dynamicIndex++;
+            final short operation = IntervalUtils.getEncodedOperation(intervals, i);
+            final boolean isEntryLowerBounded;
+            switch (dynamicFunction) {
+                case null -> {
+                    isEntryLowerBounded = IntervalUtils.decodeIntervalLo(intervals, i) > Numbers.LONG_NULL;
+                    if (operation == IntervalOperation.INTERSECT_INTERVALS) {
+                        // Encoded static interval sets are sorted ascending; index i holds the minimum lo.
+                        final int intervalCount = IntervalUtils.decodePeriod(intervals, i);
+                        assert intervalCount > 0;
+                        i += (intervalCount - 1) * STATIC_LONGS_PER_DYNAMIC_INTERVAL;
+                        dynamicIndex += intervalCount - 1;
+                    }
+                }
+                case CompiledTickExpression ignored -> isEntryLowerBounded = true;
+                case Function f when f == MONOTONIC_UPPER_ONLY_PLACEHOLDER -> isEntryLowerBounded = false;
+                default -> {
+                    final short dynamicHiLo = IntervalUtils.getEncodedDynamicIndicator(intervals, i);
+                    if (dynamicHiLo == IntervalDynamicIndicator.IS_LO_SEPARATE_DYNAMIC) {
+                        i += STATIC_LONGS_PER_DYNAMIC_INTERVAL;
+                        dynamicIndex++;
+                        isEntryLowerBounded = true;
+                    } else {
+                        isEntryLowerBounded = dynamicHiLo != IntervalDynamicIndicator.IS_HI_DYNAMIC
+                                || IntervalUtils.decodeIntervalLo(intervals, i) > Numbers.LONG_NULL;
+                    }
+                }
+            }
+            switch (operation) {
+                case IntervalOperation.UNION ->
+                        isLowerBounded = hasAccumulated ? (isLowerBounded && isEntryLowerBounded) : isEntryLowerBounded;
+                case IntervalOperation.INTERSECT, IntervalOperation.INTERSECT_BETWEEN,
+                     IntervalOperation.INTERSECT_INTERVALS -> isLowerBounded |= isEntryLowerBounded;
+                default -> {
+                    // SUBTRACT, SUBTRACT_BETWEEN, SUBTRACT_INTERVALS cannot constrain the lower bound
+                    // above LONG_NULL on their own and preserve any lower bound already established.
+                }
+            }
+            hasAccumulated = true;
+        }
+        return isLowerBounded;
+    }
+
     @Override
     public boolean allIntervalsHitOnePartition() {
         return allIntervalsHitOnePartition(timestampDriver, partitionBy, intervals, isStatic());
@@ -151,6 +222,12 @@ public class RuntimeIntervalModel implements RuntimeIntrinsicIntervalModel {
             intervalPlanGeneration = -currentIntervalPlanGeneration;
         }
         return outIntervals;
+    }
+
+    @Override
+    public void clearIntervalPlanState() {
+        intervalPlanContext = null;
+        intervalPlanGeneration = 0;
     }
 
     @Override
@@ -226,7 +303,7 @@ public class RuntimeIntervalModel implements RuntimeIntrinsicIntervalModel {
         }
     }
 
-    private static void valTs(PlanSink sink, TimestampDriver driver, long l) {
+    static void valTs(PlanSink sink, TimestampDriver driver, long l) {
         if (l == Numbers.LONG_NULL) {
             sink.val("MIN");
         } else if (l == Long.MAX_VALUE) {

@@ -24,6 +24,7 @@
 
 package io.questdb.test.cutlass.pgwire;
 
+import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
 import org.junit.Assert;
 
@@ -113,6 +114,43 @@ final class RawPGClient implements AutoCloseable {
         body.put(portalBytes);
         body.putInt(0);
         send('E', body);
+    }
+
+    /**
+     * Parses with unspecified parameter OIDs (0), sends Describe('S'), binds all parameters in
+     * text format, executes, and returns parameter OIDs, column OIDs, and text rows.
+     */
+    QueryResult parseDescribeBindExecute(String sql, String... paramTexts) throws IOException {
+        final int paramCount = paramTexts.length;
+        sendParse("", sql, paramCount, paramCount, 0);
+        describeStatement("");
+        sendBindStrings("", "", paramTexts);
+        execute("");
+        sync();
+
+        QueryResult result = new QueryResult();
+        byte[] type = new byte[1];
+        String error = null;
+        while (true) {
+            byte[] body = readMessage(type);
+            switch (type[0]) {
+                case 't' -> readParameterDescription(body, result.paramOids);
+                case 'T' -> {
+                    result.columnOids.clear();
+                    readRowDescription(body, result.columnOids);
+                }
+                case 'D' -> result.rows.add(readDataRow(body));
+                case 'E' -> error = new String(body, StandardCharsets.UTF_8).replace('\0', '|');
+                case 'Z' -> {
+                    if (error != null) {
+                        Assert.fail("server returned an error: " + error);
+                    }
+                    return result;
+                }
+                default -> {
+                }
+            }
+        }
     }
 
     ObjList<ObjList<String>> query(String sql, short[] resultFormats) throws IOException {
@@ -471,6 +509,30 @@ final class RawPGClient implements AutoCloseable {
         return 5;
     }
 
+    private static void readParameterDescription(byte[] body, IntList outOids) {
+        ByteBuffer bb = ByteBuffer.wrap(body);
+        int count = bb.getShort() & 0xffff;
+        for (int i = 0; i < count; i++) {
+            outOids.add(bb.getInt());
+        }
+    }
+
+    private static void readRowDescription(byte[] body, IntList outOids) {
+        ByteBuffer bb = ByteBuffer.wrap(body);
+        int count = bb.getShort() & 0xffff;
+        for (int i = 0; i < count; i++) {
+            while (bb.get() != 0) {
+                // skip column name
+            }
+            bb.getInt();   // table OID
+            bb.getShort(); // column attr number
+            outOids.add(bb.getInt()); // type OID
+            bb.getShort(); // type size
+            bb.getInt();   // type modifier
+            bb.getShort(); // format code
+        }
+    }
+
     private void bindResultFormats(short[] resultFormats) throws IOException {
         ByteBuffer body = ByteBuffer.allocate(64 + 2 * resultFormats.length);
         body.put((byte) 0);           // unnamed portal
@@ -596,5 +658,11 @@ final class RawPGClient implements AutoCloseable {
                 Assert.fail("startup failed: " + new String(body, StandardCharsets.UTF_8));
             }
         }
+    }
+
+    static final class QueryResult {
+        final IntList columnOids = new IntList();
+        final IntList paramOids = new IntList();
+        final ObjList<ObjList<String>> rows = new ObjList<>();
     }
 }

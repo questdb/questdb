@@ -144,7 +144,7 @@ public class LiveViewRecordCursorFactory extends AbstractRecordCursorFactory {
         this.base = base;
         this.timestampColumnIndex = base.getMetadata().getTimestampIndex();
         try {
-            this.inMemRoutable = isInMemRoutable(base);
+            this.inMemRoutable = !base.isEmpty() && isInMemRoutable(base);
         } catch (Throwable th) {
             Misc.free(base, th);
             throw th;
@@ -171,6 +171,9 @@ public class LiveViewRecordCursorFactory extends AbstractRecordCursorFactory {
 
     @Override
     public RecordCursor getCursor(SqlExecutionContext executionContext) throws SqlException {
+        if (base.isEmpty()) {
+            return base.getCursor(executionContext);
+        }
         final LiveViewInstance instance = engine.getLiveViewRegistry().getViewInstance(liveViewToken.getTableName());
         // seam routing assumes the disk scan yields rows in ascending timestamp
         // order. The LV table has a designated timestamp, so a forward scan is
@@ -518,6 +521,11 @@ public class LiveViewRecordCursorFactory extends AbstractRecordCursorFactory {
             }
             // null asks for a retry; see getPageFrameCursor.
         }
+    }
+
+    @Override
+    public boolean isEmpty() {
+        return base.isEmpty();
     }
 
     @Override
