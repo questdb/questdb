@@ -935,6 +935,26 @@ public class Round4PqReadExprScanWindowFixesTest extends AbstractCairoTest {
                                 c\tmn\tmx
                                 300\t1\t300
                                 """);
+
+                // Deep diamond shared-plan DAG (2^25 paths via ReadPlan) joined to a scan must compile in linear time.
+                String diamondProbe = "SELECT s FROM t_ord_empty";
+                for (int i = 1; i <= 25; i++) {
+                    final String alias = "d" + i;
+                    diamondProbe = "SELECT " + alias + ".s FROM (" + diamondProbe + ") " + alias
+                            + " WHERE (SELECT count() FROM t_ord_empty e WHERE e.s != " + alias + ".s) >= 0";
+                }
+                assertQuery("SELECT top.s, l.id FROM (" + diamondProbe + ") top JOIN t_ord_l l ON top.s = l.s")
+                        .assertsPlanContaining("Hash Join");
+
+                // Materialized CTE diamond UNION ALL joined to a scan must also stay fast and deterministic.
+                final StringBuilder cteDiamondSql = new StringBuilder("WITH c0 AS MATERIALIZED (SELECT s FROM t_ord_empty)");
+                for (int i = 1; i <= 8; i++) {
+                    cteDiamondSql.append(", c").append(i)
+                            .append(" AS MATERIALIZED (SELECT s FROM c").append(i - 1)
+                            .append(" UNION ALL SELECT s FROM c").append(i - 1).append(')');
+                }
+                cteDiamondSql.append(" SELECT c8.s, l.id FROM c8 JOIN t_ord_l l ON c8.s = l.s");
+                assertQuery(cteDiamondSql.toString()).assertsPlanContaining("Hash Join");
             });
 
             execute("DROP TABLE t_ord_np");

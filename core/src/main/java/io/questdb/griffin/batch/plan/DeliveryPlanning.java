@@ -74,6 +74,8 @@ final class DeliveryPlanning implements Mutable {
     private final ObjObjHashMap<LogicalPlan, BatchDelivery> propagated = new ObjObjHashMap<>();
     // strictest delivery demanded by any ReadPlan targeting each shared producer
     private final ObjObjHashMap<LogicalPlan, BatchDelivery> readerDeliveries = new ObjObjHashMap<>();
+    // memoized conjunctive total-order results for shared CTE DAGs (0 = false, 1 = true)
+    private final ObjIntHashMap<LogicalPlan> totalOrders = new ObjIntHashMap<>();
     // shared producers whose merged delivery became strictly stronger after their initial visit
     private final ObjList<LogicalPlan> upgradedTargets = new ObjList<>();
     // the sort that the LIMIT the pass passed last bounds, a Top K
@@ -86,6 +88,7 @@ final class DeliveryPlanning implements Mutable {
         orders.clear();
         propagated.clear();
         readerDeliveries.clear();
+        totalOrders.clear();
         upgradedTargets.clear();
         boundedSort = null;
         observedCache = null;
@@ -102,10 +105,15 @@ final class DeliveryPlanning implements Mutable {
     /**
      * Whether every input branch of {@code plan} has a reproducible total row order. Unlike {@link #outputOrder},
      * which uses disjunction ({@link OutputOrder#or}) for delivery eligibility, this check is strictly conjunctive
-     * across {@code UNION ALL}, {@link GuardedReadPlan}, and multi-side joins.
+     * across {@code UNION ALL}, {@link GuardedReadPlan}, and multi-side joins. Memoized in {@link #totalOrders}
+     * so shared CTE DAGs traverse in O(V + E).
      */
     boolean hasTotalOrder(LogicalPlan plan) {
-        return switch (plan) {
+        final int cached = totalOrders.get(plan);
+        if (cached >= 0) {
+            return cached != 0;
+        }
+        final boolean ordered = switch (plan) {
             case ReadPlan read -> hasTotalOrder(read.getTarget());
             case GuardedReadPlan read -> hasTotalOrder(read.getFiltered()) && hasTotalOrder(read.getOpen());
             case AggregatePlan aggregate -> aggregate.getGroupingExpressions().size() == 0
@@ -121,27 +129,7 @@ final class DeliveryPlanning implements Mutable {
             case JoinPlan join -> joinHasTotalOrder(join);
             default -> true;
         };
-    }
-
-    private boolean joinHasTotalOrder(JoinPlan join) {
-        final ObjList<JoinInput> steps = join.getOrderedInputs();
-        boolean ordered = hasTotalOrder(steps.getQuick(0).getInput());
-        for (int i = 1, n = steps.size(); i < n; i++) {
-            final JoinInput step = steps.getQuick(i);
-            if (step.getJoinType() == JoinKind.UNNEST) {
-                continue;
-            }
-            if (step.getJoinType().isTemporal() || step.isMarkout()) {
-                ordered = ordered && hasTotalOrder(step.getInput());
-                continue;
-            }
-            switch (JoinStepRules.buildSide(steps, i, observedCache)) {
-                case MASTER -> ordered = hasTotalOrder(step.getInput());
-                case SMALLER -> ordered = ordered && hasTotalOrder(step.getInput());
-                case FIXED_MASTER, SLAVE -> {
-                }
-            }
-        }
+        totalOrders.put(plan, ordered ? 1 : 0);
         return ordered;
     }
 
@@ -216,6 +204,28 @@ final class DeliveryPlanning implements Mutable {
         return BatchAggregateCompiler.readsTokens(aggregate.getAggregates())
                 ? BatchDelivery.sequenced(GROUP_BY, "which compares the row ids of first and last values", isSingleGroup)
                 : BatchDelivery.unordered(GROUP_BY, "which reads no order");
+    }
+
+    private boolean joinHasTotalOrder(JoinPlan join) {
+        final ObjList<JoinInput> steps = join.getOrderedInputs();
+        boolean ordered = hasTotalOrder(steps.getQuick(0).getInput());
+        for (int i = 1, n = steps.size(); i < n; i++) {
+            final JoinInput step = steps.getQuick(i);
+            if (step.getJoinType() == JoinKind.UNNEST) {
+                continue;
+            }
+            if (step.getJoinType().isTemporal() || step.isMarkout()) {
+                ordered = ordered && hasTotalOrder(step.getInput());
+                continue;
+            }
+            switch (JoinStepRules.buildSide(steps, i, observedCache)) {
+                case MASTER -> ordered = hasTotalOrder(step.getInput());
+                case SMALLER -> ordered = ordered && hasTotalOrder(step.getInput());
+                case FIXED_MASTER, SLAVE -> {
+                }
+            }
+        }
+        return ordered;
     }
 
     private OutputOrder joinOutputOrder(JoinPlan join) {

@@ -311,7 +311,7 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
     /**
      * Whether {@link #createColumn(int, int, int, boolean)} supports {@code columnType} directly without metadata.
      */
-    static boolean canCreateColumn(int columnType) {
+    public static boolean canCreateColumn(int columnType) {
         return switch (ColumnType.tagOf(columnType)) {
             case ColumnType.BOOLEAN, ColumnType.BYTE, ColumnType.SHORT, ColumnType.CHAR, ColumnType.INT,
                  ColumnType.LONG, ColumnType.FLOAT, ColumnType.DOUBLE, ColumnType.STRING, ColumnType.ARRAY_STRING,
