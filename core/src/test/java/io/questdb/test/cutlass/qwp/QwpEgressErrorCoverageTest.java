@@ -452,43 +452,53 @@ public class QwpEgressErrorCoverageTest extends AbstractQwpBootstrapTest {
                     keyBytes[i] = (byte) (i * 31);
                 }
                 String wsKey = Base64.getEncoder().encodeToString(keyBytes);
-                final LogCapture capture = new LogCapture();
-                capture.start();
-                try (Socket socket = new Socket("127.0.0.1", HTTP_PORT)) {
-                    socket.setSoTimeout(5_000);
-                    final ByteArrayOutputStream req = new ByteArrayOutputStream();
-                    req.write(("GET /read/v1 HTTP/1.1\r\n" +
-                            "Host: 127.0.0.1:" + HTTP_PORT + "\r\n" +
-                            "Upgrade: websocket\r\n" +
-                            "Connection: Upgrade\r\n" +
-                            "Sec-WebSocket-Key: " + wsKey + "\r\n" +
-                            "Sec-WebSocket-Version: 13\r\n" +
-                            "X-QWP-Client-Id: bad").getBytes(StandardCharsets.UTF_8));
-                    req.write(new byte[]{(byte) 0xE9, (byte) 0xC3});
-                    req.write("\r\n\r\n".getBytes(StandardCharsets.UTF_8));
+                // Test both a low single-nibble byte (0x0F -> 0x0f, pinning $hex 2-digit padding)
+                // and a high-bit negative byte (0xFE -> 0xfe, pinning & 0xFF unsigned masking).
+                final byte[] unknownKinds = new byte[]{0x0F, (byte) 0xFE};
+                final String[] expectedKinds = new String[]{", kind=0x0f]", ", kind=0xfe]"};
+                for (int k = 0; k < unknownKinds.length; k++) {
+                    final LogCapture capture = new LogCapture();
+                    capture.start();
+                    try (Socket socket = new Socket("127.0.0.1", HTTP_PORT)) {
+                        socket.setSoTimeout(5_000);
+                        final ByteArrayOutputStream req = new ByteArrayOutputStream();
+                        req.write(("GET /read/v1 HTTP/1.1\r\n" +
+                                "Host: 127.0.0.1:" + HTTP_PORT + "\r\n" +
+                                "Upgrade: websocket\r\n" +
+                                "Connection: Upgrade\r\n" +
+                                "Sec-WebSocket-Key: " + wsKey + "\r\n" +
+                                "Sec-WebSocket-Version: 13\r\n" +
+                                "X-QWP-Client-Id: bad").getBytes(StandardCharsets.UTF_8));
+                        req.write(new byte[]{(byte) 0xE9, (byte) 0xC3});
+                        req.write("\r\n\r\n".getBytes(StandardCharsets.UTF_8));
 
-                    final OutputStream out = socket.getOutputStream();
-                    out.write(req.toByteArray());
-                    out.flush();
+                        final OutputStream out = socket.getOutputStream();
+                        out.write(req.toByteArray());
+                        out.flush();
 
-                    final BufferedReader reader = new BufferedReader(
-                            new InputStreamReader(socket.getInputStream(), StandardCharsets.UTF_8));
-                    final String statusLine = reader.readLine();
-                    Assert.assertNotNull("server must reply with 101", statusLine);
-                    TestUtils.assertContains(statusLine, "101");
-                    String line;
-                    while ((line = reader.readLine()) != null && !line.isEmpty()) {
-                        // consume upgrade headers
+                        final BufferedReader reader = new BufferedReader(
+                                new InputStreamReader(socket.getInputStream(), StandardCharsets.UTF_8));
+                        final String statusLine = reader.readLine();
+                        Assert.assertNotNull("server must reply with 101", statusLine);
+                        TestUtils.assertContains(statusLine, "101");
+                        String line;
+                        while ((line = reader.readLine()) != null && !line.isEmpty()) {
+                            // consume upgrade headers
+                        }
+                        capture.waitFor(", clientId=bad\\xE9\\xC3,");
+
+                        // Send a masked 1-byte binary WebSocket frame with unknown msg_kind.
+                        // FIN=1, opcode=2 (binary) -> 0x82; MASK=1, len=1 -> 0x81; mask={0,0,0,0}; payload=unknownKinds[k].
+                        out.write(new byte[]{(byte) 0x82, (byte) 0x81, 0, 0, 0, 0, unknownKinds[k]});
+                        out.flush();
+                        capture.waitFor(expectedKinds[k]);
+                        // Drain any server HELLO frame buffered ahead of the disconnect and verify EOF (no timeout).
+                        while (reader.read() != -1) {
+                            // keep draining until server closes socket
+                        }
+                    } finally {
+                        capture.stop();
                     }
-                    capture.waitFor(", clientId=bad\\xE9\\xC3,");
-
-                    // Send a masked 1-byte binary WebSocket frame with unknown msg_kind 0x0F.
-                    // FIN=1, opcode=2 (binary) -> 0x82; MASK=1, len=1 -> 0x81; mask={0,0,0,0}; payload=0x0F.
-                    out.write(new byte[]{(byte) 0x82, (byte) 0x81, 0, 0, 0, 0, 0x0F});
-                    out.flush();
-                    capture.waitFor(", kind=0x0f]");
-                } finally {
-                    capture.stop();
                 }
             }
         });

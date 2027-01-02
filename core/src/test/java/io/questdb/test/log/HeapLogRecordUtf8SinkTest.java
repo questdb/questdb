@@ -31,7 +31,9 @@ import io.questdb.log.LogRecordUtf8Sink;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Rnd;
 import io.questdb.std.Unsafe;
+import io.questdb.std.str.DirectUtf8String;
 import io.questdb.std.str.StringSink;
+import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8String;
 import io.questdb.std.str.Utf8s;
 import io.questdb.test.tools.TestUtils;
@@ -143,6 +145,101 @@ public class HeapLogRecordUtf8SinkTest {
         Assert.assertEquals(16 - LogRecordUtf8Sink.EOL_LENGTH, staging.size());
         staging.putEOL();
         Assert.assertEquals(16, staging.size());
+    }
+
+    @Test
+    public void testPutSafeMatchesUtf8sPutSafeAndIsBounded() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final Rnd rnd = TestUtils.generateRandom(LOG);
+            final int maxCapacity = 96;
+            final long nativePtr = Unsafe.malloc(maxCapacity, MemoryTag.NATIVE_DEFAULT);
+            final long srcPtr = Unsafe.malloc(maxCapacity * 4L, MemoryTag.NATIVE_DEFAULT);
+            final byte[] sampleBytes = new byte[]{
+                    0x00, 0x09, 0x0A, 0x0D, 0x1F, ' ', 'a', 'Z', '~', 0x7F,
+                    (byte) 0x80, (byte) 0xC0, (byte) 0xC3, (byte) 0xA9, (byte) 0xE2, (byte) 0x82, (byte) 0xAC,
+                    (byte) 0xED, (byte) 0xA0, (byte) 0x80, (byte) 0xF0, (byte) 0x9F, (byte) 0x98, (byte) 0x80,
+                    (byte) 0xFF
+            };
+            try {
+                final HeapLogRecordUtf8Sink heap = new HeapLogRecordUtf8Sink(maxCapacity);
+                final DirectUtf8String dus = new DirectUtf8String();
+                for (int iteration = 0; iteration < 5_000; iteration++) {
+                    final int capacity = 4 + rnd.nextInt(maxCapacity - 4);
+                    final LogRecordUtf8Sink expected = new LogRecordUtf8Sink(nativePtr, capacity);
+                    heap.of(capacity);
+
+                    final int opCount = 1 + rnd.nextInt(4);
+                    for (int op = 0; op < opCount; op++) {
+                        final int len = rnd.nextInt(40);
+                        final byte[] bytes = new byte[len];
+                        for (int i = 0; i < len; i++) {
+                            final byte b = sampleBytes[rnd.nextInt(sampleBytes.length)];
+                            bytes[i] = b;
+                            Unsafe.putByte(srcPtr + i, b);
+                        }
+                        switch (rnd.nextInt(3)) {
+                            case 0 -> {
+                                Utf8s.putSafe(srcPtr, srcPtr + len, expected);
+                                heap.putSafe(srcPtr, srcPtr + len);
+                            }
+                            case 1 -> {
+                                dus.of(srcPtr, srcPtr + len);
+                                Utf8s.putSafe(dus, expected);
+                                heap.putSafe(dus);
+                            }
+                            default -> {
+                                final Utf8String seq = new Utf8String(bytes, false);
+                                Utf8s.putSafe(seq, expected);
+                                heap.putSafe(seq);
+                            }
+                        }
+                        assertSameBytes(expected, heap, iteration);
+                    }
+                    expected.putEOL();
+                    heap.putEOL();
+                    assertSameBytes(expected, heap, iteration);
+                    Assert.assertTrue(Utf8s.validateUtf8(heap) > -1);
+                }
+
+                // Oversized printable ASCII and invalid-byte Utf8Sequences must stop reading
+                // once capacity is reached (O(min(N, capacity)), never O(N)).
+                final int cap = 64;
+                final int payloadMax = cap - LogRecordUtf8Sink.EOL_LENGTH;
+                for (byte fillByte : new byte[]{'a', (byte) 0xFF, '\n'}) {
+                    final int[] byteAtCalls = new int[1];
+                    final Utf8Sequence oversized = new Utf8Sequence() {
+                        @Override
+                        public @NotNull CharSequence asAsciiCharSequence() {
+                            throw new UnsupportedOperationException();
+                        }
+
+                        @Override
+                        public byte byteAt(int index) {
+                            byteAtCalls[0]++;
+                            return fillByte;
+                        }
+
+                        @Override
+                        public int size() {
+                            return 100_000;
+                        }
+                    };
+                    heap.of(cap);
+                    heap.putSafe(oversized);
+                    Assert.assertTrue("expected bounded reads, got " + byteAtCalls[0], byteAtCalls[0] <= payloadMax + 4);
+                    Assert.assertTrue(Utf8s.validateUtf8(heap) > -1);
+                }
+
+                // Null and empty inputs are no-ops.
+                heap.of(cap);
+                heap.putSafe((Utf8Sequence) null);
+                heap.putSafe(srcPtr, srcPtr);
+                Assert.assertEquals(0, heap.size());
+            } finally {
+                Unsafe.free(nativePtr, maxCapacity, MemoryTag.NATIVE_DEFAULT);
+                Unsafe.free(srcPtr, maxCapacity * 4L, MemoryTag.NATIVE_DEFAULT);
+            }
+        });
     }
 
     @Test

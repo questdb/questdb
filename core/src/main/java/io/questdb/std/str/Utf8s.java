@@ -1913,7 +1913,7 @@ public final class Utf8s {
         putPrintableOrHexByte(b4, sink);
     }
 
-    private static void putHexByte(byte b, @NotNull CharSink<?> sink) {
+    public static void putHexByte(byte b, @NotNull CharSink<?> sink) {
         sink.putAscii('\\');
         sink.putAscii('x');
         sink.putAscii(HEX_CHARS[(b & 0xFF) >>> 4]);
@@ -1946,7 +1946,7 @@ public final class Utf8s {
         return i;
     }
 
-    private static long putMultibyteSafe(long lo, long hi, byte b, @NotNull CharSink<?> sink) {
+    public static long putMultibyteSafe(long lo, long hi, byte b, @NotNull CharSink<?> sink) {
         if (b >> 5 == -2 && (b & 30) != 0) {
             return putUpTo2BytesSafe(lo, hi, b, sink);
         }
@@ -1959,7 +1959,7 @@ public final class Utf8s {
         return putInvalidBytes(lo, hi, b, sink);
     }
 
-    private static int putMultibyteSafe(@NotNull Utf8Sequence source, int lo, int hi, byte b, @NotNull CharSink<?> sink) {
+    public static int putMultibyteSafe(@NotNull Utf8Sequence source, int lo, int hi, byte b, @NotNull CharSink<?> sink) {
         if (b >> 5 == -2 && (b & 30) != 0) {
             return putUpTo2BytesSafe(source, lo, hi, b, sink);
         }

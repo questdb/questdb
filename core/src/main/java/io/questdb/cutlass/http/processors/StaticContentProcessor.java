@@ -163,7 +163,7 @@ public class StaticContentProcessor implements HttpRequestProcessor, HttpRequest
                 send(context, lpsz, headers.getUrlParam(URL_PARAM_ATTACHMENT) != null);
                 return;
             } else {
-                logInfoWithFd(context).$("not found [path=").$(path).$(']').$();
+                logInfoWithFd(context).$("not found [path=").$safe(path).$(']').$();
             }
         }
 
@@ -235,7 +235,7 @@ public class StaticContentProcessor implements HttpRequestProcessor, HttpRequest
         TelemetryTask.store(telemetry, TelemetryOrigin.HTTP, TelemetryEvent.HTTP_STATIC_CONTENT);
         int n = Utf8s.lastIndexOfAscii(path, '.');
         if (n == -1) {
-            logInfoWithFd(context).$("missing extension [file=").$(path).$(']').$();
+            logInfoWithFd(context).$("missing extension [file=").$safe(path).$(']').$();
             sendStatusTextContent(context, 404);
             return;
         }
@@ -289,7 +289,7 @@ public class StaticContentProcessor implements HttpRequestProcessor, HttpRequest
 
             state.fd = ff.openRO(path);
             if (state.fd == -1) {
-                LOG.info().$("Cannot open file: ").$(path).$();
+                LOG.info().$("Cannot open file: ").$safe(path).$();
                 sendStatusTextContent(context, 404);
                 return;
             }
@@ -334,7 +334,7 @@ public class StaticContentProcessor implements HttpRequestProcessor, HttpRequest
     ) throws PeerDisconnectedException, PeerIsSlowToReadException {
         long fd = ff.openRO(path);
         if (fd == -1) {
-            LOG.info().$("Cannot open file: ").$(path).$('(').$(ff.errno()).$(')').$();
+            LOG.info().$("Cannot open file: ").$safe(path).$('(').$(ff.errno()).$(')').$();
             sendStatusTextContent(context, 404);
         } else {
             StaticContentProcessorState h = LV.get(context);

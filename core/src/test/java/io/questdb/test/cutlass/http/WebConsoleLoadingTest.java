@@ -34,12 +34,19 @@ import io.questdb.client.cutlass.http.client.HttpClientFactory;
 import io.questdb.client.std.str.Utf8String;
 import io.questdb.test.AbstractBootstrapTest;
 import io.questdb.test.TestServerMain;
+import io.questdb.test.tools.LogCapture;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
 
+import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
 import java.net.HttpURLConnection;
+import java.net.Socket;
+import java.nio.charset.StandardCharsets;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
@@ -95,6 +102,43 @@ public class WebConsoleLoadingTest extends AbstractBootstrapTest {
     }
 
     @Test
+    public void testInvalidUtf8UrlAndIfNoneMatchLogSafely() throws Exception {
+        final LogCapture capture = new LogCapture();
+        TestUtils.assertMemoryLeak(() -> {
+            capture.start();
+            try (final TestServerMain serverMain = startWithEnvVariables()) {
+                serverMain.start();
+
+                final ByteArrayOutputStream notFoundReq = new ByteArrayOutputStream();
+                notFoundReq.write("GET /bad".getBytes(StandardCharsets.US_ASCII));
+                notFoundReq.write(0xE9);
+                notFoundReq.write("path.txt HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+                Assert.assertEquals("HTTP/1.1 404 Not Found", sendRawHttpAndReadStatusLine(notFoundReq.toByteArray()));
+
+                final ByteArrayOutputStream abuseReq = new ByteArrayOutputStream();
+                abuseReq.write("GET /../bad".getBytes(StandardCharsets.US_ASCII));
+                abuseReq.write(0xC3);
+                abuseReq.write("abuse HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+                Assert.assertEquals("HTTP/1.1 404 Not Found", sendRawHttpAndReadStatusLine(abuseReq.toByteArray()));
+
+                final ByteArrayOutputStream badEtagReq = new ByteArrayOutputStream();
+                badEtagReq.write("GET /index.html HTTP/1.1\r\nHost: localhost\r\nIf-None-Match: \"bad".getBytes(StandardCharsets.US_ASCII));
+                badEtagReq.write(0xE9);
+                badEtagReq.write("etag\"\r\nConnection: close\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+                Assert.assertEquals("HTTP/1.1 400 Bad request", sendRawHttpAndReadStatusLine(badEtagReq.toByteArray()));
+
+                capture.waitFor("incoming [url=/bad\\xE9path.txt]");
+                capture.waitFor("not found [path=");
+                capture.assertLogged("bad\\xE9path.txt]");
+                capture.waitFor("URL abuse: /../bad\\xC3abuse");
+                capture.waitFor("bad 'If-None-Match' [value=\"bad\\xE9etag\"]");
+            } finally {
+                capture.stop();
+            }
+        });
+    }
+
+    @Test
     public void testWebConsoleLoadsWhenPgDisabled() throws Exception {
         testWebConsoleLoads("", false);
         testWebConsoleLoads("/", false);
@@ -113,6 +157,17 @@ public class WebConsoleLoadingTest extends AbstractBootstrapTest {
         testWebConsoleRootRedirects("");
         testWebConsoleRootRedirects("/");
         testWebConsoleRootRedirects("/context");
+    }
+
+    private static String sendRawHttpAndReadStatusLine(byte[] rawRequest) throws Exception {
+        try (Socket sock = new Socket("localhost", HTTP_PORT)) {
+            sock.setSoTimeout(5_000);
+            final OutputStream out = sock.getOutputStream();
+            out.write(rawRequest);
+            out.flush();
+            final BufferedReader reader = new BufferedReader(new InputStreamReader(sock.getInputStream(), StandardCharsets.ISO_8859_1));
+            return reader.readLine();
+        }
     }
 
     private void assertRequest(

@@ -306,7 +306,7 @@ public class VacuumColumnVersions implements Closeable {
                                 && !Utf8s.endsWithAscii(fileNameSink, ".pd")
                                 && !Utf8s.endsWithAscii(fileNameSink, ".lock")
                                 && !Utf8s.endsWithAscii(fileNameSink, ".o")) {
-                            LOG.critical().$("file does not belong to the table, will be left on disk [name=").$safe(fileNameSink).$(", path=").$(path2).I$();
+                            LOG.critical().$("file does not belong to the table, will be left on disk [name=").$safe(fileNameSink).$(", path=").$safe(path2).I$();
                             return;
                         }
                         // This looks like a file of a dropped column.
@@ -367,7 +367,7 @@ public class VacuumColumnVersions implements Closeable {
                 if (!Utf8s.startsWithAscii(fileNameSink, WalUtils.WAL_NAME_BASE) && !Utf8s.equalsAscii(WalUtils.SEQ_DIR, fileNameSink)
                         && !Utf8s.equalsAscii(WalUtils.SEQ_DIR_DEPRECATED, fileNameSink)) {
                     LOG.error().$("skipping column version purge VACUUM, invalid partition directory name [name=").$safe(fileNameSink)
-                            .$(", path=").$(path2).I$();
+                            .$(", path=").$safe(path2).I$();
                 }
                 return;
             }
@@ -379,7 +379,7 @@ public class VacuumColumnVersions implements Closeable {
                 } catch (NumericException ex) {
                     // Invalid partition name txn
                     LOG.error().$("skipping column version purge VACUUM, invalid partition directory name [name=").$safe(fileNameSink)
-                            .$(", path=").$(path2).I$();
+                            .$(", path=").$safe(path2).I$();
                     return;
                 }
             }

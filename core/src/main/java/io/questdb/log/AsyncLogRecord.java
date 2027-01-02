@@ -288,7 +288,12 @@ final class AsyncLogRecord implements LogRecord {
         if (sequence == null) {
             sink.putAscii("null");
         } else {
-            Utf8s.putSafe(sequence.lo(), sequence.hi(), sink);
+            try {
+                sink.putSafe(sequence);
+            } catch (Throwable t) {
+                releaseOnFailure(t);
+                throw t;
+            }
         }
         return this;
     }
@@ -310,7 +315,7 @@ final class AsyncLogRecord implements LogRecord {
             sink.putAscii("null");
         } else {
             try {
-                Utf8s.putSafe(sequence, sink);
+                sink.putSafe(sequence);
             } catch (Throwable t) {
                 releaseOnFailure(t);
                 throw t;
@@ -321,7 +326,7 @@ final class AsyncLogRecord implements LogRecord {
 
     @Override
     public LogRecord $safe(long lo, long hi) {
-        Utf8s.putSafe(lo, hi, sink);
+        sink.putSafe(lo, hi);
         return this;
     }
 

@@ -652,49 +652,51 @@ public class HttpHeaderParserTest {
     }
 
     @Test
-    public void testCookieInvalidUtf8LogsSafely() {
+    public void testCookieInvalidUtf8LogsSafely() throws Exception {
         Assert.assertNotEquals(LOG_PARANOIA_MODE_NONE, LOG_PARANOIA_MODE);
-        final byte[] prefix = ("GET /ok HTTP/1.1\r\n" +
-                "Set-Cookie: a=b; Bad").getBytes(StandardCharsets.UTF_8);
-        final byte[] mid1 = "Attr=1; Max-Age=bad".getBytes(StandardCharsets.UTF_8);
-        final byte[] mid2 = "; Expires=exp".getBytes(StandardCharsets.UTF_8);
-        final byte[] suffix = "\r\n\r\n".getBytes(StandardCharsets.UTF_8);
-        final int totalLen = prefix.length + 1 + mid1.length + 1 + mid2.length + 1 + suffix.length;
-        final long p = Unsafe.malloc(totalLen, MemoryTag.NATIVE_DEFAULT);
-        final LogCapture capture = new LogCapture();
-        capture.start();
-        try {
-            long dst = p;
-            for (byte b : prefix) {
-                Unsafe.putByte(dst++, b);
-            }
-            Unsafe.putByte(dst++, (byte) 0xE9);
-            for (byte b : mid1) {
-                Unsafe.putByte(dst++, b);
-            }
-            Unsafe.putByte(dst++, (byte) 0xE9);
-            for (byte b : mid2) {
-                Unsafe.putByte(dst++, b);
-            }
-            Unsafe.putByte(dst++, (byte) 0xC3);
-            for (byte b : suffix) {
-                Unsafe.putByte(dst++, b);
-            }
+        TestUtils.assertMemoryLeak(() -> {
+            final byte[] prefix = ("GET /ok HTTP/1.1\r\n" +
+                    "Set-Cookie: a=b; Bad").getBytes(StandardCharsets.UTF_8);
+            final byte[] mid1 = "Attr=1; Max-Age=bad".getBytes(StandardCharsets.UTF_8);
+            final byte[] mid2 = "; Expires=exp".getBytes(StandardCharsets.UTF_8);
+            final byte[] suffix = "\r\n\r\n".getBytes(StandardCharsets.UTF_8);
+            final int totalLen = prefix.length + 1 + mid1.length + 1 + mid2.length + 1 + suffix.length;
+            final LogCapture capture = new LogCapture();
+            capture.start();
+            final long p = Unsafe.malloc(totalLen, MemoryTag.NATIVE_DEFAULT);
+            try {
+                long dst = p;
+                for (byte b : prefix) {
+                    Unsafe.putByte(dst++, b);
+                }
+                Unsafe.putByte(dst++, (byte) 0xE9);
+                for (byte b : mid1) {
+                    Unsafe.putByte(dst++, b);
+                }
+                Unsafe.putByte(dst++, (byte) 0xE9);
+                for (byte b : mid2) {
+                    Unsafe.putByte(dst++, b);
+                }
+                Unsafe.putByte(dst++, (byte) 0xC3);
+                for (byte b : suffix) {
+                    Unsafe.putByte(dst++, b);
+                }
 
-            try (HttpHeaderParser hp = new HttpHeaderParser(1024, pool)) {
-                hp.parse(p, p + totalLen, true, false);
-                Assert.assertEquals(1, hp.getCookieList().size());
-                final HttpCookie cookie = hp.getCookie(new Utf8String("a"));
-                Assert.assertNotNull(cookie);
-                TestUtils.assertEquals("b", cookie.value);
+                try (HttpHeaderParser hp = new HttpHeaderParser(1024, pool)) {
+                    hp.parse(p, p + totalLen, true, false);
+                    Assert.assertEquals(1, hp.getCookieList().size());
+                    final HttpCookie cookie = hp.getCookie(new Utf8String("a"));
+                    Assert.assertNotNull(cookie);
+                    TestUtils.assertEquals("b", cookie.value);
+                }
+                capture.waitFor("unknown cookie attribute [attribute= Bad\\xE9Attr=1, cookie=a=b; Bad\\xE9Attr=1; Max-Age=bad\\xE9; Expires=exp\\xC3]");
+                capture.waitFor("invalid cookie Max-Age value [value=bad\\xE9]");
+                capture.waitFor("invalid cookie Expires value [value=exp\\xC3]");
+            } finally {
+                Unsafe.free(p, totalLen, MemoryTag.NATIVE_DEFAULT);
+                capture.stop();
             }
-            capture.waitFor("unknown cookie attribute [attribute= Bad\\xE9Attr=1, cookie=a=b; Bad\\xE9Attr=1; Max-Age=bad\\xE9; Expires=exp\\xC3]");
-            capture.waitFor("invalid cookie Max-Age value [value=bad\\xE9]");
-            capture.waitFor("invalid cookie Expires value [value=exp\\xC3]");
-        } finally {
-            capture.stop();
-            Unsafe.free(p, totalLen, MemoryTag.NATIVE_DEFAULT);
-        }
+        });
     }
 
     @Test

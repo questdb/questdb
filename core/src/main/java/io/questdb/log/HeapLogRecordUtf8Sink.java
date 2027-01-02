@@ -28,6 +28,7 @@ import io.questdb.std.Misc;
 import io.questdb.std.Mutable;
 import io.questdb.std.Unsafe;
 import io.questdb.std.str.AsciiCharSequence;
+import io.questdb.std.str.DirectUtf8Sequence;
 import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8Sink;
 import io.questdb.std.str.Utf8String;
@@ -35,6 +36,7 @@ import io.questdb.std.str.Utf8s;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
+import java.lang.ref.Reference;
 import java.nio.charset.StandardCharsets;
 
 import static io.questdb.log.LogRecordUtf8Sink.*;
@@ -272,6 +274,113 @@ public class HeapLogRecordUtf8Sink implements Utf8Sink, Utf8Sequence, Mutable {
         safeLen = Math.max(0, safeLen);
         for (long i = safeLen; i < rem; i++) {
             put(Unsafe.getByte(lo + i));
+        }
+        return this;
+    }
+
+    /**
+     * Appends printable ASCII bytes directly into the staging buffer while at least
+     * 4 bytes remain before the EOL reservation, delegating control bytes, multi-byte
+     * UTF-8 sequences, invalid bytes, and the 4-byte truncation tail to {@link Utf8s}.
+     * Caps the scanned input window and stops once {@link #isDone} latches so work is
+     * strictly {@code O(min(hi - lo, capacity))}.
+     */
+    public Utf8Sink putSafe(long lo, long hi) {
+        if (isDone || lo >= hi) {
+            return this;
+        }
+        final int rem = limit - pos - EOL_LENGTH;
+        final long maxRead = Math.max(0, rem) + 4L;
+        final long end = (hi - lo > maxRead) ? lo + maxRead : hi;
+        final int fastLimit = limit - EOL_LENGTH - 4;
+        final byte[] buf = buffer;
+        int p = pos;
+        long src = lo;
+        while (src < end && p <= fastLimit) {
+            final byte b = Unsafe.getByte(src);
+            if (b >= ' ' && b < 127) {
+                buf[p++] = b;
+                src++;
+            } else {
+                pos = p;
+                if (b < 0) {
+                    src += Utf8s.putMultibyteSafe(src, end, b, this);
+                } else {
+                    Utf8s.putHexByte(b, this);
+                    src++;
+                }
+                p = pos;
+            }
+        }
+        pos = p;
+        while (src < end && !isDone) {
+            final byte b = Unsafe.getByte(src);
+            if (b < 0) {
+                src += Utf8s.putMultibyteSafe(src, end, b, this);
+            } else if (b >= ' ' && b < 127) {
+                put(b);
+                src++;
+            } else {
+                Utf8s.putHexByte(b, this);
+                src++;
+            }
+        }
+        return this;
+    }
+
+    /**
+     * Bounded {@code O(min(us.size(), capacity))} safe UTF-8 append equivalent to
+     * {@link Utf8s#putSafe(Utf8Sequence, Utf8Sink)}.
+     */
+    public Utf8Sink putSafe(@Nullable Utf8Sequence us) {
+        if (us == null || isDone) {
+            return this;
+        }
+        if (us instanceof DirectUtf8Sequence direct) {
+            try {
+                return putSafe(direct.lo(), direct.hi());
+            } finally {
+                Reference.reachabilityFence(direct);
+            }
+        }
+        final int size = us.size();
+        if (size <= 0) {
+            return this;
+        }
+        final int rem = limit - pos - EOL_LENGTH;
+        final int end = (int) Math.min(size, Math.max(0, rem) + 4L);
+        final int fastLimit = limit - EOL_LENGTH - 4;
+        final byte[] buf = buffer;
+        int p = pos;
+        int i = 0;
+        while (i < end && p <= fastLimit) {
+            final byte b = us.byteAt(i);
+            if (b >= ' ' && b < 127) {
+                buf[p++] = b;
+                i++;
+            } else {
+                pos = p;
+                if (b < 0) {
+                    i += Utf8s.putMultibyteSafe(us, i, end, b, this);
+                } else {
+                    Utf8s.putHexByte(b, this);
+                    i++;
+                }
+                p = pos;
+            }
+        }
+        pos = p;
+        while (i < end && !isDone) {
+            final byte b = us.byteAt(i);
+            if (b < 0) {
+                i += Utf8s.putMultibyteSafe(us, i, end, b, this);
+            } else if (b >= ' ' && b < 127) {
+                put(b);
+                i++;
+            } else {
+                Utf8s.putHexByte(b, this);
+                i++;
+            }
         }
         return this;
     }

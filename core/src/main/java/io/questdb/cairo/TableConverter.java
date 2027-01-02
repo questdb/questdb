@@ -95,7 +95,7 @@ public class TableConverter {
                                     .$safe(dirNameSink).I$();
                             path.concat(CONVERT_FILE_NAME);
                             if (!ff.removeQuiet(path.$())) {
-                                LOG.critical().$("could not remove _convert file [path=").$(path).I$();
+                                LOG.critical().$("could not remove _convert file [path=").$safe(path).I$();
                             }
                             continue;
                         }
@@ -242,13 +242,13 @@ public class TableConverter {
 
                             path.trimTo(rootLen).concat(dirNameSink).concat(CONVERT_FILE_NAME);
                             if (!ff.removeQuiet(path.$())) {
-                                LOG.critical().$("could not remove _convert file [path=").$(path).I$();
+                                LOG.critical().$("could not remove _convert file [path=").$safe(path).I$();
                             }
                         }
                     } catch (Exception e) {
                         // _convert stays. A failure before the _meta flip keeps the table's type and the next start
                         // tries again; after the flip the table is already of the new type and the next start skips it.
-                        LOG.critical().$("table conversion failed [path=").$(path).$(", e=").$(e).I$();
+                        LOG.critical().$("table conversion failed [path=").$safe(path).$(", e=").$(e).I$();
                     } finally {
                         if (txWriter != null) {
                             txWriter.close();

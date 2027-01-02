@@ -160,9 +160,9 @@ public class TextLoaderTest extends AbstractCairoTest {
                         }
                     }
                 });
-                capture.waitFor("] -> bad\\xE9\\xC3");
+                capture.waitFor("[1:0] -> bad\\xE9\\xC3");
                 capture.waitFor("-> bad\\xFF,3.5,2026-01-01T00:00:02.000000Z ...");
-                capture.waitFor("] -> ts\\xE9");
+                capture.waitFor("[2:2] -> ts\\xE9");
             } finally {
                 capture.stop();
             }
