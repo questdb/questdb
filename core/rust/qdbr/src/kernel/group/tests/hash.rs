@@ -8436,33 +8436,48 @@ fn section4_dense_array_high_reduction_merges_directly_without_spread() {
             }
             grouping.finish(&mut driver).unwrap();
         }
-        // Direct Array MergeTables needs 0 parallel Spread/Merge rounds!
+        // Parallel range-sliced direct Array merge runs in 1 single round (no Step::Spread round,
+        // no Lines re-hashing) and produces disjoint contiguous slice partitions.
+        let tasks = grouping.next_round().unwrap();
+        assert!(
+            tasks >= 2,
+            "expected parallel array slice tasks, got {tasks}"
+        );
+        let mut merger = GroupDriver::new(Arc::clone(&spec), allocator).unwrap();
+        for task in 0..tasks {
+            grouping.merge(&mut merger, task).unwrap();
+        }
         assert_eq!(grouping.next_round().unwrap(), 0);
         assert_eq!(grouping.count().unwrap(), n_keys);
-        assert_eq!(grouping.parts().unwrap(), 1);
+        let parts = grouping.parts().unwrap();
+        assert!(parts >= 2);
         let mut reader = GroupReader::new(Arc::clone(&spec), None, allocator).unwrap();
         let mut out = RowBatch::new(allocator);
-        reader.begin(0);
         let mut seen = 0usize;
         let mut total_count = 0i64;
         let mut total_sum = 0i64;
-        loop {
-            let prog = unsafe { reader.next(&grouping, &mut out) }.unwrap();
-            if out.rows() > 0 {
-                let decoded = read(out.columns(), out.rows());
-                seen += decoded.len();
-                for r in decoded {
-                    let c =
-                        i64::from_le_bytes(r[1].as_ref().unwrap().as_slice().try_into().unwrap());
-                    let s =
-                        i64::from_le_bytes(r[2].as_ref().unwrap().as_slice().try_into().unwrap());
-                    assert_eq!(c, 12);
-                    total_count += c;
-                    total_sum += s;
+        for part in 0..parts {
+            reader.begin(part);
+            loop {
+                let prog = unsafe { reader.next(&grouping, &mut out) }.unwrap();
+                if out.rows() > 0 {
+                    let decoded = read(out.columns(), out.rows());
+                    seen += decoded.len();
+                    for r in decoded {
+                        let c = i64::from_le_bytes(
+                            r[1].as_ref().unwrap().as_slice().try_into().unwrap(),
+                        );
+                        let s = i64::from_le_bytes(
+                            r[2].as_ref().unwrap().as_slice().try_into().unwrap(),
+                        );
+                        assert_eq!(c, 12);
+                        total_count += c;
+                        total_sum += s;
+                    }
                 }
-            }
-            if prog == Progress::NeedsInput {
-                break;
+                if prog == Progress::NeedsInput {
+                    break;
+                }
             }
         }
         assert_eq!(seen, n_keys);

@@ -807,36 +807,6 @@ pub unsafe fn equal_view_bytes(a: *const u8, b: *const u8, len: usize) -> bool {
     }
 }
 
-/// Compares an input `VARCHAR` [`View`] against an inline-packed stored key-row slot without
-/// `pack_inline_text` or `SqlType::STRING` branching.
-///
-/// # Safety
-/// `value` is a readable `VARCHAR` input view and `other` is an inline-packed stored `VARCHAR`
-/// view whose out-of-line payload (when `len > 12`) remains readable.
-#[inline(always)]
-pub unsafe fn is_same_varchar_view_and_stored_inline(value: View, other: View) -> bool {
-    if (value.head() ^ other.head()) & KEY_MASK != 0 {
-        return false;
-    }
-    let len = value.len();
-    if len <= PREFIX_BYTES {
-        true
-    } else if len <= MAX_INLINE_TEXT_BYTES {
-        // SAFETY: `value` is a live input view of `len` bytes; `other.address()` holds bytes
-        // `4..len` zero-padded in LE.
-        unsafe { read_inline_tail(value.address(), len) == other.address() }
-    } else {
-        // SAFETY: `len > 12`, so both views point to `len` readable bytes.
-        unsafe {
-            equal_view_bytes(
-                value.address() as *const u8,
-                other.address() as *const u8,
-                len,
-            )
-        }
-    }
-}
-
 /// Compares a live input [`View`] directly against an inline-packed stored key-row [`View`] of
 /// type `ty` without calling `pack_inline_text` on hits.
 ///

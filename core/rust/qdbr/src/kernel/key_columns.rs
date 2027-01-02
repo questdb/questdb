@@ -97,8 +97,8 @@ pub use symbols::{
     has_place_for_each, BuildSymbols, Name, SymbolIndex, SymbolKeys, Translation, Translator,
 };
 pub(crate) use texts::{
-    hash_utf8, hash_utf8_chunk, is_same_stored_inline_varchar,
-    is_same_varchar_view_and_stored_inline, prefetch_inline_text_slot, word_of_utf8,
+    hash_utf8, hash_utf8_chunk, is_same_stored_inline_varchar, prefetch_inline_text_slot,
+    word_of_utf8,
 };
 
 /// A column of a key.

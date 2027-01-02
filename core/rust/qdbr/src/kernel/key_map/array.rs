@@ -49,6 +49,19 @@ const DENSE_LIMIT_SHARE: usize = 16;
 /// than in lines when its key is known, and 9 ns less when it is new.
 const ROW_LEN: u64 = 32;
 
+/// Read-only view of a dense integer [`Array`] index for parallel range-sliced merges.
+#[derive(Copy, Clone)]
+pub(crate) struct ArrayView<'a> {
+    /// Tickets for `[first, first + tickets.len())`: `0` = absent, `t > 0` => group `t - 1`.
+    pub tickets: &'a [u32],
+    /// Signed integer key corresponding to `tickets[0]`.
+    pub first: i64,
+    /// Sentinel integer key (NULL).
+    pub sentinel: i64,
+    /// Ticket for `sentinel` (`0` = absent, `t > 0` => group `t - 1`).
+    pub sentinel_ticket: u32,
+}
+
 /// A ticket for each integer from a first one on: the number of its key plus 1, or 0. Two
 /// more entries follow: one that is always 0, for every word outside the array, and that of
 /// the sentinel, which may lie far from the other keys. Before the first key there is none.
@@ -70,6 +83,30 @@ impl Array {
             len: 0,
             sentinel,
             count: 1,
+        }
+    }
+
+    /// Returns a read-only view of this dense integer array index.
+    pub fn view(&self) -> ArrayView<'_> {
+        if self.tickets.size() == 0 {
+            return ArrayView {
+                tickets: &[],
+                first: self.first,
+                sentinel: self.sentinel,
+                sentinel_ticket: 0,
+            };
+        }
+        let ptr = self.tickets.ptr() as *const u32;
+        let len = self.len as usize;
+        // SAFETY: `tickets(len)` allocates `(len + 2) * size_of::<u32>()` bytes whenever
+        // `self.tickets.size() > 0`.
+        unsafe {
+            ArrayView {
+                tickets: std::slice::from_raw_parts(ptr, len),
+                first: self.first,
+                sentinel: self.sentinel,
+                sentinel_ticket: *ptr.add(len + 1),
+            }
         }
     }
 

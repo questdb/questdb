@@ -145,13 +145,13 @@
 //! A row touches a cache line of the states, besides those of the search.
 
 mod apart;
+mod array_merge;
 mod bucket;
 mod capped;
 mod clusters;
 pub(crate) mod dict_cache;
 mod distinct;
 mod edges;
-mod evict;
 #[cfg(feature = "jni-exports")]
 mod ffi;
 mod fused;

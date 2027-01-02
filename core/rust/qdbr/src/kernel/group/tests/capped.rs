@@ -2692,9 +2692,9 @@ fn capped_concurrent_peer_drivers_push_admitting_race() {
 }
 
 #[test]
-fn w2_m3_high_match_few_key_code_map_drops_admission_cap() {
-    use rand::Rng;
-    let tas = TestAllocatorState::new();
+fn capped_clustered_runs_stay_frozen_and_known_bound_disables_cap() {
+    let tas = TestAllocatorState::new().with_memory_tracker();
+    tas.set_tracker_limit(8 << 20);
     let allocator = tas.allocator();
     let calls = [AggregateCall {
         function: Function::CountStar,
@@ -2705,8 +2705,80 @@ fn w2_m3_high_match_few_key_code_map_drops_admission_cap() {
         position: 0,
     }];
 
-    // 1. High-match 100-group pair (`GROUP BY s20, z5 LIMIT 95` shape): coupon-collector
-    //    admission sees >= 3x cap rows before hitting 95 groups -> drops cap cleanly!
+    // 1. P1-123 regression: clustered/run-ordered high-cardinality stream (`(i / 5)` with 10,000
+    //    groups across 50,000 rows) MUST stay `STATE_FROZEN` at `cap = 10` and `cap = 100`
+    //    instead of abandoning the cap and grouping the entire table under an 8 MiB limit.
+    for cap in [10usize, 100] {
+        let spec = shared(
+            GroupSpec::new(&[(0, SqlType::INT)], &calls, &allocator).unwrap(),
+            &allocator,
+        )
+        .unwrap();
+        let mut grouping = Grouping::new(Arc::clone(&spec), 2, 0, 0, &allocator).unwrap();
+        grouping.set_admission_cap(cap).unwrap();
+        let mut d0 = GroupDriver::new(Arc::clone(&spec), &allocator).unwrap();
+        let n = 50_000usize;
+        let keys: Vec<i32> = (0..n as i32).map(|i| i / 5).collect();
+        for chunk in keys.chunks(2_048) {
+            let cols = [ColumnDesc {
+                layout: layout::FIXED,
+                ty: SqlType::INT.code(),
+                data: chunk.as_ptr() as u64,
+                data_size: (chunk.len() * 4) as u64,
+                identity_step: 1,
+                ..ColumnDesc::default()
+            }];
+            unsafe {
+                d0.push(
+                    &grouping,
+                    &GroupInput {
+                        columns: &cols,
+                        rows: chunk.len(),
+                        tokens: Tokens::From(0),
+                        lasting: &[],
+                    },
+                )
+            }
+            .unwrap();
+        }
+        assert_eq!(
+            grouping.capped_state_for_test(),
+            STATE_FROZEN,
+            "clustered run stream with cap={cap} must freeze instead of dropping admission cap"
+        );
+        grouping.finish(&mut d0).unwrap();
+        let parts = grouping.next_round().unwrap();
+        for p in 0..parts {
+            grouping.merge(&mut d0, p).unwrap();
+        }
+        assert_eq!(grouping.next_round().unwrap(), 0);
+        assert_eq!(grouping.count().unwrap(), cap);
+
+        let mut reader = GroupReader::new(Arc::clone(&spec), None, &allocator).unwrap();
+        let mut batch = RowBatch::new(&allocator);
+        let mut seen = HashMap::new();
+        for part in 0..grouping.parts().unwrap() {
+            reader.begin(part);
+            loop {
+                let p = unsafe { reader.next(&grouping, &mut batch) }.unwrap();
+                for row in read(batch.columns(), batch.rows()) {
+                    let k = i32::from_le_bytes(row[0].as_ref().unwrap()[..].try_into().unwrap());
+                    let c = i64::from_le_bytes(row[1].as_ref().unwrap()[..].try_into().unwrap());
+                    seen.insert(k, c);
+                }
+                if p == Progress::NeedsInput {
+                    break;
+                }
+            }
+        }
+        assert_eq!(seen.len(), cap);
+        for k in 0..cap as i32 {
+            assert_eq!(seen.get(&k), Some(&5), "exact count for clustered key {k}");
+        }
+    }
+
+    // 2. Proven static `key_cardinality_bound <= cap * 2` cleanly disables the cap and returns
+    //    all 100 groups with exact counts.
     {
         let spec = shared(
             GroupSpec::new(&[(0, SqlType::INT), (1, SqlType::INT)], &calls, &allocator).unwrap(),
@@ -2714,18 +2786,14 @@ fn w2_m3_high_match_few_key_code_map_drops_admission_cap() {
         )
         .unwrap();
         let mut grouping = Grouping::new(Arc::clone(&spec), 2, 0, 0, &allocator).unwrap();
+        grouping.set_key_cardinality_bound(100);
         grouping.set_admission_cap(95).unwrap();
         let mut d0 = GroupDriver::new(Arc::clone(&spec), &allocator).unwrap();
         let n = 4_000usize;
-        let mut rng = StdRng::seed_from_u64(0xC0DE_0095);
-        let mut k0 = Vec::with_capacity(n);
-        let mut k1 = Vec::with_capacity(n);
+        let k0: Vec<i32> = (0..n as i32).map(|i| i % 20).collect();
+        let k1: Vec<i32> = (0..n as i32).map(|i| (i / 20) % 5).collect();
         let mut oracle: HashMap<(i32, i32), i64> = HashMap::new();
-        for _ in 0..n {
-            let a = (rng.next_u32() % 20) as i32;
-            let b = (rng.next_u32() % 5) as i32;
-            k0.push(a);
-            k1.push(b);
+        for (&a, &b) in k0.iter().zip(&k1) {
             *oracle.entry((a, b)).or_insert(0) += 1;
         }
         let cols = [
@@ -2761,7 +2829,7 @@ fn w2_m3_high_match_few_key_code_map_drops_admission_cap() {
         assert_eq!(
             grouping.capped_state_for_test(),
             STATE_DISABLED,
-            "high-match 95/100 pair must disable admission cap"
+            "known_bound <= cap * 2 must disable admission cap"
         );
         grouping.finish(&mut d0).unwrap();
         let parts = grouping.next_round().unwrap();
@@ -2772,34 +2840,218 @@ fn w2_m3_high_match_few_key_code_map_drops_admission_cap() {
         assert_eq!(grouping.count().unwrap(), oracle.len());
     }
 
-    // 2. Low-match 5,000-group pair with `cap = 95`: first 95 rows are almost all distinct
-    //    (seen < 3 * cap) -> STILL freezes cleanly (`STATE_FROZEN`)!
+    drop(allocator);
+    assert_eq!(tas.rss_mem_used(), 0);
+}
+
+#[test]
+fn capped_float_and_double_keys_merge_neg_zero_and_non_canonical_nan() {
+    // P0-33 regression: with capped admission frozen on a dense column, `-0.0` MUST merge into
+    // `+0.0` and negated / non-canonical payload `NaN`s MUST merge into the single `NaN` group
+    // (raw-bit prefiltering must be skipped for FLOAT and DOUBLE key columns).
+    let tas = TestAllocatorState::new();
+    let allocator = tas.allocator();
+    let calls = [
+        AggregateCall {
+            function: Function::CountStar,
+            args: &[],
+            result: SqlType::LONG,
+            params: &[],
+            condition: None,
+            position: 0,
+        },
+        AggregateCall {
+            function: Function::Sum,
+            args: &[(1, SqlType::LONG)],
+            result: SqlType::LONG,
+            params: &[],
+            condition: None,
+            position: 0,
+        },
+    ];
+
+    // 1. DOUBLE key column (`+0.0`, `-0.0`, canonical `NaN`, `-NaN`, custom payload `NaN`).
     {
         let spec = shared(
-            GroupSpec::new(&[(0, SqlType::INT), (1, SqlType::INT)], &calls, &allocator).unwrap(),
+            GroupSpec::new(&[(0, SqlType::DOUBLE)], &calls, &allocator).unwrap(),
             &allocator,
         )
         .unwrap();
         let mut grouping = Grouping::new(Arc::clone(&spec), 2, 0, 0, &allocator).unwrap();
-        grouping.set_admission_cap(95).unwrap();
+        grouping.set_admission_cap(10).unwrap();
         let mut d0 = GroupDriver::new(Arc::clone(&spec), &allocator).unwrap();
-        let n = 4_000usize;
-        let k0: Vec<i32> = (0..n as i32).map(|i| i % 5_000).collect();
-        let k1: Vec<i32> = (0..n as i32).map(|i| (i * 7) % 5_000).collect();
-        let cols = [
+        let mut d1 = GroupDriver::new(Arc::clone(&spec), &allocator).unwrap();
+
+        // First 10 distinct keys admitted by driver 0 include `+0.0` and canonical `f64::NAN`.
+        let mut keys0 = vec![0.0f64, f64::NAN, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
+        // Follow with rows after cap freezes: `-0.0`, `-NaN`, custom NaN payload, `+0.0`, plus
+        // un-admitted keys `99.0..120.0` that must be dropped.
+        let neg_nan = f64::from_bits(f64::NAN.to_bits() | (1u64 << 63));
+        let payload_nan = f64::from_bits(0x7FF8_0000_0000_1234);
+        for _ in 0..500 {
+            keys0.push(-0.0f64);
+            keys0.push(neg_nan);
+            keys0.push(payload_nan);
+            keys0.push(99.0f64);
+        }
+        let vals0 = vec![1i64; keys0.len()];
+        let cols0 = [
             ColumnDesc {
                 layout: layout::FIXED,
-                ty: SqlType::INT.code(),
-                data: k0.as_ptr() as u64,
-                data_size: (n * 4) as u64,
+                ty: SqlType::DOUBLE.code(),
+                data: keys0.as_ptr() as u64,
+                data_size: (keys0.len() * 8) as u64,
                 identity_step: 1,
                 ..ColumnDesc::default()
             },
             ColumnDesc {
                 layout: layout::FIXED,
-                ty: SqlType::INT.code(),
-                data: k1.as_ptr() as u64,
-                data_size: (n * 4) as u64,
+                ty: SqlType::LONG.code(),
+                data: vals0.as_ptr() as u64,
+                data_size: (vals0.len() * 8) as u64,
+                identity_step: 1,
+                ..ColumnDesc::default()
+            },
+        ];
+        unsafe {
+            d0.push(
+                &grouping,
+                &GroupInput {
+                    columns: &cols0,
+                    rows: keys0.len(),
+                    tokens: Tokens::From(0),
+                    lasting: &[],
+                },
+            )
+        }
+        .unwrap();
+        assert_eq!(grouping.capped_state_for_test(), STATE_FROZEN);
+
+        // Driver 1 probes frozen map with dense `-0.0`, `-NaN`, `payload_nan`, `+0.0`, and misses.
+        let mut keys1 = Vec::new();
+        for _ in 0..300 {
+            keys1.push(-0.0f64);
+            keys1.push(0.0f64);
+            keys1.push(neg_nan);
+            keys1.push(payload_nan);
+            keys1.push(123.5f64);
+        }
+        let vals1 = vec![2i64; keys1.len()];
+        let cols1 = [
+            ColumnDesc {
+                layout: layout::FIXED,
+                ty: SqlType::DOUBLE.code(),
+                data: keys1.as_ptr() as u64,
+                data_size: (keys1.len() * 8) as u64,
+                identity_step: 1,
+                ..ColumnDesc::default()
+            },
+            ColumnDesc {
+                layout: layout::FIXED,
+                ty: SqlType::LONG.code(),
+                data: vals1.as_ptr() as u64,
+                data_size: (vals1.len() * 8) as u64,
+                identity_step: 1,
+                ..ColumnDesc::default()
+            },
+        ];
+        unsafe {
+            d1.push(
+                &grouping,
+                &GroupInput {
+                    columns: &cols1,
+                    rows: keys1.len(),
+                    tokens: Tokens::From(0),
+                    lasting: &[],
+                },
+            )
+        }
+        .unwrap();
+
+        grouping.finish(&mut d0).unwrap();
+        grouping.finish(&mut d1).unwrap();
+        loop {
+            let tasks = grouping.next_round().unwrap();
+            if tasks == 0 {
+                break;
+            }
+            for t in 0..tasks {
+                grouping.merge(&mut d0, t).unwrap();
+            }
+        }
+        assert_eq!(grouping.count().unwrap(), 10);
+
+        let mut reader = GroupReader::new(Arc::clone(&spec), None, &allocator).unwrap();
+        let mut batch = RowBatch::new(&allocator);
+        let mut zero_res = None;
+        let mut nan_res = None;
+        for part in 0..grouping.parts().unwrap() {
+            reader.begin(part);
+            loop {
+                let p = unsafe { reader.next(&grouping, &mut batch) }.unwrap();
+                for row in read(batch.columns(), batch.rows()) {
+                    let c = i64::from_le_bytes(row[1].as_ref().unwrap()[..].try_into().unwrap());
+                    let s = i64::from_le_bytes(row[2].as_ref().unwrap()[..].try_into().unwrap());
+                    match &row[0] {
+                        None => nan_res = Some((c, s)),
+                        Some(bytes) => {
+                            let v = f64::from_le_bytes(bytes[..].try_into().unwrap());
+                            if v.is_nan() {
+                                assert!(nan_res.is_none(), "expected single canonical NaN group");
+                                nan_res = Some((c, s));
+                            } else if v == 0.0 {
+                                assert!(zero_res.is_none(), "expected single canonical 0.0 group");
+                                zero_res = Some((c, s));
+                            }
+                        }
+                    }
+                }
+                if p == Progress::NeedsInput {
+                    break;
+                }
+            }
+        }
+        // `+0.0` (1 * 1) + d0 `-0.0` (500 * 1) + d1 `-0.0/+0.0` (600 * 2) => count=1101, sum=1701.
+        assert_eq!(zero_res, Some((1 + 500 + 600, 1 + 500 + 1200)));
+        // `NaN` (1 * 1) + d0 `-NaN/payload` (1000 * 1) + d1 `-NaN/payload` (600 * 2) => count=1601, sum=2201.
+        assert_eq!(nan_res, Some((1 + 1000 + 600, 1 + 1000 + 1200)));
+    }
+
+    // 2. FLOAT key column (`+0.0f32`, `-0.0f32`, canonical `f32::NAN`, `-NaN`, custom payload `NaN`).
+    {
+        let spec = shared(
+            GroupSpec::new(&[(0, SqlType::FLOAT)], &calls, &allocator).unwrap(),
+            &allocator,
+        )
+        .unwrap();
+        let mut grouping = Grouping::new(Arc::clone(&spec), 2, 0, 0, &allocator).unwrap();
+        grouping.set_admission_cap(10).unwrap();
+        let mut d0 = GroupDriver::new(Arc::clone(&spec), &allocator).unwrap();
+
+        let mut keys = vec![0.0f32, f32::NAN, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
+        let neg_nan = f32::from_bits(f32::NAN.to_bits() | (1u32 << 31));
+        let payload_nan = f32::from_bits(0x7FC0_0321);
+        for _ in 0..400 {
+            keys.push(-0.0f32);
+            keys.push(neg_nan);
+            keys.push(payload_nan);
+            keys.push(42.0f32);
+        }
+        let vals = vec![3i64; keys.len()];
+        let cols = [
+            ColumnDesc {
+                layout: layout::FIXED,
+                ty: SqlType::FLOAT.code(),
+                data: keys.as_ptr() as u64,
+                data_size: (keys.len() * 4) as u64,
+                identity_step: 1,
+                ..ColumnDesc::default()
+            },
+            ColumnDesc {
+                layout: layout::FIXED,
+                ty: SqlType::LONG.code(),
+                data: vals.as_ptr() as u64,
+                data_size: (vals.len() * 8) as u64,
                 identity_step: 1,
                 ..ColumnDesc::default()
             },
@@ -2809,25 +3061,59 @@ fn w2_m3_high_match_few_key_code_map_drops_admission_cap() {
                 &grouping,
                 &GroupInput {
                     columns: &cols,
-                    rows: n,
+                    rows: keys.len(),
                     tokens: Tokens::From(0),
                     lasting: &[],
                 },
             )
         }
         .unwrap();
-        assert_eq!(
-            grouping.capped_state_for_test(),
-            STATE_FROZEN,
-            "low-match 95/5000 pair must still freeze admission cap"
-        );
+        assert_eq!(grouping.capped_state_for_test(), STATE_FROZEN);
+
         grouping.finish(&mut d0).unwrap();
-        let parts = grouping.next_round().unwrap();
-        for p in 0..parts {
-            grouping.merge(&mut d0, p).unwrap();
+        loop {
+            let tasks = grouping.next_round().unwrap();
+            if tasks == 0 {
+                break;
+            }
+            for t in 0..tasks {
+                grouping.merge(&mut d0, t).unwrap();
+            }
         }
-        assert_eq!(grouping.next_round().unwrap(), 0);
-        assert_eq!(grouping.count().unwrap(), 95);
+        assert_eq!(grouping.count().unwrap(), 10);
+
+        let mut reader = GroupReader::new(Arc::clone(&spec), None, &allocator).unwrap();
+        let mut batch = RowBatch::new(&allocator);
+        let mut zero_res = None;
+        let mut nan_res = None;
+        for part in 0..grouping.parts().unwrap() {
+            reader.begin(part);
+            loop {
+                let p = unsafe { reader.next(&grouping, &mut batch) }.unwrap();
+                for row in read(batch.columns(), batch.rows()) {
+                    let c = i64::from_le_bytes(row[1].as_ref().unwrap()[..].try_into().unwrap());
+                    let s = i64::from_le_bytes(row[2].as_ref().unwrap()[..].try_into().unwrap());
+                    match &row[0] {
+                        None => nan_res = Some((c, s)),
+                        Some(bytes) => {
+                            let v = f32::from_le_bytes(bytes[..].try_into().unwrap());
+                            if v.is_nan() {
+                                assert!(nan_res.is_none(), "expected single canonical NaN group");
+                                nan_res = Some((c, s));
+                            } else if v == 0.0 {
+                                assert!(zero_res.is_none(), "expected single canonical 0.0 group");
+                                zero_res = Some((c, s));
+                            }
+                        }
+                    }
+                }
+                if p == Progress::NeedsInput {
+                    break;
+                }
+            }
+        }
+        assert_eq!(zero_res, Some((401, 401 * 3)));
+        assert_eq!(nan_res, Some((801, 801 * 3)));
     }
 
     drop(allocator);

@@ -1375,10 +1375,8 @@ impl GroupReader {
                                     )?;
                                 }
                                 if reads_calls {
-                                    if spec.is_sole_count_star {
-                                        states[at] = 0;
-                                        has_zero_count_one = true;
-                                    } else if spec.aggregations.is_empty() {
+                                    debug_assert!(!spec.is_sole_count_star);
+                                    if spec.aggregations.is_empty() {
                                         states[at] = 0;
                                     } else {
                                         let arg_row = spec.arg_row.as_ref().ok_or_else(|| {

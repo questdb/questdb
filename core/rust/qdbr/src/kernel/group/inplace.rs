@@ -367,16 +367,7 @@ unsafe fn update_arg_rows_fields(
         return Ok(());
     }
     debug_assert_eq!(rows, state_addrs.len());
-    if spec.is_sole_count_star {
-        for &addr in state_addrs {
-            // SAFETY: `addr` holds an `i64` count state at offset 0.
-            unsafe {
-                let p = addr as *mut i64;
-                p.write_unaligned(p.read_unaligned() + 1);
-            }
-        }
-        return Ok(());
-    }
+    debug_assert!(!spec.is_sole_count_star);
     let field_count = arg_row.fields.len();
     if let Some((base, stride)) = contiguous_stride(arg_ptrs) {
         if field_count <= MAX_STACK_COLUMNS {
@@ -766,21 +757,22 @@ impl InPlaceScratch {
         }
     }
 
-    /// Returns whether a non-streaming `arg_buffers` partition should use lazy-state
-    /// [`InPlaceArgGroups`] rather than contiguous [`StoredGroups`].
+    /// Returns whether an `arg_buffers` partition should use lazy-state [`InPlaceArgGroups`]
+    /// rather than contiguous [`StoredGroups`].
     ///
     /// Sole `COUNT(*)` accumulates branchlessly into a flat `u32` count array and 0-aggregate
     /// partitions allocate no states at all; both stay in-place on streaming partitions and on
     /// retained partitions whenever at least `25%` of rows survive (avoiding an extra
-    /// `compact_to_stored` copy on extreme duplication). For non-trivial aggregates, partition 0
-    /// probes the live ratio and subsequent partitions stay in-place while singletons dominate
-    /// (`live >= 75%` of rows).
+    /// `compact_to_stored` copy on extreme duplication). For non-trivial aggregates (both retained
+    /// and streaming fused consumers), partition 0 probes the live ratio and subsequent partitions
+    /// stay in-place only while singletons dominate (`live >= 75%` of rows), avoiding lazy-arg
+    /// overhead on repeating keys.
     #[inline(always)]
     pub(super) fn prefers_inplace_arg(&self, spec: &GroupSpec, is_streaming: bool) -> bool {
-        if is_streaming {
-            return true;
-        }
         if spec.is_sole_count_star || spec.aggregations.is_empty() {
+            if is_streaming {
+                return true;
+            }
             return match self.last_ratio {
                 Some((prev_rows, prev_live)) if prev_rows > 0 => {
                     prev_live.saturating_mul(4) >= prev_rows
@@ -2898,22 +2890,8 @@ impl InPlaceArgGroups {
         out: &mut AcVec<u32>,
     ) -> KernelResult<()> {
         out.clear();
-        if need == 0 {
-            return Ok(());
-        }
-        if !self.arg_counts.is_empty() {
-            out.reserve(need)?;
-            for (arg_id, &cnt) in self.arg_counts.iter().enumerate() {
-                if cnt == 1 {
-                    out.push(arg_id as u32)?;
-                    if out.len() >= need {
-                        return Ok(());
-                    }
-                }
-            }
-            return Ok(());
-        }
-        if self.arg.live_count <= self.dup_by_arg.len() {
+        debug_assert!(self.arg_counts.is_empty());
+        if need == 0 || self.arg.live_count <= self.dup_by_arg.len() {
             return Ok(());
         }
         out.reserve(need)?;
@@ -3092,35 +3070,27 @@ impl InPlaceArgGroups {
                                 );
                             }
                         } else if spec.state_size > 0 {
+                            debug_assert!(!spec.is_sole_count_star);
                             let dst_state = states.row(out_idx);
-                            if spec.is_sole_count_star {
-                                // SAFETY: sole `COUNT(*)` stores `i64`.
-                                unsafe { (dst_state as *mut i64).write_unaligned(1) };
-                            } else {
-                                // SAFETY: `spec.empty` holds `spec.state_size` bytes.
+                            // SAFETY: `spec.empty` holds `spec.state_size` bytes.
+                            unsafe {
+                                copy_row(spec.empty.as_ptr() as u64, dst_state, spec.state_size);
+                            }
+                            sing_args.push(src)?;
+                            sing_targets.push(dst_state)?;
+                            if sing_args.len() >= BATCH_ROWS {
+                                // SAFETY: `sing_args` and `sing_targets` hold valid rows.
                                 unsafe {
-                                    copy_row(
-                                        spec.empty.as_ptr() as u64,
-                                        dst_state,
-                                        spec.state_size,
-                                    );
+                                    work.update_arg_rows(
+                                        spec,
+                                        arg_row,
+                                        tier,
+                                        &sing_args,
+                                        &sing_targets,
+                                    )?;
                                 }
-                                sing_args.push(src)?;
-                                sing_targets.push(dst_state)?;
-                                if sing_args.len() >= BATCH_ROWS {
-                                    // SAFETY: `sing_args` and `sing_targets` hold valid rows.
-                                    unsafe {
-                                        work.update_arg_rows(
-                                            spec,
-                                            arg_row,
-                                            tier,
-                                            &sing_args,
-                                            &sing_targets,
-                                        )?;
-                                    }
-                                    sing_args.clear();
-                                    sing_targets.clear();
-                                }
+                                sing_args.clear();
+                                sing_targets.clear();
                             }
                         }
                     }

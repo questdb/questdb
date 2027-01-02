@@ -167,8 +167,10 @@ impl Prefilter {
         // `(LONG, VARCHAR)` keys prefilter on the 8-byte key first.
         let mut best: Option<(usize, PrefilterCol, usize)> = None;
         for (col_idx, field) in map.layout().fields().iter().enumerate() {
+            // Skip floating-point columns: raw bit prefiltering would falsely reject `-0.0`
+            // and non-canonical `NaN` payloads that `KeyMap` canonicalizes to `+0.0` / qNaN.
             if field.ty.is_variable()
-                || field.ty.tag() == tag::BOOLEAN
+                || matches!(field.ty.tag(), tag::BOOLEAN | tag::FLOAT | tag::DOUBLE)
                 || !matches!(field.width, 1 | 2 | 4 | 8)
             {
                 continue;
@@ -759,13 +761,12 @@ pub(super) unsafe fn push_admitting(
 
             let new_groups = driver.table_group_count();
             if new_groups >= cap {
-                // Drop the cap when most lead rows (>= 50%) already matched existing groups on a
-                // few-key code map or small cap (e.g. `GROUP BY s20, z5 LIMIT 95` of 100 groups):
-                // frozen key hashing loses to direct code/array indexing when nearly every row hits.
-                let is_high_match_small_set = seen >= cap.saturating_mul(2)
-                    && ((driver.table_map_ref()?.takes_codes() && seen >= 32)
-                        || (16..=256).contains(&cap));
-                if is_high_match_small_set {
+                // Only drop the cap when a static dictionary bound proves the entire key domain
+                // fits comfortably near `cap` (never guess from hit rate, which misclassifies
+                // clustered/run-ordered high-cardinality streams and causes full-table grouping).
+                let known_bound = grouping.key_cardinality_bound() as usize;
+                let is_known_small_set = known_bound > 0 && known_bound <= cap.saturating_mul(2);
+                if is_known_small_set {
                     return unsafe {
                         disable_and_finish_tail(
                             driver,

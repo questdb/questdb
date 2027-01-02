@@ -62,86 +62,6 @@ impl AggregateCall<'_> {
     }
 }
 
-/// Inline state-update op for G-2 [`HeavyHitterTable`](super::evict::HeavyHitterTable), allowing hot
-/// hits and fresh miss installs to update fixed-width aggregate states in the same L1 cache line
-/// as the matched key without a second scatter pass.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub(super) enum InlineEvictOp {
-    /// Unfiltered `COUNT(*)` or `COUNT(SHORT)` (`i64` at `offset`).
-    CountOne,
-    /// Unfiltered `COUNT(INT | SYMBOL)` (`i64` at `offset`).
-    CountI32(u32),
-    /// Unfiltered `COUNT(IPV4)` (`i64` at `offset`).
-    CountIpv4(u32),
-    /// Unfiltered `COUNT(LONG | DATE | TIMESTAMP)` (`i64` at `offset`).
-    CountI64(u32),
-    /// Unfiltered `COUNT(FLOAT)` (`i64` at `offset`).
-    CountF32(u32),
-    /// Unfiltered `COUNT(DOUBLE)` (`i64` at `offset`).
-    CountF64(u32),
-    /// Unfiltered `SUM(SHORT)` (`SumNarrow<Short>`, `i64` at `offset`).
-    SumNarrowShort(u32),
-    /// Unfiltered `SUM(INT)` (`SumNarrow<i32>`, `i64` at `offset`).
-    SumNarrowInt(u32),
-    /// Unfiltered `SumCounted<i32>` (`[sum: i64, count: i64]` at `offset`).
-    SumCountedInt(u32),
-    /// Unfiltered `SUM(LONG)` / `SumCounted<i64>` (`[sum: i64, count: i64]` at `offset`).
-    SumCountedLong(u32),
-}
-
-impl InlineEvictOp {
-    fn of_aggregation(
-        states: Function,
-        condition: Option<u32>,
-        args: &[u32],
-        inputs: &[InputColumn],
-        state_size: usize,
-    ) -> Option<Self> {
-        if condition.is_some() {
-            return None;
-        }
-        match states {
-            Function::CountStar if args.is_empty() && state_size == 8 => Some(Self::CountOne),
-            Function::Count if args.len() == 1 && state_size == 8 => {
-                let input = args[0];
-                let col = inputs.get(input as usize)?;
-                if col.is_null_only {
-                    return None;
-                }
-                match col.ty.tag() {
-                    tag::BOOLEAN | tag::BYTE | tag::SHORT => Some(Self::CountOne),
-                    tag::INT | tag::SYMBOL => Some(Self::CountI32(input)),
-                    tag::IPV4 => Some(Self::CountIpv4(input)),
-                    tag::LONG | tag::DATE | tag::TIMESTAMP => Some(Self::CountI64(input)),
-                    tag::FLOAT => Some(Self::CountF32(input)),
-                    tag::DOUBLE => Some(Self::CountF64(input)),
-                    _ => None,
-                }
-            }
-            Function::Sum if args.len() == 1 => {
-                let input = args[0];
-                let col = inputs.get(input as usize)?;
-                match (col.ty.tag(), state_size) {
-                    (tag::SHORT, 8) => Some(Self::SumNarrowShort(input)),
-                    (tag::INT, 8) => Some(Self::SumNarrowInt(input)),
-                    (tag::LONG, 16) => Some(Self::SumCountedLong(input)),
-                    _ => None,
-                }
-            }
-            Function::SumCounted if args.len() == 1 && state_size == 16 => {
-                let input = args[0];
-                let col = inputs.get(input as usize)?;
-                match col.ty.tag() {
-                    tag::INT => Some(Self::SumCountedInt(input)),
-                    tag::LONG => Some(Self::SumCountedLong(input)),
-                    _ => None,
-                }
-            }
-            _ => None,
-        }
-    }
-}
-
 /// An aggregate, and where its state lies among those of a group. Several calls may read it.
 pub(super) struct Aggregation {
     pub aggregate: Box<dyn Aggregate>,
@@ -160,8 +80,6 @@ pub(super) struct Aggregation {
     pub is_non_null_count: bool,
     /// Whether this aggregation supports cooperative bounded `merge_step` (e.g., `mode()`).
     pub is_stepped_merge: bool,
-    /// Optional fused inline update descriptor for [`HeavyHitterTable`](super::evict::HeavyHitterTable).
-    pub inline_evict: Option<InlineEvictOp>,
     /// The condition, by its place in [`GroupSpec::conditions`].
     pub condition: Option<u32>,
     pub offset: u64,
@@ -749,6 +667,9 @@ pub struct GroupSpec {
     pub(super) has_other_growing_aggs: bool,
     /// Whether this spec has a sole unfiltered `COUNT(*)` aggregation (`state_size == 8`).
     pub(super) is_sole_count_star: bool,
+    /// Whether every aggregate state is packed 8-byte-aligned `u64` words whose merge is pure
+    /// lane-wise wrapping addition (`COUNT(*)`, `COUNT(x)`, `SUM(LONG)`, `SumCounted`).
+    pub(super) is_all_u64_add_merge: bool,
 }
 
 impl GroupSpec {
@@ -796,6 +717,7 @@ impl GroupSpec {
             has_growing_aggs: false,
             has_other_growing_aggs: false,
             is_sole_count_star: false,
+            is_all_u64_add_merge: own.is_none(),
         };
         let has_own = own.is_some();
         if let Some(aggregate) = own {
@@ -811,7 +733,6 @@ impl GroupSpec {
                 is_count_distinct: false,
                 is_non_null_count: false,
                 is_stepped_merge: false,
-                inline_evict: None,
                 condition: None,
                 offset: 0,
                 position: 0,
@@ -829,6 +750,15 @@ impl GroupSpec {
             && calls
                 .iter()
                 .all(|c| c.function == Function::CountStar && c.result.tag() == tag::LONG);
+        spec.is_all_u64_add_merge &= !spec.aggregations.is_empty()
+            && spec.state_size > 0
+            && spec.state_size.is_multiple_of(8)
+            && spec
+                .aggregations
+                .iter()
+                .map(|agg| agg.aggregate.state_size())
+                .sum::<usize>()
+                == spec.state_size;
         for (index, input) in spec.inputs.iter_mut().enumerate() {
             if input.is_null_only || !matches!(input.ty.tag(), tag::DECIMAL128 | tag::DECIMAL256) {
                 continue;
@@ -955,8 +885,26 @@ impl GroupSpec {
             call.function,
             Function::StringAgg | Function::StringDistinctAgg
         );
-        let inline_evict =
-            InlineEvictOp::of_aggregation(states, condition, &args, &self.inputs, size);
+        let is_u64_add = offset.is_multiple_of(8)
+            && match states {
+                Function::CountStar | Function::Count => size == 8,
+                Function::SumCounted => {
+                    size == 16
+                        && args
+                            .first()
+                            .and_then(|&idx| self.inputs.get(idx as usize))
+                            .is_some_and(|col| matches!(col.ty.tag(), tag::INT | tag::LONG))
+                }
+                Function::Sum => {
+                    size == 16
+                        && args
+                            .first()
+                            .and_then(|&idx| self.inputs.get(idx as usize))
+                            .is_some_and(|col| col.ty.tag() == tag::LONG)
+                }
+                _ => false,
+            };
+        self.is_all_u64_add_merge &= is_u64_add;
         self.aggregations.push(Aggregation {
             aggregate,
             args,
@@ -967,7 +915,6 @@ impl GroupSpec {
             is_count_distinct: states == Function::CountDistinct,
             is_non_null_count: matches!(states, Function::CountStar | Function::Count),
             is_stepped_merge: grows && states == Function::Mode,
-            inline_evict,
             condition,
             offset: offset as u64,
             position: call.position,

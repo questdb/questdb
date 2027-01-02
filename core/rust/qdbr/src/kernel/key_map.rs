@@ -118,6 +118,7 @@ use crate::kernel::expr::arena::Arena;
 use crate::kernel::key_columns::{
     is_pair, with_word, FoldRange, KeyCodes, KeyForm, KeyShape, KeyWords, Keys, StoredWord,
 };
+pub(crate) use crate::kernel::key_map::array::ArrayView;
 use crate::kernel::key_map::array::{
     Array, FindInArray, FindIntegers, FindIntegersAny, FindReach, Reach,
 };
@@ -926,6 +927,27 @@ impl KeyMap {
     /// Whether the map currently uses an integer array index.
     pub fn is_array(&self) -> bool {
         matches!(self.index, Index::Array(_))
+    }
+
+    /// Returns a read-only view of the backing dense integer [`Array`] trimmed to its exact
+    /// occupied non-sentinel key range, or `None` when the map uses hash lines.
+    pub(crate) fn array_view(&self) -> Option<ArrayView<'_>> {
+        match &self.index {
+            Index::Array(array) => {
+                let mut view = array.view();
+                if !view.tickets.is_empty() {
+                    if let Some(lo) = view.tickets.iter().position(|&t| t != 0) {
+                        let hi = view.tickets.iter().rposition(|&t| t != 0).unwrap_or(lo) + 1;
+                        view.tickets = &view.tickets[lo..hi];
+                        view.first = view.first.wrapping_add(lo as i64);
+                    } else {
+                        view.tickets = &[];
+                    }
+                }
+                Some(view)
+            }
+            Index::Lines(_) => None,
+        }
     }
 
     /// Whether the map currently stores 16-byte key pairs directly in its hash lines.

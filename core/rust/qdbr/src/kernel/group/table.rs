@@ -34,7 +34,7 @@ use crate::kernel::expr::vector::{OwnedVector, Sel, Vector};
 use crate::kernel::group::dict_cache::{synthetic_dict_desc, DictGroupCache};
 use crate::kernel::group::spec::{ArgRowSpec, GroupSpec};
 use crate::kernel::key_columns::{hash_rows, KeyReader, PendingDict, StoredKeys, SymbolKeys};
-use crate::kernel::key_map::KeyMap;
+use crate::kernel::key_map::{ArrayView, KeyMap};
 use crate::kernel::lists::{room_for, Excess, Renew};
 use crate::kernel::partition::{Partitioning, Spread};
 use crate::kernel::prefetch::prefetch_read;
@@ -1232,6 +1232,11 @@ impl Groups {
     /// Whether the map currently uses an integer array index.
     pub fn is_array(&self) -> bool {
         self.map.is_array()
+    }
+
+    /// Returns a read-only view of the backing dense integer [`Array`], or `None` when using lines.
+    pub(super) fn array_view(&self) -> Option<ArrayView<'_>> {
+        self.map.array_view()
     }
 
     /// Whether the map currently uses an integer array or can promote to one for `estimated_groups`.
