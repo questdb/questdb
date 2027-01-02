@@ -150,11 +150,14 @@ public final class PlanOrderOracle {
         try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine);
              RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
             final LogicalPlan plan = compiler.getPlanForTesting();
-            if (sameEncodedRows(legacyRows, batchRows, factory.getMetadata().getColumnCount())) {
-                final PlanOrder order = PlanOrder.of(plan);
-                if (order.mode != PlanOrder.Mode.CUT && order.limit == null && order.boundary == null) {
+            final int columnCount = factory.getMetadata().getColumnCount();
+            final PlanOrder order = PlanOrder.of(plan);
+            if (order.mode != PlanOrder.Mode.CUT && order.limit == null && order.boundary == null) {
+                if (sameEncodedRows(legacyRows, batchRows, columnCount)) {
                     return;
                 }
+                order.compareEncoded(legacyRows, batchRows, columnCount);
+                return;
             }
             final Case query = new Case(sql, plan, parse(legacyRows));
             query.compare(parse(batchRows));

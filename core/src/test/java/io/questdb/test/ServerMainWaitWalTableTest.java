@@ -121,7 +121,7 @@ public class ServerMainWaitWalTableTest extends AbstractBootstrapTest {
 
     @Test
     public void testHashBuildDependencyReleasesOnlyPgSlot() throws Exception {
-        assertBuildDependency("SELECT count(*) FROM (SELECT a.x, b.x FROM (SELECT x, x % 65536 k FROM long_sequence(8192)) a "
+        assertBuildDependency("SELECT count(*) FROM (SELECT /*+ leading(a b) */ a.x, b.x FROM (SELECT x, x % 65536 k FROM long_sequence(8192)) a "
                 + "LEFT JOIN (SELECT x, x % 65536 k FROM long_sequence(262144)) b ON a.k = b.k)", 32_768);
     }
 

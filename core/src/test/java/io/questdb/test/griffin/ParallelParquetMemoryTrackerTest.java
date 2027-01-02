@@ -26,6 +26,7 @@ package io.questdb.test.griffin;
 
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.CursorPrinter;
 import io.questdb.cairo.sql.NetworkSqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
@@ -39,6 +40,7 @@ import io.questdb.griffin.engine.table.AsyncGroupByRecordCursorFactory;
 import io.questdb.mp.WorkerPool;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
+import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.cairo.sql.async.SlotGatedWorkStealingStrategy;
 import io.questdb.test.mp.TestWorkerPool;
@@ -251,14 +253,22 @@ public class ParallelParquetMemoryTrackerTest extends AbstractCairoTest {
                                 "SELECT s, count(*) c FROM tab WHERE ts < '1970-01-02' GROUP BY s");
                         assertBreachReleasesSlotsOrMemory(compiler, sqlExecutionContext,
                                 "SELECT s, count(*) c FROM tab WHERE ts < '1970-01-02' AND s != 'zzz' GROUP BY s");
-                        // Not-keyed: count(s) alone is not batch-eligible, so it takes the row-by-row
-                        // reducer; adding a batch-eligible max(v) switches it to the vectorized one,
-                        // which still decodes s and so still breaches in the decode. The filtered
-                        // variant takes the third reducer.
-                        assertBreachReleasesSlotsOrMemory(compiler, sqlExecutionContext,
-                                "SELECT count(s) c FROM tab WHERE ts < '1970-01-02'");
-                        assertBreachReleasesSlotsOrMemory(compiler, sqlExecutionContext,
-                                "SELECT max(v) m, count(s) c FROM tab WHERE ts < '1970-01-02'");
+                        // Not-keyed: count(s) alone is not batch-eligible on LEGACY, so it takes the row-by-row
+                        // reducer; adding a batch-eligible max(v) switches LEGACY to the vectorized one, which
+                        // still decodes s and breaches. On BATCH with parallel drivers, count(s) decodes only
+                        // the aux vector (null flags) of s and can complete within the 1 MiB limit, so verify
+                        // either exact result or clean OOM breach, and also test an unfiltered non-keyed query
+                        // that must decode the full VARCHAR payload.
+                        assertBreachOrAuxOnlyResult(compiler, sqlExecutionContext,
+                                "SELECT count(s) c FROM tab WHERE ts < '1970-01-02'",
+                                "c\n50000\n");
+                        assertBreachOrAuxOnlyResult(compiler, sqlExecutionContext,
+                                "SELECT max(v) m, count(s) c FROM tab WHERE ts < '1970-01-02'",
+                                "m\tc\n50000\t50000\n");
+                        if (isBatchEngine(sqlExecutionContext)) {
+                            assertBreachReleasesSlotsOrMemory(compiler, sqlExecutionContext,
+                                    "SELECT sum(length(s)) c FROM tab WHERE ts < '1970-01-02'");
+                        }
                         assertBreachReleasesSlotsOrMemory(compiler, sqlExecutionContext,
                                 "SELECT count(s) c FROM tab WHERE ts < '1970-01-02' AND s != 'zzz'");
                         // The filtered parallel top-K reducer acquires a slot the same way.
@@ -482,6 +492,32 @@ public class ParallelParquetMemoryTrackerTest extends AbstractCairoTest {
                     LOG
             );
         });
+    }
+
+    private static void assertBreachOrAuxOnlyResult(
+            SqlCompiler compiler,
+            SqlExecutionContext ctx,
+            String query,
+            String expected
+    ) throws SqlException {
+        if (!isBatchEngine(ctx)) {
+            TestUtils.assertNoSlotLeakOnBreach(compiler, ctx, query);
+            return;
+        }
+        final StringSink sink = new StringSink();
+        try (RecordCursorFactory factory = compiler.compile(query, ctx).getRecordCursorFactory()) {
+            for (int i = 0; i < 2; i++) {
+                sink.clear();
+                try (RecordCursor cursor = factory.getCursor(ctx)) {
+                    CursorPrinter.println(cursor, factory.getMetadata(), sink);
+                    TestUtils.assertEquals(query, expected, sink);
+                } catch (CairoException e) {
+                    Assert.assertTrue("expected isOutOfMemory(), got: " + e.getFlyweightMessage(), e.isOutOfMemory());
+                    TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
+                }
+                Assert.assertNull(ctx.getMemoryTracker());
+            }
+        }
     }
 
     private static void assertBreachReleasesSlotsOrMemory(

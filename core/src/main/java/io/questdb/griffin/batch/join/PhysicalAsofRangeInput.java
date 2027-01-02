@@ -30,6 +30,7 @@ import io.questdb.griffin.batch.BatchPipeline;
 import io.questdb.griffin.batch.BatchRuntime;
 import io.questdb.griffin.batch.BatchView;
 import io.questdb.griffin.batch.BufferPool;
+import io.questdb.griffin.batch.ChainTraits;
 import io.questdb.griffin.batch.ExecutionScope;
 import io.questdb.griffin.batch.SegmentInput;
 import io.questdb.griffin.batch.kernel.NativeTimeJoins;
@@ -98,6 +99,13 @@ public final class PhysicalAsofRangeInput extends PhysicalSegmentInput {
     }
 
     @Override
+    public boolean countsRows() {
+        return right instanceof PhysicalSpliceInput.TableSide
+                && left.table().countsRows()
+                && ChainTraits.ofPhysical(left.stages()).isRowPreserving();
+    }
+
+    @Override
     public ExplainNode explain() {
         return explainOver(left.explain(drivers), right.explain(drivers));
     }
@@ -112,13 +120,15 @@ public final class PhysicalAsofRangeInput extends PhysicalSegmentInput {
     protected SegmentInput build(ExecutionScope scope, int driver) throws SqlException {
         final int driverCount = scope.getDriverCount();
         SpliceInput.SpliceBuild rightBuild = null;
+        FrameTable leftTable = null;
+        FrameTable rightTable = null;
         final ObjList<AsofRangeInput.Reader> readers = new ObjList<>(driverCount);
         try {
             if (right instanceof PhysicalSpliceInput.BuildSide bs) {
                 rightBuild = bs.instantiate(scope);
             }
-            final FrameTable leftTable = left.table().getFrames(scope);
-            final FrameTable rightTable = right instanceof PhysicalSpliceInput.TableSide ts
+            leftTable = left.table().getFrames(scope);
+            rightTable = right instanceof PhysicalSpliceInput.TableSide ts
                     ? ts.table().getFrames(scope)
                     : null;
             final long tableSpec = rightTable != null ? rightTable.getSpec() : ownedTableSpec;
@@ -148,6 +158,8 @@ public final class PhysicalAsofRangeInput extends PhysicalSegmentInput {
             );
         } catch (Throwable th) {
             Misc.freeObjList(readers, th);
+            Misc.free(rightTable, th);
+            Misc.free(leftTable, th);
             Misc.free(rightBuild, th);
             throw th;
         }

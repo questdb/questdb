@@ -203,6 +203,13 @@ public sealed interface TimeSide extends QuietCloseable {
         }
 
         /**
+         * Whether an execution tells the number of the rows of the table without reading them.
+         */
+        boolean countsRows() {
+            return filter == null && scan.countsRows();
+        }
+
+        /**
          * The conjuncts of the filter that the dictionaries of the Parquet files of the table can decide, see
          * {@link DictionaryConjuncts}, in the order of the query.
          */

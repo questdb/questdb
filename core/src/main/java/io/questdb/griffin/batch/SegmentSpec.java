@@ -96,7 +96,7 @@ public final class SegmentSpec implements QuietCloseable {
         }
         lateRows.insert(index, 1, rows);
         lateStages.insert(index, entryStage);
-        scheduler.addOuterStep(index, step);
+        scheduler.addOuterStep(index, step, rows);
         return this;
     }
 

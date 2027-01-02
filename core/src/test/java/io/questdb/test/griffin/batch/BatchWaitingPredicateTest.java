@@ -44,6 +44,7 @@ import io.questdb.griffin.batch.ResultBatch;
 import io.questdb.griffin.engine.functions.test.TestLatchedCounterFunctionFactory;
 import io.questdb.mp.WorkerPoolMode;
 import io.questdb.mp.continuation.TaskWait;
+import io.questdb.mp.continuation.TaskWalWait;
 import io.questdb.std.FlyweightMessageContainer;
 import io.questdb.std.Misc;
 import io.questdb.std.str.Path;
@@ -57,7 +58,10 @@ import org.junit.Test;
 
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Predicates of the batch engine that wait for WAL progress, in a sub-query or beside one.
@@ -446,8 +450,14 @@ public class BatchWaitingPredicateTest extends AbstractCairoTest {
                 for (int i = 0; i < 2; i++) {
                     execute("INSERT INTO foo VALUES (0)");
                     execute("INSERT INTO bar VALUES (0)");
+                    final AtomicReference<TaskWait> pendingWait = new AtomicReference<>();
                     final AtomicInteger registered = new AtomicInteger();
-                    final TaskWait.Sink previous = TaskWait.enter(_ -> registered.incrementAndGet());
+                    final TaskWait.Sink previous = TaskWait.enter(wait -> {
+                        pendingWait.set(wait);
+                        if (wait instanceof TaskWalWait) {
+                            registered.incrementAndGet();
+                        }
+                    });
                     final StringSink actual = new StringSink();
                     int rowCount = 0;
                     try (RecordCursor cursor = factory.getCursor(context)) {
@@ -459,10 +469,17 @@ public class BatchWaitingPredicateTest extends AbstractCairoTest {
                                     break;
                                 }
                             } catch (QueryPendingException e) {
-                                Assert.assertEquals(sql, rowsBefore, rowCount);
-                                drainWalQueue();
-                                // a commit after the open does not move what the query waits for
-                                execute("INSERT INTO foo VALUES (0)");
+                                final TaskWait wait = pendingWait.getAndSet(null);
+                                if (wait instanceof TaskWalWait) {
+                                    Assert.assertEquals(sql, rowsBefore, rowCount);
+                                    drainWalQueue();
+                                    // a commit after the open does not move what the query waits for
+                                    execute("INSERT INTO foo VALUES (0)");
+                                } else if (wait != null) {
+                                    final CountDownLatch fired = new CountDownLatch(1);
+                                    wait.arm(fired::countDown);
+                                    Assert.assertTrue(sql + " wait did not fire", fired.await(60, TimeUnit.SECONDS));
+                                }
                                 continue;
                             }
                             CursorPrinter.println(cursor.getRecord(), factory.getMetadata(), actual);

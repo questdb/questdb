@@ -1135,7 +1135,7 @@ public final class BatchOperatorWhiteBoxVerifiers {
             if (!harness.collectLateFilter(input, sel, false) || !harness.hasLateFilterOutput()) {
                 throw new AssertionError("expected late filter to collect and prepare payload output");
             }
-            // Pre-populate column 2 with stale non-absent layout and stale owners simulating prior partition.
+            // Pre-populate column 2 with stale non-unread layout and stale owners simulating prior partition.
             output.open(context.getMemoryTracker());
             final ColumnView unreadView = output.getColumn(2);
             unreadView.of(ColumnView.layoutOf(ColumnType.LONG, false), 4096, 8, 0, 0, null);
@@ -1145,13 +1145,16 @@ public final class BatchOperatorWhiteBoxVerifiers {
             if (output.getRowCount() != 1) {
                 throw new AssertionError("expected 1 emitted row, got " + output.getRowCount());
             }
-            if (unreadView.getLayout() != ColumnView.LAYOUT_ABSENT
+            if (unreadView.getLayout() != ColumnView.LAYOUT_UNREAD
+                    || unreadView.getDataAddress() != 0
                     || unreadView.getDataOwner() != null
                     || unreadView.getSymbolOwner() != null
-                    || !unreadView.isIdentity()) {
+                    || !unreadView.isConstant()) {
                 throw new AssertionError("emitFilterRows left stale unread ColumnView state: layout="
-                        + unreadView.getLayout() + ", dataOwner=" + unreadView.getDataOwner()
-                        + ", symbolOwner=" + unreadView.getSymbolOwner());
+                        + unreadView.getLayout() + ", dataAddress=" + unreadView.getDataAddress()
+                        + ", dataOwner=" + unreadView.getDataOwner()
+                        + ", symbolOwner=" + unreadView.getSymbolOwner()
+                        + ", isConstant=" + unreadView.isConstant());
             }
             CairoException.rethrowCleanupFailure(output.release(null));
             harness.finishFrame();

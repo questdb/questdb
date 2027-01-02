@@ -129,6 +129,12 @@ import org.jetbrains.annotations.Nullable;
  * input layout, evaluates constant calls for the binder, and generates sub-queries on demand.
  */
 public final class FunctionInstantiator implements Mutable {
+    private static final ExpressionVisitor CONSTANT_NODE_TEST = expression ->
+            expression.isConstant()
+                    && !(expression instanceof ColumnExpression)
+                    && !(expression instanceof OuterColumnExpression)
+                    ? TreeWalk.CONTINUE
+                    : TreeWalk.STOP;
     // the plan data of the nodes whose expressions a build lowers, innermost last, with the scope whose drivers share the
     // scalar results of each, or null, see #enterBatchPlanData
     private final ObjList<ExpressionPlanData> batchPlanData = new ObjList<>();
@@ -1001,9 +1007,23 @@ public final class FunctionInstantiator implements Mutable {
             if (frame.prepare(count)) {
                 hasOversizedInstantiationFrame = true;
             }
+            final FunctionFactory factory = overload.getFactory();
+            final boolean isArgumentIgnoring = count > 0 && input.getColumnCount() == 0 && factory.isArgumentIgnoring();
+            final boolean hasDiscarded = !isArgumentIgnoring && count > 0
+                    && input.getColumnCount() == 0
+                    && factory.markDiscardedArguments(arguments, frame.discardedArguments);
             try {
                 for (int i = 0; i < count; i++) {
-                    frame.functions.setQuick(i, instantiateNew(arguments.getQuick(i), input, null, executionContext));
+                    final BoundExpression argument = arguments.getQuick(i);
+                    final Function argFunction;
+                    if ((isArgumentIgnoring || (hasDiscarded && frame.discardedArguments.get(i)))
+                            && !(argument instanceof ConstantExpression)
+                            && !argument.walk(CONSTANT_NODE_TEST)) {
+                        argFunction = createColumnFunction(argument.getPosition(), 0, argument.getDataType(), false);
+                    } else {
+                        argFunction = instantiateNew(argument, input, null, executionContext);
+                    }
+                    frame.functions.setQuick(i, argFunction);
                     frame.positions.setQuick(i, positions.getQuick(i));
                 }
                 final Function function = resolver.createFunction(
@@ -1600,6 +1620,7 @@ public final class FunctionInstantiator implements Mutable {
     private static final class InstantiationArguments implements Mutable {
         private static final int MIN_RETAINED_CAPACITY = 64;
         private static final int MAX_IDLE_CAPACITY = MIN_RETAINED_CAPACITY * 2;
+        private final BitSet discardedArguments = new BitSet(BitSet.BITS_PER_WORD);
         private final ObjList<Function> functions = new ObjList<>();
         private final IntList positions = new IntList();
         private final RetainedCapacity retainedCapacity = new RetainedCapacity(MIN_RETAINED_CAPACITY);
@@ -1607,6 +1628,7 @@ public final class FunctionInstantiator implements Mutable {
 
         @Override
         public void clear() {
+            discardedArguments.clear();
             functions.clear();
             positions.clear();
         }

@@ -82,6 +82,13 @@ public final class JoinScan implements QuietCloseable {
     }
 
     /**
+     * Whether an execution tells the number of the rows without reading them, see {@link PhysicalTableScan#countsRows()}.
+     */
+    boolean countsRows() {
+        return described.countsRows();
+    }
+
+    /**
      * Whether an execution may read Parquet files, see {@link PhysicalTableScan#isParquetRead}.
      */
     boolean isParquetRead() {

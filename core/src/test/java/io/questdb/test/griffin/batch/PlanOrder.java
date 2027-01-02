@@ -57,6 +57,7 @@ import io.questdb.griffin.plan.logical.TreeWalk;
 import io.questdb.griffin.plan.logical.WindowJoinPlan;
 import io.questdb.griffin.plan.logical.WindowJoinStep;
 import io.questdb.griffin.plan.logical.WindowPlan;
+import io.questdb.std.Chars;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
 import org.junit.Assert;
@@ -672,6 +673,555 @@ final class PlanOrder {
 
     void compare(List<List<String>> reference, List<List<String>> result) {
         compareSlice(reference, 0, reference.size(), result);
+    }
+
+    /**
+     * Compares tab/newline-encoded {@code legacyRows} and {@code batchRows} directly without materializing
+     * {@code List<List<String>>} for the full result set, keeping memory compact for multi-million-row fuzz runs.
+     * Precondition: {@code mode != Mode.CUT && limit == null && boundary == null}.
+     */
+    void compareEncoded(CharSequence legacyRows, CharSequence batchRows, int columnCount) {
+        assert mode != Mode.CUT && limit == null && boundary == null;
+        final int legacyLimit = stripTrailingNewlines(legacyRows);
+        final int batchLimit = stripTrailingNewlines(batchRows);
+        final int legacyCount = countEncodedRows(legacyRows, legacyLimit);
+        final int batchCount = countEncodedRows(batchRows, batchLimit);
+        Assert.assertEquals("row count", legacyCount, batchCount);
+        if (legacyCount == 0) {
+            return;
+        }
+        final boolean allZeroTol = isAllZeroTolerance();
+        final boolean hasFp = hasFpColumn();
+        final int[] lStarts = new int[columnCount];
+        final int[] lEnds = new int[columnCount];
+        final int[] bStarts = new int[columnCount];
+        final int[] bEnds = new int[columnCount];
+        if (mode == Mode.SEQUENCE) {
+            int lPos = 0;
+            int bPos = 0;
+            for (int row = 0; row < legacyCount; row++) {
+                final int lEnd = nextRowEnd(legacyRows, lPos, legacyLimit);
+                final int bEnd = nextRowEnd(batchRows, bPos, batchLimit);
+                final int lCols = parseCellBounds(legacyRows, lPos, lEnd, lStarts, lEnds);
+                final int bCols = parseCellBounds(batchRows, bPos, bEnd, bStarts, bEnds);
+                if (!sameEncodedRow(legacyRows, lStarts, lEnds, lCols, batchRows, bStarts, bEnds, bCols)) {
+                    Assert.fail("row " + row + ": " + formatEncodedRow(legacyRows, lPos, lEnd)
+                            + " != " + formatEncodedRow(batchRows, bPos, bEnd));
+                }
+                lPos = lEnd + 1;
+                bPos = bEnd + 1;
+            }
+            return;
+        }
+        if (mode == Mode.UNORDERED) {
+            checkEncodedMembers(legacyRows, 0, legacyLimit, batchRows, 0, batchLimit, legacyCount, columnCount, allZeroTol, hasFp, lStarts, lEnds, bStarts, bEnds);
+            return;
+        }
+        // Mode.KEYS: compare one tie-group at a time in lockstep.
+        final int[] refStarts = new int[columnCount];
+        final int[] refEnds = new int[columnCount];
+        int lPos = 0;
+        int bPos = 0;
+        int row = 0;
+        while (row < legacyCount) {
+            final int groupLStart = lPos;
+            int lEnd = nextRowEnd(legacyRows, lPos, legacyLimit);
+            final int refCols = parseCellBounds(legacyRows, lPos, lEnd, refStarts, refEnds);
+            int groupLEnd = lEnd;
+            lPos = lEnd + 1;
+            int groupSize = 1;
+            while (row + groupSize < legacyCount) {
+                final int nextEnd = nextRowEnd(legacyRows, lPos, legacyLimit);
+                parseCellBounds(legacyRows, lPos, nextEnd, lStarts, lEnds);
+                if (!sameEncodedKeys(legacyRows, refStarts, refEnds, legacyRows, lStarts, lEnds)) {
+                    break;
+                }
+                groupLEnd = nextEnd;
+                lPos = nextEnd + 1;
+                groupSize++;
+            }
+            if (groupSize == 1) {
+                final int bEnd = nextRowEnd(batchRows, bPos, batchLimit);
+                final int bCols = parseCellBounds(batchRows, bPos, bEnd, bStarts, bEnds);
+                if (!sameEncodedRow(legacyRows, refStarts, refEnds, refCols, batchRows, bStarts, bEnds, bCols)) {
+                    Assert.fail("unexpected row or multiplicity " + formatEncodedRow(batchRows, bPos, bEnd));
+                }
+                bPos = bEnd + 1;
+            } else {
+                final int groupBStart = bPos;
+                int groupBEnd = bPos;
+                for (int g = 0; g < groupSize; g++) {
+                    groupBEnd = nextRowEnd(batchRows, bPos, batchLimit);
+                    bPos = groupBEnd + 1;
+                }
+                checkEncodedMembers(legacyRows, groupLStart, groupLEnd, batchRows, groupBStart, groupBEnd, groupSize, columnCount, allZeroTol, hasFp, lStarts, lEnds, bStarts, bEnds);
+            }
+            row += groupSize;
+        }
+    }
+
+    private void checkEncodedMembers(
+            CharSequence legacyRows,
+            int legacyStart,
+            int legacyEnd,
+            CharSequence batchRows,
+            int batchStart,
+            int batchEnd,
+            int rowCount,
+            int columnCount,
+            boolean allZeroTol,
+            boolean hasFp,
+            int[] aStarts,
+            int[] aEnds,
+            int[] bStarts,
+            int[] bEnds
+    ) {
+        if (allZeroTol) {
+            int capacity = 16;
+            int mask = capacity - 1;
+            int[] starts = new int[capacity];
+            int[] ends = new int[capacity];
+            int[] counts = new int[capacity];
+            Arrays.fill(starts, -1);
+            int unique = 0;
+
+            int pos = legacyStart;
+            for (int r = 0; r < rowCount; r++) {
+                final int end = nextRowEnd(legacyRows, pos, legacyEnd);
+                final int aCols = hasFp ? parseCellBounds(legacyRows, pos, end, aStarts, aEnds) : columnCount;
+                final int hash = hasFp
+                        ? hashRowNormalized(legacyRows, aStarts, aEnds, aCols)
+                        : hashSlice(legacyRows, pos, end);
+                int slot = hash & mask;
+                while (true) {
+                    final int s = starts[slot];
+                    if (s == -1) {
+                        starts[slot] = pos;
+                        ends[slot] = end;
+                        counts[slot] = 1;
+                        if (++unique * 2 >= capacity) {
+                            final int newCapacity = capacity << 1;
+                            final int newMask = newCapacity - 1;
+                            final int[] newStarts = new int[newCapacity];
+                            final int[] newEnds = new int[newCapacity];
+                            final int[] newCounts = new int[newCapacity];
+                            Arrays.fill(newStarts, -1);
+                            for (int i = 0; i < capacity; i++) {
+                                final int os = starts[i];
+                                if (os != -1) {
+                                    final int oe = ends[i];
+                                    final int rh;
+                                    if (hasFp) {
+                                        final int rc = parseCellBounds(legacyRows, os, oe, bStarts, bEnds);
+                                        rh = hashRowNormalized(legacyRows, bStarts, bEnds, rc);
+                                    } else {
+                                        rh = hashSlice(legacyRows, os, oe);
+                                    }
+                                    int ns = rh & newMask;
+                                    while (newStarts[ns] != -1) {
+                                        ns = (ns + 1) & newMask;
+                                    }
+                                    newStarts[ns] = os;
+                                    newEnds[ns] = oe;
+                                    newCounts[ns] = counts[i];
+                                }
+                            }
+                            capacity = newCapacity;
+                            mask = newMask;
+                            starts = newStarts;
+                            ends = newEnds;
+                            counts = newCounts;
+                        }
+                        break;
+                    }
+                    final boolean eq = hasFp
+                            ? sameExactRowNormalized(legacyRows, aStarts, aEnds, aCols, legacyRows, s, ends[slot], bStarts, bEnds)
+                            : sameSlice(legacyRows, pos, end, legacyRows, s, ends[slot]);
+                    if (eq) {
+                        counts[slot]++;
+                        break;
+                    }
+                    slot = (slot + 1) & mask;
+                }
+                pos = end + 1;
+            }
+
+            pos = batchStart;
+            for (int r = 0; r < rowCount; r++) {
+                final int end = nextRowEnd(batchRows, pos, batchEnd);
+                final int aCols = hasFp ? parseCellBounds(batchRows, pos, end, aStarts, aEnds) : columnCount;
+                final int hash = hasFp
+                        ? hashRowNormalized(batchRows, aStarts, aEnds, aCols)
+                        : hashSlice(batchRows, pos, end);
+                int slot = hash & mask;
+                boolean matched = false;
+                while (true) {
+                    final int s = starts[slot];
+                    if (s == -1) {
+                        break;
+                    }
+                    final boolean eq = hasFp
+                            ? sameExactRowNormalized(batchRows, aStarts, aEnds, aCols, legacyRows, s, ends[slot], bStarts, bEnds)
+                            : sameSlice(batchRows, pos, end, legacyRows, s, ends[slot]);
+                    if (eq) {
+                        if (counts[slot] > 0) {
+                            counts[slot]--;
+                            matched = true;
+                        }
+                        break;
+                    }
+                    slot = (slot + 1) & mask;
+                }
+                if (!matched) {
+                    Assert.fail("unexpected row or multiplicity " + formatEncodedRow(batchRows, pos, end));
+                }
+                pos = end + 1;
+            }
+            return;
+        }
+
+        // Non-zero tolerance: index legacy rows by exact columns using compact primitive bucket lists.
+        final int[] legStarts = new int[rowCount];
+        final int[] legEnds = new int[rowCount];
+        final int[] nextRow = new int[rowCount];
+        final boolean[] used = new boolean[rowCount];
+        int capacity = 16;
+        int mask = capacity - 1;
+        int[] bucketHead = new int[capacity];
+        int[] bucketTail = new int[capacity];
+        Arrays.fill(bucketHead, -1);
+        int uniqueBuckets = 0;
+
+        int pos = legacyStart;
+        for (int r = 0; r < rowCount; r++) {
+            final int end = nextRowEnd(legacyRows, pos, legacyEnd);
+            legStarts[r] = pos;
+            legEnds[r] = end;
+            nextRow[r] = -1;
+            final int aCols = parseCellBounds(legacyRows, pos, end, aStarts, aEnds);
+            final int hash = hashExactColumns(legacyRows, aStarts, aEnds, aCols);
+            int slot = hash & mask;
+            while (true) {
+                final int head = bucketHead[slot];
+                if (head == -1) {
+                    bucketHead[slot] = r;
+                    bucketTail[slot] = r;
+                    if (++uniqueBuckets * 2 >= capacity) {
+                        final int newCapacity = capacity << 1;
+                        final int newMask = newCapacity - 1;
+                        final int[] newHead = new int[newCapacity];
+                        final int[] newTail = new int[newCapacity];
+                        Arrays.fill(newHead, -1);
+                        for (int i = 0; i < capacity; i++) {
+                            final int oh = bucketHead[i];
+                            if (oh != -1) {
+                                final int rc = parseCellBounds(legacyRows, legStarts[oh], legEnds[oh], bStarts, bEnds);
+                                int ns = hashExactColumns(legacyRows, bStarts, bEnds, rc) & newMask;
+                                while (newHead[ns] != -1) {
+                                    ns = (ns + 1) & newMask;
+                                }
+                                newHead[ns] = oh;
+                                newTail[ns] = bucketTail[i];
+                            }
+                        }
+                        capacity = newCapacity;
+                        mask = newMask;
+                        bucketHead = newHead;
+                        bucketTail = newTail;
+                    }
+                    break;
+                }
+                final int bCols = parseCellBounds(legacyRows, legStarts[head], legEnds[head], bStarts, bEnds);
+                if (sameExactColumns(legacyRows, aStarts, aEnds, aCols, legacyRows, bStarts, bEnds, bCols)) {
+                    nextRow[bucketTail[slot]] = r;
+                    bucketTail[slot] = r;
+                    break;
+                }
+                slot = (slot + 1) & mask;
+            }
+            pos = end + 1;
+        }
+
+        pos = batchStart;
+        for (int r = 0; r < rowCount; r++) {
+            final int end = nextRowEnd(batchRows, pos, batchEnd);
+            final int aCols = parseCellBounds(batchRows, pos, end, aStarts, aEnds);
+            final int hash = hashExactColumns(batchRows, aStarts, aEnds, aCols);
+            int slot = hash & mask;
+            boolean matched = false;
+            while (true) {
+                final int head = bucketHead[slot];
+                if (head == -1) {
+                    break;
+                }
+                final int bCols = parseCellBounds(legacyRows, legStarts[head], legEnds[head], bStarts, bEnds);
+                if (sameExactColumns(batchRows, aStarts, aEnds, aCols, legacyRows, bStarts, bEnds, bCols)) {
+                    for (int cand = head; cand >= 0; cand = nextRow[cand]) {
+                        if (used[cand]) {
+                            continue;
+                        }
+                        final int cCols = parseCellBounds(legacyRows, legStarts[cand], legEnds[cand], bStarts, bEnds);
+                        if (sameEncodedRow(batchRows, aStarts, aEnds, aCols, legacyRows, bStarts, bEnds, cCols)) {
+                            used[cand] = true;
+                            matched = true;
+                            break;
+                        }
+                    }
+                    break;
+                }
+                slot = (slot + 1) & mask;
+            }
+            if (!matched) {
+                Assert.fail("unexpected row or multiplicity " + formatEncodedRow(batchRows, pos, end));
+            }
+            pos = end + 1;
+        }
+    }
+
+    private boolean isAllZeroTolerance() {
+        for (double v : tolerance) {
+            if (v != 0) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private boolean hasFpColumn() {
+        for (boolean f : isFpColumn) {
+            if (f) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static int stripTrailingNewlines(CharSequence rows) {
+        int limit = rows.length();
+        while (limit > 0 && rows.charAt(limit - 1) == '\n') {
+            limit--;
+        }
+        return limit;
+    }
+
+    private static int countEncodedRows(CharSequence rows, int limit) {
+        if (limit == 0) {
+            return 0;
+        }
+        int count = 1;
+        for (int i = 0; i < limit; i++) {
+            if (rows.charAt(i) == '\n') {
+                count++;
+            }
+        }
+        return count;
+    }
+
+    private static int nextRowEnd(CharSequence rows, int start, int limit) {
+        final int nl = Chars.indexOf(rows, start, limit, '\n');
+        return nl < 0 ? limit : nl;
+    }
+
+    private static int parseCellBounds(CharSequence rows, int start, int end, int[] cellStarts, int[] cellEnds) {
+        int col = 0;
+        while (start < end) {
+            final int tab = Chars.indexOf(rows, start, end, '\t');
+            Assert.assertTrue("unterminated encoded cell", tab >= 0);
+            if (col < cellStarts.length) {
+                cellStarts[col] = start;
+                cellEnds[col] = tab;
+            }
+            col++;
+            start = tab + 1;
+        }
+        return col;
+    }
+
+    private static int mix32(int h) {
+        h ^= h >>> 16;
+        h *= 0x85ebca6b;
+        h ^= h >>> 13;
+        h *= 0xc2b2ae35;
+        return h ^ (h >>> 16);
+    }
+
+    private static int hashSlice(CharSequence s, int start, int end) {
+        int h = 1;
+        for (int i = start; i < end; i++) {
+            h = 31 * h + s.charAt(i);
+        }
+        return mix32(h);
+    }
+
+    private static int hashCellNormalized(int h, CharSequence s, int start, int end, boolean isFp) {
+        if (isFp && end - start == 4 && isNegZeroLiteral(s, start)) {
+            h = 31 * h + '0';
+            h = 31 * h + '.';
+            h = 31 * h + '0';
+        } else {
+            for (int i = start; i < end; i++) {
+                h = 31 * h + s.charAt(i);
+            }
+        }
+        return 31 * h + '\t';
+    }
+
+    private int hashRowNormalized(CharSequence s, int[] starts, int[] ends, int cols) {
+        int h = 1;
+        for (int i = 0; i < cols; i++) {
+            h = hashCellNormalized(h, s, starts[i], ends[i], isFp(i));
+        }
+        return mix32(h);
+    }
+
+    private int hashExactColumns(CharSequence s, int[] starts, int[] ends, int cols) {
+        int h = 1;
+        for (int i = 0; i < cols; i++) {
+            if (i >= tolerance.length || tolerance[i] == 0) {
+                h = hashCellNormalized(h, s, starts[i], ends[i], isFp(i));
+            }
+        }
+        return mix32(h);
+    }
+
+    private boolean sameExactRowNormalized(
+            CharSequence a, int[] aStarts, int[] aEnds, int aCols,
+            CharSequence b, int bRowStart, int bRowEnd, int[] bStarts, int[] bEnds
+    ) {
+        final int bCols = parseCellBounds(b, bRowStart, bRowEnd, bStarts, bEnds);
+        if (aCols != bCols) {
+            return false;
+        }
+        for (int i = 0; i < aCols; i++) {
+            if (!sameSlice(a, aStarts[i], aEnds[i], b, bStarts[i], bEnds[i])
+                    && !(isFp(i) && isSignedZeroPair(a, aStarts[i], aEnds[i], b, bStarts[i], bEnds[i]))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private boolean sameExactColumns(
+            CharSequence a, int[] aStarts, int[] aEnds, int aCols,
+            CharSequence b, int[] bStarts, int[] bEnds, int bCols
+    ) {
+        if (aCols != bCols) {
+            return false;
+        }
+        for (int i = 0; i < aCols; i++) {
+            if (i >= tolerance.length || tolerance[i] == 0) {
+                if (!sameSlice(a, aStarts[i], aEnds[i], b, bStarts[i], bEnds[i])
+                        && !(isFp(i) && isSignedZeroPair(a, aStarts[i], aEnds[i], b, bStarts[i], bEnds[i]))) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    private boolean sameEncodedKeys(
+            CharSequence a, int[] aStarts, int[] aEnds,
+            CharSequence b, int[] bStarts, int[] bEnds
+    ) {
+        for (int col : keys) {
+            Assert.assertTrue("sort key must be observed below a projection that hides it", col >= 0);
+            if (!sameCellSlice(a, aStarts[col], aEnds[col], b, bStarts[col], bEnds[col], tolerance[col], isFp(col))) {
+                return false;
+            }
+            if (tolerance[col] != 0) {
+                return true;
+            }
+        }
+        return true;
+    }
+
+    private boolean sameEncodedRow(
+            CharSequence a, int[] aStarts, int[] aEnds, int aCols,
+            CharSequence b, int[] bStarts, int[] bEnds, int bCols
+    ) {
+        if (aCols != bCols) {
+            return false;
+        }
+        for (int i = 0; i < aCols; i++) {
+            if (!sameCellSlice(a, aStarts[i], aEnds[i], b, bStarts[i], bEnds[i], tolerance[i], isFp(i))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean sameCellSlice(
+            CharSequence a, int aStart, int aEnd,
+            CharSequence b, int bStart, int bEnd,
+            double tol, boolean isFp
+    ) {
+        if (sameSlice(a, aStart, aEnd, b, bStart, bEnd)) {
+            return true;
+        }
+        if (isFp && isSignedZeroPair(a, aStart, aEnd, b, bStart, bEnd)) {
+            return true;
+        }
+        if (tol == 0 || aStart == aEnd || bStart == bEnd || isNullLiteral(a, aStart, aEnd) || isNullLiteral(b, bStart, bEnd)) {
+            return false;
+        }
+        final double x = Double.parseDouble(a.subSequence(aStart, aEnd).toString());
+        final double y = Double.parseDouble(b.subSequence(bStart, bEnd).toString());
+        return Double.isFinite(x) && Double.isFinite(y) && Math.abs(x - y) <= tol * Math.max(Math.abs(x), Math.abs(y));
+    }
+
+    private static boolean sameSlice(CharSequence a, int aStart, int aEnd, CharSequence b, int bStart, int bEnd) {
+        final int len = aEnd - aStart;
+        if (len != bEnd - bStart) {
+            return false;
+        }
+        for (int i = 0; i < len; i++) {
+            if (a.charAt(aStart + i) != b.charAt(bStart + i)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean isSignedZeroPair(CharSequence a, int aStart, int aEnd, CharSequence b, int bStart, int bEnd) {
+        final int aLen = aEnd - aStart;
+        final int bLen = bEnd - bStart;
+        if (aLen == 3 && bLen == 4) {
+            return isZeroLiteral(a, aStart) && isNegZeroLiteral(b, bStart);
+        }
+        if (aLen == 4 && bLen == 3) {
+            return isNegZeroLiteral(a, aStart) && isZeroLiteral(b, bStart);
+        }
+        return false;
+    }
+
+    private static boolean isZeroLiteral(CharSequence s, int start) {
+        return s.charAt(start) == '0' && s.charAt(start + 1) == '.' && s.charAt(start + 2) == '0';
+    }
+
+    private static boolean isNegZeroLiteral(CharSequence s, int start) {
+        return s.charAt(start) == '-' && s.charAt(start + 1) == '0' && s.charAt(start + 2) == '.' && s.charAt(start + 3) == '0';
+    }
+
+    private static boolean isNullLiteral(CharSequence s, int start, int end) {
+        return end - start == 4
+                && s.charAt(start) == 'n'
+                && s.charAt(start + 1) == 'u'
+                && s.charAt(start + 2) == 'l'
+                && s.charAt(start + 3) == 'l';
+    }
+
+    private static String formatEncodedRow(CharSequence rows, int start, int end) {
+        final List<String> cells = new ArrayList<>();
+        while (start < end) {
+            final int tab = Chars.indexOf(rows, start, end, '\t');
+            if (tab < 0) {
+                cells.add(rows.subSequence(start, end).toString());
+                break;
+            }
+            cells.add(rows.subSequence(start, tab).toString());
+            start = tab + 1;
+        }
+        return cells.toString();
     }
 
     void requireUnordered() {

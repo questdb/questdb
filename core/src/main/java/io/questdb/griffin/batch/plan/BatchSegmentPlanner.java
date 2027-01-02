@@ -178,13 +178,16 @@ final class BatchSegmentPlanner {
 
     private static @Nullable IntHashSet lateFilterColumns(BoundExpression predicate, OutputSchema input) {
         final IntHashSet columns = new IntHashSet();
-        predicate.walk(expression -> {
+        final boolean isComplete = predicate.walk(expression -> {
             if (expression instanceof ColumnExpression column) {
                 columns.add(input.getColumnIndexById(column.getColumnId()));
+            } else if (expression instanceof FunctionExpression call
+                    && call.getOverload().getImplementation() instanceof HostFunctionFactory) {
+                return TreeWalk.STOP;
             }
             return TreeWalk.CONTINUE;
         });
-        return columns.size() > 0 && columns.size() < input.getColumnCount() && !columns.contains(-1) ? columns : null;
+        return isComplete && columns.size() > 0 && columns.size() < input.getColumnCount() && !columns.contains(-1) ? columns : null;
     }
 
     private static boolean canSampleIndex(ScanPlan scan) {

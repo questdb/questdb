@@ -4986,6 +4986,89 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testFoldConstantSwitchWithDiscardedColumnBranchesUnderFilterPushdown() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("""
+                    CREATE TABLE t_fold_switch (
+                        lk LONG,
+                        vk VARCHAR,
+                        c5 BOOLEAN,
+                        c6 VARCHAR,
+                        c10 INT,
+                        ts TIMESTAMP
+                    ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL
+                    """);
+            execute("""
+                    INSERT INTO t_fold_switch VALUES
+                        (1, 'a', true, '0x02', 10, '2024-01-01T00:00:00.000000Z'),
+                        (2, NULL, false, '0x03', 20, '2024-01-01T00:15:00.000000Z'),
+                        (3, 'b', true, '0x02', NULL, '2024-01-01T00:30:00.000000Z')
+                    """);
+
+            // Exact fuzz regression shape: FilterPushdown substitutes (c5 IS NULL) -> false into a constant
+            // DECIMAL(2,2) SWITCH whose unreachable WHEN -2 branch still references table columns c6 and c10.
+            assertQuery("""
+                    SELECT max(abs((CASE WHEN r1 IS NULL THEN NULL END)::DOUBLE)) AS agg_a, r10 AS ts_a
+                    FROM (
+                        SELECT lk AS r0, vk AS r1, (c5 IS NULL) AS r5, c6 AS r6, (c10 IS NULL) AS r9, ts AS r10
+                        FROM t_fold_switch
+                    )
+                    WHERE (r9 IS NOT NULL
+                        AND CASE cast((608861 % 1) AS DECIMAL(2, 2))
+                            WHEN -2 THEN CASE cast(r6 AS LONG256) WHEN 0x02 THEN r9 ELSE r9 END
+                            WHEN 0 THEN r5
+                        END != false)
+                    SAMPLE BY 15m ALIGN TO FIRST OBSERVATION
+                    ORDER BY 2
+                    """)
+                    .noLeakCheck()
+                    .timestamp("ts_a")
+                    .returns("agg_a\tts_a\n");
+
+            // Matching predicate (evaluates to true after folding the constant SWITCH to false).
+            assertQuery("""
+                    SELECT r0, r10
+                    FROM (
+                        SELECT lk AS r0, (c5 IS NULL) AS r5, c6 AS r6, (c10 IS NULL) AS r9, ts AS r10
+                        FROM t_fold_switch
+                    )
+                    WHERE CASE cast((608861 % 1) AS DECIMAL(2, 2))
+                            WHEN -2 THEN CASE cast(r6 AS LONG256) WHEN 0x02 THEN r9 ELSE r9 END
+                            WHEN 0 THEN r5
+                        END = false
+                    ORDER BY r0
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            r0\tr10
+                            1\t2024-01-01T00:00:00.000000Z
+                            2\t2024-01-01T00:15:00.000000Z
+                            3\t2024-01-01T00:30:00.000000Z
+                            """);
+
+            // BOOLEAN SWITCH with discarded ELSE branch referencing columns and ARRAY SWITCH with discarded
+            // mismatched-dimension WHEN branch referencing columns, both folded under FilterPushdown.
+            assertQuery("""
+                    SELECT r0
+                    FROM (
+                        SELECT lk AS r0, (c5 IS NULL) AS r5, (c10 IS NULL) AS r9
+                        FROM t_fold_switch
+                    )
+                    WHERE CASE true WHEN true THEN r5 WHEN false THEN true ELSE r9 END = false
+                        AND CASE ARRAY[1.0] WHEN ARRAY[[1.0]] THEN r9 WHEN ARRAY[1.0] THEN r5 END = false
+                    ORDER BY r0
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            r0
+                            1
+                            2
+                            3
+                            """);
+        });
+    }
+
+    @Test
     public void testVolatileKeyWithEqualityConstant() throws Exception {
         assertQuery("SELECT count(*) FROM (SELECT switch(rnd_int(1, 2, 0), 1, 1, 2, 2, 1.5, 3, 999) z FROM long_sequence(1_000)) WHERE z = 999")
                 .noRandomAccess()

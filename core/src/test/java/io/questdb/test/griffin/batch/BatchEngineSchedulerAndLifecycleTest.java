@@ -328,7 +328,7 @@ public class BatchEngineSchedulerAndLifecycleTest extends AbstractBatchEngineTes
                     {"SELECT k, sum(v) s FROM d" + filter + " GROUP BY k", "Partial Group By", sumByKSink.toString()},
                     {"SELECT k, sum((v % 10)::DECIMAL(4, 0)) s FROM d" + filter + " GROUP BY k", "Partial Group By", modSumByKSink.toString()},
                     {"SELECT count(), sum(v) FROM d" + filter, "Partial Group By", "count\tsum\n20000\t" + totalSumV + "\n"},
-                    {"SELECT u.v, d.id FROM (SELECT * FROM u WHERE v > 0) u JOIN (SELECT * FROM d" + filter + ") d ON u.k = d.k", "Hash Build", joinSink.toString()}
+                    {"SELECT /*+ leading(u d) */ u.v, d.id FROM (SELECT * FROM u WHERE v > 0) u JOIN (SELECT * FROM d" + filter + ") d ON u.k = d.k", "Hash Build", joinSink.toString()}
             };
             try {
                 for (String[] query : ordered) {
@@ -5183,8 +5183,8 @@ public class BatchEngineSchedulerAndLifecycleTest extends AbstractBatchEngineTes
                 for (boolean isFullFat : new boolean[]{false, true}) {
                     compiler.setFullFatJoins(isFullFat);
                     for (String limit : new String[]{"", " LIMIT 7", " LIMIT -7"}) {
-                        // Filter p so both inputs have unknown size and the engine hashes d as the build side.
-                        final String sql = "SELECT p.id, d.v FROM (SELECT * FROM p WHERE id > 0) p JOIN (SELECT * FROM d WHERE test_latched_counter()) d ON p.k = d.k" + limit;
+                        // Pin p as probe side so the engine hashes d as the parallel build side.
+                        final String sql = "SELECT /*+ leading(p d) */ p.id, d.v FROM (SELECT * FROM p WHERE id > 0) p JOIN (SELECT * FROM d WHERE test_latched_counter()) d ON p.k = d.k" + limit;
                         final StringSink actual = new StringSink();
                         final QueryEngine previousEngine = context.getQueryEngine();
                         context.setQueryEngine(QueryEngine.BATCH);

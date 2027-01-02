@@ -56,6 +56,11 @@ final class UnmatchedRows implements LateRows {
     }
 
     @Override
+    public boolean hasExternalRows() {
+        return build.getSpec().returnsBuildRows();
+    }
+
+    @Override
     public Reader newReader(int driver) {
         return new Reader(driver == 0 ? memory : null);
     }

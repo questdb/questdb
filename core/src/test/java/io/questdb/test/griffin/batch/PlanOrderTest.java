@@ -760,6 +760,74 @@ public class PlanOrderTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testCompareEncodedCompactPaths() throws Exception {
+        assertMemoryLeak(() -> {
+            createGroups();
+            final PlanOrderOracle oracle = new PlanOrderOracle(engine, sqlExecutionContext);
+
+            // SEQUENCE: signed zero equivalence, empty result, row mismatch, and row-count mismatch.
+            final String seqSql = "SELECT k, v FROM t";
+            oracle.compare(seqSql, "", "");
+            oracle.compare(seqSql, "A\t0.0\t\nB\t2.0\t\n", "A\t-0.0\t\nB\t2.0\t\n");
+            Assert.assertThrows(AssertionError.class, () -> oracle.compare(seqSql, "A\t1.0\t\nB\t2.0\t\n", "B\t2.0\t\nA\t1.0\t\n"));
+            Assert.assertThrows(AssertionError.class, () -> oracle.compare(seqSql, "A\t1.0\t\n", "A\t1.0\t\nB\t2.0\t\n"));
+
+            // UNORDERED with zero tolerance: reordered rows, duplicates, signed zero normalization, and mismatch rejection.
+            final String unorderedExactSql = "SELECT a.k, a.v FROM t a JOIN t b ON a.k = b.k";
+            oracle.compare(
+                    unorderedExactSql,
+                    "A\t-0.0\t\nB\t2.0\t\nA\t0.0\t\n",
+                    "B\t2.0\t\nA\t0.0\t\nA\t-0.0\t\n"
+            );
+            Assert.assertThrows(AssertionError.class, () -> oracle.compare(
+                    unorderedExactSql,
+                    "A\t0.0\t\nA\t0.0\t\nB\t2.0\t\n",
+                    "A\t0.0\t\nB\t2.0\t\nB\t2.0\t\n"
+            ));
+
+            // UNORDERED with non-zero floating-point tolerance: reordered rows within tolerance and out-of-tolerance rejection.
+            final String unorderedTolSql = "SELECT k, sum(v) s FROM t GROUP BY k";
+            final double sumA = 4.0;
+            oracle.compare(
+                    unorderedTolSql,
+                    "A\t" + sumA + "\t\nB\t0.0\t\nC\tnull\t\n",
+                    "C\tnull\t\nB\t-0.0\t\nA\t" + Math.nextUp(sumA) + "\t\n"
+            );
+            Assert.assertThrows(AssertionError.class, () -> oracle.compare(
+                    unorderedTolSql,
+                    "A\t4.0\t\nB\t2.0\t\n",
+                    "B\t2.0\t\nA\t4.5\t\n"
+            ));
+
+            // KEYS: ties within a sort key group over an unordered input may reorder, cross-group swap must fail.
+            final String keysSql = "SELECT a.k, a.v FROM t a JOIN t b ON a.k = b.k ORDER BY a.v";
+            oracle.compare(
+                    keysSql,
+                    "A\t1.0\t\nB\t0.0\t\nC\t-0.0\t\nD\t3.0\t\n",
+                    "A\t1.0\t\nC\t0.0\t\nB\t-0.0\t\nD\t3.0\t\n"
+            );
+            Assert.assertThrows(AssertionError.class, () -> oracle.compare(
+                    keysSql,
+                    "A\t1.0\t\nB\t2.0\t\nC\t2.0\t\n",
+                    "B\t2.0\t\nA\t1.0\t\nC\t2.0\t\n"
+            ));
+
+            // KEYS with tolerant sort key: rows tying within tolerance may reorder.
+            final String keysTolSql = "SELECT k, sum(v) s FROM t GROUP BY k ORDER BY s";
+            oracle.compare(
+                    keysTolSql,
+                    "A\t1.0\t\nB\t2.0\t\nC\t" + Math.nextUp(2.0) + "\t\n",
+                    "A\t1.0\t\nC\t" + Math.nextUp(2.0) + "\t\nB\t2.0\t\n"
+            );
+            Assert.assertThrows(AssertionError.class, () -> oracle.compare(
+                    keysTolSql,
+                    "A\t1.0\t\nB\t2.0\t\n",
+                    "B\t2.0\t\nA\t1.0\t\n"
+            ));
+        });
+    }
+
     private static void assertPrintedDiffer(PlanOrderOracle oracle, String sql, String expected, String actual) {
         final AssertionError e = Assert.assertThrows(AssertionError.class, () -> oracle.comparePrinted(sql, expected, actual));
         TestUtils.assertContains(e.getMessage(), actual);

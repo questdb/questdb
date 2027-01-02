@@ -55,6 +55,8 @@ import org.jetbrains.annotations.Nullable;
 public final class SegmentScheduler {
     // Active visited set for runtime-filter DAG traversals on the current fiber/carrier; cleared and restored in finally.
     private static final FiberLocal<VisitedSlot> ACTIVE_VISITED = new FiberLocal<>(VisitedSlot::new);
+    // the late-row sources aligned with outerSteps, queried at open/run time so BuildSide.SMALLER skips inactive outer steps
+    private final ObjList<LateRows> outerRows = new ObjList<>(0);
     // the RIGHT and FULL steps, in step order, and -1 for the late rows of another stage
     private final IntList outerSteps = new IntList(0);
     private final ObjList<RuntimeFilter> otherUnbuiltFilters = new ObjList<>(0);
@@ -95,8 +97,9 @@ public final class SegmentScheduler {
      * matched, for which it needs its own preparation and those of the steps after it alone. Late rows of a stage that has
      * only rows that reach it come with step -1: no execution starts with them.
      */
-    void addOuterStep(int index, int step) {
+    void addOuterStep(int index, int step, LateRows rows) {
         outerSteps.insert(index, step);
+        outerRows.insert(index, 1, rows);
     }
 
     /**
@@ -116,7 +119,8 @@ public final class SegmentScheduler {
      */
     void endRows(int step) {
         firstOuter = Math.max(firstOuter, 0);
-        while (firstOuter < outerSteps.size() && outerSteps.getQuick(firstOuter) <= step) {
+        while (firstOuter < outerSteps.size()
+                && (outerSteps.getQuick(firstOuter) <= step || !outerRows.getQuick(firstOuter).hasExternalRows())) {
             firstOuter++;
         }
         CairoException.rethrowCleanupFailure(stopBefore(firstOuter < outerSteps.size() ? outerSteps.getQuick(firstOuter) : Integer.MAX_VALUE, null));

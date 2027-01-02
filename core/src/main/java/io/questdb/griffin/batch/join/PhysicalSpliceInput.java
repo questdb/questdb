@@ -90,6 +90,8 @@ public final class PhysicalSpliceInput extends PhysicalSegmentInput {
         final int driverCount = scope.getDriverCount();
         SpliceInput.SpliceBuild leftBuild = null;
         SpliceInput.SpliceBuild rightBuild = null;
+        FrameTable leftTable = null;
+        FrameTable rightTable = null;
         final ObjList<SpliceInput.Reader> readers = new ObjList<>(driverCount);
         try {
             if (left instanceof BuildSide bs) {
@@ -106,8 +108,8 @@ public final class PhysicalSpliceInput extends PhysicalSegmentInput {
                     scope.enterDriver(outer);
                 }
             }
-            final FrameTable leftTable = left instanceof TableSide ts ? ts.table.getFrames(scope) : null;
-            final FrameTable rightTable = right instanceof TableSide ts ? ts.table.getFrames(scope) : null;
+            leftTable = left instanceof TableSide ts ? ts.table.getFrames(scope) : null;
+            rightTable = right instanceof TableSide ts ? ts.table.getFrames(scope) : null;
             return new SpliceInput(
                     readers,
                     leftTable,
@@ -122,6 +124,8 @@ public final class PhysicalSpliceInput extends PhysicalSegmentInput {
             );
         } catch (Throwable th) {
             Misc.freeObjList(readers, th);
+            Misc.free(rightTable, th);
+            Misc.free(leftTable, th);
             Misc.free(rightBuild, th);
             Misc.free(leftBuild, th);
             throw th;

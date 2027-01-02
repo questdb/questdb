@@ -444,27 +444,37 @@ public final class FileReadPool implements QuietCloseable {
      * read otherwise. Returns true when {@code read}'s outcome has been populated.
      */
     private boolean tryReadSingleNonBlocking(FileReadQueue queue, FileRead read) {
-        if (!queue.shouldTryInlineProbe()) {
+        final int probe = queue.beginInlineProbe(isNowaitSupported);
+        if (probe == FileReadQueue.PROBE_SKIP) {
             return false;
         }
-        if (isNowaitSupported) {
-            final long len = read.getLength();
-            final long res = preadNowaitFull(read);
-            if (res == len) {
-                read.setOutcome(res, 0);
-                queue.onWarmInlineRead();
-                return true;
+        boolean isProbeOwner = probe == FileReadQueue.PROBE_EXCLUSIVE;
+        try {
+            if (isNowaitSupported) {
+                final long len = read.getLength();
+                final long res = preadNowaitFull(read);
+                if (res == len) {
+                    read.setOutcome(res, 0);
+                    queue.onWarmInlineRead();
+                    isProbeOwner = false;
+                    return true;
+                }
+                if (res == NOWAIT_EAGAIN) {
+                    queue.onColdReadDetected();
+                    isProbeOwner = false;
+                    return false;
+                }
+                if (res == NOWAIT_UNSUPPORTED) {
+                    isNowaitSupported = false;
+                } else {
+                    // Proven warm EOF short read or error: let FilesFacade report exact length/errno
+                    // without marking a warm EOF read as cold.
+                    return false;
+                }
             }
-            if (res == NOWAIT_EAGAIN) {
-                queue.onColdReadDetected();
-                return false;
-            }
-            if (res == NOWAIT_UNSUPPORTED) {
-                isNowaitSupported = false;
-            } else {
-                // Proven warm EOF short read or error: let FilesFacade report exact length/errno
-                // without marking a warm EOF read as cold.
-                return false;
+        } finally {
+            if (isProbeOwner) {
+                queue.releaseInlineProbe();
             }
         }
         if (read.getLength() > INLINE_WARM_MAX_BATCH_BYTES) {
@@ -490,48 +500,67 @@ public final class FileReadPool implements QuietCloseable {
      * with {@code isPending == true}.
      */
     private @Nullable FileRead tryReadBatchNonBlocking(FileReadQueue queue, FileRead head, FileRead tail) {
-        if (!queue.shouldTryInlineProbe()) {
+        final int probe = queue.beginInlineProbe(isNowaitSupported);
+        if (probe == FileReadQueue.PROBE_SKIP) {
             return head;
         }
-        if (isNowaitSupported) {
-            FileRead current = head;
-            while (current != null) {
-                final long len = current.getLength();
-                final long res = preadNowaitFull(current);
-                if (res == len) {
-                    final FileRead next = current.next;
-                    current.prev = null;
-                    current.next = null;
-                    if (next != null) {
-                        next.prev = null;
-                    }
-                    current.setOutcome(res, 0);
-                    try {
-                        completeRead(current);
-                    } catch (Throwable th) {
-                        if (next != null) {
-                            submitSuffixAfterFailure(queue, next, tail, th);
+        boolean isProbeOwner = probe == FileReadQueue.PROBE_EXCLUSIVE;
+        boolean isWarmRecorded = false;
+        try {
+            if (isNowaitSupported) {
+                FileRead current = head;
+                while (current != null) {
+                    final long len = current.getLength();
+                    final long res = preadNowaitFull(current);
+                    if (res == len) {
+                        if (isProbeOwner) {
+                            // Promote neutral probe to warm state immediately so sibling drivers proceed
+                            // inline without waiting for the rest of this batch or acquiring the submit lock.
+                            queue.onWarmInlineRead();
+                            isProbeOwner = false;
+                            isWarmRecorded = true;
                         }
-                        throw th;
+                        final FileRead next = current.next;
+                        current.prev = null;
+                        current.next = null;
+                        if (next != null) {
+                            next.prev = null;
+                        }
+                        current.setOutcome(res, 0);
+                        try {
+                            completeRead(current);
+                        } catch (Throwable th) {
+                            if (next != null) {
+                                submitSuffixAfterFailure(queue, next, tail, th);
+                            }
+                            throw th;
+                        }
+                        current = next;
+                        continue;
                     }
-                    current = next;
-                    continue;
-                }
-                if (res == NOWAIT_EAGAIN) {
-                    queue.onColdReadDetected();
+                    if (res == NOWAIT_EAGAIN) {
+                        queue.onColdReadDetected();
+                        isProbeOwner = false;
+                        return current;
+                    }
+                    if (res == NOWAIT_UNSUPPORTED) {
+                        isNowaitSupported = false;
+                        head = current;
+                        break;
+                    }
+                    // Proven warm EOF short read or error: submit the remaining suffix asynchronously without marking cold.
                     return current;
                 }
-                if (res == NOWAIT_UNSUPPORTED) {
-                    isNowaitSupported = false;
-                    head = current;
-                    break;
+                if (current == null) {
+                    if (!isWarmRecorded) {
+                        queue.onWarmInlineRead();
+                    }
+                    return null;
                 }
-                // Proven warm EOF short read or error: submit the remaining suffix asynchronously without marking cold.
-                return current;
             }
-            if (current == null) {
-                queue.onWarmInlineRead();
-                return null;
+        } finally {
+            if (isProbeOwner) {
+                queue.releaseInlineProbe();
             }
         }
         long totalBytes = 0;

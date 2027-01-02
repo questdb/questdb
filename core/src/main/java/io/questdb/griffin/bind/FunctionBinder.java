@@ -686,9 +686,29 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
     @Override
     public @Nullable BoundExpression foldConstantCall(FunctionExpression call, SqlExecutionContext executionContext) {
         final FunctionFactoryDescriptor overload = call.getOverload();
+        final ObjList<BoundExpression> args = call.getArguments();
+        if (!call.walk(constantNodeTest)) {
+            final FunctionFactory factory = overload.getFactory();
+            final boolean isArgumentIgnoring = factory.isArgumentIgnoring();
+            final boolean hasDiscarded = !isArgumentIgnoring && args.size() > 0 && factory.markDiscardedArguments(args, discardedArguments);
+            if (!isArgumentIgnoring && !hasDiscarded) {
+                return call;
+            }
+            for (int i = 0, n = args.size(); i < n; i++) {
+                final BoundExpression arg = args.getQuick(i);
+                final boolean isDiscarded = isArgumentIgnoring || discardedArguments.get(i);
+                if (!isDiscarded) {
+                    if (!arg.walk(constantNodeTest)) {
+                        return call;
+                    }
+                } else if (!arg.walk(constantNodeTest) && ColumnType.tagOf(arg.getDataType()) == ColumnType.RECORD) {
+                    return call;
+                }
+            }
+        }
         final int position = call.getPosition();
         try (Function folded = ctx.functionInstantiator.evaluateConstantCallAsInstantiated(
-                overload, position, overload.getName(), call.getArguments(), call.getArgumentPositions(), ctx.emptySchema, executionContext
+                overload, position, overload.getName(), args, call.getArgumentPositions(), ctx.emptySchema, executionContext
         )) {
             if (folded instanceof ConstantFunction && canMaterializeConstant(folded)) {
                 return constant(folded, position).withAdministrativeFact(RequirementFact.firstAdministrative(call));

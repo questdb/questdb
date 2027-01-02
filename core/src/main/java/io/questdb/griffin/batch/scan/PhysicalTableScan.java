@@ -143,6 +143,14 @@ public abstract class PhysicalTableScan extends PhysicalNode<MorselScan> {
         return runtimeFilters;
     }
 
+    /**
+     * Whether an execution tells the number of matching rows without reading them: no uncountable index
+     * or dynamic runtime filter selects the rows.
+     */
+    public final boolean countsRows() {
+        return (!isIndexed() || canCountIndexedRows()) && !hasRuntimeFilters();
+    }
+
     final boolean hasRuntimeFilters() {
         return runtimeFilters != null && runtimeFilters.size() > 0;
     }
