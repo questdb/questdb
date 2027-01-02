@@ -235,6 +235,20 @@ enum Goal<S> {
     },
 }
 
+impl<S> Drop for Goal<S> {
+    fn drop(&mut self) {
+        match self {
+            Goal::Count { .. } => {}
+            Goal::Collect { parts, .. } | Goal::Mode { parts, .. } => {
+                // SAFETY: `parts` was allocated and initialized in the same `Heap` as its owning
+                // `Union` (or dropped on early OOM in `Union::begin`), and the `Heap` stays live
+                // until `Goal::drop` completes.
+                unsafe { std::ptr::drop_in_place(parts.as_ptr()) };
+            }
+        }
+    }
+}
+
 /// The sets of a group that wait for their union. The heap has them, and the list.
 pub struct Union<S> {
     sets: Block<Set<S>>,
@@ -253,19 +267,6 @@ pub struct Union<S> {
 // atomically add to `count`.
 unsafe impl<S: Send + Sync> Send for Union<S> {}
 unsafe impl<S: Send + Sync> Sync for Union<S> {}
-
-impl<S> Drop for Union<S> {
-    fn drop(&mut self) {
-        match self.goal {
-            Goal::Count { .. } => {}
-            Goal::Collect { parts, .. } | Goal::Mode { parts, .. } => {
-                // SAFETY: `parts` was allocated and initialized in the same `Heap` as `self`,
-                // which stays live until `Heap::drop_waiting` completes.
-                unsafe { std::ptr::drop_in_place(parts.as_ptr()) };
-            }
-        }
-    }
-}
 
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum Stage {
@@ -510,29 +511,38 @@ impl<S: Slot> Union<S> {
                 if other_ptr == union_ptr {
                     return Err(KernelError::invalid("cannot merge a union into itself"));
                 }
+                if union.stage != Stage::Collecting {
+                    return Err(KernelError::invalid("cannot merge into a finalized union"));
+                }
                 // SAFETY: only the thread that merges knows both unions until the first round,
                 // and `other_ptr != union_ptr`.
                 let other = unsafe { &mut *other_ptr.as_ptr() };
+                if other.stage != Stage::Collecting {
+                    return Err(KernelError::invalid("cannot merge a finalized union"));
+                }
                 let count = other.len;
-                union.sets = union.sets.with_room(union.len + count, heap)?;
-                // SAFETY: `union.sets` has room for `union.len + count` sets, and `other.sets`
-                // holds `count` distinct initialized sets in a separate block.
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        other.sets.values(),
-                        union.sets.values().add(union.len),
-                        count,
-                    );
+                if count > 0 {
+                    union.sets = union.sets.with_room(union.len + count, heap)?;
+                    // SAFETY: `count > 0` implies `other.sets` is non-null, `union.sets` has room
+                    // for `union.len + count` sets, and both blocks are distinct.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            other.sets.values(),
+                            union.sets.values().add(union.len),
+                            count,
+                        );
+                    }
+                    union.len += count;
                 }
-                union.len += count;
-                if other.small.count > 0 {
-                    let other_small = other.small;
-                    other.small = Set::EMPTY;
-                    union.add_small(other_small, heap)?;
-                }
-                // Disarm `other` immediately so `heap.waiting` does not visit its absorbed sets.
+                // Disarm `other` before merging `other.small` so an OOM in `add_small` cannot
+                // leave `other` armed with sets already copied into `union`.
+                let other_small = other.small;
+                other.small = Set::EMPTY;
                 other.len = 0;
                 other.stage = Stage::Counted;
+                if other_small.count > 0 {
+                    union.add_small(other_small, heap)?;
+                }
             }
             None if is_count => {
                 if is_large(from) {
@@ -879,10 +889,11 @@ impl<S: Slot> Union<S> {
         Ok(table.count)
     }
 
-    /// Merges partition `part` of all tables (plus `self.small`, if non-empty) into an L2-hot
-    /// scratch table inside `memory`, combining duplicate keys via [`Slot::combine`].
+    /// Pure SIMD pass: merges partition `part` of all large tables into an L2-hot scratch table
+    /// inside `memory`, combining duplicate keys via [`Slot::combine`]. Runs inside
+    /// [`MergePartTablesTask`].
     #[inline(always)]
-    fn merge_part(
+    fn merge_part_tables(
         &self,
         parts: Parts,
         part: usize,
@@ -938,7 +949,24 @@ impl<S: Slot> Union<S> {
                 },
             )?;
         }
+        Ok(table)
+    }
+
+    /// Merges partition `part` of all large tables (via dispatched SIMD) and any absorbed
+    /// `self.small` elements (outside SIMD dispatch) into an L2-hot scratch table in `memory`.
+    fn merge_part(
+        &self,
+        tier: Tier,
+        parts: Parts,
+        part: usize,
+        memory: &mut AcVec<u64>,
+    ) -> KernelResult<Set<S>> {
+        let mut table = dispatch(
+            tier,
+            MergePartTablesTask { union: self, parts, part, memory },
+        )?;
         if self.small.count > 0 {
+            let seed = self.seed;
             self.small.for_each_element(|slot| {
                 let hash = slot.hash_seeded(seed);
                 if parts.part_of(hash) == part {
@@ -963,15 +991,20 @@ impl<S: Slot> Union<S> {
 
     /// Merges partition `part`, compacts its distinct elements, computes byte/ASCII summaries,
     /// and sorts them ascending by `sort_key` in parallel.
-    #[inline(always)]
-    fn collect_part(&self, parts: Parts, part: usize, memory: &mut AcVec<u64>) -> KernelResult<()> {
+    fn collect_part(
+        &self,
+        tier: Tier,
+        parts: Parts,
+        part: usize,
+        memory: &mut AcVec<u64>,
+    ) -> KernelResult<()> {
         let Goal::Collect { parts: out_parts, sort_key, byte_len, is_ascii, .. } = self.goal else {
             return Err(no_task(part));
         };
         if part >= parts.slot_tasks || part >= MAX_PART_TASKS {
             return Err(no_task(part));
         }
-        let table = self.merge_part(parts, part, memory)?;
+        let table = self.merge_part(tier, parts, part, memory)?;
         // SAFETY: each `part` task runs at most once per round, so `out_parts[part]` is unaliased.
         let out = unsafe { &mut *out_parts.as_ref()[part].get() };
         out.items.clear();
@@ -992,9 +1025,9 @@ impl<S: Slot> Union<S> {
     }
 
     /// Round 1 of `Goal::Mode`: merges partition `part` and writes its max-frequency summary.
-    #[inline(always)]
     fn mode_reduce_part(
         &self,
+        tier: Tier,
         parts: Parts,
         part: usize,
         summaries: NonNull<[UnsafeCell<PartSummary<S>>; MAX_PART_TASKS]>,
@@ -1004,7 +1037,7 @@ impl<S: Slot> Union<S> {
         if part >= parts.slot_tasks || part >= MAX_PART_TASKS {
             return Err(no_task(part));
         }
-        let table = self.merge_part(parts, part, memory)?;
+        let table = self.merge_part(tier, parts, part, memory)?;
         let mut most = 0i64;
         let mut winner = S::FREE;
         let mut winner_first = i64::MAX;
@@ -1041,9 +1074,9 @@ impl<S: Slot> Union<S> {
 
     /// Round 2 of `Goal::Mode` (only on a true legacy `MapOrder` tie): materializes partition
     /// `part`'s merged elements sorted ascending by `first` row token.
-    #[inline(always)]
     fn mode_materialize_part(
         &self,
+        tier: Tier,
         parts: Parts,
         part: usize,
         out_parts: NonNull<[UnsafeCell<PartElements<S>>; MAX_PART_TASKS]>,
@@ -1053,7 +1086,7 @@ impl<S: Slot> Union<S> {
         if part >= parts.slot_tasks || part >= MAX_PART_TASKS {
             return Err(no_task(part));
         }
-        let table = self.merge_part(parts, part, memory)?;
+        let table = self.merge_part(tier, parts, part, memory)?;
         // SAFETY: each `part` task runs at most once per round, so `out_parts[part]` is unaliased.
         let out = unsafe { &mut *out_parts.as_ref()[part].get() };
         out.items.clear();
@@ -1219,32 +1252,21 @@ impl<S: Slot> SimdTask for Count<'_, S> {
     }
 }
 
-/// A task of a `Collect` or `Mode` union, compiled for the CPU's SIMD tier.
-struct MergePartTask<'a, S> {
+/// Pure SIMD table-merge pass of a `Collect` or `Mode` union, compiled for the CPU's SIMD tier.
+struct MergePartTablesTask<'a, S> {
     union: &'a Union<S>,
     parts: Parts,
-    task: usize,
-    materialize: bool,
+    part: usize,
     memory: &'a mut AcVec<u64>,
 }
 
-impl<S: Slot> SimdTask for MergePartTask<'_, S> {
-    type Output = KernelResult<()>;
+impl<S: Slot> SimdTask for MergePartTablesTask<'_, S> {
+    type Output = KernelResult<Set<S>>;
 
     #[inline(always)]
-    fn run<I: IsaSimd>(self, _simd: I) -> KernelResult<()> {
-        let Self { union, parts, task, materialize, memory } = self;
-        match union.goal {
-            Goal::Collect { .. } => union.collect_part(parts, task, memory),
-            Goal::Mode { summaries, parts: out_parts, tally_of, .. } => {
-                if materialize {
-                    union.mode_materialize_part(parts, task, out_parts, tally_of, memory)
-                } else {
-                    union.mode_reduce_part(parts, task, summaries, tally_of, memory)
-                }
-            }
-            Goal::Count { .. } => Err(no_task(task)),
-        }
+    fn run<I: IsaSimd>(self, _simd: I) -> KernelResult<Set<S>> {
+        let Self { union, parts, part, memory } = self;
+        union.merge_part_tables(parts, part, memory)
     }
 }
 
@@ -1345,33 +1367,23 @@ impl<S: Slot> LargeMerge for Union<S> {
     fn run(&self, tier: Tier, task: usize, memory: &mut AcVec<u64>) -> KernelResult<()> {
         match self.stage {
             Stage::Marking(parts) => self.mark(parts, task),
-            Stage::Counting(parts) => match &self.goal {
-                Goal::Count { count } => {
+            Stage::Counting(parts) => match self.goal {
+                Goal::Count { ref count } => {
                     let found = dispatch(tier, Count { union: self, parts, task, memory })?;
                     count.fetch_add(found, Ordering::Relaxed);
                     Ok(())
                 }
-                Goal::Collect { .. } | Goal::Mode { .. } => dispatch(
-                    tier,
-                    MergePartTask {
-                        union: self,
-                        parts,
-                        task,
-                        materialize: false,
-                        memory,
-                    },
-                ),
+                Goal::Collect { .. } => self.collect_part(tier, parts, task, memory),
+                Goal::Mode { summaries, tally_of, .. } => {
+                    self.mode_reduce_part(tier, parts, task, summaries, tally_of, memory)
+                }
             },
-            Stage::ModeMaterialize(parts) => dispatch(
-                tier,
-                MergePartTask {
-                    union: self,
-                    parts,
-                    task,
-                    materialize: true,
-                    memory,
-                },
-            ),
+            Stage::ModeMaterialize(parts) => match self.goal {
+                Goal::Mode { parts: out_parts, tally_of, .. } => {
+                    self.mode_materialize_part(tier, parts, task, out_parts, tally_of, memory)
+                }
+                _ => Err(no_task(task)),
+            },
             Stage::Collecting | Stage::Counted => Err(no_task(task)),
         }
     }

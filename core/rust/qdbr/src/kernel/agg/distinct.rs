@@ -31,8 +31,7 @@ use crate::kernel::agg::fold::{
 use crate::kernel::agg::heap::Heap;
 use crate::kernel::agg::runs::any;
 use crate::kernel::agg::sets::{
-    add_elements, add_elements_with, add_run, add_run_i32, merge_counts, merge_sets, Set, Slot,
-    AHEAD,
+    add_elements, add_elements_with, add_run, add_run_i32, merge_counts, Set, Slot, AHEAD,
 };
 use crate::kernel::agg::types::{
     numbers, Bool, Byte, Ipv4, Layout, Long256, Nullable, Short, Source, Uuid,
@@ -853,6 +852,11 @@ impl<L: Layout> JoinDistinct<L> {
             if items.is_empty() {
                 continue;
             }
+            if items.len() > u32::MAX as usize {
+                return Err(KernelError::invalid(
+                    "too many distinct strings in a partition",
+                ));
+            }
             let run_idx = heap_len;
             slices[run_idx] = items;
             heap_arr[run_idx] = Cursor { kept: items[0].kept, run: run_idx as u16, pos: 0 };
@@ -957,9 +961,6 @@ impl<L: Layout + Send + Sync> Aggregate for JoinDistinct<L> {
     }
 
     fn merge(&self, into: States, from: SharedStates, heap: &mut Heap) -> KernelResult<()> {
-        if heap.waiting.is_none() || heap.reown_on_merge {
-            return merge_sets::<Word<i64>>(into, from, heap);
-        }
         each_pair(into, from, |into, from| {
             let (set, other): (Named, Named) = (into.read(), from.read());
             let merged = match Union::of_collected(

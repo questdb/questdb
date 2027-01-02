@@ -169,7 +169,16 @@ impl Slot for Number {
         let (lanes, _) = hashes.as_chunks_mut::<8>();
         let (eights, rest) = elements.as_chunks::<8>();
         for (elems, out) in eights.iter().zip(&mut *lanes) {
-            let k = Simd::from_array(elems.map(|e| e.key as u64));
+            let k = Simd::from_array([
+                elems[0].key as u64,
+                elems[1].key as u64,
+                elems[2].key as u64,
+                elems[3].key as u64,
+                elems[4].key as u64,
+                elems[5].key as u64,
+                elems[6].key as u64,
+                elems[7].key as u64,
+            ]);
             let h = (k ^ (k >> S37)) * MULT;
             *out = (h ^ (h >> S32)).to_array();
         }
@@ -462,10 +471,14 @@ impl<S: Slot> Tallies<S> {
     }
 
     fn merge(self, from: Self, heap: &mut Heap) -> KernelResult<Self> {
-        let last = match (self.values.count, from.values.count) {
-            (_, 0) => self.last,
-            (0, _) => from.last,
-            _ => Self::UNORDERED,
+        let last = if heap.reown_on_merge && from.values.count > 0 {
+            Self::UNORDERED
+        } else {
+            match (self.values.count, from.values.count) {
+                (_, 0) => self.last,
+                (0, _) => from.last,
+                _ => Self::UNORDERED,
+            }
         };
         Ok(Self {
             values: self.values.merge(from.values, heap)?,
@@ -748,10 +761,16 @@ fn sift_down_runs(heap: &mut [RunCursor], mut idx: usize) {
 fn init_run_heap<S: Counted>(
     runs: PartRuns<'_, S>,
     heap: &mut [RunCursor; MAX_PART_TASKS],
-) -> usize {
+) -> KernelResult<usize> {
     let mut len = 0usize;
     for (run_idx, part) in runs.iter().enumerate() {
-        if let Some(first_elem) = part.items.as_slice().first() {
+        let items = part.items.as_slice();
+        if items.len() > u32::MAX as usize {
+            return Err(KernelError::invalid(
+                "too many distinct mode values in a partition",
+            ));
+        }
+        if let Some(first_elem) = items.first() {
             heap[len] = RunCursor {
                 first: first_elem.tally().first,
                 run: run_idx as u16,
@@ -763,7 +782,7 @@ fn init_run_heap<S: Counted>(
     for idx in (0..len / 2).rev() {
         sift_down_runs(&mut heap[..len], idx);
     }
-    len
+    Ok(len)
 }
 
 /// Pops the next element in ascending `first`-token order from `runs` via `heap[..*len]`.
@@ -894,7 +913,7 @@ impl<S: Counted> MapOrder<S> {
     ) -> KernelResult<Option<NonNull<S>>> {
         self.candidates.clear();
         let mut heap_arr = [RunCursor::EMPTY; MAX_PART_TASKS];
-        let mut heap_len = init_run_heap(runs, &mut heap_arr);
+        let mut heap_len = init_run_heap(runs, &mut heap_arr)?;
         let FirstTable { mut capacity, mut limit } = first;
         self.slots.clear();
         fill_empty_compact(&mut self.slots, capacity)?;
@@ -1128,7 +1147,7 @@ impl<V: Values> ModeFinishState<V> {
                             ModeUnionResult::Tied { most, runs, .. } => match ties {
                                 Ties::Map(first_table) => {
                                     self.candidates.clear();
-                                    self.kway_len = init_run_heap(runs, &mut self.kway);
+                                    self.kway_len = init_run_heap(runs, &mut self.kway)?;
                                     self.slots.clear();
                                     self.slots.reserve(first_table.capacity)?;
                                     self.phase = FinishPhase::FillZero {
@@ -1690,7 +1709,7 @@ impl<V: Values> Aggregate for Mode<V> {
             if other.values.count == 0 {
                 return Ok(());
             }
-            if tallies.values.count == 0 {
+            if tallies.values.count == 0 && !heap.reown_on_merge {
                 into.write(other);
                 return Ok(());
             }
@@ -1723,8 +1742,12 @@ impl<V: Values> Aggregate for Mode<V> {
             if other.values.count == 0 {
                 return Ok(true);
             }
-            if tallies.values.count == 0 {
+            if tallies.values.count == 0 && !heap.reown_on_merge {
                 into.write(other);
+                return Ok(true);
+            }
+            if heap.reown_on_merge {
+                into.write(tallies.merge(other, heap)?);
                 return Ok(true);
             }
             if let Some(values) = Union::of_mode(
@@ -2841,5 +2864,247 @@ mod tests {
             }
         }
         assert_eq!(renew_tas.rss_mem_used(), 0);
+    }
+
+    #[test]
+    fn mode_reown_on_merge_and_cooperative_merge_step_are_sound() {
+        use crate::kernel::agg::heap::Heap;
+        use crate::kernel::agg::{Aggregate, Finish, SharedState};
+        use crate::kernel::expr::errors::CellErrors;
+        use crate::kernel::expr::vector::{OwnedVector, Sel};
+        use crate::kernel::expr::view::{Utf8, View};
+
+        let tas = TestAllocatorState::new();
+        let alloc = tas.allocator();
+        {
+            // 1. `reown_on_merge = true`: empty -> non-empty and non-empty -> non-empty for both
+            // LONG and VARCHAR; dropping `h_src` before `finish()` catches any dangling pointer.
+            let mode_i64 = of_numbers::<i64>(0.5).unwrap();
+            for &prepopulate_dst in &[false, true] {
+                let mut h_dst = Heap::new(alloc.clone());
+                let mut h_src = Heap::new(alloc.clone());
+                let mut dst_state = Tallies::<Number>::EMPTY;
+                let mut src_state = Tallies::<Number>::EMPTY;
+                let dst_ptr = (&mut dst_state as *mut Tallies<Number>) as *mut u8;
+                let src_ptr = (&mut src_state as *mut Tallies<Number>) as *mut u8;
+                let dst_addr = [dst_ptr as u64];
+                if prepopulate_dst {
+                    let vals = [10i64, 20, 10];
+                    let toks = [0i64, 1, 2];
+                    let args = [vec_from_slice(&vals), vec_from_slice(&toks)];
+                    mode_i64
+                        .update_all(
+                            &args,
+                            Sel::All(vals.len()),
+                            unsafe { State::at(dst_ptr) },
+                            &mut h_dst,
+                        )
+                        .unwrap();
+                }
+                // Insert enough distinct keys to allocate heap table blocks in `h_src`.
+                let src_vals: Vec<i64> = (0..64i64).chain(std::iter::repeat_n(42i64, 5)).collect();
+                let src_toks: Vec<i64> = (100..100 + src_vals.len() as i64).collect();
+                let args = [vec_from_slice(&src_vals), vec_from_slice(&src_toks)];
+                mode_i64
+                    .update_all(
+                        &args,
+                        Sel::All(src_vals.len()),
+                        unsafe { State::at(src_ptr) },
+                        &mut h_src,
+                    )
+                    .unwrap();
+                h_dst.reown_on_merge = true;
+                let mut resume = None;
+                let done = mode_i64
+                    .merge_step(
+                        unsafe { State::at(dst_ptr) },
+                        SharedState::from(unsafe { State::at(src_ptr) }),
+                        &mut h_dst,
+                        &mut resume,
+                    )
+                    .unwrap();
+                assert!(done && resume.is_none());
+                assert_eq!(dst_state.last, Tallies::<Number>::UNORDERED);
+                h_dst.reown_on_merge = false;
+                // Drop source heap before finish to verify zero dangling pointers.
+                drop(h_src);
+                let mut out = OwnedVector::new(8, alloc.clone());
+                let mut errs = CellErrors::new(alloc.clone());
+                mode_i64
+                    .finish(
+                        unsafe { States::new(&dst_addr, 0) },
+                        &mut out,
+                        &mut h_dst,
+                        &mut errs,
+                    )
+                    .unwrap();
+                assert_eq!(out.values::<i64>().unwrap()[0], 42);
+            }
+
+            // 2. Tied `reown_on_merge = true` empty -> non-empty must preserve exact LEGACY_MAP
+            // tie-breaking even when `h_src` had wrapped probe chains.
+            let mode_tied = of_numbers::<i64>(0.5).unwrap();
+            let tied_vals: Vec<i64> = (0..40i64).collect();
+            let tied_toks: Vec<i64> = (0..40i64).collect();
+            let mut h_direct = Heap::new(alloc.clone());
+            let mut s_direct = Tallies::<Number>::EMPTY;
+            let p_direct = (&mut s_direct as *mut Tallies<Number>) as *mut u8;
+            let a_direct = [p_direct as u64];
+            let args = [vec_from_slice(&tied_vals), vec_from_slice(&tied_toks)];
+            mode_tied
+                .update_all(
+                    &args,
+                    Sel::All(tied_vals.len()),
+                    unsafe { State::at(p_direct) },
+                    &mut h_direct,
+                )
+                .unwrap();
+            let mut out_direct = OwnedVector::new(8, alloc.clone());
+            let mut errs = CellErrors::new(alloc.clone());
+            mode_tied
+                .finish(
+                    unsafe { States::new(&a_direct, 0) },
+                    &mut out_direct,
+                    &mut h_direct,
+                    &mut errs,
+                )
+                .unwrap();
+            let expected_tied = out_direct.values::<i64>().unwrap()[0];
+
+            let mut h_dst = Heap::new(alloc.clone());
+            let mut h_src = Heap::new(alloc.clone());
+            let mut s_dst = Tallies::<Number>::EMPTY;
+            let mut s_src = Tallies::<Number>::EMPTY;
+            let p_dst = (&mut s_dst as *mut Tallies<Number>) as *mut u8;
+            let p_src = (&mut s_src as *mut Tallies<Number>) as *mut u8;
+            let a_dst = [p_dst as u64];
+            let a_src = [p_src as u64];
+            mode_tied
+                .update_all(
+                    &args,
+                    Sel::All(tied_vals.len()),
+                    unsafe { State::at(p_src) },
+                    &mut h_src,
+                )
+                .unwrap();
+            h_dst.reown_on_merge = true;
+            mode_tied
+                .merge(
+                    unsafe { States::new(&a_dst, 0) },
+                    unsafe { SharedStates::new(&a_src, 0) },
+                    &mut h_dst,
+                )
+                .unwrap();
+            h_dst.reown_on_merge = false;
+            drop(h_src);
+            let mut out_reown = OwnedVector::new(8, alloc.clone());
+            mode_tied
+                .finish(
+                    unsafe { States::new(&a_dst, 0) },
+                    &mut out_reown,
+                    &mut h_dst,
+                    &mut errs,
+                )
+                .unwrap();
+            assert_eq!(out_reown.values::<i64>().unwrap()[0], expected_tied);
+
+            // 3. VARCHAR `reown_on_merge = true` empty -> non-empty with heap-allocated long strings.
+            let mode_vc = of_texts::<Utf8, View>(0.5).unwrap();
+            let mut h_dst = Heap::new(alloc.clone());
+            let mut h_src = Heap::new(alloc.clone());
+            let mut dst_state = Tallies::<Word<Tally>>::EMPTY;
+            let mut src_state = Tallies::<Word<Tally>>::EMPTY;
+            let dst_ptr = (&mut dst_state as *mut Tallies<Word<Tally>>) as *mut u8;
+            let src_ptr = (&mut src_state as *mut Tallies<Word<Tally>>) as *mut u8;
+            let dst_addr = [dst_ptr as u64];
+            let src_addr = [src_ptr as u64];
+            let mut strings = Vec::new();
+            for i in 0..40 {
+                strings.push(format!("long_reown_varchar_value_{i:04}_padding_bytes"));
+            }
+            strings.push("long_reown_varchar_value_0007_padding_bytes".to_string());
+            strings.push("long_reown_varchar_value_0007_padding_bytes".to_string());
+            let views: Vec<View> = strings
+                .iter()
+                .map(|s| View::text::<Utf8>(s.as_bytes(), true).unwrap())
+                .collect();
+            let toks: Vec<i64> = (0..views.len() as i64).collect();
+            let args = [vec_from_slice(&views), vec_from_slice(&toks)];
+            mode_vc
+                .update_all(
+                    &args,
+                    Sel::All(views.len()),
+                    unsafe { State::at(src_ptr) },
+                    &mut h_src,
+                )
+                .unwrap();
+            h_dst.reown_on_merge = true;
+            mode_vc
+                .merge(
+                    unsafe { States::new(&dst_addr, 0) },
+                    unsafe { SharedStates::new(&src_addr, 0) },
+                    &mut h_dst,
+                )
+                .unwrap();
+            h_dst.reown_on_merge = false;
+            drop((h_src, views, strings));
+            let mut out = OwnedVector::new(size_of::<View>(), alloc.clone());
+            mode_vc
+                .finish(
+                    unsafe { States::new(&dst_addr, 0) },
+                    &mut out,
+                    &mut h_dst,
+                    &mut errs,
+                )
+                .unwrap();
+            assert_eq!(
+                unsafe { out.values::<View>().unwrap()[0].bytes(SqlType::VARCHAR) },
+                b"long_reown_varchar_value_0007_padding_bytes"
+            );
+
+            // 4. Cooperative `Mode::merge_step` below `PARALLEL_MERGE_THRESHOLD` yields `Ok(false)`
+            // before completing, matching full merge result.
+            let mut h0 = Heap::new(alloc.clone());
+            let mut h1 = Heap::new(alloc.clone());
+            let mut s0 = Tallies::<Number>::EMPTY;
+            let mut s1 = Tallies::<Number>::EMPTY;
+            let p0 = (&mut s0 as *mut Tallies<Number>) as *mut u8;
+            let p1 = (&mut s1 as *mut Tallies<Number>) as *mut u8;
+            let a0 = [p0 as u64];
+            let n = 6_000i64;
+            let v0: Vec<i64> = (0..n).chain(std::iter::repeat_n(999, 3)).collect();
+            let t0: Vec<i64> = (0..v0.len() as i64).collect();
+            let v1: Vec<i64> = (n..2 * n).chain(std::iter::repeat_n(999, 2)).collect();
+            let t1: Vec<i64> = (v0.len() as i64..(v0.len() + v1.len()) as i64).collect();
+            for (vals, toks, ptr, heap) in [(&v0, &t0, p0, &mut h0), (&v1, &t1, p1, &mut h1)] {
+                let args = [vec_from_slice(vals), vec_from_slice(toks)];
+                mode_i64
+                    .update_all(&args, Sel::All(vals.len()), unsafe { State::at(ptr) }, heap)
+                    .unwrap();
+            }
+            let mut resume = None;
+            let mut steps = 0usize;
+            while !mode_i64
+                .merge_step(
+                    unsafe { State::at(p0) },
+                    SharedState::from(unsafe { State::at(p1) }),
+                    &mut h0,
+                    &mut resume,
+                )
+                .unwrap()
+            {
+                steps += 1;
+                assert!(resume.is_some());
+            }
+            assert!(steps >= 1, "expected cooperative yield below 16K threshold");
+            assert!(resume.is_none());
+            let mut out = OwnedVector::new(8, alloc.clone());
+            mode_i64
+                .finish(unsafe { States::new(&a0, 0) }, &mut out, &mut h0, &mut errs)
+                .unwrap();
+            assert_eq!(out.values::<i64>().unwrap()[0], 999);
+            drop((h0, h1, h_direct, out_direct, out_reown, out, errs));
+        }
+        assert_eq!(tas.rss_mem_used(), 0);
     }
 }

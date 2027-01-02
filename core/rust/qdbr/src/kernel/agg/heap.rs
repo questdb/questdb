@@ -144,7 +144,9 @@ impl Heap {
     /// Lets merges that are too large for one thread wait. The caller runs the tasks of all of
     /// them before it reads a state.
     pub fn defer_large_merges(&mut self) {
-        self.waiting = Some(AcVec::new_in(self.allocator().clone()));
+        if self.waiting.is_none() {
+            self.waiting = Some(AcVec::new_in(self.allocator().clone()));
+        }
     }
 
     pub fn allocator(&self) -> &QdbAllocator {

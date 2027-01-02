@@ -38,6 +38,7 @@ use crate::kernel::expr::errors::CellErrors;
 use crate::kernel::expr::types::SqlType;
 use crate::kernel::expr::vector::{OwnedVector, Sel, Vector};
 use crate::kernel::expr::view::{copy_bytes, units_of, Encoding, View};
+use crate::kernel::simd::{dispatch, Simd as IsaSimd, SimdTask, Tier};
 use std::marker::PhantomData;
 use std::simd::cmp::SimdPartialEq;
 use std::simd::Simd;
@@ -663,10 +664,42 @@ impl TwapState {
     }
 }
 
+struct ContiguousTokensTask<'a> {
+    slice: &'a [i64],
+    first: i64,
+}
+
+impl SimdTask for ContiguousTokensTask<'_> {
+    type Output = bool;
+
+    #[inline(always)]
+    fn run<S: IsaSimd>(self, _simd: S) -> bool {
+        const STEP: Simd<i64, 8> = Simd::from_array([0, 1, 2, 3, 4, 5, 6, 7]);
+        let (chunks, tail) = self.slice.as_chunks::<8>();
+        let mut expected = Simd::splat(self.first) + STEP;
+        let eight = Simd::splat(8);
+        for chunk in chunks {
+            if Simd::from_array(*chunk).simd_ne(expected).any() {
+                return false;
+            }
+            expected += eight;
+        }
+        if !tail.is_empty() {
+            let tail_base = self.first + (chunks.len() * 8) as i64;
+            for (i, &tok) in tail.iter().enumerate() {
+                if tok != tail_base + i as i64 {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+}
+
 /// Returns `Some((first, last))` when `sel` is dense (`Sel::All(n)` with `n >= 2`) and `tokens`
 /// holds strictly consecutive `+1` integer tokens `first, first + 1, ..., last` without overflow.
-#[inline(always)]
-fn contiguous_tokens(tokens: &Column<i64>, sel: Sel) -> Option<(i64, i64)> {
+#[inline]
+fn contiguous_tokens(tier: Tier, tokens: &Column<i64>, sel: Sel) -> Option<(i64, i64)> {
     let (Sel::All(len), Some(slice)) = (sel, tokens.dense()) else {
         return None;
     };
@@ -679,23 +712,7 @@ fn contiguous_tokens(tokens: &Column<i64>, sel: Sel) -> Option<(i64, i64)> {
     if slice[len - 1] != last {
         return None;
     }
-    const STEP: Simd<i64, 8> = Simd::from_array([0, 1, 2, 3, 4, 5, 6, 7]);
-    let (chunks, tail) = slice.as_chunks::<8>();
-    let mut expected = Simd::splat(first) + STEP;
-    let eight = Simd::splat(8);
-    for chunk in chunks {
-        if Simd::from_array(*chunk).simd_ne(expected).any() {
-            return None;
-        }
-        expected += eight;
-    }
-    let tail_base = first + (chunks.len() * 8) as i64;
-    for (i, &tok) in tail.iter().enumerate() {
-        if tok != tail_base + i as i64 {
-            return None;
-        }
-    }
-    Some((first, last))
+    dispatch(tier, ContiguousTokensTask { slice, first }).then_some((first, last))
 }
 
 /// Folds a contiguous range `from..to` (with consecutive tokens `base_token + from..to`) into a
@@ -763,8 +780,22 @@ fn fold_run_segment(
 
 /// `twap` of a DOUBLE price over a TIMESTAMP: the area under the prices, each of which
 /// holds until the next one, over the time they cover, or their mean when that is none.
-#[derive(Copy, Clone, Default)]
-pub struct Twap;
+#[derive(Copy, Clone)]
+pub struct Twap {
+    tier: Tier,
+}
+
+impl Twap {
+    pub fn new(tier: Tier) -> Self {
+        Self { tier }
+    }
+}
+
+impl Default for Twap {
+    fn default() -> Self {
+        Self { tier: Tier::detect() }
+    }
+}
 
 impl Aggregate for Twap {
     fn state_size(&self) -> usize {
@@ -791,7 +822,7 @@ impl Aggregate for Twap {
         let prices = Column::<f64>::of(argument(args, 0)?, sel)?;
         let times = Column::<i64>::of(argument(args, 1)?, sel)?;
         let tokens = Column::<i64>::of(argument(args, 2)?, sel)?;
-        if let Some((batch_first, batch_last)) = contiguous_tokens(&tokens, sel) {
+        if let Some((batch_first, batch_last)) = contiguous_tokens(self.tier, &tokens, sel) {
             states.check(sel.len())?;
             if states.has_runs() {
                 let mut result = Ok(());
@@ -899,7 +930,7 @@ impl Aggregate for Twap {
         let times = Column::<i64>::of(argument(args, 1)?, sel)?;
         let tokens = Column::<i64>::of(argument(args, 2)?, sel)?;
         let mut st: TwapState = state.read();
-        if let Some((batch_first, batch_last)) = contiguous_tokens(&tokens, sel) {
+        if let Some((batch_first, batch_last)) = contiguous_tokens(self.tier, &tokens, sel) {
             match fold_run_segment(&prices, &times, batch_first, 0, sel.len()) {
                 Some(seg) => st.fold_contiguous_segment(seg, batch_first, heap)?,
                 None => st.advance_empty_contiguous(batch_first, batch_last),
@@ -1721,15 +1752,66 @@ mod tests {
                 let mut out = OwnedVector::new(size_of::<f64>(), alloc.clone());
                 let mut errs = CellErrors::new(alloc.clone());
                 // SAFETY: `cell` holds a valid `TwapState`.
-                Twap.finish(
+                Twap::default()
+                    .finish(
+                        unsafe { States::new(&addr, 0) },
+                        &mut out,
+                        &mut h_dst,
+                        &mut errs,
+                    )
+                    .unwrap();
+                assert_eq!(out.values::<f64>().unwrap()[0], 2.0);
+            }
+
+            // 4. `contiguous_tokens` boundary ending at `i64::MAX` with `len % 8 == 0` must not
+            // overflow, and edge cases (pre-1970 timestamps, duplicate timestamps, 2-row, empty
+            // dst -> non-empty src `reown_on_merge`, and `±Inf`) match the reference oracle.
+            let max_toks: [i64; 8] = std::array::from_fn(|i| i64::MAX - 7 + i as i64);
+            let mut tok_vec = Vector::new(size_of::<i64>());
+            // SAFETY: `max_toks` stays live through `contiguous_tokens`.
+            unsafe { tok_vec.borrow(max_toks.as_ptr() as *const u8, max_toks.len(), false) };
+            let tok_col = Column::<i64>::of(&tok_vec, Sel::All(8)).unwrap();
+            assert_eq!(
+                contiguous_tokens(Tier::detect(), &tok_col, Sel::All(8)),
+                Some((i64::MAX - 7, i64::MAX))
+            );
+            let edge_keys = [0i32, 0, 1, 1, 1, 2, 2];
+            let edge_prices = [10.0, 20.0, 3.0, 9.0, 15.0, f64::INFINITY, 5.0];
+            let edge_times = [-500_000i64, -100_000, 100, 100, 200, 10, 10];
+            let exp_edge = ref_twap(&edge_prices, &edge_times, Some(&edge_keys));
+            let got_edge =
+                run_twap_grouping(Some(&edge_keys), &edge_prices, &edge_times, 4, &alloc);
+            for k in 0..=2i32 {
+                if exp_edge[&k].is_nan() {
+                    assert!(got_edge[&k].is_nan(), "key {k}");
+                } else {
+                    assert_eq!(got_edge[&k].to_bits(), exp_edge[&k].to_bits(), "key {k}");
+                }
+            }
+            // Empty dst -> non-empty src `reown_on_merge = true`.
+            let mut h_dst = Heap::new(alloc.clone());
+            let mut h_src = Heap::new(alloc.clone());
+            let mut s_src = TwapState::EMPTY;
+            s_src
+                .fold_contiguous_segment(TwapSegment::new(0, 1, 100, 7.5), 0, &mut h_src)
+                .unwrap();
+            h_dst.reown_on_merge = true;
+            let merged = TwapState::EMPTY.merge(s_src, &mut h_dst).unwrap();
+            h_dst.reown_on_merge = false;
+            drop(h_src);
+            let mut cell = merged;
+            let addr = [(&mut cell as *mut TwapState) as u64];
+            let mut out = OwnedVector::new(size_of::<f64>(), alloc.clone());
+            let mut errs = CellErrors::new(alloc.clone());
+            Twap::default()
+                .finish(
                     unsafe { States::new(&addr, 0) },
                     &mut out,
                     &mut h_dst,
                     &mut errs,
                 )
                 .unwrap();
-                assert_eq!(out.values::<f64>().unwrap()[0], 2.0);
-            }
+            assert_eq!(out.values::<f64>().unwrap()[0], 7.5);
         }
         assert_eq!(tas.rss_mem_used(), 0);
     }

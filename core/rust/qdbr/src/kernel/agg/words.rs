@@ -106,7 +106,19 @@ impl<X: Kept> Slot for Word<X> {
         let (lanes, _) = hashes.as_chunks_mut::<8>();
         let (eights, rest) = elements.as_chunks::<8>();
         for (elems, out) in eights.iter().zip(&mut *lanes) {
-            *out = hash_lanes_seeded(&elems.map(|word| word.hash as u64), seed);
+            *out = hash_lanes_seeded(
+                &[
+                    elems[0].hash as u64,
+                    elems[1].hash as u64,
+                    elems[2].hash as u64,
+                    elems[3].hash as u64,
+                    elems[4].hash as u64,
+                    elems[5].hash as u64,
+                    elems[6].hash as u64,
+                    elems[7].hash as u64,
+                ],
+                seed,
+            );
         }
         if let (Some(out), false) = (lanes.get_mut(eights.len()), rest.is_empty()) {
             let mut words = [0u64; 8];

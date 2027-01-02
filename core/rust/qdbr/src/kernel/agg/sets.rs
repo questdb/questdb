@@ -2124,16 +2124,7 @@ fn add_to<const IS_OWN: bool, const IS_SYMBOL: bool, S: Slot>(
     Ok(())
 }
 
-/// Merges the sets of each pair of states.
-pub fn merge_sets<S: Slot>(into: States, from: SharedStates, heap: &mut Heap) -> KernelResult<()> {
-    each_pair(into, from, |into, from| {
-        let (set, other): (Set<S>, Set<S>) = (into.read(), from.read());
-        into.write(set.merge(other, heap)?);
-        Ok(())
-    })
-}
-
-/// [`merge_sets`] where only the numbers of the elements count, see [`Union`].
+/// Merges the sets of each pair of states when only element counts are needed, see [`Union`].
 pub fn merge_counts<S: Slot>(
     into: States,
     from: SharedStates,
