@@ -1046,7 +1046,7 @@ public class CatalogueQueryTest extends AbstractCairoTest {
             assertSource("SELECT rowCount,tableName FROM table_storage WHERE walEnabled ORDER BY tableName", """
                     rowCount	tableName
                     1	lp_storage_wal
-                    """, 6);
+                    """, 3);
             assertSource("SELECT tableName FROM table_storage() ORDER BY rowCount DESC,tableName LIMIT 2", """
                     tableName
                     lp_storage_plain
@@ -1061,7 +1061,7 @@ public class CatalogueQueryTest extends AbstractCairoTest {
                     7
                     7
                     7
-                    """, 6);
+                    """, 0);
             assertExplain("EXPLAIN SELECT * FROM table_storage()", """
                     QUERY PLAN
                     table_storage()

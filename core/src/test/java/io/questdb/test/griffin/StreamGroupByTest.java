@@ -1050,7 +1050,13 @@ public class StreamGroupByTest extends AbstractCairoTest {
                     // BATCH streams over joins/unions without LEGACY's Materialize copy node.
                     if (sql.endsWith(" LIMIT -7")) {
                         TestUtils.assertContains(plan, "Limit");
-                        TestUtils.assertContains(plan, "limit: -7");
+                        if (sql.contains("ASOF JOIN")) {
+                            // LIMIT -7 pushes below the 1-to-1 ASOF JOIN onto the streaming SAMPLE BY and reverses to a backward scan.
+                            TestUtils.assertContains(plan, "limit: 7");
+                            TestUtils.assertContains(plan, "order: ts desc");
+                        } else {
+                            TestUtils.assertContains(plan, "limit: -7");
+                        }
                     } else {
                         TestUtils.assertContains(plan, "Fill");
                     }

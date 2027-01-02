@@ -408,7 +408,8 @@ public class SemiJoinReductionTest extends AbstractCairoTest {
     @Test
     public void testParquetSourceSharesRows() throws Exception {
         // read_parquet() may yield other rows to a second cursor, so the generator computes the filtered input once and
-        // the SEMI step reads its shared result; a table input, which the generator may build again, takes a copy
+        // the SEMI step reads its shared result; SubplanSharing likewise shares the identical filtered table scan once
+        // via zero-copy handed-out batches rather than scanning and filtering the table twice
         assertMemoryLeak(() -> {
             createTables();
             encodeTable("d", "d.parquet");
@@ -427,7 +428,10 @@ public class SemiJoinReductionTest extends AbstractCairoTest {
                     7
                     """);
             final String tablePlan = explainPlan(CORRELATED_AVG);
-            Assert.assertFalse(tablePlan, tablePlan.contains("Shared"));
+            assertReduced(tablePlan, CORRELATED_AVG, 1);
+            TestUtils.assertContains(tablePlan, "Shared Result #1");
+            TestUtils.assertContains(tablePlan, "Shared Read #1");
+            TestUtils.assertContains(tablePlan, "rows: handed out to 2 readers");
         });
     }
 

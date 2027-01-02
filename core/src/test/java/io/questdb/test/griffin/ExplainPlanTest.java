@@ -2527,18 +2527,19 @@ public class ExplainPlanTest extends AbstractCairoTest {
         assertQuery("select distinct x from di order by 1 limit 10")
                 .ddl("create table di (x int, y long)")
                 .withBatchPlan("""
-                        -----------------------------------------
-                        | Id | Operation      | Table | Workers |
-                        -----------------------------------------
-                        |  0 | Top K          |       |       1 |
-                        |  1 | └─Group By     |       |       1 |
-                        |  2 |   └─Table Scan | di    |       1 |
-                        -----------------------------------------
+                        ---------------------------------------
+                        | Id | Operation    | Table | Workers |
+                        ---------------------------------------
+                        |  0 | Top K        |       |       1 |
+                        |  1 | └─Table Scan | di    |       1 |
+                        ---------------------------------------
                         
                           0 - keys: [x]
                               limit: 10
-                          1 - keys: [x]
-                              values: []
+                              keys: [x]
+                        
+                        Note
+                          - operation 0 fuses partition merge into top-N
                         """)
                 .assertsPlan("""
                         Encode sort light lo: 10
@@ -2557,18 +2558,19 @@ public class ExplainPlanTest extends AbstractCairoTest {
         assertQuery("select distinct x from di order by 1 desc limit 10")
                 .ddl("create table di (x int, y long)")
                 .withBatchPlan("""
-                        -----------------------------------------
-                        | Id | Operation      | Table | Workers |
-                        -----------------------------------------
-                        |  0 | Top K          |       |       1 |
-                        |  1 | └─Group By     |       |       1 |
-                        |  2 |   └─Table Scan | di    |       1 |
-                        -----------------------------------------
+                        ---------------------------------------
+                        | Id | Operation    | Table | Workers |
+                        ---------------------------------------
+                        |  0 | Top K        |       |       1 |
+                        |  1 | └─Table Scan | di    |       1 |
+                        ---------------------------------------
                         
                           0 - keys: [x desc]
                               limit: 10
-                          1 - keys: [x]
-                              values: []
+                              keys: [x]
+                        
+                        Note
+                          - operation 0 fuses partition merge into top-N
                         """)
                 .assertsPlan("""
                         Encode sort light lo: 10
@@ -3420,22 +3422,20 @@ public class ExplainPlanTest extends AbstractCairoTest {
         assertQuery("with b as (select i from a order by s)" + "select * from a join b on a.i = b.i")
                 .ddl("create table a ( i int, s string);")
                 .withBatchPlan("""
-                        -----------------------------------------------
-                        | Id | Operation            | Table | Workers |
-                        -----------------------------------------------
-                        |  0 | Projection           |       |       1 |
-                        |* 1 | └─Hash Join          |       |       1 |
-                        |  2 |   ├─Table Scan       | a     |       1 |
-                        |  3 |   └─Hash Build       |       |       1 |
-                        |  4 |     └─Projection     |       |       1 |
-                        |  5 |       └─Sort         |       |       1 |
-                        |  6 |         └─Table Scan | a     |       1 |
-                        -----------------------------------------------
+                        ---------------------------------------------
+                        | Id | Operation          | Table | Workers |
+                        ---------------------------------------------
+                        |  0 | Projection         |       |       1 |
+                        |* 1 | └─Hash Join        |       |       1 |
+                        |  2 |   ├─Table Scan     | a     |       1 |
+                        |  3 |   └─Hash Build     |       |       1 |
+                        |  4 |     └─Projection   |       |       1 |
+                        |  5 |       └─Table Scan | a     |       1 |
+                        ---------------------------------------------
                         
                           0 - columns: [a.i, a.s, b.i AS i1]
                           1 - condition: a.i = b.i
                           4 - columns: [i]
-                          5 - keys: [s]
                         """)
                 .assertsPlan("""
                         SelectedRecord
@@ -3833,7 +3833,10 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                   "Node Type": "Table Scan",
                                   "table": "a",
                                   "workers": 1,
-                                  "output": "[l LONG]"
+                                  "output": "[l LONG]",
+                                  "predicates": {
+                                    "filter": "a.l > 10"
+                                  }
                                 },
                                 {
                                   "id": 3,
@@ -4891,7 +4894,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                 -----------------------------------------------
                                 |  0 | Projection           |       |       1 |
                                 |* 1 | └─Hash Join          |       |       1 |
-                                |  2 |   ├─Table Scan       | a     |       1 |
+                                |* 2 |   ├─Table Scan       | a     |       1 |
                                 |  3 |   └─Hash Build       |       |       1 |
                                 |* 4 |     └─Filter         |       |       1 |
                                 |  5 |       └─Limit        |       |       1 |
@@ -4900,6 +4903,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                 
                                   0 - columns: [a.l, b.l AS l1]
                                   1 - condition: a.l = b.l
+                                  2 - filter: a.l > 10
                                   4 - filter: b.l + b.l > 0
                                   5 - limit: 4
                                   6 - filter: l > 10
@@ -6823,15 +6827,20 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         | Id | Operation        | Table | Workers |
                         -------------------------------------------
                         |  0 | Group By         |       |       1 |
-                        |* 1 | └─Table Scan     | a     |       1 |
-                        |  2 |   └─Subquery #1  |       |       1 |
-                        |* 3 |     └─Table Scan | a     |       1 |
+                        |* 1 | └─Hash Semi Join |       |       1 |
+                        |* 2 |   ├─Table Scan   | a     |       1 |
+                        |  3 |   └─Hash Build   |       |       1 |
+                        |* 4 |     └─Table Scan | a     |       1 |
                         -------------------------------------------
                         
-                          0 - keys: [s]
-                              values: [avg(l) AS a]
-                          1 - filter: s IN (subquery #1)
-                          3 - filter: s = 'key'
+                          0 - keys: [a.s]
+                              values: [avg(a.l) AS a]
+                          1 - condition: a.s = _xQdbA1.s
+                          2 - filter: a.s = 'key'
+                          4 - filter: s = 'key'
+                        
+                        Note
+                          - operation 3 keeps the keys of its rows
                         """)
                 .assertsPlan("""
                         Async Group By workers: 1
@@ -6854,18 +6863,19 @@ public class ExplainPlanTest extends AbstractCairoTest {
         assertQuery("select x, count(*) from di group by x order by 1 limit 10")
                 .ddl("create table di (x int, y long)")
                 .withBatchPlan("""
-                        -----------------------------------------
-                        | Id | Operation      | Table | Workers |
-                        -----------------------------------------
-                        |  0 | Top K          |       |       1 |
-                        |  1 | └─Group By     |       |       1 |
-                        |  2 |   └─Table Scan | di    |       1 |
-                        -----------------------------------------
+                        ---------------------------------------
+                        | Id | Operation    | Table | Workers |
+                        ---------------------------------------
+                        |  0 | Top K        |       |       1 |
+                        |  1 | └─Table Scan | di    |       1 |
+                        ---------------------------------------
                         
                           0 - keys: [x]
                               limit: 10
-                          1 - keys: [x]
-                              values: [count()]
+                              keys: [x]
+                        
+                        Note
+                          - operation 0 fuses partition merge into top-N
                         """)
                 .assertsPlan("""
                         Encode sort light lo: 10
@@ -6884,18 +6894,19 @@ public class ExplainPlanTest extends AbstractCairoTest {
         assertQuery("select y, count(*) from di order by y desc limit 1")
                 .ddl("create table di (x int, y long)")
                 .withBatchPlan("""
-                        -----------------------------------------
-                        | Id | Operation      | Table | Workers |
-                        -----------------------------------------
-                        |  0 | Top K          |       |       1 |
-                        |  1 | └─Group By     |       |       1 |
-                        |  2 |   └─Table Scan | di    |       1 |
-                        -----------------------------------------
+                        ---------------------------------------
+                        | Id | Operation    | Table | Workers |
+                        ---------------------------------------
+                        |  0 | Top K        |       |       1 |
+                        |  1 | └─Table Scan | di    |       1 |
+                        ---------------------------------------
                         
                           0 - keys: [y desc]
                               limit: 1
-                          1 - keys: [y]
-                              values: [count()]
+                              keys: [y]
+                        
+                        Note
+                          - operation 0 fuses partition merge into top-N
                         """)
                 .assertsPlan("""
                         Long Top K lo: 1
@@ -6915,18 +6926,19 @@ public class ExplainPlanTest extends AbstractCairoTest {
         assertQuery("select y, count(*) c from di order by c limit 42")
                 .ddl("create table di (x int, y long)")
                 .withBatchPlan("""
-                        -----------------------------------------
-                        | Id | Operation      | Table | Workers |
-                        -----------------------------------------
-                        |  0 | Top K          |       |       1 |
-                        |  1 | └─Group By     |       |       1 |
-                        |  2 |   └─Table Scan | di    |       1 |
-                        -----------------------------------------
+                        ---------------------------------------
+                        | Id | Operation    | Table | Workers |
+                        ---------------------------------------
+                        |  0 | Top K        |       |       1 |
+                        |  1 | └─Table Scan | di    |       1 |
+                        ---------------------------------------
                         
                           0 - keys: [c]
                               limit: 42
-                          1 - keys: [y]
-                              values: [count() AS c]
+                              keys: [y]
+                        
+                        Note
+                          - operation 0 fuses partition merge into top-N
                         """)
                 .assertsPlan("""
                         Long Top K lo: 42
@@ -6948,18 +6960,19 @@ public class ExplainPlanTest extends AbstractCairoTest {
             assertQuery("select y, count(*) c from di order by c limit 42")
                     .ddl("create table di (x int, y long)")
                     .withBatchPlan("""
-                            -----------------------------------------
-                            | Id | Operation      | Table | Workers |
-                            -----------------------------------------
-                            |  0 | Top K          |       |       1 |
-                            |  1 | └─Group By     |       |       1 |
-                            |  2 |   └─Table Scan | di    |       1 |
-                            -----------------------------------------
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Top K        |       |       1 |
+                            |  1 | └─Table Scan | di    |       1 |
+                            ---------------------------------------
                             
                               0 - keys: [c]
                                   limit: 42
-                              1 - keys: [y]
-                                  values: [count() AS c]
+                                  keys: [y]
+                            
+                            Note
+                              - operation 0 fuses partition merge into top-N
                             """)
                     .assertsPlan("""
                             Long Top K lo: 42
@@ -7019,20 +7032,21 @@ public class ExplainPlanTest extends AbstractCairoTest {
         assertQuery("select y, c from (select y, z, count(*) c from di) order by c limit 42")
                 .ddl("create table di (x int, y long, z double)")
                 .withBatchPlan("""
-                        -------------------------------------------
-                        | Id | Operation        | Table | Workers |
-                        -------------------------------------------
-                        |  0 | Projection       |       |       1 |
-                        |  1 | └─Top K          |       |       1 |
-                        |  2 |   └─Group By     |       |       1 |
-                        |  3 |     └─Table Scan | di    |       1 |
-                        -------------------------------------------
+                        -----------------------------------------
+                        | Id | Operation      | Table | Workers |
+                        -----------------------------------------
+                        |  0 | Projection     |       |       1 |
+                        |  1 | └─Top K        |       |       1 |
+                        |  2 |   └─Table Scan | di    |       1 |
+                        -----------------------------------------
                         
                           0 - columns: [y, c]
                           1 - keys: [c]
                               limit: 42
-                          2 - keys: [y, z]
-                              values: [count() AS c]
+                              keys: [y, z]
+                        
+                        Note
+                          - operation 1 fuses partition merge into top-N
                         """)
                 .assertsPlan("""
                         SelectedRecord
@@ -7053,20 +7067,21 @@ public class ExplainPlanTest extends AbstractCairoTest {
         assertQuery("select y, c from (select ts, y, count(*) c from di) order by ts limit 13")
                 .ddl("create table di (y long, ts timestamp)")
                 .withBatchPlan("""
-                        -------------------------------------------
-                        | Id | Operation        | Table | Workers |
-                        -------------------------------------------
-                        |  0 | Projection       |       |       1 |
-                        |  1 | └─Top K          |       |       1 |
-                        |  2 |   └─Group By     |       |       1 |
-                        |  3 |     └─Table Scan | di    |       1 |
-                        -------------------------------------------
+                        -----------------------------------------
+                        | Id | Operation      | Table | Workers |
+                        -----------------------------------------
+                        |  0 | Projection     |       |       1 |
+                        |  1 | └─Top K        |       |       1 |
+                        |  2 |   └─Table Scan | di    |       1 |
+                        -----------------------------------------
                         
                           0 - columns: [y, c]
                           1 - keys: [ts]
                               limit: 13
-                          2 - keys: [ts, y]
-                              values: [count() AS c]
+                              keys: [ts, y]
+                        
+                        Note
+                          - operation 1 fuses partition merge into top-N
                         """)
                 .assertsPlan("""
                         SelectedRecord
@@ -7126,18 +7141,19 @@ public class ExplainPlanTest extends AbstractCairoTest {
         assertQuery("select i, count(*) c from di order by c limit 2")
                 .ddl("create table di (i int)")
                 .withBatchPlan("""
-                        -----------------------------------------
-                        | Id | Operation      | Table | Workers |
-                        -----------------------------------------
-                        |  0 | Top K          |       |       1 |
-                        |  1 | └─Group By     |       |       1 |
-                        |  2 |   └─Table Scan | di    |       1 |
-                        -----------------------------------------
+                        ---------------------------------------
+                        | Id | Operation    | Table | Workers |
+                        ---------------------------------------
+                        |  0 | Top K        |       |       1 |
+                        |  1 | └─Table Scan | di    |       1 |
+                        ---------------------------------------
                         
                           0 - keys: [c]
                               limit: 2
-                          1 - keys: [i]
-                              values: [count() AS c]
+                              keys: [i]
+                        
+                        Note
+                          - operation 0 fuses partition merge into top-N
                         """)
                 .assertsPlan("""
                         Long Top K lo: 2
@@ -7156,18 +7172,19 @@ public class ExplainPlanTest extends AbstractCairoTest {
         assertQuery("select x, count(*) from di group by x order by 1 desc limit 10")
                 .ddl("create table di (x int, y long)")
                 .withBatchPlan("""
-                        -----------------------------------------
-                        | Id | Operation      | Table | Workers |
-                        -----------------------------------------
-                        |  0 | Top K          |       |       1 |
-                        |  1 | └─Group By     |       |       1 |
-                        |  2 |   └─Table Scan | di    |       1 |
-                        -----------------------------------------
+                        ---------------------------------------
+                        | Id | Operation    | Table | Workers |
+                        ---------------------------------------
+                        |  0 | Top K        |       |       1 |
+                        |  1 | └─Table Scan | di    |       1 |
+                        ---------------------------------------
                         
                           0 - keys: [x desc]
                               limit: 10
-                          1 - keys: [x]
-                              values: [count()]
+                              keys: [x]
+                        
+                        Note
+                          - operation 0 fuses partition merge into top-N
                         """)
                 .assertsPlan("""
                         Encode sort light lo: 10
@@ -9015,7 +9032,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                           1 - keys: [s]
                               timestamp: ts
                               filter: s IN ('ABC')
-                          2 - filter: i > 0
+                          2 - filter: s IN ('ABC') AND i > 0
                               order: ts desc
                         
                         Note
@@ -9052,7 +9069,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                               1 - keys: [s]
                                   timestamp: ts
                                   filter: s IN ('a1')
-                              2 - filter: i > 0
+                              2 - filter: s IN ('a1') AND i > 0
                                   order: ts desc
                             
                             Note
@@ -9083,14 +9100,15 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             -----------------------------------------
                             |  0 | Projection     |       |       1 |
                             |* 1 | └─Latest By    |       |       1 |
-                            |  2 |   └─Table Scan | a     |       1 |
+                            |* 2 |   └─Table Scan | a     |       1 |
                             -----------------------------------------
                             
                               0 - columns: [ts, i]
                               1 - keys: [s]
                                   timestamp: ts
                                   filter: s IN ('a1')
-                              2 - order: ts desc
+                              2 - filter: s IN ('a1')
+                                  order: ts desc
                             
                             Note
                               - output ordered by ts
@@ -9200,13 +9218,14 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         | Id | Operation    | Table | Workers |
                         ---------------------------------------
                         |* 0 | Latest By    |       |       1 |
-                        |  1 | └─Table Scan | a     |       1 |
+                        |* 1 | └─Table Scan | a     |       1 |
                         ---------------------------------------
                         
                           0 - keys: [s]
                               timestamp: ts
                               filter: s IN ('S1', 'S2')
-                          1 - order: ts desc
+                          1 - filter: s IN ('S1', 'S2')
+                              order: ts desc
                         
                         Note
                           - output ordered by ts
@@ -11421,28 +11440,29 @@ public class ExplainPlanTest extends AbstractCairoTest {
             };
             String[] batchTwoJoinT2CreatedPlans = {
                     """
-                    ------------------------------------------------
-                    | Id | Operation             | Table | Workers |
-                    ------------------------------------------------
-                    |  0 | Group By              |       |       1 |
-                    |* 1 | └─Hash Join           |       |       1 |
-                    |* 2 |   ├─Hash Join         |       |       1 |
-                    |* 3 |   │ ├─Interval Scan   | tab   |       1 |
-                    |  4 |   │ └─Hash Build      |       |       1 |
-                    |* 5 |   │   └─Interval Scan | tab   |       1 |
-                    |  6 |   └─Hash Build        |       |       1 |
-                    |* 7 |     └─Interval Scan   | tab   |       1 |
-                    ------------------------------------------------
+                    ---------------------------------------------------
+                    | Id | Operation                | Table | Workers |
+                    ---------------------------------------------------
+                    |  0 | Group By                 |       |       1 |
+                    |* 1 | └─Hash Join              |       |       1 |
+                    |* 2 |   ├─Hash Join            |       |       1 |
+                    |* 3 |   │ ├─Interval Scan      | tab   |       1 |
+                    |  4 |   │ └─Hash Build         |       |       1 |
+                    |  5 |   │   └─Shared Result #1 |       |       1 |
+                    |* 6 |   │     └─Interval Scan  | tab   |       1 |
+                    |  7 |   └─Hash Build           |       |       1 |
+                    |  8 |     └─Shared Read #1     |       |       1 |
+                    ---------------------------------------------------
 
                       0 - values: [count()]
                       1 - condition: T2.created = T3.created
                       2 - condition: T1.created = T2.created
                       3 - intervals: created in 1970-01-01T00:00:00.000001Z
-                      5 - intervals: created in 1970-01-01T00:00:00.000001Z
-                      7 - intervals: created in 1970-01-01T00:00:00.000001Z
+                      5 - rows: handed out to 2 readers
+                      6 - intervals: created in 1970-01-01T00:00:00.000001Z
 
                     Note
-                      - operation 6 counts matches per key
+                      - operation 7 counts matches per key
                     """,
                     """
                     ------------------------------------------------
@@ -16439,35 +16459,31 @@ public class ExplainPlanTest extends AbstractCairoTest {
             assertQuery("SELECT count_distinct(s) FROM test")
                     .noLeakCheck()
                     .withBatchPlan("""
-                            -----------------------------------------
-                            | Id | Operation      | Table | Workers |
-                            -----------------------------------------
-                            |  0 | Group By       |       |       1 |
-                            |  1 | └─Group By     |       |       1 |
-                            |* 2 |   └─Table Scan | test  |       1 |
-                            -----------------------------------------
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Group By     |       |       1 |
+                            |* 1 | └─Table Scan | test  |       1 |
+                            ---------------------------------------
                             
                               0 - values: [count() AS count_distinct]
-                              1 - keys: [s]
-                                  values: []
-                              2 - filter: null != s
+                                  keys: [s]
+                              1 - filter: null != s
                             """)
                     .assertsPlan(expected);
             assertQuery("SELECT count(distinct s) FROM test")
                     .noLeakCheck()
                     .withBatchPlan("""
-                            -----------------------------------------
-                            | Id | Operation      | Table | Workers |
-                            -----------------------------------------
-                            |  0 | Group By       |       |       1 |
-                            |  1 | └─Group By     |       |       1 |
-                            |* 2 |   └─Table Scan | test  |       1 |
-                            -----------------------------------------
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Group By     |       |       1 |
+                            |* 1 | └─Table Scan | test  |       1 |
+                            ---------------------------------------
                             
                               0 - values: [count() AS count_distinct]
-                              1 - keys: [s]
-                                  values: []
-                              2 - filter: null != s
+                                  keys: [s]
+                              1 - filter: null != s
                             """)
                     .assertsPlan(expected);
 
@@ -16484,35 +16500,31 @@ public class ExplainPlanTest extends AbstractCairoTest {
             assertQuery("SELECT count_distinct(s) FROM test where s like '%abc%'")
                     .noLeakCheck()
                     .withBatchPlan("""
-                            -----------------------------------------
-                            | Id | Operation      | Table | Workers |
-                            -----------------------------------------
-                            |  0 | Group By       |       |       1 |
-                            |  1 | └─Group By     |       |       1 |
-                            |* 2 |   └─Table Scan | test  |       1 |
-                            -----------------------------------------
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Group By     |       |       1 |
+                            |* 1 | └─Table Scan | test  |       1 |
+                            ---------------------------------------
                             
                               0 - values: [count() AS count_distinct]
-                              1 - keys: [s]
-                                  values: []
-                              2 - filter: s LIKE '%abc%' AND null != s
+                                  keys: [s]
+                              1 - filter: s LIKE '%abc%' AND null != s
                             """)
                     .assertsPlan(expected);
             assertQuery("SELECT count(distinct s) FROM test where s like '%abc%'")
                     .noLeakCheck()
                     .withBatchPlan("""
-                            -----------------------------------------
-                            | Id | Operation      | Table | Workers |
-                            -----------------------------------------
-                            |  0 | Group By       |       |       1 |
-                            |  1 | └─Group By     |       |       1 |
-                            |* 2 |   └─Table Scan | test  |       1 |
-                            -----------------------------------------
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Group By     |       |       1 |
+                            |* 1 | └─Table Scan | test  |       1 |
+                            ---------------------------------------
                             
                               0 - values: [count() AS count_distinct]
-                              1 - keys: [s]
-                                  values: []
-                              2 - filter: s LIKE '%abc%' AND null != s
+                                  keys: [s]
+                              1 - filter: s LIKE '%abc%' AND null != s
                             """)
                     .assertsPlan(expected);
 
@@ -16530,35 +16542,31 @@ public class ExplainPlanTest extends AbstractCairoTest {
             assertQuery("SELECT count_distinct(substring(s,1,1)) FROM test;")
                     .noLeakCheck()
                     .withBatchPlan("""
-                            -----------------------------------------
-                            | Id | Operation      | Table | Workers |
-                            -----------------------------------------
-                            |  0 | Group By       |       |       1 |
-                            |  1 | └─Group By     |       |       1 |
-                            |* 2 |   └─Table Scan | test  |       1 |
-                            -----------------------------------------
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Group By     |       |       1 |
+                            |* 1 | └─Table Scan | test  |       1 |
+                            ---------------------------------------
                             
                               0 - values: [count() AS count_distinct]
-                              1 - keys: [substring(s, 1, 1)]
-                                  values: []
-                              2 - filter: null != substring(s, 1, 1)
+                                  keys: [substring(s, 1, 1)]
+                              1 - filter: null != substring(s, 1, 1)
                             """)
                     .assertsPlan(expected);
             assertQuery("SELECT count(distinct substring(s,1,1)) FROM test;")
                     .noLeakCheck()
                     .withBatchPlan("""
-                            -----------------------------------------
-                            | Id | Operation      | Table | Workers |
-                            -----------------------------------------
-                            |  0 | Group By       |       |       1 |
-                            |  1 | └─Group By     |       |       1 |
-                            |* 2 |   └─Table Scan | test  |       1 |
-                            -----------------------------------------
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Group By     |       |       1 |
+                            |* 1 | └─Table Scan | test  |       1 |
+                            ---------------------------------------
                             
                               0 - values: [count() AS count_distinct]
-                              1 - keys: [substring(s, 1, 1)]
-                                  values: []
-                              2 - filter: null != substring(s, 1, 1)
+                                  keys: [substring(s, 1, 1)]
+                              1 - filter: null != substring(s, 1, 1)
                             """)
                     .assertsPlan(expected);
 
@@ -16576,35 +16584,31 @@ public class ExplainPlanTest extends AbstractCairoTest {
             assertQuery("SELECT count_distinct(substring(s,1,1)) FROM test where s like '%abc%'")
                     .noLeakCheck()
                     .withBatchPlan("""
-                            -----------------------------------------
-                            | Id | Operation      | Table | Workers |
-                            -----------------------------------------
-                            |  0 | Group By       |       |       1 |
-                            |  1 | └─Group By     |       |       1 |
-                            |* 2 |   └─Table Scan | test  |       1 |
-                            -----------------------------------------
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Group By     |       |       1 |
+                            |* 1 | └─Table Scan | test  |       1 |
+                            ---------------------------------------
                             
                               0 - values: [count() AS count_distinct]
-                              1 - keys: [substring(s, 1, 1)]
-                                  values: []
-                              2 - filter: s LIKE '%abc%' AND null != substring(s, 1, 1)
+                                  keys: [substring(s, 1, 1)]
+                              1 - filter: s LIKE '%abc%' AND null != substring(s, 1, 1)
                             """)
                     .assertsPlan(expected);
             assertQuery("SELECT count(distinct substring(s,1,1)) FROM test where s like '%abc%'")
                     .noLeakCheck()
                     .withBatchPlan("""
-                            -----------------------------------------
-                            | Id | Operation      | Table | Workers |
-                            -----------------------------------------
-                            |  0 | Group By       |       |       1 |
-                            |  1 | └─Group By     |       |       1 |
-                            |* 2 |   └─Table Scan | test  |       1 |
-                            -----------------------------------------
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Group By     |       |       1 |
+                            |* 1 | └─Table Scan | test  |       1 |
+                            ---------------------------------------
                             
                               0 - values: [count() AS count_distinct]
-                              1 - keys: [substring(s, 1, 1)]
-                                  values: []
-                              2 - filter: s LIKE '%abc%' AND null != substring(s, 1, 1)
+                                  keys: [substring(s, 1, 1)]
+                              1 - filter: s LIKE '%abc%' AND null != substring(s, 1, 1)
                             """)
                     .assertsPlan(expected);
 
@@ -16622,35 +16626,31 @@ public class ExplainPlanTest extends AbstractCairoTest {
             assertQuery("SELECT count_distinct(substring(s,1,1)) FROM test where s like '%abc%' and substring != null")
                     .noLeakCheck()
                     .withBatchPlan("""
-                            -----------------------------------------
-                            | Id | Operation      | Table | Workers |
-                            -----------------------------------------
-                            |  0 | Group By       |       |       1 |
-                            |  1 | └─Group By     |       |       1 |
-                            |* 2 |   └─Table Scan | test  |       1 |
-                            -----------------------------------------
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Group By     |       |       1 |
+                            |* 1 | └─Table Scan | test  |       1 |
+                            ---------------------------------------
                             
                               0 - values: [count() AS count_distinct]
-                              1 - keys: [substring(s, 1, 1)]
-                                  values: []
-                              2 - filter: s LIKE '%abc%' AND substring IS NOT NULL AND null != substring(s, 1, 1)
+                                  keys: [substring(s, 1, 1)]
+                              1 - filter: s LIKE '%abc%' AND substring IS NOT NULL AND null != substring(s, 1, 1)
                             """)
                     .assertsPlan(expected);
             assertQuery("SELECT count(distinct substring(s,1,1)) FROM test where s like '%abc%' and substring != null")
                     .noLeakCheck()
                     .withBatchPlan("""
-                            -----------------------------------------
-                            | Id | Operation      | Table | Workers |
-                            -----------------------------------------
-                            |  0 | Group By       |       |       1 |
-                            |  1 | └─Group By     |       |       1 |
-                            |* 2 |   └─Table Scan | test  |       1 |
-                            -----------------------------------------
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Group By     |       |       1 |
+                            |* 1 | └─Table Scan | test  |       1 |
+                            ---------------------------------------
                             
                               0 - values: [count() AS count_distinct]
-                              1 - keys: [substring(s, 1, 1)]
-                                  values: []
-                              2 - filter: s LIKE '%abc%' AND substring IS NOT NULL AND null != substring(s, 1, 1)
+                                  keys: [substring(s, 1, 1)]
+                              1 - filter: s LIKE '%abc%' AND substring IS NOT NULL AND null != substring(s, 1, 1)
                             """)
                     .assertsPlan(expected);
 
@@ -16668,35 +16668,31 @@ public class ExplainPlanTest extends AbstractCairoTest {
             assertQuery("SELECT count_distinct(x+1) FROM test where x > 5")
                     .noLeakCheck()
                     .withBatchPlan("""
-                            -----------------------------------------
-                            | Id | Operation      | Table | Workers |
-                            -----------------------------------------
-                            |  0 | Group By       |       |       1 |
-                            |  1 | └─Group By     |       |       1 |
-                            |* 2 |   └─Table Scan | test  |       1 |
-                            -----------------------------------------
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Group By     |       |       1 |
+                            |* 1 | └─Table Scan | test  |       1 |
+                            ---------------------------------------
                             
                               0 - values: [count() AS count_distinct]
-                              1 - keys: [x + 1 AS column]
-                                  values: []
-                              2 - filter: x > 5 AND null != x + 1
+                                  keys: [x + 1 AS column]
+                              1 - filter: x > 5 AND null != x + 1
                             """)
                     .assertsPlan(expected);
             assertQuery("SELECT count(distinct x+1) FROM test where x > 5")
                     .noLeakCheck()
                     .withBatchPlan("""
-                            -----------------------------------------
-                            | Id | Operation      | Table | Workers |
-                            -----------------------------------------
-                            |  0 | Group By       |       |       1 |
-                            |  1 | └─Group By     |       |       1 |
-                            |* 2 |   └─Table Scan | test  |       1 |
-                            -----------------------------------------
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Group By     |       |       1 |
+                            |* 1 | └─Table Scan | test  |       1 |
+                            ---------------------------------------
                             
                               0 - values: [count() AS count_distinct]
-                              1 - keys: [x + 1 AS column]
-                                  values: []
-                              2 - filter: x > 5 AND null != x + 1
+                                  keys: [x + 1 AS column]
+                              1 - filter: x > 5 AND null != x + 1
                             """)
                     .assertsPlan(expected);
 
@@ -16714,35 +16710,31 @@ public class ExplainPlanTest extends AbstractCairoTest {
             assertQuery("SELECT count_distinct(x+1) cnt_dst FROM test where x > 5")
                     .noLeakCheck()
                     .withBatchPlan("""
-                            -----------------------------------------
-                            | Id | Operation      | Table | Workers |
-                            -----------------------------------------
-                            |  0 | Group By       |       |       1 |
-                            |  1 | └─Group By     |       |       1 |
-                            |* 2 |   └─Table Scan | test  |       1 |
-                            -----------------------------------------
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Group By     |       |       1 |
+                            |* 1 | └─Table Scan | test  |       1 |
+                            ---------------------------------------
                             
                               0 - values: [count() AS cnt_dst]
-                              1 - keys: [x + 1 AS column]
-                                  values: []
-                              2 - filter: x > 5 AND null != x + 1
+                                  keys: [x + 1 AS column]
+                              1 - filter: x > 5 AND null != x + 1
                             """)
                     .assertsPlan(expected);
             assertQuery("SELECT count(distinct x+1) cnt_dst FROM test where x > 5")
                     .noLeakCheck()
                     .withBatchPlan("""
-                            -----------------------------------------
-                            | Id | Operation      | Table | Workers |
-                            -----------------------------------------
-                            |  0 | Group By       |       |       1 |
-                            |  1 | └─Group By     |       |       1 |
-                            |* 2 |   └─Table Scan | test  |       1 |
-                            -----------------------------------------
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Group By     |       |       1 |
+                            |* 1 | └─Table Scan | test  |       1 |
+                            ---------------------------------------
                             
                               0 - values: [count() AS cnt_dst]
-                              1 - keys: [x + 1 AS column]
-                                  values: []
-                              2 - filter: x > 5 AND null != x + 1
+                                  keys: [x + 1 AS column]
+                              1 - filter: x > 5 AND null != x + 1
                             """)
                     .assertsPlan(expected);
 
@@ -16775,35 +16767,31 @@ public class ExplainPlanTest extends AbstractCairoTest {
             assertQuery("SELECT count_distinct(x+1) FROM test tab where x > 5")
                     .noLeakCheck()
                     .withBatchPlan("""
-                            -----------------------------------------
-                            | Id | Operation      | Table | Workers |
-                            -----------------------------------------
-                            |  0 | Group By       |       |       1 |
-                            |  1 | └─Group By     |       |       1 |
-                            |* 2 |   └─Table Scan | test  |       1 |
-                            -----------------------------------------
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Group By     |       |       1 |
+                            |* 1 | └─Table Scan | test  |       1 |
+                            ---------------------------------------
                             
                               0 - values: [count() AS count_distinct]
-                              1 - keys: [x + 1 AS column]
-                                  values: []
-                              2 - filter: x > 5 AND null != x + 1
+                                  keys: [x + 1 AS column]
+                              1 - filter: x > 5 AND null != x + 1
                             """)
                     .assertsPlan(expected);
             assertQuery("SELECT count(distinct x+1) FROM test tab where x > 5")
                     .noLeakCheck()
                     .withBatchPlan("""
-                            -----------------------------------------
-                            | Id | Operation      | Table | Workers |
-                            -----------------------------------------
-                            |  0 | Group By       |       |       1 |
-                            |  1 | └─Group By     |       |       1 |
-                            |* 2 |   └─Table Scan | test  |       1 |
-                            -----------------------------------------
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Group By     |       |       1 |
+                            |* 1 | └─Table Scan | test  |       1 |
+                            ---------------------------------------
                             
                               0 - values: [count() AS count_distinct]
-                              1 - keys: [x + 1 AS column]
-                                  values: []
-                              2 - filter: x > 5 AND null != x + 1
+                                  keys: [x + 1 AS column]
+                              1 - filter: x > 5 AND null != x + 1
                             """)
                     .assertsPlan(expected);
 
@@ -17586,23 +17574,21 @@ public class ExplainPlanTest extends AbstractCairoTest {
             assertQuery("select first(a1.i) from a a1 asof join a a2 sample by 1h fill(prev) align to calendar")
                     .noLeakCheck()
                     .withBatchPlan("""
-                            ---------------------------------------------------------
-                            | Id | Operation                      | Table | Workers |
-                            ---------------------------------------------------------
-                            |  0 | Projection                     |       |       1 |
-                            |  1 | └─Fill                         |       |       1 |
-                            |  2 |   └─Sort                       |       |       1 |
-                            |  3 |     └─Group By                 |       |       1 |
-                            |  4 |       └─Asof Join Frame Lookup |       |       1 |
-                            |  5 |         ├─Table Scan           | a     |       1 |
-                            |  6 |         └─Table Scan           | a     |       1 |
-                            ---------------------------------------------------------
+                            -------------------------------------------------------
+                            | Id | Operation                    | Table | Workers |
+                            -------------------------------------------------------
+                            |  0 | Projection                   |       |       1 |
+                            |  1 | └─Fill                       |       |       1 |
+                            |  2 |   └─Stream Group By          |       |       1 |
+                            |  3 |     └─Asof Join Frame Lookup |       |       1 |
+                            |  4 |       ├─Table Scan           | a     |       1 |
+                            |  5 |       └─Table Scan           | a     |       1 |
+                            -------------------------------------------------------
                             
                               0 - columns: [first]
                               1 - stride: 1h
                                   fill: [PREV]
-                              2 - keys: [ts]
-                              3 - keys: [timestamp_floor_utc('1h', a1.ts, null, '00:00', null) AS ts]
+                              2 - keys: [timestamp_floor_utc('1h', a1.ts, null, '00:00', null) AS ts]
                                   values: [first(a1.i)]
                             """)
                     .assertsPlan("""
@@ -18044,7 +18030,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             -------------------------------------------------------
                             |  0 | Sort                         |       |       1 |
                             |  1 | └─Projection                 |       |       1 |
-                            |  2 |   └─Group By                 |       |       1 |
+                            |  2 |   └─Stream Group By          |       |       1 |
                             |  3 |     └─Asof Join Frame Lookup |       |       1 |
                             |  4 |       ├─Table Scan           | x     |       1 |
                             |  5 |       └─Table Scan           | x     |       1 |
@@ -18079,7 +18065,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             -------------------------------------------------------
                             |  0 | Sort                         |       |       1 |
                             |  1 | └─Projection                 |       |       1 |
-                            |  2 |   └─Group By                 |       |       1 |
+                            |  2 |   └─Stream Group By          |       |       1 |
                             |  3 |     └─Asof Join Frame Lookup |       |       1 |
                             |  4 |       ├─Table Scan           | x     |       1 |
                             |  5 |       └─Table Scan           | x     |       1 |
@@ -18114,7 +18100,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             -------------------------------------------------------
                             |  0 | Projection                   |       |       1 |
                             |  1 | └─Sort                       |       |       1 |
-                            |  2 |   └─Group By                 |       |       1 |
+                            |  2 |   └─Stream Group By          |       |       1 |
                             |  3 |     └─Asof Join Frame Lookup |       |       1 |
                             |  4 |       ├─Table Scan           | x     |       1 |
                             |  5 |       └─Table Scan           | x     |       1 |
@@ -18149,7 +18135,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             -------------------------------------------------------
                             |  0 | Sort                         |       |       1 |
                             |  1 | └─Projection                 |       |       1 |
-                            |  2 |   └─Group By                 |       |       1 |
+                            |  2 |   └─Stream Group By          |       |       1 |
                             |  3 |     └─Asof Join Frame Lookup |       |       1 |
                             |  4 |       ├─Table Scan           | x     |       1 |
                             |  5 |       └─Table Scan           | x     |       1 |
@@ -18184,7 +18170,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             -------------------------------------------------------
                             |  0 | Sort                         |       |       1 |
                             |  1 | └─Projection                 |       |       1 |
-                            |  2 |   └─Group By                 |       |       1 |
+                            |  2 |   └─Stream Group By          |       |       1 |
                             |  3 |     └─Asof Join Frame Lookup |       |       1 |
                             |  4 |       ├─Table Scan           | x     |       1 |
                             |  5 |       └─Table Scan           | x     |       1 |
@@ -18219,7 +18205,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             -------------------------------------------------------
                             |  0 | Projection                   |       |       1 |
                             |  1 | └─Sort                       |       |       1 |
-                            |  2 |   └─Group By                 |       |       1 |
+                            |  2 |   └─Stream Group By          |       |       1 |
                             |  3 |     └─Asof Join Frame Lookup |       |       1 |
                             |  4 |       ├─Table Scan           | x     |       1 |
                             |  5 |       └─Table Scan           | x     |       1 |
@@ -18254,7 +18240,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             -------------------------------------------------------
                             |  0 | Projection                   |       |       1 |
                             |  1 | └─Sort                       |       |       1 |
-                            |  2 |   └─Group By                 |       |       1 |
+                            |  2 |   └─Stream Group By          |       |       1 |
                             |  3 |     └─Asof Join Frame Lookup |       |       1 |
                             |  4 |       ├─Table Scan           | x     |       1 |
                             |  5 |       └─Table Scan           | x     |       1 |
@@ -18290,7 +18276,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  0 | Projection                     |       |       1 |
                             |  1 | └─Sort                         |       |       1 |
                             |  2 |   └─Projection                 |       |       1 |
-                            |  3 |     └─Group By                 |       |       1 |
+                            |  3 |     └─Stream Group By          |       |       1 |
                             |  4 |       └─Asof Join Frame Lookup |       |       1 |
                             |  5 |         ├─Table Scan           | x     |       1 |
                             |  6 |         └─Table Scan           | x     |       1 |
@@ -19448,17 +19434,15 @@ public class ExplainPlanTest extends AbstractCairoTest {
         assertQuery("select count(*) from (select i, j from a group by i, j)")
                 .ddl("create table a (i long, j long)")
                 .withBatchPlan("""
-                        -----------------------------------------
-                        | Id | Operation      | Table | Workers |
-                        -----------------------------------------
-                        |  0 | Group By       |       |       1 |
-                        |  1 | └─Group By     |       |       1 |
-                        |  2 |   └─Table Scan | a     |       1 |
-                        -----------------------------------------
+                        ---------------------------------------
+                        | Id | Operation    | Table | Workers |
+                        ---------------------------------------
+                        |  0 | Group By     |       |       1 |
+                        |  1 | └─Table Scan | a     |       1 |
+                        ---------------------------------------
                         
                           0 - values: [count()]
-                          1 - keys: [i, j]
-                              values: []
+                              keys: [i, j]
                         """)
                 .assertsPlan("""
                         Count
@@ -19476,18 +19460,16 @@ public class ExplainPlanTest extends AbstractCairoTest {
         assertQuery("select count(*) from (select i, j from a where d > 42 group by i, j)")
                 .ddl("create table a (i long, j long, d double)")
                 .withBatchPlan("""
-                        -----------------------------------------
-                        | Id | Operation      | Table | Workers |
-                        -----------------------------------------
-                        |  0 | Group By       |       |       1 |
-                        |  1 | └─Group By     |       |       1 |
-                        |* 2 |   └─Table Scan | a     |       1 |
-                        -----------------------------------------
+                        ---------------------------------------
+                        | Id | Operation    | Table | Workers |
+                        ---------------------------------------
+                        |  0 | Group By     |       |       1 |
+                        |* 1 | └─Table Scan | a     |       1 |
+                        ---------------------------------------
                         
                           0 - values: [count()]
-                          1 - keys: [i, j]
-                              values: []
-                          2 - filter: d > 42
+                              keys: [i, j]
+                          1 - filter: d > 42
                         """)
                 .assertsPlan("""
                         Count
@@ -19601,23 +19583,21 @@ public class ExplainPlanTest extends AbstractCairoTest {
         assertQuery("select count(*) from (select * from a union select * from a) ")
                 .ddl("create table a ( i int, s symbol index)")
                 .withBatchPlan("""
-                        ---------------------------------------------
-                        | Id | Operation          | Table | Workers |
-                        ---------------------------------------------
-                        |  0 | Group By           |       |       1 |
-                        |  1 | └─Group By         |       |       1 |
-                        |  2 |   └─Union All      |       |       1 |
-                        |  3 |     ├─Projection   |       |       1 |
-                        |  4 |     │ └─Table Scan | a     |       1 |
-                        |  5 |     └─Projection   |       |       1 |
-                        |  6 |       └─Table Scan | a     |       1 |
-                        ---------------------------------------------
+                        -------------------------------------------
+                        | Id | Operation        | Table | Workers |
+                        -------------------------------------------
+                        |  0 | Group By         |       |       1 |
+                        |  1 | └─Union All      |       |       1 |
+                        |  2 |   ├─Projection   |       |       1 |
+                        |  3 |   │ └─Table Scan | a     |       1 |
+                        |  4 |   └─Projection   |       |       1 |
+                        |  5 |     └─Table Scan | a     |       1 |
+                        -------------------------------------------
                         
                           0 - values: [count()]
-                          1 - keys: [i, s]
-                              values: []
-                          3 - columns: [i, s::SYMBOL]
-                          5 - columns: [i, s::SYMBOL]
+                              keys: [i, s]
+                          2 - columns: [i, s::SYMBOL]
+                          4 - columns: [i, s::SYMBOL]
                         """)
                 .assertsPlan("""
                         Count
@@ -19638,24 +19618,22 @@ public class ExplainPlanTest extends AbstractCairoTest {
         assertQuery("select count(*) from (select * from a intersect select * from a) ")
                 .ddl("create table a ( i int, s symbol index)")
                 .withBatchPlan("""
-                        ---------------------------------------------
-                        | Id | Operation          | Table | Workers |
-                        ---------------------------------------------
-                        |  0 | Group By           |       |       1 |
-                        |  1 | └─Group By         |       |       1 |
-                        |* 2 |   └─Hash Semi Join |       |       1 |
-                        |  3 |     ├─Table Scan   | a     |       1 |
-                        |  4 |     └─Hash Build   |       |       1 |
-                        |  5 |       └─Table Scan | a     |       1 |
-                        ---------------------------------------------
+                        -------------------------------------------
+                        | Id | Operation        | Table | Workers |
+                        -------------------------------------------
+                        |  0 | Group By         |       |       1 |
+                        |* 1 | └─Hash Semi Join |       |       1 |
+                        |  2 |   ├─Table Scan   | a     |       1 |
+                        |  3 |   └─Hash Build   |       |       1 |
+                        |  4 |     └─Table Scan | a     |       1 |
+                        -------------------------------------------
                         
                           0 - values: [count()]
-                          1 - keys: [i, s]
-                              values: []
-                          2 - condition: i = right.i AND s = right.s
+                              keys: [i, s]
+                          1 - condition: i = right.i AND s = right.s
                         
                         Note
-                          - operation 4 keeps the keys of its rows
+                          - operation 3 keeps the keys of its rows
                         """)
                 .assertsPlan("""
                         Count
@@ -19798,34 +19776,30 @@ public class ExplainPlanTest extends AbstractCairoTest {
         assertQuery("select count_distinct(l) from tab")
                 .ddl("create table tab ( s string, l long )")
                 .withBatchPlan("""
-                        -----------------------------------------
-                        | Id | Operation      | Table | Workers |
-                        -----------------------------------------
-                        |  0 | Group By       |       |       1 |
-                        |  1 | └─Group By     |       |       1 |
-                        |* 2 |   └─Table Scan | tab   |       1 |
-                        -----------------------------------------
+                        ---------------------------------------
+                        | Id | Operation    | Table | Workers |
+                        ---------------------------------------
+                        |  0 | Group By     |       |       1 |
+                        |* 1 | └─Table Scan | tab   |       1 |
+                        ---------------------------------------
                         
                           0 - values: [count() AS count_distinct]
-                          1 - keys: [l]
-                              values: []
-                          2 - filter: null != l
+                              keys: [l]
+                          1 - filter: null != l
                         """)
                 .assertsPlan(expected);
         assertQuery("select count(distinct l) from tab")
                 .withBatchPlan("""
-                        -----------------------------------------
-                        | Id | Operation      | Table | Workers |
-                        -----------------------------------------
-                        |  0 | Group By       |       |       1 |
-                        |  1 | └─Group By     |       |       1 |
-                        |* 2 |   └─Table Scan | tab   |       1 |
-                        -----------------------------------------
+                        ---------------------------------------
+                        | Id | Operation    | Table | Workers |
+                        ---------------------------------------
+                        |  0 | Group By     |       |       1 |
+                        |* 1 | └─Table Scan | tab   |       1 |
+                        ---------------------------------------
                         
                           0 - values: [count() AS count_distinct]
-                          1 - keys: [l]
-                              values: []
-                          2 - filter: null != l
+                              keys: [l]
+                          1 - filter: null != l
                         """)
                 .assertsPlan(expected);
     }
@@ -22258,7 +22232,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |* 0 | Interval Scan | tab   |       1 |
                         ----------------------------------------
                         
-                          0 - intervals: ts in [2020-03-01T00:00:00.000001Z, 2020-03-10T00:00:00Z), [2020-04-01T00:00:00.000001Z, 2020-04-10T00:00:00Z)
+                          0 - intervals: ts in [2020-03-01T00:00:00.000001Z, 2020-03-10), [2020-04-01T00:00:00.000001Z, 2020-04-10)
                         
                         Note
                           - output ordered by ts
@@ -22282,7 +22256,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |* 0 | Interval Scan | tab   |       1 |
                         ----------------------------------------
                         
-                          0 - intervals: ts in [2020-03-01T00:00:00Z, 2020-03-10T00:00:00.000001Z), [2020-04-01T00:00:00Z, 2020-04-10T00:00:00.000001Z)
+                          0 - intervals: ts in [2020-03-01, 2020-03-10T00:00:00.000001Z), [2020-04-01, 2020-04-10T00:00:00.000001Z)
                         
                         Note
                           - output ordered by ts
@@ -26773,18 +26747,16 @@ public class ExplainPlanTest extends AbstractCairoTest {
             assertQuery("select row_number() over (partition by i order by i desc, j asc), " + "        avg(j) over (partition by i, j order by i desc, j asc rows unbounded preceding), " + "        sum(j) over (partition by i, j order by i desc, j asc rows unbounded preceding), " + "        first_value(j) over (partition by i, j order by i desc, j asc rows unbounded preceding), " + "        rank() over (partition by j, i) " + "from tab order by ts desc")
                     .noLeakCheck()
                     .withBatchPlan("""
-                            --------------------------------------------
-                            | Id | Operation         | Table | Workers |
-                            --------------------------------------------
-                            |  0 | Projection        |       |       1 |
-                            |  1 | └─Projection      |       |       1 |
-                            |  2 |   └─Cached Window |       |       1 |
-                            |  3 |     └─Table Scan  | tab   |       1 |
-                            --------------------------------------------
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Projection      |       |       1 |
+                            |  1 | └─Cached Window |       |       1 |
+                            |  2 |   └─Table Scan  | tab   |       1 |
+                            ------------------------------------------
                             
                               0 - columns: [row_number, avg, sum, first_value, rank]
-                              1 - columns: [ts, row_number, avg, sum, first_value, 1 AS rank]
-                              2 - functions: [row_number()]
+                              1 - functions: [row_number()]
                                   partition by: [i]
                                   order by: [i desc, j]
                                   frame: range between unbounded preceding and current row
@@ -26792,7 +26764,10 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                   partition by: [i, j]
                                   order by: [i desc, j]
                                   frame: rows between unbounded preceding and current row
-                              3 - order: ts desc
+                                  functions: [rank()]
+                                  partition by: [j, i]
+                                  frame: range between unbounded preceding and current row
+                              2 - order: ts desc
                             """)
                     .assertsPlan("""
                             SelectedRecord
@@ -27259,19 +27234,20 @@ public class ExplainPlanTest extends AbstractCairoTest {
                     ") order by 1 desc")
                     .noLeakCheck()
                     .withBatchPlan("""
-                            -------------------------------------------
-                            | Id | Operation       | Table  | Workers |
-                            -------------------------------------------
-                            |  0 | Group By        |        |       1 |
-                            |  1 | └─Cached Window |        |       1 |
-                            |  2 |   └─Table Scan  | cpu_ts |       1 |
-                            -------------------------------------------
+                            ------------------------------------------
+                            | Id | Operation      | Table  | Workers |
+                            ------------------------------------------
+                            |  0 | Group By       |        |       1 |
+                            |  1 | └─Window       |        |       1 |
+                            |  2 |   └─Table Scan | cpu_ts |       1 |
+                            ------------------------------------------
                             
                               0 - values: [sum(avg), sum(sum) AS sum1, count(first_value)]
                               1 - functions: [avg(usage_system), sum(usage_system), first_value(usage_system)]
                                   partition by: [hostname]
                                   order by: [ts desc]
                                   frame: rows between 100 preceding and current row
+                              2 - order: ts desc
                             """)
                     .assertsPlan("""
                             GroupBy vectorized: false

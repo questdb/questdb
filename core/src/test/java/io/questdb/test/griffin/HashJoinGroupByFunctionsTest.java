@@ -126,6 +126,7 @@ public class HashJoinGroupByFunctionsTest extends AbstractCairoTest {
 
     @Test
     public void testInitializationStateIsOfferedOncePerExecution() throws Exception {
+        Overrides.assumeLegacyEngine("Fixture drives legacy PageFrameCursor-based HashJoinGroupByFunctions directly");
         assertMemoryLeak(() -> {
             createTables();
             TrackingResolver parser = new TrackingResolver();
@@ -167,6 +168,7 @@ public class HashJoinGroupByFunctionsTest extends AbstractCairoTest {
 
     @Test
     public void testInitializationFailureRestoresContextAndAllowsReuse() throws Exception {
+        Overrides.assumeLegacyEngine("Fixture drives legacy PageFrameCursor-based HashJoinGroupByFunctions directly");
         assertMemoryLeak(() -> {
             createTables();
             TrackingResolver parser = new TrackingResolver();
@@ -222,6 +224,7 @@ public class HashJoinGroupByFunctionsTest extends AbstractCairoTest {
 
     @Test
     public void testPartialCompilationClosesFunctionsOnce() throws Exception {
+        Overrides.assumeLegacyEngine("Fixture drives legacy PageFrameCursor-based HashJoinGroupByFunctions directly");
         assertMemoryLeak(() -> {
             createTables();
             // Fail after owner assembly and partway through either projection or filter clones.
@@ -332,6 +335,7 @@ public class HashJoinGroupByFunctionsTest extends AbstractCairoTest {
 
     @Test
     public void testRejectsMissingAndMistypedProjectionMappings() throws Exception {
+        Overrides.assumeLegacyEngine("Fixture drives legacy PageFrameCursor-based HashJoinGroupByFunctions directly");
         assertMemoryLeak(() -> {
             createTables();
             for (IntList mapping : new IntList[]{ints(1, 0, 2, 3), ints(0, 1, 2, 9), ints(0, 1, 2)}) {

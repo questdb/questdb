@@ -453,7 +453,8 @@ public class HashJoinGroupByLazyBuildTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             createBuildTables();
             try (SqlExecutionContextImpl context = enabledContext()) {
-                final String sql = "SELECT p.g, count() c, sum(b.w) s FROM p LEFT JOIN b ON p.k = b.k GROUP BY p.g";
+                // Pin b as the build side so batch open-time rederivation does not swap the 1,000-row p onto the build.
+                final String sql = "SELECT /*+ leading(p b) */ p.g, count() c, sum(b.w) s FROM p LEFT JOIN b ON p.k = b.k GROUP BY p.g";
                 // The build keeps 100,000 rows of 16 bytes each, which no 256 KiB limit admits.
                 setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 256 * 1024L);
                 try (RecordCursorFactory factory = engine.select(sql + " LIMIT 0", context)) {

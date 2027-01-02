@@ -1247,39 +1247,43 @@ public class ViewColumnDependencyTest extends AbstractViewTest {
             assertReads(false, wildcardPrunedSql, "{v_all=[], x=[a, k], y=[]}", "SELECT * FROM v");
             assertOverrideDenied(wildcardPrunedSql, "DECLARE @c := b SELECT * FROM v", "permission denied [table=x, columns=b]");
 
-            // Unselected lifted single-row scalar sub-queries are pruned identically at view compile and query time,
-            // so view-only readers never hit unexpected permission checks on unreferenced tables/columns.
-            final String unusedCrossTableScalar = """
-                    SELECT k, a FROM (
-                        SELECT k, a, (SELECT max(y.d) FROM y) AS unused FROM x
-                    )
-                    """;
-            assertReads(false, unusedCrossTableScalar, "{x=[a, k], y=[]}", "SELECT * FROM v");
-            final String unusedFilteredScalar = """
-                    SELECT k, a FROM (
-                        SELECT k, a, (SELECT max(u.a) FROM x u WHERE u.b > 0) AS unused FROM x
-                    )
-                    """;
-            assertReads(false, unusedFilteredScalar, "{x=[a, k]}", "SELECT * FROM v");
-            // A pruned lifted scalar sub-query reading a wildcard view must not lend wildcard columns.
-            final String unusedWildcardScalar = """
-                    DECLARE OVERRIDABLE @c := a
-                    SELECT k, v FROM (
-                        SELECT k, @c AS v, (SELECT count() FROM (SELECT DISTINCT * FROM v_all)) AS unused FROM x
-                    )
-                    """;
-            assertReads(false, unusedWildcardScalar, "{v_all=[], x=[a, k], y=[]}", "SELECT * FROM v");
-            assertOverrideDenied(unusedWildcardScalar, "DECLARE @c := b SELECT * FROM v", "permission denied [table=x, columns=b]");
-            // An outer constant-false filter merged over an inner lifted scalar sub-query keeps the sub-query's columns
-            // while still pruning unreferenced columns inside that sub-query.
-            final String outerFalseOverLiftedScalar = """
-                    DECLARE OVERRIDABLE @c := a, OVERRIDABLE @m := 0
-                    SELECT k, @c AS v FROM (
-                        SELECT k, a, b, ts FROM x WHERE (a + (SELECT max(u.b) FROM x u)) > 0
-                    ) WHERE @m = 1
-                    """;
-            assertReads(false, outerFalseOverLiftedScalar, "{x=[a, b, k]}", "SELECT * FROM v", "DECLARE @m := 1 SELECT * FROM v", "DECLARE @c := b SELECT * FROM v");
-            assertOverrideDenied(outerFalseOverLiftedScalar, "DECLARE @c := ts SELECT * FROM v", "permission denied [table=x, columns=ts]");
+            if (isBatchEngine()) {
+                // Unselected lifted single-row SELECT-list scalar sub-queries (batch-only via SqlBinder.bindSelectScalarSubqueries)
+                // are pruned identically at view compile and query time, so view-only readers never hit unexpected permission
+                // checks on unreferenced tables/columns.
+                final String unusedCrossTableScalar = """
+                        SELECT k, a FROM (
+                            SELECT k, a, (SELECT max(y.d) FROM y) AS unused FROM x
+                        )
+                        """;
+                assertReads(false, unusedCrossTableScalar, "{x=[a, k], y=[]}", "SELECT * FROM v");
+                final String unusedFilteredScalar = """
+                        SELECT k, a FROM (
+                            SELECT k, a, (SELECT max(u.a) FROM x u WHERE u.b > 0) AS unused FROM x
+                        )
+                        """;
+                assertReads(false, unusedFilteredScalar, "{x=[a, k]}", "SELECT * FROM v");
+                // A pruned lifted scalar sub-query reading a wildcard view must not lend wildcard columns.
+                final String unusedWildcardScalar = """
+                        DECLARE OVERRIDABLE @c := a
+                        SELECT k, v FROM (
+                            SELECT k, @c AS v, (SELECT count() FROM (SELECT DISTINCT * FROM v_all)) AS unused FROM x
+                        )
+                        """;
+                assertReads(false, unusedWildcardScalar, "{v_all=[], x=[a, k], y=[]}", "SELECT * FROM v");
+                assertOverrideDenied(unusedWildcardScalar, "DECLARE @c := b SELECT * FROM v", "permission denied [table=x, columns=b]");
+                // An outer constant-false filter merged over an inner lifted scalar sub-query (batch-only via
+                // JoinBinder.isJoinedUncorrelatedScalar) keeps the sub-query's columns while still pruning unreferenced
+                // columns inside that sub-query.
+                final String outerFalseOverLiftedScalar = """
+                        DECLARE OVERRIDABLE @c := a, OVERRIDABLE @m := 0
+                        SELECT k, @c AS v FROM (
+                            SELECT k, a, b, ts FROM x WHERE (a + (SELECT max(u.b) FROM x u)) > 0
+                        ) WHERE @m = 1
+                        """;
+                assertReads(false, outerFalseOverLiftedScalar, "{x=[a, b, k]}", "SELECT * FROM v", "DECLARE @m := 1 SELECT * FROM v", "DECLARE @c := b SELECT * FROM v");
+                assertOverrideDenied(outerFalseOverLiftedScalar, "DECLARE @c := ts SELECT * FROM v", "permission denied [table=x, columns=ts]");
+            }
         });
     }
 

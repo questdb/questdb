@@ -64,6 +64,7 @@ import io.questdb.std.ObjList;
 import io.questdb.std.Unsafe;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.QueryAssertion;
 import io.questdb.test.mp.TestWorkerPool;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
@@ -930,12 +931,17 @@ public class BatchAxisBugfixesTest extends AbstractCairoTest {
 
             runOnBothEngines(qe -> {
                 // Plain join: LEGACY keeps ts, BATCH lowers UNION to GROUP BY and may build either side
-                assertQuery("WITH u AS (v2 WHERE v_max > 7 UNION v1 WHERE k = 'k5') SELECT t1.ts, v_max FROM t1 JOIN u ON t1.v = u.v_max")
-                        .noLeakCheck().noRandomAccess().sizeMayVary().timestamp("ts").returns("""
-                                ts\tv_max
-                                1970-01-01T00:00:50.000000Z\t5
-                                1970-01-01T00:01:20.000000Z\t8
-                                """);
+                final String plainSql = "WITH u AS (v2 WHERE v_max > 7 UNION v1 WHERE k = 'k5') SELECT t1.ts, v_max FROM t1 JOIN u ON t1.v = u.v_max";
+                final QueryAssertion plainAssertion = assertQuery(plainSql)
+                        .noLeakCheck().noRandomAccess().sizeMayVary().timestamp("ts");
+                if (qe == QueryEngine.BATCH) {
+                    plainAssertion.withOrderQuery(plainSql);
+                }
+                plainAssertion.returns("""
+                        ts\tv_max
+                        1970-01-01T00:00:50.000000Z\t5
+                        1970-01-01T00:01:20.000000Z\t8
+                        """);
 
                 // Open-designation early return must still verify the named timestamp column exists in metadata
                 final AssertionError missingCol = Assert.assertThrows(AssertionError.class, () ->

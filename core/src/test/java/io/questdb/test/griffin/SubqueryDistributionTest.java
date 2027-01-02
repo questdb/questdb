@@ -254,28 +254,27 @@ public class SubqueryDistributionTest extends AbstractCairoTest {
             assertQuery(sql)
                     .noLeakCheck()
                     .withBatchPlan("""
-                            -------------------------------------------------
-                            | Id | Operation              | Table | Workers |
-                            -------------------------------------------------
-                            |* 0 | Filter                 |       |       1 |
-                            |  1 | ├─Union All            |       |       1 |
-                            |  2 | │ ├─Table Scan         | a     |       1 |
-                            |  3 | │ └─Table Scan         | b     |       1 |
-                            |  4 | └─Subquery #1          |       |       1 |
-                            |  5 |   └─Group By           |       |       1 |
-                            |  6 |     └─Top K            |       |       1 |
-                            |  7 |       └─Projection     |       |       1 |
-                            |  8 |         └─Group By     |       |       1 |
-                            |  9 |           └─Table Scan | a     |       1 |
-                            -------------------------------------------------
+                            ---------------------------------------------
+                            | Id | Operation          | Table | Workers |
+                            ---------------------------------------------
+                            |* 0 | Filter             |       |       1 |
+                            |  1 | ├─Union All        |       |       1 |
+                            |  2 | │ ├─Table Scan     | a     |       1 |
+                            |  3 | │ └─Table Scan     | b     |       1 |
+                            |  4 | └─Subquery #1      |       |       1 |
+                            |  5 |   └─Group By       |       |       1 |
+                            |  6 |     └─Top K        |       |       1 |
+                            |  7 |       └─Table Scan | a     |       1 |
+                            ---------------------------------------------
                             
                               0 - filter: ts > (subquery #1)
                               5 - values: [max(last_ts)]
                               6 - keys: [last_ts]
                                   limit: 2
-                              7 - columns: [last_ts]
-                              8 - keys: [s]
-                                  values: [max(ts) AS last_ts]
+                                  keys: [s]
+                            
+                            Note
+                              - operation 6 fuses partition merge into top-N
                             """)
                     .assertsPlanNotContaining("Interval forward scan on: a", "Interval forward scan on: b");
             assertQuery(sql)

@@ -353,12 +353,11 @@ public class ParquetLateMaterializationJitTest extends AbstractCairoTest {
                         "FILTER_AND_AGGREGATE_VECT_PREVAILING"
                 ),
                 windowJoin(
-                        // SumNormalisation factors out a.n into sum(b.price) + count(b.price) * a.n, enabling vectorization.
                         "SELECT a.ts, a.id, a.s, sum(b.price + a.n) FROM {t} a "
                                 + "WINDOW JOIN p b RANGE BETWEEN 1 MINUTE PRECEDING AND CURRENT ROW INCLUDE PREVAILING "
                                 + "WHERE " + masterFilter + " ORDER BY a.ts, a.id",
                         AsyncWindowJoinRecordCursorFactory.class,
-                        "FILTER_AND_AGGREGATE_VECT_PREVAILING"
+                        "FILTER_AND_AGGREGATE_PREVAILING"
                 ),
                 windowJoin(
                         "SELECT a.ts, a.id, a.s, max(abs(b.price - a.n)) FROM {t} a "

@@ -220,7 +220,7 @@ public class PlanHintsTest extends AbstractBatchPlanTest {
                     "SELECT /*+ leading(\"a\"\"\"\"\" \"b\"\"\") */ 1",
                     "SELECT /*+ place_group_by(\"a\"\" )\"@\"b\"\" \") */ 1"
             }) {
-                assertQuery(sql).noLeakCheck().returns("1\n1\n");
+                assertQuery(sql).noLeakCheck().expectSize().returns("1\n1\n");
                 assertRows(sql, "1\n1\n");
                 Assert.assertTrue(sql, explain(QueryEngine.BATCH, sql).contains(" ignored: "));
             }

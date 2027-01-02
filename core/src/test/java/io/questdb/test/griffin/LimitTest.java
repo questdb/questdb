@@ -1361,19 +1361,19 @@ public class LimitTest extends AbstractCairoTest {
                                             Frame forward scan on: sp
                             """)
                     .withBatchPlan("""
-                            -----------------------------------------------------
-                            | Id | Operation                  | Table | Workers |
-                            -----------------------------------------------------
-                            |  0 | Limit                      |       |       1 |
-                            |  1 | └─Projection               |       |       1 |
-                            |* 2 |   └─Asof Join Frame Lookup |       |       1 |
-                            |* 3 |     ├─Table Scan           | t     |       1 |
-                            |  4 |     └─Table Scan           | sp    |       1 |
-                            -----------------------------------------------------
+                            ---------------------------------------------------
+                            | Id | Operation                | Table | Workers |
+                            ---------------------------------------------------
+                            |  0 | Projection               |       |       1 |
+                            |* 1 | └─Asof Join Frame Lookup |       |       1 |
+                            |  2 |   ├─Limit                |       |       1 |
+                            |* 3 |   │ └─Table Scan         | t     |       1 |
+                            |  4 |   └─Table Scan           | sp    |       1 |
+                            ---------------------------------------------------
                             
-                              0 - limit: -3
-                              1 - columns: [a.ts, a.l, b.v]
-                              2 - condition: a.l = b.l
+                              0 - columns: [a.ts, a.l, b.v]
+                              1 - condition: a.l = b.l
+                              2 - limit: -3
                               3 - filter: a.i > 5
                             
                             Note
@@ -1405,19 +1405,19 @@ public class LimitTest extends AbstractCairoTest {
                                             Frame forward scan on: sp
                             """)
                     .withBatchPlan("""
-                            -----------------------------------------------------
-                            | Id | Operation                  | Table | Workers |
-                            -----------------------------------------------------
-                            |  0 | Limit                      |       |       1 |
-                            |  1 | └─Projection               |       |       1 |
-                            |* 2 |   └─Asof Join Frame Lookup |       |       1 |
-                            |* 3 |     ├─Table Scan           | t     |       1 |
-                            |  4 |     └─Table Scan           | sp    |       1 |
-                            -----------------------------------------------------
+                            ---------------------------------------------------
+                            | Id | Operation                | Table | Workers |
+                            ---------------------------------------------------
+                            |  0 | Projection               |       |       1 |
+                            |* 1 | └─Asof Join Frame Lookup |       |       1 |
+                            |  2 |   ├─Limit                |       |       1 |
+                            |* 3 |   │ └─Table Scan         | t     |       1 |
+                            |  4 |   └─Table Scan           | sp    |       1 |
+                            ---------------------------------------------------
                             
-                              0 - limit: 3
-                              1 - columns: [a.ts, a.l, b.v]
-                              2 - condition: a.l = b.l
+                              0 - columns: [a.ts, a.l, b.v]
+                              1 - condition: a.l = b.l
+                              2 - limit: 3
                               3 - filter: a.i > 5
                             
                             Note
@@ -1447,19 +1447,19 @@ public class LimitTest extends AbstractCairoTest {
                                             Frame forward scan on: sp
                             """)
                     .withBatchPlan("""
-                            -----------------------------------------------------
-                            | Id | Operation                  | Table | Workers |
-                            -----------------------------------------------------
-                            |  0 | Limit                      |       |       1 |
-                            |  1 | └─Projection               |       |       1 |
-                            |* 2 |   └─Asof Join Frame Lookup |       |       1 |
-                            |  3 |     ├─Table Scan           | t     |       1 |
-                            |  4 |     └─Table Scan           | sp    |       1 |
-                            -----------------------------------------------------
+                            ---------------------------------------------------
+                            | Id | Operation                | Table | Workers |
+                            ---------------------------------------------------
+                            |  0 | Projection               |       |       1 |
+                            |* 1 | └─Asof Join Frame Lookup |       |       1 |
+                            |  2 |   ├─Limit                |       |       1 |
+                            |  3 |   │ └─Table Scan         | t     |       1 |
+                            |  4 |   └─Table Scan           | sp    |       1 |
+                            ---------------------------------------------------
                             
-                              0 - limit: -3
-                              1 - columns: [a.ts, a.l, b.v]
-                              2 - condition: a.l = b.l
+                              0 - columns: [a.ts, a.l, b.v]
+                              1 - condition: a.l = b.l
+                              2 - limit: -3
                             
                             Note
                               - output ordered by ts
@@ -1644,19 +1644,19 @@ public class LimitTest extends AbstractCairoTest {
                                             Frame forward scan on: sp
                             """)
                     .withBatchPlan("""
-                            ---------------------------------------------------
-                            | Id | Operation                | Table | Workers |
-                            ---------------------------------------------------
-                            |  0 | Limit                    |       |       1 |
-                            |  1 | └─Projection             |       |       1 |
-                            |* 2 |   └─Lt Join Frame Lookup |       |       1 |
-                            |* 3 |     ├─Table Scan         | t     |       1 |
-                            |  4 |     └─Table Scan         | sp    |       1 |
-                            ---------------------------------------------------
+                            -------------------------------------------------
+                            | Id | Operation              | Table | Workers |
+                            -------------------------------------------------
+                            |  0 | Projection             |       |       1 |
+                            |* 1 | └─Lt Join Frame Lookup |       |       1 |
+                            |  2 |   ├─Limit              |       |       1 |
+                            |* 3 |   │ └─Table Scan       | t     |       1 |
+                            |  4 |   └─Table Scan         | sp    |       1 |
+                            -------------------------------------------------
                             
-                              0 - limit: -3
-                              1 - columns: [a.ts, a.l, b.v]
-                              2 - condition: a.l = b.l
+                              0 - columns: [a.ts, a.l, b.v]
+                              1 - condition: a.l = b.l
+                              2 - limit: -3
                               3 - filter: a.i > 5
                             
                             Note
@@ -1688,19 +1688,19 @@ public class LimitTest extends AbstractCairoTest {
                                             Frame forward scan on: sp
                             """)
                     .withBatchPlan("""
-                            ---------------------------------------------------
-                            | Id | Operation                | Table | Workers |
-                            ---------------------------------------------------
-                            |  0 | Limit                    |       |       1 |
-                            |  1 | └─Projection             |       |       1 |
-                            |* 2 |   └─Lt Join Frame Lookup |       |       1 |
-                            |* 3 |     ├─Table Scan         | t     |       1 |
-                            |  4 |     └─Table Scan         | sp    |       1 |
-                            ---------------------------------------------------
+                            -------------------------------------------------
+                            | Id | Operation              | Table | Workers |
+                            -------------------------------------------------
+                            |  0 | Projection             |       |       1 |
+                            |* 1 | └─Lt Join Frame Lookup |       |       1 |
+                            |  2 |   ├─Limit              |       |       1 |
+                            |* 3 |   │ └─Table Scan       | t     |       1 |
+                            |  4 |   └─Table Scan         | sp    |       1 |
+                            -------------------------------------------------
                             
-                              0 - limit: 3
-                              1 - columns: [a.ts, a.l, b.v]
-                              2 - condition: a.l = b.l
+                              0 - columns: [a.ts, a.l, b.v]
+                              1 - condition: a.l = b.l
+                              2 - limit: 3
                               3 - filter: a.i > 5
                             
                             Note

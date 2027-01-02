@@ -47,6 +47,7 @@ import io.questdb.griffin.plan.logical.DistinctPlan;
 import io.questdb.griffin.plan.logical.Fallibility;
 import io.questdb.griffin.plan.logical.FilterPlan;
 import io.questdb.griffin.plan.logical.FunctionExpression;
+import io.questdb.griffin.plan.logical.FunctionSourcePlan;
 import io.questdb.griffin.plan.logical.JoinDependency;
 import io.questdb.griffin.plan.logical.JoinEquality;
 import io.questdb.griffin.plan.logical.JoinGraph;
@@ -62,6 +63,7 @@ import io.questdb.griffin.plan.logical.PlanReadIds;
 import io.questdb.griffin.plan.logical.PlanVisitor;
 import io.questdb.griffin.plan.logical.ProjectPlan;
 import io.questdb.griffin.plan.logical.ScanPlan;
+import io.questdb.griffin.plan.logical.SetOperationKind;
 import io.questdb.griffin.plan.logical.SetOperationPlan;
 import io.questdb.griffin.plan.logical.SortPlan;
 import io.questdb.griffin.plan.logical.Subquery;
@@ -1660,39 +1662,85 @@ final class JoinBinder implements Mutable {
         if (findIndexedSymbolScan(targetInput, columnId) == null) {
             return false;
         }
-        LogicalPlan cur = subqueryRoot;
+        return smallIndexedSymbolSetBound(subqueryRoot, MAX_INDEXED_SYMBOL_SET_ROWS, 0) >= 0;
+    }
+
+    private long smallIndexedSymbolSetBound(@Nullable LogicalPlan node, long maxRows, int depth) {
+        if (node == null || maxRows < 0 || depth > 64) {
+            return -1;
+        }
+        LogicalPlan cur = node;
+        long cap = maxRows;
         while (cur != null) {
             if (cur instanceof LimitPlan limit) {
                 final BoundExpression hi = limit.getHi();
                 final BoundExpression lo = limit.getLo();
                 if (hi instanceof ConstantExpression hiConst && !hiConst.isNull()) {
                     final long hiVal = hiConst.getLongValue();
-                    if (hiVal >= 0 && hiVal <= MAX_INDEXED_SYMBOL_SET_ROWS) {
-                        return true;
+                    if (hiVal >= 0 && hiVal <= cap) {
+                        return hiVal;
                     }
                     if (lo instanceof ConstantExpression loConst && !loConst.isNull()) {
                         final long loVal = loConst.getLongValue();
-                        if (loVal >= 0 && hiVal >= loVal && (hiVal - loVal) <= MAX_INDEXED_SYMBOL_SET_ROWS) {
-                            return true;
+                        if (loVal >= 0 && hiVal >= loVal && (hiVal - loVal) <= cap) {
+                            return hiVal - loVal;
                         }
                     }
                 } else if (lo instanceof ConstantExpression loConst && !loConst.isNull()) {
                     final long loVal = loConst.getLongValue();
-                    if (Math.abs(loVal) <= MAX_INDEXED_SYMBOL_SET_ROWS) {
-                        return true;
+                    if (loVal != Long.MIN_VALUE && Math.abs(loVal) <= cap) {
+                        return Math.abs(loVal);
                     }
                 }
                 cur = limit.getChild();
+            } else if (cur instanceof AggregatePlan agg) {
+                if (agg.isSingleGroup()) {
+                    return cap >= 1 ? 1 : -1;
+                }
+                cur = agg.getChild();
             } else if (cur instanceof ProjectPlan || cur instanceof FilterPlan || cur instanceof DistinctPlan
-                    || cur instanceof SortPlan || cur instanceof AggregatePlan) {
+                    || cur instanceof SortPlan) {
                 cur = ((UnaryPlan) cur).getChild();
             } else if (cur instanceof ScanPlan subScan) {
-                return ctx.planTables.of(subScan).getRowCount() <= MAX_INDEXED_SYMBOL_SET_ROWS;
+                final long rows = ctx.planTables.of(subScan).getRowCount();
+                return rows >= 0 && rows <= cap ? rows : -1;
+            } else if (cur instanceof FunctionSourcePlan source) {
+                if (source.isEmpty()) {
+                    return 0;
+                }
+                final FunctionExpression call = ctx.functionSources.getCall(source);
+                if (call != null && Chars.equalsIgnoreCase(call.getName(), "long_sequence")
+                        && call.getArgumentCount() >= 1
+                        && call.argumentAt(0) instanceof ConstantExpression countConst
+                        && !countConst.isNull()
+                        && LogicalPlans.isInteger(countConst.getDataType())) {
+                    final long rows = countConst.getLongValue();
+                    return rows >= 0 && rows <= cap ? rows : -1;
+                }
+                return -1;
+            } else if (cur instanceof SetOperationPlan setOp) {
+                final SetOperationKind kind = setOp.getOperation();
+                if (kind == SetOperationKind.UNION || kind == SetOperationKind.UNION_ALL) {
+                    final long leftRows = smallIndexedSymbolSetBound(setOp.getLeft(), cap, depth + 1);
+                    if (leftRows < 0) {
+                        return -1;
+                    }
+                    final long rightRows = smallIndexedSymbolSetBound(setOp.getRight(), cap - leftRows, depth + 1);
+                    return rightRows < 0 ? -1 : leftRows + rightRows;
+                }
+                if (kind == SetOperationKind.EXCEPT || kind == SetOperationKind.EXCEPT_ALL) {
+                    return smallIndexedSymbolSetBound(setOp.getLeft(), cap, depth + 1);
+                }
+                if (kind == SetOperationKind.INTERSECT || kind == SetOperationKind.INTERSECT_ALL) {
+                    final long leftRows = smallIndexedSymbolSetBound(setOp.getLeft(), cap, depth + 1);
+                    return leftRows >= 0 ? leftRows : smallIndexedSymbolSetBound(setOp.getRight(), cap, depth + 1);
+                }
+                return -1;
             } else {
-                return false;
+                return -1;
             }
         }
-        return false;
+        return -1;
     }
 
     private @Nullable BoundExpression bindShortCircuitGuard(

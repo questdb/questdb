@@ -2645,9 +2645,7 @@ public class SampleByTest extends AbstractCairoTest {
                         "   timestamp_sequence('2020-10-23T20:30:00.00000Z', 50 * 60 * 1000000L) k" +
                         "   from" +
                         "   long_sequence(120)" +
-                        "),index(s) timestamp(k)",
-                true,
-                true
+                        "),index(s) timestamp(k)"
         );
     }
 
@@ -2744,9 +2742,7 @@ public class SampleByTest extends AbstractCairoTest {
                         "   timestamp_sequence('2021-03-25T23:30:00.00000Z', 50 * 60 * 1000000L) k" +
                         "   from" +
                         "   long_sequence(120)" +
-                        "),index(s) timestamp(k)",
-                true,
-                true
+                        "),index(s) timestamp(k)"
         );
     }
 
@@ -2784,9 +2780,7 @@ public class SampleByTest extends AbstractCairoTest {
                         "   timestamp_sequence('2020-01-01T20:30:00.00000Z', 35 * 6 * 59 * 1000000L) k" + // ~3.5 hour interval
                         "   from" +
                         "   long_sequence(365 * 7)" +
-                        "),index(s) timestamp(k)",
-                true,
-                true
+                        "),index(s) timestamp(k)"
         );
     }
 
@@ -2931,9 +2925,7 @@ public class SampleByTest extends AbstractCairoTest {
                         "   timestamp_sequence('2021-03-25T23:30:00.00000Z', 50 * 60 * 1000000L) k" +
                         "   from" +
                         "   long_sequence(120)" +
-                        "),index(s) timestamp(k)",
-                true,
-                true
+                        "),index(s) timestamp(k)"
         );
     }
 
@@ -2993,9 +2985,7 @@ public class SampleByTest extends AbstractCairoTest {
                         "   timestamp_sequence('2020-10-23T20:30:00.00000Z', 50 * 60 * 1000000L) k" +
                         "   from" +
                         "   long_sequence(120)" +
-                        "),index(s) timestamp(k)",
-                true,
-                true
+                        "),index(s) timestamp(k)"
         );
     }
 
@@ -7517,7 +7507,7 @@ public class SampleByTest extends AbstractCairoTest {
                         "   from" +
                         "   long_sequence(120)" +
                         ") timestamp(k)")
-                .expectSize()
+                .noRandomAccess()
                 .returns("""
                         to_timezone\ts\tlat\tlon
                         2021-03-26T00:00:00.000000Z\ta\t142.30215575416736\t2021-03-26T22:50:00.000000Z
@@ -7543,7 +7533,7 @@ public class SampleByTest extends AbstractCairoTest {
                         " from" +
                         " long_sequence(1000)" +
                         ") timestamp(k) partition by NONE")
-                .expectSize()
+                .noRandomAccess()
                 .returns("""
                         k\tc\ta\tlk
                         2021-03-27T00:00:00.000000Z\t218\t78.61254708288084\t2021-03-27T21:57:00.000000Z
@@ -7569,7 +7559,7 @@ public class SampleByTest extends AbstractCairoTest {
                         " from" +
                         " long_sequence(600)" +
                         ") timestamp(k) partition by NONE")
-                .expectSize()
+                .noRandomAccess()
                 .returns("""
                         k\tc
                         2021-10-30T00:00:00.000000Z\t218
@@ -7597,7 +7587,7 @@ public class SampleByTest extends AbstractCairoTest {
                         "   from" +
                         "   long_sequence(120)" +
                         ") timestamp(k)")
-                .expectSize()
+                .noRandomAccess()
                 .returns("""
                         to_timezone\tlat\tlon
                         2021-03-26T00:00:00.000000Z\t142.30215575416736\t2021-03-26T22:50:00.000000Z
@@ -16129,7 +16119,7 @@ public class SampleByTest extends AbstractCairoTest {
                     """;
             assertQuery(query)
                     .timestamp("ts")
-                    .expectSize()
+                    .noRandomAccess()
                     .noLeakCheck()
                     .returns("""
                             ts\tCoverage
@@ -16156,18 +16146,15 @@ public class SampleByTest extends AbstractCairoTest {
                               - output ordered by ts
                             """)
                     .assertsPlan("""
-                            Encode sort light
-                              keys: [ts]
-                                VirtualRecord
-                                  functions: [ts,count::double/datediff('h',ts,dateadd('d',1,ts,'Europe/Copenhagen'))]
-                                    Async Group By workers: 1
-                                      keys: [ts]
-                                      keyFunctions: [timestamp_floor_utc('1d',ts,null,'00:00','Europe/Copenhagen')]
-                                      values: [count(*)]
-                                      filter: null
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: x
+                            VirtualRecord
+                              functions: [ts,count::double/datediff('h',ts,dateadd('d',1,ts,'Europe/Copenhagen'))]
+                                Async Stream Group By workers: 1
+                                  keys: [ts]
+                                  keyFunctions: [timestamp_floor_utc('1d',ts,null,'00:00','Europe/Copenhagen')]
+                                  values: [count(*)]
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: x
                             """);
 
             query = """
@@ -19431,7 +19418,7 @@ public class SampleByTest extends AbstractCairoTest {
                         "   from" +
                         "   long_sequence(120)" +
                         ") timestamp(k)")
-                .expectSize()
+                .noRandomAccess()
                 .returns("to_timezone\ts\tlat\tlon\n");
     }
 

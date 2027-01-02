@@ -419,7 +419,7 @@ public class LeadingShapeHintTest extends AbstractBatchPlanTest {
                     4\t14\t24
                     4\t14\t24
                     """;
-            assertQuery("SELECT * FROM copied" + order).noLeakCheck().returns(expectedCopied);
+            assertQuery("SELECT * FROM copied" + order).noLeakCheck().expectSize().returns(expectedCopied);
             assertRows(expectedCopied, "SELECT * FROM copied" + order);
         });
     }

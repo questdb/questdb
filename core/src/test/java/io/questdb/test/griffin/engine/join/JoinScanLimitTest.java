@@ -472,7 +472,7 @@ public class JoinScanLimitTest extends AbstractCairoTest {
                     .expectSize()
                     .sizeMayVary()
                     .withPlanContaining("master filter: 1<x")
-                    .withBatchPlanContaining("Window Join", "filter: x > 1", "0 - limit: 2")
+                    .withBatchPlanContaining("Window Join", "filter: x > 1", "2 - limit: 2")
                     .returns(Q_HEADER + "1\tnull\n2\tnull\n");
             assertQuery(sql + " LIMIT -2")
                     .noLeakCheck()
@@ -587,13 +587,16 @@ public class JoinScanLimitTest extends AbstractCairoTest {
 
     // the filter of t takes LIMIT 2 and LIMIT -2, which return the expected rows
     private void assertScanLimit(String sql, String expectedFirstRows, String expectedLastRows) throws Exception {
+        final boolean isPushedBelowTimeJoin = (sql.contains("ASOF JOIN") || sql.contains("LT JOIN"))
+                && !sql.contains("LEFT JOIN") && !sql.contains("CROSS JOIN");
+        final String limitOpId = isPushedBelowTimeJoin ? "2" : "0";
         assertQuery(sql + " LIMIT 2")
                 .noLeakCheck()
                 .noRandomAccess()
                 .expectSize()
                 .sizeMayVary()
                 .withPlanContaining("filter: 1<x", "limit: 2")
-                .withBatchPlanContaining("filter: t.x > 1", "0 - limit: 2")
+                .withBatchPlanContaining("filter: t.x > 1", limitOpId + " - limit: 2")
                 .returns(expectedFirstRows);
         assertQuery(sql + " LIMIT -2")
                 .noLeakCheck()
@@ -601,7 +604,7 @@ public class JoinScanLimitTest extends AbstractCairoTest {
                 .expectSize()
                 .sizeMayVary()
                 .withPlanContaining("filter: 1<x", "limit: 2")
-                .withBatchPlanContaining("filter: t.x > 1", "0 - limit: -2")
+                .withBatchPlanContaining("filter: t.x > 1", limitOpId + " - limit: -2")
                 .returns(expectedLastRows);
     }
 

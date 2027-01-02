@@ -143,7 +143,7 @@ final class PlanOrder {
         }
         if (order.mode == Mode.UNORDERED && order.limit == null) {
             // a join that may read either side first gives up the timestamp that its output names
-            final int timestampIndex = PhysicalProperties.timestampIndex(root);
+            final int timestampIndex = joinsKeyedSetOperation(root) ? -1 : PhysicalProperties.timestampIndex(root);
             if (timestampIndex >= 0) {
                 return new PlanOrder(Mode.KEYS, new int[]{timestampIndex}, order.tolerance, order.isFpColumn, null, null);
             }

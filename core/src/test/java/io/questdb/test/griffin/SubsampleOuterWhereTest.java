@@ -206,7 +206,7 @@ public class SubsampleOuterWhereTest extends AbstractCairoTest {
             // may hash the smaller input and then declares no timestamp.
             assertFusedQuery("SELECT s.ts, s.x, s.v, r.x AS rx FROM (" + SAMPLE + ") s LEFT JOIN t r ON s.x = r.x WHERE r.x > 0")
                     .withPlanContaining("Hash Join Light")
-                    .withBatchPlanContaining("Hash Join", "7 - filter: r.x > 0")
+                    .withBatchPlanContaining("Hash Join", "3 - filter: s.x > 0", "8 - filter: r.x > 0")
                     .withBatchPlanNotContaining("Hash Left Join")
                     .noRandomAccess().returns(expected);
         });

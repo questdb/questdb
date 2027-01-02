@@ -2962,11 +2962,42 @@ final class FilterPushdown implements OptimiserPass {
         final int base = joinConjunctTargets.size();
         tmpExpressions.clear();
         LogicalPlans.collectConjuncts(predicate, tmpExpressions);
+        // A kept runtime-constant conjunct (reading no columns and neither unstable nor observed) gates the entire
+        // join before scanning inputs when no other kept conjunct prevents the residual from being a pure gate.
+        boolean hasNonGateKept = false;
+        if (hasBarrierOrReduced) {
+            if (!isPostJoinFilter) {
+                final ObjList<JoinInput> ordered = join.getOrderedInputs();
+                for (int i = 1; i <= lastInput; i++) {
+                    final BoundExpression existing = ordered.getQuick(i).getPostJoinFilter();
+                    if (existing != null
+                            && (LogicalPlans.readsColumn(existing) || isUnstable(existing) || isBatchObserved(existing))) {
+                        hasNonGateKept = true;
+                        break;
+                    }
+                }
+            }
+            if (!hasNonGateKept) {
+                for (int i = 0, n = tmpExpressions.size(); i < n; i++) {
+                    final BoundExpression conjunct = tmpExpressions.getQuick(i);
+                    if ((LogicalPlans.readsColumn(conjunct) || isUnstable(conjunct) || isBatchObserved(conjunct))
+                            && singleSourceTarget(conjunct, join, lastInput, isFallibleKept, minBarrier) < 0) {
+                        hasNonGateKept = true;
+                        break;
+                    }
+                }
+            }
+        }
         boolean isObservedKept = false;
         for (int i = 0, n = tmpExpressions.size(); i < n; i++) {
             final BoundExpression conjunct = tmpExpressions.getQuick(i);
             final int target = isObservedKept ? -1 : singleSourceTarget(conjunct, join, lastInput, isFallibleKept, minBarrier);
-            isFallibleKept |= target < 0 && (hasBarrierOrReduced || isUnstable(conjunct));
+            final boolean isKeptGate = target < 0
+                    && !hasNonGateKept
+                    && !LogicalPlans.readsColumn(conjunct)
+                    && !isUnstable(conjunct)
+                    && !isBatchObserved(conjunct);
+            isFallibleKept |= target < 0 && (hasBarrierOrReduced && !isKeptGate || isUnstable(conjunct));
             isObservedKept |= target < 0 && isBatchObserved(conjunct);
             joinConjunctTargets.add(target);
         }

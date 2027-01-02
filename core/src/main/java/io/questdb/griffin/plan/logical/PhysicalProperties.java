@@ -540,8 +540,9 @@ public final class PhysicalProperties {
 
     /**
      * The index of the output column the UNION ALL may merge its branches by, -1 for none: the column its consumer
-     * requests the rows ordered by, which both branches designate as their timestamp, in one type. A merge also needs
-     * the order of each branch, see {@link #orderOf}, unless it sorts the right one.
+     * requests the rows ordered by, in one TIMESTAMP type, when both branches designate it (or the right branch
+     * logically designates it for a merge that sorts the right branch, see
+     * {@link SetOperationPlan#isTimestampOrderPushable}), or when both branches already prove the requested order.
      */
     public static int mergeColumnIndex(SetOperationPlan operation) {
         if (operation.getOperation() != SetOperationKind.UNION_ALL || operation.getRequestedOrderDirection() == null) {
@@ -557,7 +558,9 @@ public final class PhysicalProperties {
         if (leftType != right.getOutput().getColumnType(orderIndex) || !ColumnType.isTimestamp(leftType)) {
             return -1;
         }
-        if (orderIndex == timestampIndex(left) && orderIndex == timestampIndex(right)) {
+        if (orderIndex == timestampIndex(left)
+                && (orderIndex == timestampIndex(right)
+                || operation.isTimestampOrderPushable(orderIndex) && right.getOutput().getTimestampIndex() == orderIndex)) {
             return orderIndex;
         }
         final ScanDirection requested = ScanDirection.of(operation.getRequestedOrderDirection());

@@ -209,7 +209,7 @@ public class RightFullJoinLimitTest extends AbstractCairoTest {
                     .expectSize()
                     .sizeMayVary()
                     .withPlanContaining("limit: 2")
-                    .withBatchPlanContaining("Asof Join Frame Lookup", "filter: t.x > 1", "0 - limit: -2")
+                    .withBatchPlanContaining("Asof Join Frame Lookup", "filter: t.x > 1", "2 - limit: -2")
                     .returns("id\tv\n9\t1\n10\t1\n");
         });
     }

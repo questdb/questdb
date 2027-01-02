@@ -41,6 +41,7 @@ import io.questdb.griffin.engine.functions.test.TestMatchFunctionFactory;
 import io.questdb.griffin.engine.table.AbstractPageFrameRecordCursor;
 import io.questdb.griffin.engine.table.PageFrameRecordCursorImpl;
 import io.questdb.griffin.engine.table.SortedSymbolIndexRowCursorFactory;
+import io.questdb.griffin.engine.table.parquet.RowGroupBuffers;
 import io.questdb.griffin.plan.logical.IndexOrder;
 import io.questdb.griffin.plan.logical.ScanPlan;
 import io.questdb.std.Chars;
@@ -3127,9 +3128,22 @@ public class OrderByAdviceTest extends AbstractCairoTest {
             final String tail = "id, s, ts FROM g WHERE ts IN '2024-01-01' AND " + values + " ORDER BY s, ts";
             final StringSink expected = new StringSink();
             printSql("SELECT /*+ no_index(g) */ " + tail, expected);
-            // a row group of eight rows retains several times the native memory of its decoded columns, which the decode
-            // cache of the read keeps within the memory that the limit leaves it
-            for (long limit : new long[]{96 * 1024, 128 * 1024, 160 * 1024}) {
+            // a row group of eight rows retains several times the native memory of its decoded columns (4-slot Rust
+            // ColumnChunkBuffers descriptors plus decoded data): tight limits leave too little memory for SCATTERED's
+            // decode cache so LEGACY gathers (MONOTONIC), while limits large enough for 256 row groups + descriptors
+            // run DIRECT (SCATTERED) and keep retained native memory within the limit
+            final long directBase = 2L * 256 * (20L * 8 + 4 * RowGroupBuffers.CHUNK_STRUCT_SIZE);
+            final long[] limits = {
+                    96 * 1024, 128 * 1024, 160 * 1024,
+                    directBase + 64 * 1024, directBase + 128 * 1024, directBase + 192 * 1024
+            };
+            final ParquetDecodeHint[] expectedHints = {
+                    ParquetDecodeHint.MONOTONIC, ParquetDecodeHint.MONOTONIC, ParquetDecodeHint.MONOTONIC,
+                    ParquetDecodeHint.SCATTERED, ParquetDecodeHint.SCATTERED, ParquetDecodeHint.SCATTERED
+            };
+            for (int i = 0; i < limits.length; i++) {
+                final long limit = limits[i];
+                final ParquetDecodeHint expectedHint = expectedHints[i];
                 if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
                     // LEGACY white-box test binds a tracker directly to base PageFrameRecordCursor; verify result under limit on BATCH.
                     node1.setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, limit);
@@ -3142,7 +3156,7 @@ public class OrderByAdviceTest extends AbstractCairoTest {
                     withQueryMemoryLimit(limit, () -> {
                         try (RecordCursorFactory factory = select("SELECT " + tail); RecordCursor cursor = factory.getBaseFactory().getCursor(sqlExecutionContext)) {
                             TestUtils.assertCursor(expected, cursor, factory.getMetadata(), true, new StringSink());
-                            Assert.assertEquals(ParquetDecodeHint.SCATTERED, ((AbstractPageFrameRecordCursor) cursor).getFrameMemoryPool().getDecodeHint());
+                            Assert.assertEquals(expectedHint, ((AbstractPageFrameRecordCursor) cursor).getFrameMemoryPool().getDecodeHint());
                         }
                     });
                 }

@@ -7825,18 +7825,18 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                      LIMIT -3, -10;""")
                     .noLeakCheck()
                     .withBatchPlan("""
-                            ------------------------------------------------------
-                            | Id | Operation                  | Table  | Workers |
-                            ------------------------------------------------------
-                            |  0 | Limit                      |        |       1 |
-                            |  1 | └─Projection               |        |       1 |
-                            |  2 |   └─Asof Join Frame Lookup |        |       1 |
-                            |  3 |     ├─Table Scan           | trades |       1 |
-                            |  4 |     └─Table Scan           | trades |       1 |
-                            ------------------------------------------------------
+                            ----------------------------------------------------
+                            | Id | Operation                | Table  | Workers |
+                            ----------------------------------------------------
+                            |  0 | Projection               |        |       1 |
+                            |  1 | └─Asof Join Frame Lookup |        |       1 |
+                            |  2 |   ├─Limit                |        |       1 |
+                            |  3 |   │ └─Table Scan         | trades |       1 |
+                            |  4 |   └─Table Scan           | trades |       1 |
+                            ----------------------------------------------------
                             
-                              0 - limit: -3, -10
-                              1 - columns: [trades.timestamp, trades.symbol, trades.side, trades.price, trades.amount, trades.timestamp AS timestamp1, trades2.symbol AS symbol1, trades2.side AS side1, trades2.price AS price1, trades2.amount AS amount1, trades2.timestamp AS timestamp2]
+                              0 - columns: [trades.timestamp, trades.symbol, trades.side, trades.price, trades.amount, trades.timestamp AS timestamp1, trades2.symbol AS symbol1, trades2.side AS side1, trades2.price AS price1, trades2.amount AS amount1, trades2.timestamp AS timestamp2]
+                              2 - limit: -3, -10
                             
                             Note
                               - output ordered by timestamp
@@ -7866,18 +7866,18 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                      LIMIT -3;""")
                     .noLeakCheck()
                     .withBatchPlan("""
-                            ------------------------------------------------------
-                            | Id | Operation                  | Table  | Workers |
-                            ------------------------------------------------------
-                            |  0 | Limit                      |        |       1 |
-                            |  1 | └─Projection               |        |       1 |
-                            |  2 |   └─Asof Join Frame Lookup |        |       1 |
-                            |  3 |     ├─Table Scan           | trades |       1 |
-                            |  4 |     └─Table Scan           | trades |       1 |
-                            ------------------------------------------------------
+                            ----------------------------------------------------
+                            | Id | Operation                | Table  | Workers |
+                            ----------------------------------------------------
+                            |  0 | Projection               |        |       1 |
+                            |  1 | └─Asof Join Frame Lookup |        |       1 |
+                            |  2 |   ├─Limit                |        |       1 |
+                            |  3 |   │ └─Table Scan         | trades |       1 |
+                            |  4 |   └─Table Scan           | trades |       1 |
+                            ----------------------------------------------------
                             
-                              0 - limit: -3
-                              1 - columns: [trades.timestamp, trades.symbol, trades.side, trades.price, trades.amount, trades.timestamp AS timestamp1, trades2.symbol AS symbol1, trades2.side AS side1, trades2.price AS price1, trades2.amount AS amount1, trades2.timestamp AS timestamp2]
+                              0 - columns: [trades.timestamp, trades.symbol, trades.side, trades.price, trades.amount, trades.timestamp AS timestamp1, trades2.symbol AS symbol1, trades2.side AS side1, trades2.price AS price1, trades2.amount AS amount1, trades2.timestamp AS timestamp2]
+                              2 - limit: -3
                             
                             Note
                               - output ordered by timestamp

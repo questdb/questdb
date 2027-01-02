@@ -140,6 +140,10 @@ final class DriverJoinPlanner {
                 && (drivers == 1 && state.parallelism().getDrivers() == 1
                 || drivers == state.parallelism().getDrivers())
                 && !feedsSharedProducer(join)
+                && !isSharedInput(master)
+                && !isSharedInput(slave)
+                && !hasGateOnMaster(steps, position)
+                && !hasGatePlan(step.getInput())
                 && !isDrivingSerial(steps, position)
                 && plannedSide != BuildSide.SMALLER
                 && JoinStepRules.canRederiveBuildSide(steps, position, state.observedDrivingPlans)
@@ -378,6 +382,60 @@ final class DriverJoinPlanner {
         rows.getStages().add(unnest);
         unnest.show(generator.joinSteps.explainUnnest(step).choice(choice.stage()));
         rows.setRows(JoinStepLayout.unnested(join, position, master), step.getOutput());
+    }
+
+    /**
+     * Whether {@code rows} reads a shared result directly (including through driver stages such as Filter or Projection),
+     * so wrapping it in {@link PhysicalJoinSides} would mark {@link PhysicalSharedResult.Reader#addTo} as uncollected and
+     * disable zero-copy {@link io.questdb.griffin.batch.HandedOutRows}.
+     */
+    private static boolean isSharedInput(PlanRows rows) {
+        return rows instanceof DriverRows driven && driven.isShared();
+    }
+
+    private static boolean hasGateOnMaster(ObjList<JoinInput> steps, int position) {
+        for (int i = 0; i < position; i++) {
+            final JoinInput step = steps.getQuick(i);
+            if (i > 0 && step.isAlgorithmDecided() && PlanRules.isGate(step.getFilterAlgorithm())
+                    || hasGatePlan(step.getInput())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Whether {@code plan} contains a runtime-constant gate filter that can short-circuit its join partner at open time.
+     * Wrapping a gated input in {@link PhysicalJoinSides} / {@link PhysicalSerialJoinSides} opens both inputs before
+     * choosing and hides the gate from enclosing segment preparations, defeating false-gate short-circuiting.
+     */
+    private static boolean hasGatePlan(@Nullable LogicalPlan plan) {
+        if (plan == null) {
+            return false;
+        }
+        return switch (plan) {
+            case FilterPlan filter -> PlanRules.isGate(filter.getAlgorithm()) || hasGatePlan(filter.getChild());
+            case ScanPlan scan -> scan.getResidual() != null && PlanRules.isGate(scan.getResidualAlgorithm());
+            case JoinPlan join -> {
+                final ObjList<JoinInput> ordered = join.getOrderedInputs();
+                for (int i = 0, n = ordered.size(); i < n; i++) {
+                    final JoinInput step = ordered.getQuick(i);
+                    if (i > 0 && step.isAlgorithmDecided() && PlanRules.isGate(step.getFilterAlgorithm())
+                            || hasGatePlan(step.getInput())) {
+                        yield true;
+                    }
+                }
+                yield false;
+            }
+            default -> {
+                for (int i = 0, n = plan.inputCount(); i < n; i++) {
+                    if (hasGatePlan(plan.inputAt(i))) {
+                        yield true;
+                    }
+                }
+                yield false;
+            }
+        };
     }
 
     /**
