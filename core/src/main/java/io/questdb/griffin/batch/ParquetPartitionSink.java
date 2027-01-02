@@ -2226,27 +2226,17 @@ public final class ParquetPartitionSink {
                     }
                 }
 
-                // Proactively flush/spill before appending if shared RSS pressure tightened the
-                // hard cap since the previous batch; never retry nativeAppendBatch after an OOM
-                // because append_batch mutates column buffers incrementally.
-                if (isStreamingMemoryCapEnabled && totalRows >= streamStartThreshold) {
+                // Proactively check the dynamic memory cap and flush/spill before appending while
+                // sinkPtr is consistent; never catch OOM from nativeAppendBatch and return
+                // APPEND_MEMORY_CAP, because append_batch mutates per-partition buffers
+                // incrementally and draining a torn sink before fallback would duplicate rows.
+                if (isStreamingMemoryCapEnabled && totalRows > 0) {
                     final int preStatus = maybeStreamFlushOrCap(totalRows, rowGroupSize, breaker);
                     if (preStatus != APPEND_OK) {
                         return preStatus;
                     }
                 }
-                final int status;
-                try {
-                    status = nativeAppendBatch(sinkPtr, descBufAddr, targetColCount, rows);
-                } catch (CairoException e) {
-                    if (e.isOutOfMemory()
-                            && isStreamingMemoryCapEnabled
-                            && !hasStreamedPartitions
-                            && totalRows < streamStartThreshold) {
-                        return APPEND_MEMORY_CAP;
-                    }
-                    throw e;
-                }
+                final int status = nativeAppendBatch(sinkPtr, descBufAddr, targetColCount, rows);
                 if (status != APPEND_OK) {
                     return status;
                 }
