@@ -51,6 +51,7 @@ import io.questdb.mp.SOCountDownLatch;
 import io.questdb.std.BitSet;
 import io.questdb.std.Chars;
 import io.questdb.std.ConcurrentHashMap;
+import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.FilesFacadeImpl;
 import io.questdb.std.IntHashSet;
@@ -60,6 +61,7 @@ import io.questdb.std.ObjHashSet;
 import io.questdb.std.ObjList;
 import io.questdb.std.Os;
 import io.questdb.std.Rnd;
+import io.questdb.std.Unsafe;
 import io.questdb.std.datetime.MicrosecondClock;
 import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Path;
@@ -72,6 +74,7 @@ import org.jetbrains.annotations.NotNull;
 import org.junit.Assert;
 import org.junit.Test;
 
+import java.nio.charset.StandardCharsets;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.TimeUnit;
@@ -1738,21 +1741,21 @@ public class TableNameRegistryTest extends AbstractCairoTest {
     @Test
     public void testFindLastTablesFileVersionSkipsMalformedUtf8FileName() throws Exception {
         assertMemoryLeak(() -> {
-            final byte[] badName = "tables.d.99\u0000\u0000".getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+            final byte[] badName = "tables.d.99\u0000\u0000".getBytes(StandardCharsets.US_ASCII);
             badName[badName.length - 2] = (byte) 0xE9;
             badName[badName.length - 1] = 0;
-            final byte[] goodName = "tables.d.3\u0000".getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+            final byte[] goodName = "tables.d.3\u0000".getBytes(StandardCharsets.US_ASCII);
 
-            final long badPtr = io.questdb.std.Unsafe.malloc(badName.length, MemoryTag.NATIVE_DEFAULT);
-            final long goodPtr = io.questdb.std.Unsafe.malloc(goodName.length, MemoryTag.NATIVE_DEFAULT);
+            final long badPtr = Unsafe.malloc(badName.length, MemoryTag.NATIVE_DEFAULT);
+            final long goodPtr = Unsafe.malloc(goodName.length, MemoryTag.NATIVE_DEFAULT);
             try (Path p = new Path().of(root)) {
                 for (int i = 0; i < badName.length; i++) {
-                    io.questdb.std.Unsafe.putByte(badPtr + i, badName[i]);
+                    Unsafe.putByte(badPtr + i, badName[i]);
                 }
                 for (int i = 0; i < goodName.length; i++) {
-                    io.questdb.std.Unsafe.putByte(goodPtr + i, goodName[i]);
+                    Unsafe.putByte(goodPtr + i, goodName[i]);
                 }
-                final FilesFacade ff = new io.questdb.test.std.TestFilesFacadeImpl() {
+                final FilesFacade ff = new TestFilesFacadeImpl() {
                     private int idx;
 
                     @Override
@@ -1761,7 +1764,7 @@ public class TableNameRegistryTest extends AbstractCairoTest {
                     }
 
                     @Override
-                    public long findFirst(io.questdb.std.str.LPSZ path) {
+                    public long findFirst(LPSZ path) {
                         idx = 0;
                         return 1L;
                     }
@@ -1778,14 +1781,14 @@ public class TableNameRegistryTest extends AbstractCairoTest {
 
                     @Override
                     public int findType(long findPtr) {
-                        return io.questdb.std.Files.DT_FILE;
+                        return Files.DT_FILE;
                     }
                 };
-                final int version = TableNameRegistryStore.findLastTablesFileVersion(ff, p, new io.questdb.std.str.StringSink());
+                final int version = TableNameRegistryStore.findLastTablesFileVersion(ff, p, new StringSink());
                 Assert.assertEquals(3, version);
             } finally {
-                io.questdb.std.Unsafe.free(badPtr, badName.length, MemoryTag.NATIVE_DEFAULT);
-                io.questdb.std.Unsafe.free(goodPtr, goodName.length, MemoryTag.NATIVE_DEFAULT);
+                Unsafe.free(badPtr, badName.length, MemoryTag.NATIVE_DEFAULT);
+                Unsafe.free(goodPtr, goodName.length, MemoryTag.NATIVE_DEFAULT);
             }
         });
     }

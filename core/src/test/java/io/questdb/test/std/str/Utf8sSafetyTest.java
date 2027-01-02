@@ -1171,8 +1171,8 @@ public class Utf8sSafetyTest {
 
     private static final class Frame {
         private long[] locals;
-        private long[] stack;
         private int sp;
+        private long[] stack;
 
         private Frame(int maxLocals, int maxStack) {
             this.locals = new long[Math.max(maxLocals, 4)];
@@ -1271,14 +1271,14 @@ public class Utf8sSafetyTest {
     @SuppressWarnings("unused")
     private static final class InvalidFixtures {
         static void assertOnlyUtf8ToUtf16(Utf8Sequence seq, Utf16Sink sink) {
-            final boolean ok = Utf8s.utf8ToUtf16(seq, sink);
-            assert ok;
+            final boolean isValid = Utf8s.utf8ToUtf16(seq, sink);
+            assert isValid;
         }
 
         static void assertOnlyUtf8ToUtf16InWhileLoop(int count, Utf8Sequence seq, Utf16Sink sink) {
             while (count-- > 0) {
-                final boolean ok = Utf8s.utf8ToUtf16(seq, sink);
-                assert ok;
+                final boolean isValid = Utf8s.utf8ToUtf16(seq, sink);
+                assert isValid;
             }
         }
 
@@ -1291,7 +1291,7 @@ public class Utf8sSafetyTest {
         }
 
         static void deadLocalUtf8ToUtf16(Utf8Sequence seq, Utf16Sink sink) {
-            final boolean unused = Utf8s.utf8ToUtf16(seq, sink);
+            final boolean isUnused = Utf8s.utf8ToUtf16(seq, sink);
         }
 
         static boolean derivedByteOffsetInStrCpy(DirectUtf8Sequence seq, Utf8StringSink prefix, Utf8Sink sink) {
@@ -1336,9 +1336,9 @@ public class Utf8sSafetyTest {
         }
 
         static boolean overwrittenLocalUtf8ToUtf16(Utf8Sequence seq, Utf16Sink sink) {
-            boolean ok = Utf8s.utf8ToUtf16(seq, sink);
-            ok = true;
-            return ok;
+            boolean isValid = Utf8s.utf8ToUtf16(seq, sink);
+            isValid = true;
+            return isValid;
         }
 
         static BiConsumer<Utf8Sequence, Utf16Sink> voidMethodRefUtf8ToUtf16() {
@@ -1363,8 +1363,8 @@ public class Utf8sSafetyTest {
             return Utf8s.utf8ToUtf16(seq, sink) ? sink : null;
         }
 
-        static boolean checkedUtf8ToUtf16InElseAfterAssert(boolean flag, Utf8Sequence seq, StringSink sink) {
-            if (flag) {
+        static boolean checkedUtf8ToUtf16InElseAfterAssert(boolean isFlag, Utf8Sequence seq, StringSink sink) {
+            if (isFlag) {
                 assert seq != null;
                 return true;
             } else {

@@ -34,6 +34,8 @@ import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
+import java.nio.charset.StandardCharsets;
+
 import static io.questdb.griffin.engine.functions.regex.RegexpReplaceVarcharFunctionFactory.canSkipUtf8Decoding;
 
 public class RegexpReplaceVarcharFunctionFactoryTest extends AbstractCairoTest {
@@ -63,7 +65,7 @@ public class RegexpReplaceVarcharFunctionFactoryTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE x (url VARCHAR)");
             try (TableWriter w = newOffPoolWriter("x")) {
-                final byte[] prefix = "https://example1.com/abc".getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+                final byte[] prefix = "https://example1.com/abc".getBytes(StandardCharsets.US_ASCII);
                 final byte[] bad = new byte[prefix.length + 1];
                 System.arraycopy(prefix, 0, bad, 0, prefix.length);
                 bad[prefix.length] = (byte) 0xE9;

@@ -47,6 +47,8 @@ import io.questdb.test.tools.BindVariableTestSetter;
 import org.junit.Assert;
 import org.junit.Test;
 
+import java.nio.charset.StandardCharsets;
+
 public class InTimestampTimestampTest extends AbstractCairoTest {
 
     @Test
@@ -1062,7 +1064,7 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
     public void testMalformedUtf8VarcharDoesNotTruncateToTimestamp() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t (ts TIMESTAMP, vc VARCHAR)");
-            final byte[] raw = "2024-01-10\u0000".getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+            final byte[] raw = "2024-01-10\u0000".getBytes(StandardCharsets.US_ASCII);
             raw[raw.length - 1] = (byte) 0xE9;
             final Utf8String malformed = new Utf8String(raw, false);
             try (TableWriter w = newOffPoolWriter("t")) {
