@@ -262,7 +262,7 @@ public final class BatchFallibility {
                             || !(call.argumentAt(0) instanceof ConstantExpression)
                             || !(call.argumentAt(2) instanceof ConstantExpression)
                             || hasMixedTimestampPrecision(call, 1, 3)
-                            || ColumnType.isVarcharOrString(call.argumentAt(2).getDataType());
+                            || ColumnType.isSymbolOrStringOrVarchar(call.argumentAt(2).getDataType());
             case TIMESTAMP_FLOOR_OFFSET, TIMESTAMP_FLOOR_OFFSET_UTC ->
                     call.getArgumentCount() < 5
                             || !(call.argumentAt(0) instanceof ConstantExpression)
@@ -270,11 +270,13 @@ public final class BatchFallibility {
                             || !(call.argumentAt(3) instanceof ConstantExpression)
                             || !(call.argumentAt(4) instanceof ConstantExpression)
                             || hasMixedTimestampPrecision(call, 1, 3)
-                            || ColumnType.isVarcharOrString(call.argumentAt(2).getDataType());
+                            || ColumnType.isSymbolOrStringOrVarchar(call.argumentAt(2).getDataType());
             case EQ_IPV4, LT_IPV4 -> hasNonConstantTextArg(call);
             case BITWISE_AND_IPV4, BITWISE_OR_IPV4, IPV4_MINUS_IPV4 -> hasTextArg(call);
+            case NULLIF -> hasMixedTimestampPrecision(call, 0, call.getArgumentCount())
+                    || (call.getDataType() == ColumnType.IPv4 && hasTextArg(call));
             // mixed microsecond/DATE and nanosecond timestamp operands widen to nanoseconds and can overflow
-            case BETWEEN, CASE, COALESCE, CURSOR_EQ, CURSOR_GT, CURSOR_LT, EQ_TIMESTAMP, LT_TIMESTAMP, NULLIF, SWITCH ->
+            case BETWEEN, CASE, COALESCE, CURSOR_EQ, CURSOR_GT, CURSOR_LT, EQ_TIMESTAMP, LT_TIMESTAMP, SWITCH ->
                     hasMixedTimestampPrecision(call, 0, call.getArgumentCount());
             case EQ_GEOHASH_STR, EQ_INT_STR, EQ_LONG256_STR, ILIKE, LIKE, TO_TIMEZONE, TO_UTC ->
                     call.getArgumentCount() < 2 || !(call.argumentAt(1) instanceof ConstantExpression);
@@ -370,7 +372,7 @@ public final class BatchFallibility {
     private static boolean hasNonConstantTextArg(FunctionExpression call) {
         for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
             final BoundExpression arg = call.argumentAt(i);
-            if (ColumnType.isVarcharOrString(arg.getDataType()) && !(arg instanceof ConstantExpression)) {
+            if (ColumnType.isSymbolOrStringOrVarchar(arg.getDataType()) && !(arg instanceof ConstantExpression)) {
                 return true;
             }
         }
@@ -379,7 +381,7 @@ public final class BatchFallibility {
 
     private static boolean hasTextArg(FunctionExpression call) {
         for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
-            if (ColumnType.isVarcharOrString(call.argumentAt(i).getDataType())) {
+            if (ColumnType.isSymbolOrStringOrVarchar(call.argumentAt(i).getDataType())) {
                 return true;
             }
         }

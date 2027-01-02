@@ -225,13 +225,19 @@ public class BatchPlannerOptimiserAuditFixTest extends AbstractCairoTest {
                 assertFails(compiler, context, QueryEngine.BATCH, asofIpBindSql, ImplicitCastException.class, "invalid IPv4 format: not-an-ip");
                 assertFails(compiler, context, QueryEngine.BATCH, "SELECT /*+ parallel(1) */ * FROM (" + asofIpBindSql + ")", ImplicitCastException.class, "invalid IPv4 format: not-an-ip");
 
-                // IPv4 math with invalid STRING constant (not validated at bind time).
+                // IPv4 math with invalid STRING and SYMBOL constants, plus nullif(IPv4, STRING/SYMBOL).
                 final String andStrSql = "SELECT count() FROM t_bf l ASOF JOIN (SELECT ts_ns, k FROM t_bf WHERE (ip & 'not-an-ip') IS NOT NULL) r ON (k)";
                 final String orStrSql = "SELECT count() FROM t_bf l ASOF JOIN (SELECT ts_ns, k FROM t_bf WHERE (ip | 'not-an-ip') IS NOT NULL) r ON (k)";
                 final String minusStrSql = "SELECT count() FROM t_bf l ASOF JOIN (SELECT ts_ns, k FROM t_bf WHERE (ip - 'not-an-ip') IS NOT NULL) r ON (k)";
+                final String andSymSql = "SELECT count() FROM t_bf l ASOF JOIN (SELECT ts_ns, k FROM t_bf WHERE (ip & 'not-an-ip'::SYMBOL) IS NOT NULL) r ON (k)";
+                final String nullifStrSql = "SELECT count() FROM t_bf l ASOF JOIN (SELECT ts_ns, k FROM t_bf WHERE nullif(ip, 'not-an-ip') IS NOT NULL) r ON (k)";
+                final String nullifSymSql = "SELECT count() FROM t_bf l ASOF JOIN (SELECT ts_ns, k FROM t_bf WHERE nullif(ip, 'not-an-ip'::SYMBOL) IS NOT NULL) r ON (k)";
                 assertFails(compiler, context, QueryEngine.BATCH, andStrSql, ImplicitCastException.class, "invalid IPv4 format: not-an-ip");
                 assertFails(compiler, context, QueryEngine.BATCH, orStrSql, ImplicitCastException.class, "invalid IPv4 format: not-an-ip");
                 assertFails(compiler, context, QueryEngine.BATCH, minusStrSql, ImplicitCastException.class, "invalid IPv4 format: not-an-ip");
+                assertFails(compiler, context, QueryEngine.BATCH, andSymSql, ImplicitCastException.class, "invalid IPv4 format: not-an-ip");
+                assertFails(compiler, context, QueryEngine.BATCH, nullifStrSql, ImplicitCastException.class, "invalid IPv4 format: not-an-ip");
+                assertFails(compiler, context, QueryEngine.BATCH, nullifSymSql, ImplicitCastException.class, "invalid IPv4 format: not-an-ip");
 
                 // Control: valid IPv4 bind succeeds cleanly.
                 binds.setStr(0, "1.2.3.4");
@@ -242,10 +248,12 @@ public class BatchPlannerOptimiserAuditFixTest extends AbstractCairoTest {
                 binds.setStr(0, "Not/A_Zone");
                 final String floorBadTzBindSql = "SELECT count() FROM t_bf l ASOF JOIN (SELECT ts_ns, k FROM t_bf WHERE timestamp_floor('1h', ts_ns, '1970-01-01'::TIMESTAMP_NS, '00:00', $1) IS NOT NULL) r ON (k)";
                 final String floorOverflowOriginSql = "SELECT count() FROM t_bf l ASOF JOIN (SELECT ts_ns, k FROM t_bf WHERE timestamp_floor('1h', ts_ns, '3000-01-01'::TIMESTAMP) IS NOT NULL) r ON (k)";
+                final String floorOverflowSymOriginSql = "SELECT count() FROM t_bf l ASOF JOIN (SELECT ts_ns, k FROM t_bf WHERE timestamp_floor('1h', ts_ns, '3000-01-01'::SYMBOL) IS NOT NULL) r ON (k)";
                 assertFails(compiler, context, QueryEngine.BATCH, floorBadTzBindSql, SqlException.class, "invalid timezone");
                 assertFails(compiler, context, QueryEngine.BATCH, "SELECT /*+ parallel(1) */ * FROM (" + floorBadTzBindSql + ")", SqlException.class, "invalid timezone");
                 assertFails(compiler, context, QueryEngine.BATCH, floorOverflowOriginSql, ImplicitCastException.class, "inconvertible value");
                 assertFails(compiler, context, QueryEngine.BATCH, "SELECT /*+ parallel(1) */ * FROM (" + floorOverflowOriginSql + ")", ImplicitCastException.class, "inconvertible value");
+                assertFails(compiler, context, QueryEngine.BATCH, floorOverflowSymOriginSql, ImplicitCastException.class, "inconvertible value");
 
                 // (c) Failing constant implicit conversion (k + 'z'::CHAR) must be marked fallible.
                 final String badConstCharSql = "SELECT count() FROM t_bf l ASOF JOIN (SELECT ts_ns, k FROM t_bf WHERE k + 'z'::CHAR > 0) r ON (k)";
@@ -378,6 +386,53 @@ public class BatchPlannerOptimiserAuditFixTest extends AbstractCairoTest {
             assertFails(compiler, context, QueryEngine.BATCH, nestedGroupKeySql, ImplicitCastException.class, "inconvertible value: z [CHAR -> INT]");
             assertFails(compiler, context, QueryEngine.BATCH, nestedUnionCountSql, ImplicitCastException.class, "inconvertible value: z [CHAR -> INT]");
             assertFails(compiler, context, QueryEngine.BATCH, nestedDistinctCountSql, ImplicitCastException.class, "inconvertible value: z [CHAR -> INT]");
+
+            // Implicit CHAR -> SHORT conversion inside sum(ch) retained via shared MATERIALIZED CTE, SAMPLE BY FILL,
+            // WINDOW JOIN, and WINDOW under count() / count_distinct(sym).
+            final String sharedCteImplicitAggSql = """
+                    WITH g AS MATERIALIZED (SELECT sum(ch) AS s FROM r)
+                    SELECT d.c, m.s
+                    FROM (SELECT count() c FROM g) d
+                    LEFT JOIN (SELECT s FROM g LIMIT 0) m ON true""";
+            assertFails(compiler, context, QueryEngine.BATCH, sharedCteImplicitAggSql, ImplicitCastException.class, "inconvertible value: z [CHAR -> SHORT]");
+            final String windowJoinImplicitAggSql = """
+                    WITH w AS MATERIALIZED (
+                        SELECT l.ts, sum(r.ch) s
+                        FROM l
+                        WINDOW JOIN r ON l.k = r.k
+                            RANGE BETWEEN 5 SECONDS PRECEDING AND CURRENT ROW
+                    )
+                    SELECT d.c, m.s
+                    FROM (SELECT count() c FROM w) d
+                    LEFT JOIN (SELECT s FROM w LIMIT 0) m ON true""";
+            assertFails(compiler, context, QueryEngine.BATCH, windowJoinImplicitAggSql, ImplicitCastException.class, "inconvertible value: z [CHAR -> SHORT]");
+            local.execute("""
+                    CREATE TABLE t_sb_cds AS (
+                        SELECT
+                            ('K' || (x % 4))::SYMBOL sym,
+                            CASE WHEN x = 6_000 THEN 'z'::CHAR ELSE '1'::CHAR END ch,
+                            timestamp_sequence('2024-01-01', 1_000_000L) ts
+                        FROM long_sequence(8_000)
+                    ) TIMESTAMP(ts) PARTITION BY DAY""", context);
+            final String sampleByFillCdsSql = "SELECT count_distinct(sym) FROM (SELECT ts, sym, sum(ch) AS s FROM t_sb_cds SAMPLE BY 1s FILL(0)) WHERE s >= -1_000_000";
+            final String sharedCteSampleByCdsSql = """
+                    WITH g AS MATERIALIZED (
+                        SELECT ts, sym, sum(ch) AS s FROM t_sb_cds SAMPLE BY 1s FILL(0)
+                    )
+                    SELECT d.cd, m.s
+                    FROM (SELECT count_distinct(sym) cd FROM g) d
+                    LEFT JOIN (SELECT s FROM g LIMIT 0) m ON true""";
+            final String windowImplicitAggCdsSql = """
+                    WITH w AS MATERIALIZED (
+                        SELECT sym, sum(ch) OVER (ORDER BY ts) s FROM t_sb_cds
+                    )
+                    SELECT d.cd, m.s
+                    FROM (SELECT count_distinct(sym) cd FROM w) d
+                    LEFT JOIN (SELECT s FROM w LIMIT 0) m ON true""";
+            assertFails(compiler, context, QueryEngine.BATCH, sampleByFillCdsSql, ImplicitCastException.class, "inconvertible value: z [CHAR -> SHORT]");
+            assertFails(compiler, context, QueryEngine.BATCH, "SELECT /*+ parallel(1) */ * FROM (" + sampleByFillCdsSql + ")", ImplicitCastException.class, "inconvertible value: z [CHAR -> SHORT]");
+            assertFails(compiler, context, QueryEngine.BATCH, sharedCteSampleByCdsSql, ImplicitCastException.class, "inconvertible value: z [CHAR -> SHORT]");
+            assertFails(compiler, context, QueryEngine.BATCH, windowImplicitAggCdsSql, ImplicitCastException.class, "inconvertible value: z [CHAR -> DOUBLE]");
 
             // Control: infallible ASOF JOIN and nested count() still return exact counts cleanly.
             final String okAsofSql = "SELECT count() FROM l ASOF JOIN r ON (k)";

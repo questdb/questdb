@@ -82,6 +82,7 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionRequirements;
 import io.questdb.griffin.SqlHints;
 import io.questdb.griffin.TableFunctionSources;
+import io.questdb.griffin.WindowLowering;
 import io.questdb.griffin.engine.LimitBounds;
 import io.questdb.griffin.engine.orderby.SortColumn;
 import io.questdb.griffin.model.RuntimeIntrinsicIntervalModel;
@@ -94,6 +95,7 @@ import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.griffin.plan.logical.CursorExpression;
 import io.questdb.griffin.plan.logical.DistinctPlan;
 import io.questdb.griffin.plan.logical.ExpressionVisitor;
+import io.questdb.griffin.plan.logical.Fallibility;
 import io.questdb.griffin.plan.logical.FillPlan;
 import io.questdb.griffin.plan.logical.FilterPlan;
 import io.questdb.griffin.plan.logical.FunctionExpression;
@@ -128,6 +130,7 @@ import io.questdb.griffin.plan.logical.UnaryPlan;
 import io.questdb.griffin.plan.logical.WindowJoinPlan;
 import io.questdb.griffin.plan.logical.WindowJoinStep;
 import io.questdb.griffin.plan.logical.WindowPlan;
+import io.questdb.griffin.plan.logical.WindowSpec;
 import io.questdb.std.BytecodeAssembler;
 import io.questdb.std.Chars;
 import io.questdb.std.IntHashSet;
@@ -1896,14 +1899,42 @@ public final class BatchPlanGenerator {
         }
         final ObjList<FunctionExpression> aggs = agg.getAggregates();
         for (int i = 0, n = aggs.size(); i < n; i++) {
-            final FunctionExpression fn = aggs.getQuick(i);
-            if (BatchAggregateCompiler.canFinishFail(fn, child)) {
+            if (canAggregateCallFail(aggs.getQuick(i), child)) {
                 return true;
             }
-            for (int a = 0, m = fn.getArgumentCount(); a < m; a++) {
-                if (BatchFallibility.canFail(child, fn.argumentAt(a))) {
-                    return true;
-                }
+        }
+        return false;
+    }
+
+    private static boolean canAggregateCallFail(FunctionExpression fn, LogicalPlan child) {
+        if (BatchAggregateCompiler.canFinishFail(fn, child) || BatchAggregateCompiler.limitsTexts(fn)) {
+            return true;
+        }
+        final FunctionExpression base = fn.withoutAggregateFilters();
+        final AggregateLowering.Family family = base.getOverload().getAggregateLowering();
+        if (family == AggregateLowering.Family.ARRAY_AGG
+                || family == AggregateLowering.Family.ARRAY_ELEM_AVG
+                || family == AggregateLowering.Family.ARRAY_ELEM_MAX
+                || family == AggregateLowering.Family.ARRAY_ELEM_MIN
+                || family == AggregateLowering.Family.ARRAY_ELEM_SUM) {
+            return true;
+        }
+        for (int a = 0, m = base.getArgumentCount(); a < m; a++) {
+            final BoundExpression arg = base.argumentAt(a);
+            final int argType = arg.getDataType();
+            if (ColumnType.isUndefinedArray(argType)) {
+                return true;
+            }
+            if (!BatchFallibility.readsWithoutConversion(base, a)
+                    && !BatchFallibility.convertsWithoutFailure(argType)
+                    && ((arg.getFunctionFlags() & BoundExpression.CONSTANT) == 0
+                    || !Fallibility.isArgumentInfallible(base, a))) {
+                return true;
+            }
+        }
+        for (int a = 0, m = fn.getArgumentCount(); a < m; a++) {
+            if (BatchFallibility.canFail(child, fn.argumentAt(a))) {
+                return true;
             }
         }
         return false;
@@ -1946,14 +1977,8 @@ public final class BatchPlanGenerator {
         }
         final ObjList<FunctionExpression> aggs = sample.getAggregates();
         for (int i = 0, n = aggs.size(); i < n; i++) {
-            final FunctionExpression fn = aggs.getQuick(i);
-            if (BatchAggregateCompiler.canFinishFail(fn, child)) {
+            if (canAggregateCallFail(aggs.getQuick(i), child)) {
                 return true;
-            }
-            for (int a = 0, m = fn.getArgumentCount(); a < m; a++) {
-                if (BatchFallibility.canFail(child, fn.argumentAt(a))) {
-                    return true;
-                }
             }
         }
         final ObjList<BoundExpression> fillValues = sample.getFillValues();
@@ -1988,28 +2013,56 @@ public final class BatchPlanGenerator {
     }
 
     private static boolean canWindowFail(WindowPlan window, @Nullable TimeStepPlanner timeSteps) {
-        if (canCountInputFail(window.getChild(), timeSteps)) {
+        final LogicalPlan child = window.getChild();
+        if (canCountInputFail(child, timeSteps)) {
             return true;
+        }
+        final ObjList<WindowSpec> specs = window.getSpecs();
+        for (int i = 0, n = specs.size(); i < n; i++) {
+            final WindowSpec spec = specs.getQuick(i);
+            final ObjList<BoundExpression> partitionBy = spec.getPartitionBy();
+            for (int j = 0, m = partitionBy.size(); j < m; j++) {
+                if (BatchFallibility.canFail(child, partitionBy.getQuick(j))) {
+                    return true;
+                }
+            }
+            if (spec.getAnchor() != null && BatchFallibility.canFail(child, spec.getAnchor())) {
+                return true;
+            }
         }
         final ObjList<FunctionExpression> functions = window.getFunctions();
         for (int i = 0, n = functions.size(); i < n; i++) {
             final FunctionExpression fn = functions.getQuick(i);
-            if (BatchAggregateCompiler.canFinishFail(fn, window.getChild())) {
+            if (canAggregateCallFail(fn, child) || hasNonConstantWindowParam(fn)) {
                 return true;
-            }
-            for (int a = 0, m = fn.getArgumentCount(); a < m; a++) {
-                if (BatchFallibility.canFail(window.getChild(), fn.argumentAt(a))) {
-                    return true;
-                }
             }
         }
         return false;
+    }
+
+    private static boolean hasNonConstantWindowParam(FunctionExpression fn) {
+        final WindowLowering.Family family = fn.getOverload().getWindowLowering();
+        if (family == null) {
+            return false;
+        }
+        return switch (family) {
+            case NTILE, UNIFORM -> fn.getArgumentCount() > 0 && !(fn.argumentAt(0) instanceof ConstantExpression);
+            case CADENCE -> (fn.getArgumentCount() > 0 && !(fn.argumentAt(0) instanceof ConstantExpression))
+                    || (fn.getArgumentCount() > 1 && !(fn.argumentAt(1) instanceof ConstantExpression));
+            case LAG, LEAD, NTH_VALUE, PERCENTILE_CONT, PERCENTILE_DISC,
+                 MULTI_PERCENTILE_CONT, MULTI_PERCENTILE_DISC ->
+                    fn.getArgumentCount() > 1 && !(fn.argumentAt(1) instanceof ConstantExpression);
+            case LTTB, M4, MINMAX, SDT ->
+                    fn.getArgumentCount() > 2 && !(fn.argumentAt(2) instanceof ConstantExpression);
+            default -> false;
+        };
     }
 
     private static boolean canWindowJoinFail(WindowJoinPlan wj, @Nullable TimeStepPlanner timeSteps) {
         if (canCountInputFail(wj.getMaster(), timeSteps)) {
             return true;
         }
+        final OutputSchema masterOut = wj.getMaster().getOutput();
         final ObjList<WindowJoinStep> steps = wj.getSteps();
         for (int i = 0, n = steps.size(); i < n; i++) {
             final WindowJoinStep step = steps.getQuick(i);
@@ -2017,21 +2070,33 @@ public final class BatchPlanGenerator {
             if (canCountInputFail(slave, timeSteps)
                     || (step.getFilter() != null && BatchFallibility.canFail(wj, step.getFilter()))
                     || (step.getResidualFilter() != null && BatchFallibility.canFail(wj, step.getResidualFilter()))
-                    || (step.getLoExpression() != null && BatchFallibility.canFail(wj, step.getLoExpression()))
-                    || (step.getHiExpression() != null && BatchFallibility.canFail(wj, step.getHiExpression()))) {
+                    || isFallibleGridBound(wj, step.getLoExpression())
+                    || isFallibleGridBound(wj, step.getHiExpression())
+                    || canWindowJoinKeyCastFail(masterOut, slave.getOutput(), step)) {
                 return true;
             }
             final ObjList<FunctionExpression> aggs = step.getAggregates();
             for (int j = 0, m = aggs.size(); j < m; j++) {
-                final FunctionExpression agg = aggs.getQuick(j);
-                if (BatchAggregateCompiler.canFinishFail(agg, slave)) {
+                if (canAggregateCallFail(aggs.getQuick(j), slave)) {
                     return true;
                 }
-                for (int a = 0, ac = agg.getArgumentCount(); a < ac; a++) {
-                    if (BatchFallibility.canFail(slave, agg.argumentAt(a))) {
-                        return true;
-                    }
-                }
+            }
+        }
+        return false;
+    }
+
+    private static boolean canWindowJoinKeyCastFail(OutputSchema masterOut, OutputSchema slaveOut, WindowJoinStep step) {
+        final IntList masterKeys = step.getMasterKeyColumnIds();
+        final IntList slaveKeys = step.getSlaveKeyColumnIds();
+        final int n = masterKeys.size();
+        if (n != slaveKeys.size()) {
+            return true;
+        }
+        for (int i = 0; i < n; i++) {
+            final int mIdx = masterOut.getColumnIndexById(masterKeys.getQuick(i));
+            final int sIdx = slaveOut.getColumnIndexById(slaveKeys.getQuick(i));
+            if (mIdx < 0 || sIdx < 0 || masterOut.getColumnType(mIdx) != slaveOut.getColumnType(sIdx)) {
+                return true;
             }
         }
         return false;
