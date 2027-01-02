@@ -51,6 +51,39 @@ use std::thread;
 mod calls;
 mod index;
 
+/// Canonicalizes `FLOAT` and `DOUBLE` key cells (`-0.0 -> +0.0`, all `NaN` bit patterns ->
+/// canonical quiet `NaN`) to match `KeyReader` canonicalization.
+fn canonical_float_cell(ty: SqlType, cell: &Cell) -> Cell {
+    let Some(bytes) = cell else {
+        return None;
+    };
+    match ty.tag() {
+        crate::kernel::expr::types::tag::FLOAT => {
+            let v = f32::from_le_bytes(bytes[..].try_into().unwrap());
+            let c = if v.is_nan() {
+                f32::NAN
+            } else if v == 0.0 {
+                0.0f32
+            } else {
+                v
+            };
+            Some(c.to_le_bytes().to_vec())
+        }
+        crate::kernel::expr::types::tag::DOUBLE => {
+            let v = f64::from_le_bytes(bytes[..].try_into().unwrap());
+            let c = if v.is_nan() {
+                f64::NAN
+            } else if v == 0.0 {
+                0.0f64
+            } else {
+                v
+            };
+            Some(c.to_le_bytes().to_vec())
+        }
+        _ => cell.clone(),
+    }
+}
+
 /// The most rows of a morsel.
 const MORSEL: usize = 3 * BATCH_ROWS;
 
@@ -205,23 +238,28 @@ impl Case {
         self.is_ordered = rng.random();
     }
 
-    fn key<'a>(&self, row: &'a Row) -> &'a [Cell] {
-        &row[1..1 + self.keys]
+    fn canonical_key(&self, row: &Row) -> Vec<Cell> {
+        self.relation.types[1..1 + self.keys]
+            .iter()
+            .zip(&row[1..1 + self.keys])
+            .map(|(&ty, cell)| canonical_float_cell(ty, cell))
+            .collect()
     }
 
     /// The rows of the output, each with its place in the input.
     fn expected(&self) -> Vec<Row> {
         // the first row of each key, and its latest
-        let mut latest: HashMap<&[Cell], (usize, usize)> = HashMap::new();
+        let mut latest: HashMap<Vec<Cell>, (usize, usize)> = HashMap::new();
         for (at, row) in self.relation.rows.iter().enumerate() {
-            if self
-                .listed
-                .as_ref()
-                .is_some_and(|(keys, is_excluded)| keys.contains(&row[1]) == *is_excluded)
-            {
+            if self.listed.as_ref().is_some_and(|(keys, is_excluded)| {
+                let k = canonical_float_cell(self.relation.types[1], &row[1]);
+                keys.iter()
+                    .any(|listed| canonical_float_cell(self.relation.types[1], listed) == k)
+                    == *is_excluded
+            }) {
                 continue;
             }
-            match latest.entry(self.key(row)) {
+            match latest.entry(self.canonical_key(row)) {
                 Entry::Vacant(entry) => {
                     entry.insert((at, at));
                 }
@@ -241,8 +279,11 @@ impl Case {
             Order::Rows => last as u64,
             Order::Listed => {
                 let (keys, _) = self.listed.as_ref().unwrap();
-                let key = &self.relation.rows[last][1];
-                keys.iter().position(|listed| listed == key).unwrap() as u64
+                let key =
+                    canonical_float_cell(self.relation.types[1], &self.relation.rows[last][1]);
+                keys.iter()
+                    .position(|listed| canonical_float_cell(self.relation.types[1], listed) == key)
+                    .unwrap() as u64
             }
         });
         // of too many, those with the newest rows, which come last
