@@ -1134,7 +1134,7 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
             metrics.markCacheResetDict();
         }
         LOG.debug().$("Egress cache reset staged [fd=").$(context.getFd())
-                .$(", mask=0x").$safe(Integer.toHexString(resetMask & 0xFF))
+                .$(", mask=0x").$hex(resetMask & 0xFF)
                 .I$();
         return true;
     }
@@ -1156,7 +1156,7 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
             case QwpEgressMsgKind.CREDIT -> handleCredit(context, state, payload, length);
             default -> {
                 LOG.error().$("Egress unknown msg_kind [fd=").$(context.getFd())
-                        .$(", kind=0x").$safe(Integer.toHexString(msgKind & 0xFF)).I$();
+                        .$(", kind=0x").$hex(msgKind & 0xFF).I$();
                 throw ServerDisconnectException.INSTANCE;
             }
         }
@@ -1886,7 +1886,7 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
         Utf8Sequence clientId = requestHeader.getHeader(QwpIngressHttpProcessor.HEADER_X_QWP_CLIENT_ID);
         if (clientId != null) {
             LOG.info().$("Egress QWP version negotiated [fd=").$(fd)
-                    .$(", clientId=").$(clientId)
+                    .$(", clientId=").$safe(clientId)
                     .$(", clientMax=").$(clientMaxVersion)
                     .$(", negotiated=").$(negotiated).I$();
         } else {

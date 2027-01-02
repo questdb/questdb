@@ -330,7 +330,7 @@ public class SQLSerialParquetExporter extends BaseParquetExporter implements Clo
 
                                 long parquetFileSize = ff.length(tempPath.$());
                                 LOG.info().$("copied parquet partition directly to temp [id=").$hexPadded(task.getCopyID()).$(", table=").$(tableToken)
-                                        .$(", partition=").$(nameSink)
+                                        .$(", partition=").$safe(nameSink)
                                         .$(", size=").$(parquetFileSize).$(']').$();
                                 entry.setFinishedPartitionCount(partitionIndex + 1);
                                 reader.closePartitionByIndex(partitionIndex);
@@ -351,7 +351,7 @@ public class SQLSerialParquetExporter extends BaseParquetExporter implements Clo
                             tempPath.concat(nameSink).put(".parquet");
                             // log start
                             LOG.info().$("converting partition to parquet temp file [id=").$hexPadded(task.getCopyID()).$(", table=").$(tableToken)
-                                    .$(", partition=").$(nameSink).$();
+                                    .$(", partition=").$safe(nameSink).$();
 
 
                             PartitionEncoder.encodeWithOptions(
@@ -373,7 +373,7 @@ public class SQLSerialParquetExporter extends BaseParquetExporter implements Clo
                             );
                             long parquetFileSize = ff.length(tempPath.$());
                             LOG.info().$("converted partition to parquet temp [id=").$hexPadded(task.getCopyID()).$(", table=").$(tableToken)
-                                    .$(", partition=").$(nameSink)
+                                    .$(", partition=").$safe(nameSink)
                                     .$(", size=").$(parquetFileSize).$(']')
                                     .$();
                             entry.setFinishedPartitionCount(partitionIndex + 1);

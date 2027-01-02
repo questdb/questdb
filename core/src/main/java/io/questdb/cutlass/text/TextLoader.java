@@ -178,12 +178,12 @@ public class TextLoader implements Closeable, Mutable {
         }
 
         LOG.info()
-                .$("configured [table=").$(tableName)
+                .$("configured [table=").$safe(tableName)
                 .$(", overwrite=").$(overwrite)
                 .$(", atomicity=").$(atomicity)
                 .$(", partitionBy=").$safe(PartitionBy.toString(partitionBy))
-                .$(", timestamp=").$(timestampColumn)
-                .$(", timestampFormat=").$(timestampFormat)
+                .$(", timestamp=").$safe(timestampColumn)
+                .$(", timestampFormat=").$safe(timestampFormat)
                 .$(']').$();
     }
 

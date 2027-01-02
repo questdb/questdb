@@ -46,7 +46,7 @@ LOG_LEVELS = (
     "debug", "debugW",
     "error", "errorW",
     "info", "infoW",
-    "xDebugW", "xInfoW",
+    "xDebugW", "xErrorW", "xInfoW",
     "xadvisory", "xcritical", "xdebug", "xerror", "xinfo",
 )
 

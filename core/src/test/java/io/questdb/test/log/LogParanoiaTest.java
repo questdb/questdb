@@ -125,7 +125,7 @@ public class LogParanoiaTest {
         final int iterCount = 10;
         LOG.info().$("initial record").$();
         for (int i = 0; i < iterCount; i++) {
-            LOG.info().$("leaked record");
+            LOG.info().$("leaked record"); // unterminated-log-ok
             try {
                 LOG.info().$("subsequent record").$();
                 Assert.fail();

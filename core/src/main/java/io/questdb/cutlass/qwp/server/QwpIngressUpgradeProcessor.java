@@ -3021,7 +3021,7 @@ public class QwpIngressUpgradeProcessor implements HttpRequestProcessor {
         Utf8Sequence clientId = requestHeader.getHeader(QwpIngressHttpProcessor.HEADER_X_QWP_CLIENT_ID);
         if (clientId != null) {
             LOG.info().$("QWP version negotiated [fd=").$(fd)
-                    .$(", clientId=").$(clientId)
+                    .$(", clientId=").$safe(clientId)
                     .$(", clientMax=").$(clientMaxVersion)
                     .$(", negotiated=").$(negotiated).I$();
         } else {

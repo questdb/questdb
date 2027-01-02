@@ -203,7 +203,7 @@ public class TableNameRegistryStore extends GrowOnlyTableNameRegistryStore {
             TableToken conflictTableToken
     ) {
         LOG.critical().$("duplicate table dir to name mapping found [tableName=").$safe(errorTableName)
-                .$(", dirName1=").$(conflictTableToken.getDirNameUtf8())
+                .$(", dirName1=").$safe(conflictTableToken.getDirNameUtf8())
                 .$(", dirName2=").$safe(errorDirName)
                 .I$();
         dumpTableRegistry(lastFileVersion);
@@ -396,7 +396,7 @@ public class TableNameRegistryStore extends GrowOnlyTableNameRegistryStore {
                         }
 
                         if (tableName == null) {
-                            LOG.info().$("could not read table name, table will use directory name [dirName=").$(dirNameSink).I$();
+                            LOG.info().$("could not read table name, table will use directory name [dirName=").$safe(dirNameSink).I$();
                             tableName = Chars.toString(TableUtils.getTableNameFromDirName(dirName));
                         }
 
@@ -422,10 +422,10 @@ public class TableNameRegistryStore extends GrowOnlyTableNameRegistryStore {
                                     if (conflictingToken == null) {
                                         conflictingToken = existingTableToken;
                                     }
-                                    LOG.critical().$("duplicate table name found, table will not be available [dirName=").$(dirNameSink)
+                                    LOG.critical().$("duplicate table name found, table will not be available [dirName=").$safe(dirNameSink)
                                             .$(", name=").$safe(tableName)
                                             .$(", existingTableDir=")
-                                            .$(conflictingToken.getDirNameUtf8())
+                                            .$safe(conflictingToken.getDirNameUtf8())
                                             .I$();
                                 }
                                 continue;

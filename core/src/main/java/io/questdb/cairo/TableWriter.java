@@ -2638,7 +2638,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         other.trimTo(pathSize);
 
         LOG.info().$("swapping in compacted parquet partition [table=").$(tableToken)
-                .$(", dir=").$(formatPartitionForTimestamp(partitionTimestamp, newNameTxn))
+                .$(", dir=").$safe(formatPartitionForTimestamp(partitionTimestamp, newNameTxn))
                 .$(", parquetFileSize=").$size(newParquetFileSize)
                 .$(", aroundOpenTransaction=").$(isInTransaction)
                 .I$();
@@ -6271,7 +6271,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         other.trimTo(pathSize);
 
         LOG.info().$("swapping in composite partition rewrite [table=").$(tableToken)
-                .$(", dir=").$(formatPartitionForTimestamp(partitionTimestamp, newNameTxn))
+                .$(", dir=").$safe(formatPartitionForTimestamp(partitionTimestamp, newNameTxn))
                 .$(", liveRows=").$(liveRows)
                 .$(", aroundOpenTransaction=").$(isInTransaction)
                 .I$();
@@ -9279,7 +9279,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
 
         final long e = geometry.getE(partitionIndex);
         LOG.info().$("compacting partition, REWRITE [table=").$(tableToken)
-                .$(", dir=").$(formatPartitionForTimestamp(partitionTs, srcNameTxn))
+                .$(", dir=").$safe(formatPartitionForTimestamp(partitionTs, srcNameTxn))
                 .$(", pieces=").$(pieceCount)
                 .$(", liveRows=").$(liveRows)
                 .$(", deadRows=").$(e - liveRows)
@@ -12080,7 +12080,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         }
 
         LOG.info().$("compacting composite partition, JOIN: folding adjacent pieces [table=").$(tableToken)
-                .$(", dir=").$(formatPartitionForTimestamp(partitionTs, nameTxn))
+                .$(", dir=").$safe(formatPartitionForTimestamp(partitionTs, nameTxn))
                 .$(", pieces=").$(bestLen)
                 .$(", rows=").$(rowCount)
                 .I$();
@@ -14351,7 +14351,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             // same shape and trims again.
             LOG.info().$("compacting composite partition, MAKE-PLAIN: dropping dead space above the single" +
                             " piece at row 0 [table=").$(tableToken)
-                    .$(", dir=").$(formatPartitionForTimestamp(partitionTs, partitionNameTxn))
+                    .$(", dir=").$safe(formatPartitionForTimestamp(partitionTs, partitionNameTxn))
                     .$(", liveRows=").$(liveRows)
                     .$(", deadRows=").$(deadRows)
                     .I$();
@@ -14505,7 +14505,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         } catch (Throwable th) {
             final Utf8Sequence dir = formatPartitionForTimestamp(partitionTs, partitionNameTxn);
             LOG.error().$("TRIM-FILES failed, MAKE-PLAIN declined [table=").$(tableToken)
-                    .$(", dir=").$(dir)
+                    .$(", dir=").$safe(dir)
                     .$(", e=").$(th)
                     .I$();
             return false;
@@ -14822,7 +14822,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
 
         final var partitionDir = formatPartitionForTimestamp(partitionTs, srcNameTxn);
         LOG.info().$("moving compaction tail to a fresh partition [table=").$(tableToken)
-                .$(", dir=").$(partitionDir)
+                .$(", dir=").$safe(partitionDir)
                 .$(", tailRows=").$(tailRows)
                 .$(", prefixRows=").$(prefixRows)
                 .$(", deadRows=").$(deadRows)
@@ -15499,7 +15499,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                 if (newPartitionTimestamp != partitionTimestamp) {
                     LOG.info()
                             .$("o3 split partition [table=").$(tableToken)
-                            .$(", part1=").$(
+                            .$(", part1=").$safe(
                                     formatPartitionForTimestamp(
                                             partitionTimestamp,
                                             txWriter.getPartitionNameTxnByPartitionTimestamp(partitionTimestamp)
@@ -15507,7 +15507,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                             )
                             .$(", part1OldSize=").$(srcDataOldPartitionSize)
                             .$(", part1NewSize=").$(srcDataNewPartitionSize)
-                            .$(", part2=").$(formatPartitionForTimestamp(newPartitionTimestamp, txWriter.txn))
+                            .$(", part2=").$safe(formatPartitionForTimestamp(newPartitionTimestamp, txWriter.txn))
                             .$(", part2Size=").$(o3SplitPartitionSize)
                             .I$();
                     this.minSplitPartitionTimestamp = Math.min(this.minSplitPartitionTimestamp, newPartitionTimestamp);
@@ -19552,7 +19552,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         // Hoisted: the formatter writes through a reusable sink, so it must run before the ring slot is taken.
         final Utf8Sequence mergedDir = formatPartitionForTimestamp(logicalPartitionTimestamp, newNameTxn);
         LOG.info().$("merging a logical partition into one directory [table=").$(tableToken)
-                .$(", dir=").$(mergedDir)
+                .$(", dir=").$safe(mergedDir)
                 .$(", parquetFileSize=").$(parquetFileSize)
                 .$(", folders=").$(folderCount)
                 .$(", liveRows=").$(liveRows)
@@ -23501,7 +23501,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                 LOG.info().$("squashing partitions [table=").$(tableToken)
                         .$(", target=").$safe(targetDir)
                         .$(", targetSize=").$(targetFrame.getRowCount())
-                        .$(", source=").$(sourceDir)
+                        .$(", source=").$safe(sourceDir)
                         .$(", sourceSize=").$(partitionRowCount)
                         .I$();
 

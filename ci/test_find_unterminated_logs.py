@@ -252,12 +252,21 @@ class A {
     void f() {
         LOG.info().$("x");
         LOG.info().$("x").$();
+        LOG.xErrorW().$("x");
+        LOG.xErrorW().$("x").$();
         LiveViewEvent.TIMELINE_RESTORED.info(LOG).$("x");
     }
 }
 """
 
-        self.assertEqual([(3, 3), (5, 5)], scan(source))
+        self.assertEqual([(3, 3), (5, 5), (7, 7)], scan(source))
+
+    def test_core_src_has_no_unterminated_logs_without_exclusions(self):
+        argv = ["find_unterminated_logs.py", str(CORE_SRC)]
+        stdout = io.StringIO()
+        with mock.patch.object(sys, "argv", argv), contextlib.redirect_stdout(stdout):
+            LINT.main()
+        self.assertEqual("No unterminated log statements found.\n", stdout.getvalue())
 
     def test_ci_run_fails_on_an_unterminated_event_chain(self):
         unterminated = """\

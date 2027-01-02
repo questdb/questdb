@@ -133,10 +133,10 @@ public class StaticContentProcessor implements HttpRequestProcessor, HttpRequest
     public void onRequestComplete(HttpConnectionContext context) throws PeerDisconnectedException, PeerIsSlowToReadException {
         final HttpRequestHeader headers = context.getRequestHeader();
         final Utf8Sequence url = headers.getUrl();
-        logInfoWithFd(context).$("incoming [url=").$(url).$(']').$();
+        logInfoWithFd(context).$("incoming [url=").$safe(url).$(']').$();
 
         if (Utf8s.containsAscii(url, "..")) {
-            logInfoWithFd(context).$("URL abuse: ").$(url).$();
+            logInfoWithFd(context).$("URL abuse: ").$safe(url).$();
             sendStatusTextContent(context, HTTP_NOT_FOUND);
             return;
         }
@@ -264,7 +264,7 @@ public class StaticContentProcessor implements HttpRequestProcessor, HttpRequest
                     return;
                 }
             } catch (NumericException e) {
-                LOG.info().$("bad 'If-None-Match' [value=").$(val).$(']').$();
+                LOG.info().$("bad 'If-None-Match' [value=").$safe(val).$(']').$();
                 sendStatusTextContent(context, 400);
                 return;
             }

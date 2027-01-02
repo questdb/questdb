@@ -346,7 +346,7 @@ public class LineTcpMeasurementScheduler implements Closeable {
             }
         } catch (EntryUnavailableException ex) {
             // Table writer is locked
-            LOG.info().$("could not get table writer [tableName=").$(measurementName)
+            LOG.info().$("could not get table writer [tableName=").$safe(measurementName)
                     .$(", ex=`")
                     .$safe(ex.getFlyweightMessage())
                     .$("`]").$();
@@ -367,7 +367,7 @@ public class LineTcpMeasurementScheduler implements Closeable {
             } catch (CommitFailedException ex) {
                 if (ex.isTableDropped()) {
                     // table dropped, nothing to worry about
-                    LOG.info().$("closing writer because table has been dropped (1) [table=").$(measurementName).I$();
+                    LOG.info().$("closing writer because table has been dropped (1) [table=").$safe(measurementName).I$();
                     tud.setWriterInError();
                     tud.releaseWriter(false);
                     // continue to next line

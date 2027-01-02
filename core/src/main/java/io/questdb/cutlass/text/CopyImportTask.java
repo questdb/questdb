@@ -1351,7 +1351,7 @@ public class CopyImportTask {
                     .$("type syntax [type=").$safe(ColumnType.nameOf(types.getQuick(column).getType()))
                     .$(", offset=").$(offset)
                     .$(", column=").$(column)
-                    .$(", value='").$(dus)
+                    .$(", value='").$safe(dus)
                     .$("']").$();
         }
 

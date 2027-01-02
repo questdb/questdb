@@ -502,10 +502,11 @@ public abstract class AbstractIODispatcher<C extends IOContext<C>> extends Synch
         }
 
         final long fd = context.getFd();
+        final Utf8String disconnectSource = DISCONNECT_SOURCES.getQuick(src);
         LOG.info()
                 .$("disconnected [ip=").$ip(nf.getPeerIP(fd))
                 .$(", fd=").$(fd)
-                .$(", src=").$(DISCONNECT_SOURCES.getQuick(src))
+                .$(", src=").$(disconnectSource)
                 .I$();
         try {
             if (closed) {
@@ -516,7 +517,7 @@ public abstract class AbstractIODispatcher<C extends IOContext<C>> extends Synch
         } catch (Throwable th) {
             LOG.critical()
                     .$("failed to clean up disconnected context [fd=").$(fd)
-                    .$(", src=").$(DISCONNECT_SOURCES.getQuick(src))
+                    .$(", src=").$(disconnectSource)
                     .$(", ex=").$(th)
                     .I$();
         } finally {

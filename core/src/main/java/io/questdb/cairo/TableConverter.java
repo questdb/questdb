@@ -84,7 +84,7 @@ public class TableConverter {
                     }
                     try {
                         final boolean walEnabled = readWalEnabled(path.$(), ff);
-                        LOG.info().$("converting table [dirName=").$(dirNameSink)
+                        LOG.info().$("converting table [dirName=").$safe(dirNameSink)
                                 .$(", walEnabled=").$(walEnabled)
                                 .I$();
 
@@ -92,7 +92,7 @@ public class TableConverter {
                         path.trimTo(rootLen).concat(dirNameSink);
                         if (hasDeltaOrColdState(ff, path, path.size())) {
                             LOG.advisory().$("cancelled the pending table type conversion, table has delta or cold storage state [dirName=")
-                                    .$(dirNameSink).I$();
+                                    .$safe(dirNameSink).I$();
                             path.concat(CONVERT_FILE_NAME);
                             if (!ff.removeQuiet(path.$())) {
                                 LOG.critical().$("could not remove _convert file [path=").$(path).I$();
@@ -128,7 +128,7 @@ public class TableConverter {
                             openSmallFile(ff, metaPath, rootLen, metaMem, META_FILE_NAME, MemoryTag.MMAP_SEQUENCER_METADATA);
 
                             if (metaMem.getBool(TableUtils.META_OFFSET_WAL_ENABLED) == walEnabled && existingToken != null && existingToken.isWal() == walEnabled) {
-                                LOG.info().$("skipping conversion, table already has the expected type [dirName=").$(dirNameSink)
+                                LOG.info().$("skipping conversion, table already has the expected type [dirName=").$safe(dirNameSink)
                                         .$(", walEnabled=").$(walEnabled)
                                         .I$();
                             } else {
@@ -208,7 +208,7 @@ public class TableConverter {
                                             txWriter.resetLagValuesUnsafe();
                                         } else {
                                             // The request lapses with the table.
-                                            LOG.info().$("WAL table will not be converted to non-WAL, table is dropped [dirName=").$(dirNameSink).I$();
+                                            LOG.info().$("WAL table will not be converted to non-WAL, table is dropped [dirName=").$safe(dirNameSink).I$();
                                             isConverted = false;
                                         }
                                     }

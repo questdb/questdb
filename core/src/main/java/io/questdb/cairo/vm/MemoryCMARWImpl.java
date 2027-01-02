@@ -650,7 +650,7 @@ public class MemoryCMARWImpl extends AbstractMemoryCR implements MemoryCMARW, Me
         // Resetting to 0 keeps the watermark stale-low: the first sync after a remap flushes [0, appendOffset).
         this.lastSyncedAppendOffset = 0;
         if (name != null) {
-            LOG.debug().$("open [file=").$(name)
+            LOG.debug().$("open [file=").$safe(name)
                     .$(", fd=").$(fd)
                     .$(", pageSize=").$(size)
                     .$(", size=").$(this.size)

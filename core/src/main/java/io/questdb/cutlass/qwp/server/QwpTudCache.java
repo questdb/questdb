@@ -193,7 +193,7 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
                 try {
                     tud.rollback();
                 } catch (Throwable th) {
-                    LOG.error().$("could not rollback [table=").$(tableName).$(", e=").$(th).I$();
+                    LOG.error().$("could not rollback [table=").$safe(tableName).$(", e=").$(th).I$();
                     isDistressed = true;
                 }
             }
@@ -214,7 +214,7 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
                     // abort the per-message finally that routes a distressed
                     // commit into clear(). Mirrors reset(); the commit loops
                     // rely on this branch to absorb their own free failures.
-                    LOG.error().$("could not close discarded writer [table=").$(tableName)
+                    LOG.error().$("could not close discarded writer [table=").$safe(tableName)
                             .$(", e=").$safe(th.getMessage()).I$();
                 }
             }
@@ -541,11 +541,11 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
                     tud.setIsDropped();
                 } else {
                     tud.setWriterInError();
-                    LOG.error().$("commit error [table=").$(tableName).$(", e=").$(e.getReason()).I$();
+                    LOG.error().$("commit error [table=").$safe(tableName).$(", e=").$(e.getReason()).I$();
                 }
             } catch (Throwable t) {
                 tud.setWriterInError();
-                LOG.error().$("commit error [table=").$(tableName).$(", e=").$safe(t.getMessage()).I$();
+                LOG.error().$("commit error [table=").$safe(tableName).$(", e=").$safe(t.getMessage()).I$();
             }
 
             // A DROP is detected the moment the name registry marks the token
@@ -591,7 +591,7 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
                     // already out of the map; swallowing keeps this best-effort
                     // loop alive for the remaining tables and keeps close()
                     // releasing the rest of the cache.
-                    LOG.error().$("could not close evicted writer [table=").$(tableName)
+                    LOG.error().$("could not close evicted writer [table=").$safe(tableName)
                             .$(", e=").$safe(th.getMessage()).I$();
                 }
             } else {
@@ -620,11 +620,11 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
                     tud.setIsDropped();
                 } else {
                     tud.setWriterInError();
-                    LOG.error().$("commit error [table=").$(tableName).$(", e=").$(e.getReason()).I$();
+                    LOG.error().$("commit error [table=").$safe(tableName).$(", e=").$(e.getReason()).I$();
                 }
             } catch (Throwable t) {
                 tud.setWriterInError();
-                LOG.error().$("commit error [table=").$(tableName).$(", e=").$safe(t.getMessage()).I$();
+                LOG.error().$("commit error [table=").$safe(tableName).$(", e=").$safe(t.getMessage()).I$();
             }
 
             // A DROP is detected the moment the name registry marks the token
@@ -670,7 +670,7 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
                     // already out of the map; swallowing keeps this best-effort
                     // loop alive for the remaining tables and keeps close()
                     // releasing the rest of the cache.
-                    LOG.error().$("could not close evicted writer [table=").$(tableName)
+                    LOG.error().$("could not close evicted writer [table=").$safe(tableName)
                             .$(", e=").$safe(th.getMessage()).I$();
                 }
             } else {
@@ -830,7 +830,7 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
                 // this loop freeing the remaining entries and keeps reset()
                 // throw-free for both callers: close() and
                 // QwpIngressProcessorState.onDisconnected().
-                LOG.error().$("could not close discarded writer [table=").$(tableName)
+                LOG.error().$("could not close discarded writer [table=").$safe(tableName)
                         .$(", e=").$safe(th.getMessage()).I$();
             }
         }
@@ -1110,7 +1110,7 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
                 isSalvaged = salvageBufferedRows(tud, walWriter);
             } catch (Throwable th) {
                 LOG.error().$("could not salvage buffered rows of a renamed table [table=")
-                        .$(tableNameUtf8).$(", e=").$safe(th.getMessage()).I$();
+                        .$safe(tableNameUtf8).$(", e=").$safe(th.getMessage()).I$();
             }
             if (isSalvaged) {
                 try {
@@ -1142,7 +1142,7 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
             // of the map and discarded, and the condition that broke this close
             // resurfaces on the next commit through the fresh writer, which does
             // propagate. This log keeps the IO detail.
-            LOG.error().$("could not close evicted stale writer [table=").$(tableNameUtf8)
+            LOG.error().$("could not close evicted stale writer [table=").$safe(tableNameUtf8)
                     .$(", e=").$safe(th.getMessage()).I$();
         }
         if (reportFailure != null) {

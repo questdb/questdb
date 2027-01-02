@@ -84,6 +84,7 @@ import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.cairo.DefaultTestCairoConfiguration;
 import io.questdb.test.mp.TestWorkerPool;
 import io.questdb.test.std.TestFilesFacadeImpl;
+import io.questdb.test.tools.LogCapture;
 import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
@@ -94,6 +95,8 @@ import org.junit.Ignore;
 import org.junit.Test;
 
 import java.io.File;
+import java.io.FileOutputStream;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
@@ -108,6 +111,9 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
+import static io.questdb.ParanoiaState.LOG_PARANOIA_MODE;
+import static io.questdb.ParanoiaState.LOG_PARANOIA_MODE_NONE;
+
 public class ParallelCsvFileImporterTest extends AbstractCairoTest {
     private static final Rnd rnd = new Rnd();
     private static final String stringTypeName = ColumnType.nameOf(ColumnType.VARCHAR);
@@ -119,6 +125,47 @@ public class ParallelCsvFileImporterTest extends AbstractCairoTest {
         rnd.reset();
         inputRoot = TestUtils.getCsvRoot();
         inputWorkRoot = TestUtils.unchecked(() -> temp.newFolder("imports" + System.nanoTime()).getAbsolutePath());
+    }
+
+    @Test
+    public void testCopyImportInvalidUtf8InTypedColumnLogsSafely() throws Exception {
+        Assert.assertNotEquals(LOG_PARANOIA_MODE_NONE, LOG_PARANOIA_MODE);
+        final File dir = temp.newFolder("invalid-utf8-copy" + System.nanoTime());
+        final String fileName = "invalid-utf8.csv";
+        final File csvFile = new File(dir, fileName);
+        try (FileOutputStream fos = new FileOutputStream(csvFile)) {
+            fos.write("id,val,ts\n".getBytes(StandardCharsets.UTF_8));
+            fos.write("1,10,2026-01-01T00:00:00.000000Z\n".getBytes(StandardCharsets.UTF_8));
+            fos.write("2,bad".getBytes(StandardCharsets.UTF_8));
+            fos.write(new byte[]{(byte) 0xE9, (byte) 0xC3});
+            fos.write(",2026-01-01T00:00:01.000000Z\n".getBytes(StandardCharsets.UTF_8));
+            fos.write("3,30,2026-01-01T00:00:02.000000Z\n".getBytes(StandardCharsets.UTF_8));
+        }
+        inputRoot = dir.getAbsolutePath();
+
+        executeWithPool(4, 8, (CairoEngine engine, SqlCompiler compiler, SqlExecutionContext sqlExecutionContext) -> {
+            execute(compiler, "CREATE TABLE tab (id INT, val INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL", sqlExecutionContext);
+            final LogCapture capture = new LogCapture();
+            capture.start();
+            try (ParallelCsvFileImporter importer = new ParallelCsvFileImporter(engine, 4)) {
+                importer.of("tab", fileName, 1, PartitionBy.DAY, (byte) ',', "ts", null, true, null, Atomicity.SKIP_COL);
+                importer.process(AllowAllSecurityContext.INSTANCE);
+                capture.waitFor(", value='bad\\xE9\\xC3']");
+            } finally {
+                capture.stop();
+            }
+            refreshTablesInBaseEngine();
+            assertQuery("SELECT id, val, ts FROM tab")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
+                            id\tval\tts
+                            1\t10\t2026-01-01T00:00:00.000000Z
+                            2\tnull\t2026-01-01T00:00:01.000000Z
+                            3\t30\t2026-01-01T00:00:02.000000Z
+                            """);
+        });
     }
 
     @Test

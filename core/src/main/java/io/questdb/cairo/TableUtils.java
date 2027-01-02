@@ -814,11 +814,11 @@ public final class TableUtils {
             Path dirPath = Path.getThreadLocal(dir);
             if (ff.exists(dirPath.slash$())) {
                 if (!ff.rmdir(dirPath)) {
-                    log.error().$("error during temp directory cleanup [path=").$(dir).$(" errno=").$(ff.errno()).$(']').$();
+                    log.error().$("error during temp directory cleanup [path=").$safe(dir).$(" errno=").$(ff.errno()).$(']').$();
                 }
             }
         } catch (Throwable e) {
-            log.error().$("error during temp directory cleanup [path=").$(dir).$(" error=").$(e).$(']').$();
+            log.error().$("error during temp directory cleanup [path=").$safe(dir).$(" error=").$(e).$(']').$();
         }
     }
 

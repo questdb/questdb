@@ -481,8 +481,8 @@ public class HttpHeaderParser implements Mutable, QuietCloseable, HttpRequestHea
     private long cookieLogUnknownAttributeError(long p, long lo, long hi) {
         long pnext = cookieSkipBytes(p, hi);
         LOG.error()
-                .$("unknown cookie attribute [attribute=").$(csPool.next().of(p, pnext))
-                .$(", cookie=").$(csPool.next().of(lo, hi))
+                .$("unknown cookie attribute [attribute=").$safe(p, pnext)
+                .$(", cookie=").$safe(lo, hi)
                 .I$();
         return pnext;
     }
@@ -618,7 +618,7 @@ public class HttpHeaderParser implements Mutable, QuietCloseable, HttpRequestHea
                             try {
                                 cookie.maxAge = Numbers.parseLong(v);
                             } catch (NumericException e) {
-                                LOG.error().$("invalid cookie Max-Age value [value=").$(v).I$();
+                                LOG.error().$("invalid cookie Max-Age value [value=").$safe(v).I$();
                             }
                         } else {
                             p = cookieLogUnknownAttributeError(p, lo, hi);
@@ -645,7 +645,7 @@ public class HttpHeaderParser implements Mutable, QuietCloseable, HttpRequestHea
                             try {
                                 cookie.expires = MicrosFormatUtils.parseHTTP(v.asAsciiCharSequence());
                             } catch (NumericException e) {
-                                LOG.error().$("invalid cookie Expires value [value=").$(v).I$();
+                                LOG.error().$("invalid cookie Expires value [value=").$safe(v).I$();
                             }
                         } else {
                             p = cookieLogUnknownAttributeError(p, lo, hi);
