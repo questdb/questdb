@@ -16,6 +16,7 @@ pub enum Array {
     Binary(Vec<Option<Vec<u8>>>),
 }
 
+#[cfg(any(feature = "lz4", feature = "lz4_flex"))]
 impl Array {
     pub fn len(&self) -> usize {
         match self {

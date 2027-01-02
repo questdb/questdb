@@ -203,7 +203,7 @@ pub(super) fn build_page<R: Read>(
     finish_page(page_header, buffer, reader.compression, &reader.descriptor).map(Some)
 }
 
-pub(super) fn finish_page(
+fn finish_page(
     page_header: ParquetPageHeader,
     data: &mut Vec<u8>,
     compression: Compression,

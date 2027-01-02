@@ -4808,7 +4808,7 @@ pub struct PartitionMergePlan {
     table_name: String,
     specs: Vec<ColSpec>,
     ts_col_idx: usize,
-    partition_summaries: Vec<(i64, usize, i64, i64)>,
+    partition_timestamps: Vec<i64>,
     part_raw_bytes: Vec<u64>,
     worker_remaps: Vec<Vec<Option<AcVec<i32>>>>,
     by_part: Vec<UnsafeCell<Vec<(usize, PartitionBuffer)>>>,
@@ -4906,26 +4906,16 @@ impl PartitionMergePlan {
         let mut groups: Vec<(i64, Vec<(usize, PartitionBuffer)>)> = by_ts.into_iter().collect();
         groups.sort_unstable_by_key(|(ts, _)| *ts);
 
-        let mut partition_summaries = Vec::with_capacity(groups.len());
+        let mut partition_timestamps = Vec::with_capacity(groups.len());
         let mut part_raw_bytes = Vec::with_capacity(groups.len());
         let mut by_part = Vec::with_capacity(groups.len());
         let mut merged = Vec::with_capacity(groups.len());
         for (part_ts, contributors) in groups {
-            let mut total_rows = 0usize;
             let mut total_raw_bytes = 0u64;
-            let mut min_ts = i64::MAX;
-            let mut max_ts = i64::MIN;
             for (_, p) in &contributors {
-                total_rows += p.row_count;
                 total_raw_bytes = total_raw_bytes.saturating_add(p.buffered_bytes() as u64);
-                if p.min_ts < min_ts {
-                    min_ts = p.min_ts;
-                }
-                if p.max_ts > max_ts {
-                    max_ts = p.max_ts;
-                }
             }
-            partition_summaries.push((part_ts, total_rows, min_ts, max_ts));
+            partition_timestamps.push(part_ts);
             part_raw_bytes.push(total_raw_bytes);
             by_part.push(UnsafeCell::new(contributors));
             merged.push(UnsafeCell::new(None));
@@ -4936,7 +4926,7 @@ impl PartitionMergePlan {
             table_name,
             specs,
             ts_col_idx,
-            partition_summaries,
+            partition_timestamps,
             part_raw_bytes,
             worker_remaps,
             by_part,
@@ -4946,7 +4936,7 @@ impl PartitionMergePlan {
 
     #[inline]
     pub fn partition_count(&self) -> usize {
-        self.partition_summaries.len()
+        self.partition_timestamps.len()
     }
 
     #[inline]
@@ -4979,7 +4969,7 @@ impl PartitionMergePlan {
         if contributors.is_empty() {
             return Ok(());
         }
-        let part_ts = self.partition_summaries[part_idx].0;
+        let part_ts = self.partition_timestamps[part_idx];
         let mut part = if contributors.len() == 1 {
             let (w_idx, mut single) = contributors.pop().unwrap();
             if let Some(remaps) = self.worker_remaps.get(w_idx) {

@@ -941,13 +941,6 @@ public final class ParquetPartitionSink {
             int existingPartitionsCount
     ) throws CairoException;
 
-    public static native long nativeCreateMergePlan(
-            long workerSinkPtrsAddr,
-            int workerCount,
-            long workerRemapsPtr,
-            int workerRemapCount
-    ) throws CairoException;
-
     public static native long nativeCreateSpillRunSet(
             long workerSinkPtrsAddr,
             int workerCount,
@@ -1024,12 +1017,6 @@ public final class ParquetPartitionSink {
             int capacity
     ) throws CairoException;
 
-    public static native int nativeGetMergePlanPartitionSummaries(
-            long planPtr,
-            long outPtr,
-            int capacity
-    ) throws CairoException;
-
     public static native int nativeGetPartitionCount(long sinkPtr);
 
     public static native int nativeGetPartitionStreamStates(
@@ -1069,11 +1056,6 @@ public final class ParquetPartitionSink {
     public static native void nativeMaterializeSpilledParquetColumn(
             long mergerPtr,
             int colIdx,
-            long cancelFlagAddr
-    ) throws CairoException;
-
-    public static native boolean nativeMaybeSpill(
-            long sinkPtr,
             long cancelFlagAddr
     ) throws CairoException;
 

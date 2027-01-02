@@ -50,7 +50,7 @@ pub enum Version {
     V2,
 }
 
-/// Used to recall the state of the parquet writer - whether sync or async.
+/// Used to recall the state of the parquet writer.
 #[derive(PartialEq)]
 enum State {
     Initialised,

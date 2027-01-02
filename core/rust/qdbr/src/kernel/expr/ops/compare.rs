@@ -419,8 +419,20 @@ mod tests {
                 let expected = a == b || (a.is_nan() && b.is_nan());
                 let eq = (va.simd_eq(vb) | (va.is_nan() & vb.is_nan())).to_array();
                 let ne = (!(va.simd_eq(vb) | (va.is_nan() & vb.is_nan()))).to_array();
-                assert_eq!(eq[0], expected, "f64 eq: {:016x} vs {:016x}", a.to_bits(), b.to_bits());
-                assert_eq!(ne[0], !expected, "f64 ne: {:016x} vs {:016x}", a.to_bits(), b.to_bits());
+                assert_eq!(
+                    eq[0],
+                    expected,
+                    "f64 eq: {:016x} vs {:016x}",
+                    a.to_bits(),
+                    b.to_bits()
+                );
+                assert_eq!(
+                    ne[0],
+                    !expected,
+                    "f64 ne: {:016x} vs {:016x}",
+                    a.to_bits(),
+                    b.to_bits()
+                );
             }
         }
         let f32s = [
@@ -445,8 +457,20 @@ mod tests {
                 let expected = a == b || (a.is_nan() && b.is_nan());
                 let eq = (va.simd_eq(vb) | (va.is_nan() & vb.is_nan())).to_array();
                 let ne = (!(va.simd_eq(vb) | (va.is_nan() & vb.is_nan()))).to_array();
-                assert_eq!(eq[0], expected, "f32 eq: {:08x} vs {:08x}", a.to_bits(), b.to_bits());
-                assert_eq!(ne[0], !expected, "f32 ne: {:08x} vs {:08x}", a.to_bits(), b.to_bits());
+                assert_eq!(
+                    eq[0],
+                    expected,
+                    "f32 eq: {:08x} vs {:08x}",
+                    a.to_bits(),
+                    b.to_bits()
+                );
+                assert_eq!(
+                    ne[0],
+                    !expected,
+                    "f32 ne: {:08x} vs {:08x}",
+                    a.to_bits(),
+                    b.to_bits()
+                );
             }
         }
     }
