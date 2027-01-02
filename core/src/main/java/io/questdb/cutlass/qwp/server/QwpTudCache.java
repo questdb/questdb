@@ -513,7 +513,7 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
                         discardedTableName = tableName;
                     }
                 }
-                Misc.free(tud);
+                freeDiscardedTud(tableName, tud);
             } else {
                 // Inspect the surviving TUD after its possible commit. Do not
                 // short-circuit: the remaining entries still need commits,
@@ -1155,7 +1155,7 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
                         discardedTableName = tableName;
                     }
                 }
-                Misc.free(tud);
+                freeDiscardedTud(tableName, tud);
             } else {
                 i++;
             }
@@ -1231,22 +1231,25 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
     }
 
     private void evictDroppedStagedTuds() {
-        for (int i = 0, n = droppedTuds.size(); i < n; i++) {
-            final WalTableUpdateDetails tud = droppedTuds.getQuick(i);
-            tud.setIsDropped();
-            recordFailedSchemaFeedback(tud);
-            final Utf8Sequence tableName = tud.getTableNameUtf8();
-            if (activeDiscardedTableName == null) {
-                activeDiscardedTableName = tableName;
+        try {
+            for (int i = 0, n = droppedTuds.size(); i < n; i++) {
+                final WalTableUpdateDetails tud = droppedTuds.getQuick(i);
+                tud.setIsDropped();
+                recordFailedSchemaFeedback(tud);
+                final Utf8Sequence tableName = tud.getTableNameUtf8();
+                if (activeDiscardedTableName == null) {
+                    activeDiscardedTableName = tableName;
+                }
+                final int keyIndex = tableUpdateDetails.keyIndex(tableName);
+                if (keyIndex < 0 && tableUpdateDetails.valueAt(keyIndex) == tud) {
+                    tableUpdateDetails.removeAt(keyIndex);
+                    onEntryRemoved(tud);
+                    freeDiscardedTud(tableName, tud);
+                }
             }
-            final int keyIndex = tableUpdateDetails.keyIndex(tableName);
-            if (keyIndex < 0 && tableUpdateDetails.valueAt(keyIndex) == tud) {
-                tableUpdateDetails.removeAt(keyIndex);
-                onEntryRemoved(tud);
-                Misc.free(tud);
-            }
+        } finally {
+            droppedTuds.clear();
         }
-        droppedTuds.clear();
     }
 
     // Evicts a stale cached entry (see isTableTokenStale): either the table was
@@ -1322,6 +1325,18 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
                     .put(isRenamed ? "renamed" : "dropped")
                     .put(" table discarded buffered rows, cannot acknowledge: ")
                     .put(tableNameUtf8);
+        }
+    }
+
+    private void freeDiscardedTud(Utf8Sequence tableName, WalTableUpdateDetails tud) {
+        try {
+            Misc.free(tud);
+        } catch (Throwable th) {
+            // Closing an evicted writer rolls back its buffered rows -- real file IO that can fail
+            // on ENOSPC/EIO. Absorb so commit/eviction loops continue for remaining tables.
+            final String msg = th.getMessage();
+            LOG.error().$("could not close evicted writer [table=").$(tableName)
+                    .$(", e=").$safe(msg).I$();
         }
     }
 

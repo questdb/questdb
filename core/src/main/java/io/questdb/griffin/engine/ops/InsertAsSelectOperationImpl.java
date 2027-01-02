@@ -53,6 +53,7 @@ import io.questdb.griffin.RecordToRowCopier;
 import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.engine.QueryProgress;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.std.Chars;
@@ -147,98 +148,107 @@ public class InsertAsSelectOperationImpl implements InsertOperation {
                 && factory.hasTableScanTimestamp();
         final boolean isFreshTransaction = writer.getUncommittedRowCount() == 0;
         final boolean isAdaptive = isAdaptiveBatching && batchSize > 0 && isFreshTransaction;
-        // A source ordering guarantee applies only when this starts a fresh transaction.
-        if (isFreshTransaction) {
-            writer.setBatchOrdered(ordered);
-            writer.setBatchAdaptive(isAdaptive);
-        }
         final long maxTarget = batchSize > 0 ? batchSize : Long.MAX_VALUE;
         long target = maxTarget;
         int cleanCommits = 0;
         boolean isClimbing = false;
         long rows = 0;
         long pending = 0;
-        try (
-                PageFrameAddressCache cache = new PageFrameAddressCache();
-                PageFrameMemoryPool pool = new PageFrameMemoryPool(context.getCairoEngine().getConfiguration());
-                NativeFrameBatchAppender appender = new NativeFrameBatchAppender()
-        ) {
-            cache.of(metadata, cursor);
-            pool.setMemoryTracker(context.getMemoryTracker());
-            pool.of(cache);
-            PageFrame frame;
-            int frameIndex = 0;
-            while ((frame = cursor.next()) != null) {
-                cache.add(frameIndex, frame);
-                final PageFrameMemory memory = pool.navigateTo(frameIndex++);
-                final long frameRows = frame.isExactRowCount() ? frame.getPartitionHi() - frame.getPartitionLo() : memory.getRowCount();
-                if (frameRows == 0) {
-                    continue;
-                }
-                if (frameRows > Integer.MAX_VALUE) {
-                    throw CairoException.nonCritical().put("SQL batch frame exceeds row limit [rows=").put(frameRows).put(']');
-                }
-                for (int lo = 0, hi = (int) frameRows; lo < hi; ) {
-                    // A throttled check would count a chunk of up to a whole batch as one row.
-                    context.getCircuitBreaker().statefulThrowExceptionIfTrippedNoThrottleOrYield();
-                    int count = (int) Math.min(hi - lo, target - pending);
-                    while (true) {
-                        try {
-                            final ColumnarRowAppender destination = writer.getColumnarRowAppender();
-                            appender.append(memory, metadata, cursor, writerIndexes, lo, count, writer.getMetadata(), destination);
-                            break;
-                        } catch (CairoException e) {
-                            if (!isAdaptive || !e.isOutOfMemory()) {
-                                throw e;
-                            }
-                            if (writer.getUncommittedRowCount() > 0) {
-                                writer.commitWithRoleFence(context.getCairoEngine(), false);
-                                if (onIntermediateCommit != null) {
-                                    onIntermediateCommit.run();
+        final boolean prevDeferErrorClose = QueryProgress.setDeferPageFrameErrorClose(cursor, true);
+        try {
+            // A source ordering guarantee applies only when this starts a fresh transaction.
+            if (isFreshTransaction) {
+                writer.setBatchOrdered(ordered);
+                writer.setBatchAdaptive(isAdaptive);
+            }
+            try (
+                    PageFrameAddressCache cache = new PageFrameAddressCache();
+                    PageFrameMemoryPool pool = new PageFrameMemoryPool(context.getCairoEngine().getConfiguration());
+                    NativeFrameBatchAppender appender = new NativeFrameBatchAppender()
+            ) {
+                cache.of(metadata, cursor);
+                pool.setMemoryTracker(context.getMemoryTracker());
+                pool.of(cache);
+                PageFrame frame;
+                int frameIndex = 0;
+                while ((frame = cursor.next()) != null) {
+                    cache.add(frameIndex, frame);
+                    final PageFrameMemory memory = pool.navigateTo(frameIndex++);
+                    final long frameRows = frame.isExactRowCount() ? frame.getPartitionHi() - frame.getPartitionLo() : memory.getRowCount();
+                    if (frameRows == 0) {
+                        continue;
+                    }
+                    if (frameRows > Integer.MAX_VALUE) {
+                        throw CairoException.nonCritical().put("SQL batch frame exceeds row limit [rows=").put(frameRows).put(']');
+                    }
+                    for (int lo = 0, hi = (int) frameRows; lo < hi; ) {
+                        // A throttled check would count a chunk of up to a whole batch as one row.
+                        context.getCircuitBreaker().statefulThrowExceptionIfTrippedNoThrottleOrYield();
+                        int count = (int) Math.min(hi - lo, target - pending);
+                        while (true) {
+                            try {
+                                final ColumnarRowAppender destination = writer.getColumnarRowAppender();
+                                appender.append(memory, metadata, cursor, writerIndexes, lo, count, writer.getMetadata(), destination);
+                                break;
+                            } catch (CairoException e) {
+                                if (!isAdaptive || !e.isOutOfMemory()) {
+                                    throw e;
                                 }
-                                if (pending > 0) {
-                                    target = Math.min(target, Math.max(pending, count));
+                                if (writer.getUncommittedRowCount() > 0) {
+                                    writer.commitWithRoleFence(context.getCairoEngine(), false);
+                                    if (onIntermediateCommit != null) {
+                                        onIntermediateCommit.run();
+                                    }
+                                    if (pending > 0) {
+                                        target = Math.min(target, Math.max(pending, count));
+                                        cleanCommits = 0;
+                                        isClimbing = false;
+                                    }
+                                    pending = 0;
+                                    writer.setBatchOrdered(ordered);
+                                } else if (count > 1) {
+                                    count = (count + 1) >>> 1;
+                                    target = Math.min(target, count);
                                     cleanCommits = 0;
                                     isClimbing = false;
+                                } else {
+                                    throw e;
                                 }
-                                pending = 0;
-                                writer.setBatchOrdered(ordered);
-                            } else if (count > 1) {
-                                count = (count + 1) >>> 1;
-                                target = Math.min(target, count);
+                            }
+                        }
+                        lo += count;
+                        rows += count;
+                        pending += count;
+                        if (pending >= target) {
+                            writer.commitWithRoleFence(context.getCairoEngine(), false);
+                            if (onIntermediateCommit != null) {
+                                onIntermediateCommit.run();
+                            }
+                            pending = 0;
+                            writer.setBatchOrdered(ordered);
+                            if (isAdaptive && target < maxTarget && (isClimbing || ++cleanCommits == 16)) {
+                                target = target >= maxTarget - target ? maxTarget : target * 2;
                                 cleanCommits = 0;
-                                isClimbing = false;
-                            } else {
-                                throw e;
+                                isClimbing = true;
                             }
                         }
                     }
-                    lo += count;
-                    rows += count;
-                    pending += count;
-                    if (pending >= target) {
-                        writer.commitWithRoleFence(context.getCairoEngine(), false);
-                        if (onIntermediateCommit != null) {
-                            onIntermediateCommit.run();
-                        }
-                        pending = 0;
-                        writer.setBatchOrdered(ordered);
-                        if (isAdaptive && target < maxTarget && (isClimbing || ++cleanCommits == 16)) {
-                            target = target >= maxTarget - target ? maxTarget : target * 2;
-                            cleanCommits = 0;
-                            isClimbing = true;
-                        }
+                    if (frameIndex == 1024) {
+                        // Appends retain no frame addresses. Bound descriptor/decoder bookkeeping for long imports.
+                        pool.releaseQueryResources();
+                        cache.of(metadata, cursor);
+                        pool.setMemoryTracker(context.getMemoryTracker());
+                        pool.of(cache);
+                        frameIndex = 0;
                     }
                 }
-                if (frameIndex == 1024) {
-                    // Appends retain no frame addresses. Bound descriptor/decoder bookkeeping for long imports.
-                    pool.releaseQueryResources();
-                    cache.of(metadata, cursor);
-                    pool.setMemoryTracker(context.getMemoryTracker());
-                    pool.of(cache);
-                    frameIndex = 0;
-                }
             }
+        } catch (Throwable th) {
+            // pool.close() has already released any MemoryTracker bytes before cursor.close() unregisters the query.
+            QueryProgress.recordFailure(cursor, th);
+            throw th;
+        } finally {
+            QueryProgress.setDeferPageFrameErrorClose(cursor, prevDeferErrorClose);
         }
         return rows;
     }

@@ -48,6 +48,8 @@ import io.questdb.cutlass.line.tcp.LineTcpParser;
 import io.questdb.cutlass.line.tcp.SymbolCache;
 import io.questdb.cutlass.line.tcp.TableStructureAdapter;
 import io.questdb.cutlass.line.tcp.WalTableUpdateDetails;
+import io.questdb.log.Log;
+import io.questdb.log.LogFactory;
 import io.questdb.std.LowerCaseUtf8SequenceObjHashMap;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
@@ -65,6 +67,7 @@ import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
 
 public class LineHttpTudCache implements QuietCloseable {
+    private static final Log LOG = LogFactory.getLog(LineHttpTudCache.class);
     // Clients give up after a few seconds and send the request again, so the server has to answer before that.
     private static final long MAX_WAIT_NANOS = 3_000_000_000L;
     private final boolean autoCreateNewColumns;
@@ -151,16 +154,25 @@ public class LineHttpTudCache implements QuietCloseable {
 
     public void clear() {
         ObjList<Utf8Sequence> keys = tableUpdateDetails.keys();
-        for (int i = 0, n = keys.size(); i < n; i++) {
-            Utf8Sequence tableName = tableUpdateDetails.keys().get(i);
-            WalTableUpdateDetails tud = tableUpdateDetails.get(tableName);
-            if (distressed) {
-                Misc.free(tud);
-            } else {
-                tud.rollback();
+        if (!distressed) {
+            for (int i = 0, n = keys.size(); i < n; i++) {
+                Utf8Sequence tableName = keys.getQuick(i);
+                WalTableUpdateDetails tud = tableUpdateDetails.get(tableName);
+                try {
+                    tud.rollback();
+                } catch (Throwable th) {
+                    LOG.error().$("could not rollback [table=").$(tableName).$(", e=").$(th).I$();
+                    distressed = true;
+                    break;
+                }
             }
         }
         if (distressed) {
+            for (int i = 0, n = keys.size(); i < n; i++) {
+                Utf8Sequence tableName = keys.getQuick(i);
+                WalTableUpdateDetails tud = tableUpdateDetails.get(tableName);
+                freeDiscardedTud(tableName, tud);
+            }
             tableUpdateDetails.clear();
             distressed = false;
         }
@@ -173,17 +185,10 @@ public class LineHttpTudCache implements QuietCloseable {
     @Override
     public void close() {
         // Close happens when HTTP connection is closed
-        ObjList<Utf8Sequence> keys = tableUpdateDetails.keys();
-        for (int i = 0, n = keys.size(); i < n; i++) {
-            Utf8Sequence tableName = tableUpdateDetails.keys().get(i);
-            WalTableUpdateDetails tud = tableUpdateDetails.get(tableName);
-            Misc.free(tud);
-        }
-        tableUpdateDetails.clear();
-        stagedBatch.clear();
-        droppedTuds.clear();
-        Misc.free(ddlMem);
-        Misc.free(path);
+        reset();
+        Throwable cleanupFailure = Misc.freeBestEffort(null, ddlMem);
+        cleanupFailure = Misc.freeBestEffort(cleanupFailure, path);
+        CairoException.rethrowCleanupFailure(cleanupFailure);
     }
 
     public void commitAll() throws Throwable {
@@ -220,7 +225,7 @@ public class LineHttpTudCache implements QuietCloseable {
             } else {
                 // Table was renamed, we need to evict this TUD from cache
                 tableUpdateDetails.removeAt(key);
-                Misc.free(tud);
+                freeDiscardedTud(tud.getTableNameUtf8(), tud);
                 // continue and re-create the tud
                 key = -key - 1;
             }
@@ -269,13 +274,16 @@ public class LineHttpTudCache implements QuietCloseable {
     public void reset() {
         ObjList<Utf8Sequence> keys = tableUpdateDetails.keys();
         for (int i = 0, n = keys.size(); i < n; i++) {
-            Utf8Sequence tableName = tableUpdateDetails.keys().get(i);
+            Utf8Sequence tableName = keys.getQuick(i);
             WalTableUpdateDetails tud = tableUpdateDetails.get(tableName);
-            Misc.free(tud);
+            freeDiscardedTud(tableName, tud);
         }
         tableUpdateDetails.clear();
+        distressed = false;
         stagedBatch.clear();
         droppedTuds.clear();
+        fd = -1;
+        waitedNanos = 0;
     }
 
     public void setDistressed() {
@@ -349,7 +357,7 @@ public class LineHttpTudCache implements QuietCloseable {
 
                 if (tud.isDropped()) {
                     tableUpdateDetails.remove(tableName);
-                    Misc.free(tud);
+                    freeDiscardedTud(tableName, tud);
                     droppedTableFound = true;
                     break;
                 }
@@ -379,6 +387,18 @@ public class LineHttpTudCache implements QuietCloseable {
                 }
                 droppedTuds.add(tud);
             }
+        }
+    }
+
+    private void freeDiscardedTud(Utf8Sequence tableName, WalTableUpdateDetails tud) {
+        try {
+            Misc.free(tud);
+        } catch (Throwable th) {
+            // Closing a discarded writer rolls back its buffered rows -- real file IO that can fail
+            // on ENOSPC/EIO. Absorb so cleanup loops free remaining writers and reset cache state.
+            final String msg = th.getMessage();
+            LOG.error().$("could not close discarded writer [table=").$(tableName)
+                    .$(", e=").$safe(msg).I$();
         }
     }
 
@@ -481,16 +501,19 @@ public class LineHttpTudCache implements QuietCloseable {
     }
 
     private void removeDroppedTuds() {
-        for (int i = 0, n = droppedTuds.size(); i < n; i++) {
-            final WalTableUpdateDetails tud = droppedTuds.getQuick(i);
-            tud.setIsDropped();
-            final Utf8Sequence tableName = tud.getTableNameUtf8();
-            if (tableUpdateDetails.get(tableName) == tud) {
-                tableUpdateDetails.remove(tableName);
-                Misc.free(tud);
+        try {
+            for (int i = 0, n = droppedTuds.size(); i < n; i++) {
+                final WalTableUpdateDetails tud = droppedTuds.getQuick(i);
+                tud.setIsDropped();
+                final Utf8Sequence tableName = tud.getTableNameUtf8();
+                if (tableUpdateDetails.get(tableName) == tud) {
+                    tableUpdateDetails.remove(tableName);
+                    freeDiscardedTud(tableName, tud);
+                }
             }
+        } finally {
+            droppedTuds.clear();
         }
-        droppedTuds.clear();
     }
 
     // commitAll() commits WAL tables one at a time and undoes none, so a view whose commit refuses the request's

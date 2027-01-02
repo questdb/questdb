@@ -155,6 +155,36 @@ public class LineHttpTudCacheTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testClearFreesRemainingWritersWhenFirstRollbackFailsOnMmap() throws Exception {
+        // Under default NOSYNC, a WAL table with an inline-only VARCHAR column has an unallocated .d file,
+        // so rollback0() -> dataMem.jumpTo(0) calls mmap(). When that mmap fails (MAP_FAILED / ENOSPC),
+        // clear() must not throw, must distress and free all remaining cached writers, and leave the cache reusable.
+        final RollbackFaultFacade ff = new RollbackFaultFacade();
+        assertMemoryLeak(ff, () -> {
+            execute("CREATE TABLE w_var (v VARCHAR, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("CREATE TABLE w_other (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            try (IlpRequest request = new IlpRequest()) {
+                request.append(AllowAllSecurityContext.INSTANCE, "w_var v=\"abc\" 1000000");
+                request.append(AllowAllSecurityContext.INSTANCE, "w_other x=1i 1000000");
+                Assert.assertEquals(2, engine.getBusyWalWriterCount());
+
+                ff.faultThread = Thread.currentThread();
+                request.clear();
+                Assert.assertEquals(1, ff.faultCount.get());
+                Assert.assertEquals("all cached writers must be released after a rollback fault", 0, engine.getBusyWalWriterCount());
+
+                // Follow-up request on the same cache succeeds for both tables.
+                request.append(AllowAllSecurityContext.INSTANCE, "w_var v=\"ok\" 2000000");
+                request.append(AllowAllSecurityContext.INSTANCE, "w_other x=2i 2000000");
+                request.commitAll();
+            }
+            drainWalQueue();
+            assertRowCount("w_var", 1);
+            assertRowCount("w_other", 1);
+        });
+    }
+
+    @Test
     public void testCommitAllAuthorizesViewBeforeValidating() throws Exception {
         // The commit authorizes an insert before its validator reads the view's frozen zone. The check commitAll()
         // runs ahead of the first commit keeps that order, so an identity without INSERT on the view gets its
@@ -547,9 +577,39 @@ public class LineHttpTudCacheTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testResetAndCloseContinuePastFailingWriterClose() throws Exception {
+        final RollbackFaultFacade ff = new RollbackFaultFacade();
+        assertMemoryLeak(ff, () -> {
+            execute("CREATE TABLE w_var (v VARCHAR, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("CREATE TABLE w_other (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+
+            // 1. reset() absorbs first writer close failure (MAP_FAILED in rollback0) and still frees the second writer.
+            try (IlpRequest request = new IlpRequest()) {
+                request.append(AllowAllSecurityContext.INSTANCE, "w_var v=\"abc\" 1000000");
+                request.append(AllowAllSecurityContext.INSTANCE, "w_other x=1i 1000000");
+                Assert.assertEquals(2, engine.getBusyWalWriterCount());
+
+                ff.faultThread = Thread.currentThread();
+                request.cache.reset();
+                Assert.assertEquals("injected mmap fault must fire inside reset()", 1, ff.faultCount.get());
+                Assert.assertEquals(0, engine.getBusyWalWriterCount());
+            }
+
+            // 2. close() absorbs first writer close failure and still frees the second writer and native resources.
+            try (IlpRequest request = new IlpRequest()) {
+                request.append(AllowAllSecurityContext.INSTANCE, "w_var v=\"def\" 2000000");
+                request.append(AllowAllSecurityContext.INSTANCE, "w_other x=2i 2000000");
+                Assert.assertEquals(2, engine.getBusyWalWriterCount());
+
+                ff.faultThread = Thread.currentThread();
+            }
+            Assert.assertEquals("injected mmap fault must fire inside close()", 2, ff.faultCount.get());
+            Assert.assertEquals(0, engine.getBusyWalWriterCount());
+        });
+    }
+
+    @Test
     public void testResetAndDistressedClearReleaseFreedEntries() throws Exception {
-        // Only writer closes that succeed: when a free throws, reset() and clear() stop at
-        // that entry and do not clear the table map.
         assertMemoryLeak(() -> {
             final LineHttpProcessorConfiguration lineConfig =
                     new DefaultHttpServerConfiguration.DefaultLineHttpProcessorConfiguration(configuration);

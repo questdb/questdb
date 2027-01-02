@@ -499,32 +499,34 @@ public class WalPurgeJob extends SynchronizedJob implements Closeable {
                     throw ex;
                 }
                 final long safeToPurgeTxn = getSafeToPurgeUpToTxn(txReader.getSeqTxn());
-                if (tableToken.isDelta()) {
-                    engine.getWalTxnTypeHandler().purgeDeltaEvents(engine, tableToken, safeToPurgeTxn);
-                }
-                LOG.debug().$("checking outstanding WAL transactions [table=").$(tableToken)
-                        .$(", writerTxn=").$(safeToPurgeTxn)
-                        .I$();
+                try {
+                    if (tableToken.isDelta()) {
+                        engine.getWalTxnTypeHandler().purgeDeltaEvents(engine, tableToken, safeToPurgeTxn);
+                    }
+                    LOG.debug().$("checking outstanding WAL transactions [table=").$(tableToken)
+                            .$(", writerTxn=").$(safeToPurgeTxn)
+                            .I$();
 
-                TableSequencerAPI tableSequencerAPI = engine.getTableSequencerAPI();
-                try (TransactionLogCursor transactionLogCursor = tableSequencerAPI.getCursor(tableToken, safeToPurgeTxn)) {
-                    int txnPartSize = transactionLogCursor.getPartitionSize();
-                    long currentSeqPart = getCurrentSeqPart(safeToPurgeTxn, txnPartSize);
-                    logic.trackCurrentSeqPart(currentSeqPart);
-                    long backupLockedSeqTxn = engine.getBackupSeqPartLock().getLockedSeqTxn(tableToken);
-                    long backupLockedPart = (backupLockedSeqTxn > 0 && txnPartSize > 0)
-                            ? (backupLockedSeqTxn - 1) / txnPartSize
-                            : -1;
-                    logic.trackBackupLockedPart(backupLockedPart);
-                    while (onDiskWalIDSet.size() > 0 && transactionLogCursor.hasNext()) {
-                        int walId = transactionLogCursor.getWalId();
-                        if (onDiskWalIDSet.remove(walId) != -1) {
-                            int segmentId = transactionLogCursor.getSegmentId();
-                            logic.trackNextToApplySegment(walId, segmentId);
+                    TableSequencerAPI tableSequencerAPI = engine.getTableSequencerAPI();
+                    try (TransactionLogCursor transactionLogCursor = tableSequencerAPI.getCursor(tableToken, safeToPurgeTxn)) {
+                        int txnPartSize = transactionLogCursor.getPartitionSize();
+                        long currentSeqPart = getCurrentSeqPart(safeToPurgeTxn, txnPartSize);
+                        logic.trackCurrentSeqPart(currentSeqPart);
+                        long backupLockedSeqTxn = engine.getBackupSeqPartLock().getLockedSeqTxn(tableToken);
+                        long backupLockedPart = (backupLockedSeqTxn > 0 && txnPartSize > 0)
+                                ? (backupLockedSeqTxn - 1) / txnPartSize
+                                : -1;
+                        logic.trackBackupLockedPart(backupLockedPart);
+                        while (onDiskWalIDSet.size() > 0 && transactionLogCursor.hasNext()) {
+                            int walId = transactionLogCursor.getWalId();
+                            if (onDiskWalIDSet.remove(walId) != -1) {
+                                int segmentId = transactionLogCursor.getSegmentId();
+                                logic.trackNextToApplySegment(walId, segmentId);
+                            }
                         }
                     }
                 } catch (CairoException e) {
-                    if (e.isTableDropped()) {
+                    if (e.isTableDropped() || engine.isTableDropped(tableToken)) {
                         // there was a race, we lost
                         return true;
                     } else if (engine.isClosing()) {
