@@ -765,6 +765,8 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         this.lastWalCommitTimestampMicros = configuration.getMicrosecondClock().getTicks();
         this.isInCtorRecovery = true;
         try {
+            this.lockFd = -1;
+            cairoEngine.throwIfDurabilityFailed();
             this.path = new Path();
             path.of(root);
             this.pathRootSize = configuration.getDbLogName() == null ? path.size() : 0;
@@ -775,8 +777,6 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             this.pathSize = path.size();
             if (lock) {
                 lock();
-            } else {
-                this.lockFd = -1;
             }
 
             this.ddlMem = Vm.getCMARWInstance();
@@ -983,8 +983,24 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             // populated. Anything that throws above reaches doClose(false) with them only partly built.
             this.fullyConstructed = true;
         } catch (Throwable e) {
-            doClose(false);
-            throw e;
+            Throwable primary = e;
+            if (engine.isDataSyncFailureFatal(e)) {
+                distressed = true;
+                // Poison now, throw after doClose(): fail-stop must not strand the table lock, fds and memory.
+                final CairoError fatal = engine.poisonOnDataSyncFailure(e);
+                if (fatal != null) {
+                    primary = fatal;
+                }
+            }
+            try {
+                doClose(false);
+            } catch (Throwable closeEx) {
+                primary = Misc.foldCleanupFailurePreferringError(primary, closeEx);
+            }
+            if (primary instanceof Error err) {
+                throw err;
+            }
+            throw (RuntimeException) primary;
         } finally {
             this.isInCtorRecovery = false;
         }
@@ -1170,7 +1186,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         long columnNameTxn = getTxn();
         LOG.info()
                 .$("adding column '").$safe(columnName)
-                .$('[').$(ColumnType.nameOf(columnType)).$("], columnName txn ").$(columnNameTxn)
+                .$('[').$safe(ColumnType.nameOf(columnType)).$("], columnName txn ").$(columnNameTxn)
                 .$(" to ").$substr(pathRootSize, path)
                 .$();
 
@@ -1274,11 +1290,11 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
 
         final int existingType = columnMetadata.getColumnType();
         LOG.info().$("adding index to '").$safe(columnName).$("' [")
-                .$(ColumnType.nameOf(existingType)).$(", path=").$substr(pathRootSize, path).I$();
+                .$safe(ColumnType.nameOf(existingType)).$(", path=").$substr(pathRootSize, path).I$();
 
         if (!ColumnType.isSymbol(existingType)) {
             LOG.error().$("cannot create index for [column='").$safe(columnName)
-                    .$(", type=").$(ColumnType.nameOf(existingType))
+                    .$(", type=").$safe(ColumnType.nameOf(existingType))
                     .$(", path=").$substr(pathRootSize, path).I$();
             throw CairoException.invalidMetadataRecoverable("cannot create index, column type is not SYMBOL", columnName);
         }
@@ -1347,7 +1363,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         }
         // ADD INDEX is in the WAL: a replay from an earlier save point repeats the repair, no save point is needed
         finishPartitionReindexes(false);
-        LOG.info().$("ADDED index to '").$safe(columnName).$('[').$(ColumnType.nameOf(existingType))
+        LOG.info().$("ADDED index to '").$safe(columnName).$('[').$safe(ColumnType.nameOf(existingType))
                 .$("]' to ").$substr(pathRootSize, path).$();
     }
 
@@ -1416,7 +1432,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                 commitSeqTxn(seqTxn);
                 LOG.info().$("tolerated WAL command failure [table=").$(tableToken)
                         .$(", seqTxn=").$(seqTxn)
-                        .$(", command=").$(TableWriterTask.getCommandName(operation.getCmdType()))
+                        .$(", command=").$safe(TableWriterTask.getCommandName(operation.getCmdType()))
                         .$(", error=").$safe(ex.getFlyweightMessage())
                         .$(", errno=").$(ex.getErrno())
                         .I$();
@@ -1727,7 +1743,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                                     distressed = true;
                                     engine.handleDataSyncFailure(t);
                                 }
-                                LOG.error().$("failed to generate parquet metadata [path=").$(path).$(", error=").$(t.getMessage()).I$();
+                                LOG.error().$("failed to generate parquet metadata [path=").$(path).$(", error=").$safe(t.getMessage()).I$();
                                 ff.remove(path.$());
                                 return AttachDetachStatus.ATTACH_ERR_GENERATE_PM_FILE;
                             } finally {
@@ -2007,8 +2023,8 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             tombstoneCoveredColumnInOtherIndexes(metadata.getColumnMetadata(existingColIndex).getWriterIndex());
 
             LOG.info().$("converting column [table=").$(tableToken).$(", column=").$safe(columnName)
-                    .$(", from=").$(ColumnType.nameOf(existingType))
-                    .$(", to=").$(ColumnType.nameOf(newType)).I$();
+                    .$(", from=").$safe(ColumnType.nameOf(existingType))
+                    .$(", to=").$safe(ColumnType.nameOf(newType)).I$();
 
             boolean isDedupKey = metadata.isDedupKey(existingColIndex);
             if (isDedupKey) {
@@ -2146,7 +2162,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             // It is possible in concurrent schema modification that SQL compiler allowed
             // this alter, but by the time it is applied, the colum type has changed.
             LOG.error().$("cannot symbol capacity, column is not symbol [table=").$(tableToken)
-                    .$(", column=").$safe(columnName).$(", columnType=").$(ColumnType.nameOf(existingType)).I$();
+                    .$(", column=").$safe(columnName).$(", columnType=").$safe(ColumnType.nameOf(existingType)).I$();
             return;
         }
 
@@ -2282,8 +2298,18 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
 
     public void closeActivePartition(boolean truncate) {
         LOG.debug().$("closing last partition [table=").$(tableToken).I$();
-        closeAppendMemoryTruncate(truncate);
-        freeIndexers(truncate);
+        Throwable closeError = null;
+        try {
+            closeAppendMemoryTruncate(truncate);
+        } catch (Throwable th) {
+            closeError = th;
+        }
+        try {
+            freeIndexers(truncate && !distressed && !engine.isDurabilityFailed());
+        } catch (Throwable th) {
+            closeError = recordCloseFailure(closeError, th);
+        }
+        CairoException.rethrowCleanupFailure(closeError);
     }
 
     public void closeWalSegmentFiles() {
@@ -2612,7 +2638,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         other.trimTo(pathSize);
 
         LOG.info().$("swapping in compacted parquet partition [table=").$(tableToken)
-                .$(", dir=").$(formatPartitionForTimestamp(partitionTimestamp, newNameTxn))
+                .$(", dir=").$safe(formatPartitionForTimestamp(partitionTimestamp, newNameTxn))
                 .$(", parquetFileSize=").$size(newParquetFileSize)
                 .$(", aroundOpenTransaction=").$(isInTransaction)
                 .I$();
@@ -3675,7 +3701,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                 if (i > 0) {
                     logRec.$(',');
                 }
-                logRec.$safe(getColumnNameSafe(dedupColIndex)).$(':').$(ColumnType.nameOf(columnType));
+                logRec.$safe(getColumnNameSafe(dedupColIndex)).$(':').$safe(ColumnType.nameOf(columnType));
             }
         } finally {
             logRec.I$();
@@ -5374,7 +5400,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             try (MetadataCacheWriter metadataRW = engine.getMetadataCache().writeLock()) {
                 metadataRW.hydrateTable(metadata);
             }
-            LOG.info().$("REMOVED column '").$safe(name).$('[').$(ColumnType.nameOf(type)).$("]' from ").$substr(pathRootSize, path).$();
+            LOG.info().$("REMOVED column '").$safe(name).$('[').$safe(ColumnType.nameOf(type)).$("]' from ").$substr(pathRootSize, path).$();
         } catch (CairoError err) {
             throw err;
         } catch (Throwable th) {
@@ -5449,7 +5475,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         String columnName = metadata.getColumnName(index);
 
         LOG.info().$("renaming column '").$safe(columnName).$('[')
-                .$(ColumnType.nameOf(type)).$("]' to '").$safe(newName)
+                .$safe(ColumnType.nameOf(type)).$("]' to '").$safe(newName)
                 .$("' in ").$substr(pathRootSize, path).$();
 
         commit();
@@ -5643,6 +5669,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             } catch (Throwable e) {
                 LOG.critical().$("could not perform rollback [table=").$(tableToken).$(", msg=").$(e).I$();
                 distressed = true;
+                engine.handleDataSyncFailure(e);
             }
             // If it's a manual rollback call, throw exception to indicate that the rollback was not successful
             // and the writer must be closed.
@@ -6244,7 +6271,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         other.trimTo(pathSize);
 
         LOG.info().$("swapping in composite partition rewrite [table=").$(tableToken)
-                .$(", dir=").$(formatPartitionForTimestamp(partitionTimestamp, newNameTxn))
+                .$(", dir=").$safe(formatPartitionForTimestamp(partitionTimestamp, newNameTxn))
                 .$(", liveRows=").$(liveRows)
                 .$(", aroundOpenTransaction=").$(isInTransaction)
                 .I$();
@@ -7866,7 +7893,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         if (isRenamed) {
             if (ff.rename(path.$(), detachedPath.$()) != FILES_RENAME_OK) {
                 final String nextStep = tableToken.isWal() ? "RESUME WAL" : "attach again";
-                LOG.critical().$("could not restore detached partition dir, rename it by hand, then ").$(nextStep)
+                LOG.critical().$("could not restore detached partition dir, rename it by hand, then ").$safe(nextStep)
                         .$(" [errno=").$(ff.errno()).$(", from=").$(path).$(", to=").$(detachedPath).I$();
                 return false;
             }
@@ -8056,7 +8083,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                     // but it exists in the target table.
                     LOG.info().$("detached partition has column deleted while the table has the same column alive [tableName=").$(tableToken)
                             .$(", column=").$safe(columnName)
-                            .$(", columnType=").$(ColumnType.nameOf(tableColType))
+                            .$(", columnType=").$safe(ColumnType.nameOf(tableColType))
                             .I$();
                     columnVersionWriter.upsertColumnTop(partitionTimestamp, colIdx, partitionSize);
                 } else {
@@ -8653,37 +8680,69 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
      * Closes the partition {@code columns[]} is currently mapping, positioning each column at {@code size} first.
      */
     private void closeActivePartition(long size, boolean composite) {
-        for (int i = 0; i < columnCount; i++) {
-            if (composite) {
-                MemoryMA primary = getPrimaryColumn(i);
-                if (primary != null) {
-                    primary.close(false);
-                }
-                MemoryMA secondary = getSecondaryColumn(i);
-                if (secondary != null) {
-                    secondary.close(false);
-                }
-            } else {
-                setColumnAppendPosition(i, size, false);
-                Misc.free(getPrimaryColumn(i));
-                Misc.free(getSecondaryColumn(i));
+        Throwable closeError = null;
+        if (composite) {
+            try {
+                closeAppendMemoryTruncate(false);
+            } catch (Throwable th) {
+                closeError = th;
             }
+        } else {
+            for (int i = 0; i < columnCount; i++) {
+                boolean isPositioned = false;
+                if (!distressed && !engine.isDurabilityFailed()) {
+                    try {
+                        setColumnAppendPosition(i, size, false);
+                        isPositioned = true;
+                    } catch (Throwable th) {
+                        closeError = recordCloseFailure(closeError, th);
+                    }
+                }
+                // Check !distressed && !engine.isDurabilityFailed() inside closeColumnBestEffort() per MemoryMA so a
+                // primary column msync EIO that poisons durability prevents truncating its paired secondary column.
+                closeError = closeColumnBestEffort(closeError, getPrimaryColumn(i), isPositioned);
+                closeError = closeColumnBestEffort(closeError, getSecondaryColumn(i), isPositioned);
+            }
+            forgetLastOpenPartition();
         }
-        // composite: same rationale as the columns[] branch above - the composite executor already
-        // rewrote these columns' index files through its own writer, so a follower left open across the
-        // promotion must not size-truncate them back down to its stale, pre-promotion sizes.
-        releaseIndexerWriters(!composite);
-        forgetLastOpenPartition();
+        try {
+            // composite: same rationale as the columns[] branch above - the composite executor already
+            // rewrote these columns' index files through its own writer, so a follower left open across the
+            // promotion must not size-truncate them back down to its stale, pre-promotion sizes.
+            releaseIndexerWriters(!composite && !distressed && !engine.isDurabilityFailed());
+        } catch (Throwable th) {
+            closeError = recordCloseFailure(closeError, th);
+        }
+        CairoException.rethrowCleanupFailure(closeError);
     }
 
     private void closeAppendMemoryTruncate(boolean truncate) {
+        Throwable closeError = null;
         for (int i = 0, n = columns.size(); i < n; i++) {
-            MemoryMA m = columns.getQuick(i);
-            if (m != null) {
-                m.close(truncate);
-            }
+            closeError = closeColumnBestEffort(closeError, columns.getQuick(i), truncate);
         }
         forgetLastOpenPartition();
+        CairoException.rethrowCleanupFailure(closeError);
+    }
+
+    private @Nullable Throwable closeColumnBestEffort(@Nullable Throwable closeError, @Nullable MemoryMA mem, boolean truncate) {
+        if (mem != null) {
+            try {
+                mem.close(truncate && !distressed && !engine.isDurabilityFailed());
+            } catch (Throwable th) {
+                return recordCloseFailure(closeError, th);
+            }
+        }
+        return closeError;
+    }
+
+    private @Nullable Throwable closeColumnsNoTruncate(@Nullable Throwable closeError) {
+        if (columns != null) {
+            for (int i = 0, n = columns.size(); i < n; i++) {
+                closeError = closeColumnBestEffort(closeError, columns.getQuick(i), false);
+            }
+        }
+        return closeError;
     }
 
     private void closeDeferredPostingSealPurges() {
@@ -8708,7 +8767,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             if (!spilled && (currentTableTxn < 0 || task.getToTableTxn() <= currentTableTxn)) {
                 LOG.critical()
                         .$("posting seal-purge deferred entry dropped on writer close [table=").$(tableToken)
-                        .$(", indexName=").$(task.getIndexColumnName())
+                        .$(", indexName=").$safe(task.getIndexColumnName())
                         .$(", postingColumnNameTxn=").$(task.getPostingColumnNameTxn())
                         .$(", sealTxn=").$(task.getSealTxn())
                         .I$();
@@ -9220,7 +9279,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
 
         final long e = geometry.getE(partitionIndex);
         LOG.info().$("compacting partition, REWRITE [table=").$(tableToken)
-                .$(", dir=").$(formatPartitionForTimestamp(partitionTs, srcNameTxn))
+                .$(", dir=").$safe(formatPartitionForTimestamp(partitionTs, srcNameTxn))
                 .$(", pieces=").$(pieceCount)
                 .$(", liveRows=").$(liveRows)
                 .$(", deadRows=").$(e - liveRows)
@@ -10968,7 +11027,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             return false;
         }
         LOG.info().$("discarded WAL lag, its transactions apply again from the WAL [table=").$(tableToken)
-                .$(", reason=").$(reason)
+                .$(", reason=").$safe(reason)
                 .$(", seqTxn=").$(txWriter.getSeqTxn())
                 .$(", lagTxnCount=").$(lagTxnCount)
                 .$(", lagRowCount=").$(lagRowCount)
@@ -11040,188 +11099,222 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
     }
 
     private void doClose(boolean truncate) {
-        if (truncate && !distressed) {
-            // freeColumns(true) below truncates every open columns[] file to its append offset, after the
-            // _txn state needed to judge that offset has already been freed.
-            checkDebugTruncatingCloseSafe();
-        }
-        // A composite last partition's columns[] mapping goes stale: the frame executor grows the real file through its
-        // own fd. A merge-append table keeps columns[] closed altogether, so anything left open there is stale by
-        // definition, and truncating it would cut rows the executor wrote.
-        if (truncate && !distressed && (isLastPartitionComposite() || isMergeAppendTable())) {
-            for (int i = 0; i < columnCount; i++) {
-                if (metadata.getColumnType(i) > 0) {
-                    getPrimaryColumn(i).close(false);
-                    MemoryMA secondary = getSecondaryColumn(i);
-                    if (secondary != null) {
-                        secondary.close(false);
+        Throwable closeError = null;
+        boolean tx = false;
+        try {
+            // Run the lifecycle manager's pre-free hook before freeing anything. The writer pool
+            // drains in-flight async-command publishers here so a direct destroy() (the WAL
+            // drop-table purge path) cannot free the command queue underneath a publisher
+            // mid-serialize and crash the JVM with a SIGSEGV. The default hook is a no-op.
+            lifecycleManager.onBeforeClose();
+            if (truncate && !distressed) {
+                // freeColumns(true) below truncates every open columns[] file to its append offset, after the
+                // _txn state needed to judge that offset has already been freed.
+                checkDebugTruncatingCloseSafe();
+            }
+            // A writer that gives the table up after a failed commit must not leave that commit's _cv published, see
+            // rollbackColumnVersionOfFailedCommit(). The drop path and a half-built writer close with truncate false.
+            boolean isStalePartition = false;
+            if (truncate && distressed) {
+                try {
+                    rollbackColumnVersionOfFailedCommit();
+                } catch (Throwable th) {
+                    closeError = recordCloseFailure(closeError, th);
+                }
+            } else if (truncate && (isLastPartitionComposite() || isMergeAppendTable())) {
+                isStalePartition = true;
+                // A composite last partition's columns[] mapping goes stale: the frame executor grows the real file
+                // through its own fd. A merge-append table keeps columns[] closed altogether, so anything left open
+                // there is stale by definition, and truncating it would cut rows the executor wrote. Close every
+                // column best-effort without truncating before compositeFrameCache/txWriter teardown so a failing
+                // msync still poisons durability and completes the full doClose() cleanup.
+                closeError = closeColumnsNoTruncate(closeError);
+            }
+            // destroy() may have already closed everything
+            tx = inTransaction();
+            // A graceful close of a healthy adaptive WAL writer folds the committed tail into a final epoch, so a
+            // clean restart lands on the committed frontier with nothing to replay. The tail includes a commit made
+            // without a WAL transaction (a storage policy change through the writer), seen as a txn the newest save
+            // point does not hold: no replay can redo it, so a restart would undo it. It runs before the teardown
+            // below, while txWriter, columnVersionWriter and the sequencer are open (CairoEngine.close frees the
+            // writer pool before the sequencer and the scoreboard). A distressed or rolled-back writer, the drop
+            // path included, publishes no epoch over state that may be torn or about to be deleted. A negative
+            // epoch interval turns the tail epoch off, as in the apply job, but not an owed one: that covers a
+            // change no WAL replay can redo. Best effort: a failure leaves the tail to the next start's WAL replay.
+            //
+            // fullyConstructed keeps a half-built writer out: the constructor's catch calls doClose() with the
+            // columns, symbol map writers and indexers only partly populated, and advanceDurableEpoch() would walk
+            // them. Keep both this guard and the Throwable catch below: the catch stops anything the epoch throws
+            // from escaping doClose() and masking the constructor's real exception; the guard stops the walk.
+            //
+            // A failed fsync in the epoch or the seal-purge spill below stays fatal, but is raised only once this
+            // method has released its resources: every such failure folds into closeError and is rethrown at the end.
+            if (fullyConstructed
+                    && !distressed
+                    && !engine.isDurabilityFailed()
+                    && configuration.isAdaptiveEpochFlushOnClose()
+                    && enrolledAdaptive) {
+                try {
+                    final SeqTxnTracker tracker = engine.getTableSequencerAPI().getTxnTracker(tableToken);
+                    if (tracker.isDurableEpochOwed()
+                            || (configuration.getAdaptiveEpochIntervalMs() >= 0
+                            && (txWriter.getCommittedSeqTxn() > tracker.getDurableEpochSeqTxn() || getTxn() != tracker.getPinnedEpochTxn()))) {
+                        advanceDurableEpoch(configuration.getMicrosecondClock().getTicks() / 1000L);
+                    }
+                } catch (Throwable e) {
+                    // Throwable, not CairoException | CairoError: a best-effort epoch must never break close().
+                    // Anything it throws would escape doClose(), skip every free below and, on the constructor
+                    // path, mask the real open failure. The closeDeferredPostingSealPurges() guard below does
+                    // the same.
+                    try {
+                        handleBestEffortDurableEpochFailure(e, "writer close");
+                    } catch (CairoError fatal) {
+                        // A data-sync failure is indeterminate (the device may or may not hold the epoch's
+                        // bytes), so handleBestEffortDurableEpochFailure re-raises it after poisoning the
+                        // engine. Unwinding from here would skip every free() below, leaking the writer's fds
+                        // and native memory and stranding the table lock, so the error is deferred: the poison
+                        // and the operator callback have happened and fail-stop is in force; the cleanup
+                        // finishes, then the caller gets the fatal error.
+                        closeError = Misc.foldCleanupFailurePreferringError(closeError, fatal);
+                    }
+                    if (e instanceof Error && !engine.isDataSyncFailureFatal(e)) {
+                        distressed = true;
+                        closeError = Misc.foldCleanupFailurePreferringError(closeError, e);
                     }
                 }
             }
-        }
-        // Run the lifecycle manager's pre-free hook before freeing anything. The writer pool
-        // drains in-flight async-command publishers here so a direct destroy() (the WAL
-        // drop-table purge path) cannot free the command queue underneath a publisher
-        // mid-serialize and crash the JVM with a SIGSEGV. The default hook is a no-op.
-        lifecycleManager.onBeforeClose();
-        // A writer that gives the table up after a failed commit must not leave that commit's _cv published, see
-        // rollbackColumnVersionOfFailedCommit(). The drop path and a half-built writer close with truncate false.
-        if (truncate && distressed) {
-            rollbackColumnVersionOfFailedCommit();
-        }
-        // destroy() may have already closed everything
-        boolean tx = inTransaction();
-        // A graceful close of a healthy adaptive WAL writer folds the committed tail into a final epoch, so a
-        // clean restart lands on the committed frontier with nothing to replay. The tail includes a commit made
-        // without a WAL transaction (a storage policy change through the writer), seen as a txn the newest save
-        // point does not hold: no replay can redo it, so a restart would undo it. It runs before the teardown
-        // below, while txWriter, columnVersionWriter and the sequencer are open (CairoEngine.close frees the
-        // writer pool before the sequencer and the scoreboard). A distressed or rolled-back writer, the drop
-        // path included, publishes no epoch over state that may be torn or about to be deleted. A negative
-        // epoch interval turns the tail epoch off, as in the apply job, but not an owed one: that covers a
-        // change no WAL replay can redo. Best effort: a failure leaves the tail to the next start's WAL replay.
-        //
-        // fullyConstructed keeps a half-built writer out: the constructor's catch calls doClose() with the
-        // columns, symbol map writers and indexers only partly populated, and advanceDurableEpoch() would walk
-        // them. Keep both this guard and the Throwable catch below: the catch stops anything the epoch throws
-        // from escaping doClose() and masking the constructor's real exception; the guard stops the walk.
-        //
-        // A failed fsync in the epoch or the seal-purge spill below stays fatal, but is raised only once this
-        // method has released its resources: the first such failure is kept here and rethrown at the end.
-        CairoError deferredFatal = null;
-        if (fullyConstructed
-                && !distressed
-                && configuration.isAdaptiveEpochFlushOnClose()
-                && enrolledAdaptive) {
+            // Best-effort cleanup that now does I/O: a spill mmap, and a direct
+            // purge-log persist that can open a TableWriter+SqlCompiler. A throw
+            // here would skip every free below and the lock release, leaking the
+            // writer's native memory and stranding the table lock. The I/O leaf
+            // methods already log-and-swallow, but the orchestration around them
+            // is not guarded, so an Error or a future throwing edit could still
+            // escape. Wrap the call to keep doClose's cleanup invariant intact.
             try {
-                final SeqTxnTracker tracker = engine.getTableSequencerAPI().getTxnTracker(tableToken);
-                if (tracker.isDurableEpochOwed()
-                        || (configuration.getAdaptiveEpochIntervalMs() >= 0
-                        && (txWriter.getCommittedSeqTxn() > tracker.getDurableEpochSeqTxn() || getTxn() != tracker.getPinnedEpochTxn()))) {
-                    advanceDurableEpoch(configuration.getMicrosecondClock().getTicks() / 1000L);
+                closeDeferredPostingSealPurges();
+            } catch (Throwable th) {
+                if (engine.isDataSyncFailureFatal(th) || th instanceof Error) {
+                    // Poison at once, throw after the frees below, as the epoch block above does.
+                    closeError = recordCloseFailure(closeError, th);
                 }
-            } catch (Throwable e) {
-                // Throwable, not CairoException | CairoError: a best-effort epoch must never break close().
-                // Anything it throws would escape doClose(), skip every free below and, on the constructor
-                // path, mask the real open failure. The closeDeferredPostingSealPurges() guard below does
-                // the same.
-                try {
-                    handleBestEffortDurableEpochFailure(e, "writer close");
-                } catch (CairoError fatal) {
-                    // A data-sync failure is indeterminate (the device may or may not hold the epoch's
-                    // bytes), so handleBestEffortDurableEpochFailure re-raises it after poisoning the
-                    // engine. Unwinding from here would skip every free() below, leaking the writer's fds
-                    // and native memory and stranding the table lock, so the error is deferred: the poison
-                    // and the operator callback have happened and fail-stop is in force; the cleanup
-                    // finishes, then the caller gets the fatal error.
-                    deferredFatal = fatal;
-                }
+                LOG.critical()
+                        .$("posting seal-purge close cleanup failed [table=").$(tableToken)
+                        .$(", err=").$(th)
+                        .I$();
             }
-        }
-        // Best-effort cleanup that now does I/O: a spill mmap, and a direct
-        // purge-log persist that can open a TableWriter+SqlCompiler. A throw
-        // here would skip every free below and the lock release, leaking the
-        // writer's native memory and stranding the table lock. The I/O leaf
-        // methods already log-and-swallow, but the orchestration around them
-        // is not guarded, so an Error or a future throwing edit could still
-        // escape. Wrap the call to keep doClose's cleanup invariant intact.
-        try {
-            closeDeferredPostingSealPurges();
-        } catch (Throwable th) {
-            if (engine.isDataSyncFailureFatal(th)) {
-                distressed = true;
-                // Poison at once, throw after the frees below, as the epoch block above does.
-                final CairoError fatal = engine.poisonOnDataSyncFailure(th);
-                if (deferredFatal == null) {
-                    deferredFatal = fatal;
+            closeError = freeSymbolMapWritersBestEffort(closeError, truncate);
+            closeError = freeIndexersOnClose(closeError, truncate && !isStalePartition);
+            if (compositeFrameCache != null) {
+                // Best-effort close cleanup must never unwind past Misc.free(...) and releaseLock(...) below.
+                if (fullyConstructed && truncate && !distressed && !o3InError && !engine.isDurabilityFailed()) {
+                    try {
+                        compositeFrameCache.evictAll(true);
+                    } catch (Throwable th) {
+                        if (engine.isDataSyncFailureFatal(th) || th instanceof Error) {
+                            closeError = recordCloseFailure(closeError, th);
+                        }
+                        LOG.error().$("preallocation trim close cleanup failed [table=").$(tableToken)
+                                .$(", err=").$(th)
+                                .I$();
+                    }
                 }
-            }
-            LOG.critical()
-                    .$("posting seal-purge close cleanup failed [table=").$(tableToken)
-                    .$(", err=").$(th)
-                    .I$();
-        }
-        freeSymbolMapWriters();
-        Misc.freeObjList(indexers);
-        denseIndexers.clear();
-        if (compositeFrameCache != null) {
-            // Best-effort close cleanup must never unwind past Misc.free(...) and releaseLock(...) below.
-            if (fullyConstructed && truncate && !distressed && !o3InError && !engine.isDurabilityFailed()) {
                 try {
-                    compositeFrameCache.evictAll(true);
+                    Misc.free(compositeFrameCache);
                 } catch (Throwable th) {
-                    LOG.error().$("preallocation trim close cleanup failed [table=").$(tableToken)
+                    if (engine.isDataSyncFailureFatal(th) || th instanceof Error) {
+                        closeError = recordCloseFailure(closeError, th);
+                    }
+                    LOG.error().$("composite frame cache close failed [table=").$(tableToken)
                             .$(", err=").$(th)
                             .I$();
                 }
             }
+            closeError = freeCloseableBestEffort(closeError, txWriter);
+            closeError = freeCloseableBestEffort(closeError, ddlMem);
+            closeError = freeCloseableBestEffort(closeError, other);
+            closeError = freeCloseableBestEffort(closeError, dirFsyncPath);
+            dirFsyncPath = null;
+            if (todoMem != null) {
+                try {
+                    todoMem.close(truncate && !distressed && !engine.isDurabilityFailed());
+                } catch (Throwable th) {
+                    closeError = recordCloseFailure(closeError, th);
+                }
+            }
+            closeError = freeCloseableBestEffort(closeError, attachMetaMem);
+            closeError = freeCloseableBestEffort(closeError, attachColumnVersionReader);
+            closeError = freeCloseableBestEffort(closeError, attachIndexBuilder);
+            closeError = freeCloseableBestEffort(closeError, columnVersionWriter);
+            closeError = freeCloseableBestEffort(closeError, partitionGeometry);
+            partitionGeometry = null;
+            closeError = freeCloseableBestEffort(closeError, o3PartitionUpdateSink);
+            closeError = freeCloseableBestEffort(closeError, slaveTxReader);
+            closeError = freeCloseableBestEffort(closeError, commandQueue);
+            closeError = freeCloseableBestEffort(closeError, dedupColumnCommitAddresses);
+            closeError = freeCloseableBestEffort(closeError, partitionDeltaWriter);
+            partitionDeltaWriter = null;
+            closeError = freeCloseableBestEffort(closeError, parquetDecoder);
+            closeError = freeCloseableBestEffort(closeError, parquetFileDecoder);
+            closeError = freeCloseableBestEffort(closeError, parquetPartitionConverter);
+            parquetPartitionConverter = null;
+            closeError = freeCloseableBestEffort(closeError, parquetPartitionIndexBuilder);
+            parquetPartitionIndexBuilder = null;
+            closeError = freeCloseableBestEffort(closeError, parquetRewriteIndexer);
+            parquetRewriteIndexer = null;
+            closeError = freeCloseableBestEffort(closeError, parquetRewriteRowGroupBuffers);
+            parquetRewriteRowGroupBuffers = null;
+            // parquetMetaReader is a flyweight: it never owns its mmap, so
+            // clear() (release native handle, zero state) is the right cleanup.
+            parquetMetaReader.clear();
+            closeError = freeCloseableBestEffort(closeError, parquetBloomFilterIndexes);
+            closeError = freeCloseableBestEffort(closeError, parquetColumnIdsAndTypes);
+            closeError = freeCloseableBestEffort(closeError, segmentCopyInfo);
+            closeError = freeCloseableBestEffort(closeError, walTxnDetails);
+            closeError = freeCloseableBestEffort(closeError, blockFileWriter);
+            closeError = freeCloseableBestEffort(closeError, tempDirectMemList);
+            tempDirectMemList = null;
             try {
-                Misc.free(compositeFrameCache);
+                closeWalSegmentFiles();
             } catch (Throwable th) {
-                LOG.error().$("composite frame cache close failed [table=").$(tableToken)
-                        .$(", err=").$(th)
-                        .I$();
+                closeError = recordCloseFailure(closeError, th);
             }
-        }
-        Misc.free(txWriter);
-        Misc.free(ddlMem);
-        Misc.free(other);
-        dirFsyncPath = Misc.free(dirFsyncPath);
-        Misc.free(todoMem);
-        Misc.free(attachMetaMem);
-        Misc.free(attachColumnVersionReader);
-        Misc.free(attachIndexBuilder);
-        Misc.free(columnVersionWriter);
-        partitionGeometry = Misc.free(partitionGeometry);
-        Misc.free(o3PartitionUpdateSink);
-        Misc.free(slaveTxReader);
-        Misc.free(commandQueue);
-        Misc.free(dedupColumnCommitAddresses);
-        partitionDeltaWriter = Misc.free(partitionDeltaWriter);
-        Misc.free(parquetDecoder);
-        Misc.free(parquetFileDecoder);
-        parquetPartitionConverter = Misc.free(parquetPartitionConverter);
-        parquetPartitionIndexBuilder = Misc.free(parquetPartitionIndexBuilder);
-        parquetRewriteIndexer = Misc.free(parquetRewriteIndexer);
-        parquetRewriteRowGroupBuffers = Misc.free(parquetRewriteRowGroupBuffers);
-        // parquetMetaReader is a flyweight: it never owns its mmap, so
-        // clear() (release native handle, zero state) is the right cleanup.
-        parquetMetaReader.clear();
-        Misc.free(parquetBloomFilterIndexes);
-        Misc.free(parquetColumnIdsAndTypes);
-        Misc.free(segmentCopyInfo);
-        Misc.free(walTxnDetails);
-        Misc.free(blockFileWriter);
-        tempDirectMemList = Misc.free(tempDirectMemList);
-        closeWalSegmentFiles();
-        updateOperatorImpl = Misc.free(updateOperatorImpl);
-        convertOperatorImpl = Misc.free(convertOperatorImpl);
-        dropIndexOperator = null;
-        noOpRowCount = 0L;
-        lastOpenPartitionTs = Long.MIN_VALUE;
-        lastOpenPartitionIsReadOnly = false;
-        assert !truncate || distressed || assertColumnPositionIncludeWalLag();
-        freeColumns(truncate & !distressed);
-        try {
-            releaseLock(!truncate | tx | performRecovery | distressed);
+            closeError = freeCloseableBestEffort(closeError, updateOperatorImpl);
+            updateOperatorImpl = null;
+            closeError = freeCloseableBestEffort(closeError, convertOperatorImpl);
+            convertOperatorImpl = null;
+            dropIndexOperator = null;
+            noOpRowCount = 0L;
+            lastOpenPartitionTs = Long.MIN_VALUE;
+            lastOpenPartitionIsReadOnly = false;
+            assert !truncate || distressed || assertColumnPositionIncludeWalLag();
+            try {
+                freeColumns(truncate && !distressed);
+            } catch (Throwable th) {
+                closeError = recordCloseFailure(closeError, th);
+            }
+        } catch (Throwable th) {
+            closeError = recordCloseFailure(closeError, th);
         } finally {
-            Misc.free(txnScoreboard);
-            Misc.free(path);
-            Misc.free(o3TimestampMem);
-            Misc.free(o3TimestampMemCpy);
-            Misc.free(walBlockRowTxnOffsets);
-            Misc.free(ownMessageBus);
-            if (tempMem16b != 0) {
-                tempMem16b = Unsafe.free(tempMem16b, 16, MemoryTag.NATIVE_TABLE_WRITER);
+            try {
+                releaseLock(!truncate | tx | performRecovery | distressed);
+            } catch (Throwable th) {
+                closeError = recordCloseFailure(closeError, th);
+            } finally {
+                closeError = freeCloseableBestEffort(closeError, txnScoreboard);
+                closeError = freeCloseableBestEffort(closeError, path);
+                closeError = freeCloseableBestEffort(closeError, o3TimestampMem);
+                closeError = freeCloseableBestEffort(closeError, o3TimestampMemCpy);
+                closeError = freeCloseableBestEffort(closeError, walBlockRowTxnOffsets);
+                closeError = freeCloseableBestEffort(closeError, ownMessageBus);
+                if (tempMem16b != 0) {
+                    tempMem16b = Unsafe.free(tempMem16b, 16, MemoryTag.NATIVE_TABLE_WRITER);
+                }
+                LOG.debug().$("closed [table=").$(tableToken).I$();
             }
-            LOG.debug().$("closed [table=").$(tableToken).I$();
         }
-        // Every resource is released. Re-raise the deferred fatal data-sync failure, so a failed fsync in the
-        // close epoch or the seal-purge spill stays fail-stop for the caller (the engine is poisoned already).
+        // Every resource is released. Re-raise any fatal data-sync or close cleanup failure.
         // The last statement in the method, so nothing after it can be skipped.
-        if (deferredFatal != null) {
-            throw deferredFatal;
-        }
+        CairoException.rethrowCleanupFailure(closeError);
     }
 
     /**
@@ -11987,7 +12080,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         }
 
         LOG.info().$("compacting composite partition, JOIN: folding adjacent pieces [table=").$(tableToken)
-                .$(", dir=").$(formatPartitionForTimestamp(partitionTs, nameTxn))
+                .$(", dir=").$safe(formatPartitionForTimestamp(partitionTs, nameTxn))
                 .$(", pieces=").$(bestLen)
                 .$(", rows=").$(rowCount)
                 .I$();
@@ -12331,17 +12424,43 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         }
     }
 
+    private @Nullable Throwable freeCloseableBestEffort(@Nullable Throwable closeError, @Nullable Closeable closeable) {
+        if (closeable != null) {
+            try {
+                Misc.free(closeable);
+            } catch (Throwable th) {
+                return recordCloseFailure(closeError, th);
+            }
+        }
+        return closeError;
+    }
+
     private void freeColumns(boolean truncate) {
+        Throwable closeError = null;
         // null check is because this method could be called from the constructor
         if (columns != null) {
-            closeAppendMemoryTruncate(truncate);
+            try {
+                closeAppendMemoryTruncate(truncate);
+            } catch (Throwable th) {
+                closeError = recordCloseFailure(closeError, th);
+            }
         }
-        Misc.freeObjListAndKeepObjects(o3MemColumns1);
-        Misc.freeObjListAndKeepObjects(o3MemColumns2);
+        if (o3MemColumns1 != null) {
+            for (int i = 0, n = o3MemColumns1.size(); i < n; i++) {
+                closeError = freeCloseableBestEffort(closeError, o3MemColumns1.getQuick(i));
+            }
+        }
+        if (o3MemColumns2 != null) {
+            for (int i = 0, n = o3MemColumns2.size(); i < n; i++) {
+                closeError = freeCloseableBestEffort(closeError, o3MemColumns2.getQuick(i));
+            }
+        }
+        CairoException.rethrowCleanupFailure(closeError);
     }
 
     private void freeIndexers(boolean truncate) {
         if (indexers != null) {
+            Throwable closeError = null;
             // Don't change items of indexers, they are re-used
             for (int i = 0, n = indexers.size(); i < n; i++) {
                 ColumnIndexer indexer = indexers.getQuick(i);
@@ -12349,25 +12468,65 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                     // A follower left open across a last-partition composite/parquet promotion has cached
                     // key/value sizes from before it, so a size-truncating close would cut the composite
                     // executor's rewrite back down to them.
-                    if (truncate) {
-                        indexer.releaseIndexWriter();
-                    } else {
-                        indexer.releaseIndexWriterNoTruncate();
+                    try {
+                        if (truncate && !distressed && !engine.isDurabilityFailed()) {
+                            indexer.releaseIndexWriter();
+                        } else {
+                            indexer.releaseIndexWriterNoTruncate();
+                        }
+                    } catch (Throwable th) {
+                        closeError = recordCloseFailure(closeError, th);
                     }
                 }
             }
             denseIndexers.clear();
+            CairoException.rethrowCleanupFailure(closeError);
         }
+    }
+
+    private @Nullable Throwable freeIndexersOnClose(@Nullable Throwable closeError, boolean truncate) {
+        if (indexers != null) {
+            for (int i = 0, n = indexers.size(); i < n; i++) {
+                final ColumnIndexer indexer = indexers.getQuick(i);
+                if (indexer != null) {
+                    try {
+                        if (truncate && !distressed && !engine.isDurabilityFailed()) {
+                            indexer.close();
+                        } else {
+                            indexer.closeNoTruncate();
+                        }
+                    } catch (Throwable th) {
+                        closeError = recordCloseFailure(closeError, th);
+                    }
+                }
+            }
+            indexers.clear();
+        }
+        denseIndexers.clear();
+        return closeError;
     }
 
     private void freeNullSetter(ObjList<Runnable> nullSetters, int columnIndex) {
         nullSetters.setQuick(columnIndex, NOOP);
     }
 
-    private void freeSymbolMapWriters() {
+    private @Nullable Throwable freeSymbolMapWritersBestEffort(@Nullable Throwable closeError, boolean truncate) {
         if (denseSymbolMapWriters != null) {
             for (int i = 0, n = denseSymbolMapWriters.size(); i < n; i++) {
-                Misc.freeIfCloseable(denseSymbolMapWriters.getQuick(i));
+                final Object writer = denseSymbolMapWriters.getQuick(i);
+                if (writer instanceof SymbolMapWriter symWriter) {
+                    try {
+                        if (truncate && !distressed && !engine.isDurabilityFailed()) {
+                            symWriter.close();
+                        } else {
+                            symWriter.closeNoTruncate();
+                        }
+                    } catch (Throwable th) {
+                        closeError = recordCloseFailure(closeError, th);
+                    }
+                } else if (writer instanceof Closeable closeable) {
+                    closeError = freeCloseableBestEffort(closeError, closeable);
+                }
             }
             denseSymbolMapWriters.clear();
         }
@@ -12375,6 +12534,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         if (symbolMapWriters != null) {
             symbolMapWriters.clear();
         }
+        return closeError;
     }
 
     /**
@@ -12698,9 +12858,9 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             Throwable e
     ) {
         o3BumpErrorCount(e);
-        LogRecord logRecord = LOG.critical().$(message + " [table=").$(tableToken)
+        LogRecord logRecord = LOG.critical().$safe(message).$(" [table=").$(tableToken)
                 .$(", column=").$safe(getColumnNameSafe(columnIndex))
-                .$(", type=").$(ColumnType.nameOf(columnType))
+                .$(", type=").$safe(ColumnType.nameOf(columnType))
                 .$(", long0=").$(long0)
                 .$(", long1=").$(long1)
                 .$(", long2=").$(long2)
@@ -14191,7 +14351,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             // same shape and trims again.
             LOG.info().$("compacting composite partition, MAKE-PLAIN: dropping dead space above the single" +
                             " piece at row 0 [table=").$(tableToken)
-                    .$(", dir=").$(formatPartitionForTimestamp(partitionTs, partitionNameTxn))
+                    .$(", dir=").$safe(formatPartitionForTimestamp(partitionTs, partitionNameTxn))
                     .$(", liveRows=").$(liveRows)
                     .$(", deadRows=").$(deadRows)
                     .I$();
@@ -14345,7 +14505,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         } catch (Throwable th) {
             final Utf8Sequence dir = formatPartitionForTimestamp(partitionTs, partitionNameTxn);
             LOG.error().$("TRIM-FILES failed, MAKE-PLAIN declined [table=").$(tableToken)
-                    .$(", dir=").$(dir)
+                    .$(", dir=").$safe(dir)
                     .$(", e=").$(th)
                     .I$();
             return false;
@@ -14662,7 +14822,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
 
         final var partitionDir = formatPartitionForTimestamp(partitionTs, srcNameTxn);
         LOG.info().$("moving compaction tail to a fresh partition [table=").$(tableToken)
-                .$(", dir=").$(partitionDir)
+                .$(", dir=").$safe(partitionDir)
                 .$(", tailRows=").$(tailRows)
                 .$(", prefixRows=").$(prefixRows)
                 .$(", deadRows=").$(deadRows)
@@ -15339,7 +15499,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                 if (newPartitionTimestamp != partitionTimestamp) {
                     LOG.info()
                             .$("o3 split partition [table=").$(tableToken)
-                            .$(", part1=").$(
+                            .$(", part1=").$safe(
                                     formatPartitionForTimestamp(
                                             partitionTimestamp,
                                             txWriter.getPartitionNameTxnByPartitionTimestamp(partitionTimestamp)
@@ -15347,7 +15507,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                             )
                             .$(", part1OldSize=").$(srcDataOldPartitionSize)
                             .$(", part1NewSize=").$(srcDataNewPartitionSize)
-                            .$(", part2=").$(formatPartitionForTimestamp(newPartitionTimestamp, txWriter.txn))
+                            .$(", part2=").$safe(formatPartitionForTimestamp(newPartitionTimestamp, txWriter.txn))
                             .$(", part2Size=").$(o3SplitPartitionSize)
                             .I$();
                     this.minSplitPartitionTimestamp = Math.min(this.minSplitPartitionTimestamp, newPartitionTimestamp);
@@ -16309,7 +16469,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             }
 
             LOG.info().$("ADDED column '").$safe(name)
-                    .$('[').$(ColumnType.nameOf(columnType)).$("], columnName txn ").$(columnNameTxn)
+                    .$('[').$safe(ColumnType.nameOf(columnType)).$("], columnName txn ").$(columnNameTxn)
                     .$(" to ").$substr(pathRootSize, path)
                     .$(" with columnTop ").$(columnTop)
                     .$();
@@ -19392,7 +19552,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         // Hoisted: the formatter writes through a reusable sink, so it must run before the ring slot is taken.
         final Utf8Sequence mergedDir = formatPartitionForTimestamp(logicalPartitionTimestamp, newNameTxn);
         LOG.info().$("merging a logical partition into one directory [table=").$(tableToken)
-                .$(", dir=").$(mergedDir)
+                .$(", dir=").$safe(mergedDir)
                 .$(", parquetFileSize=").$(parquetFileSize)
                 .$(", folders=").$(folderCount)
                 .$(", liveRows=").$(liveRows)
@@ -19616,7 +19776,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                         .$(", tableId=").$(tableId)
                         .$(", correlationId=").$(correlationId);
                 if (errorCode != AsyncWriterCommand.Error.OK) {
-                    lg.$(",errorCode=").$(errorCode).$(",errorMsg=").$(errorMsg);
+                    lg.$(",errorCode=").$(errorCode).$(",errorMsg=").$safe(errorMsg);
                 }
                 lg.I$();
             }
@@ -20315,6 +20475,15 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         return false;
     }
 
+    private @NotNull Throwable recordCloseFailure(@Nullable Throwable closeError, @NotNull Throwable th) {
+        if (engine.isDataSyncFailureFatal(th)) {
+            distressed = true;
+            final CairoError fatal = engine.poisonOnDataSyncFailure(th);
+            return Misc.foldCleanupFailurePreferringError(closeError, fatal != null ? fatal : th);
+        }
+        return Misc.foldCleanupFailurePreferringError(closeError, th);
+    }
+
     private void recordO3DataSyncFailure(Throwable failure) {
         for (Throwable cursor = failure; cursor != null; cursor = cursor.getCause()) {
             if (cursor instanceof CairoException e && e.isDataSyncFailure()) {
@@ -20534,28 +20703,36 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
     }
 
     private void releaseIndexerWriters(boolean truncate) {
+        Throwable closeError = null;
         for (int i = 0, n = denseIndexers.size(); i < n; i++) {
             ColumnIndexer indexer = denseIndexers.getQuick(i);
             if (indexer != null) {
-                if (truncate) {
-                    indexer.releaseIndexWriter();
-                } else {
-                    indexer.releaseIndexWriterNoTruncate();
+                try {
+                    if (truncate && !distressed && !engine.isDurabilityFailed()) {
+                        indexer.releaseIndexWriter();
+                    } else {
+                        indexer.releaseIndexWriterNoTruncate();
+                    }
+                } catch (Throwable th) {
+                    closeError = recordCloseFailure(closeError, th);
                 }
             }
         }
         denseIndexers.clear();
+        CairoException.rethrowCleanupFailure(closeError);
     }
 
     private void releaseLock(boolean distressed) {
         if (lockFd != -1L) {
+            final long fd = lockFd;
+            lockFd = -1L;
             if (distressed) {
-                ff.close(lockFd);
+                ff.close(fd);
                 return;
             }
 
             try {
-                closeRemove(ff, lockFd, lockName(path));
+                closeRemove(ff, fd, lockName(path));
             } finally {
                 path.trimTo(pathSize);
             }
@@ -21934,6 +22111,9 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             LOG.critical().$("could not roll back column version of failed commit [table=").$(tableToken)
                     .$(", error=").$(th)
                     .I$();
+            if (engine.isDataSyncFailureFatal(th) || th instanceof Error) {
+                throw th;
+            }
         }
     }
 
@@ -23319,9 +23499,9 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                 final String targetDir = formatPartitionForTimestamp(targetPartition, targetPartitionNameTxn).toString();
                 final Utf8Sequence sourceDir = formatPartitionForTimestamp(sourcePartition, sourceNameTxn);
                 LOG.info().$("squashing partitions [table=").$(tableToken)
-                        .$(", target=").$(targetDir)
+                        .$(", target=").$safe(targetDir)
                         .$(", targetSize=").$(targetFrame.getRowCount())
-                        .$(", source=").$(sourceDir)
+                        .$(", source=").$safe(sourceDir)
                         .$(", sourceSize=").$(partitionRowCount)
                         .I$();
 
@@ -24159,11 +24339,11 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                 return;
             }
             tracker.setDurableEpochOwed(true);
-            LOG.critical().$("durable epoch skipped after ").$(operation)
+            LOG.critical().$("durable epoch skipped after ").$safe(operation)
                     .$(", a crash before the next one undoes it [table=").$(tableToken).I$();
         } catch (CairoException | CairoError e) {
             tracker.setDurableEpochOwed(true);
-            LOG.critical().$("could not advance durable epoch after ").$(operation)
+            LOG.critical().$("could not advance durable epoch after ").$safe(operation)
                     .$(", a crash before the next one undoes it [table=").$(tableToken).$(", e=").$((Throwable) e).I$();
             if (engine.isDataSyncFailureFatal(e)) {
                 distressed = true;
@@ -24290,7 +24470,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             distressed = true;
             engine.handleDataSyncFailure(failure);
         }
-        LOG.error().$("could not advance durable epoch after ").$(operation)
+        LOG.error().$("could not advance durable epoch after ").$safe(operation)
                 .$(" [table=").$(tableToken).$(", e=").$(failure).I$();
     }
 
@@ -24384,7 +24564,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
     private void throwApplyBlockColumnShuffleFailed(int columnIndex, int columnType, long totalRows, long rowCount) {
         LOG.error().$("wal block apply failed [table=").$(tableToken)
                 .$(", column=").$safe(metadata.getColumnName(columnIndex))
-                .$(", columnType=").$(ColumnType.nameOf(columnType))
+                .$(", columnType=").$safe(ColumnType.nameOf(columnType))
                 .$(", expectedResult=").$(totalRows)
                 .$(", actualResult=").$(rowCount)
                 .I$();

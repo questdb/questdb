@@ -37,7 +37,8 @@ import java.util.concurrent.locks.Lock;
  * The role-switch commit fence of a materialized view's own WAL. Every write that externalizes a replicated seqTxn
  * on a view's WAL goes through it: the refresh job's data commits and view state events, the view state event
  * that {@code REFRESH MATERIALIZED VIEW ... RESUME} writes, and the invalidation and definition events of
- * {@code ALTER MATERIALIZED VIEW ... AS}.
+ * {@code ALTER MATERIALIZED VIEW ... AS}. {@link CairoEngine#acquireWriteFence} takes the same fence for clients'
+ * writes to any table.
  * <p>
  * A primary-to-replica demote flips the node read-only in place, without halting the refresh workers or the
  * statements that already hold a view's {@link WalWriter}. A mint that lands after the flip would leave a
@@ -61,8 +62,10 @@ public final class MatViewCommitFence {
         if (engine.isReadOnlyMode()) {
             throw CairoException.readOnlyAccess();
         }
+        if (!engine.tryAcquireRoleSwitchPrimaryWriteLock()) {
+            throw CairoException.readOnlyAccess();
+        }
         final Lock lock = engine.getRoleSwitchReadLock();
-        lock.lock();
         try {
             if (engine.isReadOnlyMode()) {
                 throw CairoException.readOnlyAccess();

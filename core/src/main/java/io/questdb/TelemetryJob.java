@@ -25,6 +25,7 @@
 package io.questdb;
 
 import io.questdb.cairo.CairoEngine;
+import io.questdb.cairo.CairoException;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContextImpl;
@@ -70,17 +71,33 @@ public class TelemetryJob extends SynchronizedJob implements Closeable {
                 telemetryConfigLogger.init(engine, compiler, sqlExecutionContext);
             }
         } catch (Throwable th) {
-            close();
+            try {
+                close();
+            } catch (Throwable closeEx) {
+                if (closeEx instanceof Error err && !(th instanceof Error)) {
+                    err.addSuppressed(th);
+                    throw err;
+                }
+                Misc.foldCleanupFailure(th, closeEx);
+            }
             throw th;
         }
     }
 
     @Override
     public void close() {
-        for (int i = 0, n = telemetries.size(); i < n; i++) {
-            telemetries.getQuick(i).clear();
+        Throwable failure = null;
+        if (telemetries != null) {
+            for (int i = 0, n = telemetries.size(); i < n; i++) {
+                try {
+                    telemetries.getQuick(i).clear();
+                } catch (Throwable th) {
+                    failure = Misc.foldCleanupFailurePreferringError(failure, th);
+                }
+            }
         }
-        Misc.free(telemetryConfigLogger);
+        failure = Misc.freeBestEffortPreferringError(failure, telemetryConfigLogger);
+        CairoException.rethrowCleanupFailure(failure);
     }
 
     @Override
@@ -89,7 +106,7 @@ public class TelemetryJob extends SynchronizedJob implements Closeable {
             try {
                 telemetries.getQuick(i).consumeAll();
             } catch (Throwable th) {
-                LOG.error().$("failed to process ").$(telemetries.getQuick(i).getName()).$(" event").$(th).$();
+                LOG.error().$("failed to process ").$safe(telemetries.getQuick(i).getName()).$(" event").$(th).$();
             }
         }
         return false;

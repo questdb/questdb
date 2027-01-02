@@ -26,6 +26,8 @@ package io.questdb.cutlass.text;
 
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoEngine;
+import io.questdb.cairo.CairoError;
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.PartitionBy;
 import io.questdb.cairo.TableReader;
@@ -121,11 +123,22 @@ public class CopyImportRequestJob extends SynchronizedJob implements Closeable {
 
     @Override
     public void close() {
-        this.parallelImporter = Misc.free(parallelImporter);
-        this.serialImporter = Misc.free(serialImporter);
-        this.writer = Misc.free(this.writer);
-        this.sqlExecutionContext = Misc.free(sqlExecutionContext);
-        this.path = Misc.free(path);
+        final ParallelCsvFileImporter parallelImporter = this.parallelImporter;
+        final SerialCsvFileImporter serialImporter = this.serialImporter;
+        final TableWriter writer = this.writer;
+        final SqlExecutionContextImpl sqlExecutionContext = this.sqlExecutionContext;
+        final Path path = this.path;
+        this.parallelImporter = null;
+        this.serialImporter = null;
+        this.writer = null;
+        this.sqlExecutionContext = null;
+        this.path = null;
+        Throwable failure = Misc.freeBestEffort(null, parallelImporter);
+        failure = Misc.freeBestEffort(failure, serialImporter);
+        failure = Misc.freeBestEffort(failure, writer);
+        failure = Misc.freeBestEffort(failure, sqlExecutionContext);
+        failure = Misc.freeBestEffort(failure, path);
+        CairoException.rethrowCleanupFailure(failure);
     }
 
     private void updateStatus(
@@ -172,17 +185,34 @@ public class CopyImportRequestJob extends SynchronizedJob implements Closeable {
                 LOG.error()
                         .$("could not update status table [importId=").$hexPadded(task.getCopyID())
                         .$(", statusTableName=").$(statusTableToken)
-                        .$(", tableName=").$(task.getTableName())
-                        .$(", fileName=").$(task.getFileName())
-                        .$(", phase=").$(getPhaseName(phase))
-                        .$(", status=").$(getStatusName(phase))
-                        .$(", msg=").$(msg)
+                        .$(", tableName=").$safe(task.getTableName())
+                        .$(", fileName=").$safe(task.getFileName())
+                        .$(", phase=").$safe(getPhaseName(phase))
+                        .$(", status=").$safe(getStatusName(phase))
+                        .$(", msg=").$safe(msg)
                         .$(", rowsHandled=").$(rowsHandled)
                         .$(", rowsImported=").$(rowsImported)
                         .$(", errors=").$(errors)
                         .$(", error=`").$(th).$('`')
                         .I$();
-                writer = Misc.free(writer);
+                final TableWriter writerToClose = writer;
+                writer = null;
+                Throwable closeFailure = null;
+                try {
+                    Misc.free(writerToClose);
+                } catch (Throwable closeEx) {
+                    closeFailure = closeEx;
+                }
+                if (engine.isDataSyncFailureFatal(th)) {
+                    final CairoError fatal = engine.poisonOnDataSyncFailure(th);
+                    if (fatal != null) {
+                        if (closeFailure != null) {
+                            Misc.foldCleanupFailurePreferringError(fatal, closeFailure);
+                        }
+                        throw fatal;
+                    }
+                }
+                CairoException.rethrowCleanupFailure(closeFailure);
             }
 
             // if we closed the writer, we need to reopen it again
@@ -194,6 +224,9 @@ public class CopyImportRequestJob extends SynchronizedJob implements Closeable {
                             .$("could not re-open writer [table=").$(statusTableToken)
                             .$(", error=`").$(e).$('`')
                             .I$();
+                    if (e instanceof Error err) {
+                        throw err;
+                    }
                 }
             }
         }

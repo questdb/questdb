@@ -29,6 +29,7 @@ import io.questdb.std.Misc;
 import io.questdb.std.str.Sinkable;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8Sequence;
+import io.questdb.std.str.Utf8s;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
@@ -94,7 +95,7 @@ public class PGMessageProcessingException extends Exception implements Flyweight
     }
 
     public PGMessageProcessingException put(@Nullable Utf8Sequence us) {
-        message.put(us);
+        Utf8s.utf8ToUtf16OrPutSafe(us, message);
         return this;
     }
 

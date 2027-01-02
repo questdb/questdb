@@ -132,7 +132,7 @@ public abstract class WorkerPoolManager implements Target {
         if (config.getWorkerCount() < 1) {
             LOG.info().$("default thread pool [requester=").$(requesterName)
                     .$(", workers=").$(sharedPool.getWorkerCount())
-                    .$(", pool=").$(sharedPool.getPoolName())
+                    .$(", pool=").$safe(sharedPool.getPoolName())
                     .I$();
             pool = sharedPool;
         } else {
@@ -148,7 +148,7 @@ public abstract class WorkerPoolManager implements Target {
                 }
                 dedicatedPools.put(poolName, dedicatedPool);
             }
-            LOG.info().$("custom thread pool [name=").$(poolName)
+            LOG.info().$("custom thread pool [name=").$safe(poolName)
                     .$(", requester=").$(requesterName)
                     .$(", workers=").$(dedicatedPool.getWorkerCount())
                     .$(", priority=").$(config.workerPoolPriority())
@@ -276,7 +276,7 @@ public abstract class WorkerPoolManager implements Target {
     private static void startWorkerPool(Log sharedPoolLog, WorkerPool p, String msg) {
         if (p != null) {
             p.start(sharedPoolLog);
-            LOG.debug().$(msg).$(p.getPoolName())
+            LOG.debug().$safe(msg).$safe(p.getPoolName())
                     .$(", workers=").$(p.getWorkerCount())
                     .I$();
         }
@@ -285,7 +285,7 @@ public abstract class WorkerPoolManager implements Target {
     private boolean closePool(WorkerPool p, String message, long deadlineNanos) {
         if (p != null) {
             try {
-                LOG.debug().$(message).$(p.getPoolName())
+                LOG.debug().$safe(message).$safe(p.getPoolName())
                         .$(", workers=").$(p.getWorkerCount())
                         .I$();
             } catch (Throwable ignore) {
@@ -295,7 +295,7 @@ public abstract class WorkerPoolManager implements Target {
             } catch (Throwable th) {
                 recordHaltFailure(th);
                 try {
-                    LOG.error().$("worker pool cleanup failed [pool=").$(p.getPoolName())
+                    LOG.error().$("worker pool cleanup failed [pool=").$safe(p.getPoolName())
                             .$(", error=").$(th).I$();
                 } catch (Throwable ignore) {
                 }
@@ -304,7 +304,7 @@ public abstract class WorkerPoolManager implements Target {
                 } catch (Throwable retryFailure) {
                     recordHaltFailure(retryFailure);
                     try {
-                        LOG.error().$("worker pool cleanup retry failed [pool=").$(p.getPoolName())
+                        LOG.error().$("worker pool cleanup retry failed [pool=").$safe(p.getPoolName())
                                 .$(", error=").$(retryFailure).I$();
                     } catch (Throwable ignore) {
                     }
@@ -346,7 +346,7 @@ public abstract class WorkerPoolManager implements Target {
         } else if (!isLineTcpIOHaltComplete && lineTcpWriterPool != null && lineTcpWriterPool != lineTcpIOPool) {
             try {
                 LOG.error().$("retaining Line TCP writer pool because Line TCP I/O pool did not halt [name=")
-                        .$(lineTcpWriterPool.getPoolName()).I$();
+                        .$safe(lineTcpWriterPool.getPoolName()).I$();
             } catch (Throwable ignore) {
             }
         }

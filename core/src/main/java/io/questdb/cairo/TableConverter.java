@@ -84,7 +84,7 @@ public class TableConverter {
                     }
                     try {
                         final boolean walEnabled = readWalEnabled(path.$(), ff);
-                        LOG.info().$("converting table [dirName=").$(dirNameSink)
+                        LOG.info().$("converting table [dirName=").$safe(dirNameSink)
                                 .$(", walEnabled=").$(walEnabled)
                                 .I$();
 
@@ -92,10 +92,10 @@ public class TableConverter {
                         path.trimTo(rootLen).concat(dirNameSink);
                         if (hasDeltaOrColdState(ff, path, path.size())) {
                             LOG.advisory().$("cancelled the pending table type conversion, table has delta or cold storage state [dirName=")
-                                    .$(dirNameSink).I$();
+                                    .$safe(dirNameSink).I$();
                             path.concat(CONVERT_FILE_NAME);
                             if (!ff.removeQuiet(path.$())) {
-                                LOG.critical().$("could not remove _convert file [path=").$(path).I$();
+                                LOG.critical().$("could not remove _convert file [path=").$safe(path).I$();
                             }
                             continue;
                         }
@@ -128,7 +128,7 @@ public class TableConverter {
                             openSmallFile(ff, metaPath, rootLen, metaMem, META_FILE_NAME, MemoryTag.MMAP_SEQUENCER_METADATA);
 
                             if (metaMem.getBool(TableUtils.META_OFFSET_WAL_ENABLED) == walEnabled && existingToken != null && existingToken.isWal() == walEnabled) {
-                                LOG.info().$("skipping conversion, table already has the expected type [dirName=").$(dirNameSink)
+                                LOG.info().$("skipping conversion, table already has the expected type [dirName=").$safe(dirNameSink)
                                         .$(", walEnabled=").$(walEnabled)
                                         .I$();
                             } else {
@@ -208,7 +208,7 @@ public class TableConverter {
                                             txWriter.resetLagValuesUnsafe();
                                         } else {
                                             // The request lapses with the table.
-                                            LOG.info().$("WAL table will not be converted to non-WAL, table is dropped [dirName=").$(dirNameSink).I$();
+                                            LOG.info().$("WAL table will not be converted to non-WAL, table is dropped [dirName=").$safe(dirNameSink).I$();
                                             isConverted = false;
                                         }
                                     }
@@ -242,13 +242,13 @@ public class TableConverter {
 
                             path.trimTo(rootLen).concat(dirNameSink).concat(CONVERT_FILE_NAME);
                             if (!ff.removeQuiet(path.$())) {
-                                LOG.critical().$("could not remove _convert file [path=").$(path).I$();
+                                LOG.critical().$("could not remove _convert file [path=").$safe(path).I$();
                             }
                         }
                     } catch (Exception e) {
                         // _convert stays. A failure before the _meta flip keeps the table's type and the next start
                         // tries again; after the flip the table is already of the new type and the next start skips it.
-                        LOG.critical().$("table conversion failed [path=").$(path).$(", e=").$(e).I$();
+                        LOG.critical().$("table conversion failed [path=").$safe(path).$(", e=").$(e).I$();
                     } finally {
                         if (txWriter != null) {
                             txWriter.close();
@@ -437,7 +437,7 @@ public class TableConverter {
         if (!ff.rmdir(path)) {
             LOG.error()
                     .$("could not remove sequencer dir [errno=").$(ff.errno())
-                    .$(", path=").$(path)
+                    .$(", path=").$safe(path)
                     .I$();
         }
 
@@ -455,14 +455,14 @@ public class TableConverter {
                             if (!ff.removeQuiet(path.$())) {
                                 LOG.error()
                                         .$("could not remove wal lock file [errno=").$(ff.errno())
-                                        .$(", path=").$(path)
+                                        .$(", path=").$safe(path)
                                         .I$();
                             }
                         } else {
                             if (!ff.rmdir(path)) {
                                 LOG.error()
                                         .$("could not remove wal dir [errno=").$(ff.errno())
-                                        .$(", path=").$(path)
+                                        .$(", path=").$safe(path)
                                         .I$();
                             }
                         }

@@ -467,33 +467,7 @@ public class PostingIndexWriter implements IndexWriter {
     public void abandon() {
         // Unlike closeNoTruncate(), no seal here: the caller's files were already rewritten by a different writer
         // instance, so this writer's own pending/sealed state - however consistent it looks locally - describes bytes
-        try {
-            if (keyMem.isOpen()) {
-                keyMem.close(false);
-            }
-        } finally {
-            try {
-                Misc.free(sealValueMem);
-                Misc.free(stagingValueMem);
-                if (valueMem.isOpen()) {
-                    valueMem.close(false);
-                }
-            } finally {
-                closeSidecarMems();
-                freeNativeBuffers();
-                keyCount = 0;
-                valueMemSize = 0;
-                genCount = 0;
-                maxValue = 0;
-                hasPendingData = false;
-                activeKeyCount = 0;
-                coverCount = 0;
-                pendingTxnAtSeal = -1;
-                isSealCoveredBySavePoint = SEAL_NOT_COVERED;
-                releasePendingPurges();
-                chain.resetState();
-            }
-        }
+        closeResourcesNoTruncate(null, true);
     }
 
     @Override
@@ -578,6 +552,7 @@ public class PostingIndexWriter implements IndexWriter {
 
     @Override
     public void close() {
+        Throwable failure = null;
         try {
             if (keyMem.isOpen()) {
                 boolean isSized = false;
@@ -692,84 +667,85 @@ public class PostingIndexWriter implements IndexWriter {
                     }
                 } finally {
                     if (isSized) {
-                        Misc.free(keyMem);
-                    } else if (keyMem.isOpen()) {
-                        // Reached either because the sizing threw, or because the
-                        // published region no longer fits this mapping. Misc.free(keyMem)
-                        // would truncate the .pk to keyMem's CURRENT append offset, which
-                        // is this instance's stale cached high-water -- the exact trim the
-                        // sizing above exists to prevent. There is no trusted high-water to
-                        // trim to here (an unreadable header gives none, and a region past
-                        // this mapping is not ours to cut), so release the mapping WITHOUT
-                        // truncating and leave the file intact for the next open. of()
-                        // reads the length from the header rather than from ff.length(), so
-                        // a .pk carrying an untrimmed tail reopens fine; a .pk cut below its
-                        // published region does not. of()'s own error path already makes
-                        // this same choice.
-                        keyMem.close(false);
+                        try {
+                            Misc.free(keyMem);
+                        } catch (Throwable th) {
+                            failure = th;
+                        }
+                    } else {
+                        failure = closeMemNoTruncateBestEffort(failure, keyMem);
                     }
                 }
             }
-        } finally {
+            failure = failure == null
+                    ? Misc.freeBestEffortPreferringError(null, sealValueMem)
+                    : closeMemNoTruncateBestEffort(failure, sealValueMem);
+            failure = failure == null
+                    ? Misc.freeBestEffortPreferringError(null, stagingValueMem)
+                    : closeMemNoTruncateBestEffort(failure, stagingValueMem);
+            failure = closeMemNoTruncateBestEffort(failure, valueMem);
+            failure = closeSidecarMemsBestEffort(failure, failure == null);
             try {
-                Misc.free(sealValueMem);
-                Misc.free(stagingValueMem);
-                if (valueMem.isOpen()) {
-                    valueMem.close(false, (byte) 0);
-                }
-            } finally {
-                closeSidecarMems();
                 freeNativeBuffers();
-                keyCount = 0;
-                valueMemSize = 0;
-                genCount = 0;
-                maxValue = 0;
-                hasPendingData = false;
-                isPoisoned = false;
-                isCoverStreaming = false;
-                isLastSealStreaming = false;
-                isLastSealIncremental = false;
-                isLastSealSnapshotDeferred = false;
-                isLastRollbackStreaming = false;
-                isLastSidecarInfoHeaderWritten = false;
-                activeKeyCount = 0;
-                coverCount = 0;
-                // Drop the cover-extent cache so a pooled reopen for a different
-                // column/partition starts clean. No live read depends on this
-                // (publishToChain rewrites the cache before every captureCoverEndOffsets),
-                // but clearing it keeps the cache's safety structural, not ordering-bound.
-                coverEndOffsetsCache.clear();
-                sealTarget = null;
-                releasePendingPurges();
-                replacedSealTxns.clear();
-                pendingDiscardOldSealTxn = -1L;
-                pendingTxnAtSeal = -1;
-                isSealCoveredBySavePoint = SEAL_NOT_COVERED;
-                o3CtxUpcomingTxn = -1L;
-                // o3CtxName / o3CtxPartitionPath / o3CtxColumnNameTxn are
-                // intentionally NOT cleared here. of(path, name, txn, isInit)
-                // calls close() internally and then continues reading its
-                // CharSequence `name` parameter — when callers pass o3CtxName
-                // through (the openFromO3Context path), clearing it mid-call
-                // would empty the name arg. openFromO3Context clears these
-                // fields itself once of() has finished consuming them.
-                // currentTableTxn is intentionally not reset here.
-                // path-based of(...) starts with close(), and the setter
-                // contract is "call setCurrentTableTxn before of() so
-                // recovery can consume it"; clearing the field here would
-                // race with that pattern. of(...) resets currentTableTxn
-                // to -1 in its finally block on every path (isInit,
-                // recovery walk, or failure).
-                recoveryOrphanScratch.clear();
-                chain.resetState();
-                partitionPath.clear();
-                indexName.clear();
+            } catch (Throwable th) {
+                failure = Misc.foldCleanupFailurePreferringError(failure, th);
             }
+        } finally {
+            keyCount = 0;
+            valueMemSize = 0;
+            genCount = 0;
+            maxValue = 0;
+            hasPendingData = false;
+            isPoisoned = false;
+            isCoverStreaming = false;
+            isLastSealStreaming = false;
+            isLastSealIncremental = false;
+            isLastSealSnapshotDeferred = false;
+            isLastRollbackStreaming = false;
+            isLastSidecarInfoHeaderWritten = false;
+            activeKeyCount = 0;
+            coverCount = 0;
+            // Drop the cover-extent cache so a pooled reopen for a different
+            // column/partition starts clean. No live read depends on this
+            // (publishToChain rewrites the cache before every captureCoverEndOffsets),
+            // but clearing it keeps the cache's safety structural, not ordering-bound.
+            coverEndOffsetsCache.clear();
+            sealTarget = null;
+            try {
+                releasePendingPurges();
+            } catch (Throwable th) {
+                failure = Misc.foldCleanupFailurePreferringError(failure, th);
+            }
+            replacedSealTxns.clear();
+            pendingDiscardOldSealTxn = -1L;
+            pendingTxnAtSeal = -1;
+            isSealCoveredBySavePoint = SEAL_NOT_COVERED;
+            o3CtxUpcomingTxn = -1L;
+            // o3CtxName / o3CtxPartitionPath / o3CtxColumnNameTxn are
+            // intentionally NOT cleared here. of(path, name, txn, isInit)
+            // calls close() internally and then continues reading its
+            // CharSequence `name` parameter — when callers pass o3CtxName
+            // through (the openFromO3Context path), clearing it mid-call
+            // would empty the name arg. openFromO3Context clears these
+            // fields itself once of() has finished consuming them.
+            // currentTableTxn is intentionally not reset here.
+            // path-based of(...) starts with close(), and the setter
+            // contract is "call setCurrentTableTxn before of() so
+            // recovery can consume it"; clearing the field here would
+            // race with that pattern. of(...) resets currentTableTxn
+            // to -1 in its finally block on every path (isInit,
+            // recovery walk, or failure).
+            recoveryOrphanScratch.clear();
+            chain.resetState();
+            partitionPath.clear();
+            indexName.clear();
         }
+        CairoException.rethrowCleanupFailure(failure);
     }
 
     @Override
     public void closeNoTruncate() {
+        Throwable failure = null;
         try {
             // Emergency-cleanup path: a SymbolMapWriter rebuild or open
             // failed and we are closing without a transaction context.
@@ -783,44 +759,20 @@ public class PostingIndexWriter implements IndexWriter {
             // legitimate prior committed state, not an abandoned commit.
             // Skip the seal when the writer is poisoned: seal() would throw
             // via checkNotPoisoned() out of this best-effort cleanup. The
-            // finally below still frees every resource either way.
+            // cleanup below still frees every resource either way.
             setNextTxnAtSeal(0L);
             if (!isPoisoned) {
                 seal();
             }
-        } finally {
-            try {
-                if (keyMem.isOpen()) {
-                    keyMem.close(false);
-                }
-            } finally {
-                try {
-                    Misc.free(sealValueMem);
-                    Misc.free(stagingValueMem);
-                    if (valueMem.isOpen()) {
-                        valueMem.close(false);
-                    }
-                } finally {
-                    closeSidecarMems();
-                    freeNativeBuffers();
-                    keyCount = 0;
-                    valueMemSize = 0;
-                    genCount = 0;
-                    maxValue = 0;
-                    hasPendingData = false;
-                    activeKeyCount = 0;
-                    coverCount = 0;
-                    pendingTxnAtSeal = -1;
-                    // Return the outbox entries to the pool, mirroring close(). A
-                    // poisoned-rollback emergency close can leave the staged
-                    // newSealTxn orphan here; releasePendingPurges does not publish
-                    // (the .pv/.pc still leak on disk for a distressed writer, same
-                    // as close()), it only recycles the pooled task objects.
-                    releasePendingPurges();
-                    chain.resetState();
-                }
-            }
+        } catch (Throwable th) {
+            failure = th;
         }
+        // Return the outbox entries to the pool, mirroring close(). A
+        // poisoned-rollback emergency close can leave the staged
+        // newSealTxn orphan here; releasePendingPurges does not publish
+        // (the .pv/.pc still leak on disk for a distressed writer, same
+        // as close()), it only recycles the pooled task objects.
+        closeResourcesNoTruncate(failure, false);
     }
 
     @Override
@@ -2467,6 +2419,17 @@ public class PostingIndexWriter implements IndexWriter {
         allocateNativeBuffers();
     }
 
+    private static @Nullable Throwable closeMemNoTruncateBestEffort(@Nullable Throwable primary, @Nullable MemoryMARW mem) {
+        if (mem != null && mem.isOpen()) {
+            try {
+                mem.close(false);
+            } catch (Throwable th) {
+                return Misc.foldCleanupFailurePreferringError(primary, th);
+            }
+        }
+        return primary;
+    }
+
     private static int compressSidecarBlock(long rawBuf, int valueCount, int shift, int colType,
                                             boolean isDesignatedTs,
                                             long destBuf, long longWorkspaceAddr, long exceptionWorkspaceAddr) {
@@ -2929,9 +2892,57 @@ public class PostingIndexWriter implements IndexWriter {
         maxSparseKey = -1;
     }
 
+    private void closeResourcesNoTruncate(@Nullable Throwable primary, boolean isResetSealCovered) {
+        Throwable failure = primary;
+        failure = closeMemNoTruncateBestEffort(failure, keyMem);
+        failure = closeMemNoTruncateBestEffort(failure, sealValueMem);
+        failure = closeMemNoTruncateBestEffort(failure, stagingValueMem);
+        failure = closeMemNoTruncateBestEffort(failure, valueMem);
+        failure = closeSidecarMemsBestEffort(failure, false);
+        try {
+            freeNativeBuffers();
+        } catch (Throwable th) {
+            failure = Misc.foldCleanupFailurePreferringError(failure, th);
+        } finally {
+            keyCount = 0;
+            valueMemSize = 0;
+            genCount = 0;
+            maxValue = 0;
+            hasPendingData = false;
+            activeKeyCount = 0;
+            coverCount = 0;
+            pendingTxnAtSeal = -1;
+            if (isResetSealCovered) {
+                isSealCoveredBySavePoint = SEAL_NOT_COVERED;
+            }
+            try {
+                releasePendingPurges();
+            } catch (Throwable th) {
+                failure = Misc.foldCleanupFailurePreferringError(failure, th);
+            }
+            chain.resetState();
+        }
+        CairoException.rethrowCleanupFailure(failure);
+    }
+
     private void closeSidecarMems() {
-        Misc.freeObjListAndClear(sidecarMems);
-        sidecarInfoMem = Misc.free(sidecarInfoMem);
+        CairoException.rethrowCleanupFailure(closeSidecarMemsBestEffort(null, true));
+    }
+
+    private @Nullable Throwable closeSidecarMemsBestEffort(@Nullable Throwable primary, boolean truncate) {
+        Throwable failure = primary;
+        for (int i = 0, n = sidecarMems.size(); i < n; i++) {
+            final MemoryMARW mem = sidecarMems.getQuick(i);
+            failure = truncate && failure == null
+                    ? Misc.freeBestEffortPreferringError(null, mem)
+                    : closeMemNoTruncateBestEffort(failure, mem);
+        }
+        sidecarMems.clear();
+        failure = truncate && failure == null
+                ? Misc.freeBestEffortPreferringError(null, sidecarInfoMem)
+                : closeMemNoTruncateBestEffort(failure, sidecarInfoMem);
+        sidecarInfoMem = null;
+        return failure;
     }
 
     private boolean compactIfOverBudget() {

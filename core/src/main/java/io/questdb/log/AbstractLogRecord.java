@@ -27,6 +27,7 @@ package io.questdb.log;
 import io.questdb.mp.RingQueue;
 import io.questdb.mp.Sequence;
 import io.questdb.std.datetime.Clock;
+import io.questdb.std.str.Utf8String;
 
 abstract class AbstractLogRecord implements Log {
     protected final RingQueue<LogRecordUtf8Sink> advisoryRing;
@@ -40,7 +41,7 @@ abstract class AbstractLogRecord implements Log {
     protected final RingQueue<LogRecordUtf8Sink> infoRing;
     protected final Sequence infoSeq;
     private final Clock clock;
-    private final CharSequence name;
+    private final Utf8String name;
 
     AbstractLogRecord(
             Clock clock,
@@ -57,7 +58,7 @@ abstract class AbstractLogRecord implements Log {
             Sequence advisorySeq
     ) {
         this.clock = clock;
-        this.name = name;
+        this.name = name != null ? new Utf8String(name) : null;
         this.debugRing = debugRing;
         this.debugSeq = debugSeq;
         this.infoRing = infoRing;
@@ -72,32 +73,32 @@ abstract class AbstractLogRecord implements Log {
 
     public LogRecord advisory() {
         // Same as advisoryW()
-        return addTimestamp(xAdvisoryW(), LogLevel.ADVISORY_HEADER);
+        return addTimestamp(xAdvisoryW(), LogLevel.ADVISORY_HEADER, LogLevel.ADVISORY_HEADER_CACHE);
     }
 
     public LogRecord advisoryW() {
-        return addTimestamp(xAdvisoryW(), LogLevel.ADVISORY_HEADER);
+        return addTimestamp(xAdvisoryW(), LogLevel.ADVISORY_HEADER, LogLevel.ADVISORY_HEADER_CACHE);
     }
 
     public LogRecord critical() {
         // same as criticalW()
-        return addTimestamp(xCriticalW(), LogLevel.CRITICAL_HEADER);
+        return addTimestamp(xCriticalW(), LogLevel.CRITICAL_HEADER, LogLevel.CRITICAL_HEADER_CACHE);
     }
 
     public LogRecord debug() {
-        return addTimestamp(xdebug(), LogLevel.DEBUG_HEADER);
+        return addTimestamp(xdebug(), LogLevel.DEBUG_HEADER, LogLevel.DEBUG_HEADER_CACHE);
     }
 
     public LogRecord debugW() {
-        return addTimestamp(xDebugW(), LogLevel.DEBUG_HEADER);
+        return addTimestamp(xDebugW(), LogLevel.DEBUG_HEADER, LogLevel.DEBUG_HEADER_CACHE);
     }
 
     public LogRecord error() {
-        return addTimestamp(xerror(), LogLevel.ERROR_HEADER);
+        return addTimestamp(xerror(), LogLevel.ERROR_HEADER, LogLevel.ERROR_HEADER_CACHE);
     }
 
     public LogRecord errorW() {
-        return addTimestamp(xErrorW(), LogLevel.ERROR_HEADER);
+        return addTimestamp(xErrorW(), LogLevel.ERROR_HEADER, LogLevel.ERROR_HEADER_CACHE);
     }
 
     public Sequence getCriticalSequence() {
@@ -105,11 +106,11 @@ abstract class AbstractLogRecord implements Log {
     }
 
     public LogRecord info() {
-        return addTimestamp(xinfo(), LogLevel.INFO_HEADER);
+        return addTimestamp(xinfo(), LogLevel.INFO_HEADER, LogLevel.INFO_HEADER_CACHE);
     }
 
     public LogRecord infoW() {
-        return addTimestamp(xInfoW(), LogLevel.INFO_HEADER);
+        return addTimestamp(xInfoW(), LogLevel.INFO_HEADER, LogLevel.INFO_HEADER_CACHE);
     }
 
     @Override
@@ -129,10 +130,6 @@ abstract class AbstractLogRecord implements Log {
      */
     public LogRecord xInfoW() {
         return nextWaiting(infoSeq, infoRing, LogLevel.INFO);
-    }
-
-    protected LogRecord addTimestamp(LogRecord rec, String level) {
-        return rec.ts().$(level).$(name);
     }
 
     /**
@@ -159,5 +156,12 @@ abstract class AbstractLogRecord implements Log {
 
     protected LogRecord xCriticalW() {
         return nextWaiting(criticalSeq, criticalRing, LogLevel.CRITICAL);
+    }
+
+    private LogRecord addTimestamp(LogRecord rec, String level, LogLevel.HeaderCache cache) {
+        if (level == cache.source()) {
+            return rec.ts().$(cache.utf8()).$(name);
+        }
+        return rec.ts().$safe(level).$(name);
     }
 }

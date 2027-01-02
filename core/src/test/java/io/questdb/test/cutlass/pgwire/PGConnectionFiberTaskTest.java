@@ -28,6 +28,9 @@ import io.questdb.Metrics;
 import io.questdb.cairo.CairoConfigurationWrapper;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.CairoEngine;
+import io.questdb.cairo.TableToken;
+import io.questdb.cairo.TableWriterAPI;
+import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.sql.AtomicBooleanCircuitBreaker;
 import io.questdb.cairo.sql.NetworkSqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
@@ -37,10 +40,13 @@ import io.questdb.cutlass.pgwire.PGConnectionFiberTask;
 import io.questdb.cutlass.pgwire.PGMessageProcessingException;
 import io.questdb.cutlass.pgwire.PGPipelineEntry;
 import io.questdb.cutlass.pgwire.PGServer;
+import io.questdb.cutlass.pgwire.TypesAndInsert;
 import io.questdb.cutlass.pgwire.TypesAndSelect;
+import io.questdb.griffin.CharacterStore;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.PerWorkerLocks;
 import io.questdb.mp.Job;
+import io.questdb.mp.SCSequence;
 import io.questdb.mp.continuation.Fiber;
 import io.questdb.mp.continuation.FiberRuntime;
 import io.questdb.mp.continuation.FiberRuntimeState;
@@ -53,13 +59,25 @@ import io.questdb.network.IODispatcher;
 import io.questdb.network.IOOperation;
 import io.questdb.network.IORequestProcessor;
 import io.questdb.network.PeerIsSlowToWriteException;
+import io.questdb.std.DirectBinarySequence;
 import io.questdb.std.Misc;
 import io.questdb.std.NoOpAssociativeCache;
+import io.questdb.std.ObjObjHashMap;
+import io.questdb.std.ObjectPool;
+import io.questdb.std.Trimmable;
+import io.questdb.std.WeakSelfReturningObjectPool;
+import io.questdb.std.str.DirectUtf8Sink;
+import io.questdb.std.str.DirectUtf8String;
+import io.questdb.std.str.StringSink;
+import io.questdb.std.str.Utf8Sequence;
+import io.questdb.std.str.Utf8String;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.NotNull;
 import org.junit.Assert;
 import org.junit.Test;
 
+import java.nio.charset.StandardCharsets;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -139,6 +157,62 @@ public class PGConnectionFiberTaskTest extends AbstractCairoTest {
 
                 Assert.assertEquals("first-tail", firstEntry.getErrorMessageSink().toString());
                 Assert.assertEquals("second", secondEntry.getErrorMessageSink().toString());
+
+                // put(Utf8Sequence) preserves valid control/non-ASCII UTF-8 and hex-escapes malformed bytes
+                second.put((Utf8Sequence) null);
+                Assert.assertEquals("second", secondEntry.getErrorMessageSink().toString());
+                second.put(new Utf8String(" ok\n\t€\uD83D\uDE80".getBytes(StandardCharsets.UTF_8), false));
+                Assert.assertEquals("second ok\n\t€\uD83D\uDE80", secondEntry.getErrorMessageSink().toString());
+                second.put(new Utf8String(new byte[]{':', '1', (byte) 0xC3}, false));
+                Assert.assertEquals("second ok\n\t€\uD83D\uDE80:1\\xC3", secondEntry.getErrorMessageSink().toString());
+
+                try (DirectUtf8Sink direct = new DirectUtf8Sink(16)) {
+                    direct.put("|\n€");
+                    second.put(direct);
+                    Assert.assertEquals("second ok\n\t€\uD83D\uDE80:1\\xC3|\n€", secondEntry.getErrorMessageSink().toString());
+
+                    direct.clear();
+                    direct.putAscii('|');
+                    direct.putAny((byte) 0xFF);
+                    second.put(direct);
+                    Assert.assertEquals("second ok\n\t€\uD83D\uDE80:1\\xC3|\n€|\\xFF", secondEntry.getErrorMessageSink().toString());
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testMsgExecuteLogsNonAsciiErrorWithoutLogError() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE \"t_caf\u00e9\" (x INT)");
+            final ObjObjHashMap<TableToken, TableWriterAPI> pendingWriters = new ObjObjHashMap<>();
+            final WeakSelfReturningObjectPool<TypesAndInsert> taiPool = new WeakSelfReturningObjectPool<>(TypesAndInsert::new, 1);
+            final CharacterStore bindCharStore = new CharacterStore(64, 1);
+            final DirectUtf8String directUtf8 = new DirectUtf8String();
+            final ObjectPool<DirectBinarySequence> binPool = new ObjectPool<>(DirectBinarySequence::new, 1);
+            final SCSequence tempSeq = new SCSequence();
+            try (
+                    final SqlExecutionContextImpl execCtx = new SqlExecutionContextImpl(engine, 1);
+                    final PGPipelineEntry entry = new PGPipelineEntry(engine)
+            ) {
+                execCtx.with(AllowAllSecurityContext.INSTANCE, bindVariableService, null);
+                entry.compileNewSQL("INSERT INTO \"t_caf\u00e9\" VALUES (1)", engine, execCtx, taiPool, false);
+                execute("DROP TABLE \"t_caf\u00e9\"");
+                entry.msgExecute(execCtx, 1, taiPool, pendingWriters, engine, bindCharStore, directUtf8, binPool, tempSeq, _ -> {
+                });
+                Assert.assertTrue("msgExecute must record non-ASCII error", entry.isError());
+                TestUtils.assertContains(entry.getErrorMessageSink().toString(), "t_caf\u00e9");
+
+                // Oversized errorMessageSink trims back on clear() (without re-calling getErrorMessageSink())
+                final StringSink errorSink = entry.getErrorMessageSink();
+                errorSink.repeat("x", Trimmable.MAX_RETAINED_CAPACITY + 256);
+                Assert.assertTrue(errorSink.capacity() > Trimmable.MAX_RETAINED_CAPACITY);
+                entry.clear();
+                Assert.assertTrue(errorSink.capacity() <= Trimmable.MAX_RETAINED_CAPACITY);
+            } finally {
+                for (ObjObjHashMap.Entry<TableToken, TableWriterAPI> writer : pendingWriters) {
+                    Misc.free(writer.value);
+                }
             }
         });
     }

@@ -128,6 +128,29 @@ public class LineTcpConnectionContextBrokenUTF8Test extends BaseLineTcpContextTe
         );
     }
 
+    @Test
+    public void testMalformedUtf8SymbolNonWalIsRejected() throws Exception {
+        final String table = "malformedUtf8SymbolNonWal";
+        runInContext(() -> {
+            // Omit `value` from DDL so tag lookup hits NOT_FOUND_LOOKUP -> LineTcpEventBuffer.addSymbol.
+            execute("CREATE TABLE " + table + " (x LONG, timestamp TIMESTAMP) " +
+                    "TIMESTAMP(timestamp) PARTITION BY DAY BYPASS WAL");
+            // LineTcpNetworkFacadeBrokenUTF8Encoding uses ISO-8859-1, so 0xC3 0xA9 encodes UTF-8 U+00E9.
+            recvBuffer = table + ",value=1" + (char) 0xC3 + " x=1i 1465839830100400200\n" +
+                    table + ",value=caf" + (char) 0xC3 + (char) 0xA9 + " x=2i 1465839830100400300\n";
+            handleContextIO0();
+            closeContext();
+
+            assertQuery("SELECT value, x FROM " + table + " ORDER BY timestamp")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            value\tx
+                            caf\u00e9\t2
+                            """);
+        });
+    }
+
     private void assertMalformedUtf8LeavesWriterHealthy(
             String table,
             String columnType,

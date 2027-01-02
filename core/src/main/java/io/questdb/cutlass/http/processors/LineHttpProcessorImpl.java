@@ -151,8 +151,8 @@ public class LineHttpProcessorImpl implements HttpMultipartContentProcessor, Htt
                 timestampPrecision = CommonUtils.TIMESTAMP_UNIT_HOURS;
             } else {
                 LOG.info().$("unsupported precision [url=")
-                        .$(requestHeader.getUrl())
-                        .$(", precision=").$(precision)
+                        .$safe(requestHeader.getUrl())
+                        .$(", precision=").$safe(precision)
                         .I$();
                 state.reject(PRECISION_NOT_SUPPORTED, "unsupported precision", context.getFd());
                 return;

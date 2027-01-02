@@ -2278,7 +2278,7 @@ public final class FiberRuntime {
     void onInlineSuspendViolation(CharSequence pinnedReason) {
         inlineSuspendViolationCount.increment();
         if (isInlineSuspendViolationLogged.compareAndSet(false, true)) {
-            LOG.critical().$("fiber suspension refused, carrier is pinned [reason=").$(pinnedReason).I$();
+            LOG.critical().$("fiber suspension refused, carrier is pinned [reason=").$safe(pinnedReason).I$();
         }
     }
 

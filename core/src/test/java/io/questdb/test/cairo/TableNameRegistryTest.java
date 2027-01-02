@@ -24,8 +24,12 @@
 
 package io.questdb.test.cairo;
 
+import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.CommitMode;
+import io.questdb.cairo.MetadataCacheReader;
 import io.questdb.cairo.PartitionBy;
 import io.questdb.cairo.TableFlagResolverImpl;
 import io.questdb.cairo.TableNameRegistry;
@@ -36,6 +40,7 @@ import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.cairo.vm.Vm;
+import io.questdb.cairo.vm.api.MemoryCMR;
 import io.questdb.cairo.vm.api.MemoryMARW;
 import io.questdb.cairo.wal.ApplyWal2TableJob;
 import io.questdb.cairo.wal.CheckWalTransactionsJob;
@@ -46,14 +51,17 @@ import io.questdb.mp.SOCountDownLatch;
 import io.questdb.std.BitSet;
 import io.questdb.std.Chars;
 import io.questdb.std.ConcurrentHashMap;
+import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.FilesFacadeImpl;
 import io.questdb.std.IntHashSet;
 import io.questdb.std.IntList;
+import io.questdb.std.MemoryTag;
 import io.questdb.std.ObjHashSet;
 import io.questdb.std.ObjList;
 import io.questdb.std.Os;
 import io.questdb.std.Rnd;
+import io.questdb.std.Unsafe;
 import io.questdb.std.datetime.MicrosecondClock;
 import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Path;
@@ -66,10 +74,13 @@ import org.jetbrains.annotations.NotNull;
 import org.junit.Assert;
 import org.junit.Test;
 
+import java.nio.charset.StandardCharsets;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static io.questdb.cairo.GrowOnlyTableNameRegistryStore.OPERATION_ADD;
@@ -1242,6 +1253,582 @@ public class TableNameRegistryTest extends AbstractCairoTest {
                     }
                 }
             }
+        }
+    }
+
+    @Test
+    public void testRenameEnospcRollsBackCleanlyAcrossBothPathsAndPreservesReloadConsistency() throws Exception {
+        for (int commitMode : new int[]{CommitMode.NOSYNC, CommitMode.ADAPTIVE, CommitMode.SYNC}) {
+            final AtomicBoolean failTablesDAlloc = new AtomicBoolean();
+            final AtomicLong tablesDFd = new AtomicLong(-1);
+            final FilesFacade ff = new TestFilesFacadeImpl() {
+                @Override
+                public boolean allocate(long fd, long fromOffset, long size) {
+                    if (failTablesDAlloc.get() && fd == tablesDFd.get()) {
+                        return false;
+                    }
+                    return super.allocate(fd, fromOffset, size);
+                }
+
+                @Override
+                public long openRW(LPSZ name, int opts) {
+                    final long fd = super.openRW(name, opts);
+                    if (fd != -1 && Utf8s.containsAscii(name, TABLE_REGISTRY_NAME_FILE + ".0")) {
+                        tablesDFd.set(fd);
+                    }
+                    return fd;
+                }
+            };
+            assertMemoryLeak(() -> {
+                final CairoConfiguration localConfig = new DefaultTestCairoConfiguration(temp.newFolder().getAbsolutePath()) {
+                    @Override
+                    public int getCommitMode() {
+                        return commitMode;
+                    }
+
+                    @Override
+                    public FilesFacade getFilesFacade() {
+                        return ff;
+                    }
+                };
+                try (CairoEngine localEngine = new CairoEngine(localConfig)) {
+                    // Create and drop an unpurged WAL table to prove tables.d is never wiped/resurrected.
+                    localEngine.execute("create table t_dropped (ts timestamp, x int) timestamp(ts) partition by day wal");
+                    final TableToken droppedToken = localEngine.verifyTableName("t_dropped");
+                    localEngine.execute("drop table t_dropped");
+                    Assert.assertTrue(localEngine.isWalTableDropped(droppedToken.getDirName()));
+
+                    localEngine.execute("create table t_old (ts timestamp, x int) timestamp(ts) partition by day wal");
+                    localEngine.execute("create table t_sql_old (ts timestamp, x int) timestamp(ts) partition by day wal");
+                    final TableToken oldToken = localEngine.verifyTableName("t_old");
+                    final TableToken sqlOldToken = localEngine.verifyTableName("t_sql_old");
+
+                    // Pad tables.d.0 close to the next page boundary so the next rename requires an extend().
+                    padTablesDNearPageBoundary(localEngine, localConfig, ff);
+
+                    final long headerBefore = readTablesDHeader(localConfig, ff);
+                    failTablesDAlloc.set(true);
+                    try {
+                        // Path 1: publishNewName == true (applyTableRename path).
+                        try {
+                            localEngine.getTableNameRegistry().rename("t_old", "t_new_long_name_to_cross_page_boundary", oldToken);
+                            Assert.fail("rename must propagate ENOSPC");
+                        } catch (CairoException expected) {
+                            TestUtils.assertContains(expected.getFlyweightMessage(), "No space left");
+                        }
+                    } finally {
+                        failTablesDAlloc.set(false);
+                    }
+
+                    // Offset 0 must not have moved; memory and MetadataCache must roll back cleanly.
+                    Assert.assertEquals(headerBefore, readTablesDHeader(localConfig, ff));
+                    Assert.assertEquals(oldToken, localEngine.getTableNameRegistry().getTableToken("t_old"));
+                    Assert.assertNull(localEngine.getTableNameRegistry().getTableToken("t_new_long_name_to_cross_page_boundary"));
+                    Assert.assertFalse(localEngine.isWalTableDropped(oldToken.getDirName()));
+                    try (MetadataCacheReader mdRO = localEngine.getMetadataCache().readLock()) {
+                        Assert.assertNotNull(mdRO.getTable(oldToken));
+                        Assert.assertNull(mdRO.getTable(oldToken.renamed("t_new_long_name_to_cross_page_boundary")));
+                    }
+                    localEngine.getTableNameRegistry().reconcile();
+
+                    // Accepted writes to t_old must survive reload (tables.d never recorded REMOVE(t_old)).
+                    localEngine.execute("insert into t_old values ('2025-01-01T00:00:00.000000Z', 42)");
+                    Assert.assertTrue(localEngine.reloadTableNames());
+                    Assert.assertEquals(oldToken, localEngine.getTableNameRegistry().getTableToken("t_old"));
+                    Assert.assertFalse(localEngine.isWalTableDropped(oldToken.getDirName()));
+                    Assert.assertTrue(localEngine.isWalTableDropped(droppedToken.getDirName()));
+
+                    // Path 2: publishNewName == false (SQL RENAME TABLE path).
+                    failTablesDAlloc.set(true);
+                    try {
+                        try {
+                            localEngine.execute("rename table t_sql_old to t_sql_new_long_name_to_cross_page_boundary");
+                            Assert.fail("SQL RENAME TABLE must propagate ENOSPC");
+                        } catch (CairoException expected) {
+                            TestUtils.assertContains(expected.getFlyweightMessage(), "No space left");
+                        }
+                    } finally {
+                        failTablesDAlloc.set(false);
+                    }
+
+                    // Must NOT leave both t_sql_old and t_sql_new live for the same dir.
+                    Assert.assertEquals(sqlOldToken, localEngine.getTableNameRegistry().getTableToken("t_sql_old"));
+                    Assert.assertNull(localEngine.getTableNameRegistry().getTableToken("t_sql_new_long_name_to_cross_page_boundary"));
+                    Assert.assertFalse(localEngine.isWalTableDropped(sqlOldToken.getDirName()));
+                    localEngine.getTableNameRegistry().reconcile();
+                    Assert.assertTrue(localEngine.reloadTableNames());
+                    Assert.assertEquals(sqlOldToken, localEngine.getTableNameRegistry().getTableToken("t_sql_old"));
+                    Assert.assertNull(localEngine.getTableNameRegistry().getTableToken("t_sql_new_long_name_to_cross_page_boundary"));
+                    Assert.assertTrue(localEngine.isWalTableDropped(droppedToken.getDirName()));
+
+                    // Once space is available, retrying Path 1 succeeds and reloads cleanly.
+                    final TableToken renamed = localEngine.getTableNameRegistry().rename("t_old", "t_new_long_name_to_cross_page_boundary", oldToken);
+                    Assert.assertEquals("t_new_long_name_to_cross_page_boundary", renamed.getTableName());
+                    Assert.assertNull(localEngine.getTableNameRegistry().getTableToken("t_old"));
+                    Assert.assertEquals(renamed, localEngine.getTableNameRegistry().getTableToken("t_new_long_name_to_cross_page_boundary"));
+                    localEngine.getTableNameRegistry().reconcile();
+                    Assert.assertTrue(localEngine.reloadTableNames());
+                    Assert.assertEquals(renamed, localEngine.getTableNameRegistry().getTableToken("t_new_long_name_to_cross_page_boundary"));
+                    Assert.assertTrue(localEngine.isWalTableDropped(droppedToken.getDirName()));
+                }
+            });
+        }
+    }
+
+    @Test
+    public void testRenameMsyncFailureFinishesPublishAndPreservesReloadConsistency() throws Exception {
+        final AtomicBoolean failTablesDMsync = new AtomicBoolean();
+        final AtomicLong tablesDFd = new AtomicLong(-1);
+        final AtomicLong tablesDAddr = new AtomicLong(-1);
+        final FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public long mmap(long fd, long len, long offset, int flags, int memoryTag) {
+                final long addr = super.mmap(fd, len, offset, flags, memoryTag);
+                if (fd == tablesDFd.get() && addr != MAP_FAILED) {
+                    tablesDAddr.set(addr);
+                }
+                return addr;
+            }
+
+            @Override
+            public long mremap(long fd, long addr, long previousSize, long newSize, long offset, int mode, int memoryTag) {
+                final long newAddr = super.mremap(fd, addr, previousSize, newSize, offset, mode, memoryTag);
+                if (fd == tablesDFd.get() && newAddr != MAP_FAILED) {
+                    tablesDAddr.set(newAddr);
+                }
+                return newAddr;
+            }
+
+            @Override
+            public void msync(long addr, long len, boolean async) {
+                if (!async && failTablesDMsync.get() && addr == tablesDAddr.get()) {
+                    throw CairoException.critical(0).put("simulated msync failure");
+                }
+                super.msync(addr, len, async);
+            }
+
+            @Override
+            public long openRW(LPSZ name, int opts) {
+                final long fd = super.openRW(name, opts);
+                if (fd != -1 && Utf8s.containsAscii(name, TABLE_REGISTRY_NAME_FILE + ".0")) {
+                    tablesDFd.set(fd);
+                }
+                return fd;
+            }
+        };
+        assertMemoryLeak(() -> {
+            final CairoConfiguration localConfig = new DefaultTestCairoConfiguration(temp.newFolder().getAbsolutePath()) {
+                @Override
+                public int getCommitMode() {
+                    return CommitMode.NOSYNC;
+                }
+
+                @Override
+                public FilesFacade getFilesFacade() {
+                    return ff;
+                }
+            };
+            try (CairoEngine localEngine = new CairoEngine(localConfig)) {
+                localEngine.execute("create table t_dropped (ts timestamp, x int) timestamp(ts) partition by day wal");
+                final TableToken droppedToken = localEngine.verifyTableName("t_dropped");
+                localEngine.execute("drop table t_dropped");
+                Assert.assertTrue(localEngine.isWalTableDropped(droppedToken.getDirName()));
+
+                localEngine.execute("create table t_old (ts timestamp, x int) timestamp(ts) partition by day wal");
+                localEngine.execute("create table t_sql_old (ts timestamp, x int) timestamp(ts) partition by day wal");
+                final TableToken oldToken = localEngine.verifyTableName("t_old");
+                final TableToken expectedNewToken = oldToken.renamed("t_new");
+
+                // Fail the single msync on tables.d.0 inside renameToNew (after tables.d offset 0 already advanced).
+                failTablesDMsync.set(true);
+                try {
+                    localEngine.getTableNameRegistry().rename("t_old", "t_new", oldToken);
+                    Assert.fail("rename must propagate msync failure");
+                } catch (CairoException expected) {
+                    TestUtils.assertContains(expected.getFlyweightMessage(), "simulated msync failure");
+                } finally {
+                    failTablesDMsync.set(false);
+                }
+
+                // Because tables.d offset 0 already recorded REMOVE(t_old)+ADD(t_new), in-memory maps
+                // must finish publishing t_new rather than rolling back to t_old.
+                Assert.assertNull(localEngine.getTableNameRegistry().getTableToken("t_old"));
+                Assert.assertEquals(expectedNewToken, localEngine.getTableNameRegistry().getTableToken("t_new"));
+                Assert.assertFalse(localEngine.isWalTableDropped(oldToken.getDirName()));
+                try (MetadataCacheReader mdRO = localEngine.getMetadataCache().readLock()) {
+                    Assert.assertNull(mdRO.getTable(oldToken));
+                    Assert.assertNotNull(mdRO.getTable(expectedNewToken));
+                }
+                localEngine.getTableNameRegistry().reconcile();
+
+                // Retrying the rename must reject "already exists" without writing a duplicate ADD.
+                try {
+                    localEngine.getTableNameRegistry().rename("t_old", "t_new", oldToken);
+                    Assert.fail("retry must see t_new already registered");
+                } catch (CairoException expected) {
+                    TestUtils.assertContains(expected.getFlyweightMessage(), "already exists");
+                }
+
+                // Reload must remain consistent (tables.d not wiped to 8 bytes, t_dropped still dropped).
+                Assert.assertTrue(localEngine.reloadTableNames());
+                Assert.assertNull(localEngine.getTableNameRegistry().getTableToken("t_old"));
+                Assert.assertEquals(expectedNewToken, localEngine.getTableNameRegistry().getTableToken("t_new"));
+                Assert.assertTrue(localEngine.isWalTableDropped(droppedToken.getDirName()));
+
+                // SQL RENAME TABLE (publishNewName == false): msync failure on tables.d.0 also finishes
+                // publishing without leaving dual live aliases.
+                final TableToken sqlOldToken = localEngine.verifyTableName("t_sql_old");
+                final TableToken sqlExpectedNew = sqlOldToken.renamed("t_sql_new");
+                failTablesDMsync.set(true);
+                try {
+                    localEngine.execute("rename table t_sql_old to t_sql_new");
+                    Assert.fail("SQL RENAME TABLE must propagate msync failure");
+                } catch (CairoException expected) {
+                    TestUtils.assertContains(expected.getFlyweightMessage(), "simulated msync failure");
+                } finally {
+                    failTablesDMsync.set(false);
+                }
+                Assert.assertNull(localEngine.getTableNameRegistry().getTableToken("t_sql_old"));
+                Assert.assertEquals(sqlExpectedNew, localEngine.getTableNameRegistry().getTableToken("t_sql_new"));
+                localEngine.getTableNameRegistry().reconcile();
+                Assert.assertTrue(localEngine.reloadTableNames());
+                Assert.assertNull(localEngine.getTableNameRegistry().getTableToken("t_sql_old"));
+                Assert.assertEquals(sqlExpectedNew, localEngine.getTableNameRegistry().getTableToken("t_sql_new"));
+                Assert.assertTrue(localEngine.isWalTableDropped(droppedToken.getDirName()));
+            }
+        });
+    }
+
+    @Test
+    public void testSwapTableEnospcAndMsyncFailurePreserveReloadConsistency() throws Exception {
+        final AtomicBoolean failTablesDAlloc = new AtomicBoolean();
+        final AtomicBoolean failTablesDMsync = new AtomicBoolean();
+        final AtomicLong tablesDFd = new AtomicLong(-1);
+        final AtomicLong tablesDAddr = new AtomicLong(-1);
+        final FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public boolean allocate(long fd, long fromOffset, long size) {
+                if (failTablesDAlloc.get() && fd == tablesDFd.get()) {
+                    return false;
+                }
+                return super.allocate(fd, fromOffset, size);
+            }
+
+            @Override
+            public long mmap(long fd, long len, long offset, int flags, int memoryTag) {
+                final long addr = super.mmap(fd, len, offset, flags, memoryTag);
+                if (fd == tablesDFd.get() && addr != MAP_FAILED) {
+                    tablesDAddr.set(addr);
+                }
+                return addr;
+            }
+
+            @Override
+            public long mremap(long fd, long addr, long previousSize, long newSize, long offset, int mode, int memoryTag) {
+                final long newAddr = super.mremap(fd, addr, previousSize, newSize, offset, mode, memoryTag);
+                if (fd == tablesDFd.get() && newAddr != MAP_FAILED) {
+                    tablesDAddr.set(newAddr);
+                }
+                return newAddr;
+            }
+
+            @Override
+            public void msync(long addr, long len, boolean async) {
+                if (!async && failTablesDMsync.get() && addr == tablesDAddr.get()) {
+                    throw CairoException.critical(0).put("simulated swap msync failure");
+                }
+                super.msync(addr, len, async);
+            }
+
+            @Override
+            public long openRW(LPSZ name, int opts) {
+                final long fd = super.openRW(name, opts);
+                if (fd != -1 && Utf8s.containsAscii(name, TABLE_REGISTRY_NAME_FILE + ".0")) {
+                    tablesDFd.set(fd);
+                }
+                return fd;
+            }
+        };
+        assertMemoryLeak(() -> {
+            final CairoConfiguration localConfig = new DefaultTestCairoConfiguration(temp.newFolder().getAbsolutePath()) {
+                @Override
+                public int getCommitMode() {
+                    return CommitMode.NOSYNC;
+                }
+
+                @Override
+                public FilesFacade getFilesFacade() {
+                    return ff;
+                }
+            };
+            try (CairoEngine localEngine = new CairoEngine(localConfig)) {
+                localEngine.execute("create table t_dropped (ts timestamp, x int) timestamp(ts) partition by day wal");
+                final TableToken droppedToken = localEngine.verifyTableName("t_dropped");
+                localEngine.execute("drop table t_dropped");
+
+                localEngine.execute("create table t_swap (ts timestamp, x int) timestamp(ts) partition by day wal");
+                final TableToken oldToken = localEngine.verifyTableName("t_swap");
+                localEngine.execute("create table t_swap_target_long_dir_to_cross_page_boundary (ts timestamp, x int) timestamp(ts) partition by day wal");
+                final TableToken targetHolder = localEngine.verifyTableName("t_swap_target_long_dir_to_cross_page_boundary");
+                localEngine.execute("drop table t_swap_target_long_dir_to_cross_page_boundary");
+
+                // Pad tables.d.0 close to the page boundary.
+                padTablesDNearPageBoundary(localEngine, localConfig, ff);
+
+                // 1. ENOSPC during swapTable must roll back cleanly without advancing tables.d offset 0.
+                final long headerBefore = readTablesDHeader(localConfig, ff);
+                failTablesDAlloc.set(true);
+                try {
+                    try {
+                        localEngine.getTableNameRegistry().swapTable(
+                                oldToken,
+                                "t_swap",
+                                targetHolder.getDirName(),
+                                targetHolder.getTableId(),
+                                TableToken.Type.TABLE,
+                                true
+                        );
+                        Assert.fail("swapTable must propagate ENOSPC");
+                    } catch (CairoException expected) {
+                        TestUtils.assertContains(expected.getFlyweightMessage(), "No space left");
+                    }
+                } finally {
+                    failTablesDAlloc.set(false);
+                }
+                Assert.assertEquals(headerBefore, readTablesDHeader(localConfig, ff));
+                Assert.assertEquals(oldToken, localEngine.getTableNameRegistry().getTableToken("t_swap"));
+                Assert.assertFalse(localEngine.isWalTableDropped(oldToken.getDirName()));
+                localEngine.getTableNameRegistry().reconcile();
+                Assert.assertTrue(localEngine.reloadTableNames());
+                Assert.assertEquals(oldToken, localEngine.getTableNameRegistry().getTableToken("t_swap"));
+                Assert.assertTrue(localEngine.isWalTableDropped(droppedToken.getDirName()));
+
+                // 2. msync failure during swapTable (after offset 0 advanced) must finish publishing
+                // newToken rather than stranding LOCKED_DROP_TOKEN or contradicting reload().
+                failTablesDMsync.set(true);
+                try {
+                    try {
+                        localEngine.getTableNameRegistry().swapTable(
+                                oldToken,
+                                "t_swap",
+                                targetHolder.getDirName(),
+                                targetHolder.getTableId(),
+                                TableToken.Type.TABLE,
+                                true
+                        );
+                        Assert.fail("swapTable must propagate msync failure");
+                    } catch (CairoException expected) {
+                        TestUtils.assertContains(expected.getFlyweightMessage(), "simulated swap msync failure");
+                    }
+                } finally {
+                    failTablesDMsync.set(false);
+                }
+                final TableToken swappedToken = localEngine.getTableNameRegistry().getTableToken("t_swap");
+                Assert.assertNotNull(swappedToken);
+                Assert.assertFalse(TableNameRegistry.isLocked(swappedToken));
+                Assert.assertEquals(targetHolder.getDirName(), swappedToken.getDirName());
+                Assert.assertTrue(localEngine.isWalTableDropped(oldToken.getDirName()));
+                Assert.assertFalse(localEngine.isWalTableDropped(targetHolder.getDirName()));
+                localEngine.getTableNameRegistry().reconcile();
+                Assert.assertTrue(localEngine.reloadTableNames());
+                Assert.assertEquals(swappedToken, localEngine.getTableNameRegistry().getTableToken("t_swap"));
+                Assert.assertTrue(localEngine.isWalTableDropped(oldToken.getDirName()));
+                Assert.assertTrue(localEngine.isWalTableDropped(droppedToken.getDirName()));
+            }
+        });
+    }
+
+    @Test
+    public void testRenameUpdatesMetadataCacheBeforePublishingNewName() throws Exception {
+        final AtomicReference<CountDownLatch> enteredMsync = new AtomicReference<>();
+        final AtomicReference<CountDownLatch> releaseMsync = new AtomicReference<>();
+        final FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public void msync(long addr, long len, boolean async) {
+                final CountDownLatch entered = enteredMsync.getAndSet(null);
+                if (entered != null) {
+                    entered.countDown();
+                    final CountDownLatch release = releaseMsync.get();
+                    if (release != null) {
+                        try {
+                            Assert.assertTrue(release.await(30, TimeUnit.SECONDS));
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            throw new AssertionError(e);
+                        }
+                    }
+                }
+                super.msync(addr, len, async);
+            }
+        };
+        assertMemoryLeak(() -> {
+            final CairoConfiguration localConfig = new DefaultTestCairoConfiguration(temp.newFolder().getAbsolutePath()) {
+                @Override
+                public FilesFacade getFilesFacade() {
+                    return ff;
+                }
+            };
+            try (CairoEngine localEngine = new CairoEngine(localConfig)) {
+                localEngine.execute("create table t_old (ts timestamp, x int) timestamp(ts) partition by day wal");
+                final TableToken oldToken = localEngine.verifyTableName("t_old");
+                final TableToken newToken = oldToken.renamed("t_new");
+
+                // Part 1: Hold MetadataCache.readLock() so renameToNew blocks on metadataRW.renameTable().
+                // While blocked there, t_new must still be LOCKED_TOKEN (not published yet).
+                final AtomicReference<Throwable> renameErr = new AtomicReference<>();
+                final Thread renameThread = new Thread(() -> {
+                    try {
+                        localEngine.getTableNameRegistry().rename("t_old", "t_new", oldToken);
+                    } catch (Throwable th) {
+                        renameErr.set(th);
+                    } finally {
+                        Path.clearThreadLocals();
+                    }
+                });
+                final CountDownLatch entered = new CountDownLatch(1);
+                final CountDownLatch release = new CountDownLatch(1);
+                enteredMsync.set(entered);
+                releaseMsync.set(release);
+
+                try (MetadataCacheReader ignored = localEngine.getMetadataCache().readLock()) {
+                    renameThread.start();
+                    final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+                    while (localEngine.getTableNameRegistry().getTableToken("t_old") != TableNameRegistry.LOCKED_DROP_TOKEN) {
+                        if (System.nanoTime() > deadline) {
+                            Assert.fail("rename did not acquire LOCKED_DROP_TOKEN");
+                        }
+                        Os.sleep(1);
+                    }
+                    // Give renameThread a brief chance to reach metadataCache.writeLock(); if
+                    // metadataRW.renameTable ran after publishing t_new, t_new would already be live here.
+                    Assert.assertFalse("rename must not reach msync while MetadataCache writeLock is blocked", entered.await(50, TimeUnit.MILLISECONDS));
+                    Assert.assertSame(TableNameRegistry.LOCKED_TOKEN, localEngine.getTableNameRegistry().getTableToken("t_new"));
+                }
+
+                // Part 2: MetadataCache writeLock is now released; rename updates MetadataCache and reaches msync.
+                try {
+                    Assert.assertTrue("rename must reach nameStore msync", entered.await(30, TimeUnit.SECONDS));
+                    Assert.assertSame(TableNameRegistry.LOCKED_DROP_TOKEN, localEngine.getTableNameRegistry().getTableToken("t_old"));
+                    Assert.assertSame(TableNameRegistry.LOCKED_TOKEN, localEngine.getTableNameRegistry().getTableToken("t_new"));
+                    Assert.assertFalse(localEngine.getTableNameRegistry().dropTable(oldToken));
+                    Assert.assertFalse(localEngine.getTableNameRegistry().dropTable(newToken));
+                } finally {
+                    release.countDown();
+                }
+
+                renameThread.join(TimeUnit.SECONDS.toMillis(30));
+                Assert.assertFalse(renameThread.isAlive());
+                if (renameErr.get() != null) {
+                    throw new AssertionError(renameErr.get());
+                }
+
+                // Once published, t_new is visible and MetadataCache already holds t_new, so dropTable(newToken)
+                // cleanly removes it from both TableNameRegistry and MetadataCache.
+                final TableToken live = localEngine.getTableNameRegistry().getTableToken("t_new");
+                Assert.assertEquals(newToken, live);
+                Assert.assertTrue(localEngine.getTableNameRegistry().dropTable(live));
+                Assert.assertNull(localEngine.getTableTokenIfExists("t_new"));
+                Assert.assertTrue(localEngine.isWalTableDropped(oldToken.getDirName()));
+                try (SqlExecutionContext ctx = TestUtils.createSqlExecutionCtx(localEngine)) {
+                    sink.clear();
+                    TestUtils.printSql(localEngine, ctx, "select table_name from tables() where table_name in ('t_old', 't_new')", sink);
+                    TestUtils.assertEquals("table_name\n", sink);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testFindLastTablesFileVersionSkipsMalformedUtf8FileName() throws Exception {
+        assertMemoryLeak(() -> {
+            final byte[] badName = "tables.d.99\u0000\u0000".getBytes(StandardCharsets.US_ASCII);
+            badName[badName.length - 2] = (byte) 0xE9;
+            badName[badName.length - 1] = 0;
+            final byte[] goodName = "tables.d.3\u0000".getBytes(StandardCharsets.US_ASCII);
+
+            final long badPtr = Unsafe.malloc(badName.length, MemoryTag.NATIVE_DEFAULT);
+            final long goodPtr = Unsafe.malloc(goodName.length, MemoryTag.NATIVE_DEFAULT);
+            try (Path p = new Path().of(root)) {
+                for (int i = 0; i < badName.length; i++) {
+                    Unsafe.putByte(badPtr + i, badName[i]);
+                }
+                for (int i = 0; i < goodName.length; i++) {
+                    Unsafe.putByte(goodPtr + i, goodName[i]);
+                }
+                final FilesFacade ff = new TestFilesFacadeImpl() {
+                    private int idx;
+
+                    @Override
+                    public long findClose(long findPtr) {
+                        return 0;
+                    }
+
+                    @Override
+                    public long findFirst(LPSZ path) {
+                        idx = 0;
+                        return 1L;
+                    }
+
+                    @Override
+                    public long findName(long findPtr) {
+                        return idx == 0 ? badPtr : goodPtr;
+                    }
+
+                    @Override
+                    public int findNext(long findPtr) {
+                        return ++idx < 2 ? 1 : 0;
+                    }
+
+                    @Override
+                    public int findType(long findPtr) {
+                        return Files.DT_FILE;
+                    }
+                };
+                final int version = TableNameRegistryStore.findLastTablesFileVersion(ff, p, new StringSink());
+                Assert.assertEquals(3, version);
+            } finally {
+                Unsafe.free(badPtr, badName.length, MemoryTag.NATIVE_DEFAULT);
+                Unsafe.free(goodPtr, goodName.length, MemoryTag.NATIVE_DEFAULT);
+            }
+        });
+    }
+
+    private static void padTablesDNearPageBoundary(CairoEngine localEngine, CairoConfiguration cfg, FilesFacade ff) throws Exception {
+        // Use a single table renamed back and forth so padding works quickly on any OS page size
+        // (4 KiB Linux, 16 KiB Apple Silicon macOS, 64 KiB Windows dwAllocationGranularity) without
+        // creating hundreds of table directories on disk.
+        localEngine.execute("create table t_pad (ts timestamp, x int) timestamp(ts) partition by day wal");
+        TableToken padToken = localEngine.verifyTableName("t_pad");
+        final long pageSize = ff.getPageSize();
+        final String longNameA = "pad_a_" + "a".repeat(94);
+        final String longNameB = "pad_b_" + "b".repeat(94);
+        boolean toggle = false;
+        while (true) {
+            final long curLen = readTablesDHeader(cfg, ff);
+            final long rem = pageSize - (curLen % pageSize);
+            if (rem < 218) {
+                return;
+            }
+            String nextName;
+            if (rem > 1000) {
+                nextName = toggle ? longNameA : longNameB;
+            } else {
+                nextName = toggle ? "p0" : "p1";
+            }
+            toggle = !toggle;
+            if (Chars.equals(padToken.getTableName(), nextName)) {
+                nextName = rem > 1000 ? (toggle ? longNameA : longNameB) : (toggle ? "p0" : "p1");
+                toggle = !toggle;
+            }
+            padToken = localEngine.getTableNameRegistry().rename(padToken.getTableName(), nextName, padToken);
+        }
+    }
+
+    private static long readTablesDHeader(CairoConfiguration cfg, FilesFacade ff) {
+        try (Path path = new Path(); MemoryCMR mem = Vm.getCMRInstance()) {
+            path.of(cfg.getDbRoot()).concat(TABLE_REGISTRY_NAME_FILE).putAscii(".0");
+            mem.smallFile(ff, path.$(), MemoryTag.MMAP_DEFAULT);
+            return mem.getLong(0);
         }
     }
 }

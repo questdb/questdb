@@ -74,6 +74,20 @@ import java.util.stream.Stream;
  */
 public class ReplicaSkipAnchorTest extends AbstractCairoTest {
 
+    public static int countWalDirs(TableToken tt) {
+        final java.io.File tableDir = new java.io.File(configuration.getDbRoot(), tt.getDirName());
+        final String[] names = tableDir.list();
+        int count = 0;
+        if (names != null) {
+            for (String name : names) {
+                if (name.startsWith("wal") && new java.io.File(tableDir, name).isDirectory()) {
+                    count++;
+                }
+            }
+        }
+        return count;
+    }
+
     @Test
     public void testAlwaysOnLongEpochIntervalKeepsWalAndReplays() throws Exception {
         // Control: the primary's tracker floor keeps the WAL above a long-lived anchor, and recovery replays it.
@@ -378,20 +392,6 @@ public class ReplicaSkipAnchorTest extends AbstractCairoTest {
             final int rootLen = path.of(configuration.getDbRoot()).concat(tt).size();
             RecoveryCoordinator.removeAdaptiveEpochArtifacts(configuration.getFilesFacade(), path, rootLen);
         }
-    }
-
-    private static int countWalDirs(TableToken tt) {
-        final java.io.File tableDir = new java.io.File(configuration.getDbRoot(), tt.getDirName());
-        final String[] names = tableDir.list();
-        int count = 0;
-        if (names != null) {
-            for (String name : names) {
-                if (name.startsWith("wal") && new java.io.File(tableDir, name).isDirectory()) {
-                    count++;
-                }
-            }
-        }
-        return count;
     }
 
     private static boolean fileExists(TableToken tt, CharSequence fileName) {

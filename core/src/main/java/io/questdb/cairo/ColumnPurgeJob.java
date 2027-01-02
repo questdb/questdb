@@ -164,10 +164,19 @@ public class ColumnPurgeJob extends SynchronizedJob implements Closeable {
 
     @Override
     public void close() {
-        this.writer = Misc.free(writer);
-        this.sqlExecutionContext = Misc.free(sqlExecutionContext);
-        this.columnPurgeOperator = Misc.free(columnPurgeOperator);
-        this.taskPool = Misc.free(taskPool);
+        final TableWriter writer = this.writer;
+        final SqlExecutionContextImpl sqlExecutionContext = this.sqlExecutionContext;
+        final ColumnPurgeOperator columnPurgeOperator = this.columnPurgeOperator;
+        final WeakMutableObjectPool<ColumnPurgeRetryTask> taskPool = this.taskPool;
+        this.writer = null;
+        this.sqlExecutionContext = null;
+        this.columnPurgeOperator = null;
+        this.taskPool = null;
+        Throwable failure = Misc.freeBestEffortPreferringError(null, writer);
+        failure = Misc.freeBestEffortPreferringError(failure, sqlExecutionContext);
+        failure = Misc.freeBestEffortPreferringError(failure, columnPurgeOperator);
+        failure = Misc.freeBestEffortPreferringError(failure, taskPool);
+        CairoException.rethrowCleanupFailure(failure);
     }
 
     @TestOnly
@@ -190,7 +199,7 @@ public class ColumnPurgeJob extends SynchronizedJob implements Closeable {
         final int index = metadata.getColumnIndexQuiet(PARTITION_TIMESTAMP_RAW_COLUMN_NAME);
         if (index > -1 && metadata.getColumnType(index) != ColumnType.LONG) {
             LOG.error().$("ignoring column of unexpected type in column purge log [column=").$(PARTITION_TIMESTAMP_RAW_COLUMN_NAME)
-                    .$(", type=").$(ColumnType.nameOf(metadata.getColumnType(index)))
+                    .$(", type=").$safe(ColumnType.nameOf(metadata.getColumnType(index)))
                     .I$();
             return -1;
         }
@@ -527,7 +536,7 @@ public class ColumnPurgeJob extends SynchronizedJob implements Closeable {
             Misc.free(releasedWriter, cause);
         }
         LOG.error().$("column purge log failed, purging without it until it reopens [table=").$(tableToken)
-                .$(", reason=").$(reason)
+                .$(", reason=").$safe(reason)
                 .$(", retryAt=").$ts(logRetryTimestamp)
                 .$(", error=").$(cause)
                 .I$();

@@ -302,31 +302,42 @@ public class HttpConnectionContext extends IOContext<HttpConnectionContext> impl
         LOG.debug().$("clear [fd=").$(getFd()).I$();
         decrementActiveConnections(getFd());
         super.clear();
-        reset();
-        if (this.pendingRetry) {
-            LOG.error().$("reused context with retry pending").$();
+        Throwable failure = null;
+        try {
+            reset();
+        } catch (Throwable th) {
+            failure = th;
+        } finally {
+            if (this.pendingRetry) {
+                LOG.error().$("reused context with retry pending").$();
+            }
+            this.pendingRetry = false;
+            if (!preAllocateBuffers) {
+                this.recvBuffer = Unsafe.free(recvBuffer, recvBufferSize, MemoryTag.NATIVE_HTTP_CONN);
+                this.responseSink.close();
+                this.headerParser.close();
+                this.multipartContentHeaderParser.close();
+            }
+            this.forceDisconnectOnComplete = false;
+            this.isClosingAfterSend = false;
+            this.isConnectionCloseRequested = false;
+            // SECURITY: these unconditional resets are the safety net for the conditional skips in
+            // reset(), which preserve securityContext and the circuit breaker while isProtocolSwitched
+            // is true. securityContext MUST be reset here to prevent security context leaks between
+            // pooled connections. Do not make these conditional.
+            this.isProtocolSwitched = false;
+            this.securityContext = DenyAllSecurityContext.INSTANCE;
+            this.resumeHandlerId = NO_RESUME_PROCESSOR;
+            if (httpCircuitBreaker != null) {
+                httpCircuitBreaker.clear();
+            }
         }
-        this.pendingRetry = false;
-        if (!preAllocateBuffers) {
-            this.recvBuffer = Unsafe.free(recvBuffer, recvBufferSize, MemoryTag.NATIVE_HTTP_CONN);
-            this.responseSink.close();
-            this.headerParser.close();
-            this.multipartContentHeaderParser.close();
+        try {
+            this.localValueMap.disconnect();
+        } catch (Throwable th) {
+            failure = Misc.foldCleanupFailurePreferringError(failure, th);
         }
-        this.forceDisconnectOnComplete = false;
-        this.isClosingAfterSend = false;
-        this.isConnectionCloseRequested = false;
-        this.localValueMap.disconnect();
-        // SECURITY: these unconditional resets are the safety net for the conditional skips in
-        // reset(), which preserve securityContext and the circuit breaker while isProtocolSwitched
-        // is true. securityContext MUST be reset here to prevent security context leaks between
-        // pooled connections. Do not make these conditional.
-        this.isProtocolSwitched = false;
-        this.securityContext = DenyAllSecurityContext.INSTANCE;
-        this.resumeHandlerId = NO_RESUME_PROCESSOR;
-        if (httpCircuitBreaker != null) {
-            httpCircuitBreaker.clear();
-        }
+        CairoException.rethrowCleanupFailure(failure);
     }
 
     @Override
@@ -345,16 +356,19 @@ public class HttpConnectionContext extends IOContext<HttpConnectionContext> impl
         this.multipartContentParser.close();
         this.multipartContentHeaderParser.close();
         this.headerParser.close();
-        this.localValueMap.close();
-        this.httpCircuitBreaker = Misc.free(httpCircuitBreaker);
-        this.httpSqlExecutionContext = Misc.free(httpSqlExecutionContext);
-        this.recvBuffer = Unsafe.free(recvBuffer, recvBufferSize, MemoryTag.NATIVE_HTTP_CONN);
-        this.responseSink.close();
-        this.receivedBytes = 0;
-        this.securityContext = DenyAllSecurityContext.INSTANCE;
-        this.sessionIdSink.clear();
-        this.authenticator.close();
-        LOG.debug().$("closed [fd=").$(fd).I$();
+        try {
+            this.localValueMap.close();
+        } finally {
+            this.httpCircuitBreaker = Misc.free(httpCircuitBreaker);
+            this.httpSqlExecutionContext = Misc.free(httpSqlExecutionContext);
+            this.recvBuffer = Unsafe.free(recvBuffer, recvBufferSize, MemoryTag.NATIVE_HTTP_CONN);
+            this.responseSink.close();
+            this.receivedBytes = 0;
+            this.securityContext = DenyAllSecurityContext.INSTANCE;
+            this.sessionIdSink.clear();
+            this.authenticator.close();
+            LOG.debug().$("closed [fd=").$(fd).I$();
+        }
     }
 
     public void drainRecvBuffer() {
@@ -602,41 +616,44 @@ public class HttpConnectionContext extends IOContext<HttpConnectionContext> impl
         this.multipartContentParser.clear();
         this.multipartContentHeaderParser.clear();
         this.csPool.clear();
-        this.localValueMap.clear();
-        // The variables of the request that ended. Clearing the processors' state above closes
-        // its cursors, whose log lines still show them.
-        if (httpSqlExecutionContext != null) {
-            httpSqlExecutionContext.setRequestVariables(null);
+        try {
+            this.localValueMap.clear();
+        } finally {
+            // The variables of the request that ended. Clearing the processors' state above closes
+            // its cursors, whose log lines still show them.
+            if (httpSqlExecutionContext != null) {
+                httpSqlExecutionContext.setRequestVariables(null);
+            }
+            // Preserve the breaker for protocol-switched connections (e.g., WebSocket); a parked
+            // credit-suspended egress stream still needs it. clear() resets it on pool return.
+            if (httpCircuitBreaker != null && !isProtocolSwitched) {
+                httpCircuitBreaker.clear();
+            }
+            this.multipartParserState.multipartRetry = false;
+            this.retryAttemptAttributes.waitStartTimestamp = 0;
+            this.retryAttemptAttributes.lastRunTimestamp = 0;
+            this.retryAttemptAttributes.attempt = 0;
+            this.receivedBytes = 0;
+            this.authenticationNanos = 0L;
+            // Preserve securityContext for protocol-switched connections (e.g., WebSocket).
+            // The security context was configured during the initial HTTP request and should
+            // persist for the lifetime of the WebSocket connection.
+            //
+            // SECURITY: this conditional skip is safe ONLY because clear() unconditionally
+            // resets both isProtocolSwitched and securityContext when the context returns to
+            // the pool. The pool (WeakObjectPoolBase.push) always calls clear() before reuse.
+            // Do not add code paths that return a context to the pool without calling clear().
+            if (!isProtocolSwitched) {
+                this.securityContext = DenyAllSecurityContext.INSTANCE;
+            }
+            this.sessionIdSink.clear();
+            clearRequestSession();
+            this.authenticator.clear();
+            this.totalReceived = 0;
+            this.chunkedContentParser.clear();
+            this.recvPos = recvBuffer;
+            this.rejectProcessor.clear();
         }
-        // Preserve the breaker for protocol-switched connections (e.g., WebSocket); a parked
-        // credit-suspended egress stream still needs it. clear() resets it on pool return.
-        if (httpCircuitBreaker != null && !isProtocolSwitched) {
-            httpCircuitBreaker.clear();
-        }
-        this.multipartParserState.multipartRetry = false;
-        this.retryAttemptAttributes.waitStartTimestamp = 0;
-        this.retryAttemptAttributes.lastRunTimestamp = 0;
-        this.retryAttemptAttributes.attempt = 0;
-        this.receivedBytes = 0;
-        this.authenticationNanos = 0L;
-        // Preserve securityContext for protocol-switched connections (e.g., WebSocket).
-        // The security context was configured during the initial HTTP request and should
-        // persist for the lifetime of the WebSocket connection.
-        //
-        // SECURITY: this conditional skip is safe ONLY because clear() unconditionally
-        // resets both isProtocolSwitched and securityContext when the context returns to
-        // the pool. The pool (WeakObjectPoolBase.push) always calls clear() before reuse.
-        // Do not add code paths that return a context to the pool without calling clear().
-        if (!isProtocolSwitched) {
-            this.securityContext = DenyAllSecurityContext.INSTANCE;
-        }
-        this.sessionIdSink.clear();
-        clearRequestSession();
-        this.authenticator.clear();
-        this.totalReceived = 0;
-        this.chunkedContentParser.clear();
-        this.recvPos = recvBuffer;
-        this.rejectProcessor.clear();
     }
 
     public void resumeResponseSend() throws PeerIsSlowToReadException, PeerDisconnectedException {
@@ -806,7 +823,7 @@ public class HttpConnectionContext extends IOContext<HttpConnectionContext> impl
                 forceDisconnectOnComplete = true;
                 return rejectProcessor.withShutdownWrite().reject(HTTP_TOO_MANY_REQUESTS);
             }
-            LOG.debug().$("counted connection [name=").$(processorName)
+            LOG.debug().$("counted connection [name=").$safe(processorName)
                     .$(", numOfConnections=").$(numOfConnections)
                     .$(", connectionLimit=").$(connectionLimit)
                     .$(", fd=").$(getFd())
@@ -1265,7 +1282,7 @@ public class HttpConnectionContext extends IOContext<HttpConnectionContext> impl
     private void decrementActiveConnections(long fd) {
         if (processorName != null && connectionCounted) {
             long activeConnections = activeConnectionTracker.dec(processorName);
-            LOG.debug().$("decrementing active connections [name=").$(processorName)
+            LOG.debug().$("decrementing active connections [name=").$safe(processorName)
                     .$(", activeConnections=").$(activeConnections)
                     .$(", fd=").$(fd)
                     .I$();

@@ -39,8 +39,8 @@ public final class Misc {
     public static final String EOL = "\r\n";
     private static final FiberLocal<Decimal128> tlDecimal128 = new FiberLocal<>(Decimal128::new);
     private static final FiberLocal<Decimal256> tlDecimal256 = new FiberLocal<>(Decimal256::new);
-    private static final FiberLocal<StringSink> tlSink = new FiberLocal<>(StringSink::new);
-    private static final FiberLocal<Utf8StringSink> tlUtf8Sink = new FiberLocal<>(Utf8StringSink::new);
+    private static final FiberLocal<RetainedStringSink> tlSink = new FiberLocal<>(RetainedStringSink::new);
+    private static final FiberLocal<RetainedUtf8StringSink> tlUtf8Sink = new FiberLocal<>(RetainedUtf8StringSink::new);
     private static final FiberLocal<Utf8SinkPool> tlUtf8SinkPool = new FiberLocal<>(Utf8SinkPool::new);
 
     private Misc() {
@@ -237,6 +237,22 @@ public final class Misc {
         }
     }
 
+    /**
+     * Like {@link #freeBestEffort(Throwable, Closeable)}, but promotes a later {@link Error}
+     * over an earlier non-{@link Error} {@link Throwable}.
+     */
+    public static <T extends Closeable> @Nullable Throwable freeBestEffortPreferringError(
+            @Nullable Throwable primary,
+            @Nullable T object
+    ) {
+        try {
+            free(object);
+            return primary;
+        } catch (Throwable th) {
+            return foldCleanupFailurePreferringError(primary, th);
+        }
+    }
+
     // same as free() but can be used when input object type is not guaranteed to be Closeable
     public static <T> T freeIfCloseable(T object) {
         if (object instanceof Closeable) {
@@ -255,6 +271,20 @@ public final class Misc {
     public static <T> @Nullable Throwable freeIfCloseableBestEffort(@Nullable Throwable primary, @Nullable T object) {
         if (object instanceof Closeable closeable) {
             return freeBestEffort(primary, closeable);
+        }
+        return primary;
+    }
+
+    /**
+     * Like {@link #freeIfCloseableBestEffort(Throwable, Object)}, but promotes a later {@link Error}
+     * over an earlier non-{@link Error} {@link Throwable}.
+     */
+    public static <T> @Nullable Throwable freeIfCloseableBestEffortPreferringError(
+            @Nullable Throwable primary,
+            @Nullable T object
+    ) {
+        if (object instanceof Closeable closeable) {
+            return freeBestEffortPreferringError(primary, closeable);
         }
         return primary;
     }
@@ -370,6 +400,24 @@ public final class Misc {
         return primary;
     }
 
+    /**
+     * Like {@link #freeObjListIfCloseableBestEffort(Throwable, ObjList)}, but promotes a later
+     * {@link Error} over an earlier non-{@link Error} {@link Throwable}.
+     */
+    public static <T> @Nullable Throwable freeObjListIfCloseableBestEffortPreferringError(
+            @Nullable Throwable primary,
+            @Nullable ObjList<T> list
+    ) {
+        if (list != null) {
+            for (int i = 0, n = list.size(); i < n; i++) {
+                final T object = list.getQuick(i);
+                list.setQuick(i, null);
+                primary = freeIfCloseableBestEffortPreferringError(primary, object);
+            }
+        }
+        return primary;
+    }
+
     // same as freeObjListIfCloseable() but for arrays
     public static <T> void freeIfCloseable(T[] array) {
         if (array != null) {
@@ -393,15 +441,11 @@ public final class Misc {
     }
 
     public static StringSink getThreadLocalSink() {
-        StringSink b = tlSink.get();
-        b.clear();
-        return b;
+        return tlSink.get().acquire();
     }
 
     public static Utf8StringSink getThreadLocalUtf8Sink() {
-        Utf8StringSink b = tlUtf8Sink.get();
-        b.clear();
-        return b;
+        return tlUtf8Sink.get().acquire();
     }
 
     public static int[] getWorkerAffinity(int workerCount) {
@@ -420,17 +464,45 @@ public final class Misc {
         }
     }
 
-    private static class Utf8SinkPool {
-        private final ObjList<Utf8StringSink> pool = new ObjList<>();
+    private static final class RetainedStringSink {
+        private final RetainedRoom room;
+        private final StringSink sink;
+
+        private RetainedStringSink() {
+            this.sink = new StringSink();
+            this.room = new RetainedRoom(sink.capacity());
+        }
+
+        private StringSink acquire() {
+            room.clearAndTrim(sink);
+            return sink;
+        }
+    }
+
+    private static final class RetainedUtf8StringSink {
+        private final RetainedRoom room;
+        private final Utf8StringSink sink;
+
+        private RetainedUtf8StringSink() {
+            this.sink = new Utf8StringSink();
+            this.room = new RetainedRoom(sink.capacity());
+        }
+
+        private Utf8StringSink acquire() {
+            room.clearAndTrim(sink);
+            return sink;
+        }
+    }
+
+    private static final class Utf8SinkPool {
+        private final ObjList<RetainedUtf8StringSink> pool = new ObjList<>();
         private int depth;
 
         Utf8StringSink acquire() {
             if (depth >= pool.size()) {
-                pool.add(new Utf8StringSink());
+                pool.add(new RetainedUtf8StringSink());
             }
-            Utf8StringSink sink = pool.getQuick(depth++);
-            sink.clear();
-            return sink;
+            return pool.getQuick(depth++).acquire();
         }
 
         void release() {

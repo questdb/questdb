@@ -284,7 +284,7 @@ public class ConvertOperatorImpl implements Closeable {
                     LOG.info()
                             .$("converting parquet partition to native before type change [partition=").$ts(pts)
                             .$(", column=").$safe(columnName)
-                            .$(", targetType=").$(ColumnType.nameOf(newType))
+                            .$(", targetType=").$safe(ColumnType.nameOf(newType))
                             .I$();
                     tableWriter.convertPartitionParquetToNative(pts, false);
                     // The pre-pass above is a format-preserving conversion, so the conversion
@@ -303,9 +303,9 @@ public class ConvertOperatorImpl implements Closeable {
                     LOG.debug()
                             .$("skipping parquet partition conversion [partition=").$ts(pts)
                             .$(", column=").$safe(columnName)
-                            .$(", parquetType=").$(ColumnType.nameOf(parquetColType)).$('(').$(parquetColType).$(')')
-                            .$(", existingType=").$(ColumnType.nameOf(existingType)).$('(').$(existingType).$(')')
-                            .$(", targetType=").$(ColumnType.nameOf(newType)).$('(').$(newType).$(')')
+                            .$(", parquetType=").$safe(ColumnType.nameOf(parquetColType)).$('(').$(parquetColType).$(')')
+                            .$(", existingType=").$safe(ColumnType.nameOf(existingType)).$('(').$(existingType).$(')')
+                            .$(", targetType=").$safe(ColumnType.nameOf(newType)).$('(').$(newType).$(')')
                             .$(", reason=").$(ColumnType.isUndefined(parquetColType)
                                     ? "column not stored in parquet, column top covers all rows"
                                     : "parquet storage is compatible with existing type, lazy decode handles conversion")
@@ -394,8 +394,8 @@ public class ConvertOperatorImpl implements Closeable {
 
                                     LOG.info().$("converting column [at=").$safe(path.trimTo(pathTrimToLen))
                                             .$(", column=").$safe(columnName)
-                                            .$(", from=").$(ColumnType.nameOf(existingType))
-                                            .$(", to=").$(ColumnType.nameOf(newType))
+                                            .$(", from=").$safe(ColumnType.nameOf(existingType))
+                                            .$(", to=").$safe(ColumnType.nameOf(newType))
                                             .$(", rowCount=").$(rowCount)
                                             .I$();
                                     totalRows += rowCount;
@@ -466,8 +466,8 @@ public class ConvertOperatorImpl implements Closeable {
                         }
                     } catch (Throwable th) {
                         LOG.error().$("error converting column [at=").$(tableWriter.getTableToken())
-                                .$(", column=").$safe(columnName).$(", from=").$(ColumnType.nameOf(existingType))
-                                .$(", to=").$(ColumnType.nameOf(newType))
+                                .$(", column=").$safe(columnName).$(", from=").$safe(ColumnType.nameOf(existingType))
+                                .$(", to=").$safe(ColumnType.nameOf(newType))
                                 .$(", error=").$(th).I$();
                         asyncProcessingErrorCount.incrementAndGet();
                         // wait all async tasks to finish to exit the method at known state
@@ -482,8 +482,8 @@ public class ConvertOperatorImpl implements Closeable {
             }
             long elapsed = timer.getTicks() - start;
             LOG.info().$("completed column conversion [at=").$(tableWriter.getTableToken())
-                    .$(", column=").$safe(columnName).$(", from=").$(ColumnType.nameOf(existingType))
-                    .$(", to=").$(ColumnType.nameOf(newType))
+                    .$(", column=").$safe(columnName).$(", from=").$safe(ColumnType.nameOf(existingType))
+                    .$(", to=").$safe(ColumnType.nameOf(newType))
                     .$(", partitions=").$(partitionUpdated)
                     .$(", rows=").$(totalRows)
                     .$(", elapsed=").$(elapsed / 1000).$("ms]").I$();
@@ -649,8 +649,8 @@ public class ConvertOperatorImpl implements Closeable {
                     LOG.critical().$("failed to convert column, column is corrupt [at=")
                             .$(tableWriter.getTableToken())
                             .$(", column=").$safe(columnName)
-                            .$(", from=").$(ColumnType.nameOf(existingType))
-                            .$(", to=").$(ColumnType.nameOf(newType))
+                            .$(", from=").$safe(ColumnType.nameOf(existingType))
+                            .$(", to=").$safe(ColumnType.nameOf(newType))
                             .$(", srcFixFd=").$(srcFixFd)
                             .$(", srcVarFd=").$(srcVarFd)
                             .$(", partition ").$ts(ColumnType.getTimestampDriver(tableWriter.getTimestampType()), partitionTimestamp)
@@ -680,8 +680,8 @@ public class ConvertOperatorImpl implements Closeable {
             LogRecord log = LOG.critical().$("failed to convert column, column is corrupt [at=")
                     .$(tableWriter.getTableToken())
                     .$(", column=").$safe(columnName)
-                    .$(", from=").$(ColumnType.nameOf(existingType))
-                    .$(", to=").$(ColumnType.nameOf(newType))
+                    .$(", from=").$safe(ColumnType.nameOf(existingType))
+                    .$(", to=").$safe(ColumnType.nameOf(newType))
                     .$(", srcFixFd=").$(srcFixFd)
                     .$(", srcVarFd=").$(srcVarFd)
                     .$(", partition ").$ts(ColumnType.getTimestampDriver(tableWriter.getTimestampType()), partitionTimestamp);

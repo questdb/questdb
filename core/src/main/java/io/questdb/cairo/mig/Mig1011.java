@@ -209,7 +209,7 @@ public final class Mig1011 {
             return ParquetMetadataWriter.markWrittenByQuestDB(Files.toOsFd(parquetFd), parquetFileSize, Files.toOsFd(parquetMetaFd));
         } catch (CairoException e) {
             // The record only enables row group pruning; a partition without it is still read correctly.
-            LOG.error().$("could not record parquet writer in _pm [path=").$(path).$(", msg=").$(e.getFlyweightMessage()).I$();
+            LOG.error().$("could not record parquet writer in _pm [path=").$(path).$(", msg=").$safe(e.getFlyweightMessage()).I$();
             return Long.MIN_VALUE;
         } finally {
             if (parquetFd >= 0) {

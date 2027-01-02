@@ -85,7 +85,7 @@ public class DumpMemoryUsageFunctionFactory implements FunctionFactory {
             record.$("\n\tREALLOC_COUNT: ").$(Unsafe.getReallocCount());
             record.$("\n\tFREE_COUNT: ").$(Unsafe.getFreeCount());
             for (int i = MemoryTag.MMAP_DEFAULT; i < MemoryTag.SIZE; i++) {
-                record.$('\n').$('\t').$(MemoryTag.nameOf(i)).$(": ").$(Unsafe.getMemUsedByTag(i));
+                record.$('\n').$('\t').$safe(MemoryTag.nameOf(i)).$(": ").$(Unsafe.getMemUsedByTag(i));
             }
             record.$('\n');
             record.$();

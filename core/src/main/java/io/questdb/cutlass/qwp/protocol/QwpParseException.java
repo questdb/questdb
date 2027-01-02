@@ -26,10 +26,12 @@ package io.questdb.cutlass.qwp.protocol;
 
 import io.questdb.std.FiberLocal;
 import io.questdb.std.FlyweightMessageContainer;
+import io.questdb.std.Trimmable;
 import io.questdb.std.str.CharSink;
 import io.questdb.std.str.Sinkable;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8Sequence;
+import io.questdb.std.str.Utf8s;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
@@ -66,7 +68,7 @@ public class QwpParseException extends Exception implements Sinkable, FlyweightM
         // This is to have correct stack trace in local debugging with -ea option
         assert (exception = new QwpParseException()) != null;
         exception.errorCode = errorCode;
-        exception.messageSink.clear();
+        exception.messageSink.clearAndTrim(Trimmable.MAX_RETAINED_CAPACITY);
         return exception;
     }
 
@@ -116,9 +118,7 @@ public class QwpParseException extends Exception implements Sinkable, FlyweightM
     }
 
     public QwpParseException put(@Nullable Utf8Sequence message) {
-        if (message != null) {
-            messageSink.put(message);
-        }
+        Utf8s.utf8ToUtf16OrPutSafe(message, messageSink);
         return this;
     }
 

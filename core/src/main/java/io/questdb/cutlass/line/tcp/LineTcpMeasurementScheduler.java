@@ -65,9 +65,11 @@ import io.questdb.std.str.Utf8s;
 import io.questdb.tasks.TelemetryTask;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
+import org.jetbrains.annotations.TestOnly;
 
 import java.io.Closeable;
 import java.util.Arrays;
+import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReadWriteLock;
 
 public class LineTcpMeasurementScheduler implements Closeable {
@@ -272,6 +274,20 @@ public class LineTcpMeasurementScheduler implements Closeable {
         return false;
     }
 
+    @TestOnly
+    public int getAssignedTableCount() {
+        int count = 0;
+        if (assignedTables != null) {
+            for (int i = 0, n = assignedTables.length; i < n; i++) {
+                final ObjList<TableUpdateDetails> tables = assignedTables[i];
+                if (tables != null) {
+                    count += tables.size();
+                }
+            }
+        }
+        return count;
+    }
+
     public void processWriterReleaseEvent(LineTcpMeasurementEvent event, int workerId) {
         tableUpdateDetailsLock.readLock().lock();
         try {
@@ -320,7 +336,9 @@ public class LineTcpMeasurementScheduler implements Closeable {
                 if (tud == null) {
                     tud = getTableUpdateDetailsFromSharedArea(securityContext, netIoJob, ctx, parser);
                 }
-            } else if (tud.isWriterInError() || tud.getWriter() == null) {
+            } else if (tud.isWriterInError() || tud.getWriter() == null || tud.isWriterOutdated()) {
+                // An outdated writer goes even with rows: nothing can commit them, close() logs their loss, and this
+                // line must not join them.
                 TableUpdateDetails removed = ctx.removeTableUpdateDetails(measurementName);
                 assert tud == removed;
                 removed.close();
@@ -328,14 +346,14 @@ public class LineTcpMeasurementScheduler implements Closeable {
             }
         } catch (EntryUnavailableException ex) {
             // Table writer is locked
-            LOG.info().$("could not get table writer [tableName=").$(measurementName)
+            LOG.info().$("could not get table writer [tableName=").$safe(measurementName)
                     .$(", ex=`")
-                    .$(ex.getFlyweightMessage())
+                    .$safe(ex.getFlyweightMessage())
                     .$("`]").$();
             return true;
         } catch (CairoException ex) {
             // Table could not be created
-            LOG.error().$("could not create table [tableName=").$(measurementName)
+            LOG.error().$("could not create table [tableName=").$safe(measurementName)
                     .$(", msg=").$safe(ex.getFlyweightMessage())
                     .$(", errno=").$(ex.getErrno())
                     .I$();
@@ -349,7 +367,7 @@ public class LineTcpMeasurementScheduler implements Closeable {
             } catch (CommitFailedException ex) {
                 if (ex.isTableDropped()) {
                     // table dropped, nothing to worry about
-                    LOG.info().$("closing writer because table has been dropped (1) [table=").$(measurementName).I$();
+                    LOG.info().$("closing writer because table has been dropped (1) [table=").$safe(measurementName).I$();
                     tud.setWriterInError();
                     tud.releaseWriter(false);
                     // continue to next line
@@ -400,7 +418,7 @@ public class LineTcpMeasurementScheduler implements Closeable {
         } else {
             logRecord = LOG.critical();
         }
-        logRecord.$("closing writer because of error [table=").$(tud.getTableNameUtf16())
+        logRecord.$("closing writer because of error [table=").$safe(tud.getTableNameUtf16())
                 .$(", ex=").$(ex)
                 .I$();
         throw CairoException.critical(0).put("could not write ILP message to WAL [tableName=").put(measurementName)
@@ -517,7 +535,12 @@ public class LineTcpMeasurementScheduler implements Closeable {
         final DirectUtf8Sequence tableNameUtf8 = parser.getMeasurementName();
         final StringSink tableNameUtf16 = tableNameSinks[netIoJob.getWorkerId()];
         tableNameUtf16.clear();
-        Utf8s.utf8ToUtf16(tableNameUtf8.lo(), tableNameUtf8.hi(), tableNameUtf16);
+        if (!Utf8s.utf8ToUtf16(tableNameUtf8.lo(), tableNameUtf8.hi(), tableNameUtf16)) {
+            throw CairoException.malformedUtf8()
+                    .put("invalid UTF8 in table name [name=")
+                    .putSafe(tableNameUtf8)
+                    .put(']');
+        }
 
         tableUpdateDetailsLock.writeLock().lock();
         try {
@@ -558,7 +581,12 @@ public class LineTcpMeasurementScheduler implements Closeable {
                                         .put(']');
                             }
                         }
-                        engine.createTable(securityContext, ddlMem, path, true, tsa, false, TableUtils.TABLE_KIND_REGULAR_TABLE);
+                        final Lock lock = engine.acquireWriteFence();
+                        try {
+                            engine.createTable(securityContext, ddlMem, path, true, tsa, false, TableUtils.TABLE_KIND_REGULAR_TABLE);
+                        } finally {
+                            lock.unlock();
+                        }
                     }
                     // by the time we get here, the table should exist on disk
                     // check the global idle cache - TUD can be there

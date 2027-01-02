@@ -146,6 +146,38 @@ public class MultiTenantPoolLockTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testGetRefreshFailureAndCloseFailureFreesSlotAndPromotesError() throws Exception {
+        assertMemoryLeak(() -> {
+            try (TestPool pool = new TestPool(poolConfiguration(2, 1))) {
+                final TestTenant t0 = pool.get(TOKEN);
+                t0.close();
+
+                pool.setRefreshFailure(CairoException.critical(0).put("refresh failed"));
+                pool.setCloseFailures(new Error("close after refresh failed"));
+                try {
+                    pool.get(TOKEN);
+                    Assert.fail("get must surface the Error from close after refresh failure");
+                } catch (Error e) {
+                    Assert.assertEquals("close after refresh failed", e.getMessage());
+                    Assert.assertEquals(1, e.getSuppressed().length);
+                    Assert.assertTrue(e.getSuppressed()[0] instanceof CairoException);
+                    TestUtils.assertContains(((CairoException) e.getSuppressed()[0]).getFlyweightMessage(), "refresh failed");
+                } finally {
+                    pool.setRefreshFailure(null);
+                    pool.setCloseFailures();
+                }
+
+                assertEverySlotFree(pool);
+                Assert.assertNull(pool.entries().get(TOKEN.getDirName()).getTenant(0));
+                try (TestTenant replacement = pool.get(TOKEN)) {
+                    Assert.assertNotSame(t0, replacement);
+                }
+                assertCapacity(pool, 2);
+            }
+        });
+    }
+
+    @Test
     public void testLockHeldByItsThread() throws Exception {
         // The thread that holds the lock takes it again; another thread cannot take it, or a tenant, until the unlock
         assertMemoryLeak(() -> {
@@ -204,6 +236,71 @@ public class MultiTenantPoolLockTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testReleaseAllContinuesPastCloseFailureAndDropsEmptyEntries() throws Exception {
+        assertMemoryLeak(() -> {
+            try (TestPool pool = new TestPool(poolConfiguration(2, 2))) {
+                final TestTenant t0 = pool.get(TOKEN);
+                final TestTenant t1 = pool.get(TOKEN);
+                final TestTenant t2 = pool.get(TOKEN);
+                final TestTenant u0 = pool.get(TOKEN2);
+                t0.close();
+                t1.close();
+                t2.close();
+                u0.close();
+
+                pool.setCloseFailures(CairoException.critical(0).put("tenant close failed"));
+                try {
+                    pool.releaseAll();
+                    Assert.fail("releaseAll must surface the close failure");
+                } catch (CairoException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "tenant close failed");
+                } finally {
+                    pool.setCloseFailures();
+                }
+
+                final int closedCount = t0.closeCount.get() + t1.closeCount.get() + t2.closeCount.get() + u0.closeCount.get();
+                Assert.assertEquals("all remaining idle tenants across segments and entries must be closed", 3, closedCount);
+                Assert.assertTrue("empty per-dir-name entries must be dropped on full release", pool.entries().isEmpty());
+                assertCapacity(pool, 4);
+            }
+        });
+    }
+
+    @Test
+    public void testReleaseAllPromotesErrorAndFoldsLeftBehind() throws Exception {
+        assertMemoryLeak(() -> {
+            try (TestPool pool = new TestPool(poolConfiguration(2, 1))) {
+                final TestTenant t0 = pool.get(TOKEN);
+                final TestTenant t1 = pool.get(TOKEN);
+                final TestTenant leftBehind = pool.get(TOKEN2);
+                t0.close();
+                t1.close();
+
+                pool.setCloseFailures(
+                        CairoException.critical(0).put("non-fatal close failure"),
+                        new Error("fatal close error")
+                );
+                try {
+                    pool.releaseAll();
+                    Assert.fail("releaseAll must promote Error over earlier Exception and left-behind");
+                } catch (Error e) {
+                    Assert.assertEquals("fatal close error", e.getMessage());
+                    Assert.assertEquals(2, e.getSuppressed().length);
+                    TestUtils.assertContains(((CairoException) e.getSuppressed()[0]).getFlyweightMessage(), "non-fatal close failure");
+                    TestUtils.assertContains(((CairoException) e.getSuppressed()[1]).getFlyweightMessage(), "table is left behind on pool shutdown");
+                } finally {
+                    pool.setCloseFailures();
+                    leftBehind.close();
+                }
+
+                Assert.assertNull("emptied TOKEN entry must be dropped", pool.entries().get(TOKEN.getDirName()));
+                Assert.assertNull("left-behind tenant must be detached", leftBehind.getEntry());
+                assertEverySlotFree(pool);
+            }
+        });
+    }
+
+    @Test
     public void testReleaseAllThatThrowsFreesSlot() throws Exception {
         // An idle tenant fails to close while the pool releases it: its slot must be free and empty afterwards
         assertMemoryLeak(() -> {
@@ -221,12 +318,83 @@ public class MultiTenantPoolLockTest extends AbstractCairoTest {
                 }
 
                 assertEverySlotFree(pool);
-                Assert.assertNull(pool.entries().get(TOKEN.getDirName()).getTenant(0));
+                Assert.assertNull(pool.entries().get(TOKEN.getDirName()));
                 Assert.assertTrue(lockAndUnlockInThread(pool));
                 try (TestTenant t = pool.get(TOKEN)) {
                     Assert.assertNotSame(t0, t);
                 }
                 assertCapacity(pool, 2);
+            }
+        });
+    }
+
+    @Test
+    public void testReleaseCrashOrphanedTenantsContinuesPastCloseFailure() throws Exception {
+        assertMemoryLeak(() -> {
+            try (TestPool pool = new TestPool(poolConfiguration(2, 2))) {
+                final TestTenant t0 = pool.get(TOKEN);
+                final TestTenant t1 = pool.get(TOKEN);
+                final TestTenant u0 = pool.get(TOKEN2);
+
+                pool.setCloseFailures(
+                        CairoException.critical(0).put("orphan close exception"),
+                        new Error("orphan close error")
+                );
+                try {
+                    pool.releaseCrashOrphanedTenants();
+                    Assert.fail("releaseCrashOrphanedTenants must promote Error");
+                } catch (Error e) {
+                    Assert.assertEquals("orphan close error", e.getMessage());
+                    Assert.assertEquals(1, e.getSuppressed().length);
+                    TestUtils.assertContains(((CairoException) e.getSuppressed()[0]).getFlyweightMessage(), "orphan close exception");
+                } finally {
+                    pool.setCloseFailures();
+                }
+
+                final int closedCount = t0.closeCount.get() + t1.closeCount.get() + u0.closeCount.get();
+                Assert.assertEquals("remaining orphaned tenant must still close", 1, closedCount);
+                Assert.assertTrue("emptied entries must be dropped", pool.entries().isEmpty());
+
+                // Healthy path: reclaims orphaned tenant and drops the emptied entry.
+                final TestTenant healthyOrphan = pool.get(TOKEN);
+                Assert.assertEquals(1, pool.releaseCrashOrphanedTenants());
+                Assert.assertEquals(1, healthyOrphan.closeCount.get());
+                Assert.assertTrue(pool.entries().isEmpty());
+                assertCapacity(pool, 4);
+            }
+        });
+    }
+
+    @Test
+    public void testReleaseIdleContinuesPastCloseFailureAndPromotesError() throws Exception {
+        assertMemoryLeak(() -> {
+            try (TestPool pool = new TestPool(poolConfiguration(2, 2))) {
+                final TestTenant t0 = pool.get(TOKEN);
+                final TestTenant t1 = pool.get(TOKEN);
+                final TestTenant u0 = pool.get(TOKEN2);
+                t0.close();
+                t1.close();
+                u0.close();
+
+                pool.setCloseFailures(
+                        CairoException.critical(0).put("idle close exception"),
+                        new Error("idle close error")
+                );
+                try {
+                    pool.releaseIdle();
+                    Assert.fail("releaseIdle must promote Error over earlier Exception");
+                } catch (Error e) {
+                    Assert.assertEquals("idle close error", e.getMessage());
+                    Assert.assertEquals(1, e.getSuppressed().length);
+                    TestUtils.assertContains(((CairoException) e.getSuppressed()[0]).getFlyweightMessage(), "idle close exception");
+                } finally {
+                    pool.setCloseFailures();
+                }
+
+                final int closedCount = t0.closeCount.get() + t1.closeCount.get() + u0.closeCount.get();
+                Assert.assertEquals("third idle tenant must still be closed", 1, closedCount);
+                assertEverySlotFree(pool);
+                assertCapacity(pool, 4);
             }
         });
     }
@@ -568,6 +736,7 @@ public class MultiTenantPoolLockTest extends AbstractCairoTest {
         private final AtomicInteger failureScriptIdx = new AtomicInteger();
         private volatile Throwable[] failureScript;
         private volatile boolean isLastReturnPooled;
+        private volatile Throwable refreshFailure;
         private volatile Predicate<TestTenant> returnPolicy = tenant -> true;
 
         TestPool(CairoConfiguration configuration) {
@@ -589,6 +758,10 @@ public class MultiTenantPoolLockTest extends AbstractCairoTest {
 
         void setPoolable(boolean isPoolable) {
             this.returnPolicy = tenant -> isPoolable;
+        }
+
+        void setRefreshFailure(@Nullable Throwable refreshFailure) {
+            this.refreshFailure = refreshFailure;
         }
 
         void setReturnPolicy(Predicate<TestTenant> returnPolicy) {
@@ -702,6 +875,10 @@ public class MultiTenantPoolLockTest extends AbstractCairoTest {
         @Override
         public void refresh(@Nullable ResourcePoolSupervisor<TestTenant> supervisor) {
             Assert.assertFalse("a closed tenant is handed out", isClosed);
+            final Throwable failure = owner.refreshFailure;
+            if (failure != null) {
+                CairoException.rethrowCleanupFailure(failure);
+            }
         }
 
         @Override

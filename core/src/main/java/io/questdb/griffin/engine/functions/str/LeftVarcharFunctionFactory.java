@@ -158,7 +158,8 @@ public class LeftVarcharFunctionFactory implements FunctionFactory {
                 }
                 final int charHi = getCharPos(len);
                 sink.clear();
-                Utf8s.strCpy(value, 0, charHi, sink);
+                final int copied = Utf8s.strCpy(value, 0, charHi, sink);
+                assert copied >= 0;
                 return sink;
             }
             return null;
@@ -218,7 +219,8 @@ public class LeftVarcharFunctionFactory implements FunctionFactory {
                 }
                 final int charHi = getCharPos(len, count);
                 sink.clear();
-                Utf8s.strCpy(value, 0, charHi, sink);
+                final int copied = Utf8s.strCpy(value, 0, charHi, sink);
+                assert copied >= 0;
                 return sink;
             }
             return null;

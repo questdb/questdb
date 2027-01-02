@@ -28,14 +28,15 @@ import io.questdb.MessageBus;
 import io.questdb.MessageBusImpl;
 import io.questdb.ServerMain;
 import io.questdb.cairo.CairoConfiguration;
-import io.questdb.cairo.CommitMode;
-import io.questdb.cairo.DurableEpochManifest;
 import io.questdb.cairo.CairoEngine;
+import io.questdb.cairo.CairoError;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.CommitMode;
 import io.questdb.cairo.CursorPrinter;
 import io.questdb.cairo.DefaultDdlListener;
 import io.questdb.cairo.DefaultLifecycleManager;
+import io.questdb.cairo.DurableEpochManifest;
 import io.questdb.cairo.LogRecordSinkAdapter;
 import io.questdb.cairo.MetadataCacheReader;
 import io.questdb.cairo.O3PartitionJob;
@@ -186,6 +187,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.LockSupport;
 import java.util.function.BooleanSupplier;
 import java.util.function.IntConsumer;
+import java.util.function.Supplier;
 
 import static io.questdb.cairo.TableUtils.*;
 import static io.questdb.test.AbstractTest.CLOSEABLE;
@@ -319,6 +321,14 @@ public final class TestUtils {
     ) {
         CursorPrinter.println(cursor, metadata, sink, header, printTypes);
         assertEquals(expected, sink);
+    }
+
+    public static void assertDurabilityPoisoned(Supplier<? extends AutoCloseable> acquire) throws Exception {
+        try (AutoCloseable ignored = acquire.get()) {
+            Assert.fail("expected CairoError on durability-poisoned engine");
+        } catch (CairoError expected) {
+            assertContains(expected.getMessage(), "engine is poisoned by a failed durability barrier");
+        }
     }
 
     public static void assertEquals(

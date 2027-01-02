@@ -58,7 +58,6 @@ import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.Timeout;
 
-import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -222,7 +221,7 @@ public class AdaptiveQwpDurableAckNoLossCrashTest extends AbstractCrashConsisten
 
                     // (1) Collect the acks the durable-ack path would send, through the real processor method. The
                     // snapshot value for table "t" is what a durable-ack client receives.
-                    ackedSeqTxn = collectDurableAck(tableName, dirName, tracker.getSeqTxn(), registry);
+                    ackedSeqTxn = collectDurableAck(tableName, dirName, tt.getTableId(), tracker.getSeqTxn(), registry);
 
                     // The ack equals the registry's local-durable frontier, which equals the tracker's contiguous
                     // device-durable prefix (the baseline), and it never reaches A's unflushed seqTxn. An ack that
@@ -384,7 +383,7 @@ public class AdaptiveQwpDurableAckNoLossCrashTest extends AbstractCrashConsisten
             }
 
             // Collect the ack the durable-ack path would send at this point, through the real processor method.
-            ackedSeqTxn = collectDurableAck(tt.getTableName(), dirName, tracker.getSeqTxn(), registry);
+            ackedSeqTxn = collectDurableAck(tt.getTableName(), dirName, tt.getTableId(), tracker.getSeqTxn(), registry);
             Assert.assertEquals(seedMsg + "ack must derive from the registry local-durable frontier",
                     registry.getLocalDurableSeqTxn(dirName), ackedSeqTxn);
 
@@ -430,19 +429,19 @@ public class AdaptiveQwpDurableAckNoLossCrashTest extends AbstractCrashConsisten
 
     /**
      * Drives the QWP durable-ack derivation: builds a {@link QwpIngressProcessorState}, opts it into the LOCAL
-     * durable-ack tier, seeds the pending-durable table set through the private consumer the commit path runs per
-     * committed table ({@code recordCommittedTable}, bound as {@code this::recordCommittedTable} in
-     * {@code tudCache.commitAll}), then calls {@link QwpIngressProcessorState#collectDurableProgress}, whose
-     * snapshot is serialized into the client's durable-ack frame (a {@code STATUS_LOCAL_DURABLE_ACK} frame for the
-     * LOCAL-only grant here). The ack value comes from the real registry&rarr;tracker read inside
-     * {@code collectDurableProgress}.
+     * durable-ack tier, seeds the pending-durable table set through
+     * {@link QwpIngressProcessorState#recordCommittedTableForTest} (which delegates to the same private
+     * {@code recordCommittedTable} callback driven by {@code tudCache.commitAll} on every commit), then calls
+     * {@link QwpIngressProcessorState#collectDurableProgress}, whose snapshot is serialized into the client's
+     * durable-ack frame (a {@code STATUS_LOCAL_DURABLE_ACK} frame for the LOCAL-only grant here). The ack value
+     * comes from the real registry&rarr;tracker read inside {@code collectDurableProgress}.
      * <p>
      * The snapshot is then serialized as the server's send path does for a LOCAL-only grant and parsed back with
      * the pinned client ({@link WebSocketResponse}). The returned value is the client-parsed seqTxn, the number the
      * client's trim watermark advances to, so the no-loss check covers the frame layout and the client's
      * status-byte classification as well as the server-side map.
      */
-    private long collectDurableAck(String tableName, String dirName, long committedSeqTxn, DurableAckRegistry registry) throws Exception {
+    private long collectDurableAck(String tableName, String dirName, int tableId, long committedSeqTxn, DurableAckRegistry registry) {
         final HttpFullFatServerConfiguration httpConfig = new DefaultHttpServerConfiguration(configuration);
         final QwpIngressProcessorState state = new QwpIngressProcessorState(
                 1024, 1024, engine, httpConfig.getLineHttpProcessorConfiguration());
@@ -450,7 +449,7 @@ public class AdaptiveQwpDurableAckNoLossCrashTest extends AbstractCrashConsisten
             state.of(-1, AllowAllSecurityContext.INSTANCE);
             state.setDurableAckEnabled(true);              // as negotiated via X-QWP-Request-Durable-Ack
             state.setDurableAckTiers(DurabilityTier.LOCAL); // OSS local-fsync tier
-            recordCommittedTable(state, tableName, dirName, committedSeqTxn);
+            state.recordCommittedTableForTest(tableName, dirName, tableId, committedSeqTxn);
             final CharSequenceLongHashMap snapshot = state.collectDurableProgress(registry);
             Assert.assertTrue("durable-ack path must report the pending adaptive table",
                     snapshot.keyIndex(tableName) < 0);
@@ -535,7 +534,7 @@ public class AdaptiveQwpDurableAckNoLossCrashTest extends AbstractCrashConsisten
                     final DurableAckRegistry registry = engine.getDurableAckRegistry();
                     Assert.assertEquals(DurableAckRegistry.TABLE_GONE, registry.getLocalDurableSeqTxn(dirName));
                     Assert.assertEquals("the dropped table's pending commit must be acked as covered",
-                            committedSeqTxn, collectDurableAck("gone", dirName, committedSeqTxn, registry));
+                            committedSeqTxn, collectDurableAck("gone", dirName, tt.getTableId(), committedSeqTxn, registry));
 
                     // Power loss right after the ack.
                     powerLossDroppingPending(w);
@@ -600,19 +599,6 @@ public class AdaptiveQwpDurableAckNoLossCrashTest extends AbstractCrashConsisten
         }
         Assert.assertTrue("recovered more rows than were ever committed",
                 recovered.size() <= committedRows.size());
-    }
-
-    /**
-     * Invokes the private per-table consumer the QWP commit path runs ({@code recordCommittedTable}, bound as
-     * {@code this::recordCommittedTable} and driven by {@code tudCache.commitAll} on every commit), seeding the
-     * connection's pending-durable table set as a real commit does. The acked value is still produced by the real
-     * registry read inside {@code collectDurableProgress}.
-     */
-    private static void recordCommittedTable(QwpIngressProcessorState state, String tableName, String dirName, long seqTxn) throws Exception {
-        final Method m = QwpIngressProcessorState.class.getDeclaredMethod(
-                "recordCommittedTable", String.class, String.class, long.class);
-        m.setAccessible(true);
-        m.invoke(state, tableName, dirName, seqTxn);
     }
 
     private Map<Long, Long> readRowsByTs(String table) {

@@ -61,6 +61,7 @@ import io.questdb.test.cairo.DefaultTestCairoConfiguration;
 import io.questdb.test.cairo.TestFilesFacade;
 import io.questdb.test.cairo.TestTableReaderRecordCursor;
 import io.questdb.test.std.TestFilesFacadeImpl;
+import io.questdb.test.tools.LogCapture;
 import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.NotNull;
 import org.junit.After;
@@ -79,6 +80,8 @@ import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import static io.questdb.ParanoiaState.LOG_PARANOIA_MODE;
+import static io.questdb.ParanoiaState.LOG_PARANOIA_MODE_NONE;
 import static io.questdb.std.datetime.DateLocaleFactory.EN_LOCALE;
 
 public class TextLoaderTest extends AbstractCairoTest {
@@ -113,6 +116,69 @@ public class TextLoaderTest extends AbstractCairoTest {
     public static void tearDownClass() {
         jsonLexer.close();
         AbstractCairoTest.tearDownStatic();
+    }
+
+    @Test
+    public void testInvalidUtf8InTypedColumnAndExtraFieldLogsSafely() throws Exception {
+        Assert.assertNotEquals(LOG_PARANOIA_MODE_NONE, LOG_PARANOIA_MODE);
+        assertNoLeak(textLoader -> {
+            execute("CREATE TABLE test (i INT, d DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            textLoader.setState(TextLoader.ANALYZE_STRUCTURE);
+            textLoader.configureDestination(
+                    TEST_TABLE_NAME,
+                    false,
+                    Atomicity.SKIP_COL,
+                    PartitionBy.DAY,
+                    TEST_TS_COL_NAME,
+                    new Utf8String("yyyy-MM-ddTHH:mm:ss.SSSUUUZ")
+            );
+            textLoader.configureColumnDelimiter((byte) ',');
+            textLoader.setForceHeaders(true);
+            textLoader.setSkipLinesWithExtraValues(true);
+
+            // Placeholder markers 'X', 'Y', 'Q' are replaced in-place with invalid UTF-8 bytes
+            // (0xE9, 0xC3, 0xFF) across a failing INT field, a row with an extra field, and a
+            // failing designated TIMESTAMP field.
+            final String csv = """
+                    i,d,ts
+                    1,1.5,2026-01-01T00:00:00.000000Z
+                    badXY,2.5,2026-01-01T00:00:01.000000Z
+                    badQ,3.5,2026-01-01T00:00:02.000000Z,e1,e2
+                    4,4.5,tsX
+                    """;
+            final LogCapture capture = new LogCapture();
+            try {
+                capture.start();
+                playText0(textLoader, csv, 1024, bytes -> {
+                    for (int i = 0; i < bytes.length; i++) {
+                        if (bytes[i] == 'X') {
+                            bytes[i] = (byte) 0xE9;
+                        } else if (bytes[i] == 'Y') {
+                            bytes[i] = (byte) 0xC3;
+                        } else if (bytes[i] == 'Q') {
+                            bytes[i] = (byte) 0xFF;
+                        }
+                    }
+                });
+                capture.waitFor("[1:0] -> bad\\xE9\\xC3");
+                capture.waitFor("-> bad\\xFF,3.5,2026-01-01T00:00:02.000000Z ...");
+                capture.waitFor("[2:2] -> ts\\xE9");
+            } finally {
+                capture.stop();
+            }
+
+            Assert.assertEquals(1, textLoader.getColumnErrorCounts().get(0));
+            Assert.assertEquals(1, textLoader.getColumnErrorCounts().get(2));
+            assertQuery("SELECT i, d, ts FROM test")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
+                            i\td\tts
+                            1\t1.5\t2026-01-01T00:00:00.000000Z
+                            null\t2.5\t2026-01-01T00:00:01.000000Z
+                            """);
+        });
     }
 
     @After

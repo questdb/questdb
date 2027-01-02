@@ -866,7 +866,7 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
         } catch (CairoException e) {
             engine.handleDataSyncFailure(e);
             LOG.error().$("could not advance adaptive durable epoch [table=").$(tableToken)
-                    .$(", error=").$(e.getFlyweightMessage()).I$();
+                    .$(", error=").$safe(e.getFlyweightMessage()).I$();
         } catch (Throwable th) {
             // Let Errors (OOM / writer distress CairoError) propagate; swallow only Exceptions.
             engine.handleDataSyncFailure(th);
@@ -1508,7 +1508,7 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                 } catch (SqlException ex) {
                     if (ex.isWalRecoverable()) {
                         LOG.info().$("recoverable error applying SQL to wal table [table=").$(tableWriter.getTableToken())
-                                .$(", sql=").$(sql)
+                                .$(", sql=").$safe(sql)
                                 .$(", position=").$(ex.getPosition())
                                 .$(", error=").$safe(ex.getFlyweightMessage())
                                 .I$();
@@ -1573,7 +1573,7 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
             final boolean tolerable = e.isWALTolerable() && cmdType != CMD_UPDATE_TABLE;
             final LogRecord log = tolerable ? LOG.info() : LOG.error();
             log.$("error applying SQL to wal table [table=").$(tableWriter.getTableToken())
-                    .$(", sql=").$(sql)
+                    .$(", sql=").$safe(sql)
                     .$(", msg=").$safe(e.getFlyweightMessage())
                     .$(", errno=").$(e.getErrno())
                     .I$();
@@ -2029,7 +2029,7 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                         // the held writer.
                         if (!idleRunOnly) {
                             LOG.critical().$("unsolicited table lock [table=").$(tableToken)
-                                    .$(", lockReason=").$(tableBusy.getReason())
+                                    .$(", lockReason=").$safe(tableBusy.getReason())
                                     .I$();
                             if (queueDriven) {
                                 engine.notifyWalTxnRepublisher(tableToken);

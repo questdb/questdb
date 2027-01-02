@@ -136,7 +136,7 @@ public class HTTPSerialParquetExporter extends BaseParquetExporter {
                 phase = CopyExportRequestTask.Phase.POPULATING_TEMP_TABLE;
                 entry.setPhase(phase);
                 copyExportContext.updateStatus(phase, CopyExportRequestTask.Status.STARTED, null, Numbers.INT_NULL, null, 0, task.getTableName(), task.getCopyID());
-                LOG.info().$("starting to create temporary table and populate with data [id=").$hexPadded(task.getCopyID()).$(", table=").$(task.getTableName()).$(']').$();
+                LOG.info().$("starting to create temporary table and populate with data [id=").$hexPadded(task.getCopyID()).$(", table=").$safe(task.getTableName()).$(']').$();
                 createOp.execute(parentSqlExecutionContext, null);
                 tempTableToken = cairoEngine.verifyTableName(task.getTableName());
                 LOG.info().$("completed creating temporary table and populating with data [id=").$hexPadded(task.getCopyID()).$(", table=").$(tempTableToken).$(']').$();
@@ -192,7 +192,7 @@ public class HTTPSerialParquetExporter extends BaseParquetExporter {
                 message = Misc.getMessageOrClassName(e);
                 errno = -1;
             }
-            LOG.error().$("HTTP parquet export failed [id=").$hexPadded(task.getCopyID()).$(", msg=").$(message).$(']').$();
+            LOG.error().$("HTTP parquet export failed [id=").$hexPadded(task.getCopyID()).$(", msg=").$safe(message).$(']').$();
             Misc.free(factory);
             clearExportResources();
             copyExportContext.updateStatus(

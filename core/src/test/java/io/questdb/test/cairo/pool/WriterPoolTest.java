@@ -24,6 +24,7 @@
 
 package io.questdb.test.cairo.pool;
 
+import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoError;
 import io.questdb.cairo.CairoException;
@@ -54,6 +55,7 @@ import io.questdb.std.LongList;
 import io.questdb.std.ObjList;
 import io.questdb.std.Os;
 import io.questdb.std.Rnd;
+import io.questdb.std.datetime.microtime.Micros;
 import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Path;
 import io.questdb.std.str.Utf8s;
@@ -69,6 +71,7 @@ import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
 
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.TimeUnit;
@@ -2599,6 +2602,177 @@ public class WriterPoolTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testReturnToPoolPreservesNonSyncErrorAndMarksDistressed() throws Exception {
+        final AtomicBoolean isEvictCompositeErrorFailing = new AtomicBoolean();
+        final AtomicBoolean isWriterCloseNonFatalFailing = new AtomicBoolean();
+        final AtomicBoolean isRollbackInternalFailing = new AtomicBoolean();
+        final AtomicBoolean isTrackingPostErrorTruncate = new AtomicBoolean();
+        final CopyOnWriteArrayList<String> postErrorTruncatedPaths = new CopyOnWriteArrayList<>();
+        final java.util.concurrent.ConcurrentHashMap<Long, String> openFds = new java.util.concurrent.ConcurrentHashMap<>();
+        final FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public boolean close(long fd) {
+                final String path = openFds.remove(fd);
+                final boolean isClosed = super.close(fd);
+                if (path != null) {
+                    if (isEvictCompositeErrorFailing.get() && isCalledFrom("evictCompositeFrames")
+                            && isEvictCompositeErrorFailing.compareAndSet(true, false)) {
+                        isTrackingPostErrorTruncate.set(true);
+                        throw new CairoError("injected returnToPool rollback non-sync Error");
+                    }
+                    if (isRollbackInternalFailing.get() && isCalledFrom("rollback")
+                            && isRollbackInternalFailing.compareAndSet(true, false)) {
+                        throw CairoException.critical(0).put("injected internal rollback failure");
+                    }
+                    if (isWriterCloseNonFatalFailing.get() && path.endsWith("_txn")
+                            && isCalledFrom("doClose")
+                            && isWriterCloseNonFatalFailing.compareAndSet(true, false)) {
+                        throw CairoException.critical(0).put("injected returnToPool distressed close failure");
+                    }
+                }
+                return isClosed;
+            }
+
+            @Override
+            public boolean closeRemove(long fd, LPSZ path) {
+                openFds.remove(fd);
+                return super.closeRemove(fd, path);
+            }
+
+            @Override
+            public long openRW(LPSZ name, int opts) {
+                final long fd = super.openRW(name, opts);
+                if (fd > -1) {
+                    openFds.put(fd, name.asAsciiCharSequence().toString());
+                }
+                return fd;
+            }
+
+            @Override
+            public boolean truncate(long fd, long size) {
+                if (isTrackingPostErrorTruncate.get()) {
+                    final String path = openFds.get(fd);
+                    postErrorTruncatedPaths.add(path != null ? path : "fd=" + fd);
+                }
+                return super.truncate(fd, size);
+            }
+        };
+
+        assertMemoryLeak(ff, () -> {
+            node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "true");
+            node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_FRAME_CACHE_SIZE, "2");
+            engine.resetFrameFactory();
+            try {
+                execute("CREATE TABLE wp_return_err (a INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                final TableToken token = engine.verifyTableName("wp_return_err");
+                for (int batch = 0; batch < 3; batch++) {
+                    execute("INSERT INTO wp_return_err VALUES (" + batch + ", '2024-01-01T00:00:0" + batch + ".000000Z')");
+                    drainWalQueue();
+                }
+                engine.releaseAllWalWriters();
+
+                // Case 1: rollback() -> evictCompositeFrames(true) throws a non-data-sync Error while closeWriter()
+                // succeeds. returnToPool() must mark the writer distressed (no post-error truncate, .lock retained),
+                // evict the pool entry, and rethrow the Error rather than swallowing it.
+                postErrorTruncatedPaths.clear();
+                isTrackingPostErrorTruncate.set(false);
+                try {
+                    try (TableWriter writer = engine.getWriter(token, "return-nonsync-error-1")) {
+                        Assert.assertEquals(1, writer.getCompositeFrameCache().getReusableCount(writer.getTxn()));
+                        // Leave an uncommitted row so returnToPool() -> rollback() enters evictCompositeFrames(true).
+                        final TableWriter.Row row = writer.newRow(Micros.DAY_MICROS * 20_000L);
+                        row.putInt(0, 99);
+                        row.append();
+                        isEvictCompositeErrorFailing.set(true);
+                    }
+                    Assert.fail("expected CairoError from WriterPool.returnToPool()");
+                } catch (CairoError expected) {
+                    TestUtils.assertContains(expected.getFlyweightMessage(), "injected returnToPool rollback non-sync Error");
+                    Assert.assertEquals(0, expected.getSuppressed().length);
+                    Assert.assertFalse("evictCompositeFrames fault must have fired", isEvictCompositeErrorFailing.get());
+                } finally {
+                    isEvictCompositeErrorFailing.set(false);
+                    isTrackingPostErrorTruncate.set(false);
+                }
+                Assert.assertTrue(
+                        "distressed writer close must not truncate files after returnToPool Error: " + postErrorTruncatedPaths,
+                        postErrorTruncatedPaths.isEmpty()
+                );
+                Assert.assertEquals(0, engine.getBusyWriterCount());
+                Assert.assertNull("evicted writer must be removed from WriterPool", engine.getWriterPoolEntries().get(token.getDirName()));
+                try (Path lockPath = new Path()) {
+                    lockPath.of(configuration.getDbRoot()).concat(token.getDirName()).put(".lock").$();
+                    Assert.assertTrue("markDistressed() must retain .lock on disk", ff.exists(lockPath.$()));
+                }
+
+                // Case 2: Same non-data-sync Error PLUS a secondary non-Error CairoException from closeWriter():
+                // returnToPool() must preserve the Error with closeWriter()'s failure suppressed, retain .lock, and evict.
+                for (int batch = 3; batch < 6; batch++) {
+                    execute("INSERT INTO wp_return_err VALUES (" + batch + ", '2024-01-01T00:00:0" + batch + ".000000Z')");
+                    drainWalQueue();
+                }
+                engine.releaseAllWalWriters();
+                postErrorTruncatedPaths.clear();
+                isTrackingPostErrorTruncate.set(false);
+                try {
+                    try (TableWriter writer = engine.getWriter(token, "return-nonsync-error-2")) {
+                        Assert.assertEquals(1, writer.getCompositeFrameCache().getReusableCount(writer.getTxn()));
+                        final TableWriter.Row row = writer.newRow(Micros.DAY_MICROS * 20_000L);
+                        row.putInt(0, 100);
+                        row.append();
+                        isEvictCompositeErrorFailing.set(true);
+                        isWriterCloseNonFatalFailing.set(true);
+                    }
+                    Assert.fail("expected CairoError from WriterPool.returnToPool() with secondary close failure");
+                } catch (CairoError expected) {
+                    TestUtils.assertContains(expected.getFlyweightMessage(), "injected returnToPool rollback non-sync Error");
+                    Assert.assertEquals("secondary closeWriter failure must be suppressed under Error", 1, expected.getSuppressed().length);
+                    TestUtils.assertContains(((CairoException) expected.getSuppressed()[0]).getFlyweightMessage(), "injected returnToPool distressed close failure");
+                } finally {
+                    isEvictCompositeErrorFailing.set(false);
+                    isWriterCloseNonFatalFailing.set(false);
+                    isTrackingPostErrorTruncate.set(false);
+                }
+                Assert.assertTrue(
+                        "distressed writer close must not truncate files in Case 2: " + postErrorTruncatedPaths,
+                        postErrorTruncatedPaths.isEmpty()
+                );
+                Assert.assertEquals(0, engine.getBusyWriterCount());
+                Assert.assertNull("evicted writer must be removed from WriterPool", engine.getWriterPoolEntries().get(token.getDirName()));
+                for (String openPath : openFds.values()) {
+                    Assert.assertFalse(
+                            "leaked TableWriter fd after returnToPool Error: " + openPath,
+                            openPath.contains(token.getDirName()) && !openPath.contains("txn_seq")
+                    );
+                }
+
+                // Case 3: Internal rollback() non-data-sync failure marks writer distressed and throws checkDistressed()
+                // CairoError; returnToPool() must NOT rethrow that distressed sentinel Error when isAlreadyDistressed
+                // is true, and must cleanly close and evict the writer.
+                execute("CREATE TABLE wp_rollback_distress (a INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+                final TableToken nonWalToken = engine.verifyTableName("wp_rollback_distress");
+                try {
+                    try (TableWriter writer = engine.getWriter(nonWalToken, "return-internal-rollback-distress")) {
+                        final TableWriter.Row row = writer.newRow(Micros.DAY_MICROS * 20_000L);
+                        row.putInt(0, 101);
+                        row.append();
+                        isRollbackInternalFailing.set(true);
+                    }
+                    Assert.assertFalse("internal rollback fault must have fired", isRollbackInternalFailing.get());
+                } finally {
+                    isRollbackInternalFailing.set(false);
+                }
+                Assert.assertEquals(0, engine.getBusyWriterCount());
+                Assert.assertNull("distressed writer must be evicted after internal rollback failure", engine.getWriterPoolEntries().get(nonWalToken.getDirName()));
+            } finally {
+                node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "false");
+                node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_FRAME_CACHE_SIZE, "0");
+                engine.resetFrameFactory();
+            }
+        });
+    }
+
+    @Test
     public void testSecondGetOfHeldWriterAfterFailedOpenIsBusy() throws Exception {
         // A writer open fails, and the next open in the same pool entry succeeds. Asked for the writer again, the pool
         // tells its holder that the writer is busy, as for any held writer.
@@ -3053,6 +3227,15 @@ public class WriterPoolTest extends AbstractCairoTest {
                 || Chars.contains(msg, "reason=" + WriterPool.OWNERSHIP_REASON_UNKNOWN)) {
             Assert.fail("get() reported spurious busy reason: " + msg);
         }
+    }
+
+    private static boolean isCalledFrom(String methodName) {
+        for (StackTraceElement frame : Thread.currentThread().getStackTrace()) {
+            if (methodName.equals(frame.getMethodName())) {
+                return true;
+            }
+        }
+        return false;
     }
 
     // the configuration of the tests, with the facade and the writer TTL of production, 10 minutes

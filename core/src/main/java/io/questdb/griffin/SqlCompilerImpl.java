@@ -636,7 +636,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                     if (attempt >= maxRecompileAttempts) {
                         throw tooManyRetries(sqlPosition, e);
                     }
-                    LOG.info().$("retrying materialized view SQL [view=").$(matViewName).I$();
+                    LOG.info().$("retrying materialized view SQL [view=").$safe(matViewName).I$();
                 } finally {
                     Misc.free(factory);
                 }
@@ -1524,7 +1524,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                 copier.copy(context, record, row);
                 row.append();
                 if (++rowCount >= commitTarget) {
-                    writer.ic(o3MaxLag);
+                    context.getCairoEngine().commitCopiedRows(writer, true, o3MaxLag);
                     commitTarget = rowCount + batchSize;
                 }
                 if (reportFrequency > 0 && rowCount % reportFrequency == 0) {
@@ -1538,7 +1538,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                 copier.copy(context, record, row);
                 row.append();
                 if (++rowCount >= commitTarget) {
-                    writer.ic(o3MaxLag);
+                    context.getCairoEngine().commitCopiedRows(writer, true, o3MaxLag);
                     commitTarget = rowCount + batchSize;
                 }
                 if (reportFrequency > 0 && rowCount % reportFrequency == 0) {
@@ -1586,7 +1586,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             copier.copy(context, record, row);
             row.append();
             if (++rowCount >= commitTarget) {
-                writer.ic(o3MaxLag);
+                context.getCairoEngine().commitCopiedRows(writer, true, o3MaxLag);
                 commitTarget = rowCount + batchSize;
             }
             if (rowCount % 50000 == 0) {
@@ -1621,7 +1621,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             copier.copy(context, record, row);
             row.append();
             if (++rowCount >= commitTarget) {
-                writer.ic(o3MaxLag);
+                context.getCairoEngine().commitCopiedRows(writer, true, o3MaxLag);
                 commitTarget = rowCount + batchSize;
             }
             if (rowCount % 50000 == 0) {
@@ -3477,8 +3477,10 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                 // ran first (refuse) or this runs fully as PRIMARY while the flip's write acquire
                 // waits. The fence is a no-op for pure-OSS deployments (uncontended read lock, static
                 // flag).
+                if (!engine.tryAcquireRoleSwitchPrimaryWriteLock()) {
+                    throw CairoException.readOnlyAccess();
+                }
                 final Lock lock = engine.getRoleSwitchReadLock();
-                lock.lock();
                 try {
                     if (engine.isReadOnlyMode()) {
                         throw CairoException.readOnlyAccess();
@@ -4282,7 +4284,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                 parseSuspendWal(matViewToken, matViewNamePosition, executionContext);
             }
         } catch (CairoException e) {
-            LOG.info().$("could not alter materialized view [view=").$(matViewToken.getTableName())
+            LOG.info().$("could not alter materialized view [view=").$safe(matViewToken.getTableName())
                     .$(", msg=").$safe(e.getFlyweightMessage())
                     .$(", errno=").$(e.getErrno())
                     .I$();
@@ -6335,7 +6337,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                                 // behind the generic "could not be truncated" wrap.
                                 throw e;
                             }
-                            LOG.info().$("table busy [table=").$(tok).$(", e=").$((Throwable) e).I$();
+                            LOG.info().$("table busy [table=").$safe(tok).$(", e=").$((Throwable) e).I$();
                             throw SqlException.$(lexer.lastTokenPosition(), "table '").put(tok).put("' could not be truncated: ").put(e);
                         }
                     }
@@ -6392,8 +6394,10 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                             if (engine.isReadOnlyMode()) {
                                 throw CairoException.readOnlyAccess();
                             }
+                            if (!engine.tryAcquireRoleSwitchPrimaryWriteLock()) {
+                                throw CairoException.readOnlyAccess();
+                            }
                             final Lock lock = engine.getRoleSwitchReadLock();
-                            lock.lock();
                             try {
                                 if (engine.isReadOnlyMode()) {
                                     throw CairoException.readOnlyAccess();
@@ -6776,7 +6780,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         } else {
             rowCount = copyOrderedBatched(context, writer, metadata, cursor, recordToRowCopier, timestampIndex, Long.MAX_VALUE, o3MaxLag, reporter, configuration.getParquetExportCopyReportFrequencyLines());
         }
-        writer.commit();
+        engine.commitCopiedRows(writer, false, o3MaxLag);
         return rowCount;
     }
 
@@ -6833,11 +6837,28 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                     reporter,
                     configuration.getParquetExportCopyReportFrequencyLines()
             );
-        } catch (CairoException e) {
-            // Close writer, the table will be removed
-            writerAPI = Misc.free(writerAPI);
-            writer = null;
-            throw e;
+        } catch (Throwable th) {
+            if (!isWalEnabled && writer != null && engine.isDurabilityFailed()) {
+                // Keep TableWriter.doClose from truncating column files on a durability-poisoned engine.
+                writer.markDistressed();
+            }
+            // Close writer; the table will be removed, or preserved without an open writer if poisoned.
+            try {
+                Misc.free(writerAPI);
+            } catch (Throwable closeEx) {
+                if (closeEx instanceof Error
+                        && (!(th instanceof Error) || (engine.isDataSyncFailureFatal(closeEx) && !engine.isDataSyncFailureFatal(th)))) {
+                    closeEx.addSuppressed(th);
+                    throw closeEx;
+                }
+                if (closeEx != th && (th.getClass() == CairoException.class || th instanceof CairoError || !(th instanceof FlyweightMessageContainer))) {
+                    th.addSuppressed(closeEx);
+                }
+            } finally {
+                writerAPI = null;
+                writer = null;
+            }
+            throw th;
         } finally {
             if (isWalEnabled) {
                 Misc.free(writerAPI);
@@ -7011,13 +7032,13 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                                     throw SqlException.position(0).put("too many row-expiry policy changes during materialized view compilation");
                                 }
                                 LOG.info().$("retrying materialized view after row-expiry policy change [q=`")
-                                        .$(createTableOp.getSelectText()).$("`]").$();
+                                        .$safe(createTableOp.getSelectText()).$("`]").$();
                                 continue;
                             }
                             if (retryCount == maxRecompileAttempts) {
                                 throw tooManyRetries(0, e);
                             }
-                            LOG.info().$("retrying plan [q=`").$(createTableOp.getSelectText()).$("`]").$();
+                            LOG.info().$("retrying plan [q=`").$safe(createTableOp.getSelectText()).$("`]").$();
                         } catch (SqlException e) {
                             if (!e.isMaterializationExpiryConflict()) {
                                 throw e;
@@ -7119,7 +7140,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                                 Misc.free(newFactory);
                                 throw tooManyRetries(createTableOp.getSelectTextPosition(), e);
                             }
-                            LOG.info().$("retrying plan [q=`").$(createTableOp.getSelectText()).$("`]").$();
+                            LOG.info().$("retrying plan [q=`").$safe(createTableOp.getSelectText()).$("`]").$();
                         } catch (SqlException e) {
                             e.setPosition(e.getPosition() + createTableOp.getSelectTextPosition());
                             Misc.free(newFactory);
@@ -7148,6 +7169,9 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                         final SuspensionScope.Mode previousMode = keepLock ? SuspensionScope.enterBlocking(suspensionScope) : null;
                         try {
                             final CreateTableResult result;
+                            // A replica creates temporary tables to export parquet.
+                            final Lock lock = createTableOp.getTableKind() != TableUtils.TABLE_KIND_TEMP_PARQUET_EXPORT
+                                    ? engine.acquireWriteFence() : null;
                             try {
                                 result = engine.createTable(
                                         executionContext.getSecurityContext(),
@@ -7161,6 +7185,10 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                                 );
                             } catch (EntryUnavailableException e) {
                                 throw createTableUnavailableError(createTableOp, e);
+                            } finally {
+                                if (lock != null) {
+                                    lock.unlock();
+                                }
                             }
 
                             final TableToken tableToken = result.tableToken();
@@ -7191,8 +7219,12 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                                         LOG.error().$("could not create table as select [message=").$safe(e instanceof FlyweightMessageContainer
                                                 ? ((FlyweightMessageContainer) e).getFlyweightMessage() : e.getMessage()).I$();
                                     }
-                                    engine.dropTableOrViewOrMatView(path, tableToken);
-                                    engine.unlockTableName(tableToken);
+                                    if (!engine.isDurabilityFailed()) {
+                                        engine.dropTableOrViewOrMatView(path, tableToken);
+                                    }
+                                    if (engine.isDurabilityFailed() && !(e instanceof CairoError)) {
+                                        engine.throwIfDurabilityFailed();
+                                    }
                                     throw e;
                                 }
                                 createTableOp.updateOperationFutureTableToken(tableToken);
@@ -7322,7 +7354,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                                     throw SqlException.position(0).put("too many row-expiry policy changes during view compilation");
                                 }
                                 LOG.info().$("retrying view after row-expiry policy change [view=")
-                                        .$(createViewOp.getTableName()).$(", fd=").$(executionContext.getRequestFd()).I$();
+                                        .$safe(createViewOp.getTableName()).$(", fd=").$(executionContext.getRequestFd()).I$();
                                 continue;
                             }
                             break;
@@ -7331,7 +7363,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                                 Misc.free(newFactory);
                                 throw SqlException.$(0, e.getFlyweightMessage());
                             }
-                            LOG.info().$("retrying plan [q=`").$(createTableOp.getSelectText()).$("`]").$();
+                            LOG.info().$("retrying plan [q=`").$safe(createTableOp.getSelectText()).$("`]").$();
                         } catch (Throwable th) {
                             Misc.free(newFactory);
                             throw th;
@@ -8701,7 +8733,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                         throw SqlException.$(position, "too many ").put(e.getFlyweightMessage());
                     }
                     LOG.info().$("retrying EXPIRE ROWS probe [view=").$safe(tableToken.getTableName())
-                            .$(", reason=").$(e.getFlyweightMessage()).I$();
+                            .$(", reason=").$safe(e.getFlyweightMessage()).I$();
                 }
             }
         } finally {

@@ -134,8 +134,8 @@ public class TableSequencerImpl implements TableSequencer {
             LOG.critical().$("could not create sequencer [name=").$(tableToken)
                     .$(", error=").$safe(th.getMessage())
                     .I$();
-            closeLocked();
-            throw th;
+            CairoException.rethrowCleanupFailure(closeLockedAndFold(th));
+            throw new AssertionError("unreachable");
         }
         try {
             walIdGenerator.open(path);
@@ -147,32 +147,34 @@ public class TableSequencerImpl implements TableSequencer {
             // For a newly created table and an existing one alike.
             seqTxnTracker.setStructureVersion(metadata.getMetadataVersion());
         } catch (CairoException ex) {
-            closeLocked();
+            final CairoException primary;
             if (ex.isTableDropped()) {
-                throw ex;
+                primary = ex;
+            } else {
+                final boolean isDroppedTableMetadataMissing = (ex.isFileCannotRead() || ex.isSequencerMetadataOpenFailed())
+                        && engine.getTableTokenByDirName(tableToken.getDirName()) == null;
+                if (isDroppedTableMetadataMissing) {
+                    LOG.info().$("could not open sequencer, table is dropped [table=").$(tableToken)
+                            .$(", path=").$(path)
+                            .$(", error=").$safe(ex.getMessage())
+                            .I$();
+                    primary = CairoException.tableDropped(tableToken);
+                } else {
+                    LOG.critical().$("could not open sequencer [table=").$(tableToken)
+                            .$(", path=").$(path)
+                            .$(", errno=").$(ex.getErrno())
+                            .$(", error=").$safe(ex.getMessage())
+                            .I$();
+                    primary = ex;
+                }
             }
-            final boolean droppedTableMetadataMissing = (ex.isFileCannotRead() || ex.isSequencerMetadataOpenFailed())
-                    && engine.getTableTokenByDirName(tableToken.getDirName()) == null;
-            if (droppedTableMetadataMissing) {
-                LOG.info().$("could not open sequencer, table is dropped [table=").$(tableToken)
-                        .$(", path=").$(path)
-                        .$(", error=").$safe(ex.getMessage())
-                        .I$();
-                throw CairoException.tableDropped(tableToken);
-            }
-            LOG.critical().$("could not open sequencer [table=").$(tableToken)
-                    .$(", path=").$(path)
-                    .$(", errno=").$(ex.getErrno())
-                    .$(", error=").$safe(ex.getMessage())
-                    .I$();
-            throw ex;
+            CairoException.rethrowCleanupFailure(closeLockedAndFold(primary));
         } catch (Throwable th) {
             LOG.critical().$("could not open sequencer [table=").$(tableToken)
                     .$(", path=").$(path)
                     .$(", error=").$safe(th.getMessage())
                     .I$();
-            closeLocked();
-            throw th;
+            CairoException.rethrowCleanupFailure(closeLockedAndFold(th));
         }
     }
 
@@ -237,17 +239,33 @@ public class TableSequencerImpl implements TableSequencer {
     @Override
     public void close() {
         if (pool.closed) {
-            checkClose();
+            boolean isClosedNow = false;
+            try {
+                isClosedNow = checkClose();
+            } finally {
+                if (isClosedNow || isClosed()) {
+                    pool.seqRegistry.remove(getTableToken().getDirName(), this);
+                }
+            }
         } else if (!isDistressed() && !isDropped()) {
             releaseTime = pool.configuration.getMicrosecondClock().getTicks();
-        } else if (checkClose()) {
-            LOG.info()
-                    .$("closed table sequencer [table=").$(getTableToken())
-                    .$(", distressed=").$(isDistressed())
-                    .$(", dropped=").$(isDropped())
-                    .I$();
-            // Remove from registry only if this thread closed the instance.
-            pool.seqRegistry.remove(getTableToken().getDirName(), this);
+        } else {
+            boolean isClosedNow = false;
+            try {
+                isClosedNow = checkClose();
+            } finally {
+                // Remove from registry even if checkClose() threw after marking closed = true.
+                if (isClosedNow || isClosed()) {
+                    pool.seqRegistry.remove(getTableToken().getDirName(), this);
+                }
+            }
+            if (isClosedNow) {
+                LOG.info()
+                        .$("closed table sequencer [table=").$(getTableToken())
+                        .$(", distressed=").$(isDistressed())
+                        .$(", dropped=").$(isDropped())
+                        .I$();
+            }
         }
     }
 
@@ -312,6 +330,7 @@ public class TableSequencerImpl implements TableSequencer {
 
     @Override
     public int getNextWalId() {
+        checkLogNotLost();
         // A local writer can start before the first WAL scan after a restart.
         seqTxnTracker.initWalRowCountFloor(engine.getRecentWriteTracker(), tableToken, seqTxnTracker.getWriterTxn(), lastTxn());
         return (int) walIdGenerator.getNextId();
@@ -593,23 +612,13 @@ public class TableSequencerImpl implements TableSequencer {
 
     @Override
     public TableToken reload() {
-        walIdGenerator.resync();
-        tableTransactionLog.reload(path);
-        if (tableTransactionLog.isDropped()) {
-            return null;
+        try {
+            return reload0();
+        } catch (Throwable th) {
+            // The log may be closed, with the last txn from before the reload: the next use opens it again.
+            distressed = true;
+            throw th;
         }
-        // The reload may have cut torn records the tracker already holds: a promote rescans under the durable policy.
-        seqTxnTracker.lowerSeqTxn(tableTransactionLog.lastTxn());
-
-        reconcileMetadataWithCommittedLog(tableTransactionLog.getMaxMetadataVersion());
-        seqTxnTracker.setStructureVersion(metadata.getMetadataVersion());
-        long lastTxn = tableTransactionLog.lastTxn();
-        LOG.info()
-                .$("reloaded table sequencer [table=").$(tableToken)
-                .$(", lastTxn=").$(lastTxn)
-                .I$();
-        seqTxnTracker.notifyOnCommit(lastTxn);
-        return tableToken = metadata.getTableToken();
     }
 
     @Override
@@ -707,10 +716,25 @@ public class TableSequencerImpl implements TableSequencer {
         }
     }
 
+    // An empty log hands out seqTxns from 1 again, and the table skips the ones it has already applied.
+    private void checkLogNotLost() {
+        if (lastTxn() > 0 || seqTxnTracker.getWriterTxn() == 0) {
+            return;
+        }
+        final long[] tableTxn = readCommittedTableTxn();
+        final String advice = tableTxn != null && tableTxn[0] > 0 ? engine.getLostLogAdvice(tableToken) : null;
+        if (advice != null) {
+            throw CairoException.critical(CairoException.SEQUENCER_LOG_LOST)
+                    .put("the transaction log is empty, but the table has applied transactions, so new ones would not appear; ").put(advice)
+                    .put(" [table=").put(tableToken).put(", appliedTxn=").put(tableTxn[0]).put(']');
+        }
+    }
+
     private boolean closeLocked() {
         if (closed) {
             return false;
         }
+        Throwable failure = null;
         try {
             // Distress and the fence are what a failed append or log flush leaves behind; the flush is skipped then.
             if (tableTransactionLog != null && !distressed && !seqTxnTracker.isDurableFrontierFenced()) {
@@ -723,6 +747,12 @@ public class TableSequencerImpl implements TableSequencer {
                             .$(", errno=").$(e.getErrno())
                             .$(", error=").$safe(e.getFlyweightMessage())
                             .I$();
+                } catch (Throwable th) {
+                    seqTxnTracker.fenceDurableFrontier(th);
+                    LOG.error().$("could not flush sequencer txnlog on close [table=").$(tableToken)
+                            .$(", error=").$(th)
+                            .I$();
+                    failure = th;
                 }
             }
         } finally {
@@ -731,12 +761,22 @@ public class TableSequencerImpl implements TableSequencer {
             // reading it meanwhile: a closed entry that is still registered makes that lookup spin until the close
             // returns.
             closed = true;
-            Misc.free(metadata);
-            Misc.free(tableTransactionLog);
-            Misc.free(walIdGenerator);
-            Misc.free(path);
+            failure = Misc.freeBestEffortPreferringError(failure, metadata);
+            failure = Misc.freeBestEffortPreferringError(failure, tableTransactionLog);
+            failure = Misc.freeBestEffortPreferringError(failure, walIdGenerator);
+            failure = Misc.freeBestEffortPreferringError(failure, path);
         }
+        CairoException.rethrowCleanupFailure(failure);
         return true;
+    }
+
+    private Throwable closeLockedAndFold(Throwable primary) {
+        try {
+            closeLocked();
+        } catch (Throwable closeEx) {
+            return Misc.foldCleanupFailurePreferringError(primary, closeEx);
+        }
+        return primary;
     }
 
     private long nextTxn(
@@ -811,10 +851,11 @@ public class TableSequencerImpl implements TableSequencer {
     }
 
     /**
-     * One read of the table's {@code _txn}, taken only when an open of the log finds a torn record: its committed
-     * seqTxn, which the apply never reads from the log again, and its column structure version. Not its saved lag
-     * txns: every writer open drops them and applies them again from the log. Null when {@code _txn} does not load,
-     * or when its live area does not lie whole inside the file, as after a lost file extension, which maps as zeros:
+     * One read of the table's {@code _txn}, taken only when an open of the log finds a torn record, or when a new WAL
+     * writer finds the log empty: its committed seqTxn, which the apply never reads from the log again, and its column
+     * structure version. Not its saved lag txns: every writer open drops them and applies them again from the log.
+     * Null when {@code _txn} does not load, or when its live area does not lie whole inside the file, as after a lost
+     * file extension, which maps as zeros:
      * an unknown answer is never taken as "nothing committed".
      */
     private long[] readCommittedTableTxn() {
@@ -858,6 +899,26 @@ public class TableSequencerImpl implements TableSequencer {
 
         // _meta is ahead of the committed txn log. Discard it and rebuild from _meta.0.
         rebuildMetadataFromCommittedLog(committedStructureVersion);
+    }
+
+    private TableToken reload0() {
+        walIdGenerator.resync();
+        tableTransactionLog.reload(path);
+        if (tableTransactionLog.isDropped()) {
+            return null;
+        }
+        // The reload may have cut torn records the tracker already holds: a promote rescans under the durable policy.
+        seqTxnTracker.lowerSeqTxn(tableTransactionLog.lastTxn());
+
+        reconcileMetadataWithCommittedLog(tableTransactionLog.getMaxMetadataVersion());
+        seqTxnTracker.setStructureVersion(metadata.getMetadataVersion());
+        long lastTxn = tableTransactionLog.lastTxn();
+        LOG.info()
+                .$("reloaded table sequencer [table=").$(tableToken)
+                .$(", lastTxn=").$(lastTxn)
+                .I$();
+        seqTxnTracker.notifyOnCommit(lastTxn);
+        return tableToken = metadata.getTableToken();
     }
 
     private void replayCommittedMetadataChange(TableMetadataChange change, boolean applyRenameSidecars) {

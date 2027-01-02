@@ -715,24 +715,29 @@ public class JsonQueryProcessor implements HttpRequestProcessor, HttpRequestHand
             SCSequence eventSubSequence,
             long awaitTimeout
     ) throws SqlException {
-        if (engine.isReadOnlyMode()
-                && ReadOnlyStatementGate.isRefusedOnReadOnly(sqlType, op, engine.getConfiguration())) {
+        final boolean refusedOnReadOnly = ReadOnlyStatementGate.isRefusedOnReadOnly(sqlType, op, engine.getConfiguration());
+        if (refusedOnReadOnly && engine.isReadOnlyMode()) {
             throw CairoException.readOnlyAccess();
         }
-        final Lock lock = engine.getRoleSwitchReadLock();
         final OperationFuture future;
-        lock.lock();
-        try {
-            // Authoritative in-lock re-check against the role flip, which holds the WRITE side of this
-            // lock around the REPLICA flag publish. op.execute() runs inside the read hold so the flip
-            // cannot interleave (its write acquire waits), while other commits share the read side.
-            if (engine.isReadOnlyMode()
-                    && ReadOnlyStatementGate.isRefusedOnReadOnly(sqlType, op, engine.getConfiguration())) {
+        if (!refusedOnReadOnly) {
+            future = op.execute(sqlExecutionContext, eventSubSequence);
+        } else {
+            if (!engine.tryAcquireRoleSwitchPrimaryWriteLock()) {
                 throw CairoException.readOnlyAccess();
             }
-            future = op.execute(sqlExecutionContext, eventSubSequence);
-        } finally {
-            lock.unlock();
+            final Lock lock = engine.getRoleSwitchReadLock();
+            try {
+                // Authoritative in-lock re-check against the role flip, which holds the WRITE side of this
+                // lock around the REPLICA flag publish. op.execute() runs inside the read hold so the flip
+                // cannot interleave (its write acquire waits), while other commits share the read side.
+                if (engine.isReadOnlyMode()) {
+                    throw CairoException.readOnlyAccess();
+                }
+                future = op.execute(sqlExecutionContext, eventSubSequence);
+            } finally {
+                lock.unlock();
+            }
         }
         try (future) {
             return future.await(awaitTimeout);

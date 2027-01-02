@@ -25,6 +25,7 @@
 package io.questdb.cairo.wal;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.CairoError;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.CommitMode;
 import io.questdb.cairo.TableToken;
@@ -33,8 +34,10 @@ import io.questdb.cairo.wal.seq.TableSequencerAPI;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.std.FilesFacade;
+import io.questdb.std.Misc;
 import io.questdb.std.str.Path;
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
 
 import static io.questdb.cairo.wal.WalUtils.WAL_NAME_BASE;
 import static io.questdb.cairo.wal.seq.TableSequencer.NO_TXN;
@@ -52,6 +55,7 @@ abstract class WalWriterBase implements AutoCloseable {
     final TableSequencerAPI sequencer;
     final WalDirectoryPolicy walDirectoryPolicy;
     final int walId;
+    final int walIdEpoch;
     final WalLocker walLocker;
     final String walName;
     boolean distressed;
@@ -70,6 +74,7 @@ abstract class WalWriterBase implements AutoCloseable {
             WalDirectoryPolicy walDirectoryPolicy,
             WalLocker walLocker
     ) {
+        tableSequencerAPI.throwIfDurabilityFailed();
         this.sequencer = tableSequencerAPI;
         this.configuration = configuration;
         this.walDirectoryPolicy = walDirectoryPolicy;
@@ -78,6 +83,8 @@ abstract class WalWriterBase implements AutoCloseable {
 
         mkDirMode = configuration.getMkDirMode();
         ff = configuration.getFilesFacade();
+        // Before the ID: an epoch that starts in between outdates this writer too early, never too late.
+        walIdEpoch = tableSequencerAPI.getWalIdEpoch();
         walId = tableSequencerAPI.getNextWalId(tableToken);
         walName = WAL_NAME_BASE + walId;
         path = new Path();
@@ -115,6 +122,13 @@ abstract class WalWriterBase implements AutoCloseable {
 
     public boolean isOpen() {
         return open;
+    }
+
+    /**
+     * Whether the node was promoted after this writer took its WAL ID, so that the writer commits nothing any more.
+     */
+    public boolean isWalIdOutdated() {
+        return sequencer.isWalIdOutdated(tableToken, walIdEpoch);
     }
 
     int createSegmentDir(int segmentId) {
@@ -189,6 +203,7 @@ abstract class WalWriterBase implements AutoCloseable {
      */
     long nextSeqTxn(long structureVersion, long txnMinTimestamp, long txnMaxTimestamp, long txnRowCount) {
         syncBeforeSequencing();
+        discardRecordIfOutdated();
         return sequencer.nextTxn(tableToken, walId, structureVersion, segmentId, lastSegmentTxn, txnMinTimestamp, txnMaxTimestamp, txnRowCount);
     }
 
@@ -199,6 +214,7 @@ abstract class WalWriterBase implements AutoCloseable {
      */
     long nextSeqTxnIfLastTxn(long expectedLastTxn, long structureVersion, long txnMinTimestamp, long txnMaxTimestamp, long txnRowCount) {
         syncBeforeSequencing();
+        discardRecordIfOutdated();
         return sequencer.nextTxnIfLastTxn(tableToken, expectedLastTxn, walId, structureVersion, segmentId, lastSegmentTxn, txnMinTimestamp, txnMaxTimestamp, txnRowCount);
     }
 
@@ -222,6 +238,15 @@ abstract class WalWriterBase implements AutoCloseable {
         }
     }
 
+    @NotNull Throwable recordCloseFailure(@Nullable Throwable closeError, @NotNull Throwable th) {
+        if (sequencer.isDataSyncFailureFatal(th)) {
+            distressed = true;
+            final CairoError fatal = sequencer.poisonOnDataSyncFailure(th);
+            return Misc.foldCleanupFailurePreferringError(closeError, fatal != null ? fatal : th);
+        }
+        return Misc.foldCleanupFailurePreferringError(closeError, th);
+    }
+
     void releaseWalLock() {
         walLocker.unlockWriter(tableToken, walId);
         LOG.debug().$("released WAL lock [walId=").$(walId).I$();
@@ -233,6 +258,16 @@ abstract class WalWriterBase implements AutoCloseable {
      * power loss, and does nothing for a file that has not changed since its last flush.
      */
     abstract void syncSegmentFilesBeforeSequencing(int commitMode);
+
+    // Asked right before the sequencer, so that no kind of record and no holder of a writer can miss it. The
+    // segment's closure must not count the refused record: a segment without transactions gives up its upload marker.
+    private void discardRecordIfOutdated() {
+        if (isWalIdOutdated()) {
+            lastSegmentTxn--;
+            distressed = true;
+            throw CairoException.readOnlyAccess();
+        }
+    }
 
     private void syncBeforeSequencing() {
         // Local WAL commits keep the configured grade; a replica does not upload them.

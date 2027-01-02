@@ -26,6 +26,7 @@ package io.questdb.test;
 
 import io.questdb.BuildInformation;
 import io.questdb.DefaultTelemetryConfiguration;
+import io.questdb.PropertyKey;
 import io.questdb.Telemetry;
 import io.questdb.TelemetryConfigLogger;
 import io.questdb.TelemetryConfiguration;
@@ -35,6 +36,8 @@ import io.questdb.TelemetryOrigin;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoConfigurationWrapper;
 import io.questdb.cairo.CairoEngine;
+import io.questdb.cairo.CairoError;
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.CursorPrinter;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
@@ -45,10 +48,12 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.griffin.CompiledQuery;
 import io.questdb.griffin.SqlCompiler;
+import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.Misc;
+import io.questdb.std.ObjList;
 import io.questdb.std.datetime.MicrosecondClock;
 import io.questdb.std.datetime.microtime.MicrosFormatUtils;
 import io.questdb.std.str.Path;
@@ -65,6 +70,7 @@ import org.junit.Assert;
 import org.junit.Test;
 
 import java.util.HashSet;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static io.questdb.TelemetryEvent.SYSTEM_DB_SIZE_CLASS_BASE;
@@ -74,6 +80,205 @@ import static io.questdb.test.TelemetryTest.DBSizeTestType.*;
 public class TelemetryTest extends AbstractCairoTest {
     private static final FilesFacade FF = TestFilesFacadeImpl.INSTANCE;
     private static final String TELEMETRY = TelemetryTask.TABLE_NAME;
+
+    @Test
+    public void testTelemetryClearAndJobCloseCleanUpAllTelemetriesWhenWriterCloseThrows() throws Exception {
+        // When the 1st Telemetry.clear() hits fatal msync EIO closing its TableWriter under SYNC,
+        // Telemetry.clear() must null writer and clear lastEventTimestamps, and TelemetryJob.close()
+        // must still clear all remaining telemetries and free telemetryConfigLogger before rethrowing.
+        setProperty(PropertyKey.CAIRO_COMMIT_MODE, "sync");
+        final AtomicBoolean failTelemetryCloseMsync = new AtomicBoolean();
+        final AtomicBoolean msyncFired = new AtomicBoolean();
+        final FilesFacade customFf = new TestFilesFacadeImpl() {
+            @Override
+            public void msync(long addr, long len, boolean async) {
+                if (!async
+                        && StackWalker.getInstance().walk(s -> s.anyMatch(f -> "Telemetry".equals(f.getClassName().substring(f.getClassName().lastIndexOf('.') + 1)) && "clear".equals(f.getMethodName())))
+                        && StackWalker.getInstance().walk(s -> s.anyMatch(f -> "freeColumns".equals(f.getMethodName())))
+                        && failTelemetryCloseMsync.compareAndSet(true, false)) {
+                    msyncFired.set(true);
+                    throw CairoException.dataSyncFailure(this, 5, "msync", "injected telemetry close msync EIO");
+                }
+                super.msync(addr, len, async);
+            }
+        };
+        try {
+            assertMemoryLeak(customFf, () -> {
+                final TelemetryJob telemetryJob = new TelemetryJob(engine);
+                Assert.assertTrue("expected multiple enabled telemetries", engine.getTelemetries().size() >= 2);
+                Assert.assertTrue("expected multiple open telemetry writers", engine.getBusyWriterCount() >= 2);
+                Assert.assertNotNull(engine.poisonOnDataSyncFailure(
+                        CairoException.dataSyncFailureCarry(5, "fsync").put("sibling poison before telemetry close")
+                ));
+                failTelemetryCloseMsync.set(true);
+                try {
+                    telemetryJob.close();
+                    Assert.fail("expected CairoError from TelemetryJob.close()");
+                } catch (CairoError expected) {
+                    TestUtils.assertContains(expected.getFlyweightMessage(), "engine is poisoned by a failed durability barrier");
+                    Assert.assertTrue("close msync EIO must be folded as suppressed", expected.getSuppressed().length >= 1);
+                    Assert.assertTrue(CairoException.isDataSyncFailure(expected.getSuppressed()[0]));
+                } finally {
+                    failTelemetryCloseMsync.set(false);
+                    engine.resetDurabilityFailure();
+                }
+                Assert.assertTrue("telemetry close msync EIO must have fired", msyncFired.get());
+                Assert.assertEquals("all remaining telemetry writers must be closed", 0, engine.getBusyWriterCount());
+                // Subsequent clear() (as CairoEngine.close() invokes) must not dereference the closed writer.
+                for (int i = 0, n = engine.getTelemetries().size(); i < n; i++) {
+                    engine.getTelemetries().getQuick(i).clear();
+                }
+            });
+        } finally {
+            setProperty(PropertyKey.CAIRO_COMMIT_MODE, "nosync");
+        }
+    }
+
+    @Test
+    public void testTelemetryJobConstructorFoldsCloseFailureAndClosePromotesError() throws Exception {
+        // Case 1: getTelemetries() throwing before telemetries field assignment must not NPE in close().
+        assertMemoryLeak(() -> {
+            try (CairoEngine failingEngine = new CairoEngine(configuration) {
+                @Override
+                public ObjList<Telemetry<? extends AbstractTelemetryTask>> getTelemetries() {
+                    throw CairoException.critical(0).put("injected getTelemetries failure");
+                }
+            }) {
+                try {
+                    //noinspection resource
+                    new TelemetryJob(failingEngine);
+                    Assert.fail("expected CairoException from getTelemetries()");
+                } catch (CairoException expected) {
+                    TestUtils.assertContains(expected.getFlyweightMessage(), "injected getTelemetries failure");
+                    Assert.assertEquals("close() must not attach NPE when telemetries is null", 0, expected.getSuppressed().length);
+                }
+            }
+        });
+
+        // Case 2a & 2b: TelemetryJob.<init> failing with checked SqlException while close() throws
+        // non-Error CairoException (must preserve SqlException with suppressed CairoException) vs
+        // CairoError (must promote CairoError with suppressed SqlException).
+        for (boolean isCloseError : new boolean[]{false, true}) {
+            assertMemoryLeak(() -> {
+                final AtomicBoolean isClearCalled = new AtomicBoolean();
+                final AtomicBoolean isClearFailing = new AtomicBoolean(true);
+                final Telemetry<TelemetryTask> failingTelemetry = new Telemetry<>(TelemetryTask.TELEMETRY, configuration) {
+                    @Override
+                    public void clear() {
+                        isClearCalled.set(true);
+                        super.clear();
+                        if (isClearFailing.get()) {
+                            if (isCloseError) {
+                                throw new CairoError("injected telemetry ctor close Error");
+                            }
+                            throw CairoException.critical(0).put("injected telemetry ctor close non-error");
+                        }
+                    }
+
+                    @Override
+                    public void init(CairoEngine engine, SqlCompiler compiler, SqlExecutionContext sqlExecutionContext) throws SqlException {
+                        throw SqlException.$(0, "injected telemetry init SqlException");
+                    }
+                };
+                final ObjList<Telemetry<? extends AbstractTelemetryTask>> customList = new ObjList<>();
+                customList.add(failingTelemetry);
+                try (CairoEngine customEngine = new CairoEngine(configuration) {
+                    @Override
+                    public ObjList<Telemetry<? extends AbstractTelemetryTask>> getTelemetries() {
+                        return customList;
+                    }
+                }) {
+                    if (isCloseError) {
+                        try {
+                            //noinspection resource
+                            new TelemetryJob(customEngine);
+                            Assert.fail("expected CairoError promoted from TelemetryJob.<init>");
+                        } catch (CairoError expected) {
+                            TestUtils.assertContains(expected.getFlyweightMessage(), "injected telemetry ctor close Error");
+                            Assert.assertEquals(1, expected.getSuppressed().length);
+                            Assert.assertTrue(expected.getSuppressed()[0] instanceof SqlException);
+                            TestUtils.assertContains(((SqlException) expected.getSuppressed()[0]).getFlyweightMessage(),
+                                    "injected telemetry init SqlException");
+                        }
+                    } else {
+                        try {
+                            //noinspection resource
+                            new TelemetryJob(customEngine);
+                            Assert.fail("expected checked SqlException from TelemetryJob.<init>");
+                        } catch (SqlException expected) {
+                            TestUtils.assertContains(expected.getFlyweightMessage(), "injected telemetry init SqlException");
+                            Assert.assertEquals(1, expected.getSuppressed().length);
+                            TestUtils.assertContains(((CairoException) expected.getSuppressed()[0]).getFlyweightMessage(),
+                                    "injected telemetry ctor close non-error");
+                        }
+                    }
+                    Assert.assertTrue("Telemetry.clear() must run during TelemetryJob.<init> rollback", isClearCalled.get());
+                } finally {
+                    isClearFailing.set(false);
+                    Misc.free(failingTelemetry);
+                }
+            });
+        }
+
+        // Case 3: TelemetryJob.close() where an earlier Telemetry.clear() throws non-Error CairoException
+        // and a later Telemetry.clear() throws CairoError must promote CairoError with the first suppressed.
+        assertMemoryLeak(() -> {
+            final AtomicBoolean isFaultArmed = new AtomicBoolean();
+            final Telemetry<TelemetryTask> firstTelemetry = new Telemetry<>(TelemetryTask.TELEMETRY, configuration) {
+                @Override
+                public void clear() {
+                    super.clear();
+                    if (isFaultArmed.get()) {
+                        throw CairoException.critical(0).put("injected telemetry 1 clear non-error");
+                    }
+                }
+
+                @Override
+                public void init(CairoEngine engine, SqlCompiler compiler, SqlExecutionContext sqlExecutionContext) {
+                }
+            };
+            final Telemetry<TelemetryTask> secondTelemetry = new Telemetry<>(TelemetryTask.TELEMETRY, configuration) {
+                @Override
+                public void clear() {
+                    super.clear();
+                    if (isFaultArmed.get()) {
+                        throw new CairoError("injected telemetry 2 clear Error");
+                    }
+                }
+
+                @Override
+                public void init(CairoEngine engine, SqlCompiler compiler, SqlExecutionContext sqlExecutionContext) {
+                }
+            };
+            final ObjList<Telemetry<? extends AbstractTelemetryTask>> twoTelemetries = new ObjList<>();
+            twoTelemetries.add(firstTelemetry);
+            twoTelemetries.add(secondTelemetry);
+            try (CairoEngine customEngine = new CairoEngine(configuration) {
+                @Override
+                public ObjList<Telemetry<? extends AbstractTelemetryTask>> getTelemetries() {
+                    return twoTelemetries;
+                }
+            }) {
+                final TelemetryJob job = new TelemetryJob(customEngine);
+                isFaultArmed.set(true);
+                try {
+                    job.close();
+                    Assert.fail("expected CairoError promoted from second Telemetry.clear()");
+                } catch (CairoError expected) {
+                    TestUtils.assertContains(expected.getFlyweightMessage(), "injected telemetry 2 clear Error");
+                    Assert.assertEquals("first Telemetry.clear() non-Error must be suppressed under CairoError", 1, expected.getSuppressed().length);
+                    TestUtils.assertContains(((CairoException) expected.getSuppressed()[0]).getFlyweightMessage(),
+                            "injected telemetry 1 clear non-error");
+                } finally {
+                    isFaultArmed.set(false);
+                }
+            } finally {
+                isFaultArmed.set(false);
+                Misc.free(firstTelemetry);
+                Misc.free(secondTelemetry);
+            }
+        });
+    }
 
     @Test
     public void testTelemetryConfigUpgrade() throws Exception {

@@ -879,7 +879,27 @@ public class InTimestampTimestampFunctionFactory implements MembershipFunctionFa
          * NULL text.
          */
         void read(int keyType, CairoConfiguration configuration, Function func, Record rec, int position, boolean isLenient, LongList out) {
-            final CharSequence text = textOf(func, rec);
+            final CharSequence text;
+            if (!ColumnType.isVarchar(func.getType())) {
+                text = func.getStrA(rec);
+            } else {
+                final Utf8Sequence utf8 = func.getVarcharA(rec);
+                if (utf8 == null) {
+                    text = null;
+                } else if (utf8.isAscii()) {
+                    text = utf8.asAsciiCharSequence();
+                } else {
+                    utf16Sink.clear();
+                    if (!Utf8s.utf8ToUtf16(utf8, utf16Sink)) {
+                        if (!isLenient) {
+                            throw ImplicitCastException.inconvertibleValue(utf8, func.getType(), keyType).position(position);
+                        }
+                        addPoint(out, Numbers.LONG_NULL);
+                        return;
+                    }
+                    text = utf16Sink;
+                }
+            }
             final int size = out.size();
             try {
                 read(keyType, configuration, text, position, out);
@@ -890,19 +910,6 @@ public class InTimestampTimestampFunctionFactory implements MembershipFunctionFa
                 }
                 addPoint(out, Numbers.LONG_NULL);
             }
-        }
-
-        private @Nullable CharSequence textOf(Function func, Record rec) {
-            if (!ColumnType.isVarchar(func.getType())) {
-                return func.getStrA(rec);
-            }
-            final Utf8Sequence text = func.getVarcharA(rec);
-            if (text == null || text.isAscii()) {
-                return text == null ? null : text.asAsciiCharSequence();
-            }
-            utf16Sink.clear();
-            Utf8s.utf8ToUtf16(text, utf16Sink);
-            return utf16Sink;
         }
     }
 }

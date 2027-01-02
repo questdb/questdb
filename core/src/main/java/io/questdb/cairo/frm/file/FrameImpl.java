@@ -580,10 +580,35 @@ public class FrameImpl implements Frame {
      * Closes every kept column on this frame while leaving the frame open for lazy re-opening via {@link #openColumn}.
      */
     public void releaseKeptColumns() {
-        Throwable failure = Misc.freeObjListBestEffort(null, keptColumns);
+        Throwable failure = null;
+        for (int i = 0, n = keptColumns.size(); i < n; i++) {
+            final FrameColumn column = keptColumns.getQuick(i);
+            keptColumns.setQuick(i, null);
+            if (column != null) {
+                if (failure != null) {
+                    column.resetReservation(false);
+                }
+                failure = Misc.freeBestEffortPreferringError(failure, column);
+            }
+        }
         keptColumns.clear();
         if (keptCoveringIndexWriters != null) {
-            failure = Misc.freeObjListBestEffort(failure, keptCoveringIndexWriters);
+            for (int i = 0, n = keptCoveringIndexWriters.size(); i < n; i++) {
+                final IndexWriter writer = keptCoveringIndexWriters.getQuick(i);
+                keptCoveringIndexWriters.setQuick(i, null);
+                if (writer != null) {
+                    if (failure == null) {
+                        failure = Misc.freeBestEffortPreferringError(null, writer);
+                    } else {
+                        try {
+                            writer.setPartitionContext(Long.MIN_VALUE, -1L, null);
+                            writer.abandon();
+                        } catch (Throwable th) {
+                            failure = Misc.foldCleanupFailurePreferringError(failure, th);
+                        }
+                    }
+                }
+            }
             keptCoveringIndexWriters.clear();
         }
         hasKeptIndexedColumn = false;
@@ -605,13 +630,30 @@ public class FrameImpl implements Frame {
      */
     public void resetReservation(boolean isTrimUnused) {
         this.maxPreallocSize = 0;
+        Throwable failure = null;
+        int firstFailedIndex = -1;
         for (int i = 0, n = keptColumns.size(); i < n; i++) {
             final FrameColumn column = keptColumns.getQuick(i);
             if (column != null) {
-                column.resetReservation(isTrimUnused);
+                try {
+                    column.resetReservation(isTrimUnused && failure == null);
+                } catch (Throwable th) {
+                    if (firstFailedIndex < 0) {
+                        firstFailedIndex = i;
+                    }
+                    failure = Misc.foldCleanupFailurePreferringError(failure, th);
+                }
             }
         }
-        if (!isTrimUnused && keptCoveringIndexWriters != null) {
+        if (firstFailedIndex > 0) {
+            for (int i = 0; i < firstFailedIndex; i++) {
+                final FrameColumn column = keptColumns.getQuick(i);
+                if (column != null) {
+                    column.resetReservation(false);
+                }
+            }
+        }
+        if ((!isTrimUnused || failure != null) && keptCoveringIndexWriters != null) {
             for (int i = 0, n = keptCoveringIndexWriters.size(); i < n; i++) {
                 final IndexWriter writer = keptCoveringIndexWriters.getQuick(i);
                 if (writer != null) {
@@ -621,11 +663,15 @@ public class FrameImpl implements Frame {
                         writer.abandon();
                     } catch (Throwable th) {
                         LOG.error().$("could not abandon covering index writer [columnIndex=").$(i).$(", e=").$(th).I$();
+                        if (th instanceof Error) {
+                            failure = Misc.foldCleanupFailurePreferringError(failure, th);
+                        }
                     }
                 }
             }
             keptCoveringIndexWriters.clear();
         }
+        CairoException.rethrowCleanupFailure(failure);
     }
 
     /**

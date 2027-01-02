@@ -225,7 +225,7 @@ public class MatViewTimerJob extends SynchronizedJob {
         timerQueue.add(periodTimer);
         LOG.info().$("created period timer for materialized view [view=").$(viewToken)
                 .$(", start=").$ts(MicrosTimestampDriver.INSTANCE, startUs)
-                .$(", tz=").$(viewDefinition.getTimerTimeZone())
+                .$(", tz=").$safe(viewDefinition.getTimerTimeZone())
                 .$(", length=").$(length).$(lengthUnit)
                 .$(", delay=").$(delayInterval).$(delayUnit != 0 ? delayUnit : ' ')
                 .I$();
@@ -259,7 +259,7 @@ public class MatViewTimerJob extends SynchronizedJob {
         timerQueue.add(timer);
         LOG.info().$("created timer for materialized view [view=").$(viewToken)
                 .$(", start=").$ts(MicrosTimestampDriver.INSTANCE, timerStartUs)
-                .$(", tz=").$(viewDefinition.getTimerTimeZone())
+                .$(", tz=").$safe(viewDefinition.getTimerTimeZone())
                 .$(", interval=").$(interval).$(unit)
                 .I$();
     }
@@ -479,7 +479,7 @@ public class MatViewTimerJob extends SynchronizedJob {
             LOG.info().$("materialized view has not refreshed across ").$(MISSED_FIRINGS_REPORT_THRESHOLD)
                     .$(" timer firings [view=").$(viewToken)
                     .$(", type=").$(timer.getType())
-                    .$(", reason=").$(reason)
+                    .$(", reason=").$safe(reason)
                     .I$();
         }
     }

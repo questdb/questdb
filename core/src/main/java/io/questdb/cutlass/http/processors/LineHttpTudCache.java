@@ -28,6 +28,7 @@ import io.questdb.Telemetry;
 import io.questdb.TelemetryEvent;
 import io.questdb.TelemetryOrigin;
 import io.questdb.cairo.CairoEngine;
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.CommitFailedException;
 import io.questdb.cairo.SecurityContext;
@@ -54,6 +55,8 @@ import io.questdb.std.str.Utf8String;
 import io.questdb.std.str.Utf8s;
 import io.questdb.tasks.TelemetryTask;
 import org.jetbrains.annotations.NotNull;
+
+import java.util.concurrent.locks.Lock;
 
 public class LineHttpTudCache implements QuietCloseable {
     private final boolean autoCreateNewColumns;
@@ -85,34 +88,49 @@ public class LineHttpTudCache implements QuietCloseable {
     }
 
     public void clear() {
+        Throwable failure = null;
         ObjList<Utf8Sequence> keys = tableUpdateDetails.keys();
         for (int i = 0, n = keys.size(); i < n; i++) {
-            Utf8Sequence tableName = tableUpdateDetails.keys().get(i);
+            Utf8Sequence tableName = keys.get(i);
             WalTableUpdateDetails tud = tableUpdateDetails.get(tableName);
-            if (distressed) {
-                Misc.free(tud);
-            } else {
-                tud.rollback();
+            try {
+                if (distressed) {
+                    Misc.free(tud);
+                } else {
+                    tud.rollback();
+                }
+            } catch (Throwable th) {
+                failure = Misc.foldCleanupFailurePreferringError(failure, th);
             }
         }
         if (distressed) {
             tableUpdateDetails.clear();
             distressed = false;
         }
+        CairoException.rethrowCleanupFailure(failure);
     }
 
     @Override
     public void close() {
         // Close happens when HTTP connection is closed
-        ObjList<Utf8Sequence> keys = tableUpdateDetails.keys();
-        for (int i = 0, n = keys.size(); i < n; i++) {
-            Utf8Sequence tableName = tableUpdateDetails.keys().get(i);
-            WalTableUpdateDetails tud = tableUpdateDetails.get(tableName);
-            Misc.free(tud);
+        Throwable failure = null;
+        try {
+            ObjList<Utf8Sequence> keys = tableUpdateDetails.keys();
+            for (int i = 0, n = keys.size(); i < n; i++) {
+                Utf8Sequence tableName = keys.get(i);
+                WalTableUpdateDetails tud = tableUpdateDetails.get(tableName);
+                try {
+                    Misc.free(tud);
+                } catch (Throwable th) {
+                    failure = Misc.foldCleanupFailurePreferringError(failure, th);
+                }
+            }
+        } finally {
+            tableUpdateDetails.clear();
+            Misc.free(ddlMem);
+            Misc.free(path);
         }
-        tableUpdateDetails.clear();
-        Misc.free(ddlMem);
-        Misc.free(path);
+        CairoException.rethrowCleanupFailure(failure);
     }
 
     public void commitAll() throws Throwable {
@@ -161,7 +179,7 @@ public class LineHttpTudCache implements QuietCloseable {
             // We only need to check for rename or drop if there are no uncommitted rows
             // it's too taxing to check for them for every row. A dropped WAL table keeps
             // its token under its directory name until purge, so the rename check misses it.
-            if (!tud.isFirstRow() || !(tud.isTableRenamed() || engine.isTableDropped(tud.getTableToken()))) {
+            if (!tud.isFirstRow() || !(tud.isTableRenamed() || engine.isTableDropped(tud.getTableToken()) || tud.isIdleWriterOutdated())) {
                 // The cache lives as long as the TCP connection, but every HTTP request on that
                 // connection authenticates separately, so the identity that created this entry is
                 // not necessarily the identity writing now. Rebind it, otherwise the commit would
@@ -171,16 +189,21 @@ public class LineHttpTudCache implements QuietCloseable {
                 tud.updateSecurityContext(securityContext);
                 return tud;
             } else {
-                // Table was renamed, we need to evict this TUD from cache
+                // Table was renamed or its writer is outdated, we need to evict this TUD from cache
                 tableUpdateDetails.removeAt(key);
                 Misc.free(tud);
-                // continue and re-create the tud
-                key = -key - 1;
+                // continue and re-create the tud; the removal may have moved another table's entry to this index
+                key = tableUpdateDetails.keyIndex(parser.getMeasurementName());
             }
         }
 
         tableNameUtf16.clear();
-        Utf8s.utf8ToUtf16(parser.getMeasurementName(), tableNameUtf16);
+        if (!Utf8s.utf8ToUtf16(parser.getMeasurementName(), tableNameUtf16)) {
+            throw CairoException.malformedUtf8()
+                    .put("invalid UTF8 in table name [name=")
+                    .putSafe(parser.getMeasurementName())
+                    .put(']');
+        }
         TableToken tableToken = getOrCreateTable(securityContext, parser, tableNameUtf16);
         if (!engine.isWalTable(tableToken)) {
             throw parseException.of("cannot insert in non-WAL table", null);
@@ -207,13 +230,22 @@ public class LineHttpTudCache implements QuietCloseable {
     }
 
     public void reset() {
-        ObjList<Utf8Sequence> keys = tableUpdateDetails.keys();
-        for (int i = 0, n = keys.size(); i < n; i++) {
-            Utf8Sequence tableName = tableUpdateDetails.keys().get(i);
-            WalTableUpdateDetails tud = tableUpdateDetails.get(tableName);
-            Misc.free(tud);
+        Throwable failure = null;
+        try {
+            ObjList<Utf8Sequence> keys = tableUpdateDetails.keys();
+            for (int i = 0, n = keys.size(); i < n; i++) {
+                Utf8Sequence tableName = keys.get(i);
+                WalTableUpdateDetails tud = tableUpdateDetails.get(tableName);
+                try {
+                    Misc.free(tud);
+                } catch (Throwable th) {
+                    failure = Misc.foldCleanupFailurePreferringError(failure, th);
+                }
+            }
+        } finally {
+            tableUpdateDetails.clear();
         }
-        tableUpdateDetails.clear();
+        CairoException.rethrowCleanupFailure(failure);
     }
 
     public void setDistressed() {
@@ -249,7 +281,12 @@ public class LineHttpTudCache implements QuietCloseable {
                     throw parseException.of("decimal columns must be created manually", columnName);
                 }
             }
-            tableToken = engine.createTable(securityContext, ddlMem, path, true, tsa, false, TableUtils.TABLE_KIND_REGULAR_TABLE);
+            final Lock lock = engine.acquireWriteFence();
+            try {
+                tableToken = engine.createTable(securityContext, ddlMem, path, true, tsa, false, TableUtils.TABLE_KIND_REGULAR_TABLE);
+            } finally {
+                lock.unlock();
+            }
         }
         // A mat view with a REFRESH LIMIT accepts direct backfill into its frozen zone,
         // so it is the one non-TABLE kind this gate lets through.

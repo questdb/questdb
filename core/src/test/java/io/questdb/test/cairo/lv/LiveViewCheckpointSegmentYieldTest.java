@@ -25,10 +25,12 @@
 package io.questdb.test.cairo.lv;
 
 import io.questdb.PropertyKey;
+import io.questdb.cairo.CairoError;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.GenericRecordMetadata;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
+import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.lv.LiveViewCheckpointLayout;
 import io.questdb.cairo.lv.LiveViewCheckpointOutputUniqueness;
 import io.questdb.cairo.lv.LiveViewCheckpointOutputUniqueness.GroupKeySet;
@@ -43,6 +45,7 @@ import io.questdb.cairo.wal.WalWriter;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.window.WindowRecordCursorFactory;
 import io.questdb.std.Chars;
+import io.questdb.std.FilesFacade;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.Os;
@@ -121,11 +124,11 @@ public class LiveViewCheckpointSegmentYieldTest extends AbstractLiveViewTest {
 
     @Test
     public void testACloseWhoseWriterFreeThrowsStillReleasesEverythingBelowIt() throws Exception {
-        // close() is the last chance every resource a parked repair holds ever gets. Each of its
-        // callers has already detached the session by the time the free runs - endRepairSession
-        // clears instance.suspendedRepair first, and discardSuspendedRepair nulls the field before
-        // it frees - so a handle the chain skips is held by nothing in the process and comes back
-        // only on a restart.
+        // close() is the last chance every resource a parked repair holds ever gets. Every
+        // caller detaches the session unconditionally - endRepairSession clears
+        // instance.suspendedRepair before freeing, and discardSuspendedRepair clears it in
+        // finally even when close() throws - so a handle the chain skips is held by nothing
+        // in the process and comes back only on a restart.
         //
         // The chain's throw-prone statements sit at its head and everything that releases memory
         // sits below them: the pinned base snapshot, the descriptor's three Paths and its mapping,
@@ -212,6 +215,198 @@ public class LiveViewCheckpointSegmentYieldTest extends AbstractLiveViewTest {
                 );
             }
         });
+    }
+
+    @Test
+    public void testInstanceDiscardAndCloseFreeStateWhenRepairCloseThrows() throws Exception {
+        // When closing a parked LiveViewCheckpointRepairSession throws CairoError (poisoned engine +
+        // WalWriter.freeColumns msync EIO under SYNC), LiveViewInstance.discardSuspendedRepair() must
+        // still null suspendedRepair, and LiveViewInstance.close() must still free seedBaseReader.
+        setProperty(PropertyKey.CAIRO_COMMIT_MODE, "sync");
+        final AtomicBoolean failWalCloseMsync = new AtomicBoolean();
+        final AtomicBoolean msyncFired = new AtomicBoolean();
+        final FilesFacade customFf = new TestFilesFacadeImpl() {
+            @Override
+            public void msync(long addr, long len, boolean async) {
+                if (!async
+                        && StackWalker.getInstance().walk(s -> s.anyMatch(f -> "freeColumns".equals(f.getMethodName())))
+                        && failWalCloseMsync.compareAndSet(true, false)) {
+                    msyncFired.set(true);
+                    throw CairoException.dataSyncFailure(this, 5, "msync", "injected lv repair wal close msync EIO");
+                }
+                super.msync(addr, len, async);
+            }
+        };
+        try {
+            assertMemoryLeak(customFf, () -> {
+                execute("CREATE TABLE lv_base_close (ts TIMESTAMP, x LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                execute("INSERT INTO lv_base_close VALUES ('2024-01-01T00:00:00.000000Z', 1)");
+                drainWalQueue();
+                final TableToken baseToken = engine.verifyTableName("lv_base_close");
+                try (
+                        LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1);
+                        RecordCursorFactory baseFactory = select("SELECT ts, x FROM lv_base_close");
+                        WindowRecordCursorFactory windowFactory = new WindowRecordCursorFactory(
+                                baseFactory,
+                                GenericRecordMetadata.copyOf(baseFactory.getMetadata()),
+                                new ObjList<>()
+                        )
+                ) {
+                    final TableToken lvToken1 = new TableToken("lv_close_1", "lv_close_1", null, 1001, true, false, false);
+                    final LiveViewInstance instance1 = new LiveViewInstance(lvToken1, null, lvToken1.getTableId());
+                    final TableReader baseReader1 = engine.getReader(baseToken);
+                    final WalWriter walWriter1 = engine.getWalWriter(baseToken);
+                    final TableWriter.Row row1 = walWriter1.newRow(1_000_000L);
+                    row1.putLong(1, 42L);
+                    row1.append();
+                    final LiveViewCheckpointRepairSession session1 =
+                            new LiveViewCheckpointRepairSession(engine.getConfiguration(), job, windowFactory);
+                    session1.suspend(
+                            baseReader1,
+                            walWriter1,
+                            null,
+                            1_000,
+                            0,
+                            0,
+                            0,
+                            0,
+                            Numbers.LONG_NULL,
+                            Numbers.LONG_NULL,
+                            new LiveViewCheckpointOutputUniqueness(),
+                            new LiveViewCheckpointRepairRoute()
+                    );
+                    instance1.setSuspendedRepair(session1);
+                    Assert.assertEquals(1L, instance1.getCheckpointRepair()[LiveViewInstance.CHECKPOINT_REPAIR_IN_PROGRESS]);
+                    instance1.setSeedBaseReader(engine.getReader(baseToken));
+
+                    Assert.assertNotNull(engine.poisonOnDataSyncFailure(
+                            CairoException.dataSyncFailureCarry(5, "fsync").put("sibling poison before lv instance close")
+                    ));
+                    failWalCloseMsync.set(true);
+                    try {
+                        instance1.close();
+                        Assert.fail("expected CairoError from LiveViewInstance.close()");
+                    } catch (CairoError expected) {
+                        Assert.assertTrue(CairoException.isDataSyncFailure(expected));
+                    } finally {
+                        failWalCloseMsync.set(false);
+                        engine.resetDurabilityFailure();
+                    }
+                    Assert.assertTrue("repair wal close msync EIO must have fired", msyncFired.get());
+                    Assert.assertNull("discardSuspendedRepair() must null suspendedRepair even when close throws", instance1.getSuspendedRepair());
+                    Assert.assertEquals(
+                            "discardSuspendedRepair() must clear checkpointRepair even when close throws",
+                            0L,
+                            instance1.getCheckpointRepair()[LiveViewInstance.CHECKPOINT_REPAIR_IN_PROGRESS]
+                    );
+                    Assert.assertEquals("all readers including seedBaseReader must be returned on close()", 0, engine.getBusyReaderCount());
+                    Assert.assertEquals("all wal writers must be closed on close()", 0, engine.getBusyWalWriterCount());
+
+                    // Case 2: LiveViewInstance.tryCloseIfDropped() must also free seedBaseReader in finally
+                    // even when discardSuspendedRepair() throws CairoError.
+                    msyncFired.set(false);
+                    final TableToken lvToken2 = new TableToken("lv_close_2", "lv_close_2", null, 1002, true, false, false);
+                    final LiveViewInstance instance2 = new LiveViewInstance(lvToken2, null, lvToken2.getTableId());
+                    final TableReader baseReader2 = engine.getReader(baseToken);
+                    final WalWriter walWriter2 = engine.getWalWriter(baseToken);
+                    final TableWriter.Row row2 = walWriter2.newRow(2_000_000L);
+                    row2.putLong(1, 43L);
+                    row2.append();
+                    final LiveViewCheckpointRepairSession session2 =
+                            new LiveViewCheckpointRepairSession(engine.getConfiguration(), job, windowFactory);
+                    session2.suspend(
+                            baseReader2,
+                            walWriter2,
+                            null,
+                            1_000,
+                            0,
+                            0,
+                            0,
+                            0,
+                            Numbers.LONG_NULL,
+                            Numbers.LONG_NULL,
+                            new LiveViewCheckpointOutputUniqueness(),
+                            new LiveViewCheckpointRepairRoute()
+                    );
+                    instance2.setSuspendedRepair(session2);
+                    Assert.assertEquals(1L, instance2.getCheckpointRepair()[LiveViewInstance.CHECKPOINT_REPAIR_IN_PROGRESS]);
+                    instance2.setSeedBaseReader(engine.getReader(baseToken));
+                    instance2.markAsDropped();
+
+                    Assert.assertNotNull(engine.poisonOnDataSyncFailure(
+                            CairoException.dataSyncFailureCarry(5, "fsync").put("sibling poison before lv tryCloseIfDropped")
+                    ));
+                    failWalCloseMsync.set(true);
+                    try {
+                        instance2.tryCloseIfDropped();
+                        Assert.fail("expected CairoError from LiveViewInstance.tryCloseIfDropped()");
+                    } catch (CairoError expected) {
+                        Assert.assertTrue(CairoException.isDataSyncFailure(expected));
+                    } finally {
+                        failWalCloseMsync.set(false);
+                        engine.resetDurabilityFailure();
+                    }
+                    Assert.assertTrue("tryCloseIfDropped repair wal close msync EIO must have fired", msyncFired.get());
+                    Assert.assertNull(instance2.getSuspendedRepair());
+                    Assert.assertEquals(0L, instance2.getCheckpointRepair()[LiveViewInstance.CHECKPOINT_REPAIR_IN_PROGRESS]);
+                    Assert.assertEquals("tryCloseIfDropped() must still free seedBaseReader on throw", 0, engine.getBusyReaderCount());
+                    Assert.assertEquals(0, engine.getBusyWalWriterCount());
+
+                    // Case 3: LiveViewInstance.tryFreeRuntimeStateIfInvalid() must also free seedBaseReader in finally
+                    // even when discardSuspendedRepair() throws CairoError.
+                    msyncFired.set(false);
+                    final TableToken lvToken3 = new TableToken("lv_close_3", "lv_close_3", null, 1003, true, false, false);
+                    final LiveViewInstance instance3 = new LiveViewInstance(lvToken3, null, lvToken3.getTableId());
+                    final TableReader baseReader3 = engine.getReader(baseToken);
+                    final WalWriter walWriter3 = engine.getWalWriter(baseToken);
+                    final TableWriter.Row row3 = walWriter3.newRow(3_000_000L);
+                    row3.putLong(1, 44L);
+                    row3.append();
+                    final LiveViewCheckpointRepairSession session3 =
+                            new LiveViewCheckpointRepairSession(engine.getConfiguration(), job, windowFactory);
+                    session3.suspend(
+                            baseReader3,
+                            walWriter3,
+                            null,
+                            1_000,
+                            0,
+                            0,
+                            0,
+                            0,
+                            Numbers.LONG_NULL,
+                            Numbers.LONG_NULL,
+                            new LiveViewCheckpointOutputUniqueness(),
+                            new LiveViewCheckpointRepairRoute()
+                    );
+                    instance3.setSuspendedRepair(session3);
+                    Assert.assertEquals(1L, instance3.getCheckpointRepair()[LiveViewInstance.CHECKPOINT_REPAIR_IN_PROGRESS]);
+                    instance3.setSeedBaseReader(engine.getReader(baseToken));
+                    instance3.markInvalid("test invalid", 1_000L);
+
+                    Assert.assertNotNull(engine.poisonOnDataSyncFailure(
+                            CairoException.dataSyncFailureCarry(5, "fsync").put("sibling poison before lv tryFreeRuntimeStateIfInvalid")
+                    ));
+                    failWalCloseMsync.set(true);
+                    try {
+                        instance3.tryFreeRuntimeStateIfInvalid();
+                        Assert.fail("expected CairoError from LiveViewInstance.tryFreeRuntimeStateIfInvalid()");
+                    } catch (CairoError expected) {
+                        Assert.assertTrue(CairoException.isDataSyncFailure(expected));
+                    } finally {
+                        failWalCloseMsync.set(false);
+                        engine.resetDurabilityFailure();
+                    }
+                    Assert.assertTrue("tryFreeRuntimeStateIfInvalid repair wal close msync EIO must have fired", msyncFired.get());
+                    Assert.assertNull(instance3.getSuspendedRepair());
+                    Assert.assertEquals(0L, instance3.getCheckpointRepair()[LiveViewInstance.CHECKPOINT_REPAIR_IN_PROGRESS]);
+                    Assert.assertEquals("tryFreeRuntimeStateIfInvalid() must still free seedBaseReader on throw", 0, engine.getBusyReaderCount());
+                    Assert.assertEquals(0, engine.getBusyWalWriterCount());
+                    instance3.close();
+                }
+            });
+        } finally {
+            setProperty(PropertyKey.CAIRO_COMMIT_MODE, "nosync");
+        }
     }
 
     @Test

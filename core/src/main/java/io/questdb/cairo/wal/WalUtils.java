@@ -176,7 +176,9 @@ public class WalUtils {
                 }
                 final int type = ff.findType(pFind);
                 nameSink.clear();
-                Utf8s.utf8ToUtf16Z(pName, nameSink);
+                if (!Utf8s.utf8ToUtf16Z(pName, nameSink)) {
+                    continue;
+                }
                 if (type == Files.DT_FILE) {
                     if (isRebaseClonedRootFile(nameSink)) {
                         srcDir.trimTo(srcLen).concat(pName);

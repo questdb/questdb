@@ -527,8 +527,8 @@ public class RegexpReplaceVarcharFunctionFactory extends RegexpReplaceStrFunctio
                 // We want monomorphism in later matcher.reset() call,
                 // so we always deal with the sink.
                 utf16Sink.putAscii(us);
-            } else {
-                Utf8s.utf8ToUtf16(us, utf16Sink);
+            } else if (!Utf8s.utf8ToUtf16(us, utf16Sink)) {
+                return null;
             }
 
             matcher.reset(utf16Sink);

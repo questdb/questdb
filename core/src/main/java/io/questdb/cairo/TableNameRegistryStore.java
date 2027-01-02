@@ -80,8 +80,9 @@ public class TableNameRegistryStore extends GrowOnlyTableNameRegistryStore {
                 long pUtf8NameZ = ff.findName(findPtr);
                 if (ff.findType(findPtr) == DT_FILE) {
                     nameSink.clear();
-                    boolean validUtf8 = Utf8s.utf8ToUtf16Z(pUtf8NameZ, nameSink);
-                    assert validUtf8 : "invalid UTF-8 in file name";
+                    if (!Utf8s.utf8ToUtf16Z(pUtf8NameZ, nameSink)) {
+                        continue;
+                    }
                     if (Chars.startsWith(nameSink, TABLE_REGISTRY_NAME_FILE) && nameSink.length() > TABLE_REGISTRY_NAME_FILE.length() + 1) {
                         try {
                             int version = Numbers.parseInt(nameSink, TABLE_REGISTRY_NAME_FILE.length() + 1, nameSink.length());
@@ -154,10 +155,14 @@ public class TableNameRegistryStore extends GrowOnlyTableNameRegistryStore {
     }
 
     @Override
-    public void writeEntry(TableToken tableToken, int operation) {
+    protected void checkLocked() {
         if (!isLocked()) {
             throw CairoException.critical(0).put("table registry is not locked");
         }
+    }
+
+    @Override
+    public void writeEntry(TableToken tableToken, int operation) {
         super.writeEntry(tableToken, operation);
     }
 
@@ -199,7 +204,7 @@ public class TableNameRegistryStore extends GrowOnlyTableNameRegistryStore {
             TableToken conflictTableToken
     ) {
         LOG.critical().$("duplicate table dir to name mapping found [tableName=").$safe(errorTableName)
-                .$(", dirName1=").$(conflictTableToken.getDirNameUtf8())
+                .$(", dirName1=").$safe(conflictTableToken.getDirNameUtf8())
                 .$(", dirName2=").$safe(errorDirName)
                 .I$();
         dumpTableRegistry(lastFileVersion);
@@ -392,7 +397,7 @@ public class TableNameRegistryStore extends GrowOnlyTableNameRegistryStore {
                         }
 
                         if (tableName == null) {
-                            LOG.info().$("could not read table name, table will use directory name [dirName=").$(dirNameSink).I$();
+                            LOG.info().$("could not read table name, table will use directory name [dirName=").$safe(dirNameSink).I$();
                             tableName = Chars.toString(TableUtils.getTableNameFromDirName(dirName));
                         }
 
@@ -418,10 +423,10 @@ public class TableNameRegistryStore extends GrowOnlyTableNameRegistryStore {
                                     if (conflictingToken == null) {
                                         conflictingToken = existingTableToken;
                                     }
-                                    LOG.critical().$("duplicate table name found, table will not be available [dirName=").$(dirNameSink)
+                                    LOG.critical().$("duplicate table name found, table will not be available [dirName=").$safe(dirNameSink)
                                             .$(", name=").$safe(tableName)
                                             .$(", existingTableDir=")
-                                            .$(conflictingToken.getDirNameUtf8())
+                                            .$safe(conflictingToken.getDirNameUtf8())
                                             .I$();
                                 }
                                 continue;

@@ -119,6 +119,23 @@ public class CharSequenceLongHashMap extends AbstractCharSequenceHashSet {
         }
     }
 
+    /**
+     * Removes the entry at {@code keyIndex} in O(1) by swapping the last key
+     * in {@link #keys()} into {@code listIndex}. Does not preserve key list
+     * order. A non-negative {@code keyIndex} is a no-op, matching
+     * {@link #removeAt(int)}.
+     */
+    public void removeAtQuick(int keyIndex, int listIndex) {
+        if (keyIndex < 0) {
+            assert list.getQuick(listIndex) == keys[-keyIndex - 1];
+            super.removeAt(keyIndex);
+            final CharSequence lastKey = list.popLast();
+            if (listIndex < list.size()) {
+                list.setQuick(listIndex, lastKey);
+            }
+        }
+    }
+
     public long valueAt(int index) {
         int index1 = -index - 1;
         return index < 0 ? values[index1] : noEntryValue;

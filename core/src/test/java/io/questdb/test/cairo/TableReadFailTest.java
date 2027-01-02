@@ -528,6 +528,27 @@ public class TableReadFailTest extends AbstractCairoTest {
         assertConstructorFail(ff);
     }
 
+    /**
+     * Pokes a checksum-covered scalar in the version-selected (live) area of {@code _txn} without restamping
+     * the body checksum, leaving the area torn as a partial writeback would. The area's internal txn guard
+     * still matches, so only the body checksum catches this, which sends TxReader to the intact previous A/B
+     * area and the reader into its retry loop.
+     */
+    static void tearLiveTxnArea(TableToken tableToken) {
+        try (Path path = new Path()) {
+            path.of(configuration.getDbRoot()).concat(tableToken).concat(TableUtils.TXN_FILE_NAME);
+            try (MemoryCMARW mem = Vm.getCMARWInstance()) {
+                mem.smallFile(configuration.getFilesFacade(), path.$(), MemoryTag.MMAP_DEFAULT);
+                final long version = mem.getLong(TableUtils.TX_BASE_OFFSET_VERSION_64);
+                final int recOffset = (version & 1) == 0
+                        ? mem.getInt(TableUtils.TX_BASE_OFFSET_A_32)
+                        : mem.getInt(TableUtils.TX_BASE_OFFSET_B_32);
+                mem.putLong(recOffset + TableUtils.TX_OFFSET_MAX_TIMESTAMP_64, 987_654_321L);
+                mem.close(false);
+            }
+        }
+    }
+
     private void assertConstructorFail(FilesFacade ff) throws Exception {
         CreateTableTestUtils.createAllTable(engine, PartitionBy.DAY, ColumnType.TIMESTAMP_MICRO);
         assertMemoryLeak(() -> {
@@ -557,27 +578,6 @@ public class TableReadFailTest extends AbstractCairoTest {
             r.putInt(0, seq);
             r.append();
             writer.commit();
-        }
-    }
-
-    /**
-     * Pokes a checksum-covered scalar in the version-selected (live) area of {@code _txn} without restamping
-     * the body checksum, leaving the area torn as a partial writeback would. The area's internal txn guard
-     * still matches, so only the body checksum catches this, which sends TxReader to the intact previous A/B
-     * area and the reader into its retry loop.
-     */
-    private void tearLiveTxnArea(TableToken tableToken) {
-        try (Path path = new Path()) {
-            path.of(configuration.getDbRoot()).concat(tableToken).concat(TableUtils.TXN_FILE_NAME);
-            try (MemoryCMARW mem = Vm.getCMARWInstance()) {
-                mem.smallFile(configuration.getFilesFacade(), path.$(), MemoryTag.MMAP_DEFAULT);
-                final long version = mem.getLong(TableUtils.TX_BASE_OFFSET_VERSION_64);
-                final int recOffset = (version & 1) == 0
-                        ? mem.getInt(TableUtils.TX_BASE_OFFSET_A_32)
-                        : mem.getInt(TableUtils.TX_BASE_OFFSET_B_32);
-                mem.putLong(recOffset + TableUtils.TX_OFFSET_MAX_TIMESTAMP_64, 987_654_321L);
-                mem.close(false);
-            }
         }
     }
 }

@@ -25,6 +25,7 @@
 package io.questdb.cairo.wal;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.CairoError;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.CommitMode;
 import io.questdb.cairo.TableToken;
@@ -63,7 +64,7 @@ public class ViewWalWriter extends WalWriterBase {
             WalDirectoryPolicy walDirectoryPolicy,
             WalLocker walLocker
     ) {
-        super(configuration, tableToken, tableSequencerAPI, walDirectoryPolicy, walLocker);
+        super(configuration, validateViewToken(tableToken, tableSequencerAPI), tableSequencerAPI, walDirectoryPolicy, walLocker);
 
         LOG.info().$("open [table=").$(tableToken).I$();
 
@@ -75,15 +76,43 @@ public class ViewWalWriter extends WalWriterBase {
 
             openNewSegment();
         } catch (Throwable e) {
-            doClose(false);
+            CairoError fatal = null;
+            if (sequencer.isDataSyncFailureFatal(e)) {
+                distressed = true;
+                // Poison now, throw after doClose(): fail-stop must not strand the WAL lock, fds and memory.
+                fatal = sequencer.poisonOnDataSyncFailure(e);
+            }
+            try {
+                doClose(false);
+            } catch (Throwable closeEx) {
+                if (fatal != null) {
+                    Misc.foldCleanupFailure(fatal, closeEx);
+                    throw fatal;
+                }
+                if (e instanceof Error) {
+                    Misc.foldCleanupFailure(e, closeEx);
+                    throw e;
+                }
+                throw closeEx;
+            }
+            if (fatal != null) {
+                throw fatal;
+            }
             throw e;
         }
+    }
+
+    public static @NotNull TableToken requireViewToken(@NotNull TableToken tableToken) {
+        if (!tableToken.isView()) {
+            throw CairoException.nonCritical().put("table is not a view [table=").put(tableToken.getTableName()).put(']');
+        }
+        return tableToken;
     }
 
     @Override
     public void close() {
         if (open) {
-            doClose(walDirectoryPolicy.truncateFilesOnClose());
+            doClose(isTruncateFilesOnClose());
         }
     }
 
@@ -95,6 +124,7 @@ public class ViewWalWriter extends WalWriterBase {
             @NotNull LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> dependencies,
             int formatVersion
     ) {
+        checkDistressed();
         try {
             if (rollSegmentOnNextRow) {
                 rollSegment();
@@ -112,15 +142,18 @@ public class ViewWalWriter extends WalWriterBase {
             return seqTxn;
         } catch (Throwable th) {
             distressed = true;
+            sequencer.handleDataSyncFailure(th);
             throw th;
         }
     }
 
     public void rollSegment() {
+        checkDistressed();
         try {
             openNewSegment();
         } catch (Throwable e) {
             distressed = true;
+            sequencer.handleDataSyncFailure(e);
             throw e;
         }
     }
@@ -138,6 +171,11 @@ public class ViewWalWriter extends WalWriterBase {
         // A view segment holds the event files only.
     }
 
+    private static TableToken validateViewToken(TableToken tableToken, TableSequencerAPI tableSequencerAPI) {
+        tableSequencerAPI.throwIfDurabilityFailed();
+        return requireViewToken(tableToken);
+    }
+
     private boolean breachedRolloverSizeThreshold() {
         final long threshold = configuration.getWalSegmentRolloverSize();
         if (threshold == 0) {
@@ -147,15 +185,28 @@ public class ViewWalWriter extends WalWriterBase {
         return events.size() > threshold;
     }
 
+    private void checkDistressed() {
+        if (sequencer.isDurabilityFailed()) {
+            distressed = true;
+            sequencer.throwIfDurabilityFailed();
+        }
+        if (!distressed) {
+            return;
+        }
+        throw CairoException.critical(0)
+                .put("view WAL writer is distressed and cannot be used any more [view=").put(tableToken.getTableName())
+                .put(", wal=").put(walId).put(']');
+    }
+
     private void doClose(boolean truncate) {
         if (open) {
             open = false;
             Throwable closeError = null;
             if (events != null) {
                 try {
-                    events.close(truncate, Vm.TRUNCATE_TO_POINTER);
+                    events.close(truncate && !sequencer.isDurabilityFailed(), Vm.TRUNCATE_TO_POINTER);
                 } catch (Throwable th) {
-                    closeError = th;
+                    closeError = recordCloseFailure(closeError, th);
                 }
             }
 
@@ -163,45 +214,48 @@ public class ViewWalWriter extends WalWriterBase {
                 try {
                     notifySegmentClosure(lastSegmentTxn, minSegmentLocked);
                 } catch (Throwable th) {
-                    closeError = closeError != null ? closeError : th;
+                    closeError = recordCloseFailure(closeError, th);
                 }
                 minSegmentLocked = -1;
             }
 
+            boolean isWalLockReleased = false;
             try {
                 releaseWalLock();
+                isWalLockReleased = true;
+            } catch (Throwable th) {
+                closeError = recordCloseFailure(closeError, th);
             } finally {
                 Misc.free(path);
                 LOG.info().$("closed [view=").$(tableToken).I$();
             }
             // must happen after the WAL lock is released
-            try {
-                notifyWalClosure();
-            } catch (Throwable th) {
-                closeError = closeError != null ? closeError : th;
+            if (isWalLockReleased) {
+                try {
+                    notifyWalClosure();
+                } catch (Throwable th) {
+                    closeError = recordCloseFailure(closeError, th);
+                }
             }
-            sequencer.handleDataSyncFailure(closeError);
             CairoException.rethrowCleanupFailure(closeError);
         }
     }
 
     private long getSequencerTxn() {
-        try {
-            long seqTxn = nextSeqTxn(0L, Long.MAX_VALUE, -1L, 0L);
-            assert seqTxn != NO_TXN;
-            // Group commit leaves the log's flush to a batch that only table WAL writers run.
-            // Local view commits keep the configured grade; the object store does not hold them.
-            if (configuration.getCommitMode() == CommitMode.ADAPTIVE && configuration.getAdaptiveCommitGroupWindowUs() > 0) {
-                final SeqTxnTracker tracker = sequencer.getTxnTracker(tableToken);
-                final long orphanSweepMark = tracker.snapshotOrphanSweepMark();
-                tracker.markWriterDurable(walId, orphanSweepMark, sequencer.fdatasyncTxnLog(tableToken));
-            }
-            return lastSeqTxn = seqTxn;
-        } catch (CairoException e) {
-            // The log is flushed in the append or right after it. A failed flush stops the engine, as on the commit path.
-            sequencer.handleDataSyncFailure(e);
-            throw e;
+        long seqTxn = nextSeqTxn(0L, Long.MAX_VALUE, -1L, 0L);
+        assert seqTxn != NO_TXN;
+        // Group commit leaves the log's flush to a batch that only table WAL writers run.
+        // Local view commits keep the configured grade; the object store does not hold them.
+        if (configuration.getCommitMode() == CommitMode.ADAPTIVE && configuration.getAdaptiveCommitGroupWindowUs() > 0) {
+            final SeqTxnTracker tracker = sequencer.getTxnTracker(tableToken);
+            final long orphanSweepMark = tracker.snapshotOrphanSweepMark();
+            tracker.markWriterDurable(walId, orphanSweepMark, sequencer.fdatasyncTxnLog(tableToken));
         }
+        return lastSeqTxn = seqTxn;
+    }
+
+    private boolean isTruncateFilesOnClose() {
+        return !distressed && !sequencer.isDurabilityFailed() && walDirectoryPolicy.truncateFilesOnClose();
     }
 
     private void mayRollSegmentOnNextRow() {
@@ -215,6 +269,7 @@ public class ViewWalWriter extends WalWriterBase {
         final int newSegmentId = segmentId + 1;
         final long oldLastSegmentTxn = lastSegmentTxn;
         long dirFd = -1;
+        CairoError fatal = null;
         try {
             final int segmentPathLen = createSegmentDir(newSegmentId);
             segmentId = newSegmentId;
@@ -224,7 +279,7 @@ public class ViewWalWriter extends WalWriterBase {
                 dirFd = TableUtils.openRONoCache(ff, path.$(), LOG);
             }
 
-            events.openEventFile(path, segmentPathLen, walDirectoryPolicy.truncateFilesOnClose(), tableToken.isSystem());
+            events.openEventFile(path, segmentPathLen, isTruncateFilesOnClose(), tableToken.isSystem());
             syncIfRequired();
 
             if (dirFd != -1) {
@@ -237,16 +292,36 @@ public class ViewWalWriter extends WalWriterBase {
             lastSegmentTxn = -1;
             path.trimTo(pathSize).slash().put(newSegmentId);
             LOG.debug().$("opened WAL segment [path=").$substr(pathRootSize, path).I$();
+        } catch (Throwable th) {
+            if (sequencer.isDataSyncFailureFatal(th)) {
+                fatal = sequencer.poisonOnDataSyncFailure(th);
+                if (fatal != null) {
+                    distressed = true;
+                    throw fatal;
+                }
+            }
+            throw th;
         } finally {
-            if (dirFd != -1) {
-                // An event file open or flush failed before the segment directory was flushed: release its fd.
-                ff.close(dirFd);
+            try {
+                if (dirFd != -1) {
+                    // An event file open or flush failed before the segment directory was flushed: release its fd.
+                    ff.close(dirFd);
+                }
+                int oldMinSegmentLocked = minSegmentLocked;
+                if (moveMinSegmentLock(newSegmentId)) {
+                    try {
+                        notifySegmentClosure(oldLastSegmentTxn, oldMinSegmentLocked);
+                    } catch (Throwable notifyEx) {
+                        if (fatal != null) {
+                            Misc.foldCleanupFailure(fatal, notifyEx);
+                        } else {
+                            throw notifyEx;
+                        }
+                    }
+                }
+            } finally {
+                path.trimTo(pathSize);
             }
-            int oldMinSegmentLocked = minSegmentLocked;
-            if (moveMinSegmentLock(newSegmentId)) {
-                notifySegmentClosure(oldLastSegmentTxn, oldMinSegmentLocked);
-            }
-            path.trimTo(pathSize);
         }
     }
 

@@ -18,7 +18,6 @@ authors = [
     "Jorge Leitao <jorgecarleitao@gmail.com>",
 ]
 description = "Safe Parquet and Thrift reader and writer (sync and async)"
-homepage = "https://github.com/jorgecarleitao/parquet-format-safe"
 readme = "README.md"
 keywords = [
     "parquet",

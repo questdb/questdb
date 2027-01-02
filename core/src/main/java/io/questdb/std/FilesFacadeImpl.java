@@ -624,7 +624,7 @@ public class FilesFacadeImpl implements FilesFacade {
             }
             return resDepth > -1;
         } catch (CairoError e) {
-            LOG.error().$("could not remove dir [path=").$(name).$(", error=").$(e.getFlyweightMessage()).I$();
+            LOG.error().$("could not remove dir [path=").$(name).$(", error=").$safe(e.getFlyweightMessage()).I$();
             throw e;
         }
     }

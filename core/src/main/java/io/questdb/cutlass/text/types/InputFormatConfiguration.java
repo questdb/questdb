@@ -324,14 +324,14 @@ public class InputFormatConfiguration {
         if (confRoot != null) {
             final File configFile = new File(confRoot, configFileName);
             if (configFile.exists()) {
-                LOG.info().$("loading input format config [file=").$(configFile.getAbsolutePath()).$(']').$();
+                LOG.info().$("loading input format config [file=").$safe(configFile.getAbsolutePath()).$(']').$();
                 return new FileInputStream(configFile);
             }
         }
         // Second, fall back to the default config.
         final InputStream stream = resourceLoader.getResourceAsStream(configFileName);
         if (stream != null) {
-            LOG.info().$("loading input format config [resource=").$(configFileName).$(']').$();
+            LOG.info().$("loading input format config [resource=").$safe(configFileName).$(']').$();
             return stream;
         }
         throw JsonException.$(0, "could not find input format config [confRoot=").put(confRoot)

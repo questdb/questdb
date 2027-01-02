@@ -39,6 +39,7 @@ public class HttpLogRecordUtf8Sink extends LogRecordUtf8Sink {
     private long bodyStart;
     private long contentLengthEnd;
     private boolean hasContentLengthMarker;
+    private boolean isMarkDone;
     private long mark = MARK_NOT_SET;
 
     public HttpLogRecordUtf8Sink(LogAlertSocket alertSkt) {
@@ -182,11 +183,13 @@ public class HttpLogRecordUtf8Sink extends LogRecordUtf8Sink {
 
     public HttpLogRecordUtf8Sink rewindToMark() {
         _wptr = mark == MARK_NOT_SET ? address : mark;
+        setDone(mark != MARK_NOT_SET && isMarkDone);
         return this;
     }
 
     public HttpLogRecordUtf8Sink setMark() {
         mark = _wptr;
+        isMarkDone = isDone();
         return this;
     }
 }

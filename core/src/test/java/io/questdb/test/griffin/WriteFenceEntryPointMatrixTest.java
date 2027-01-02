@@ -32,6 +32,7 @@ import io.questdb.cairo.EntryUnavailableException;
 import io.questdb.cairo.OperationCodes;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableWriterAPI;
+import io.questdb.cairo.lv.LiveViewInstance;
 import io.questdb.cutlass.http.processors.JsonQueryProcessor;
 import io.questdb.cutlass.pgwire.PGPipelineEntry;
 import io.questdb.griffin.CompiledQuery;
@@ -44,10 +45,13 @@ import io.questdb.griffin.engine.ops.Operation;
 import io.questdb.griffin.engine.ops.OperationDispatcher;
 import io.questdb.griffin.engine.ops.UpdateOperation;
 import io.questdb.mp.SCSequence;
+import io.questdb.std.FilesFacadeImpl;
 import io.questdb.std.ObjList;
+import io.questdb.std.str.Path;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.cairo.DefaultTestCairoConfiguration;
 import io.questdb.test.tools.TestUtils;
+import org.jetbrains.annotations.NotNull;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -56,7 +60,11 @@ import java.lang.reflect.Modifier;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.TreeMap;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.locks.Condition;
+import java.util.concurrent.locks.Lock;
 
 /**
  * The write-fence matrix: every declared CompiledQuery statement type, crossed against every
@@ -390,6 +398,8 @@ public class WriteFenceEntryPointMatrixTest extends AbstractCairoTest {
      */
     @Test
     public void testNonStatementWriteIngressClassified() {
+        // New tables, and new columns of WAL tables, take the role-switch fence on every one of these paths
+        // (CairoEngine.acquireWriteFence).
         Map<String, String> ingress = new LinkedHashMap<>();
         ingress.put(
                 "ILP-TCP",
@@ -402,7 +412,7 @@ public class WriteFenceEntryPointMatrixTest extends AbstractCairoTest {
                         + "only through a pooled writer the demote drain counts (the ILP-UDP parser fence)."
         );
         // ILP-over-HTTP shares the ILP commit path (TableUpdateDetails); text import /imp commits only
-        // through a gated writer acquire. Recorded so they are not silently skipped.
+        // through a gated writer acquire and the fence of copied rows. Recorded so they are not silently skipped.
         ingress.put(
                 "ILP-HTTP",
                 "ACQUIRE_GATED: shares the ILP TableUpdateDetails commit path (pooled writer + in-op "
@@ -411,7 +421,8 @@ public class WriteFenceEntryPointMatrixTest extends AbstractCairoTest {
         ingress.put(
                 "TEXT-IMPORT-/imp",
                 "ACQUIRE_GATED: the CSV importer acquires its writer through the gated getWriter / "
-                        + "getTableWriterAPI engine API, refused by the enterprise read-only override."
+                        + "getTableWriterAPI engine API, refused by the enterprise read-only override, and commits "
+                        + "each batch of a WAL table under the role-switch fence (CairoEngine.commitCopiedRows)."
         );
         // QWP-UDP is the one ingress whose envelope flips acceptOpen to false on a PRIMARY-to-REPLICA
         // demote, so the receiver stops draining datagrams off the socket entirely (the freeze), and its
@@ -689,6 +700,202 @@ public class WriteFenceEntryPointMatrixTest extends AbstractCairoTest {
                 );
             }
         }
+    }
+
+    @Test
+    public void testAcquireWriteFenceIgnoresOtherEngineRoleSwitchLock() throws Exception {
+        assertMemoryLeak(() -> {
+            AtomicBoolean readOnlyA = new AtomicBoolean(false);
+            AtomicBoolean readOnlyB = new AtomicBoolean(true);
+            try (
+                    CairoEngine engineA = flipReadOnlyEngine(readOnlyA);
+                    CairoEngine engineB = flipReadOnlyEngine(readOnlyB)
+            ) {
+                Lock lockA = engineA.getRoleSwitchReadLock();
+                lockA.lock();
+                try {
+                    try {
+                        Lock lockB = engineB.acquireWriteFence();
+                        lockB.unlock();
+                        Assert.fail("holding engineA's role-switch read lock must not bypass engineB's read-only fence");
+                    } catch (CairoException e) {
+                        TestUtils.assertContains(e.getFlyweightMessage(), CairoException.READ_ONLY_ACCESS_MESSAGE);
+                    }
+                } finally {
+                    lockA.unlock();
+                }
+
+                // Re-entering the same engine's write fence while holding its own read lock still succeeds.
+                lockA.lock();
+                try {
+                    Lock nested = engineA.acquireWriteFence();
+                    nested.unlock();
+                } finally {
+                    lockA.unlock();
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testAcquireWriteFenceRecognizesWrappedRoleSwitchReadLock() throws Exception {
+        assertMemoryLeak(() -> {
+            AtomicBoolean isReadOnly = new AtomicBoolean(false);
+            AtomicInteger wrapperLockCalls = new AtomicInteger();
+            AtomicInteger wrapperUnlockCalls = new AtomicInteger();
+            String dir = temp.newFolder().getAbsolutePath();
+            CairoConfiguration cfg = new DefaultTestCairoConfiguration(dir);
+            try (CairoEngine wrappedEngine = new CairoEngine(cfg) {
+                private Lock readLock;
+
+                @Override
+                public Lock getRoleSwitchReadLock() {
+                    if (readLock == null) {
+                        final Lock delegate = super.getRoleSwitchReadLock();
+                        readLock = new Lock() {
+                            @Override
+                            public void lock() {
+                                wrapperLockCalls.incrementAndGet();
+                                delegate.lock();
+                            }
+
+                            @Override
+                            public void lockInterruptibly() throws InterruptedException {
+                                wrapperLockCalls.incrementAndGet();
+                                delegate.lockInterruptibly();
+                            }
+
+                            @Override
+                            public @NotNull Condition newCondition() {
+                                return delegate.newCondition();
+                            }
+
+                            @Override
+                            public boolean tryLock() {
+                                wrapperLockCalls.incrementAndGet();
+                                return delegate.tryLock();
+                            }
+
+                            @Override
+                            public boolean tryLock(long time, @NotNull TimeUnit unit) throws InterruptedException {
+                                wrapperLockCalls.incrementAndGet();
+                                return delegate.tryLock(time, unit);
+                            }
+
+                            @Override
+                            public void unlock() {
+                                wrapperUnlockCalls.incrementAndGet();
+                                delegate.unlock();
+                            }
+                        };
+                    }
+                    return readLock;
+                }
+
+                @Override
+                public boolean isReadOnlyMode() {
+                    return isReadOnly.get();
+                }
+            }) {
+                Assert.assertFalse(wrappedEngine.hasRoleSwitchReadLock());
+
+                // Non-reentrant acquireWriteFence() on a writable wrapped engine delegates to
+                // MatViewCommitFence.acquire(), acquiring and returning the wrapped read lock.
+                final Lock nonReentrant = wrappedEngine.acquireWriteFence();
+                try {
+                    Assert.assertTrue(wrappedEngine.hasRoleSwitchReadLock());
+                } finally {
+                    nonReentrant.unlock();
+                }
+                Assert.assertFalse(wrappedEngine.hasRoleSwitchReadLock());
+                Assert.assertEquals(1, wrapperLockCalls.get());
+                Assert.assertEquals(1, wrapperUnlockCalls.get());
+
+                // Holding only this engine's write lock must not satisfy hasRoleSwitchReadLock()
+                // or bypass a read-only fence.
+                final Lock writeLock = wrappedEngine.getRoleSwitchWriteLock();
+                writeLock.lock();
+                try {
+                    Assert.assertFalse(wrappedEngine.hasRoleSwitchReadLock());
+                    isReadOnly.set(true);
+                    try {
+                        Lock fenced = wrappedEngine.acquireWriteFence();
+                        fenced.unlock();
+                        Assert.fail("holding only the write lock must not bypass the read-only fence");
+                    } catch (CairoException e) {
+                        TestUtils.assertContains(e.getFlyweightMessage(), CairoException.READ_ONLY_ACCESS_MESSAGE);
+                    }
+                } finally {
+                    writeLock.unlock();
+                }
+
+                // Acquiring through the wrapped getRoleSwitchReadLock() must be recognized by
+                // hasRoleSwitchReadLock() and allow reentrant acquireWriteFence() even after
+                // the engine flips read-only.
+                isReadOnly.set(false);
+                final Lock outerLock = wrappedEngine.getRoleSwitchReadLock();
+                outerLock.lock();
+                try {
+                    Assert.assertTrue(wrappedEngine.hasRoleSwitchReadLock());
+                    isReadOnly.set(true);
+                    final Lock nested = wrappedEngine.acquireWriteFence();
+                    try {
+                        Assert.assertTrue(wrappedEngine.hasRoleSwitchReadLock());
+                    } finally {
+                        nested.unlock();
+                    }
+                    Assert.assertTrue(wrappedEngine.hasRoleSwitchReadLock());
+                } finally {
+                    outerLock.unlock();
+                }
+                Assert.assertFalse(wrappedEngine.hasRoleSwitchReadLock());
+                Assert.assertEquals(2, wrapperLockCalls.get());
+                Assert.assertEquals(2, wrapperUnlockCalls.get());
+            }
+        });
+    }
+
+    @Test
+    public void testDropLiveViewRefusesOnReadOnlyBeforeMutatingState() throws Exception {
+        assertMemoryLeak(() -> {
+            AtomicBoolean readOnly = new AtomicBoolean(false);
+            try (CairoEngine flipEngine = flipReadOnlyEngine(readOnly)) {
+                SqlExecutionContext ctx = TestUtils.createSqlExecutionCtx(flipEngine);
+                flipEngine.execute(
+                        "CREATE TABLE lv_base (ts TIMESTAMP, v LONG) TIMESTAMP(ts) PARTITION BY DAY WAL",
+                        ctx
+                );
+                flipEngine.execute(
+                        "CREATE LIVE VIEW lv_ro FLUSH EVERY 1s START FROM BEGINNING AS ("
+                                + "SELECT ts, v, count(*) OVER (PARTITION BY v ORDER BY ts ROWS BETWEEN 100 PRECEDING AND CURRENT ROW) AS rn FROM lv_base)",
+                        ctx
+                );
+                final TableToken lvToken = flipEngine.getTableTokenIfExists("lv_ro");
+                Assert.assertNotNull(lvToken);
+                Assert.assertTrue(lvToken.isLiveView());
+
+                readOnly.set(true);
+                try {
+                    flipEngine.dropLiveView("lv_ro", ctx.getSecurityContext());
+                    Assert.fail("dropLiveView on a read-only engine must refuse before mutating disk or registry");
+                } catch (CairoException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), CairoException.READ_ONLY_ACCESS_MESSAGE);
+                }
+
+                try (Path sentinelPath = new Path()) {
+                    sentinelPath.of(flipEngine.getConfiguration().getDbRoot())
+                            .concat(lvToken)
+                            .concat("_lv.drop");
+                    Assert.assertFalse(
+                            "_lv.drop sentinel must not be stamped on a refused read-only drop",
+                            FilesFacadeImpl.INSTANCE.exists(sentinelPath.$())
+                    );
+                }
+                LiveViewInstance instance = flipEngine.getLiveViewRegistry().getViewInstance("lv_ro");
+                Assert.assertNotNull("live view must remain registered after refused read-only drop", instance);
+                Assert.assertFalse("live view must not be marked dropped after refused read-only drop", instance.isDropped());
+            }
+        });
     }
 
     /**

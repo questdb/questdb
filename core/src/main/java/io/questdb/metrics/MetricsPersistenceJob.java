@@ -380,9 +380,11 @@ public class MetricsPersistenceJob extends SynchronizedJob implements Closeable 
     }
 
     private void disable(Throwable th) {
-        writer = Misc.free(writer);
+        final TableWriter writerToClose = writer;
+        writer = null;
         isEnabled = false;
         LOG.error().$("metrics persistence disabled [error=").$(th).$(']').$();
+        Misc.free(writerToClose);
     }
 
     private void dropTable(SqlCompiler compiler, SqlExecutionContextImpl context) throws Exception {
@@ -517,7 +519,7 @@ public class MetricsPersistenceJob extends SynchronizedJob implements Closeable 
     ) throws Exception {
         createTable(compiler, context);
         if (!isTableSchemaCompatible(engine)) {
-            LOG.info().$("recreating incompatible metrics table [table=").$(tableName).I$();
+            LOG.info().$("recreating incompatible metrics table [table=").$safe(tableName).I$();
             dropTable(compiler, context);
             createTable(compiler, context);
         }

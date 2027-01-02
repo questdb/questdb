@@ -319,15 +319,15 @@ public class MatViewPendingInvalidationTrapTest extends AbstractCairoTest {
             walRefusalToken.set(viewToken);
             try (MatViewRefreshJob job = createMatViewRefreshJob(engine)) {
                 final AtomicInteger dequeueCount = new AtomicInteger();
-                job.setOnRefreshTaskDequeuedForTesting(() -> {
-                    final int dequeue = dequeueCount.incrementAndGet();
-                    if (dequeue == 3) {
-                        walRefusalToken.set(null);
-                    }
-                    Assert.assertTrue("the refused tasks must not grow the queue", dequeue <= 10);
-                });
-                drainMatViewQueue(job);
-                Assert.assertTrue("the refused range task must run again", dequeueCount.get() > 2);
+                job.setOnRefreshTaskDequeuedForTesting(() -> Assert.assertTrue(
+                        "the refused tasks must not grow the queue",
+                        dequeueCount.incrementAndGet() <= 10
+                ));
+                // A refusal ends the pass, so that the worker does not spin. Its next pass takes the task again.
+                for (int pass = 1; pass < 4; pass++) {
+                    Assert.assertFalse(job.run());
+                    Assert.assertEquals("a pass must take one refused task", pass, dequeueCount.get());
+                }
             } finally {
                 walRefusalToken.set(null);
             }
@@ -2656,6 +2656,27 @@ public class MatViewPendingInvalidationTrapTest extends AbstractCairoTest {
                     gbpusd\t1.323\t2024-09-10T12:00:00.000000Z
                     jpyusd\t103.21\t2024-09-10T12:00:00.000000Z
                     """);
+        });
+    }
+
+    @Test
+    public void testInvalidationOfViewWithLostLogDoesNotRepeat() throws Exception {
+        // A power loss in NOSYNC can leave zeros. The view's WAL then refuses the write of the invalid state.
+        assertMemoryLeak(() -> {
+            final MatViewFixture fixture = createAutoPriceViewFixture();
+            drainWalAndMatViewQueues();
+            engine.releaseAllWalWriters();
+            engine.getTableSequencerAPI().releaseAll();
+            final java.nio.file.Path log = java.nio.file.Paths.get(
+                    configuration.getDbRoot(), fixture.viewToken().getDirName(), WalUtils.SEQ_DIR, WalUtils.TXNLOG_FILE_NAME);
+            java.nio.file.Files.write(log, new byte[(int) java.nio.file.Files.size(log)]);
+
+            execute("RENAME TABLE base_price TO base_price2");
+            drainWalAndMatViewQueues();
+
+            Assert.assertTrue(fixture.state().isInvalid());
+            Assert.assertEquals("base table is dropped or renamed", fixture.state().getInvalidationReasonForReport());
+            Assert.assertFalse(fixture.state().hasPendingInvalidationReason());
         });
     }
 

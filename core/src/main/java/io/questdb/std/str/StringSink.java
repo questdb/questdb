@@ -30,6 +30,7 @@ import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
 public class StringSink implements MutableUtf16Sink, CharSequence, CloneableMutable, Utf16Sink, Trimmable {
+    public static final int MAX_CAPACITY = Integer.MAX_VALUE - 8;
     private final int initialCapacity;
     private char[] buffer;
     private int peakSize;
@@ -44,6 +45,19 @@ public class StringSink implements MutableUtf16Sink, CharSequence, CloneableMuta
         this.initialCapacity = initialCapacity;
         this.buffer = new char[initialCapacity];
         this.pos = 0;
+    }
+
+    /**
+     * Computes the next backing array capacity without signed 32-bit overflow.
+     * Callers pass non-negative {@code pos} and positive {@code extra}.
+     */
+    public static int nextCapacity(int pos, int extra) {
+        final long required = (long) pos + extra;
+        if (required > MAX_CAPACITY) {
+            throw new OutOfMemoryError("StringSink capacity overflow [pos=" + pos + ", extra=" + extra + ']');
+        }
+        final long doubled = Math.min((long) pos * 2L, MAX_CAPACITY);
+        return (int) Math.max(doubled, required);
     }
 
     @Override
@@ -225,11 +239,10 @@ public class StringSink implements MutableUtf16Sink, CharSequence, CloneableMuta
     }
 
     private void checkCapacity(int extra) {
-        int len = pos + extra;
-        if (buffer.length >= len) {
+        if (extra <= buffer.length - pos) {
             return;
         }
-        len = Math.max(pos * 2, len);
+        final int len = nextCapacity(pos, extra);
         final char[] n = new char[len];
         System.arraycopy(buffer, 0, n, 0, pos);
         buffer = n;

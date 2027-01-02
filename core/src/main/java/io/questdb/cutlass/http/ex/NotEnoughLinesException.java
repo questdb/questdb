@@ -26,52 +26,49 @@ package io.questdb.cutlass.http.ex;
 
 import io.questdb.cutlass.http.HttpException;
 import io.questdb.std.FiberLocal;
-import io.questdb.std.FlyweightMessageContainer;
-import io.questdb.std.str.CharSink;
-import io.questdb.std.str.Sinkable;
+import io.questdb.std.Trimmable;
 import io.questdb.std.str.StringSink;
-import org.jetbrains.annotations.NotNull;
+import io.questdb.std.str.Utf8Sequence;
 import org.jetbrains.annotations.Nullable;
 
-public class NotEnoughLinesException extends HttpException implements Sinkable, FlyweightMessageContainer {
+public class NotEnoughLinesException extends HttpException {
     private static final FiberLocal<NotEnoughLinesException> tlException = new FiberLocal<>(NotEnoughLinesException::new);
-    private final StringSink message = new StringSink();
 
     public static NotEnoughLinesException $(CharSequence message) {
         NotEnoughLinesException te = tlException.get();
         StringSink sink = te.message;
-        sink.clear();
+        sink.clearAndTrim(Trimmable.MAX_RETAINED_CAPACITY);
         sink.put(message);
         return te;
     }
 
     @Override
-    public CharSequence getFlyweightMessage() {
-        return message;
-    }
-
-    @Override
-    public String getMessage() {
-        return message.toString();
-    }
-
     public NotEnoughLinesException put(@Nullable CharSequence cs) {
-        message.put(cs);
-        return this;
-    }
-
-    public NotEnoughLinesException put(char c) {
-        message.put(c);
-        return this;
-    }
-
-    public NotEnoughLinesException put(long c) {
-        message.put(c);
+        super.put(cs);
         return this;
     }
 
     @Override
-    public void toSink(@NotNull CharSink<?> sink) {
-        sink.put(message);
+    public NotEnoughLinesException put(@Nullable Utf8Sequence us) {
+        super.put(us);
+        return this;
+    }
+
+    @Override
+    public NotEnoughLinesException put(char c) {
+        super.put(c);
+        return this;
+    }
+
+    @Override
+    public NotEnoughLinesException put(int value) {
+        super.put(value);
+        return this;
+    }
+
+    @Override
+    public NotEnoughLinesException put(long value) {
+        super.put(value);
+        return this;
     }
 }

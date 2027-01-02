@@ -242,7 +242,7 @@ public class LifecycleOrchestrator implements QuietCloseable {
                             try {
                                 final String name = safeName(c);
                                 injectedLog.error()
-                                        .$("failed component cleanup failed [component=").$(name)
+                                        .$("failed component cleanup failed [component=").$safe(name)
                                         .$(", error=").$(t).I$();
                             } catch (Throwable ignore) {
                             }
@@ -277,7 +277,7 @@ public class LifecycleOrchestrator implements QuietCloseable {
                             try {
                                 final String name = safeName(c);
                                 injectedLog.error()
-                                        .$("component stop failed [component=").$(name)
+                                        .$("component stop failed [component=").$safe(name)
                                         .$(", error=").$(t).I$();
                             } catch (Throwable ignore) {
                             }
@@ -626,7 +626,7 @@ public class LifecycleOrchestrator implements QuietCloseable {
             // disappear silently.
             try {
                 injectedLog.info()
-                        .$("publish for unregistered component name=").$(name)
+                        .$("publish for unregistered component name=").$safe(name)
                         .$(" attempted to=").$(next)
                         .I$();
             } catch (Throwable ignore) {
@@ -647,7 +647,7 @@ public class LifecycleOrchestrator implements QuietCloseable {
                 // not error) without firing the transition log or the state-change dispatch.
                 try {
                     injectedLog.debug()
-                            .$("ignoring same-state republish component=").$(name)
+                            .$("ignoring same-state republish component=").$safe(name)
                             .$(" state=").$(next)
                             .I$();
                 } catch (Throwable ignore) {
@@ -660,7 +660,7 @@ public class LifecycleOrchestrator implements QuietCloseable {
                 // FAILED is a terminal state; ignore any late publish that tries to leave it.
                 try {
                     injectedLog.error()
-                            .$("rejecting transition from FAILED component=").$(name)
+                            .$("rejecting transition from FAILED component=").$safe(name)
                             .$(" attempted to=").$(next)
                             .I$();
                 } catch (Throwable ignore) {
@@ -671,7 +671,7 @@ public class LifecycleOrchestrator implements QuietCloseable {
             if (!isValidTransition(prev, next)) {
                 try {
                     injectedLog.error()
-                            .$("invalid transition component=").$(name)
+                            .$("invalid transition component=").$safe(name)
                             .$(" from=").$(prev)
                             .$(" to=").$(next)
                             .I$();
@@ -951,19 +951,19 @@ public class LifecycleOrchestrator implements QuietCloseable {
     ) {
         if (next == State.FAILED) {
             io.questdb.log.LogRecord rec = injectedLog.error()
-                    .$("component=").$(name)
+                    .$("component=").$safe(name)
                     .$(" from=").$(prev)
                     .$(" to=").$(next)
                     .$(" ts=").$(ts)
                     .$(" since=").$(since);
             if (reason != null) {
-                rec.$(" reason=\"").$(reason).$('"').I$();
+                rec.$(" reason=\"").$safe(reason).$('"').I$();
             } else {
                 rec.I$();
             }
         } else {
             injectedLog.info()
-                    .$("component=").$(name)
+                    .$("component=").$safe(name)
                     .$(" from=").$(prev)
                     .$(" to=").$(next)
                     .$(" ts=").$(ts)
@@ -1008,8 +1008,8 @@ public class LifecycleOrchestrator implements QuietCloseable {
                         publishInternal(w.componentName, State.FAILED, "stage-2 callback failed: " + t.getMessage());
                         try {
                             injectedLog.error()
-                                    .$("stable-below callback failed for ").$(w.componentName)
-                                    .$(": ").$(t.getMessage())
+                                    .$("stable-below callback failed for ").$safe(w.componentName)
+                                    .$(": ").$safe(t.getMessage())
                                     .I$();
                         } catch (Throwable ignore) {
                         }
@@ -1031,7 +1031,7 @@ public class LifecycleOrchestrator implements QuietCloseable {
                 try {
                     try {
                         injectedLog.error()
-                                .$("lifecycle thread uncaught exception thread=").$(thread.getName())
+                                .$("lifecycle thread uncaught exception thread=").$safe(thread.getName())
                                 .$(" failure=").$(ex)
                                 .I$();
                     } catch (Throwable logFailure) {
@@ -1073,7 +1073,7 @@ public class LifecycleOrchestrator implements QuietCloseable {
                 try {
                     final String name = safeName(component);
                     injectedLog.error()
-                            .$("component stop request failed [component=").$(name)
+                            .$("component stop request failed [component=").$safe(name)
                             .$(", error=").$(t).I$();
                 } catch (Throwable ignore) {
                 }

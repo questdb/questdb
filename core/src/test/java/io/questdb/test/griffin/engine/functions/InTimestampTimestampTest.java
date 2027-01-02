@@ -26,22 +26,28 @@ package io.questdb.test.griffin.engine.functions;
 
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.SqlJitMode;
+import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.engine.functions.StrFunction;
+import io.questdb.griffin.engine.functions.VarcharFunction;
 import io.questdb.griffin.engine.functions.bool.InTimestampTimestampFunctionFactory;
 import io.questdb.griffin.engine.functions.columns.TimestampColumn;
+import io.questdb.griffin.engine.functions.constants.StrConstant;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
 import io.questdb.std.str.StringSink;
+import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8String;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.BindVarTuple;
 import io.questdb.test.tools.BindVariableTestSetter;
 import org.junit.Assert;
 import org.junit.Test;
+
+import java.nio.charset.StandardCharsets;
 
 public class InTimestampTimestampTest extends AbstractCairoTest {
 
@@ -1051,6 +1057,71 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
                     }
                 }
             }
+        });
+    }
+
+    @Test
+    public void testMalformedUtf8VarcharDoesNotTruncateToTimestamp() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, vc VARCHAR)");
+            final byte[] raw = "2024-01-10\u0000".getBytes(StandardCharsets.US_ASCII);
+            raw[raw.length - 1] = (byte) 0xE9;
+            final Utf8String malformed = new Utf8String(raw, false);
+            try (TableWriter w = newOffPoolWriter("t")) {
+                TableWriter.Row r = w.newRow();
+                r.putTimestamp(0, 1_704_844_800_000_000L);
+                r.putVarchar(1, malformed);
+                r.append();
+                w.commit();
+            }
+
+            // Strict column path: malformed "2024-01-10\xE9" must fail rather than truncating to "2024-01-10".
+            assertQuery("SELECT ts FROM t WHERE ts IN (vc, '2023-01-01')")
+                    .noLeakCheck()
+                    .fails("SELECT ts FROM t WHERE ts IN (".length(), "inconvertible value: `2024-01-10\\xE9` [VARCHAR -> TIMESTAMP]");
+
+            // Strict bind-variable path: malformed UTF-8 must fail with inconvertible value.
+            final ObjList<BindVarTuple> cases = new ObjList<>();
+            cases.add(BindVarTuple.fails(
+                    "malformed utf8 varchar",
+                    "SELECT ts FROM t WHERE ts IN (".length(),
+                    "inconvertible value: `2024-01-10\\xE9` [VARCHAR -> TIMESTAMP]",
+                    bvs -> bvs.setVarchar(0, malformed)
+            ));
+            assertQuery("SELECT ts FROM t WHERE ts IN ($1, '2023-01-01')")
+                    .noLeakCheck()
+                    .assertBinds(cases);
+
+            // Lenient policy variant: malformed UTF-8 must read as NULL and must not match 2024-01-10.
+            final ObjList<Function> args = new ObjList<>();
+            args.add(TimestampColumn.newInstance(0, ColumnType.TIMESTAMP));
+            args.add(new VarcharFunction() {
+                @Override
+                public Utf8Sequence getVarcharA(Record rec) {
+                    return malformed;
+                }
+
+                @Override
+                public Utf8Sequence getVarcharB(Record rec) {
+                    return malformed;
+                }
+            });
+            args.add(new StrConstant("2023-01-01"));
+            final IntList positions = new IntList();
+            positions.add(0);
+            positions.add(10);
+            positions.add(20);
+            final Function lenientFn = new InTimestampTimestampFunctionFactory()
+                    .getPolicyVariant()
+                    .newInstance(0, args, positions, configuration, sqlExecutionContext);
+            lenientFn.init(null, sqlExecutionContext);
+            final Record rec = new Record() {
+                @Override
+                public long getTimestamp(int col) {
+                    return 1_704_844_800_000_000L;
+                }
+            };
+            Assert.assertFalse("lenient policy variant must not match truncated timestamp prefix", lenientFn.getBool(rec));
         });
     }
 

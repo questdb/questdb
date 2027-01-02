@@ -69,7 +69,10 @@ import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8String;
 import io.questdb.std.str.Utf8s;
 import io.questdb.tasks.TelemetryTask;
+import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
+
+import java.util.concurrent.locks.Lock;
 
 /**
  * Cache for table update details in QWP v1 processing. It is also the schema cache of
@@ -124,6 +127,7 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
     // lookup: null or an entry of the map. onEntryRemoved(), reset() and the
     // distressed clear() forget it.
     private WalTableUpdateDetails lastCachedTud;
+    private @Nullable QwpManagedUpgradeValidator.ManagedQwpSession managedSession;
     private Path path;
     // Number of releasedTables entries in state TABLE_RELEASED.
     private int releasedTableCount;
@@ -189,7 +193,7 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
                 try {
                     tud.rollback();
                 } catch (Throwable th) {
-                    LOG.error().$("could not rollback [table=").$(tableName).$(", e=").$(th).I$();
+                    LOG.error().$("could not rollback [table=").$safe(tableName).$(", e=").$(th).I$();
                     isDistressed = true;
                 }
             }
@@ -210,7 +214,7 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
                     // abort the per-message finally that routes a distressed
                     // commit into clear(). Mirrors reset(); the commit loops
                     // rely on this branch to absorb their own free failures.
-                    LOG.error().$("could not close discarded writer [table=").$(tableName)
+                    LOG.error().$("could not close discarded writer [table=").$safe(tableName)
                             .$(", e=").$safe(th.getMessage()).I$();
                 }
             }
@@ -233,6 +237,7 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
     @Override
     public void close() {
         reset();
+        managedSession = null;
         tableUpdateDetails.clear();
         cachedTableCount = 0;
         // Thread the frees so one failing close cannot skip the rest; the
@@ -536,11 +541,11 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
                     tud.setIsDropped();
                 } else {
                     tud.setWriterInError();
-                    LOG.error().$("commit error [table=").$(tableName).$(", e=").$(e.getReason()).I$();
+                    LOG.error().$("commit error [table=").$safe(tableName).$(", e=").$(e.getReason()).I$();
                 }
             } catch (Throwable t) {
                 tud.setWriterInError();
-                LOG.error().$("commit error [table=").$(tableName).$(", e=").$safe(t.getMessage()).I$();
+                LOG.error().$("commit error [table=").$safe(tableName).$(", e=").$safe(t.getMessage()).I$();
             }
 
             // A DROP is detected the moment the name registry marks the token
@@ -586,7 +591,7 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
                     // already out of the map; swallowing keeps this best-effort
                     // loop alive for the remaining tables and keeps close()
                     // releasing the rest of the cache.
-                    LOG.error().$("could not close evicted writer [table=").$(tableName)
+                    LOG.error().$("could not close evicted writer [table=").$safe(tableName)
                             .$(", e=").$safe(th.getMessage()).I$();
                 }
             } else {
@@ -615,11 +620,11 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
                     tud.setIsDropped();
                 } else {
                     tud.setWriterInError();
-                    LOG.error().$("commit error [table=").$(tableName).$(", e=").$(e.getReason()).I$();
+                    LOG.error().$("commit error [table=").$safe(tableName).$(", e=").$(e.getReason()).I$();
                 }
             } catch (Throwable t) {
                 tud.setWriterInError();
-                LOG.error().$("commit error [table=").$(tableName).$(", e=").$safe(t.getMessage()).I$();
+                LOG.error().$("commit error [table=").$safe(tableName).$(", e=").$safe(t.getMessage()).I$();
             }
 
             // A DROP is detected the moment the name registry marks the token
@@ -665,7 +670,7 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
                     // already out of the map; swallowing keeps this best-effort
                     // loop alive for the remaining tables and keeps close()
                     // releasing the rest of the cache.
-                    LOG.error().$("could not close evicted writer [table=").$(tableName)
+                    LOG.error().$("could not close evicted writer [table=").$safe(tableName)
                             .$(", e=").$safe(th.getMessage()).I$();
                 }
             } else {
@@ -685,7 +690,7 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
         int key = tableUpdateDetails.keyIndex(tableNameUtf8);
         if (key < 0) {
             WalTableUpdateDetails tud = tableUpdateDetails.valueAt(key);
-            if (!isTableTokenStale(tud)) {
+            if (!isTableTokenStale(tud) && !tud.isIdleWriterOutdated()) {
                 try {
                     throwIfWriterDistressed(tud);
                     applyPendingStructureChanges(tud);
@@ -711,6 +716,14 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
             key = tableUpdateDetails.keyIndex(tableNameUtf8);
         }
 
+        tableNameUtf16.clear();
+        if (!Utf8s.utf8ToUtf16(tableNameUtf8, tableNameUtf16)) {
+            throw CairoException.malformedUtf8()
+                    .put("invalid UTF8 in table name [name=")
+                    .putSafe(tableNameUtf8)
+                    .put(']');
+        }
+
         final int releasedIndex = releasedTables.keyIndex(tableNameUtf8);
         if (releasedIndex < 0 && releasedTables.valueAtQuick(releasedIndex) == TABLE_RELEASED) {
             // The table already counts against the limit and moves back into the
@@ -723,8 +736,6 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
                     .put("too many distinct tables, limit: ").put(maxTables);
         }
 
-        tableNameUtf16.clear();
-        Utf8s.utf8ToUtf16(tableNameUtf8, tableNameUtf16);
         TableToken tableToken = getOrCreateTable(securityContext, tableNameUtf16, schema, cursor);
         if (tableToken == null) {
             return null;
@@ -754,6 +765,7 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
                     false,
                     maxUncommittedRows
             );
+            tud.setManagedSession(managedSession);
             tableUpdateDetails.putAt(key, tableNameCopy, tud);
             cachedTableCount = tableUpdateDetails.size();
             return tud;
@@ -802,7 +814,7 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
                     // releasing the remaining entries and keeps the failure from
                     // tearing down the connection through handlePing(), as reset()
                     // swallows the same failure at disconnect.
-                    LOG.error().$("could not close idle writer [table=").$(releasedName)
+                    LOG.error().$("could not close idle writer [table=").$safe(releasedName)
                             .$(", e=").$safe(th.getMessage()).I$();
                 }
             } else {
@@ -824,7 +836,7 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
                 // this loop freeing the remaining entries and keeps reset()
                 // throw-free for both callers: close() and
                 // QwpIngressProcessorState.onDisconnected().
-                LOG.error().$("could not close discarded writer [table=").$(tableName)
+                LOG.error().$("could not close discarded writer [table=").$safe(tableName)
                         .$(", e=").$safe(th.getMessage()).I$();
             }
         }
@@ -853,6 +865,14 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
         this.failedSchemaFeedback = failedSchemaFeedback;
     }
 
+    public void setManagedSession(@Nullable QwpManagedUpgradeValidator.ManagedQwpSession managedSession) {
+        this.managedSession = managedSession;
+        final ObjList<Utf8Sequence> keys = tableUpdateDetails.keys();
+        for (int i = 0, n = keys.size(); i < n; i++) {
+            tableUpdateDetails.valueQuick(i).setManagedSession(managedSession);
+        }
+    }
+
     /**
      * Number of tables currently held in the cache.
      */
@@ -873,7 +893,7 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
      */
     @FunctionalInterface
     public interface CommittedTxnConsumer {
-        void accept(String tableName, String tableDirName, long seqTxn);
+        void accept(String tableName, String tableDirName, int tableId, long seqTxn);
     }
 
     /**
@@ -1078,6 +1098,7 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
     // loops that failure latches writerInError, which evicts the entry in the
     // same commit pass. A dropped table's rows cannot be re-homed and are
     // discarded; a renamed table's rows are salvaged below instead.
+    // An entry without rows whose writer is outdated goes here too.
     private void evictStaleTud(int key, Utf8Sequence tableNameUtf8, WalTableUpdateDetails tud) {
         final boolean hadBufferedRows = !tud.isFirstRow();
         final boolean isRenamed = engine.getTableTokenByDirName(tud.getTableToken().getDirName()) != null;
@@ -1095,7 +1116,7 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
                 isSalvaged = salvageBufferedRows(tud, walWriter);
             } catch (Throwable th) {
                 LOG.error().$("could not salvage buffered rows of a renamed table [table=")
-                        .$(tableNameUtf8).$(", e=").$safe(th.getMessage()).I$();
+                        .$safe(tableNameUtf8).$(", e=").$safe(th.getMessage()).I$();
             }
             if (isSalvaged) {
                 try {
@@ -1127,7 +1148,7 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
             // of the map and discarded, and the condition that broke this close
             // resurfaces on the next commit through the fresh writer, which does
             // propagate. This log keeps the IO detail.
-            LOG.error().$("could not close evicted stale writer [table=").$(tableNameUtf8)
+            LOG.error().$("could not close evicted stale writer [table=").$safe(tableNameUtf8)
                     .$(", e=").$safe(th.getMessage()).I$();
         }
         if (reportFailure != null) {
@@ -1159,6 +1180,9 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
             if (!autoCreateNewColumns) {
                 return null;
             }
+            if (managedSession != null && !managedSession.isWriteAdmitted()) {
+                throw CairoException.readOnlyAccess();
+            }
 
             for (int i = 0; i < schema.size(); i++) {
                 if (!isValidQwpSchemaColumnName(schema.getQuick(i), maxFileNameLength)) {
@@ -1183,7 +1207,15 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
             }
             tableToken = authorizeOwnerOrGetTable(securityContext, tableNameUtf16);
             if (tableToken == null) {
-                tableToken = engine.createTable(securityContext, ddlMem, path, true, tsa, false, TableUtils.TABLE_KIND_REGULAR_TABLE);
+                if (managedSession != null && !managedSession.isWriteAdmitted()) {
+                    throw CairoException.readOnlyAccess();
+                }
+                final Lock lock = engine.acquireWriteFence();
+                try {
+                    tableToken = engine.createTable(securityContext, ddlMem, path, true, tsa, false, TableUtils.TABLE_KIND_REGULAR_TABLE);
+                } finally {
+                    lock.unlock();
+                }
             }
         }
         // A mat view with a REFRESH LIMIT accepts direct backfill into its frozen zone,
@@ -1347,12 +1379,14 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
         if (seqTxn < 0 || seqTxn <= tud.getLastReportedSeqTxn()) {
             return;
         }
-        if (tud.getTableToken().isMatView()) {
+        final TableToken token = tud.getTableToken();
+        if (token.isMatView()) {
             hasCommittedMatViewRows = true;
         }
         consumer.accept(
-                tud.getTableToken().getTableName(),
-                tud.getTableToken().getDirName(),
+                token.getTableName(),
+                token.getDirName(),
+                token.getTableId(),
                 seqTxn
         );
         tud.setLastReportedSeqTxn(seqTxn);

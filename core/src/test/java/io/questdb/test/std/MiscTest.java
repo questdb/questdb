@@ -27,12 +27,16 @@ package io.questdb.test.std;
 import io.questdb.std.Misc;
 import io.questdb.std.Mutable;
 import io.questdb.std.ObjList;
+import io.questdb.std.RetainedCapacity;
 import io.questdb.std.ex.FatalError;
+import io.questdb.std.str.StringSink;
+import io.questdb.std.str.Utf8StringSink;
 import org.junit.Assert;
 import org.junit.Test;
 
 import java.io.Closeable;
 import java.io.IOException;
+import java.util.concurrent.atomic.AtomicReference;
 
 public class MiscTest {
 
@@ -199,6 +203,27 @@ public class MiscTest {
     }
 
     @Test
+    public void testFreeIfCloseableBestEffortPreferringErrorPromotesError() {
+        Assert.assertNull(Misc.freeIfCloseableBestEffortPreferringError(null, null));
+        Assert.assertNull(Misc.freeIfCloseableBestEffortPreferringError(null, "not-closeable"));
+
+        final RuntimeException first = new RuntimeException("first");
+        Assert.assertSame(first, Misc.freeIfCloseableBestEffortPreferringError(first, "not-closeable"));
+
+        final Error errorFailure = new AssertionError("error");
+        final TestCloseable errorThrowing = new TestCloseable(null, errorFailure);
+        Assert.assertSame(errorFailure, Misc.freeIfCloseableBestEffortPreferringError(first, errorThrowing));
+        Assert.assertEquals(1, errorThrowing.closeCount);
+        Assert.assertArrayEquals(new Throwable[]{first}, errorFailure.getSuppressed());
+
+        final RuntimeException later = new RuntimeException("later");
+        final TestCloseable laterThrowing = new TestCloseable(null, later);
+        Assert.assertSame(errorFailure, Misc.freeIfCloseableBestEffortPreferringError(errorFailure, laterThrowing));
+        Assert.assertEquals(1, laterThrowing.closeCount);
+        Assert.assertArrayEquals(new Throwable[]{first, later}, errorFailure.getSuppressed());
+    }
+
+    @Test
     public void testFreeObjListBestEffortNullsSlotsAndContinuesAfterFailures() {
         Assert.assertNull(Misc.freeObjListBestEffort(null, null));
         final RuntimeException existingPrimary = new RuntimeException("existing");
@@ -235,6 +260,39 @@ public class MiscTest {
         Assert.assertEquals(1, second.closeCount);
         Assert.assertEquals(1, third.closeCount);
         Assert.assertEquals(1, last.closeCount);
+    }
+
+    @Test
+    public void testFreeObjListIfCloseableBestEffortPreferringErrorPromotesError() {
+        Assert.assertNull(Misc.freeObjListIfCloseableBestEffortPreferringError(null, null));
+        final RuntimeException existingPrimary = new RuntimeException("existing");
+        Assert.assertSame(existingPrimary, Misc.freeObjListIfCloseableBestEffortPreferringError(existingPrimary, null));
+
+        final ObjList<Object> items = new ObjList<>();
+        final RuntimeException firstFailure = new RuntimeException("first");
+        final Error secondFailure = new AssertionError("second");
+        final RuntimeException thirdFailure = new RuntimeException("third");
+        final TestCloseable first = new TestCloseable(() -> Assert.assertNull(items.getQuick(2)), firstFailure);
+        final TestCloseable second = new TestCloseable(() -> Assert.assertNull(items.getQuick(3)), secondFailure);
+        final TestCloseable third = new TestCloseable(() -> Assert.assertNull(items.getQuick(4)), thirdFailure);
+        final TestCloseable last = new TestCloseable(() -> Assert.assertNull(items.getQuick(5)), null);
+        items.add(null);
+        items.add("not-closeable");
+        items.add(first);
+        items.add(second);
+        items.add(third);
+        items.add(last);
+
+        final Throwable result = Misc.freeObjListIfCloseableBestEffortPreferringError(null, items);
+        Assert.assertSame(secondFailure, result);
+        Assert.assertArrayEquals(new Throwable[]{firstFailure, thirdFailure}, secondFailure.getSuppressed());
+        Assert.assertEquals(1, first.closeCount);
+        Assert.assertEquals(1, second.closeCount);
+        Assert.assertEquals(1, third.closeCount);
+        Assert.assertEquals(1, last.closeCount);
+        for (int i = 0, n = items.size(); i < n; i++) {
+            Assert.assertNull(items.getQuick(i));
+        }
     }
 
     @Test
@@ -301,6 +359,104 @@ public class MiscTest {
         Misc.free(selfThrowing, selfPrimary);
         Assert.assertEquals(1, selfThrowing.closeCount);
         Assert.assertEquals(0, selfPrimary.getSuppressed().length);
+    }
+
+    @Test
+    public void testThreadLocalSinksReuseAndTrimWithRetainedRoom() throws Exception {
+        // Run on a dedicated thread so prior tests in a reused JVM fork cannot pre-seed
+        // FiberLocal RetainedCapacity state, and the grown pool slot does not linger on main.
+        final AtomicReference<Throwable> failure = new AtomicReference<>();
+        final Thread thread = new Thread(() -> {
+            try {
+                // 1. Misc.getThreadLocalSink()
+                final StringSink charSink = Misc.getThreadLocalSink();
+                charSink.repeat("a", 2_048);
+                final int charGrown = charSink.capacity();
+                Assert.assertTrue(charGrown >= 2_048);
+                for (int i = 0; i < 4; i++) {
+                    final StringSink reused = Misc.getThreadLocalSink();
+                    Assert.assertSame(charSink, reused);
+                    Assert.assertEquals(charGrown, reused.capacity());
+                    reused.repeat("b", 2_048);
+                }
+                for (int i = 0; i < RetainedCapacity.USES_TO_FLOOR; i++) {
+                    Misc.getThreadLocalSink().put('x');
+                }
+                Assert.assertEquals(16, Misc.getThreadLocalSink().capacity());
+
+                // 2. Misc.getThreadLocalUtf8Sink()
+                final Utf8StringSink utf8Sink = Misc.getThreadLocalUtf8Sink();
+                utf8Sink.repeat('a', 2_048);
+                final int utf8Grown = utf8Sink.capacity();
+                Assert.assertTrue(utf8Grown >= 2_048);
+                for (int i = 0; i < 4; i++) {
+                    final Utf8StringSink reused = Misc.getThreadLocalUtf8Sink();
+                    Assert.assertSame(utf8Sink, reused);
+                    Assert.assertEquals(utf8Grown, reused.capacity());
+                    reused.repeat('b', 2_048);
+                }
+                for (int i = 0; i < RetainedCapacity.USES_TO_FLOOR; i++) {
+                    Misc.getThreadLocalUtf8Sink().putAscii('x');
+                }
+                Assert.assertEquals(32, Misc.getThreadLocalUtf8Sink().capacity());
+
+                // 3. Misc.acquireUtf8Sink() / releaseUtf8Sink() pool (including nested depth)
+                final Utf8StringSink outer = Misc.acquireUtf8Sink();
+                try {
+                    outer.repeat('a', 2_048);
+                    final Utf8StringSink inner = Misc.acquireUtf8Sink();
+                    try {
+                        inner.repeat('b', 2_048);
+                        Assert.assertNotSame(outer, inner);
+                        Assert.assertTrue(inner.capacity() >= 2_048);
+                    } finally {
+                        Misc.releaseUtf8Sink();
+                    }
+                } finally {
+                    Misc.releaseUtf8Sink();
+                }
+                final int outerGrown = outer.capacity();
+                Assert.assertTrue(outerGrown >= 2_048);
+                for (int i = 0; i < 4; i++) {
+                    final Utf8StringSink reused = Misc.acquireUtf8Sink();
+                    try {
+                        Assert.assertSame(outer, reused);
+                        Assert.assertEquals(outerGrown, reused.capacity());
+                        reused.repeat('c', 2_048);
+                    } finally {
+                        Misc.releaseUtf8Sink();
+                    }
+                }
+                for (int i = 0; i < RetainedCapacity.USES_TO_FLOOR; i++) {
+                    final Utf8StringSink small = Misc.acquireUtf8Sink();
+                    try {
+                        small.putAscii('x');
+                    } finally {
+                        Misc.releaseUtf8Sink();
+                    }
+                }
+                final Utf8StringSink trimmed = Misc.acquireUtf8Sink();
+                try {
+                    Assert.assertEquals(32, trimmed.capacity());
+                } finally {
+                    Misc.releaseUtf8Sink();
+                }
+            } catch (Throwable th) {
+                failure.set(th);
+            }
+        });
+        thread.start();
+        thread.join();
+        final Throwable th = failure.get();
+        if (th != null) {
+            if (th instanceof Error error) {
+                throw error;
+            }
+            if (th instanceof RuntimeException runtimeException) {
+                throw runtimeException;
+            }
+            throw new AssertionError(th);
+        }
     }
 
     private static class TestCloseable implements Closeable {

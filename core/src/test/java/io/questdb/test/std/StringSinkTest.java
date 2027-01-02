@@ -87,6 +87,48 @@ public class StringSinkTest {
     }
 
     @Test
+    public void testNextCapacityGuardsAgainstSignedOverflow() {
+        Assert.assertEquals(10, StringSink.nextCapacity(0, 10));
+        Assert.assertEquals(32, StringSink.nextCapacity(16, 1));
+        Assert.assertEquals(116, StringSink.nextCapacity(16, 100));
+        Assert.assertEquals(StringSink.MAX_CAPACITY, StringSink.nextCapacity(1 << 30, 1));
+        Assert.assertEquals(StringSink.MAX_CAPACITY, StringSink.nextCapacity(StringSink.MAX_CAPACITY - 1, 1));
+        Assert.assertEquals(StringSink.MAX_CAPACITY, StringSink.nextCapacity(StringSink.MAX_CAPACITY - 10, 10));
+
+        try {
+            StringSink.nextCapacity(StringSink.MAX_CAPACITY, 1);
+            Assert.fail("expected OutOfMemoryError above MAX_CAPACITY");
+        } catch (OutOfMemoryError e) {
+            TestUtils.assertContains(e.getMessage(), "StringSink capacity overflow");
+        }
+
+        try {
+            StringSink.nextCapacity(Integer.MAX_VALUE - 4, 10);
+            Assert.fail("expected OutOfMemoryError on signed int wrap");
+        } catch (OutOfMemoryError e) {
+            TestUtils.assertContains(e.getMessage(), "StringSink capacity overflow");
+        }
+
+        try {
+            StringSink.nextCapacity(1 << 30, 1 << 30);
+            Assert.fail("expected OutOfMemoryError on 2^31 total");
+        } catch (OutOfMemoryError e) {
+            TestUtils.assertContains(e.getMessage(), "StringSink capacity overflow");
+        }
+
+        // Verify checkCapacity() rejects signed int wrap on the instance fast path without allocating
+        final StringSink sink = new StringSink(4);
+        sink.put('a');
+        try {
+            sink.put('b', Integer.MAX_VALUE);
+            Assert.fail("expected OutOfMemoryError from checkCapacity on signed int wrap");
+        } catch (OutOfMemoryError e) {
+            TestUtils.assertContains(e.getMessage(), "StringSink capacity overflow");
+        }
+        TestUtils.assertEquals("a", sink);
+    }
+
+    @Test
     public void testPutStringSinkCopiesSource() {
         final StringSink source = new StringSink(0);
         source.put("ā中\uD83D\uDE03");

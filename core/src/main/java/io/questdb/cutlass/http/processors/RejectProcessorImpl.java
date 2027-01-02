@@ -90,14 +90,14 @@ public class RejectProcessorImpl implements RejectProcessor {
 
     @Override
     public RejectProcessor reject(int rejectCode) {
-        LOG.error().$(rejectMessage).$(" [code=").$(rejectCode).I$();
+        LOG.error().$safe(rejectMessage).$(" [code=").$(rejectCode).I$();
         this.rejectCode = rejectCode;
         return this;
     }
 
     @Override
     public RejectProcessor reject(int rejectCode, CharSequence rejectMessage) {
-        LOG.error().$(rejectMessage).$(" [code=").$(rejectCode).I$();
+        LOG.error().$safe(rejectMessage).$(" [code=").$(rejectCode).I$();
         this.rejectCode = rejectCode;
         this.rejectMessage.put(rejectMessage);
         return this;

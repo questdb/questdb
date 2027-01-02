@@ -883,7 +883,7 @@ public class RecoveryCoordinator {
             // costs a fallback to the other generation and a longer WAL replay, while a false valid opens a table
             // nothing can read. Such a failure is never a content mismatch, so the generation's file stays.
             LOG.error().$("adaptive epoch durable copy failed validation, skipping roll-forward [table=").$(token)
-                    .$(", error=").$safe(String.valueOf(e.getMessage())).I$();
+                    .$(", error=").$safe(e.getMessage()).I$();
             return false;
         } finally {
             Misc.free(cvReader);

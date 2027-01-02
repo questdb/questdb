@@ -100,7 +100,7 @@ public class ObjectStackPool<T extends Mutable> implements Mutable {
 
     private void expand() {
         fill(outieCount);
-        LOG.debug().$("stack pool resize [class=").$(factory.getClass().getName()).$(", outieCount=").$(outieCount).$(']').$();
+        LOG.debug().$("stack pool resize [class=").$safe(factory.getClass().getName()).$(", outieCount=").$(outieCount).$(']').$();
     }
 
     private void fill(int count) {

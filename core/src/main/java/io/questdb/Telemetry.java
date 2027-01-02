@@ -113,12 +113,28 @@ public class Telemetry<T extends AbstractTelemetryTask> implements Closeable {
     }
 
     public void clear() {
-        if (writer != null) {
-            consumeAll();
-            telemetryType.logStatus(writer, TelemetryEvent.SYSTEM_DOWN, clock.getTicks());
-            writer = Misc.free(writer);
+        Throwable failure = null;
+        try {
+            if (writer != null) {
+                try {
+                    consumeAll();
+                    telemetryType.logStatus(writer, TelemetryEvent.SYSTEM_DOWN, clock.getTicks());
+                } catch (Throwable th) {
+                    failure = th;
+                } finally {
+                    final TableWriter writerToClose = writer;
+                    writer = null;
+                    try {
+                        Misc.free(writerToClose);
+                    } catch (Throwable closeEx) {
+                        failure = Misc.foldCleanupFailurePreferringError(failure, closeEx);
+                    }
+                }
+            }
+        } finally {
+            Misc.clear(lastEventTimestamps);
         }
-        Misc.clear(lastEventTimestamps);
+        CairoException.rethrowCleanupFailure(failure);
     }
 
     @Override
@@ -352,7 +368,10 @@ public class Telemetry<T extends AbstractTelemetryTask> implements Closeable {
                     } else if (notDots(nameUtf8Ptr)) {
                         if (topLevel) {
                             sink.clear();
-                            Utf8s.utf8ToUtf16(path, len + 1, path.size(), sink);
+                            if (!Utf8s.utf8ToUtf16(path, len + 1, path.size(), sink)) {
+                                // Invalid UTF-8 directory name cannot be a valid table, skip
+                                continue;
+                            }
                             final int tableNameLen = Chars.indexOf(sink, SYSTEM_TABLE_NAME_SUFFIX);
                             if (tableNameLen > -1) {
                                 sink.trimTo(tableNameLen);

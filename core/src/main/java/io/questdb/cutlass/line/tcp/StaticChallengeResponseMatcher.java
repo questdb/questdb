@@ -54,7 +54,7 @@ public class StaticChallengeResponseMatcher implements ChallengeResponseMatcher 
         assert challengeLen == AuthUtils.CHALLENGE_LEN;
         PublicKey publicKey = getPublicKey(username);
         if (publicKey == null) {
-            LOG.info().$("authentication failed, unknown key [id=").$(username).$(']').$();
+            LOG.info().$("authentication failed, unknown key [id=").$safe(username).$(']').$();
             return false;
         }
         signatureBuffer.clear();

@@ -1228,13 +1228,16 @@ public class LiveViewInstance implements QuietCloseable {
 
     @Override
     public void close() {
-        // Shutdown path only — called from CairoEngine.close after all workers stopped.
+        // Shutdown path only -- called from CairoEngine.close after all workers stopped.
         dropped = true;
         if (!isClosed) {
             isClosed = true;
-            discardSuspendedRepair();
-            freeSeedBaseReader();
-            freeCachedRefreshState();
+            try {
+                discardSuspendedRepair();
+            } finally {
+                freeSeedBaseReader();
+                freeCachedRefreshState();
+            }
         }
     }
 
@@ -1252,8 +1255,13 @@ public class LiveViewInstance implements QuietCloseable {
      * driving those same window functions.
      */
     public void discardSuspendedRepair() {
-        suspendedRepair = Misc.free(suspendedRepair);
-        checkpointRepair = EMPTY_CHECKPOINT_REPAIR;
+        final LiveViewCheckpointRepairSession repair = suspendedRepair;
+        try {
+            Misc.free(repair);
+        } finally {
+            suspendedRepair = null;
+            checkpointRepair = EMPTY_CHECKPOINT_REPAIR;
+        }
     }
 
     /**
@@ -3821,15 +3829,18 @@ public class LiveViewInstance implements QuietCloseable {
         try {
             if (!isClosed) {
                 isClosed = true;
-                discardSuspendedRepair();
-                freeSeedBaseReader();
-                freeCachedRefreshState();
-                // Under the latch, after the last cycle that could have deferred: a
-                // dropped view waits for nothing, and is owed nothing.
-                clearRefreshRetryBackoff();
-                retireRefreshRetryTarget(Long.MAX_VALUE);
-                clearApplyLagDeferral();
-                clearCheckpointRebuildDeferred();
+                try {
+                    discardSuspendedRepair();
+                } finally {
+                    freeSeedBaseReader();
+                    freeCachedRefreshState();
+                    // Under the latch, after the last cycle that could have deferred: a
+                    // dropped view waits for nothing, and is owed nothing.
+                    clearRefreshRetryBackoff();
+                    retireRefreshRetryTarget(Long.MAX_VALUE);
+                    clearApplyLagDeferral();
+                    clearCheckpointRebuildDeferred();
+                }
             }
         } finally {
             refreshLatch.set(false);
@@ -3867,16 +3878,19 @@ public class LiveViewInstance implements QuietCloseable {
             return;
         }
         try {
-            discardSuspendedRepair();
-            freeSeedBaseReader();
-            freeCachedRefreshState();
-            // Under the latch, so after any cycle that deferred before it saw the
-            // invalidation; every later one returns before its recovery could defer.
-            // An invalid view waits for nothing, and is owed nothing.
-            clearRefreshRetryBackoff();
-            retireRefreshRetryTarget(Long.MAX_VALUE);
-            clearApplyLagDeferral();
-            clearCheckpointRebuildDeferred();
+            try {
+                discardSuspendedRepair();
+            } finally {
+                freeSeedBaseReader();
+                freeCachedRefreshState();
+                // Under the latch, so after any cycle that deferred before it saw the
+                // invalidation; every later one returns before its recovery could defer.
+                // An invalid view waits for nothing, and is owed nothing.
+                clearRefreshRetryBackoff();
+                retireRefreshRetryTarget(Long.MAX_VALUE);
+                clearApplyLagDeferral();
+                clearCheckpointRebuildDeferred();
+            }
         } finally {
             refreshLatch.set(false);
         }

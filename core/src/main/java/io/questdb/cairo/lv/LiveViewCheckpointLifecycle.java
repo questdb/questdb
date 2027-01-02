@@ -734,7 +734,7 @@ public final class LiveViewCheckpointLifecycle {
             return false;
         }
         LiveViewEvent.ROOT_NAMES_UNCATALOGUED_SEGMENT.error(LOG).$("live view checkpoint root names a segment its own catalogue does not hold [path=")
-                .$(checkpointsDir).$(", root=").$(what)
+                .$(checkpointsDir).$(", root=").$safe(what)
                 .$(", segmentId=").$(rootRef.getSegmentId())
                 .$(", generation=").$(superblock.generation).I$();
         return true;

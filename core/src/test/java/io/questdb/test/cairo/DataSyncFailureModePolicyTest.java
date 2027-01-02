@@ -249,7 +249,7 @@ public class DataSyncFailureModePolicyTest extends AbstractCairoTest {
                 filesUsing(Pattern.compile("dataSyncFailureCarry\\("), "CairoException dataSyncFailureCarry(")
         );
         // Configured reads are classified exceptions, not new flush gates. K: boot (RecoveryCoordinator,
-        // TableConverter), promotion (EntCairoEngine), local WAL/view/REBASE truth, lifecycle anchors
+        // TableConverter, UnfinishedCreates), promotion (EntCairoEngine), local WAL/view/REBASE truth, lifecycle anchors
         // (TableWriter, WalPurgeJob, WalEvents) and primary-only upload. U: configuration definitions,
         // one-shot structural/checkpoint writers, lazy column/index seeds, cold storage's existing grade,
         // COPY (no replica ingress, including the import task), CREATE TABLE's file creation (TableUtils skips the
@@ -269,7 +269,7 @@ public class DataSyncFailureModePolicyTest extends AbstractCairoTest {
                         + "MemoryPMARImpl.java, ParallelCsvFileImporter.java, PostingIndexWriter.java, PropServerConfiguration.java, "
                         + "RecoveryCoordinator.java, SequencerMetadata.java, SettingsStore.java, SqlCompilerImpl.java, "
                         + "TableConverter.java, TableSequencerAPI.java, TableSequencerImpl.java, TableSnapshotRestore.java, TableTransactionLog.java, "
-                        + "TableTransactionLogV1.java, TableTransactionLogV2.java, TableUtils.java, TableWriter.java, TxWriter.java, ViewWalWriter.java, "
+                        + "TableTransactionLogV1.java, TableTransactionLogV2.java, TableUtils.java, TableWriter.java, TxWriter.java, UnfinishedCreates.java, ViewWalWriter.java, "
                         + "WalEventWriter.java, WalPurgeJob.java, WalUtils.java, WalWriter.java, WalWriterBase.java]"
                         + (hasEnterpriseSources() ?
                         "+[ColdStorageTaskJob.java, EntCairoEngine.java, EntPropServerConfiguration.java, PrimaryRoleState.java, "

@@ -147,7 +147,7 @@ class OperationFutureImpl extends AbstractSelfReturningObject<OperationFutureImp
             try (TableWriter writer = engine.getWriterOrPublishCommand(asyncWriterCommand.getTableToken(), asyncWriterCommand)) {
                 if (writer != null) {
                     LOG.info()
-                            .$("published SYNC writer command [name=").$(cmdName)
+                            .$("published SYNC writer command [name=").$safe(cmdName)
                             .$(",tableName=").$(tableToken)
                             .$(",instance=").$(correlationId)
                             .I$();
@@ -155,7 +155,7 @@ class OperationFutureImpl extends AbstractSelfReturningObject<OperationFutureImp
                     status = QUERY_COMPLETE;
                 } else {
                     LOG.info()
-                            .$("published ASYNC writer command [name=").$(cmdName)
+                            .$("published ASYNC writer command [name=").$safe(cmdName)
                             .$(",tableName=").$(tableToken)
                             .$(",instance=").$(correlationId)
                             .I$();

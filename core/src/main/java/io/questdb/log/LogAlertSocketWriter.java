@@ -261,7 +261,7 @@ public class LogAlertSocketWriter extends SynchronizedJob implements Closeable, 
             sink.clear();
             sink.put((Utf8Sequence) logRecord);
             sink.clear(sink.size() - Misc.EOL.length());
-            log.info().$("Sending: ").$(sink).$();
+            log.info().$("Sending: ").$safe(sink).$();
             socket.send(alertSink.$());
         }
     }

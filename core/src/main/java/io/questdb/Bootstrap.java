@@ -148,7 +148,7 @@ public class Bootstrap {
 
         // report copyright and architecture
         log.advisoryW()
-                .$(buildInformation.getSwName()).$(' ').$(buildInformation.getSwVersion())
+                .$safe(buildInformation.getSwName()).$(' ').$safe(buildInformation.getSwVersion())
                 .$(". Copyright (C) 2014-").$(Dates.getYear(System.currentTimeMillis()))
                 .$(", all rights reserved.").$();
         boolean isOsSupported = true;
@@ -167,9 +167,9 @@ public class Bootstrap {
         sb.append(", ").append(System.getProperty("sun.arch.data.model")).append(" bits");
         sb.append(", ").append(Runtime.getRuntime().availableProcessors()).append(" processors");
         if (isOsSupported) {
-            log.advisoryW().$(Os.name).$('-').$(Os.archName).$(sb).I$();
+            log.advisoryW().$safe(Os.name).$('-').$safe(Os.archName).$safe(sb).I$();
         } else {
-            log.critical().$("!!UNSUPPORTED!!").$(System.getProperty("os.name")).$('-').$(Os.archName).$(sb).I$();
+            log.critical().$("!!UNSUPPORTED!!").$safe(System.getProperty("os.name")).$('-').$safe(Os.archName).$safe(sb).I$();
         }
 
         verifyFileLimits();
@@ -216,7 +216,7 @@ public class Bootstrap {
             Files.RMDIR_MAX_DEPTH = config.getCairoConfiguration().getRmdirMaxDepth();
             LogLevel.init(config.getCairoConfiguration());
             if (LogLevel.TIMESTAMP_TIMEZONE != null) {
-                log.infoW().$("changing logger timezone [from=`UTC`, to=`").$(LogLevel.TIMESTAMP_TIMEZONE).$('`').I$();
+                log.infoW().$("changing logger timezone [from=`UTC`, to=`").$safe(LogLevel.TIMESTAMP_TIMEZONE).$('`').I$();
             }
             reportValidateConfig();
             reportCrashFiles(config.getCairoConfiguration(), log);
@@ -515,10 +515,10 @@ public class Bootstrap {
         try (Writer w = new FileWriter(growingFile)) {
             w.write(helloMsg);
         } catch (IOException e) {
-            log.infoW().$("Failed to create ").$(growingFile.getAbsolutePath()).$();
+            log.infoW().$("Failed to create ").$safe(growingFile.getAbsolutePath()).$();
         }
         if (!growingFile.renameTo(helloFile)) {
-            log.infoW().$("Failed to rename ").$(growingFile.getAbsolutePath()).$(" to ").$(helloFile.getName()).$();
+            log.infoW().$("Failed to rename ").$safe(growingFile.getAbsolutePath()).$(" to ").$safe(helloFile.getName()).$();
         }
         helloFile.deleteOnExit();
     }
@@ -570,13 +570,13 @@ public class Bootstrap {
         final String pgReadOnlyHint = pgEnabled && pgReadOnly ? " [read-only]" : "";
         final CairoConfiguration cairoConfig = config.getCairoConfiguration();
 
-        log.advisoryW().$("OS: ").$(System.getProperty("os.name")).$(' ').$(System.getProperty("os.version"))
-                .$(", JDK: ").$(System.getProperty("java.vendor")).$(' ').$(System.getProperty("java.version")).$();
+        log.advisoryW().$("OS: ").$safe(System.getProperty("os.name")).$(' ').$safe(System.getProperty("os.version"))
+                .$(", JDK: ").$safe(System.getProperty("java.vendor")).$(' ').$safe(System.getProperty("java.version")).$();
 
         boolean enabled = config.getLineTcpReceiverConfiguration().isEnabled();
-        log.advisoryW().$("Config: http.enabled:").$(httpEnabled).$(httpReadOnlyHint)
+        log.advisoryW().$("Config: http.enabled:").$(httpEnabled).$safe(httpReadOnlyHint)
                 .$(", tcp.enabled:").$(enabled)
-                .$(", pg.enabled:").$(pgEnabled).$(pgReadOnlyHint).$();
+                .$(", pg.enabled:").$(pgEnabled).$safe(pgReadOnlyHint).$();
         if (cairoConfig != null) {
             // evaluate before opening the log chain: config getters may log themselves
             final long databaseIdLo = cairoConfig.getDatabaseIdLo();
@@ -619,12 +619,12 @@ public class Bootstrap {
         long effectiveRamUsageLimit = ramConfig.getResolvedRamUsageLimitBytes();
         long totalSystemMemory = ramConfig.getTotalSystemMemory();
         log.advisoryW().$(" - configured ram.usage.limit.bytes: ")
-                .$(ramUsageLimitBytes != 0 ? toSizePretty(ramUsageLimitBytes) : "0 (no limit)").$();
+                .$safe(ramUsageLimitBytes != 0 ? toSizePretty(ramUsageLimitBytes) : "0 (no limit)").$();
         log.advisoryW().$(" - configured ram.usage.limit.percent: ")
                 .$(ramUsageLimitPercent != 0 ? ramUsageLimitPercent : "0 (no limit)").$();
-        log.advisoryW().$(" - system RAM: ").$(toSizePretty(totalSystemMemory)).$();
+        log.advisoryW().$(" - system RAM: ").$safe(toSizePretty(totalSystemMemory)).$();
         log.advisoryW().$(" - resolved RAM usage limit: ")
-                .$(effectiveRamUsageLimit != 0 ? toSizePretty(effectiveRamUsageLimit) : "0 (no limit)").$();
+                .$safe(effectiveRamUsageLimit != 0 ? toSizePretty(effectiveRamUsageLimit) : "0 (no limit)").$();
     }
 
     private void verifyFileLimits() {
@@ -664,7 +664,7 @@ public class Bootstrap {
 
     private void verifyFileSystem(Path path, CharSequence rootDir, String kind, boolean failOnNfs, boolean logUnstable) {
         if (rootDir == null) {
-            log.advisoryW().$(" - ").$(kind).$(" root: NOT SET").$();
+            log.advisoryW().$(" - ").$safe(kind).$(" root: NOT SET").$();
             return;
         }
         path.of(rootDir);
@@ -673,7 +673,7 @@ public class Bootstrap {
         if (Files.exists(path.$())) {
             final long fsStatus = Files.getFileSystemStatus(path.$());
             path.seekZ();
-            LogRecord rec = log.advisoryW().$(" - ").$(kind).$(" root: [path=").$(rootDir).$(", magic=0x");
+            LogRecord rec = log.advisoryW().$(" - ").$safe(kind).$(" root: [path=").$safe(rootDir).$(", magic=0x");
             if (fsStatus < 0 || (fsStatus == 0 && Os.type == Os.DARWIN && Os.arch == Os.ARCH_AARCH64)) {
                 rec.$hex(-fsStatus).$(", fs=").$(path).$("] -> SUPPORTED").$();
             } else {
@@ -693,7 +693,7 @@ public class Bootstrap {
                         + "[path=" + rootDir + ", kind=" + kind + ", fs=NFS]", true);
             }
         } else {
-            log.info().$(" - ").$(kind).$(" root: [path=").$(rootDir).$("] -> NOT FOUND").$();
+            log.info().$(" - ").$safe(kind).$(" root: [path=").$safe(rootDir).$("] -> NOT FOUND").$();
         }
     }
 
@@ -755,7 +755,7 @@ public class Bootstrap {
         }
         sb.append("\n\n");
         final String helloMsg = sb.toString();
-        log.infoW().$(helloMsg).$();
+        log.infoW().$safe(helloMsg).$();
         createHelloFile(helloMsg);
     }
 

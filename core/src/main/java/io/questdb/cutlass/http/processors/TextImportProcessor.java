@@ -139,7 +139,7 @@ public class TextImportProcessor implements HttpMultipartContentProcessor, HttpR
     @Override
     public void onPartBegin(HttpRequestHeader partHeader) throws PeerDisconnectedException, PeerIsSlowToReadException, ServerDisconnectException {
         final DirectUtf8Sequence contentDisposition = partHeader.getContentDispositionName();
-        LOG.debug().$("part begin [name=").$(contentDisposition).$(']').$();
+        LOG.debug().$("part begin [name=").$safe(contentDisposition).$(']').$();
         if (Utf8s.equalsNcAscii("data", contentDisposition)) {
             requestHeaderProcessor.processRequestHeader(partHeader, transientContext, transientState);
             transientState.messagePart = MESSAGE_DATA;
@@ -244,7 +244,7 @@ public class TextImportProcessor implements HttpMultipartContentProcessor, HttpR
         if (state.responseState == RESPONSE_ERROR) {
             socket.bookmark();
             if (state.json) {
-                socket.putAscii('{').putAsciiQuoted("status").putAscii(':').putQuoted(state.errorMessage).putAscii('}');
+                socket.putAscii('{').putAsciiQuoted("status").putAscii(':').putQuotedEscapedStr(state.errorMessage).putAscii('}');
             } else {
                 socket.put(state.errorMessage);
             }
@@ -266,7 +266,7 @@ public class TextImportProcessor implements HttpMultipartContentProcessor, HttpR
                 long importedRows = completeState.getWrittenLineCount();
                 response.putAscii('{')
                         .putAsciiQuoted("status").putAscii(':').putAsciiQuoted("OK").putAscii(',')
-                        .putAsciiQuoted("location").putAscii(':').putQuoted(completeState.getTableName()).putAscii(',')
+                        .putAsciiQuoted("location").putAscii(':').putQuotedEscapedStr(completeState.getTableName()).putAscii(',')
                         .putAsciiQuoted("rowsRejected").putAscii(':').put(totalRows - importedRows + completeState.getErrorLineCount()).putAscii(',')
                         .putAsciiQuoted("rowsImported").putAscii(':').put(importedRows).putAscii(',')
                         .putAsciiQuoted("header").putAscii(':').put(completeState.isHeaderDetected()).putAscii(',')
@@ -274,7 +274,7 @@ public class TextImportProcessor implements HttpMultipartContentProcessor, HttpR
 
                 int tsIdx = metadata.getTimestampIndex();
                 if (tsIdx != -1) {
-                    response.putAsciiQuoted("timestamp").putAscii(':').putQuoted(metadata.getColumnName(tsIdx)).putAscii(',');
+                    response.putAsciiQuoted("timestamp").putAscii(':').putQuotedEscapedStr(metadata.getColumnName(tsIdx)).putAscii(',');
                 }
                 if (completeState.getWarnings() != TextLoadWarning.NONE) {
                     final int warningFlags = completeState.getWarnings();
@@ -302,7 +302,7 @@ public class TextImportProcessor implements HttpMultipartContentProcessor, HttpR
                             response.putAscii(',');
                         }
                         response.putAscii('{')
-                                .putAsciiQuoted("name").putAscii(':').putQuoted(metadata.getColumnName(state.columnIndex)).putAscii(',')
+                                .putAsciiQuoted("name").putAscii(':').putQuotedEscapedStr(metadata.getColumnName(state.columnIndex)).putAscii(',')
                                 .putAsciiQuoted("type").putAscii(':').putAsciiQuoted(ColumnType.nameOf(metadata.getColumnType(state.columnIndex))).putAscii(',')
                                 .putAsciiQuoted("size").putAscii(':').put(ColumnType.sizeOf(metadata.getColumnType(state.columnIndex))).putAscii(',')
                                 .putAsciiQuoted("errors").putAscii(':').put(errors.getQuick(state.columnIndex));

@@ -26,11 +26,14 @@ package io.questdb.cutlass.text;
 
 import io.questdb.std.FiberLocal;
 import io.questdb.std.FlyweightMessageContainer;
+import io.questdb.std.Trimmable;
 import io.questdb.std.str.CharSink;
 import io.questdb.std.str.Sinkable;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8Sequence;
+import io.questdb.std.str.Utf8s;
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
 
 public class TextImportException extends RuntimeException implements Sinkable, FlyweightMessageContainer {
     private static final FiberLocal<TextImportException> tlException = new FiberLocal<>(TextImportException::new);
@@ -47,7 +50,7 @@ public class TextImportException extends RuntimeException implements Sinkable, F
         te.phase = phase;
         te.cancelled = false;
         StringSink sink = te.message;
-        sink.clear();
+        sink.clearAndTrim(Trimmable.MAX_RETAINED_CAPACITY);
         if (errno > Integer.MIN_VALUE) {
             sink.put('[').put(errno).put("] ");
         }
@@ -78,8 +81,8 @@ public class TextImportException extends RuntimeException implements Sinkable, F
         return this;
     }
 
-    public TextImportException put(Utf8Sequence us) {
-        message.put(us);
+    public TextImportException put(@Nullable Utf8Sequence us) {
+        Utf8s.utf8ToUtf16OrPutSafe(us, message);
         return this;
     }
 

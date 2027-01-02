@@ -29,10 +29,12 @@ import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.FlyweightMessageContainer;
 import io.questdb.std.Os;
+import io.questdb.std.Trimmable;
 import io.questdb.std.str.CharSink;
 import io.questdb.std.str.Sinkable;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8Sequence;
+import io.questdb.std.str.Utf8s;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
@@ -57,6 +59,8 @@ public class CairoException extends RuntimeException implements Sinkable, Flywei
     // psync_cvcontinue sets two bits in the error code to indicate whether the wait timed out (0x100) or there were no waiters (0x200).
     // Error #316 (0x13C) is the timed out bit bitwise OR'd with ETIMEDOUT (60).
     public static final int ERRNO_FILE_READ_TIMEOUT_MACOS = 316;
+    // Linux, macOS and FreeBSD; Windows reports ERRNO_FILE_DOES_NOT_EXIST_WIN
+    public static final int ERRNO_NOT_A_DIRECTORY = 20;
     public static final int METADATA_VALIDATION = -100;
     public static final int ILLEGAL_OPERATION = METADATA_VALIDATION - 1;
     private static final int TABLE_DROPPED = ILLEGAL_OPERATION - 1;
@@ -104,6 +108,8 @@ public class CairoException extends RuntimeException implements Sinkable, Flywei
     // everything intact rather than resetting.
     public static final int LV_CHECKPOINT_FORMAT_BLOCKED = CV_TORN - 1;
     public static final int DELTA_BLOCK_REPLAY_REQUIRED = LV_CHECKPOINT_FORMAT_BLOCKED - 1;
+    // The table has applied transactions, but its sequencer log is empty: a WAL writer is refused.
+    public static final int SEQUENCER_LOG_LOST = DELTA_BLOCK_REPLAY_REQUIRED - 1;
     public static final int NON_CRITICAL = -1;
     // Single source of truth for the write-refusal message a read-only node emits. Both a static
     // read-only OSS instance and an enterprise node acting as a read-only replica reach this
@@ -272,7 +278,7 @@ public class CairoException extends RuntimeException implements Sinkable, Flywei
     }
 
     public static CairoException malformedUtf8(@NotNull Utf8Sequence value) {
-        return malformedUtf8().put("invalid UTF8 in value for ").put(value);
+        return malformedUtf8().put("invalid UTF8 in value for ").putSafe(value);
     }
 
     /**
@@ -660,7 +666,7 @@ public class CairoException extends RuntimeException implements Sinkable, Flywei
     }
 
     public CairoException put(@Nullable Utf8Sequence us) {
-        message.put(us);
+        Utf8s.utf8ToUtf16OrPutSafe(us, message);
         return this;
     }
 
@@ -681,6 +687,18 @@ public class CairoException extends RuntimeException implements Sinkable, Flywei
 
     public CairoException putAsPrintable(CharSequence nonPrintable) {
         message.putAsPrintable(nonPrintable);
+        return this;
+    }
+
+    public CairoException putSafe(@Nullable Utf8Sequence us) {
+        if (us != null) {
+            Utf8s.putSafe(us, message);
+        }
+        return this;
+    }
+
+    public CairoException putSafe(long lo, long hi) {
+        Utf8s.putSafe(lo, hi, message);
         return this;
     }
 
@@ -827,8 +845,8 @@ public class CairoException extends RuntimeException implements Sinkable, Flywei
     }
 
     protected void clear(int errno) {
-        message.clear();
-        nativeBacktrace.clear();
+        message.clearAndTrim(Trimmable.MAX_RETAINED_CAPACITY);
+        nativeBacktrace.clearAndTrim(Trimmable.MAX_RETAINED_CAPACITY);
         this.errno = errno;
         // clear() fully resets state so the instance starts from a clean slate. The base
         // CairoException.instance() allocates a fresh object every call, so for it these resets

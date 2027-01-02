@@ -237,7 +237,7 @@ public class VacuumColumnVersions implements Closeable {
     private void queueColumnVersionPurge(ColumnPurgeTask purgeTask, CairoEngine engine) {
         MessageBus messageBus = engine.getMessageBus();
         LOG.info().$("scheduling column version purge [table=").$(purgeTask.getTableToken())
-                .$(", column=").$(purgeTask.getColumnName())
+                .$(", column=").$safe(purgeTask.getColumnName())
                 .I$();
 
         Sequence pubSeq = messageBus.getColumnPurgePubSeq();
@@ -280,7 +280,10 @@ public class VacuumColumnVersions implements Closeable {
                 int dotIndex = Utf8s.indexOfAscii(fileNameSink, '.');
                 if (dotIndex > 0) {
                     columnNameSink.clear();
-                    Utf8s.utf8ToUtf16(fileNameSink, 0, dotIndex, columnNameSink);
+                    if (!Utf8s.utf8ToUtf16(fileNameSink, 0, dotIndex, columnNameSink)) {
+                        LOG.critical().$("file does not belong to the table, will be left on disk [name=").$safe(fileNameSink).$(", path=").$safe(path2).I$();
+                        return;
+                    }
                     int name2Index = resolveName2Index(columnNameSink, tableReader);
                     if (name2Index < 0) {
                         // Unknown file. Can be a column file that was deleted but not purged.
@@ -306,7 +309,7 @@ public class VacuumColumnVersions implements Closeable {
                                 && !Utf8s.endsWithAscii(fileNameSink, ".pd")
                                 && !Utf8s.endsWithAscii(fileNameSink, ".lock")
                                 && !Utf8s.endsWithAscii(fileNameSink, ".o")) {
-                            LOG.critical().$("file does not belong to the table, will be left on disk [name=").$(fileNameSink).$(", path=").$(path2).I$();
+                            LOG.critical().$("file does not belong to the table, will be left on disk [name=").$safe(fileNameSink).$(", path=").$safe(path2).I$();
                             return;
                         }
                         // This looks like a file of a dropped column.
@@ -366,8 +369,8 @@ public class VacuumColumnVersions implements Closeable {
                 // Directory is an invalid partition name, continue. WAL and sequencer directories are not partitions.
                 if (!Utf8s.startsWithAscii(fileNameSink, WalUtils.WAL_NAME_BASE) && !Utf8s.equalsAscii(WalUtils.SEQ_DIR, fileNameSink)
                         && !Utf8s.equalsAscii(WalUtils.SEQ_DIR_DEPRECATED, fileNameSink)) {
-                    LOG.error().$("skipping column version purge VACUUM, invalid partition directory name [name=").$(fileNameSink)
-                            .$(", path=").$(path2).I$();
+                    LOG.error().$("skipping column version purge VACUUM, invalid partition directory name [name=").$safe(fileNameSink)
+                            .$(", path=").$safe(path2).I$();
                 }
                 return;
             }
@@ -378,8 +381,8 @@ public class VacuumColumnVersions implements Closeable {
                     partitionNameTxn = Numbers.parseLong(fileNameSink, dotIndex + 1, fileNameSink.size());
                 } catch (NumericException ex) {
                     // Invalid partition name txn
-                    LOG.error().$("skipping column version purge VACUUM, invalid partition directory name [name=").$(fileNameSink)
-                            .$(", path=").$(path2).I$();
+                    LOG.error().$("skipping column version purge VACUUM, invalid partition directory name [name=").$safe(fileNameSink)
+                            .$(", path=").$safe(path2).I$();
                     return;
                 }
             }
@@ -390,7 +393,7 @@ public class VacuumColumnVersions implements Closeable {
             }
 
             path2.concat(pUtf8NameZ);
-            LOG.info().$("enumerating files at ").$(path2).$();
+            LOG.info().$("enumerating files at ").$safe(path2).$();
             ff.iterateDir(path2.$(), visitTableFiles);
         } else {
             // Table root

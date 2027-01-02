@@ -167,8 +167,11 @@ public abstract class OperationDispatcher<T extends AbstractOperation> {
                 // role-switch read lock so a reverted/absent fence here still trips a witness. A strict
                 // no-op in production (the observer field is null).
                 engine.fireRoleSwitchMintObserver();
-                final Lock lock = engine.getRoleSwitchReadLock();
-                lock.lock();
+                final boolean exemptForceAlter = forceWalBypass && engine.isForceAlterAllowed();
+                if (!exemptForceAlter && !engine.tryAcquireRoleSwitchPrimaryWriteLock()) {
+                    throw CairoException.readOnlyAccess();
+                }
+                final Lock lock = exemptForceAlter ? null : engine.getRoleSwitchReadLock();
                 try {
                     if (isWriteRefused(forceWalBypass)) {
                         throw CairoException.readOnlyAccess();
@@ -189,7 +192,9 @@ public abstract class OperationDispatcher<T extends AbstractOperation> {
                     );
                     return future;
                 } finally {
-                    lock.unlock();
+                    if (lock != null) {
+                        lock.unlock();
+                    }
                 }
             }
         } finally {
@@ -259,8 +264,11 @@ public abstract class OperationDispatcher<T extends AbstractOperation> {
         if (isWriteRefused(forceWalBypass)) {
             throw CairoException.readOnlyAccess();
         }
-        final Lock lock = engine.getRoleSwitchReadLock();
-        lock.lock();
+        final boolean exemptForceAlter = forceWalBypass && engine.isForceAlterAllowed();
+        if (!exemptForceAlter && !engine.tryAcquireRoleSwitchPrimaryWriteLock()) {
+            throw CairoException.readOnlyAccess();
+        }
+        final Lock lock = exemptForceAlter ? null : engine.getRoleSwitchReadLock();
         try {
             // Authoritative in-lock re-check against the role flip, which holds the WRITE side of this
             // lock around the REPLICA flag publish. apply() runs inside the read hold so the flip cannot
@@ -271,7 +279,9 @@ public abstract class OperationDispatcher<T extends AbstractOperation> {
             firePreApplyObserver();
             return apply(operation, writer);
         } finally {
-            lock.unlock();
+            if (lock != null) {
+                lock.unlock();
+            }
         }
     }
 

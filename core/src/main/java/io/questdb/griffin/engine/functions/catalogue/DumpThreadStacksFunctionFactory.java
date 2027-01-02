@@ -55,7 +55,7 @@ public class DumpThreadStacksFunctionFactory implements FunctionFactory {
         try {
             final Thread.State state = threadInfo.getThreadState();
             record.$('\n');
-            record.$('\'').$(threadInfo.getThreadName()).$("': ").$(state);
+            record.$('\'').$safe(threadInfo.getThreadName()).$("': ").$(state);
             final StackTraceElement[] stackTraceElements = threadInfo.getStackTrace();
             for (final StackTraceElement stackTraceElement : stackTraceElements) {
                 record.$("\n\t\tat ").$(stackTraceElement);

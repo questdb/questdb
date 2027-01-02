@@ -109,7 +109,7 @@ public class LineUdpParserSupport {
                             ColumnType.BOOLEAN : ColumnType.SYMBOL;
                 case '"':
                     if (valueLen < 2 || value.charAt(0) != '\"') {
-                        LOG.error().$("incorrectly quoted string: ").$(value).$();
+                        LOG.error().$("incorrectly quoted string: ").$safe(value).$();
                         return ColumnType.UNDEFINED;
                     }
                     return useLegacyStringDefault ? ColumnType.STRING : ColumnType.VARCHAR;
@@ -276,8 +276,8 @@ public class LineUdpParserSupport {
             } catch (NumericException | ImplicitCastException e) {
                 LOG.info()
                         .$("cast error [value=")
-                        .$(value).$(", toType=")
-                        .$(ColumnType.nameOf(columnType))
+                        .$safe(value).$(", toType=")
+                        .$safe(ColumnType.nameOf(columnType))
                         .$(']')
                         .$();
             }

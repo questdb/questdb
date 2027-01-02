@@ -24,6 +24,7 @@
 
 package io.questdb.test.cutlass.line.tcp;
 
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.arr.BorrowedArray;
 import io.questdb.cairo.sql.SymbolTable;
@@ -57,6 +58,41 @@ public class LineTcpEventBufferValueLengthTest {
     private static final int BUF_SIZE = 4096;
     private static final long DECIMAL_VALUE_BYTES = Integer.BYTES + Byte.BYTES + 4L * Long.BYTES;
     private static final byte UNWRITTEN = (byte) 0xA7;
+
+    @Test
+    public void testAddSymbolRejectsMalformedUtf8() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final long buf = Unsafe.malloc(BUF_SIZE, MemoryTag.NATIVE_DEFAULT);
+            final long src = Unsafe.malloc(BUF_SIZE, MemoryTag.NATIVE_DEFAULT);
+            try {
+                final LineTcpEventBuffer buffer = new LineTcpEventBuffer(buf, BUF_SIZE);
+                final DirectUtf8String utf8 = new DirectUtf8String();
+
+                // Valid non-ASCII symbol decodes into UTF-16.
+                final long hi = buffer.addSymbol(buf, directUtf8(src, utf8, "caf\u00e9"), value -> SymbolTable.VALUE_NOT_FOUND);
+                Assert.assertEquals(LineTcpParser.ENTITY_TYPE_TAG, buffer.readByte(buf));
+                TestUtils.assertEquals("caf\u00e9", buffer.readUtf16Chars(buf + Byte.BYTES));
+                Assert.assertEquals(buf + Byte.BYTES + Integer.BYTES + 4 * 2L, hi);
+
+                // Malformed UTF-8 symbol throws CairoException.malformedUtf8 instead of silently truncating.
+                final byte[] bad = new byte[]{'s', '1', (byte) 0xE9};
+                for (int i = 0; i < bad.length; i++) {
+                    Unsafe.putByte(src + i, bad[i]);
+                }
+                utf8.of(src, src + bad.length, false);
+                try {
+                    buffer.addSymbol(buf, utf8, value -> SymbolTable.VALUE_NOT_FOUND);
+                    Assert.fail("expected CairoException for malformed UTF-8 symbol");
+                } catch (CairoException e) {
+                    Assert.assertTrue(e.isMalformedUtf8());
+                    TestUtils.assertContains(e.getFlyweightMessage(), "\\xE9");
+                }
+            } finally {
+                Unsafe.free(src, BUF_SIZE, MemoryTag.NATIVE_DEFAULT);
+                Unsafe.free(buf, BUF_SIZE, MemoryTag.NATIVE_DEFAULT);
+            }
+        });
+    }
 
     @Test
     public void testDecimalValueLengthMatchesWrittenBytes() throws Exception {

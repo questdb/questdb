@@ -617,7 +617,7 @@ public final class LiveViewCheckpointRepairState implements Closeable {
             }
             LiveViewEvent.CRASHED_REPAIR_DISCARDED.info(LOG).$("discarding a crashed live view checkpoint repair [path=").$(checkpointsDir)
                     .$(", repairId=").$(repairId)
-                    .$(", stage=").$(state.stage == null ? "NONE" : state.stage.name())
+                    .$(", stage=").$safe(state.stage == null ? "NONE" : state.stage.name())
                     .$(", pinnedBaseSeqTxn=").$(state.pinnedBaseSeqTxn)
                     .$(", correctionTs=").$(state.correctionTs)
                     .$(", replayLowTs=").$(state.replayLowTs)

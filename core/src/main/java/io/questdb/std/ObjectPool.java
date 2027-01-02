@@ -201,7 +201,7 @@ public class ObjectPool<T extends Mutable> implements Mutable {
             throw th;
         }
         size <<= 1;
-        LOG.debug().$("pool resize [class=").$(factory.getClass().getName()).$(", size=").$(size).$(']').$();
+        LOG.debug().$("pool resize [class=").$safe(factory.getClass().getName()).$(", size=").$(size).$(']').$();
     }
 
     private void fill() {

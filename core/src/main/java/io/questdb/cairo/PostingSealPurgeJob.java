@@ -184,10 +184,19 @@ public class PostingSealPurgeJob extends SynchronizedJob implements Closeable {
             Unsafe.free(longBuf, Long.BYTES, MemoryTag.NATIVE_SQL_COMPILER);
             longBuf = 0L;
         }
-        this.writer = Misc.free(writer);
-        this.sqlExecutionContext = Misc.free(sqlExecutionContext);
-        this.operator = Misc.free(operator);
-        this.taskPool = Misc.free(taskPool);
+        final TableWriter writer = this.writer;
+        final SqlExecutionContextImpl sqlExecutionContext = this.sqlExecutionContext;
+        final PostingSealPurgeOperator operator = this.operator;
+        final WeakMutableObjectPool<RetryEntry> taskPool = this.taskPool;
+        this.writer = null;
+        this.sqlExecutionContext = null;
+        this.operator = null;
+        this.taskPool = null;
+        Throwable failure = Misc.freeBestEffortPreferringError(null, writer);
+        failure = Misc.freeBestEffortPreferringError(failure, sqlExecutionContext);
+        failure = Misc.freeBestEffortPreferringError(failure, operator);
+        failure = Misc.freeBestEffortPreferringError(failure, taskPool);
+        CairoException.rethrowCleanupFailure(failure);
     }
 
     @TestOnly
@@ -282,7 +291,7 @@ public class PostingSealPurgeJob extends SynchronizedJob implements Closeable {
     private static void logUnclampedSentinel(PostingSealPurgeTask task) {
         LOG.error().$("posting seal purge: refusing to persist unclamped sentinel toTxn [table=")
                 .$(task.getTableToken())
-                .$(", column=").$(task.getIndexColumnName())
+                .$(", column=").$safe(task.getIndexColumnName())
                 .$(", sealTxn=").$(task.getSealTxn())
                 .I$();
     }
@@ -592,7 +601,7 @@ public class PostingSealPurgeJob extends SynchronizedJob implements Closeable {
             Misc.free(releasedWriter, cause);
         }
         LOG.error().$("posting seal purge: log failed, purging without it until it reopens [table=").$(tableToken)
-                .$(", reason=").$(reason)
+                .$(", reason=").$safe(reason)
                 .$(", retryAt=").$ts(logRetryTimestamp)
                 .$(", error=").$(cause)
                 .I$();

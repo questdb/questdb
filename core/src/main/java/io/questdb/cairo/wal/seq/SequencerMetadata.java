@@ -161,8 +161,9 @@ public class SequencerMetadata extends AbstractRecordMetadata implements TableRe
         reset();
         if (metaMem != null) {
             metaMem.close(false);
+        } else {
+            Misc.free(roMetaMem);
         }
-        Misc.free(roMetaMem);
     }
 
     public void create(TableStructure tableStruct, TableToken tableToken, Path path, int pathLen, int tableId) {

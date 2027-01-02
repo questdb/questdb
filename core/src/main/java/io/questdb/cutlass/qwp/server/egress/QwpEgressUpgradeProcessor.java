@@ -65,6 +65,7 @@ import io.questdb.cutlass.qwp.websocket.WebSocketFrameParser;
 import io.questdb.cutlass.qwp.websocket.WebSocketFrameWriter;
 import io.questdb.cutlass.qwp.websocket.WebSocketOpcode;
 import io.questdb.griffin.CompiledQuery;
+import io.questdb.griffin.ReadOnlyStatementGate;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContextImpl;
@@ -93,6 +94,8 @@ import io.questdb.std.Zstd;
 import io.questdb.std.datetime.NanosecondClock;
 import io.questdb.std.str.Utf8Sequence;
 import org.jetbrains.annotations.TestOnly;
+
+import java.util.concurrent.locks.Lock;
 
 /**
  * HTTP request processor for the QWP egress endpoint at {@code /read/v1}.
@@ -649,7 +652,7 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
         );
         if (validationError != null) {
             LOG.error().$("Egress WebSocket handshake validation failed [fd=").$(context.getFd())
-                    .$(", error=").$(validationError).I$();
+                    .$(", error=").$safe(validationError).I$();
             final boolean versionError = QwpIngressHttpProcessor.isVersionValidationError(validationError);
             final int written = versionError
                     ? QwpIngressUpgradeProcessor.writeUpgradeRequiredResponse(bufferAddr, bufferSize)
@@ -1131,7 +1134,7 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
             metrics.markCacheResetDict();
         }
         LOG.debug().$("Egress cache reset staged [fd=").$(context.getFd())
-                .$(", mask=0x").$(Integer.toHexString(resetMask & 0xFF))
+                .$(", mask=0x").$hex(resetMask & 0xFF)
                 .I$();
         return true;
     }
@@ -1153,7 +1156,7 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
             case QwpEgressMsgKind.CREDIT -> handleCredit(context, state, payload, length);
             default -> {
                 LOG.error().$("Egress unknown msg_kind [fd=").$(context.getFd())
-                        .$(", kind=0x").$(Integer.toHexString(msgKind & 0xFF)).I$();
+                        .$(", kind=0x").$hex(msgKind & 0xFF).I$();
                 throw ServerDisconnectException.INSTANCE;
             }
         }
@@ -1230,6 +1233,14 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
             long requestId
     ) throws Exception {
         final short type = cq.getType();
+        // Match HTTP /exec and PGWire: refuse every state-mutating statement (including CREATE ... IF NOT EXISTS
+        // and non-export-temp DROP) when the engine is read-only, closing any compiled operation before throwing.
+        if (engine.isReadOnlyMode()
+                && ReadOnlyStatementGate.isRefusedOnReadOnly(type, cq.getOperation(), engine.getConfiguration())) {
+            cq.closeAllButSelect();
+            Misc.free(cq.getOperation());
+            throw CairoException.readOnlyAccess();
+        }
         // rows_affected is an unsigned varint on the wire: a statement without a
         // row count (DDL, parse-time-executed) reports 0, never a negative sentinel.
         long rowsAffected = 0;
@@ -1257,17 +1268,51 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
                 }
                 break;
             }
-            case CompiledQuery.DROP:
             case CompiledQuery.CREATE_TABLE:
-            case CompiledQuery.CREATE_TABLE_AS_SELECT:
             case CompiledQuery.CREATE_MAT_VIEW:
             case CompiledQuery.CREATE_LIVE_VIEW:
             case CompiledQuery.CREATE_VIEW: {
+                try (Operation op = cq.getOperation()) {
+                    final OperationFuture fut;
+                    final Lock lock = engine.acquireWriteFence();
+                    try {
+                        fut = op.execute(sqlCtx, state.getEventSubSequence());
+                    } finally {
+                        lock.unlock();
+                    }
+                    try (fut) {
+                        awaitOperation(fut);
+                    }
+                }
+                break;
+            }
+            case CompiledQuery.CREATE_TABLE_AS_SELECT: {
+                // No fence around the statement, or a demote would wait for the whole copy. The create of the table and
+                // each commit into a WAL table take their own.
                 try (
                         Operation op = cq.getOperation();
                         OperationFuture fut = op.execute(sqlCtx, state.getEventSubSequence())
                 ) {
                     awaitOperation(fut);
+                }
+                break;
+            }
+            case CompiledQuery.DROP: {
+                try (Operation op = cq.getOperation()) {
+                    final OperationFuture fut;
+                    if (ReadOnlyStatementGate.isRefusedOnReadOnly(type, op, engine.getConfiguration())) {
+                        final Lock lock = engine.acquireWriteFence();
+                        try {
+                            fut = op.execute(sqlCtx, state.getEventSubSequence());
+                        } finally {
+                            lock.unlock();
+                        }
+                    } else {
+                        fut = op.execute(sqlCtx, state.getEventSubSequence());
+                    }
+                    try (fut) {
+                        awaitOperation(fut);
+                    }
                 }
                 break;
             }
@@ -1841,7 +1886,7 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
         Utf8Sequence clientId = requestHeader.getHeader(QwpIngressHttpProcessor.HEADER_X_QWP_CLIENT_ID);
         if (clientId != null) {
             LOG.info().$("Egress QWP version negotiated [fd=").$(fd)
-                    .$(", clientId=").$(clientId)
+                    .$(", clientId=").$safe(clientId)
                     .$(", clientMax=").$(clientMaxVersion)
                     .$(", negotiated=").$(negotiated).I$();
         } else {

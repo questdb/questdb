@@ -63,6 +63,7 @@ import io.questdb.tasks.TelemetryTask;
 import java.io.Closeable;
 
 import static io.questdb.cutlass.http.HttpConstants.*;
+import static java.net.HttpURLConnection.HTTP_BAD_REQUEST;
 import static java.net.HttpURLConnection.HTTP_MOVED_PERM;
 import static java.net.HttpURLConnection.HTTP_NOT_FOUND;
 
@@ -133,10 +134,10 @@ public class StaticContentProcessor implements HttpRequestProcessor, HttpRequest
     public void onRequestComplete(HttpConnectionContext context) throws PeerDisconnectedException, PeerIsSlowToReadException {
         final HttpRequestHeader headers = context.getRequestHeader();
         final Utf8Sequence url = headers.getUrl();
-        logInfoWithFd(context).$("incoming [url=").$(url).$(']').$();
+        logInfoWithFd(context).$("incoming [url=").$safe(url).$(']').$();
 
-        if (Utf8s.containsAscii(url, "..")) {
-            logInfoWithFd(context).$("URL abuse: ").$(url).$();
+        if (Utf8s.containsAscii(url, "..") || Utf8s.indexOfAscii(url, '\0') != -1) {
+            logInfoWithFd(context).$("URL abuse: ").$safe(url).$();
             sendStatusTextContent(context, HTTP_NOT_FOUND);
             return;
         }
@@ -156,14 +157,18 @@ public class StaticContentProcessor implements HttpRequestProcessor, HttpRequest
 
         if (Utf8s.startsWith(url, webConsoleContextPath)) {
             utf8Sink.clear();
-            Utf8s.strCpy(url, webConsoleContextPath.size(), url.size(), utf8Sink);
+            if (!Utf8s.copyValidUtf8Bytes(url, webConsoleContextPath.size(), url.size(), utf8Sink)) {
+                logInfoWithFd(context).$("malformed UTF-8 URL: ").$safe(url).$();
+                sendStatusTextContent(context, HTTP_BAD_REQUEST);
+                return;
+            }
             final PrefixedPath path = prefixedPath.rewind();
             final LPSZ lpsz = path.concat(utf8Sink).$();
             if (ff.exists(lpsz)) {
                 send(context, lpsz, headers.getUrlParam(URL_PARAM_ATTACHMENT) != null);
                 return;
             } else {
-                logInfoWithFd(context).$("not found [path=").$(path).$(']').$();
+                logInfoWithFd(context).$("not found [path=").$safe(path).$(']').$();
             }
         }
 
@@ -235,7 +240,7 @@ public class StaticContentProcessor implements HttpRequestProcessor, HttpRequest
         TelemetryTask.store(telemetry, TelemetryOrigin.HTTP, TelemetryEvent.HTTP_STATIC_CONTENT);
         int n = Utf8s.lastIndexOfAscii(path, '.');
         if (n == -1) {
-            logInfoWithFd(context).$("missing extension [file=").$(path).$(']').$();
+            logInfoWithFd(context).$("missing extension [file=").$safe(path).$(']').$();
             sendStatusTextContent(context, 404);
             return;
         }
@@ -264,7 +269,7 @@ public class StaticContentProcessor implements HttpRequestProcessor, HttpRequest
                     return;
                 }
             } catch (NumericException e) {
-                LOG.info().$("bad 'If-None-Match' [value=").$(val).$(']').$();
+                LOG.info().$("bad 'If-None-Match' [value=").$safe(val).$(']').$();
                 sendStatusTextContent(context, 400);
                 return;
             }
@@ -289,7 +294,7 @@ public class StaticContentProcessor implements HttpRequestProcessor, HttpRequest
 
             state.fd = ff.openRO(path);
             if (state.fd == -1) {
-                LOG.info().$("Cannot open file: ").$(path).$();
+                LOG.info().$("Cannot open file: ").$safe(path).$();
                 sendStatusTextContent(context, 404);
                 return;
             }
@@ -334,7 +339,7 @@ public class StaticContentProcessor implements HttpRequestProcessor, HttpRequest
     ) throws PeerDisconnectedException, PeerIsSlowToReadException {
         long fd = ff.openRO(path);
         if (fd == -1) {
-            LOG.info().$("Cannot open file: ").$(path).$('(').$(ff.errno()).$(')').$();
+            LOG.info().$("Cannot open file: ").$safe(path).$('(').$(ff.errno()).$(')').$();
             sendStatusTextContent(context, 404);
         } else {
             StaticContentProcessorState h = LV.get(context);

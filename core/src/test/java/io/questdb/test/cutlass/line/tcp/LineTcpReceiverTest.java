@@ -24,7 +24,11 @@
 
 package io.questdb.test.cutlass.line.tcp;
 
+import io.questdb.DefaultFactoryProvider;
+import io.questdb.FactoryProvider;
 import io.questdb.PropertyKey;
+import io.questdb.cairo.CairoError;
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.O3PartitionJob;
 import io.questdb.cairo.PartitionBy;
@@ -49,7 +53,13 @@ import io.questdb.client.cutlass.line.LineSenderException;
 import io.questdb.client.cutlass.line.LineTcpSenderV2;
 import io.questdb.client.cutlass.line.tcp.PlainTcpLineChannel;
 import io.questdb.client.network.NetworkFacadeImpl;
+import io.questdb.cutlass.auth.AnonymousAuthenticator;
+import io.questdb.cutlass.auth.LineAuthenticatorFactory;
+import io.questdb.cutlass.auth.SocketAuthenticator;
+import io.questdb.cutlass.line.tcp.DefaultLineTcpReceiverConfiguration;
 import io.questdb.cutlass.line.tcp.LineTcpReceiver;
+import io.questdb.cutlass.line.tcp.LineTcpReceiverConfiguration;
+import io.questdb.cutlass.line.tcp.TableUpdateDetails;
 import io.questdb.griffin.SqlException;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
@@ -65,19 +75,24 @@ import io.questdb.std.CharSequenceObjHashMap;
 import io.questdb.std.Chars;
 import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
+import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
 import io.questdb.std.Os;
 import io.questdb.std.Rnd;
+import io.questdb.std.Unsafe;
 import io.questdb.std.datetime.microtime.Micros;
 import io.questdb.std.datetime.microtime.MicrosFormatUtils;
+import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
+import io.questdb.std.str.Utf8String;
 import io.questdb.std.str.Utf8s;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.cairo.TableModel;
 import io.questdb.test.cairo.TestTableReaderRecordCursor;
 import io.questdb.test.mp.TestWorkerPool;
 import io.questdb.test.std.TestFilesFacadeImpl;
+import io.questdb.test.tools.LogCapture;
 import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.NotNull;
 import org.junit.After;
@@ -95,7 +110,9 @@ import java.security.interfaces.ECPublicKey;
 import java.util.Base64;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Supplier;
 
 import static io.questdb.cutlass.auth.AuthUtils.EC_ALGORITHM;
@@ -153,6 +170,329 @@ public class LineTcpReceiverTest extends AbstractLineTcpReceiverTest {
     public void tearDown() throws Exception {
         path.close();
         super.tearDown();
+    }
+
+    @Test
+    public void testRollbackMsyncEioOnWriterReleaseDoesNotRetainClosedWriter() throws Exception {
+        // Part 1: Idle writer release (releaseWriter(true)) hits a non-sync commit failure (caught inside
+        // releaseWriter, leaving tud.isWriterInError() == false), and finally -> Misc.free(writerAPI) hits
+        // col-0-only fatal rollback msync EIO under SYNC. TableUpdateDetails.releaseWriter() and
+        // LineTcpWriterJob.drainQueue() must still null writerAPI/metadataService and remove the TUD from
+        // assignedTables so a subsequent ILP write opens a fresh TableWriter instead of reactivating a closed one.
+        // Part 2: Direct TableUpdateDetails.closeNoLock() coverage.
+        // Part 3: Multi-table WAL LineTcpConnectionContext.clear()/close() closes all remaining WAL writers
+        // and frees native resources when the first WalWriter.doClose() throws CairoError.
+        setProperty(PropertyKey.CAIRO_COMMIT_MODE, "sync");
+        commitIntervalDefault = 60_000;
+        final AtomicLong colFd = new AtomicLong(-1);
+        final SOCountDownLatch rowWrittenLatch = new SOCountDownLatch(1);
+        final AtomicBoolean failCommitSync = new AtomicBoolean();
+        final AtomicBoolean failRollbackMsync = new AtomicBoolean();
+        final AtomicBoolean msyncFired = new AtomicBoolean();
+        final AtomicBoolean failWalCloseMsync = new AtomicBoolean();
+        final AtomicBoolean walMsyncFired = new AtomicBoolean();
+        final FilesFacade customFf = new TestFilesFacadeImpl() {
+            @Override
+            public long mmap(long fd, long len, long offset, int flags, int memoryTag) {
+                final long addr = super.mmap(fd, len, offset, flags, memoryTag);
+                if (fd == colFd.get() && addr != FilesFacade.MAP_FAILED) {
+                    rowWrittenLatch.countDown();
+                }
+                return addr;
+            }
+
+            @Override
+            public void msync(long addr, long len, boolean async) {
+                if (!async) {
+                    final boolean inFreeColumns = StackWalker.getInstance().walk(s -> s.anyMatch(f -> "freeColumns".equals(f.getMethodName())));
+                    if (inFreeColumns
+                            && StackWalker.getInstance().walk(s -> s.anyMatch(f -> "releaseWriter".equals(f.getMethodName()) || "closeNoLock".equals(f.getMethodName())))
+                            && failRollbackMsync.compareAndSet(true, false)) {
+                        msyncFired.set(true);
+                        throw CairoException.dataSyncFailure(this, 5, "msync", "injected ilp rollback msync EIO");
+                    }
+                    if (inFreeColumns
+                            && StackWalker.getInstance().walk(s -> s.anyMatch(f -> "WalWriter".equals(f.getClassName().substring(f.getClassName().lastIndexOf('.') + 1))))
+                            && failWalCloseMsync.compareAndSet(true, false)) {
+                        walMsyncFired.set(true);
+                        throw CairoException.dataSyncFailure(this, 5, "msync", "injected ilp wal close msync EIO");
+                    }
+                    if (StackWalker.getInstance().walk(s -> s.anyMatch(f -> "commit".equals(f.getMethodName())))
+                            && failCommitSync.compareAndSet(true, false)) {
+                        failRollbackMsync.set(true);
+                        throw CairoException.nonCritical().put("injected non-sync commit failure before rollback");
+                    }
+                }
+                super.msync(addr, len, async);
+            }
+
+            @Override
+            public long openRW(LPSZ name, int opts) {
+                final long fd = super.openRW(name, opts);
+                if (fd != -1 && Utf8s.endsWithAscii(name, "v.d")) {
+                    colFd.set(fd);
+                }
+                return fd;
+            }
+        };
+
+        try {
+            assertMemoryLeak(customFf, () -> {
+                execute("CREATE TABLE ilp_rel_eio (v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+                final LineTcpReceiverConfiguration part1Config = new DefaultLineTcpReceiverConfiguration(configuration) {
+                    @Override
+                    public int getBindPort() {
+                        return bindPort;
+                    }
+
+                    @Override
+                    public long getCommitIntervalDefault() {
+                        return 60_000;
+                    }
+
+                    @Override
+                    public long getMaintenanceInterval() {
+                        return 25;
+                    }
+
+                    @Override
+                    public long getWriterIdleTimeout() {
+                        return 50;
+                    }
+                };
+                final WorkerPool workerPool = new TestWorkerPool(getWorkerCount(), engine.getMetrics());
+                final SOCountDownLatch firstReleaseLatch = new SOCountDownLatch(1);
+                final SOCountDownLatch secondReleaseLatch = new SOCountDownLatch(1);
+                final AtomicInteger releaseCount = new AtomicInteger();
+                engine.setPoolListener((factoryType, _, name, event, _, _) -> {
+                    if (factoryType == PoolListener.SRC_WRITER
+                            && event == PoolListener.EV_RETURN
+                            && name != null && Chars.equals("ilp_rel_eio", name.getTableName())) {
+                        if (releaseCount.incrementAndGet() == 1) {
+                            firstReleaseLatch.countDown();
+                        } else {
+                            secondReleaseLatch.countDown();
+                        }
+                    }
+                });
+                try (LineTcpReceiver receiver = createLineTcpReceiver(part1Config, engine, workerPool)) {
+                    workerPool.start(LOG);
+                    try {
+                        try {
+                            // Arm commit failure before sending row 1 so idle release cannot race past it.
+                            failCommitSync.set(true);
+                            send("ilp_rel_eio", WAIT_NO_WAIT, () -> sendToSocket("ilp_rel_eio v=1i 1000000000\n"));
+                            Assert.assertTrue("row 1 must open column v.d", rowWrittenLatch.await(TimeUnit.SECONDS.toNanos(10)));
+                            // Wait for idle release (writerIdleTimeout = 50ms) to call releaseWriter(true).
+                            Assert.assertTrue("idle release must close TableWriter", firstReleaseLatch.await(TimeUnit.SECONDS.toNanos(10)));
+                            Assert.assertTrue("rollback msync EIO must have fired on idle release", msyncFired.get());
+                            Assert.assertTrue(engine.isDurabilityFailed());
+                        } finally {
+                            failCommitSync.set(false);
+                            failRollbackMsync.set(false);
+                            engine.resetDurabilityFailure();
+                        }
+
+                        // Send a 2nd line to the same table; fails if releaseWriter() retained the closed TableWriter.
+                        send("ilp_rel_eio", WAIT_NO_WAIT, () -> sendToSocket("ilp_rel_eio v=99i 2000000000\n"));
+                        Assert.assertTrue("subsequent idle release must commit row 2", secondReleaseLatch.await(TimeUnit.SECONDS.toNanos(10)));
+                    } finally {
+                        workerPool.halt();
+                        Path.clearThreadLocals();
+                        engine.setPoolListener(null);
+                    }
+                    // After workerPool.halt() joins all writer threads, assignedTables must be empty
+                    // (fails if LineTcpWriterJob.drainQueue()'s finally is reverted and leaks the failed TUD).
+                    Assert.assertEquals("failed release must remove TUD from assignedTables", 0, receiver.getAssignedTableCount());
+                }
+                assertQuery("SELECT v FROM ilp_rel_eio").noLeakCheck().expectSize().returns("""
+                        v
+                        99
+                        """);
+
+                // Part 2: Direct TableUpdateDetails.closeNoLock() coverage when writerAPI.close() throws CairoError.
+                execute("CREATE TABLE ilp_close_eio (v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+                final TableToken tok = engine.verifyTableName("ilp_close_eio");
+                final TableWriter writer = getWriter(tok);
+                final TableWriter.Row row = writer.newRow(1_000_000L);
+                row.putLong(0, 7L);
+                row.append();
+                msyncFired.set(false);
+                final TableUpdateDetails tud = new TableUpdateDetails(
+                        engine,
+                        sqlExecutionContext.getSecurityContext(),
+                        writer,
+                        0,
+                        null,
+                        new Utf8String("ilp_close_eio"),
+                        null,
+                        60_000L,
+                        false,
+                        1000L
+                ) {
+                };
+                failRollbackMsync.set(true);
+                try {
+                    tud.close();
+                    Assert.fail("expected CairoError from TableUpdateDetails.close()");
+                } catch (CairoError expected) {
+                    Assert.assertTrue(CairoException.isDataSyncFailure(expected));
+                    Assert.assertTrue(engine.isDurabilityFailed());
+                } finally {
+                    failRollbackMsync.set(false);
+                    engine.resetDurabilityFailure();
+                }
+                Assert.assertTrue("closeNoLock msync EIO must have fired", msyncFired.get());
+                Assert.assertNull("closeNoLock must null writerAPI even when close throws", tud.getWriter());
+                Assert.assertEquals(Integer.MIN_VALUE, tud.getWriterThreadId());
+                tud.close();
+            });
+
+            // Part 3a: Multi-table WAL LineTcpConnectionContext.clear() on client disconnect (30s idle timeout
+            // so checkIdle() cannot race the disconnect) closes all remaining WAL writers when the 1st throws.
+            assertMemoryLeak(customFf, () -> {
+                execute("CREATE TABLE ilp_wal_ctx_1 (v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                execute("CREATE TABLE ilp_wal_ctx_2 (v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                final LineTcpReceiverConfiguration disconnectConfig = new DefaultLineTcpReceiverConfiguration(configuration) {
+                    @Override
+                    public int getBindPort() {
+                        return bindPort;
+                    }
+
+                    @Override
+                    public long getWriterIdleTimeout() {
+                        return 30_000;
+                    }
+                };
+                final WorkerPool workerPool = new TestWorkerPool(getWorkerCount(), engine.getMetrics());
+                final SOCountDownLatch walBothOpenedLatch = new SOCountDownLatch(2);
+                engine.setPoolListener((factoryType, _, name, event, _, _) -> {
+                    if (factoryType == PoolListener.SRC_WAL_WRITER
+                            && name != null
+                            && (Chars.equals("ilp_wal_ctx_1", name.getTableName()) || Chars.equals("ilp_wal_ctx_2", name.getTableName()))) {
+                        if (event == PoolListener.EV_CREATE || event == PoolListener.EV_GET) {
+                            walBothOpenedLatch.countDown();
+                        }
+                    }
+                });
+                try (LineTcpReceiver ignored = createLineTcpReceiver(disconnectConfig, engine, workerPool)) {
+                    workerPool.start(LOG);
+                    try {
+                        try (Socket sock = getSocket()) {
+                            sendToSocket(sock, "ilp_wal_ctx_1 v=1i 1000000000\nilp_wal_ctx_2 v=2i 2000000000\n");
+                            Assert.assertTrue("both WAL writers must open on the connection", walBothOpenedLatch.await(TimeUnit.SECONDS.toNanos(10)));
+                            // Arm failWalCloseMsync before poisoning so even if the live IO worker hits checkDistressed()
+                            // during appendToWal() and disconnects before sock.close(), msync EIO is already armed.
+                            failWalCloseMsync.set(true);
+                            Assert.assertNotNull(engine.poisonOnDataSyncFailure(
+                                    CairoException.dataSyncFailureCarry(5, "fsync").put("sibling poison before tcp wal disconnect")
+                            ));
+                        }
+                        assertEventually(() -> {
+                            Assert.assertTrue("WAL close msync EIO must have fired", walMsyncFired.get());
+                            Assert.assertEquals("zero busy WAL writers may remain after disconnect", 0, engine.getBusyWalWriterCount());
+                        });
+                    } finally {
+                        workerPool.halt();
+                        Path.clearThreadLocals();
+                    }
+                } finally {
+                    failWalCloseMsync.set(false);
+                    engine.setPoolListener(null);
+                    engine.resetDurabilityFailure();
+                }
+            });
+
+            // Part 3b: Direct LineTcpConnectionContext.close() on server shutdown (closed == true) with a throwing
+            // clear() must still close the active SocketAuthenticator (fails if close()'s try/finally is reverted).
+            walMsyncFired.set(false);
+            final AtomicInteger usedAuthenticatorCloses = new AtomicInteger();
+            final FactoryProvider trackingFactoryProvider = new DefaultFactoryProvider() {
+                @Override
+                public @NotNull LineAuthenticatorFactory getLineAuthenticatorFactory() {
+                    return () -> new AnonymousAuthenticator() {
+                        private boolean used;
+
+                        @Override
+                        public void close() {
+                            if (used) {
+                                usedAuthenticatorCloses.incrementAndGet();
+                            }
+                            super.close();
+                        }
+
+                        @Override
+                        public void init(io.questdb.network.Socket socket, long recvBuffer, long recvBufferLimit, long recvBufferReadOffset, long recvBufferWriteOffset) {
+                            used = true;
+                            super.init(socket, recvBuffer, recvBufferLimit, recvBufferReadOffset, recvBufferWriteOffset);
+                        }
+                    };
+                }
+            };
+            assertMemoryLeak(customFf, () -> {
+                execute("CREATE TABLE ilp_wal_shut_1 (v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                execute("CREATE TABLE ilp_wal_shut_2 (v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                final LineTcpReceiverConfiguration shutConfig = new DefaultLineTcpReceiverConfiguration(configuration) {
+                    @Override
+                    public int getBindPort() {
+                        return bindPort;
+                    }
+
+                    @Override
+                    public FactoryProvider getFactoryProvider() {
+                        return trackingFactoryProvider;
+                    }
+
+                    @Override
+                    public long getWriterIdleTimeout() {
+                        return 30_000;
+                    }
+                };
+                final WorkerPool workerPool = new TestWorkerPool(2, engine.getMetrics());
+                final SOCountDownLatch shutBothOpenedLatch = new SOCountDownLatch(2);
+                engine.setPoolListener((factoryType, _, name, event, _, _) -> {
+                    if (factoryType == PoolListener.SRC_WAL_WRITER
+                            && name != null
+                            && (Chars.equals("ilp_wal_shut_1", name.getTableName()) || Chars.equals("ilp_wal_shut_2", name.getTableName()))) {
+                        if (event == PoolListener.EV_CREATE || event == PoolListener.EV_GET) {
+                            shutBothOpenedLatch.countDown();
+                        }
+                    }
+                });
+                Socket clientSock = null;
+                try {
+                    try (LineTcpReceiver ignored = createLineTcpReceiver(shutConfig, engine, workerPool)) {
+                        workerPool.start(LOG);
+                        try {
+                            clientSock = getSocket();
+                            sendToSocket(clientSock, "ilp_wal_shut_1 v=1i 1000000000\nilp_wal_shut_2 v=2i 2000000000\n");
+                            Assert.assertTrue("both shutdown WAL writers must open", shutBothOpenedLatch.await(TimeUnit.SECONDS.toNanos(10)));
+                        } finally {
+                            // Keep clientSock open and halt workers before poisoning/arming so LineTcpReceiver.close()
+                            // deterministically runs AbstractIODispatcher.close() -> doDisconnect -> LineTcpConnectionContext.close().
+                            workerPool.halt();
+                            Path.clearThreadLocals();
+                        }
+                        Assert.assertNotNull(engine.poisonOnDataSyncFailure(
+                                CairoException.dataSyncFailureCarry(5, "fsync").put("sibling poison before tcp shutdown")
+                        ));
+                        failWalCloseMsync.set(true);
+                    }
+                } finally {
+                    if (clientSock != null) {
+                        clientSock.close();
+                    }
+                    failWalCloseMsync.set(false);
+                    engine.setPoolListener(null);
+                    engine.resetDurabilityFailure();
+                }
+                Assert.assertTrue("shutdown WAL close msync EIO must have fired", walMsyncFired.get());
+                Assert.assertEquals("all shutdown WAL writers must be closed", 0, engine.getBusyWalWriterCount());
+                Assert.assertEquals("LineTcpConnectionContext.close() must still close SocketAuthenticator when clear() throws", 1, usedAuthenticatorCloses.get());
+            });
+        } finally {
+            setProperty(PropertyKey.CAIRO_COMMIT_MODE, "nosync");
+        }
     }
 
     @Test
@@ -853,6 +1193,44 @@ public class LineTcpReceiverTest extends AbstractLineTcpReceiverTest {
             sendLinger("test_alive value=1i 1000000000000\n", "test_alive");
             mayDrainWalQueue();
             assertTable("value\ttimestamp\n1\t1970-01-01T00:16:40.000000Z\n", "test_alive");
+        });
+    }
+
+    @Test
+    public void testMalformedUtf8TableNameRejectedWithoutCreatingTruncatedTable() throws Exception {
+        final byte[] payload = new byte[]{
+                'b', 'a', 'd', '_', 't', 'b', 'l', (byte) 0xFF, ' ', 'x', '=', '1', 'i', '\n'
+        };
+        runInContext(_ -> {
+            final LogCapture capture = new LogCapture();
+            capture.start();
+            try {
+                final int ipv4address = Net.parseIPv4("127.0.0.1");
+                final long sockaddr = Net.sockaddr(ipv4address, bindPort);
+                final long fd = Net.socketTcp(true);
+                try {
+                    TestUtils.connect(fd, sockaddr);
+                    final long bufAddr = Unsafe.malloc(payload.length, MemoryTag.NATIVE_DEFAULT);
+                    try {
+                        for (int n = 0; n < payload.length; n++) {
+                            Unsafe.putByte(bufAddr + n, payload[n]);
+                        }
+                        Net.send(fd, bufAddr, payload.length);
+                    } finally {
+                        Unsafe.free(bufAddr, payload.length, MemoryTag.NATIVE_DEFAULT);
+                    }
+                    capture.waitFor("could not process line data 1 [table=bad_tbl\\xFF, msg=invalid UTF8 in table name [name=bad_tbl\\xFF]");
+                    capture.drain();
+                    capture.assertNotLogged("LogError");
+                } finally {
+                    Net.close(fd);
+                    Net.freeSockAddr(sockaddr);
+                }
+            } finally {
+                capture.stop();
+            }
+            Assert.assertEquals(0, engine.getMetrics().healthMetrics().unhandledErrorsCount());
+            Assert.assertNull("malformed table name must not create truncated table", engine.getTableTokenIfExists("bad_tbl"));
         });
     }
 

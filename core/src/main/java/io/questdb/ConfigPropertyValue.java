@@ -28,6 +28,7 @@ public interface ConfigPropertyValue {
     int VALUE_SOURCE_CONF = 1;
     int VALUE_SOURCE_DEFAULT = 0;
     int VALUE_SOURCE_ENV = 2;
+    int VALUE_SOURCE_EXTERNAL = 4;
     int VALUE_SOURCE_FILE = 3;
 
     String getValue();
@@ -39,5 +40,29 @@ public interface ConfigPropertyValue {
      */
     int getValueSource();
 
+    /**
+     * Human-readable source label reported by {@code SHOW PARAMETERS}
+     * ({@code default}, {@code conf}, {@code env}, {@code file}, {@code external},
+     * or a custom label provided by an external configuration source).
+     */
+    default CharSequence getValueSourceName() {
+        return switch (getValueSource()) {
+            case VALUE_SOURCE_DEFAULT -> "default";
+            case VALUE_SOURCE_CONF -> "conf";
+            case VALUE_SOURCE_ENV -> "env";
+            case VALUE_SOURCE_FILE -> "file";
+            case VALUE_SOURCE_EXTERNAL -> "external";
+            default -> "unknown";
+        };
+    }
+
     boolean isDynamic();
+
+    /**
+     * Returns {@code true} when this value originated from a secret source and must be
+     * masked in {@code SHOW PARAMETERS} regardless of {@link ConfigPropertyKey#isSensitive()}.
+     */
+    default boolean isSensitive() {
+        return false;
+    }
 }

@@ -145,7 +145,7 @@ public class TelemetrySendJob implements Job, QuietCloseable {
             nextRunNanos = nowNanos + microsToNanos(firstDelayMicros);
             final String host = endpoint.getHost();
             final boolean isHeartbeatOnly = !configuration.getEnabled();
-            LOG.info().$("telemetry sender started [host=").$(host)
+            LOG.info().$("telemetry sender started [host=").$safe(host)
                     .$(", heartbeatOnly=").$(isHeartbeatOnly)
                     .$(", firstRunInSec=").$(firstDelayMicros / Micros.SECOND_MICROS)
                     .I$();

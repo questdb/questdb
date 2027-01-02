@@ -24,6 +24,7 @@
 
 package io.questdb.std.str;
 
+import io.questdb.std.Trimmable;
 import io.questdb.std.Unsafe;
 import io.questdb.std.bytes.Bytes;
 import org.jetbrains.annotations.NotNull;
@@ -32,11 +33,12 @@ import org.jetbrains.annotations.Nullable;
 /**
  * UTF-8 sink backed by on-heap memory.
  */
-public class Utf8StringSink implements MutableUtf8Sink {
+public class Utf8StringSink implements MutableUtf8Sink, Trimmable {
     private final AsciiCharSequence asciiCharSequence = new AsciiCharSequence();
     private final int initialCapacity;
     private boolean ascii;
     private byte[] buffer;
+    private int peakSize;
     private int pos;
     private int[] ryuE10;
 
@@ -62,16 +64,23 @@ public class Utf8StringSink implements MutableUtf8Sink {
     }
 
     @Override
+    public int capacity() {
+        return buffer.length;
+    }
+
+    @Override
     public void clear() {
         clear(0);
     }
 
     public void clear(int pos) {
-        this.pos = pos;
-        this.ascii = true;
+        clear(pos, true);
     }
 
     public void clear(int pos, boolean ascii) {
+        if (this.pos > peakSize) {
+            peakSize = this.pos;
+        }
         this.pos = pos;
         this.ascii = ascii;
     }
@@ -182,6 +191,11 @@ public class Utf8StringSink implements MutableUtf8Sink {
     }
 
     public void resetCapacity() {
+        restoreInitialCapacity();
+    }
+
+    @Override
+    public void restoreInitialCapacity() {
         this.buffer = new byte[initialCapacity];
         clear();
     }
@@ -205,17 +219,23 @@ public class Utf8StringSink implements MutableUtf8Sink {
     }
 
     @Override
+    public int takePeakSize() {
+        final int peak = Math.max(peakSize, pos);
+        peakSize = 0;
+        return peak;
+    }
+
+    @Override
     public @NotNull String toString() {
         return Utf8s.stringFromUtf8Bytes(this);
     }
 
     private void checkCapacity(int extra) {
         assert extra >= 0;
-        int size = pos + extra;
-        if (buffer.length >= size) {
+        if (extra <= buffer.length - pos) {
             return;
         }
-        size = Math.max(pos * 2, size);
+        final int size = StringSink.nextCapacity(pos, extra);
         final byte[] n = new byte[size];
         System.arraycopy(buffer, 0, n, 0, pos);
         buffer = n;

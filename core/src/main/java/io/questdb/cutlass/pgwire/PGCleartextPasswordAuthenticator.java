@@ -444,7 +444,7 @@ public class PGCleartextPasswordAuthenticator implements SocketAuthenticator {
             recvBufReadPos = msgLimit;
             state = State.AUTH_SUCCESS;
         } else {
-            LOG.info().$("bad password for user [user=").$(username).$(']').$();
+            LOG.info().$("bad password for user [user=").$safe(username).$(']').$();
             prepareErrorResponse("invalid username/password");
             state = State.WRITE_AND_AUTH_FAILURE;
         }
@@ -484,12 +484,12 @@ public class PGCleartextPasswordAuthenticator implements SocketAuthenticator {
                 }
             }
             if (parsed) {
-                LOG.debug().$("property [name=").$(dus.of(nameLo, nameHi, false))
-                        .$(", value=").$(dus.of(valueLo, valueHi, false))
+                LOG.debug().$("property [name=").$safe(nameLo, nameHi)
+                        .$(", value=").$safe(valueLo, valueHi)
                         .$(']').$();
             } else {
-                LOG.info().$("invalid property [name=").$safe(dus.of(nameLo, nameHi, false))
-                        .$(", value=").$(dus.of(valueLo, valueHi, false))
+                LOG.info().$("invalid property [name=").$safe(nameLo, nameHi)
+                        .$(", value=").$safe(valueLo, valueHi)
                         .$(']').$();
             }
         }

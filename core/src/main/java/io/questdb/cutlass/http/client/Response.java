@@ -28,6 +28,7 @@ package io.questdb.cutlass.http.client;
  * Interface for receiving HTTP response data.
  */
 
+import io.questdb.cairo.CairoException;
 import io.questdb.std.str.Utf16Sink;
 import io.questdb.std.str.Utf8Sink;
 import io.questdb.std.str.Utf8s;
@@ -41,9 +42,20 @@ public interface Response {
     }
 
     default void copyTextTo(Utf16Sink sink) {
+        int carry = 0;
         Fragment fragment;
         while ((fragment = recv()) != null) {
-            Utf8s.utf8ToUtf16(fragment.lo(), fragment.hi(), sink);
+            carry = Utf8s.utf8ToUtf16Chunk(fragment.lo(), fragment.hi(), carry, sink);
+            if (carry == -1) {
+                throw CairoException.malformedUtf8()
+                        .put("cannot convert invalid UTF-8 HTTP response to UTF-16 [fragment=")
+                        .putSafe(fragment.lo(), fragment.hi())
+                        .put(']');
+            }
+        }
+        if (carry != 0) {
+            throw CairoException.malformedUtf8()
+                    .put("cannot convert truncated UTF-8 HTTP response to UTF-16");
         }
     }
 

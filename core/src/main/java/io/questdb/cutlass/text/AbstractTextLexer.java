@@ -218,7 +218,7 @@ public abstract class AbstractTextLexer implements Closeable, Mutable {
             if (i > 0) {
                 logRecord.$(',');
             }
-            logRecord.$(fields.getQuick(i));
+            logRecord.$safe(fields.getQuick(i));
         }
         logRecord.$(" ...").$();
 

@@ -106,6 +106,11 @@ public class LineTcpReceiver implements Closeable {
         CairoException.rethrowCleanupFailure(failure);
     }
 
+    @TestOnly
+    public int getAssignedTableCount() {
+        return scheduler != null ? scheduler.getAssignedTableCount() : 0;
+    }
+
     /**
      * The connections that group {@code group}'s dispatcher holds.
      */

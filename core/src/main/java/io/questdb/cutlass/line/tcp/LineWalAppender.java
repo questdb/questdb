@@ -186,7 +186,7 @@ public class LineWalAppender implements QuietCloseable {
                                             .put(columnNameUtf16)
                                             .put(']');
                                 }
-                                writer.addColumn(columnNameUtf16, newColumnType, securityContext);
+                                tud.addColumn(columnNameUtf16, newColumnType, securityContext);
                                 columnWriterIndex = metadata.getWriterIndex(metadata.getColumnIndexQuiet(columnNameUtf16));
                                 // Add the column to metadata cache too
                                 ld.addColumn(columnNameUtf16, columnWriterIndex, newColumnType);
@@ -594,7 +594,7 @@ public class LineWalAppender implements QuietCloseable {
         } catch (CommitFailedException commitFailedException) {
             throw commitFailedException;
         } catch (CairoException th) {
-            LOG.error().$("could not write line protocol measurement [tableName=").$(tud.getTableNameUtf16()).$(", message=").$safe(th.getFlyweightMessage()).$(", trace: ").$((Throwable) th).I$();
+            LOG.error().$("could not write line protocol measurement [tableName=").$safe(tud.getTableNameUtf16()).$(", message=").$safe(th.getFlyweightMessage()).$(", trace: ").$((Throwable) th).I$();
             if (r != null) {
                 r.cancel();
             }
@@ -607,7 +607,7 @@ public class LineWalAppender implements QuietCloseable {
             }
             throw th;
         } catch (Throwable th) {
-            LOG.error().$("could not write line protocol measurement [tableName=").$(tud.getTableNameUtf16()).$(", message=").$safe(th.getMessage()).$(", trace: ").$(th).I$();
+            LOG.error().$("could not write line protocol measurement [tableName=").$safe(tud.getTableNameUtf16()).$(", message=").$safe(th.getMessage()).$(", trace: ").$(th).I$();
             if (r != null) {
                 r.cancel();
             }

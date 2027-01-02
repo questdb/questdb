@@ -285,7 +285,7 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
             // report error to the pipeline entry and continue parsing messages
             pe.getErrorMessageSink().put(errorMessage);
         } else {
-            LOG.error().$(errorMessage).$();
+            LOG.error().$safe(errorMessage).$();
         }
         throw PGMessageProcessingException.INSTANCE;
     }
@@ -349,7 +349,6 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
     public void clearWriters() {
         if (pendingWriters != null) {
             rollbackAndClosePendingWriters();
-            pendingWriters.clear();
         }
     }
 
@@ -370,6 +369,7 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
 
     @Override
     public TableWriterAPI getTableWriterAPI(TableToken tableToken, @NotNull String lockReason) {
+        engine.throwIfDurabilityFailed();
         final int index = pendingWriters.keyIndex(tableToken);
         if (index < 0) {
             return pendingWriters.valueAt(index);
@@ -379,6 +379,7 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
 
     @Override
     public TableWriterAPI getTableWriterAPI(CharSequence tableName, @NotNull String lockReason) {
+        engine.throwIfDurabilityFailed();
         return getTableWriterAPI(engine.verifyTableName(tableName), lockReason);
     }
 
@@ -820,7 +821,7 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
         Utf8String immutableNamedPortal = null;
         PGPipelineEntry parentPreparedStatement = null;
         if (namedPortal != null) {
-            LOG.info().$("create portal [name=").$(namedPortal).I$();
+            LOG.info().$("create portal [name=").$safe(namedPortal).I$();
             // intern the name of the portal, the name will be cached in a list
             immutableNamedPortal = Utf8String.newInstance(namedPortal);
 
@@ -1162,7 +1163,7 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
 
     private void msgParseCreateNamedStatement(Utf8Sequence namedStatement) throws PGMessageProcessingException {
         if (namedStatement != null) {
-            LOG.info().$("create prepared statement [name=").$(namedStatement).I$();
+            LOG.info().$("create prepared statement [name=").$safe(namedStatement).I$();
             int index = namedStatements.keyIndex(namedStatement);
             if (index > -1) {
                 if (namedStatements.size() == namedStatementLimit) {
@@ -1423,8 +1424,8 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
                     } else {
                         // else: do not make a fuss if portal name does not exist
                         LOG.debug()
-                                .$("ignoring non-existent portal [portalName=").$(portalNames.getQuick(i))
-                                .$(", namedStatement=").$(namedStatement)
+                                .$("ignoring non-existent portal [portalName=").$safe(portalNames.getQuick(i))
+                                .$(", namedStatement=").$safe(namedStatement)
                                 .I$();
                     }
                 }
@@ -1447,11 +1448,7 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
     }
 
     private void rollbackAndClosePendingWriters() {
-        for (ObjObjHashMap.Entry<TableToken, TableWriterAPI> pendingWriter : pendingWriters) {
-            final TableWriterAPI m = pendingWriter.value;
-            m.rollback();
-            Misc.free(m);
-        }
+        PGPipelineEntry.rollbackPendingWriters(pendingWriters);
     }
 
     // Returns the select cache key of the SQL text for the current principal. The pipeline entry remembers the key,
@@ -1788,7 +1785,7 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
                 } else {
                     msg = e.getMessage();
                 }
-                LOG.info().$("could not use cached select [error=").$(msg).$(']').$();
+                LOG.info().$("could not use cached select [error=").$safe(msg).$(']').$();
                 pipelineCurrentEntry.clearState();
                 tas.close();
                 return true;

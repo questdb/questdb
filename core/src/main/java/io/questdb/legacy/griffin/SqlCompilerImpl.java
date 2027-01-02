@@ -3575,8 +3575,10 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                 // ran first (refuse) or this runs fully as PRIMARY while the flip's write acquire
                 // waits. The fence is a no-op for pure-OSS deployments (uncontended read lock, static
                 // flag).
+                if (!engine.tryAcquireRoleSwitchPrimaryWriteLock()) {
+                    throw CairoException.readOnlyAccess();
+                }
                 final Lock lock = engine.getRoleSwitchReadLock();
-                lock.lock();
                 try {
                     if (engine.isReadOnlyMode()) {
                         throw CairoException.readOnlyAccess();
@@ -6479,8 +6481,10 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                             if (engine.isReadOnlyMode()) {
                                 throw CairoException.readOnlyAccess();
                             }
+                            if (!engine.tryAcquireRoleSwitchPrimaryWriteLock()) {
+                                throw CairoException.readOnlyAccess();
+                            }
                             final Lock lock = engine.getRoleSwitchReadLock();
-                            lock.lock();
                             try {
                                 if (engine.isReadOnlyMode()) {
                                     throw CairoException.readOnlyAccess();
@@ -7030,11 +7034,28 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                     reporter,
                     configuration.getParquetExportCopyReportFrequencyLines()
             );
-        } catch (CairoException e) {
-            // Close writer, the table will be removed
-            writerAPI = Misc.free(writerAPI);
-            writer = null;
-            throw e;
+        } catch (Throwable th) {
+            if (!isWalEnabled && writer != null && engine.isDurabilityFailed()) {
+                // Keep TableWriter.doClose from truncating column files on a durability-poisoned engine.
+                writer.markDistressed();
+            }
+            // Close writer; the table will be removed, or preserved without an open writer if poisoned.
+            try {
+                Misc.free(writerAPI);
+            } catch (Throwable closeEx) {
+                if (closeEx instanceof Error
+                        && (!(th instanceof Error) || (engine.isDataSyncFailureFatal(closeEx) && !engine.isDataSyncFailureFatal(th)))) {
+                    closeEx.addSuppressed(th);
+                    throw closeEx;
+                }
+                if (closeEx != th && (th.getClass() == CairoException.class || th instanceof CairoError || !(th instanceof FlyweightMessageContainer))) {
+                    th.addSuppressed(closeEx);
+                }
+            } finally {
+                writerAPI = null;
+                writer = null;
+            }
+            throw th;
         } finally {
             if (isWalEnabled) {
                 Misc.free(writerAPI);
@@ -7389,8 +7410,12 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                                         LOG.error().$("could not create table as select [message=").$safe(e instanceof FlyweightMessageContainer
                                                 ? ((FlyweightMessageContainer) e).getFlyweightMessage() : e.getMessage()).I$();
                                     }
-                                    engine.dropTableOrViewOrMatView(path, tableToken);
-                                    engine.unlockTableName(tableToken);
+                                    if (!engine.isDurabilityFailed()) {
+                                        engine.dropTableOrViewOrMatView(path, tableToken);
+                                    }
+                                    if (engine.isDurabilityFailed() && !(e instanceof CairoError)) {
+                                        engine.throwIfDurabilityFailed();
+                                    }
                                     throw e;
                                 }
                                 createTableOp.updateOperationFutureTableToken(tableToken);

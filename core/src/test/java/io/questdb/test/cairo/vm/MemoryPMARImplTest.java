@@ -241,6 +241,58 @@ public class MemoryPMARImplTest {
     }
 
     @Test
+    public void testCloseSkipsTruncationWhenPageReleaseFails() throws Exception {
+        // When releaseCurrentPage() fails during close(true, ...), MemoryPMARImpl must still
+        // unmap and close its fd without truncating the file -- for both data-sync and non-data-sync failures.
+        for (boolean isDataSyncFailure : new boolean[]{true, false}) {
+            TestUtils.assertMemoryLeak(() -> {
+                final long pageSize = Files.PAGE_SIZE;
+                final AtomicBoolean isFailingMsync = new AtomicBoolean();
+                final AtomicInteger truncateCalls = new AtomicInteger();
+                final FilesFacade ff = new TestFilesFacadeImpl() {
+                    @Override
+                    public void msync(long addr, long len, boolean async) {
+                        if (isFailingMsync.compareAndSet(true, false)) {
+                            if (isDataSyncFailure) {
+                                throw CairoException.dataSyncFailure(this, 5, "msync", "injected msync EIO");
+                            }
+                            throw CairoException.critical(5).put("injected msync non-sync failure");
+                        }
+                        super.msync(addr, len, async);
+                    }
+
+                    @Override
+                    public boolean truncate(long fd, long size) {
+                        truncateCalls.incrementAndGet();
+                        return super.truncate(fd, size);
+                    }
+                };
+                final File file = temp.newFile();
+                try (Path path = new Path().of(file.getAbsolutePath())) {
+                    try (MemoryPMARImpl mem = new MemoryPMARImpl((CairoConfiguration) null)) {
+                        mem.of(ff, path.$(), pageSize, MemoryTag.MMAP_DEFAULT, CairoConfiguration.O_NONE);
+                        mem.setCommitMode(CommitMode.SYNC);
+                        mem.putLong(42L);
+                        isFailingMsync.set(true);
+                        try {
+                            mem.close(true, Vm.TRUNCATE_TO_POINTER);
+                            Assert.fail("expected msync failure during close");
+                        } catch (CairoException e) {
+                            TestUtils.assertContains(
+                                    e.getFlyweightMessage(),
+                                    isDataSyncFailure ? "injected msync EIO" : "injected msync non-sync failure"
+                            );
+                        }
+                        Assert.assertEquals("fd must be closed after page release failure", -1L, mem.getFd());
+                    }
+                }
+                Assert.assertEquals("close must not truncate after page release failure", 0, truncateCalls.get());
+                Assert.assertEquals("file size must remain un-truncated at full page size", pageSize, file.length());
+            });
+        }
+    }
+
+    @Test
     public void testFailedJumpKeepsAppendOffset() throws Exception {
         // A jump to another page that cannot map it releases the current page and stays where it was. A put
         // without a jump maps the page back and writes at the append offset, also an int across the page end.

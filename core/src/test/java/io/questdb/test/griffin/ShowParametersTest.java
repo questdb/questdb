@@ -24,10 +24,80 @@
 
 package io.questdb.test.griffin;
 
+import io.questdb.ConfigPropertyKey;
+import io.questdb.ConfigPropertyValue;
+import io.questdb.ConfigPropertyValueImpl;
+import io.questdb.PropertyKey;
+import io.questdb.std.ObjObjHashMap;
 import io.questdb.test.AbstractCairoTest;
+import org.junit.Assert;
 import org.junit.Test;
 
 public class ShowParametersTest extends AbstractCairoTest {
+
+    @Test
+    public void testExternalValueSourceAndValueLevelSensitivity() throws Exception {
+        final ObjObjHashMap<ConfigPropertyKey, ConfigPropertyValue> allPairs = configuration.getAllPairs();
+        Assert.assertNotNull(allPairs);
+        final ConfigPropertyKey defaultExternalKey = PropertyKey.CAIRO_COMMIT_LAG;
+        final ConfigPropertyKey customExternalSecretKey = PropertyKey.CAIRO_MAX_UNCOMMITTED_ROWS;
+        final ConfigPropertyValue origDefault = allPairs.get(defaultExternalKey);
+        final ConfigPropertyValue origCustom = allPairs.get(customExternalSecretKey);
+        try {
+            allPairs.put(
+                    defaultExternalKey,
+                    new ConfigPropertyValueImpl("123456", ConfigPropertyValue.VALUE_SOURCE_EXTERNAL, false)
+            );
+            allPairs.put(
+                    customExternalSecretKey,
+                    new ConfigPropertyValue() {
+                        @Override
+                        public String getValue() {
+                            return "secret-override";
+                        }
+
+                        @Override
+                        public int getValueSource() {
+                            return VALUE_SOURCE_EXTERNAL;
+                        }
+
+                        @Override
+                        public CharSequence getValueSourceName() {
+                            return "external:scoped";
+                        }
+
+                        @Override
+                        public boolean isDynamic() {
+                            return true;
+                        }
+
+                        @Override
+                        public boolean isSensitive() {
+                            return true;
+                        }
+                    }
+            );
+
+            assertQuery("(show parameters) where property_path in ('cairo.commit.lag', 'cairo.max.uncommitted.rows') order by property_path")
+                    .ddl(null)
+                    .returns("""
+                            property_path\tenv_var_name\tvalue\tvalue_source\tsensitive\treloadable
+                            cairo.commit.lag\tQDB_CAIRO_COMMIT_LAG\t123456\texternal\tfalse\tfalse
+                            cairo.max.uncommitted.rows\tQDB_CAIRO_MAX_UNCOMMITTED_ROWS\t****\texternal:scoped\ttrue\ttrue
+                            """);
+        } finally {
+            if (origDefault != null) {
+                allPairs.put(defaultExternalKey, origDefault);
+            } else {
+                allPairs.remove(defaultExternalKey);
+            }
+            if (origCustom != null) {
+                allPairs.put(customExternalSecretKey, origCustom);
+            } else {
+                allPairs.remove(customExternalSecretKey);
+            }
+        }
+    }
 
     @Test
     public void testSmoke() throws Exception {

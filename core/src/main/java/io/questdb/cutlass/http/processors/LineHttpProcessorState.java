@@ -43,11 +43,16 @@ import io.questdb.log.LogRecord;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
 import io.questdb.std.QuietCloseable;
+import io.questdb.std.Trimmable;
 import io.questdb.std.Unsafe;
 import io.questdb.std.WeakClosableObjectPool;
 import io.questdb.std.Zip;
 import io.questdb.std.str.StringSink;
+import io.questdb.std.str.Utf16Sink;
+import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8Sink;
+import io.questdb.std.str.Utf8s;
+import org.jetbrains.annotations.Nullable;
 
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicLong;
@@ -62,7 +67,13 @@ public class LineHttpProcessorState implements QuietCloseable, ConnectionAware {
     @SuppressWarnings("FieldMayBeFinal")
     private static Log LOG = LogFactory.getLog(LineHttpProcessorState.class);
     private final LineWalAppender appender;
-    private final StringSink error = new StringSink();
+    private final StringSink error = new StringSink() {
+        @Override
+        public Utf16Sink put(@Nullable Utf8Sequence us) {
+            Utf8s.utf8ToUtf16OrPutSafe(us, this);
+            return this;
+        }
+    };
     private final LineHttpTudCache ilpTudCache;
     private final boolean logMessageOnError;
     private final int maxResponseErrorMessageLength;
@@ -122,24 +133,30 @@ public class LineHttpProcessorState implements QuietCloseable, ConnectionAware {
     }
 
     public void clear() {
-        ilpTudCache.clear();
-        recvBuffer.clear();
-        error.clear();
-        currentStatus = Status.OK;
-        errorLine = 0;
-        line = 0;
-        sendStatus = SendStatus.NONE;
-        cleanupGzip();
+        try {
+            ilpTudCache.clear();
+        } finally {
+            recvBuffer.clear();
+            error.clearAndTrim(Trimmable.MAX_RETAINED_CAPACITY);
+            currentStatus = Status.OK;
+            errorLine = 0;
+            line = 0;
+            sendStatus = SendStatus.NONE;
+            cleanupGzip();
+        }
     }
 
     @Override
     public void close() {
         Misc.free(appender);
         Misc.free(recvBuffer);
-        Misc.free(ilpTudCache);
-        Misc.free(symbolCachePool);
-        Misc.free(parser);
-        cleanupGzip();
+        try {
+            Misc.free(ilpTudCache);
+        } finally {
+            Misc.free(symbolCachePool);
+            Misc.free(parser);
+            cleanupGzip();
+        }
     }
 
     public void commit() {
@@ -243,8 +260,18 @@ public class LineHttpProcessorState implements QuietCloseable, ConnectionAware {
 
     @Override
     public void onDisconnected() {
-        clear();
-        ilpTudCache.reset();
+        Throwable failure = null;
+        try {
+            clear();
+        } catch (Throwable th) {
+            failure = th;
+        }
+        try {
+            ilpTudCache.reset();
+        } catch (Throwable th) {
+            failure = Misc.foldCleanupFailurePreferringError(failure, th);
+        }
+        CairoException.rethrowCleanupFailure(failure);
     }
 
     public void onMessageComplete() {
@@ -372,7 +399,7 @@ public class LineHttpProcessorState implements QuietCloseable, ConnectionAware {
             errorLine = -1;
             error.put("table renamed during request, retry the operation");
             LOG.info().$('[').$(fd).$("] table renamed during request, rejecting with retryable error [errorId=")
-                    .$(ERROR_ID).$('-').$(errorId).I$();
+                    .$safe(ERROR_ID).$('-').$(errorId).I$();
             return Status.TABLE_SCHEMA_CHANGED;
         } else {
             error.put(", error: ").put(ex.getClass().getCanonicalName());
@@ -380,8 +407,8 @@ public class LineHttpProcessorState implements QuietCloseable, ConnectionAware {
             status = Status.INTERNAL_ERROR;
         }
 
-        errorRec.$('[').$(fd).$("] could not commit [table=").$(parser.getMeasurementName())
-                .$(", errorId=").$(ERROR_ID).$('-').$(errorId)
+        errorRec.$('[').$(fd).$("] could not commit [table=").$safe(parser.getMeasurementName())
+                .$(", errorId=").$safe(ERROR_ID).$('-').$(errorId)
                 .$(", ex=").$safe(ex.getMessage())
                 .I$();
         return status;
@@ -406,10 +433,6 @@ public class LineHttpProcessorState implements QuietCloseable, ConnectionAware {
                 break;
             case INVALID_FIELD_VALUE:
                 error.put(": Could not parse entire line, field value is invalid. Field: ")
-                        .put(parser.getLastEntityName()).put("; value: ").put(parser.getErrorFieldValue());
-                break;
-            case INVALID_TAG_VALUE:
-                error.put(": Could not parse entire line, tag value is invalid. Tag: ")
                         .put(parser.getLastEntityName()).put("; value: ").put(parser.getErrorFieldValue());
                 break;
             case INVALID_COLUMN_NAME:
@@ -443,13 +466,13 @@ public class LineHttpProcessorState implements QuietCloseable, ConnectionAware {
         errorId = ERROR_COUNT.incrementAndGet();
         final LogRecord errorRec = ex.isCritical() ? LOG.critical() : LOG.error();
         errorRec
-                .$('[').$(fd).$("] could not process line data 4 [table=").$(parser.getMeasurementName())
-                .$(", errorId=").$(ERROR_ID).$('-').$(errorId)
+                .$('[').$(fd).$("] could not process line data 4 [table=").$safe(parser.getMeasurementName())
+                .$(", errorId=").$safe(ERROR_ID).$('-').$(errorId)
                 .$(", errno=").$(ex.getErrno());
         if (logMessageOnError) {
             errorRec.$(", mangledLine=`").$safe(recvBuffer.getBufStartOfMeasurement(), getErrorLogLineHi(parser)).$('`');
         }
-        errorRec.$(", ex=").$(ex.getFlyweightMessage()).I$();
+        errorRec.$(", ex=").$safe(ex.getFlyweightMessage()).I$();
 
         error.put("write error: ").put(parser.getMeasurementName())
                 .put(", errno: ").put(ex.getErrno())
@@ -460,14 +483,17 @@ public class LineHttpProcessorState implements QuietCloseable, ConnectionAware {
             // without user action: the client retries
             return Status.MANAGED_ZONE_REFUSAL;
         }
+        if (ex.isMalformedUtf8()) {
+            return Status.PARSE_ERROR;
+        }
         return ex.isAuthorizationError() ? Status.SECURITY_ERROR : Status.INTERNAL_ERROR;
     }
 
     private Status handleUnknownParseError(Throwable ex) {
         errorId = ERROR_COUNT.incrementAndGet();
         final LogRecord errorRec = LOG.critical()
-                .$('[').$(fd).$("] could not process line data 3 [table=").$(parser.getMeasurementName())
-                .$(", errorId=").$(ERROR_ID).$('-').$(errorId);
+                .$('[').$(fd).$("] could not process line data 3 [table=").$safe(parser.getMeasurementName())
+                .$(", errorId=").$safe(ERROR_ID).$('-').$(errorId);
         if (logMessageOnError) {
             errorRec.$(", mangledLine=`").$safe(recvBuffer.getBufStartOfMeasurement(), getErrorLogLineHi(parser)).$('`');
         }
@@ -486,7 +512,7 @@ public class LineHttpProcessorState implements QuietCloseable, ConnectionAware {
     private void logError(LineTcpParser parser, int errorPos, boolean isError) {
         errorId = ERROR_COUNT.incrementAndGet();
         final LogRecord errorRec = isError ? LOG.error() : LOG.info();
-        errorRec.$("parse error [errorId=").$(ERROR_ID).$('-').$(errorId)
+        errorRec.$("parse error [errorId=").$safe(ERROR_ID).$('-').$(errorId)
                 .$(", table=").$safe(parser.getMeasurementName())
                 .$(", line=").$(errorLine)
                 .$(", error=").$safe(error.subSequence(errorPos, error.length()))
@@ -499,7 +525,7 @@ public class LineHttpProcessorState implements QuietCloseable, ConnectionAware {
 
     private void logError() {
         errorId = ERROR_COUNT.incrementAndGet();
-        LOG.error().$("parse error [errorId=").$(ERROR_ID).$('-').$(errorId)
+        LOG.error().$("parse error [errorId=").$safe(ERROR_ID).$('-').$(errorId)
                 .$(", error=").$safe(error)
                 .$(", fd=").$(fd)
                 .I$();

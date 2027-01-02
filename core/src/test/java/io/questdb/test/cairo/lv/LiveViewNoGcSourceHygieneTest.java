@@ -342,13 +342,13 @@ public class LiveViewNoGcSourceHygieneTest {
     // deliberately: the fence clears two distinct dirty flags, and nothing but the object each
     // one lives on tells them apart. JOB_WINDOW_STATE_CLEAR pins windowStateDirty, the job's own
     // field, and INSTANCE_PARAMETER pins the LiveViewInstance type so the check can read the
-    // fence's instance reference out of its declaration. Every other identifier - the lock local,
-    // the parameters, the engine field - the check reads out of the source rather than pinning.
+    // fence's instance reference out of its declaration. Every other identifier - the parameters,
+    // the engine field - the check reads out of the source rather than pinning.
     // assertSpecializedCommit() orders them.
+    private static final Pattern BRACE = Pattern.compile("[{}]");
     private static final Pattern CALLBACK_PARAMETER = Pattern.compile(
             "\\b(?:Callable|Consumer|Function|Runnable|Supplier)\\b"
     );
-    private static final Pattern FINALLY_BLOCK = Pattern.compile("\\}\\s*finally\\s*\\{");
     private static final Pattern INSTANCE_PARAMETER = Pattern.compile(
             "\\b(?:[A-Za-z_$][A-Za-z0-9_$]*\\s*\\.\\s*)*LiveViewInstance\\s+([A-Za-z_$][A-Za-z0-9_$]*)\\b"
     );
@@ -360,11 +360,7 @@ public class LiveViewNoGcSourceHygieneTest {
     private static final Pattern MINT_OBSERVER_CALL = Pattern.compile(
             "\\bfireRoleSwitchMintObserver\\s*\\(\\s*\\)\\s*;"
     );
-    private static final Pattern ROLE_SWITCH_READ_LOCK = Pattern.compile(
-            "(?:\\bfinal\\s+)?(?:[A-Za-z_$][A-Za-z0-9_$.]*\\s+)?([A-Za-z_$][A-Za-z0-9_$]*)\\s*=\\s*"
-                    + "(?:[A-Za-z_$][A-Za-z0-9_$.]*\\s*\\.\\s*)?getRoleSwitchReadLock\\s*\\(\\s*\\)\\s*;"
-    );
-    private static final Pattern TRY_BLOCK = Pattern.compile("\\btry\\s*\\{");
+    private static final Pattern ROLE_SWITCH_LOCK = Pattern.compile("\\b\\w*RoleSwitch\\w*Lock\\s*\\(");
     private static final Pattern STATIC_FINAL = Pattern.compile("\\bstatic\\s+final\\b");
     private static final Pattern TYPE_DECLARATION = Pattern.compile(
             "\\b(?:class|enum|interface|record)\\s+[A-Za-z_$][A-Za-z0-9_$]*[^;{]*\\{"
@@ -844,16 +840,10 @@ public class LiveViewNoGcSourceHygieneTest {
     @Test
     public void testSpecializedCommitFenceSelfCoverage() {
         final String fencedBody = """
-                final Lock lock = engine.getRoleSwitchReadLock();
-                lock.lock();
-                try {
-                    engine.fireRoleSwitchMintObserver();
-                    walWriter.commitLiveView(seqTxn);
-                    windowStateDirty = false;
-                    instance.setWindowStateDirty(false);
-                } finally {
-                    lock.unlock();
-                }
+                engine.fireRoleSwitchMintObserver();
+                walWriter.commitLiveView(seqTxn);
+                windowStateDirty = false;
+                instance.setWindowStateDirty(false);
                 """;
         assertSpecializedCommitAccepted(specializedCommitSource(fencedBody));
         // A behaviour-preserving rename of every identifier the fence touches - declaration and
@@ -861,16 +851,10 @@ public class LiveViewNoGcSourceHygieneTest {
         assertSpecializedCommitAccepted(specializedCommitSource(
                 "private void " + FENCE_NAME + "(LiveViewInstance view, WalWriter writer, long txn)",
                 """
-                        final Lock roleSwitchReadLock = this.cairoEngine.getRoleSwitchReadLock();
-                        roleSwitchReadLock.lock();
-                        try {
-                            this.cairoEngine.fireRoleSwitchMintObserver();
-                            writer.commitLiveView(txn);
-                            this.windowStateDirty = false;
-                            view.setWindowStateDirty(false);
-                        } finally {
-                            roleSwitchReadLock.unlock();
-                        }
+                        this.cairoEngine.fireRoleSwitchMintObserver();
+                        writer.commitLiveView(txn);
+                        this.windowStateDirty = false;
+                        view.setWindowStateDirty(false);
                         """,
                 "private void drain() { " + FENCE_NAME + "(view, writer, txn); }"
         ));
@@ -885,68 +869,55 @@ public class LiveViewNoGcSourceHygieneTest {
                         """
         ));
 
-        // The commit itself escapes the read lock.
-        assertSpecializedCommitRejected(specializedCommitSource("""
-                walWriter.commitLiveView(seqTxn);
-                final Lock lock = engine.getRoleSwitchReadLock();
-                lock.lock();
-                try {
-                    engine.fireRoleSwitchMintObserver();
-                    windowStateDirty = false;
-                    instance.setWindowStateDirty(false);
-                } finally {
-                    lock.unlock();
-                }
-                """));
-        // The fence clears the job's dirty flag after it releases the lock.
+        // The fence takes the role-switch read lock, which deadlocks with DROP LIVE VIEW and a demote.
         assertSpecializedCommitRejected(specializedCommitSource("""
                 final Lock lock = engine.getRoleSwitchReadLock();
                 lock.lock();
                 try {
                     engine.fireRoleSwitchMintObserver();
                     walWriter.commitLiveView(seqTxn);
+                    windowStateDirty = false;
                     instance.setWindowStateDirty(false);
                 } finally {
                     lock.unlock();
                 }
+                """));
+        // The fence clears the job's dirty flag before the commit, which can still fail.
+        assertSpecializedCommitRejected(specializedCommitSource("""
+                engine.fireRoleSwitchMintObserver();
                 windowStateDirty = false;
-                """));
-        // The fence clears the instance's dirty flag after it releases the lock.
-        assertSpecializedCommitRejected(specializedCommitSource("""
-                final Lock lock = engine.getRoleSwitchReadLock();
-                lock.lock();
-                try {
-                    engine.fireRoleSwitchMintObserver();
-                    walWriter.commitLiveView(seqTxn);
-                    windowStateDirty = false;
-                } finally {
-                    lock.unlock();
-                }
+                walWriter.commitLiveView(seqTxn);
                 instance.setWindowStateDirty(false);
                 """));
-        // The release is not in a finally, so a throwing commit leaks the lock.
+        // The fence clears the instance's dirty flag before the commit, which can still fail.
         assertSpecializedCommitRejected(specializedCommitSource("""
-                final Lock lock = engine.getRoleSwitchReadLock();
-                lock.lock();
+                engine.fireRoleSwitchMintObserver();
+                instance.setWindowStateDirty(false);
+                walWriter.commitLiveView(seqTxn);
+                windowStateDirty = false;
+                """));
+        // The clears sit in a finally, so a throwing commit clears them too.
+        assertSpecializedCommitRejected(specializedCommitSource("""
+                engine.fireRoleSwitchMintObserver();
                 try {
-                    engine.fireRoleSwitchMintObserver();
                     walWriter.commitLiveView(seqTxn);
+                } finally {
                     windowStateDirty = false;
                     instance.setWindowStateDirty(false);
-                    lock.unlock();
                 }
                 """));
-        // The mint observer no longer fires under the lock.
+        // The mint observer no longer fires.
         assertSpecializedCommitRejected(specializedCommitSource("""
-                final Lock lock = engine.getRoleSwitchReadLock();
-                lock.lock();
-                try {
-                    walWriter.commitLiveView(seqTxn);
-                    windowStateDirty = false;
-                    instance.setWindowStateDirty(false);
-                } finally {
-                    lock.unlock();
-                }
+                walWriter.commitLiveView(seqTxn);
+                windowStateDirty = false;
+                instance.setWindowStateDirty(false);
+                """));
+        // The mint observer fires after the commit.
+        assertSpecializedCommitRejected(specializedCommitSource("""
+                walWriter.commitLiveView(seqTxn);
+                engine.fireRoleSwitchMintObserver();
+                windowStateDirty = false;
+                instance.setWindowStateDirty(false);
                 """));
         // A second, unfenced commit path opens elsewhere in the class.
         assertSpecializedCommitRejected(specializedCommitSource(
@@ -963,7 +934,7 @@ public class LiveViewNoGcSourceHygieneTest {
                 fencedBody,
                 "private void drain() { }"
         ));
-        // The fence takes a callback, so its caller decides what runs under the lock.
+        // The fence takes a callback, so its caller decides what runs inside it.
         assertSpecializedCommitRejected(specializedCommitSource(
                 "private void commitLiveViewFenced(LiveViewInstance instance, WalWriter walWriter, "
                         + "long seqTxn, Runnable after)",
@@ -974,59 +945,26 @@ public class LiveViewNoGcSourceHygieneTest {
         // the instance it was handed, which is a different object whenever the two disagree, so
         // the committing instance still believes it must rebuild rows that are already durable.
         assertSpecializedCommitRejected(specializedCommitSource("""
-                final Lock lock = engine.getRoleSwitchReadLock();
-                lock.lock();
-                try {
-                    engine.fireRoleSwitchMintObserver();
-                    walWriter.commitLiveView(seqTxn);
-                    windowStateDirty = false;
-                    this.instance.setWindowStateDirty(false);
-                } finally {
-                    lock.unlock();
-                }
+                engine.fireRoleSwitchMintObserver();
+                walWriter.commitLiveView(seqTxn);
+                windowStateDirty = false;
+                this.instance.setWindowStateDirty(false);
                 """));
         // The fence clears a dirty flag the instance carries instead of the job's own, so the
         // job's stays set.
         assertSpecializedCommitRejected(specializedCommitSource("""
-                final Lock lock = engine.getRoleSwitchReadLock();
-                lock.lock();
-                try {
-                    engine.fireRoleSwitchMintObserver();
-                    walWriter.commitLiveView(seqTxn);
-                    instance.windowStateDirty = false;
-                    instance.setWindowStateDirty(false);
-                } finally {
-                    lock.unlock();
-                }
+                engine.fireRoleSwitchMintObserver();
+                walWriter.commitLiveView(seqTxn);
+                instance.windowStateDirty = false;
+                instance.setWindowStateDirty(false);
                 """));
-        // The release sits below the finally block rather than inside it, so a throwing commit
-        // leaks the read lock.
-        assertSpecializedCommitRejected(specializedCommitSource("""
-                final Lock lock = engine.getRoleSwitchReadLock();
-                lock.lock();
-                try {
-                    engine.fireRoleSwitchMintObserver();
-                    walWriter.commitLiveView(seqTxn);
-                    windowStateDirty = false;
-                    instance.setWindowStateDirty(false);
-                } finally {
-                    engine.getConfiguration();
-                }
-                lock.unlock();
-                """));
-        // A second commit opens inside the fence itself, above the acquisition.
+        // A second commit opens inside the fence itself, above the mint observer.
         assertSpecializedCommitRejected(specializedCommitSource("""
                 walWriter.commitLiveView(seqTxn);
-                final Lock lock = engine.getRoleSwitchReadLock();
-                lock.lock();
-                try {
-                    engine.fireRoleSwitchMintObserver();
-                    walWriter.commitLiveView(seqTxn);
-                    windowStateDirty = false;
-                    instance.setWindowStateDirty(false);
-                } finally {
-                    lock.unlock();
-                }
+                engine.fireRoleSwitchMintObserver();
+                walWriter.commitLiveView(seqTxn);
+                windowStateDirty = false;
+                instance.setWindowStateDirty(false);
                 """));
     }
 
@@ -1692,13 +1630,14 @@ public class LiveViewNoGcSourceHygieneTest {
     }
 
     /**
-     * Pins the shape of one specialized commit fence: the job reads the role-switch read
-     * lock into a local, takes it, fires the mint observer, commits through
-     * {@code writerCommitMethod}, clears both window-state dirty flags while it still holds
-     * the lock, and releases the lock from inside a {@code finally}.
+     * Pins the shape of one specialized commit fence: the job fires the mint observer, commits
+     * through {@code writerCommitMethod}, and clears both window-state dirty flags right after the
+     * commit, in the same block, so that a failed commit leaves them set. The fence takes no
+     * role-switch lock: the refresh turn holds the view's refresh latch, which DROP LIVE VIEW waits
+     * for under that lock, so the lock would deadlock with a demote. A demote waits for the latch.
      * <p>
      * The check matches token patterns rather than verbatim statements, so renaming the
-     * local, the parameters or the engine field, or qualifying a field with {@code this.},
+     * parameters or the engine field, or qualifying a field with {@code this.},
      * leaves it green. Both dirty-flag clears keep their receiver, though: the job's flag
      * takes a bare or {@code this.}-qualified assignment, and the instance's takes the very
      * reference the declaration binds the {@code LiveViewInstance} to. A fence that clears
@@ -1706,8 +1645,8 @@ public class LiveViewNoGcSourceHygieneTest {
      * <p>
      * It counts no call sites. In their place it asserts the two properties a call site can
      * actually break: every {@code writerCommitMethod} call in the file sits inside this
-     * fence, and inside its lock - no commit escapes the role-switch read lock - and at
-     * least one caller still reaches the fence, so an orphaned fence still shows up.
+     * fence, after its mint observer, and at least one caller still reaches the fence, so an
+     * orphaned fence still shows up.
      */
     private static void assertSpecializedCommit(
             Path file,
@@ -1743,50 +1682,27 @@ public class LiveViewNoGcSourceHygieneTest {
         );
 
         final String body = singleLine(code.substring(found.openBrace, found.closeBrace + 1));
-        final Matcher acquisition = ROLE_SWITCH_READ_LOCK.matcher(body);
-        Assert.assertTrue(
-                "commit fence " + methodName + " must read the role-switch read lock into a local: " + body,
-                acquisition.find()
-        );
-        final String lockName = acquisition.group(1);
-        final Pattern lockCall = Pattern.compile(
-                "\\b" + Pattern.quote(lockName) + "\\s*\\.\\s*lock\\s*\\(\\s*\\)\\s*;"
-        );
-        final Pattern unlockCall = Pattern.compile(
-                "\\b" + Pattern.quote(lockName) + "\\s*\\.\\s*unlock\\s*\\(\\s*\\)\\s*;"
+        Assert.assertFalse(
+                "commit fence " + methodName + " must not take a role-switch lock: " + body,
+                ROLE_SWITCH_LOCK.matcher(body).find()
         );
         final Pattern writerCall = Pattern.compile("\\.\\s*" + Pattern.quote(writerCommitMethod) + "\\s*\\(");
 
-        final int locked = matchAfter(body, lockCall, acquisition.end(), methodName).end();
-        int offset = matchAfter(body, TRY_BLOCK, locked, methodName).end();
-        offset = matchAfter(body, MINT_OBSERVER_CALL, offset, methodName).end();
-        final int committed = matchAfter(body, writerCall, offset, methodName).end();
-        final Matcher release = matchAfter(body, FINALLY_BLOCK, committed, methodName);
-        final int released = release.start();
-        // The release sits inside that finally, not merely after it: an unlock below the whole
-        // block leaks the lock on the throwing commit the block exists to cover.
-        final int releaseBlockEnd = findBlockEnd(body, release.end() - 1, methodName);
-        final Matcher unlock = matchAfter(body, unlockCall, released, methodName);
-        Assert.assertTrue(
-                "commit fence " + methodName + " releases the role-switch read lock outside its finally"
-                        + " block, so a throwing commit leaks it: " + body,
-                unlock.end() <= releaseBlockEnd
-        );
+        final int observed = matchAfter(body, MINT_OBSERVER_CALL, 0, methodName).end();
+        final int committed = matchAfter(body, writerCall, observed, methodName).end();
+        final int blockEnd = matchAfter(body, BRACE, committed, methodName).start();
 
-        // Both dirty flags fall between the commit and the release. A clear that escapes the
-        // lock lets a role switch observe durable rows the job still believes it must rebuild.
-        assertWithin(body, JOB_WINDOW_STATE_CLEAR, committed, released, methodName);
-        assertWithin(body, instanceWindowStateClear, committed, released, methodName);
+        // Both dirty flags fall between the commit and the end of its block.
+        assertWithin(body, JOB_WINDOW_STATE_CLEAR, committed, blockEnd, methodName);
+        assertWithin(body, instanceWindowStateClear, committed, blockEnd, methodName);
 
-        // Every commit the fence itself makes runs under the lock. Sitting inside the method is
-        // not enough: a call above the acquisition or below the release commits unfenced from
-        // within the fence.
+        // Every commit the fence itself makes comes after the mint observer.
         final Matcher fencedCommit = writerCall.matcher(body);
         while (fencedCommit.find()) {
             Assert.assertTrue(
                     "commit fence " + methodName + " calls " + writerCommitMethod
-                            + " outside the role-switch read lock: " + body,
-                    fencedCommit.start() >= locked && fencedCommit.end() <= released
+                            + " before the mint observer: " + body,
+                    fencedCommit.start() >= observed
             );
         }
 
@@ -1816,27 +1732,6 @@ public class LiveViewNoGcSourceHygieneTest {
     }
 
     /**
-     * Returns the offset of the brace that closes the block opening at {@code openBrace}. The
-     * caller has already stripped comments and literals, so counting braces is exact here.
-     */
-    private static int findBlockEnd(String body, int openBrace, String methodName) {
-        int depth = 0;
-        for (int i = openBrace, n = body.length(); i < n; i++) {
-            final char c = body.charAt(i);
-            if (c == '{') {
-                depth++;
-            } else if (c == '}') {
-                depth--;
-                if (depth == 0) {
-                    return i;
-                }
-            }
-        }
-        Assert.fail("unbalanced block in " + methodName + ": " + body);
-        return -1;
-    }
-
-    /**
      * Asserts the first match at or after {@code offset} and hands the matcher back, so the
      * caller can chain the next fragment off its end and pin the order without pinning text.
      */
@@ -1851,7 +1746,7 @@ public class LiveViewNoGcSourceHygieneTest {
 
     /**
      * Asserts the fragment appears in {@code [from, to)} - the window this check uses for the
-     * region the fence still holds the lock over.
+     * rest of the block after the commit.
      */
     private static void assertWithin(String body, Pattern pattern, int from, int to, String methodName) {
         final Matcher matcher = pattern.matcher(body);
@@ -1860,7 +1755,7 @@ public class LiveViewNoGcSourceHygieneTest {
                 matcher.find(from)
         );
         Assert.assertTrue(
-                "fragment /" + pattern.pattern() + "/ escapes the role-switch read lock in "
+                "fragment /" + pattern.pattern() + "/ is not in the block of the commit in "
                         + methodName + ": " + body,
                 matcher.end() <= to
         );

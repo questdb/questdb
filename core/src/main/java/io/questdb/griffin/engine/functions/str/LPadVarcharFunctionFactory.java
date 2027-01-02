@@ -128,13 +128,17 @@ public class LPadVarcharFunctionFactory implements FallibleFunctionFactory {
                 sink.clear();
 
                 final int length = Utf8s.validateUtf8(str);
+                if (length < 0) {
+                    return null;
+                }
                 if (len > length) {
                     for (int i = 0; i < (len - length); i++) {
                         sink.put(' ');
                     }
                     sink.put(str);
                 } else {
-                    Utf8s.strCpy(str, 0, len, sink);
+                    final int copied = Utf8s.strCpy(str, 0, len, sink);
+                    assert copied >= 0;
                 }
                 return sink;
             }

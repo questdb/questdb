@@ -550,9 +550,9 @@ public class WorkerPool implements Closeable {
             int spawnedWorkerCount = 0;
             try {
                 if (log != null) {
-                    final LogRecord record = log.info().$("worker pool configured [pool=").$(poolName)
+                    final LogRecord record = log.info().$("worker pool configured [pool=").$safe(poolName)
                             .$(", workers=").$(workerCount)
-                            .$(", mode=").$(mode.name());
+                            .$(", mode=").$safe(mode.name());
                     if (groupCount > 1) {
                         record.$(", groups=").$(groupCount);
                     }
@@ -632,7 +632,7 @@ public class WorkerPool implements Closeable {
                     }
                 }
                 if (log != null) {
-                    log.debug().$("worker pool started [pool=").$(poolName).I$();
+                    log.debug().$("worker pool started [pool=").$safe(poolName).I$();
                 }
                 final Runnable beforeStarted = beforeStartedSignalForTesting;
                 if (beforeStarted != null) {
@@ -666,16 +666,6 @@ public class WorkerPool implements Closeable {
         if (max != Long.MIN_VALUE) {
             workerMetrics.update(min, max);
         }
-    }
-
-    private static Throwable addCleanupFailure(@Nullable Throwable primary, Throwable failure) {
-        if (primary == null) {
-            return failure;
-        }
-        if (primary != failure) {
-            primary.addSuppressed(failure);
-        }
-        return primary;
     }
 
     private static void closeInstances(ObjList<Job> jobs) {
@@ -882,9 +872,9 @@ public class WorkerPool implements Closeable {
                         runtimeHaltFailure = fiberRuntimeHaltTimeout(timeoutNanos, undrainedGroup);
                     } else {
                         final String runtimeDescription = describeRuntime(undrainedGroup);
-                        LOG.error().$("timed out waiting for fiber runtime to drain; retaining live pool resources [pool=").$(poolName)
+                        LOG.error().$("timed out waiting for fiber runtime to drain; retaining live pool resources [pool=").$safe(poolName)
                                 .$(", timeout=").$(timeoutNanos / 1_000_000).$("ms")
-                                .$(", ").$(runtimeDescription).I$();
+                                .$(", ").$safe(runtimeDescription).I$();
                     }
                 }
             }
@@ -899,7 +889,7 @@ public class WorkerPool implements Closeable {
                         workerHaltFailure = workerPoolHaltTimeout(timeoutNanos, isStartComplete);
                     } else {
                         LOG.error().$("timed out waiting for worker pool to ").$(isStartComplete ? "halt" : "start")
-                                .$("; retaining live pool resources [pool=").$(poolName)
+                                .$("; retaining live pool resources [pool=").$safe(poolName)
                                 .$(", timeout=").$(timeoutNanos / 1_000_000).$("ms").I$();
                     }
                 }
@@ -932,8 +922,8 @@ public class WorkerPool implements Closeable {
         if (System.nanoTime() - nextStallLogNanos < 0) {
             return nextStallLogNanos;
         }
-        LOG.error().$("still waiting for worker pool to ").$(stage)
-                .$(" [pool=").$(poolName)
+        LOG.error().$("still waiting for worker pool to ").$safe(stage)
+                .$(" [pool=").$safe(poolName)
                 .$(", waited=").$((System.nanoTime() - startNanos) / 1_000_000).$("ms").I$();
         return nextStallLogNanos + DEFAULT_HALT_TIMEOUT_NANOS;
     }
@@ -947,7 +937,7 @@ public class WorkerPool implements Closeable {
             try {
                 dynamicFiberConfiguration.setFiberConfigurationListener(null);
             } catch (Throwable th) {
-                cleanupFailure = addCleanupFailure(cleanupFailure, th);
+                cleanupFailure = Misc.foldCleanupFailurePreferringError(cleanupFailure, th);
             }
         }
         for (int g = 0, n = fiberRuntimes.size(); g < n; g++) {
@@ -955,12 +945,12 @@ public class WorkerPool implements Closeable {
             try {
                 runtime.closeAfterDrained();
             } catch (Throwable th) {
-                cleanupFailure = addCleanupFailure(cleanupFailure, th);
+                cleanupFailure = Misc.foldCleanupFailurePreferringError(cleanupFailure, th);
             }
             try {
                 metrics.fiberMetrics().unregister(runtime);
             } catch (Throwable th) {
-                cleanupFailure = addCleanupFailure(cleanupFailure, th);
+                cleanupFailure = Misc.foldCleanupFailurePreferringError(cleanupFailure, th);
             }
         }
         closeInstances(assignedJobs);
@@ -968,7 +958,7 @@ public class WorkerPool implements Closeable {
             workers.clear(); // Worker is not closable
         }
         // the pool close()s only what freeOnExit() handed over; its own jobs released via closeInstance() above
-        return Misc.freeObjListIfCloseableBestEffort(cleanupFailure, freeOnExit);
+        return Misc.freeObjListIfCloseableBestEffortPreferringError(cleanupFailure, freeOnExit);
     }
 
     // Undoes construction for the runtimes created before the failure, which can be fewer than

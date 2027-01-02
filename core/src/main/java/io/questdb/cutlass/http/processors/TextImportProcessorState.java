@@ -59,14 +59,17 @@ public class TextImportProcessorState implements Mutable, Closeable {
         analysed = false;
         json = false;
         state = STATE_OK;
-        textLoader.clear();
         errorMessage = null;
+        textLoader.clear();
     }
 
     @Override
     public void close() {
-        clear();
-        textLoader = Misc.free(textLoader);
+        try {
+            clear();
+        } finally {
+            textLoader = Misc.free(textLoader);
+        }
     }
 
     void snapshotStateAndCloseWriter() {

@@ -1237,15 +1237,16 @@ public class PartitionCompactionScanJob extends SynchronizedJob implements Close
             return;
         }
         sidecarName.clear();
-        Utf8s.utf8ToUtf16Z(pUtf8NameZ, sidecarName);
-        if (Chars.equals(TableUtils.PARQUET_PARTITION_NAME, sidecarName)
-                || Chars.equals(TableUtils.PARQUET_METADATA_FILE_NAME, sidecarName)
-                || Chars.equals(TableUtils.PARQUET_PARTITION_STAGING_NAME, sidecarName)
-                || Chars.equals(TableUtils.PARQUET_METADATA_STAGING_FILE_NAME, sidecarName)) {
-            return;
-        }
-        if (type != Files.DT_DIR && TableUtils.isSupersededIndexFile(sidecarName, sidecarMetadata, sidecarColumnVersionReader, sidecarPartitionTimestamp)) {
-            return;
+        if (Utf8s.utf8ToUtf16Z(pUtf8NameZ, sidecarName)) {
+            if (Chars.equals(TableUtils.PARQUET_PARTITION_NAME, sidecarName)
+                    || Chars.equals(TableUtils.PARQUET_METADATA_FILE_NAME, sidecarName)
+                    || Chars.equals(TableUtils.PARQUET_PARTITION_STAGING_NAME, sidecarName)
+                    || Chars.equals(TableUtils.PARQUET_METADATA_STAGING_FILE_NAME, sidecarName)) {
+                return;
+            }
+            if (type != Files.DT_DIR && TableUtils.isSupersededIndexFile(sidecarName, sidecarMetadata, sidecarColumnVersionReader, sidecarPartitionTimestamp)) {
+                return;
+            }
         }
         path.trimTo(sidecarSrcLen).concat(pUtf8NameZ).$();
         other.trimTo(sidecarDstLen).concat(pUtf8NameZ).$();
@@ -2094,7 +2095,7 @@ public class PartitionCompactionScanJob extends SynchronizedJob implements Close
             }
         }
         final long partitionTimestamp = targetTimestamp == IN_FLIGHT_WHOLE_RUN_TARGET ? logicalPartitionTimestamp : targetTimestamp;
-        LOG.info().$(what).$(" handed over [table=").$(tableToken)
+        LOG.info().$safe(what).$(" handed over [table=").$(tableToken)
                 .$(", partition=").$ts(timestampDriver, partitionTimestamp)
                 .$(", appliedInline=").$(applied)
                 .I$();

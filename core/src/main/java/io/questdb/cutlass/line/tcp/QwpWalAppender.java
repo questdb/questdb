@@ -224,7 +224,7 @@ public class QwpWalAppender implements QuietCloseable {
         }
         final int columnIndex;
         try {
-            columnIndex = addColumn0(securityContext, writer, metadata, columnName, columnType);
+            columnIndex = addColumn0(securityContext, tud, writer, metadata, columnName, columnType);
         } catch (CairoException e) {
             if (!tableToken.equals(writer.getTableToken())) {
                 throw tableRenamedException(tableToken);
@@ -243,11 +243,15 @@ public class QwpWalAppender implements QuietCloseable {
     // connection the table another connection has just created.
     private static int addColumn0(
             SecurityContext securityContext,
+            WalTableUpdateDetails tud,
             TableWriterAPI writer,
             TableRecordMetadata metadata,
             String columnName,
             int columnType
     ) {
+        if (!tud.isCommitAdmitted()) {
+            throw CairoException.readOnlyAccess();
+        }
         try {
             securityContext.authorizeAlterTableAddColumn(writer.getTableToken());
             // Checked ahead of addColumn(): the column commits before the DDL listener grants it to this owner,
@@ -265,8 +269,11 @@ public class QwpWalAppender implements QuietCloseable {
             }
             return columnIndex;
         }
+        if (!tud.isCommitAdmitted()) {
+            throw CairoException.readOnlyAccess();
+        }
         try {
-            writer.addColumn(columnName, columnType, securityContext);
+            tud.addColumn(columnName, columnType, securityContext);
         } catch (CairoException e) {
             final int columnIndex = metadata.getColumnIndexQuiet(columnName);
             if (columnIndex < 0) {

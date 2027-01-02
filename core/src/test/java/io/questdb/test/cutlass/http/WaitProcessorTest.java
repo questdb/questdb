@@ -24,6 +24,9 @@
 
 package io.questdb.test.cutlass.http;
 
+import io.questdb.cairo.CairoError;
+import io.questdb.cutlass.http.DefaultHttpServerConfiguration;
+import io.questdb.cutlass.http.HttpConnectionContext;
 import io.questdb.cutlass.http.HttpException;
 import io.questdb.cutlass.http.HttpRequestHeader;
 import io.questdb.cutlass.http.HttpRequestProcessor;
@@ -38,7 +41,11 @@ import io.questdb.mp.continuation.FiberRuntime;
 import io.questdb.mp.continuation.FiberRuntimeState;
 import io.questdb.mp.continuation.FiberTask;
 import io.questdb.mp.continuation.LaunchResult;
+import io.questdb.network.IODispatcher;
+import io.questdb.network.IORequestProcessor;
+import io.questdb.network.PlainSocketFactory;
 import io.questdb.std.datetime.millitime.MillisecondClock;
+import io.questdb.test.cairo.DefaultTestCairoConfiguration;
 import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.NotNull;
 import org.junit.Assert;
@@ -47,6 +54,8 @@ import org.junit.Test;
 import org.junit.rules.Timeout;
 
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 public class WaitProcessorTest {
 
@@ -145,6 +154,79 @@ public class WaitProcessorTest {
         processor.close();
 
         Assert.assertEquals("close() must free the retry stranded in the out queue", 1, closed[0]);
+    }
+
+    @Test
+    public void testRunRerunsDisconnectsContextAndRethrowsOnCairoError() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final AtomicReference<HttpConnectionContext> disconnectedContext = new AtomicReference<>();
+            final AtomicInteger disconnectReason = new AtomicInteger(-1);
+            final IODispatcher<HttpConnectionContext> dispatcher = new IODispatcher<>() {
+                @Override
+                public void close() {
+                }
+
+                @Override
+                public void disconnect(HttpConnectionContext context, int reason) {
+                    disconnectedContext.set(context);
+                    disconnectReason.set(reason);
+                }
+
+                @Override
+                public int getConnectionCount() {
+                    return 0;
+                }
+
+                @Override
+                public int getPort() {
+                    return 0;
+                }
+
+                @Override
+                public boolean isListening() {
+                    return false;
+                }
+
+                @Override
+                public boolean processIOQueue(IORequestProcessor<HttpConnectionContext> processor) {
+                    return false;
+                }
+
+                @Override
+                public void registerChannel(HttpConnectionContext context, int operation) {
+                }
+
+                @Override
+                public boolean run(@NotNull WorkerContext workerContext) {
+                    return false;
+                }
+            };
+
+            final CairoError injected = new CairoError("injected tryRerun durability error");
+            final DefaultHttpServerConfiguration httpConfig = new DefaultHttpServerConfiguration(new DefaultTestCairoConfiguration("."));
+            try (
+                    WaitProcessor processor = createProcessor(dispatcher);
+                    HttpConnectionContext context = new HttpConnectionContext(httpConfig, PlainSocketFactory.INSTANCE) {
+                        @Override
+                        public boolean tryRerun(HttpRequestProcessorSelector selector, RescheduleContext rescheduleContext) {
+                            throw injected;
+                        }
+                    }
+            ) {
+                processor.reschedule(context);
+                processor.runSerially();
+                currentTimeMs += 10;
+                processor.runSerially();
+                try {
+                    processor.runReruns(emptySelector);
+                    Assert.fail("expected CairoError from runReruns()");
+                } catch (CairoError expected) {
+                    Assert.assertSame(injected, expected);
+                }
+                Assert.assertSame("throwing tryRerun must disconnect the context instead of orphaning it", context, disconnectedContext.get());
+                Assert.assertEquals(IODispatcher.DISCONNECT_REASON_SERVER_ERROR, disconnectReason.get());
+            }
+        });
     }
 
     @Test
@@ -405,6 +487,11 @@ public class WaitProcessorTest {
 
     @NotNull
     private WaitProcessor createProcessor() {
+        return createProcessor(null);
+    }
+
+    @NotNull
+    private WaitProcessor createProcessor(IODispatcher<HttpConnectionContext> dispatcher) {
         return new WaitProcessor(new WaitProcessorConfiguration() {
             @Override
             public MillisecondClock getClock() {
@@ -430,7 +517,7 @@ public class WaitProcessorTest {
             public long getMaxWaitCapMs() {
                 return 1000;
             }
-        }, null);
+        }, dispatcher);
     }
 
     @NotNull

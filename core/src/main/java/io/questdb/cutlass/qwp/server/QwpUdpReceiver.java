@@ -442,13 +442,17 @@ public class QwpUdpReceiver extends SynchronizedJob implements Closeable {
                     // now also covers a concurrent RENAME: the rename-window
                     // refusal from applyPendingStructureChanges, and a stale
                     // entry whose buffered rows could not be salvaged, both
-                    // surface here the same way. There is no ack on the UDP
-                    // path, so count the datagram dropped and heal on the next
-                    // one. Rows already appended for earlier table blocks stay
-                    // buffered and commit through the normal paths, so keep
-                    // their state bits alongside DATAGRAM_DROPPED. Counted
-                    // separately from parse errors.
-                    droppedStaleTableCount++;
+                    // surface here the same way. Malformed UTF-8 table names
+                    // count as parse errors rather than stale tables. There is
+                    // no ack on the UDP path, so count the datagram dropped and
+                    // heal on the next one. Rows already appended for earlier
+                    // table blocks stay buffered and commit through the normal
+                    // paths, so keep their state bits alongside DATAGRAM_DROPPED.
+                    if (e.isMalformedUtf8()) {
+                        droppedParseErrorCount++;
+                    } else {
+                        droppedStaleTableCount++;
+                    }
                     LOG.error().$("dropping datagram, table update details unavailable: ")
                             .$safe(e.getFlyweightMessage()).$();
                     return datagramState | DATAGRAM_DROPPED;

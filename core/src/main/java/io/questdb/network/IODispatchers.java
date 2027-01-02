@@ -130,7 +130,7 @@ public class IODispatchers {
         final int groupCount = pool.getGroupCount();
         if (groupCount > 1 && configuration.getBindPort() == 0) {
             LOG.advisory().$("not split into worker groups, the server binds to port 0 [who=")
-                    .$(configuration.getDispatcherLogName())
+                    .$safe(configuration.getDispatcherLogName())
                     .$(", groups=").$(groupCount)
                     .I$();
             return 1;

@@ -26,11 +26,14 @@ package io.questdb.network;
 
 import io.questdb.std.FiberLocal;
 import io.questdb.std.FlyweightMessageContainer;
+import io.questdb.std.Trimmable;
 import io.questdb.std.str.CharSink;
 import io.questdb.std.str.Sinkable;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8Sequence;
+import io.questdb.std.str.Utf8s;
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
 
 public class TlsSessionInitFailedException extends Exception implements Sinkable, FlyweightMessageContainer {
     private static final FiberLocal<TlsSessionInitFailedException> tlException = new FiberLocal<>(TlsSessionInitFailedException::new);
@@ -38,7 +41,7 @@ public class TlsSessionInitFailedException extends Exception implements Sinkable
 
     public static TlsSessionInitFailedException instance(CharSequence message) {
         TlsSessionInitFailedException ex = tlException.get();
-        ex.message.clear();
+        ex.message.clearAndTrim(Trimmable.MAX_RETAINED_CAPACITY);
         ex.message.put(message);
         return ex;
     }
@@ -57,8 +60,8 @@ public class TlsSessionInitFailedException extends Exception implements Sinkable
         return this;
     }
 
-    public TlsSessionInitFailedException put(Utf8Sequence us) {
-        message.put(us);
+    public TlsSessionInitFailedException put(@Nullable Utf8Sequence us) {
+        Utf8s.utf8ToUtf16OrPutSafe(us, message);
         return this;
     }
 

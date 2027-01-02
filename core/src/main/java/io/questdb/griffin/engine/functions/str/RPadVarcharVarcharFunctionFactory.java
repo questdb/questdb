@@ -95,6 +95,9 @@ public class RPadVarcharVarcharFunctionFactory implements FallibleFunctionFactor
                         .put(" [maxLength=").put(maxLength)
                         .put(", requiredLength=").put(len).put(']');
             }
+            if (strLength < 0 || fillTextLength < 0) {
+                return null;
+            }
             sink.clear();
 
             if (len > strLength) {
@@ -102,9 +105,11 @@ public class RPadVarcharVarcharFunctionFactory implements FallibleFunctionFactor
                 for (int i = 0, n = (len - strLength) / fillTextLength; i < n; i++) {
                     sink.put(fillText);
                 }
-                Utf8s.strCpy(fillText, 0, (len - strLength) % fillTextLength, sink);
+                final int copied = Utf8s.strCpy(fillText, 0, (len - strLength) % fillTextLength, sink);
+                assert copied >= 0;
             } else {
-                Utf8s.strCpy(str, strLength - len, strLength, sink);
+                final int copied = Utf8s.strCpy(str, strLength - len, strLength, sink);
+                assert copied >= 0;
             }
             return sink;
         }

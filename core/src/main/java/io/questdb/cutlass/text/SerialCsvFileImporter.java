@@ -167,8 +167,11 @@ public final class SerialCsvFileImporter implements Closeable {
             throw TextImportException.instance(CopyImportTask.NO_PHASE, e.getFlyweightMessage(), e.getErrno());
         } finally {
             ff.close(fd);
-            textLoader.clear();
-            Unsafe.free(buf, sqlCopyBufferSize, MemoryTag.NATIVE_IMPORT);
+            try {
+                textLoader.clear();
+            } finally {
+                Unsafe.free(buf, sqlCopyBufferSize, MemoryTag.NATIVE_IMPORT);
+            }
         }
     }
 

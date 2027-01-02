@@ -24,6 +24,7 @@
 
 package io.questdb.log;
 
+import io.questdb.cairo.CairoException;
 import io.questdb.std.Misc;
 import io.questdb.std.Mutable;
 import io.questdb.std.Unsafe;
@@ -32,6 +33,7 @@ import io.questdb.std.str.CharSink;
 import io.questdb.std.str.CharSinkEncoding;
 import io.questdb.std.str.DirectUtf8Sequence;
 import io.questdb.std.str.Sinkable;
+import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf16Sink;
 import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8Sink;
@@ -100,7 +102,7 @@ public class LogRecordUtf8Sink implements Utf8Sink, DirectUtf8Sequence, Sinkable
 
     @Override
     public Utf8Sink put(@Nullable Utf8Sequence us) {
-        if (us != null) {
+        if (us != null && !done) {
             final int rem = (int) (lim - _wptr - EOL_LENGTH);
             final int size = us.size();
             if (rem >= size) {
@@ -186,6 +188,9 @@ public class LogRecordUtf8Sink implements Utf8Sink, DirectUtf8Sequence, Sinkable
 
     @Override
     public Utf8Sink putNonAscii(long lo, long hi) {
+        if (done) {
+            return this;
+        }
         final long rem = (lim - _wptr - EOL_LENGTH);
         final long size = hi - lo;
         if (rem >= size) {
@@ -237,7 +242,14 @@ public class LogRecordUtf8Sink implements Utf8Sink, DirectUtf8Sequence, Sinkable
                 sink.putNonAscii(address, _wptr);
                 break;
             case CharSinkEncoding.UTF16:
-                Utf8s.utf8ToUtf16(address, _wptr, (Utf16Sink) sink);
+                if (sink instanceof StringSink ss) {
+                    Utf8s.utf8ToUtf16OrPutSafe(address, _wptr, ss);
+                } else if (!Utf8s.utf8ToUtf16(address, _wptr, (Utf16Sink) sink)) {
+                    throw CairoException.malformedUtf8()
+                            .put("cannot convert invalid UTF-8 log record to UTF-16 [record=")
+                            .putSafe(address, _wptr)
+                            .put(']');
+                }
                 break;
             default:
                 assert false : "unsupported sink encoding";
@@ -248,6 +260,14 @@ public class LogRecordUtf8Sink implements Utf8Sink, DirectUtf8Sequence, Sinkable
     @Override
     public @NotNull String toString() {
         return Utf8s.stringFromUtf8Bytes(address, _wptr);
+    }
+
+    protected boolean isDone() {
+        return done;
+    }
+
+    protected void setDone(boolean isDone) {
+        done = isDone;
     }
 
     private int utf8CharNeeded(byte b) {

@@ -62,6 +62,7 @@ import io.questdb.std.str.DirectUtf8String;
 import io.questdb.std.str.Path;
 
 import java.io.Closeable;
+import java.util.concurrent.locks.Lock;
 
 public class CairoTextWriter implements Closeable, Mutable {
     public static final int NO_INDEX = -1;
@@ -102,36 +103,47 @@ public class CairoTextWriter implements Closeable, Mutable {
     @Override
     public void clear() {
         otherToTimestampAdapterPool.clear();
-        writer = Misc.free(writer);
-        metadata = null;
-        columnErrorCounts.clear();
-        timestampAdapter = null;
-        writtenLineCount = 0;
-        warnings = TextLoadWarning.NONE;
-        designatedTimestampColumnName = null;
-        designatedTimestampIndex = NO_INDEX;
-        timestampIndex = NO_INDEX;
-        importedTimestampColumnName = null;
-        maxUncommittedRows = -1;
-        o3MaxLag = -1;
-        remapIndex.clear();
-        create = true;
+        try {
+            writer = Misc.free(writer);
+        } finally {
+            writer = null;
+            metadata = null;
+            columnErrorCounts.clear();
+            timestampAdapter = null;
+            writtenLineCount = 0;
+            warnings = TextLoadWarning.NONE;
+            designatedTimestampColumnName = null;
+            designatedTimestampIndex = NO_INDEX;
+            timestampIndex = NO_INDEX;
+            importedTimestampColumnName = null;
+            maxUncommittedRows = -1;
+            o3MaxLag = -1;
+            remapIndex.clear();
+            create = true;
+        }
     }
 
     @Override
     public void close() {
-        clear();
-        ddlMem.close();
+        try {
+            clear();
+        } finally {
+            ddlMem.close();
+        }
     }
 
     public void closeWriter() {
-        writer = Misc.free(writer);
-        metadata = null;
+        try {
+            writer = Misc.free(writer);
+        } finally {
+            writer = null;
+            metadata = null;
+        }
     }
 
     public void commit() {
         if (writer != null) {
-            writer.commit();
+            engine.commitCopiedRows(writer, false, o3MaxLag);
         }
     }
 
@@ -267,7 +279,7 @@ public class CairoTextWriter implements Closeable, Mutable {
 
     private void checkUncommittedRowCount() {
         if (writer != null && maxUncommittedRows > 0 && writer.getUncommittedRowCount() >= maxUncommittedRows) {
-            writer.ic(o3MaxLag);
+            engine.commitCopiedRows(writer, true, o3MaxLag);
         }
     }
 
@@ -277,15 +289,21 @@ public class CairoTextWriter implements Closeable, Mutable {
             SecurityContext securityContext,
             Path path
     ) throws TextException {
-        TableToken tableToken = engine.createTable(
-                securityContext,
-                ddlMem,
-                path,
-                false,
-                tableStructureAdapter.of(names, detectedTypes),
-                false,
-                TableUtils.TABLE_KIND_REGULAR_TABLE
-        );
+        final TableToken tableToken;
+        final Lock lock = engine.acquireWriteFence();
+        try {
+            tableToken = engine.createTable(
+                    securityContext,
+                    ddlMem,
+                    path,
+                    false,
+                    tableStructureAdapter.of(names, detectedTypes),
+                    false,
+                    TableUtils.TABLE_KIND_REGULAR_TABLE
+            );
+        } finally {
+            lock.unlock();
+        }
         this.types = detectedTypes;
         return tableToken;
     }
@@ -371,8 +389,8 @@ public class CairoTextWriter implements Closeable, Mutable {
     }
 
     private void logError(long line, int i, DirectUtf8Sequence dus) {
-        LogRecord logRecord = LOG.error().$("type syntax [type=").$(ColumnType.nameOf(types.getQuick(i).getType())).$("]\n\t");
-        logRecord.$('[').$(line).$(':').$(i).$("] -> ").$(dus).$();
+        LogRecord logRecord = LOG.error().$("type syntax [type=").$safe(ColumnType.nameOf(types.getQuick(i).getType())).$("]\n\t");
+        logRecord.$('[').$(line).$(':').$(i).$("] -> ").$safe(dus).$();
         columnErrorCounts.increment(i);
     }
 
@@ -380,7 +398,7 @@ public class CairoTextWriter implements Closeable, Mutable {
         LOG.info()
                 .$("mis-detected [table=").$safe(tableName)
                 .$(", column=").$(i)
-                .$(", type=").$(ColumnType.nameOf(types.getQuick(i).getType()))
+                .$(", type=").$safe(ColumnType.nameOf(types.getQuick(i).getType()))
                 .$(']').$();
     }
 
@@ -484,8 +502,14 @@ public class CairoTextWriter implements Closeable, Mutable {
                     // Overwriting drops the table, so a table that cannot be dropped cannot be
                     // overwritten either, or this would be the route around the veto.
                     engine.checkTableDroppable(tableToken);
-                    engine.dropTableOrViewOrMatView(path, tableToken);
-                    tableToken = createTable(names, detectedTypes, securityContext, path);
+                    // One fence for both, so that a replica refuses the import before it drops the table.
+                    final Lock lock = engine.acquireWriteFence();
+                    try {
+                        engine.dropTableOrViewOrMatView(path, tableToken);
+                        tableToken = createTable(names, detectedTypes, securityContext, path);
+                    } finally {
+                        lock.unlock();
+                    }
                     tableReCreated = true;
                     writer = engine.getTableWriterAPI(tableToken, WRITER_LOCK_REASON);
                     metadata = GenericRecordMetadata.copyDense(writer.getMetadata());

@@ -30,6 +30,7 @@ import io.questdb.PropertyKey;
 import io.questdb.WorkerPoolManager;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoEngine;
+import io.questdb.cairo.CairoError;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.DefaultCairoConfiguration;
@@ -59,11 +60,74 @@ import org.junit.Assert;
 import org.junit.Test;
 
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.Lock;
 
 public class MetricsPersistenceJobTest extends AbstractCairoTest {
     private static final String METRICS_TABLE = "sys.metrics";
+
+    @Test
+    public void testDisableNullsWriterAndDisablesJobWhenCloseThrowsCairoError() throws Exception {
+        // Under SYNC, if MetricsPersistenceJob.disable() hits fatal msync EIO closing writer,
+        // it must still null writer and set isEnabled = false so subsequent ticks do not
+        // dereference the closed TableWriter.
+        setProperty(PropertyKey.CAIRO_COMMIT_MODE, "sync");
+        final AtomicBoolean failSampleCommit = new AtomicBoolean();
+        final AtomicBoolean failDisableRollbackMsync = new AtomicBoolean();
+        final AtomicBoolean disableMsyncFired = new AtomicBoolean();
+        final FilesFacade customFf = new TestFilesFacadeImpl() {
+            @Override
+            public void msync(long addr, long len, boolean async) {
+                if (!async) {
+                    if (StackWalker.getInstance().walk(s -> s.anyMatch(f -> "sample".equals(f.getMethodName())))
+                            && failSampleCommit.compareAndSet(true, false)) {
+                        failDisableRollbackMsync.set(true);
+                        throw new IllegalStateException("injected sample error entering disable()");
+                    }
+                    if (StackWalker.getInstance().walk(s -> s.anyMatch(f -> "disable".equals(f.getMethodName())))
+                            && StackWalker.getInstance().walk(s -> s.anyMatch(f -> "freeColumns".equals(f.getMethodName())))
+                            && failDisableRollbackMsync.compareAndSet(true, false)) {
+                        disableMsyncFired.set(true);
+                        throw CairoException.dataSyncFailure(this, 5, "msync", "injected metrics disable msync EIO");
+                    }
+                }
+                super.msync(addr, len, async);
+            }
+        };
+        try {
+            assertMemoryLeak(customFf, () -> {
+                currentMicros = 1_000_000L;
+                try (MetricsPersistenceJob job = new MetricsPersistenceJob(engine, configuration(null, false, 1_000_000L, 0L))) {
+                    job.runSerially();
+                    Assert.assertTrue(job.isEnabled());
+                    Assert.assertEquals(1, engine.getBusyWriterCount());
+
+                    currentMicros = 3_000_000L;
+                    failSampleCommit.set(true);
+                    try {
+                        job.runSerially();
+                        Assert.fail("expected CairoError from MetricsPersistenceJob.disable()");
+                    } catch (CairoError expected) {
+                        Assert.assertTrue(CairoException.isDataSyncFailure(expected));
+                        Assert.assertTrue(engine.isDurabilityFailed());
+                    } finally {
+                        failSampleCommit.set(false);
+                        failDisableRollbackMsync.set(false);
+                        engine.resetDurabilityFailure();
+                    }
+                    Assert.assertTrue("disable msync EIO must have fired", disableMsyncFired.get());
+                    Assert.assertFalse("disable() must set isEnabled = false even when writer close throws", job.isEnabled());
+                    Assert.assertEquals(0, engine.getBusyWriterCount());
+                    currentMicros = 5_000_000L;
+                    Assert.assertFalse("subsequent runSerially() must remain disabled", job.runSerially());
+                    Assert.assertEquals(0, engine.getBusyWriterCount());
+                }
+            });
+        } finally {
+            setProperty(PropertyKey.CAIRO_COMMIT_MODE, "nosync");
+        }
+    }
 
     @Test
     public void testConstructorDoesNotInitializeTable() throws Exception {

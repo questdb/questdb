@@ -45,6 +45,7 @@ import io.questdb.std.LongList;
 import io.questdb.std.LowerCaseCharSequenceHashSet;
 import io.questdb.std.LowerCaseCharSequenceObjHashMap;
 import io.questdb.std.MemoryTag;
+import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.ReadOnlyObjList;
@@ -90,11 +91,21 @@ class WalEventWriter implements Closeable {
 
     public void close(boolean truncate, byte truncateMode) {
         // Close both memories even if the first throws, so a throw from eventMem cannot leak eventIndexMem's mapping.
+        Throwable failure = null;
+        boolean isTruncateIndex = truncate;
         try {
             eventMem.close(truncate, truncateMode);
-        } finally {
-            eventIndexMem.close(truncate, truncateMode);
+        } catch (Throwable th) {
+            failure = th;
+            // Skip truncating the paired index file after closing the event file failed.
+            isTruncateIndex = false;
         }
+        try {
+            eventIndexMem.close(isTruncateIndex, truncateMode);
+        } catch (Throwable th) {
+            failure = Misc.foldCleanupFailurePreferringError(failure, th);
+        }
+        CairoException.rethrowCleanupFailure(failure);
     }
 
     @TestOnly

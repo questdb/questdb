@@ -128,13 +128,17 @@ public class RPadVarcharFunctionFactory implements FallibleFunctionFactory {
                 sink.clear();
 
                 final int length = Utf8s.validateUtf8(str);
+                if (length < 0) {
+                    return null;
+                }
                 if (len > length) {
                     sink.put(str);
                     for (int i = 0; i < (len - length); i++) {
                         sink.put(' ');
                     }
                 } else {
-                    Utf8s.strCpy(str, length - len, length, sink);
+                    final int copied = Utf8s.strCpy(str, length - len, length, sink);
+                    assert copied >= 0;
                 }
                 return sink;
             }

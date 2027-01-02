@@ -44,6 +44,7 @@ import io.questdb.std.str.Sinkable;
 import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8String;
 import io.questdb.std.str.Utf8s;
+import io.questdb.test.log.LogParanoiaTest;
 import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.NotNull;
 import org.junit.After;
@@ -52,6 +53,7 @@ import org.junit.Test;
 
 import java.io.File;
 import java.io.IOException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
@@ -315,6 +317,58 @@ public class LiveViewEventTest {
                                 + ", none=]]",
                         received.toString()
                 );
+            }
+        });
+    }
+
+    @Test
+    public void testThrowableWithNonAsciiClassNameEncodesUtf8() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            try (TestLog log = new TestLog(LogLevel.ERROR)) {
+                final RuntimeException primary = LogParanoiaTest.newNonAsciiException(
+                        "io/questdb/test/cairo/lv/T\u00e4bleException",
+                        "boom-ascii"
+                );
+                final RuntimeException suppressed = LogParanoiaTest.newNonAsciiException(
+                        "io/questdb/test/cairo/lv/S\u00fcppressedException",
+                        "sup-\u00fc"
+                );
+                final RuntimeException cause = LogParanoiaTest.newNonAsciiException(
+                        "io/questdb/test/cairo/lv/C\u00e4useException",
+                        "cause-\u00f6"
+                );
+                primary.addSuppressed(suppressed);
+                suppressed.initCause(primary);
+                primary.initCause(cause);
+
+                final AtomicBoolean isEventAscii = new AtomicBoolean(true);
+                LiveViewEvent.setListener((event, level, message) -> {
+                    isEventAscii.set(message.isAscii());
+                    received.add(event + " " + level + " " + Utf8s.toString(message));
+                });
+
+                // First verify a non-ASCII class name with a pure-ASCII message marks the sink non-ASCII.
+                final RuntimeException asciiMsgOnly = LogParanoiaTest.newNonAsciiException(
+                        "io/questdb/test/cairo/lv/T\u00e4bleOnlyException",
+                        "ascii-only"
+                );
+                LiveViewEvent.REFRESH_FAILED.error(log.log).$("failed ").$(asciiMsgOnly).$();
+                Assert.assertFalse("non-ASCII class name must mark event text non-ASCII", isEventAscii.get());
+                TestUtils.assertContains(received.getQuick(0), "io.questdb.test.cairo.lv.T\u00e4bleOnlyException: ascii-only");
+                TestUtils.assertContains(log.takeLine(), "io.questdb.test.cairo.lv.T\u00e4bleOnlyException: ascii-only");
+
+                LiveViewEvent.REFRESH_FAILED.error(log.log).$("failed ").$(primary).$();
+                Assert.assertEquals(2, received.size());
+                final String eventText = received.getQuick(1);
+                TestUtils.assertContains(eventText, "io.questdb.test.cairo.lv.T\u00e4bleException: boom-ascii");
+                TestUtils.assertContains(eventText, "\n\tSuppressed: io.questdb.test.cairo.lv.S\u00fcppressedException: sup-\u00fc");
+                TestUtils.assertContains(eventText, "\nCaused by: [CIRCULAR REFERENCE:io.questdb.test.cairo.lv.T\u00e4bleException]");
+                TestUtils.assertContains(eventText, "\nCaused by: io.questdb.test.cairo.lv.C\u00e4useException: cause-\u00f6");
+
+                final String ringLine = log.takeLine();
+                TestUtils.assertContains(ringLine, "io.questdb.test.cairo.lv.T\u00e4bleException: boom-ascii");
+                TestUtils.assertContains(ringLine, "[CIRCULAR REFERENCE:io.questdb.test.cairo.lv.T\u00e4bleException: boom-ascii]");
+                TestUtils.assertContains(ringLine, "Caused by: io.questdb.test.cairo.lv.C\u00e4useException: cause-\u00f6");
             }
         });
     }

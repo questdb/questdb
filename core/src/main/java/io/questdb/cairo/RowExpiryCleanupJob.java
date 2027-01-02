@@ -687,10 +687,10 @@ public class RowExpiryCleanupJob extends SynchronizedJob implements Closeable {
                 // must not skip the closes below it: the pooled SqlCompiler in particular would lose its
                 // slot for the life of the process. The first failure becomes the primary, later ones attach
                 // to it as suppressed, and the caller still sees it once nothing is left open.
-                Throwable cleanupFailure = Misc.freeBestEffort(null, selectFactory);
-                cleanupFailure = Misc.freeBestEffort(cleanupFailure, countFactory);
-                cleanupFailure = Misc.freeBestEffort(cleanupFailure, cleanupCompiler);
-                cleanupFailure = Misc.freeBestEffort(cleanupFailure, walWriter);
+                Throwable cleanupFailure = Misc.freeBestEffortPreferringError(null, selectFactory);
+                cleanupFailure = Misc.freeBestEffortPreferringError(cleanupFailure, countFactory);
+                cleanupFailure = Misc.freeBestEffortPreferringError(cleanupFailure, cleanupCompiler);
+                cleanupFailure = Misc.freeBestEffortPreferringError(cleanupFailure, walWriter);
                 CairoException.rethrowCleanupFailure(cleanupFailure);
             } finally {
                 // Always release the sweep's memory tracker: clear the context slot, then recycle the
@@ -1017,8 +1017,10 @@ public class RowExpiryCleanupJob extends SynchronizedJob implements Closeable {
         if (engine.isReadOnlyMode()) {
             return refuseCommitOnReadOnly(walWriter, floorTs);
         }
+        if (!engine.tryAcquireRoleSwitchPrimaryWriteLock()) {
+            return refuseCommitOnReadOnly(walWriter, floorTs);
+        }
         final Lock roleSwitchReadLock = engine.getRoleSwitchReadLock();
-        roleSwitchReadLock.lock();
         try {
             if (engine.isReadOnlyMode()) {
                 return refuseCommitOnReadOnly(walWriter, floorTs);

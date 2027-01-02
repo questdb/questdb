@@ -62,7 +62,23 @@ abstract class WeakObjectPoolBase<T> {
         leased--;
         assert obj != null;
         if (cache.size() < maxSize) {
-            clear(obj);
+            Throwable clearFailure = null;
+            try {
+                clear(obj);
+            } catch (Throwable th) {
+                clearFailure = th;
+            }
+            if (clearFailure != null) {
+                try {
+                    close(obj);
+                } catch (Throwable closeEx) {
+                    clearFailure = Misc.foldCleanupFailurePreferringError(clearFailure, closeEx);
+                }
+                if (clearFailure instanceof Error err) {
+                    throw err;
+                }
+                throw (RuntimeException) clearFailure;
+            }
             cache.push(obj);
             return true;
         } else {

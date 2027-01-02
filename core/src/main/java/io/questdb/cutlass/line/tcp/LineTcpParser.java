@@ -521,7 +521,8 @@ public class LineTcpParser implements QuietCloseable {
                 return true;
             }
 
-            errorCode = tagsComplete ? ErrorCode.INVALID_FIELD_VALUE : ErrorCode.INVALID_TAG_VALUE;
+            // setValueAndUnit() returns true unconditionally while reading tags
+            errorCode = ErrorCode.INVALID_FIELD_VALUE;
             return false;
         } else if (endOfEntityByte == (byte) '=' && bufAt == entityLo && tagsComplete) {
             // '==' announces a value in binary format, only supported in fieldValue

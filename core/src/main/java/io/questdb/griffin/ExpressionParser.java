@@ -2476,7 +2476,7 @@ public class ExpressionParser {
                 }
                 LOG.advisory()
                         .$("operator precedence compat mode: detected expression parsing behaviour change for query=[")
-                        .$(text)
+                        .$safe(text)
                         .$("] at position=")
                         .$(position)
                         .$();

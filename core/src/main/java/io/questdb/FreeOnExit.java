@@ -41,7 +41,7 @@ public class FreeOnExit implements QuietCloseable {
         for (int i = list.size() - 1; i >= 0; i--) {
             final Closeable closeable = list.getQuick(i);
             list.setQuick(i, null);
-            cleanupFailure = Misc.freeBestEffort(cleanupFailure, closeable);
+            cleanupFailure = Misc.freeBestEffortPreferringError(cleanupFailure, closeable);
         }
         list.clear();
         CairoException.rethrowCleanupFailure(cleanupFailure);

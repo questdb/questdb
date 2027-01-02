@@ -28,6 +28,7 @@ import io.questdb.MessageBus;
 import io.questdb.Telemetry;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoEngine;
+import io.questdb.cairo.CairoError;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.CommitMode;
@@ -150,6 +151,7 @@ public class ParallelCsvFileImporter implements Closeable, Mutable {
     private boolean createdWorkDir;
     private CharSequence errorMessage;
     private long errors;
+    private @Nullable CairoError fatalError;
     private boolean forceHeader;
     private long importId;
     // path to import directory under, usually $inputWorkRoot/$tableName
@@ -338,56 +340,62 @@ public class ParallelCsvFileImporter implements Closeable, Mutable {
 
     @Override
     public void clear() {
-        writer = Misc.free(writer);
-        metadata = null;
-        importId = -1;
-        Misc.clear(chunkStats);
-        Misc.clear(indexChunkStats);
-        Misc.clear(partitionKeysAndSizes);
-        Misc.clear(partitionNameSink);
-        Misc.clear(taskDistribution);
-        Misc.clear(utf16Sink);
-        Misc.clear(utf8Sink);
-        Misc.clear(typeManager);
-        Misc.clear(symbolCapacities);
-        Misc.clear(textMetadataDetector);
-        Misc.clear(otherToTimestampAdapterPool);
-        Misc.clear(partitions);
-        linesIndexed = 0;
-        rowsHandled = 0;
-        rowsImported = 0;
-        errors = 0;
-        phaseErrors = 0;
-        inputFileName = null;
-        tableName = null;
-        tableToken = null;
-        timestampColumn = null;
-        timestampIndex = -1;
-        partitionBy = -1;
-        columnDelimiter = -1;
-        timestampAdapter = null;
-        forceHeader = false;
-        status = CopyImportTask.STATUS_STARTED;
-        phase = CopyImportTask.PHASE_SETUP;
-        errorMessage = null;
-        targetTableStatus = -1;
-        targetTableCreated = false;
-        isTableNameLocked = false;
-        atomicity = Atomicity.SKIP_COL;
-        taskCount = -1;
-        createdWorkDir = false;
+        try {
+            closeWriter();
+        } finally {
+            importId = -1;
+            Misc.clear(chunkStats);
+            Misc.clear(indexChunkStats);
+            Misc.clear(partitionKeysAndSizes);
+            Misc.clear(partitionNameSink);
+            Misc.clear(taskDistribution);
+            Misc.clear(utf16Sink);
+            Misc.clear(utf8Sink);
+            Misc.clear(typeManager);
+            Misc.clear(symbolCapacities);
+            Misc.clear(textMetadataDetector);
+            Misc.clear(otherToTimestampAdapterPool);
+            Misc.clear(partitions);
+            linesIndexed = 0;
+            rowsHandled = 0;
+            rowsImported = 0;
+            errors = 0;
+            phaseErrors = 0;
+            inputFileName = null;
+            tableName = null;
+            tableToken = null;
+            timestampColumn = null;
+            timestampIndex = -1;
+            partitionBy = -1;
+            columnDelimiter = -1;
+            timestampAdapter = null;
+            forceHeader = false;
+            status = CopyImportTask.STATUS_STARTED;
+            phase = CopyImportTask.PHASE_SETUP;
+            fatalError = null;
+            errorMessage = null;
+            targetTableStatus = -1;
+            targetTableCreated = false;
+            isTableNameLocked = false;
+            atomicity = Atomicity.SKIP_COL;
+            taskCount = -1;
+            createdWorkDir = false;
+        }
     }
 
     @Override
     public void close() {
-        clear();
-        Misc.free(this.inputFilePath);
-        Misc.free(this.tmpPath);
-        Misc.free(utf16Sink);
-        Misc.free(this.utf8Sink);
-        Misc.free(this.textMetadataDetector);
-        Misc.free(this.textDelimiterScanner);
-        Misc.free(this.localImportJob);
+        try {
+            clear();
+        } finally {
+            Misc.free(this.inputFilePath);
+            Misc.free(this.tmpPath);
+            Misc.free(utf16Sink);
+            Misc.free(this.utf8Sink);
+            Misc.free(this.textMetadataDetector);
+            Misc.free(this.textDelimiterScanner);
+            Misc.free(this.localImportJob);
+        }
     }
 
     public void of(
@@ -531,6 +539,9 @@ public class ParallelCsvFileImporter implements Closeable, Mutable {
                 throw TextException.$("could not read from file '").put(inputFilePath).put("' to analyze structure");
             }
         } catch (CairoException e) {
+            if (cairoEngine.isDataSyncFailureFatal(e)) {
+                throw e;
+            }
             throw TextImportException.instance(CopyImportTask.PHASE_ANALYZE_FILE_STRUCTURE, e.getFlyweightMessage(), e.getErrno());
         } catch (TextException e) {
             throw TextImportException.instance(CopyImportTask.PHASE_ANALYZE_FILE_STRUCTURE, e.getFlyweightMessage());
@@ -652,9 +663,10 @@ public class ParallelCsvFileImporter implements Closeable, Mutable {
         long fd = -1;
         try {
             try {
-                updateImportStatus(CopyImportTask.STATUS_STARTED, Numbers.LONG_NULL, Numbers.LONG_NULL, 0);
-
+                CairoError fatal = null;
                 try {
+                    cairoEngine.throwIfDurabilityFailed();
+                    updateImportStatus(CopyImportTask.STATUS_STARTED, Numbers.LONG_NULL, Numbers.LONG_NULL, 0);
                     try {
                         fd = TableUtils.openRO(ff, inputFilePath.$(), LOG);
                     } catch (CairoException e) {
@@ -676,24 +688,53 @@ public class ParallelCsvFileImporter implements Closeable, Mutable {
                     movePartitions();
                     attachPartitions();
                     flushImportedTable();
+                    cairoEngine.throwIfDurabilityFailed();
                     updateImportStatus(CopyImportTask.STATUS_FINISHED, rowsHandled, rowsImported, errors);
                 } catch (Throwable t) {
                     // A failed flush in SYNC and ADAPTIVE stopped the engine where it failed (a server halts
                     // there), so there is no clean-up: what is left is what a crash during the import leaves.
-                    if (cairoEngine.isDataSyncFailureFatal(t)) {
-                        if (writer != null) {
-                            // The close in the finally must not commit on a fenced engine: a distressed writer
-                            // closes without a commit, so the work directory is removed below.
-                            writer.markDistressed();
-                        }
-                        throw cairoEngine.poisonOnDataSyncFailure(t);
+                    fatal = convertFatalDurabilityFailure(t);
+                    if (fatal != null) {
+                        abortOnDurabilityFailure();
+                        throw fatal;
                     }
-                    cleanUp();
+                    try {
+                        cleanUp();
+                    } catch (Throwable cleanUpEx) {
+                        fatal = convertFatalDurabilityFailure(cleanUpEx);
+                        if (fatal == null && cleanUpEx instanceof CairoError cairoError) {
+                            fatal = cairoError;
+                        }
+                        if (fatal != null) {
+                            abortOnDurabilityFailure();
+                            throw fatal;
+                        }
+                        throw cleanUpEx;
+                    }
                     throw t;
                 } finally {
-                    closeWriter();
+                    Throwable cleanupEx = fatal;
+                    try {
+                        closeWriter();
+                    } catch (Throwable ex) {
+                        cleanupEx = Misc.foldCleanupFailurePreferringError(cleanupEx, ex);
+                    }
                     if (createdWorkDir) {
-                        removeWorkDir();
+                        try {
+                            removeWorkDir();
+                        } catch (Throwable ex) {
+                            cleanupEx = Misc.foldCleanupFailurePreferringError(cleanupEx, ex);
+                        }
+                    }
+                    if (cleanupEx != null && fatal == null) {
+                        final CairoError durabilityError = convertFatalDurabilityFailure(cleanupEx);
+                        if (durabilityError != null) {
+                            if (cleanupEx != durabilityError && !cairoEngine.isDataSyncFailureFatal(cleanupEx)) {
+                                Misc.foldCleanupFailure(durabilityError, cleanupEx);
+                            }
+                            throw durabilityError;
+                        }
+                        CairoException.rethrowCleanupFailure(cleanupEx);
                     }
                 }
                 // these are the leftovers that also need to be converted
@@ -706,7 +747,7 @@ public class ParallelCsvFileImporter implements Closeable, Mutable {
             }
         } catch (TextImportException e) {
             LOG.error()
-                    .$("could not import [phase=").$(CopyImportTask.getPhaseName(e.getPhase()))
+                    .$("could not import [phase=").$safe(CopyImportTask.getPhaseName(e.getPhase()))
                     .$(", ex=").$safe(e.getFlyweightMessage())
                     .I$();
             throw e;
@@ -736,6 +777,18 @@ public class ParallelCsvFileImporter implements Closeable, Mutable {
     public void updatePhaseStatus(byte phase, byte status, @Nullable final CharSequence msg) {
         if (this.statusReporter != null) {
             this.statusReporter.report(phase, status, msg, Numbers.LONG_NULL, Numbers.LONG_NULL, phaseErrors);
+        }
+    }
+
+    private void abortOnDurabilityFailure() {
+        if (writer != null) {
+            // The close in the finally must not commit on a fenced engine: a distressed writer
+            // closes without a commit, so the work directory is removed below.
+            writer.markDistressed();
+        }
+        if (isTableNameLocked) {
+            cairoEngine.unlockTableName(tableToken);
+            isTableNameLocked = false;
         }
     }
 
@@ -813,8 +866,10 @@ public class ParallelCsvFileImporter implements Closeable, Mutable {
     }
 
     private void closeWriter() {
-        writer = Misc.free(writer);
+        final TableWriter writerToClose = writer;
+        writer = null;
         metadata = null;
+        Misc.free(writerToClose);
     }
 
     private int collect(int queuedCount, Consumer<CopyImportTask> consumer) {
@@ -872,6 +927,26 @@ public class ParallelCsvFileImporter implements Closeable, Mutable {
 
     private void collectStub(final CopyImportTask task) {
         updateStatus(task);
+    }
+
+    private @Nullable CairoError convertFatalDurabilityFailure(@Nullable Throwable t) {
+        if (cairoEngine.isDataSyncFailureFatal(t)) {
+            final CairoError error = cairoEngine.poisonOnDataSyncFailure(t);
+            if (error != null) {
+                return error;
+            }
+        }
+        if (cairoEngine.isDurabilityFailed()) {
+            if (t instanceof CairoError error) {
+                return error;
+            }
+            try {
+                cairoEngine.throwIfDurabilityFailed();
+            } catch (CairoError error) {
+                return error;
+            }
+        }
+        return null;
     }
 
     private void createWorkDir() {
@@ -1096,7 +1171,7 @@ public class ParallelCsvFileImporter implements Closeable, Mutable {
         LOG.info()
                 .$("mis-detected [table=").$safe(tableName)
                 .$(", column=").$(i)
-                .$(", type=").$(ColumnType.nameOf(type))
+                .$(", type=").$safe(ColumnType.nameOf(type))
                 .$(", workerCount=").$(workerCount)
                 .I$();
     }
@@ -1174,7 +1249,7 @@ public class ParallelCsvFileImporter implements Closeable, Mutable {
             }
             return new File(c.toString()).getCanonicalPath().replace(File.separatorChar, '/');
         } catch (IOException e) {
-            LOG.error().$("could not normalize [path='").$(c).$("', message=").$(e.getMessage()).I$();
+            LOG.error().$("could not normalize [path='").$safe(c).$("', message=").$safe(e.getMessage()).I$();
             return null;
         }
     }
@@ -1223,7 +1298,7 @@ public class ParallelCsvFileImporter implements Closeable, Mutable {
         long endMs = getCurrentTimeMs();
         LOG.info()
                 .$("finished [importId=").$hexPadded(importId)
-                .$(", phase=").$(CopyImportTask.getPhaseName(phase))
+                .$(", phase=").$safe(CopyImportTask.getPhaseName(phase))
                 .$(", file=`").$(inputFilePath)
                 .$("`, duration=").$((endMs - startMs) / 1000).$('s')
                 .$(", errors=").$(phaseErrors)
@@ -1302,10 +1377,11 @@ public class ParallelCsvFileImporter implements Closeable, Mutable {
     }
 
     private void phasePrologue(byte phase) {
+        cairoEngine.throwIfDurabilityFailed();
         phaseErrors = 0;
         LOG.info()
                 .$("started [importId=").$hexPadded(importId)
-                .$(", phase=").$(CopyImportTask.getPhaseName(phase))
+                .$(", phase=").$safe(CopyImportTask.getPhaseName(phase))
                 .$(", file=`").$(inputFilePath)
                 .$("`, workerCount=").$(workerCount).I$();
         updatePhaseStatus(phase, CopyImportTask.STATUS_STARTED, null);
@@ -1524,6 +1600,9 @@ public class ParallelCsvFileImporter implements Closeable, Mutable {
     }
 
     private void throwErrorIfNotOk() {
+        if (fatalError != null) {
+            throw fatalError;
+        }
         if (status == CopyImportTask.STATUS_FAILED) {
             throw TextImportException.instance(phase, "import failed [phase=")
                     .put(CopyImportTask.getPhaseName(phase))
@@ -1538,6 +1617,10 @@ public class ParallelCsvFileImporter implements Closeable, Mutable {
     }
 
     private void updateStatus(final CopyImportTask task) {
+        final Throwable taskError = task.getError();
+        if (taskError != null && fatalError == null && cairoEngine.isDataSyncFailureFatal(taskError)) {
+            fatalError = cairoEngine.poisonOnDataSyncFailure(taskError);
+        }
         boolean cancelledOrFailed = status == CopyImportTask.STATUS_FAILED || status == CopyImportTask.STATUS_CANCELLED;
         if (!cancelledOrFailed && (task.isFailed() || task.isCancelled())) {
             status = task.getStatus();

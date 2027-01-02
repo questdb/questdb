@@ -112,9 +112,58 @@ public class WeakMutableObjectPoolTest {
         }
     }
 
+    @Test
+    public void testPushClosesElementWhenClearThrows() {
+        try (WeakMutableObjectPool<MutablePoolElement> pool = new WeakMutableObjectPool<>(MutablePoolElement::new, initSize)) {
+            assertEquals(initSize, pool.size());
+
+            // RuntimeException in clear() must close the element instead of caching or leaking it.
+            final RuntimeException clearRt = new RuntimeException("clear runtime failure");
+            final ThrowingPoolElement rtElement = new ThrowingPoolElement(clearRt, null);
+            try {
+                pool.push(rtElement);
+                fail("expected clear RuntimeException");
+            } catch (RuntimeException expected) {
+                assertSame(clearRt, expected);
+            }
+            assertTrue(rtElement.cleared);
+            assertTrue(rtElement.closed);
+            assertEquals(initSize, pool.size());
+
+            // Error in clear() must close the element and propagate the Error.
+            final Error clearErr = new AssertionError("clear error");
+            final ThrowingPoolElement errElement = new ThrowingPoolElement(clearErr, null);
+            try {
+                pool.push(errElement);
+                fail("expected clear Error");
+            } catch (Error expected) {
+                assertSame(clearErr, expected);
+            }
+            assertTrue(errElement.cleared);
+            assertTrue(errElement.closed);
+            assertEquals(initSize, pool.size());
+
+            // Error thrown by close() after a RuntimeException in clear() must win with clear's failure suppressed.
+            final RuntimeException clearRt2 = new RuntimeException("clear runtime failure 2");
+            final Error closeErr = new AssertionError("close error");
+            final ThrowingPoolElement bothElement = new ThrowingPoolElement(clearRt2, closeErr);
+            try {
+                pool.push(bothElement);
+                fail("expected close Error");
+            } catch (Error expected) {
+                assertSame(closeErr, expected);
+                assertEquals(1, expected.getSuppressed().length);
+                assertSame(clearRt2, expected.getSuppressed()[0]);
+            }
+            assertTrue(bothElement.cleared);
+            assertTrue(bothElement.closed);
+            assertEquals(initSize, pool.size());
+        }
+    }
+
     private static class MutablePoolElement implements Mutable, Closeable {
-        private boolean cleared = false;
-        private boolean closed = false;
+        protected boolean cleared = false;
+        protected boolean closed = false;
 
         @Override
         public void clear() {
@@ -124,6 +173,36 @@ public class WeakMutableObjectPoolTest {
         @Override
         public void close() {
             closed = true;
+        }
+    }
+
+    private static final class ThrowingPoolElement extends MutablePoolElement {
+        private final Throwable clearFailure;
+        private final Throwable closeFailure;
+
+        private ThrowingPoolElement(Throwable clearFailure, Throwable closeFailure) {
+            this.clearFailure = clearFailure;
+            this.closeFailure = closeFailure;
+        }
+
+        @Override
+        public void clear() {
+            super.clear();
+            if (clearFailure instanceof Error) {
+                throw (Error) clearFailure;
+            }
+            throw (RuntimeException) clearFailure;
+        }
+
+        @Override
+        public void close() {
+            super.close();
+            if (closeFailure instanceof Error) {
+                throw (Error) closeFailure;
+            }
+            if (closeFailure != null) {
+                throw (RuntimeException) closeFailure;
+            }
         }
     }
 }

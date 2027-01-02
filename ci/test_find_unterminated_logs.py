@@ -252,12 +252,36 @@ class A {
     void f() {
         LOG.info().$("x");
         LOG.info().$("x").$();
+        LOG.xErrorW().$("x");
+        LOG.xErrorW().$("x").$();
         LiveViewEvent.TIMELINE_RESTORED.info(LOG).$("x");
     }
 }
 """
 
-        self.assertEqual([(3, 3), (5, 5)], scan(source))
+        self.assertEqual([(3, 3), (5, 5), (7, 7)], scan(source))
+
+    def test_core_src_has_no_unterminated_logs_without_exclusions(self):
+        argv = ["find_unterminated_logs.py", str(CORE_SRC)]
+        stdout = io.StringIO()
+        with mock.patch.object(sys, "argv", argv), contextlib.redirect_stdout(stdout):
+            LINT.main()
+        self.assertEqual("No unterminated log statements found.\n", stdout.getvalue())
+
+    def test_log_levels_cover_all_public_log_methods(self):
+        log_method_re = re.compile(r"^\s*(?:public\s+)?LogRecord\s+(\w+)\s*\(\s*\)", re.MULTILINE)
+        log_src = (CORE_SRC / "main/java/io/questdb/log/Log.java").read_text(encoding="utf-8")
+        abstract_src = (CORE_SRC / "main/java/io/questdb/log/AbstractLogRecord.java").read_text(encoding="utf-8")
+        public_abstract_re = re.compile(r"^\s*public\s+LogRecord\s+(\w+)\s*\(\s*\)", re.MULTILINE)
+        expected_levels = set(log_method_re.findall(log_src)) | set(public_abstract_re.findall(abstract_src))
+        self.assertTrue(expected_levels, "expected to parse Log level methods")
+        missing = sorted(expected_levels - set(LINT.LOG_LEVELS))
+        self.assertEqual([], missing, f"LOG_LEVELS in find_unterminated_logs.py is missing: {missing}")
+
+    def test_java_lint_template_has_no_log_paranoia_exclusion(self):
+        lint_yml = (REPO_ROOT / "ci/templates/java-lint.yml").read_text(encoding="utf-8")
+        cmd_lines = [line.strip() for line in lint_yml.splitlines() if " find_unterminated_logs.py" in line]
+        self.assertEqual(["- bash: python3 find_unterminated_logs.py core/src"], cmd_lines)
 
     def test_ci_run_fails_on_an_unterminated_event_chain(self):
         unterminated = """\

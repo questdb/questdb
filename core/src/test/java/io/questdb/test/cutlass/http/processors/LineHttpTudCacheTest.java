@@ -25,6 +25,7 @@
 package io.questdb.test.cutlass.http.processors;
 
 import io.questdb.PropertyKey;
+import io.questdb.cairo.CairoError;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.PartitionBy;
 import io.questdb.cairo.SecurityContext;
@@ -34,6 +35,7 @@ import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.wal.WalWriter;
 import io.questdb.cutlass.http.DefaultHttpServerConfiguration;
 import io.questdb.cutlass.http.processors.LineHttpProcessorConfiguration;
+import io.questdb.cutlass.http.processors.LineHttpProcessorState;
 import io.questdb.cutlass.http.processors.LineHttpTudCache;
 import io.questdb.cutlass.line.tcp.DefaultColumnTypes;
 import io.questdb.cutlass.line.tcp.LineProtocolException;
@@ -43,11 +45,16 @@ import io.questdb.cutlass.line.tcp.SymbolCache;
 import io.questdb.cutlass.line.tcp.WalTableUpdateDetails;
 import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
+import io.questdb.std.LowerCaseUtf8SequenceObjHashMap;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.ObjList;
+import io.questdb.std.Trimmable;
 import io.questdb.std.Unsafe;
 import io.questdb.std.WeakClosableObjectPool;
+import io.questdb.std.Zip;
 import io.questdb.std.datetime.CommonUtils;
+import io.questdb.std.str.Utf8String;
+import io.questdb.std.str.Utf8StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.std.TestFilesFacadeImpl;
 import io.questdb.test.tools.LogCapture;
@@ -56,6 +63,9 @@ import org.junit.Assert;
 import org.junit.Test;
 
 import java.lang.ref.WeakReference;
+import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Pattern;
@@ -70,6 +80,178 @@ public class LineHttpTudCacheTest extends AbstractCairoTest {
             + Files.PAGE_SIZE + ']';
     private static final String SERVER_TIMESTAMP_MESSAGE = "table: v; backfill row without a designated timestamp takes the server's time, "
             + "which falls in or past the managed zone of the materialized view";
+
+    @Test
+    public void testCloseClearAndResetFreeAllResourcesWhenWalWriterCloseThrows() throws Exception {
+        // When WalWriter.doClose() or rollback() throws under SYNC, LineHttpTudCache (close/reset/clear)
+        // and LineHttpProcessorState (close/onDisconnected/clear) must still close every remaining WalWriter
+        // and free native ddlMem, Path, SymbolCache readers, LineTcpParser, and gzip inflateStream.
+        setProperty(PropertyKey.CAIRO_COMMIT_MODE, "sync");
+        setProperty(PropertyKey.CAIRO_WAL_WRITER_DATA_APPEND_PAGE_SIZE, String.valueOf(Files.PAGE_SIZE));
+        final AtomicBoolean failWalCloseMsync = new AtomicBoolean();
+        final AtomicBoolean failWalRollbackMmap = new AtomicBoolean();
+        final AtomicBoolean msyncFired = new AtomicBoolean();
+        final AtomicBoolean rollbackMmapFired = new AtomicBoolean();
+        final FilesFacade customFf = new TestFilesFacadeImpl() {
+            @Override
+            public long mmap(long fd, long len, long offset, int flags, int memoryTag) {
+                if (failWalRollbackMmap.get()
+                        && StackWalker.getInstance().walk(s -> s.anyMatch(f -> "rollback".equals(f.getMethodName())))
+                        && failWalRollbackMmap.compareAndSet(true, false)) {
+                    rollbackMmapFired.set(true);
+                    return FilesFacade.MAP_FAILED;
+                }
+                return super.mmap(fd, len, offset, flags, memoryTag);
+            }
+
+            @Override
+            public void msync(long addr, long len, boolean async) {
+                if (!async
+                        && StackWalker.getInstance().walk(s -> s.anyMatch(f -> "freeColumns".equals(f.getMethodName())))
+                        && failWalCloseMsync.compareAndSet(true, false)) {
+                    msyncFired.set(true);
+                    throw CairoException.dataSyncFailure(this, 5, "msync", "injected ilp http wal close msync EIO");
+                }
+                super.msync(addr, len, async);
+            }
+        };
+
+        try {
+            Zip.init();
+            assertMemoryLeak(customFf, () -> {
+                // Include a SYMBOL column so SymbolCache instances hold live native SymbolMapReaderImpls in symbolCachePool,
+                // and a VARCHAR column so Case 2b crosses a WAL data append page and hits mmap during WalWriter.rollback().
+                execute("CREATE TABLE t_ilp_eio_1 (s SYMBOL, txt VARCHAR, v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                execute("CREATE TABLE t_ilp_eio_2 (s SYMBOL, v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                final LineHttpProcessorConfiguration lineConfig =
+                        new DefaultHttpServerConfiguration.DefaultLineHttpProcessorConfiguration(configuration);
+                final String twoTablePayload =
+                        "t_ilp_eio_1,s=a v=1i 1000000000\n" +
+                                "t_ilp_eio_2,s=b v=2i 2000000000\n";
+                final String largeRollbackPayload =
+                        "t_ilp_eio_1,s=a txt=\"" + "x".repeat((int) Files.PAGE_SIZE + 64) + "\",v=1i 1000000000\n" +
+                                "t_ilp_eio_2,s=b v=2i 2000000000\n";
+                final long payloadMem = TestUtils.toMemory(twoTablePayload);
+                final long largeRollbackPayloadMem = TestUtils.toMemory(largeRollbackPayload);
+                try {
+                    // Case 1: LineHttpProcessorState.close() with 2 cached WAL writers, live SymbolCaches, and an active
+                    // gzip inflateStream hits msync EIO on the 1st writer; must still close the 2nd WAL writer and free
+                    // ddlMem, path, symbolCachePool (failing assertMemoryLeak if close() finally is reverted), and gzip.
+                    final LineHttpProcessorState stateClose = new LineHttpProcessorState(1024, 1024, engine, lineConfig);
+                    stateClose.of(1, CommonUtils.TIMESTAMP_UNIT_NANOS, AllowAllSecurityContext.INSTANCE);
+                    stateClose.parse(payloadMem, payloadMem + twoTablePayload.length());
+                    stateClose.setInflateStream(Zip.inflateInitGzip());
+                    Assert.assertEquals(2, engine.getBusyWalWriterCount());
+                    Assert.assertNotNull(engine.poisonOnDataSyncFailure(
+                            CairoException.dataSyncFailureCarry(5, "fsync").put("sibling poison before state close")
+                    ));
+                    failWalCloseMsync.set(true);
+                    try {
+                        stateClose.close();
+                        Assert.fail("expected CairoError from LineHttpProcessorState.close()");
+                    } catch (CairoError expected) {
+                        Assert.assertTrue(CairoException.isDataSyncFailure(expected));
+                    } finally {
+                        failWalCloseMsync.set(false);
+                        engine.resetDurabilityFailure();
+                    }
+                    Assert.assertTrue("msync EIO must have fired during stateClose.close()", msyncFired.get());
+                    Assert.assertEquals("all cached WAL writers must be closed on close()", 0, engine.getBusyWalWriterCount());
+
+                    // Case 2a: distressed LineHttpProcessorState.onDisconnected() hits msync EIO inside clear() ->
+                    // ilpTudCache.clear() (distressed == true). clear() finally must still reset currentStatus to OK
+                    // and release gzip, and onDisconnected() must catch clear()'s error and run ilpTudCache.reset().
+                    msyncFired.set(false);
+                    try (LineHttpProcessorState stateDisc = new LineHttpProcessorState(1024, 1024, engine, lineConfig)) {
+                        stateDisc.of(2, CommonUtils.TIMESTAMP_UNIT_NANOS, AllowAllSecurityContext.INSTANCE);
+                        stateDisc.parse(payloadMem, payloadMem + twoTablePayload.length());
+                        Assert.assertEquals(2, engine.getBusyWalWriterCount());
+                        Assert.assertNotNull(engine.poisonOnDataSyncFailure(
+                                CairoException.dataSyncFailureCarry(5, "fsync").put("sibling poison before commit")
+                        ));
+                        // commit() catches CairoError on poisoned engine, marks ilpTudCache distressed, and sets !isOk().
+                        stateDisc.commit();
+                        Assert.assertFalse("failed commit must mark state not OK before disconnect", stateDisc.isOk());
+                        stateDisc.setInflateStream(Zip.inflateInitGzip());
+                        failWalCloseMsync.set(true);
+                        try {
+                            stateDisc.onDisconnected();
+                            Assert.fail("expected CairoError from distressed LineHttpProcessorState.onDisconnected()");
+                        } catch (CairoError expected) {
+                            Assert.assertTrue(CairoException.isDataSyncFailure(expected));
+                        } finally {
+                            failWalCloseMsync.set(false);
+                            engine.resetDurabilityFailure();
+                        }
+                        Assert.assertTrue("msync EIO must have fired during distressed onDisconnected()", msyncFired.get());
+                        Assert.assertTrue("clear() finally must reset status to OK even when ilpTudCache.clear() throws", stateDisc.isOk());
+                        Assert.assertEquals("all cached WAL writers must be closed on distressed onDisconnected()", 0, engine.getBusyWalWriterCount());
+                    }
+
+                    // Case 2b: non-distressed LineHttpProcessorState.onDisconnected() hits rollback mmap failure inside
+                    // clear() -> ilpTudCache.clear() (leaving both WAL writers in tableUpdateDetails), and then hits
+                    // msync EIO during ilpTudCache.reset(). onDisconnected() must still execute ilpTudCache.reset()
+                    // (failing getBusyWalWriterCount() == 0 if onDisconnected() is reverted) and fold the CairoError.
+                    msyncFired.set(false);
+                    rollbackMmapFired.set(false);
+                    try (LineHttpProcessorState stateDisc2 = new LineHttpProcessorState(1024, 1024, engine, lineConfig)) {
+                        stateDisc2.of(3, CommonUtils.TIMESTAMP_UNIT_NANOS, AllowAllSecurityContext.INSTANCE);
+                        stateDisc2.parse(largeRollbackPayloadMem, largeRollbackPayloadMem + largeRollbackPayload.length());
+                        Assert.assertEquals(2, engine.getBusyWalWriterCount());
+                        Assert.assertNotNull(engine.poisonOnDataSyncFailure(
+                                CairoException.dataSyncFailureCarry(5, "fsync").put("sibling poison before non-distressed disconnect")
+                        ));
+                        failWalRollbackMmap.set(true);
+                        failWalCloseMsync.set(true);
+                        try {
+                            stateDisc2.onDisconnected();
+                            Assert.fail("expected CairoError from non-distressed onDisconnected()");
+                        } catch (CairoError expected) {
+                            Assert.assertTrue(CairoException.isDataSyncFailure(expected));
+                            Assert.assertEquals(1, expected.getSuppressed().length);
+                        } finally {
+                            failWalRollbackMmap.set(false);
+                            failWalCloseMsync.set(false);
+                            engine.resetDurabilityFailure();
+                        }
+                        Assert.assertTrue("rollback mmap failure must have fired during clear()", rollbackMmapFired.get());
+                        Assert.assertTrue("msync EIO must have fired during ilpTudCache.reset()", msyncFired.get());
+                        Assert.assertEquals("onDisconnected() must still run reset() to close all WAL writers", 0, engine.getBusyWalWriterCount());
+                    }
+
+                    // Case 3: distressed LineHttpTudCache.clear() with 2 cached WAL writers hits msync EIO on the 1st
+                    // writer; must close the 2nd writer, clear the map, and reset distressed flag.
+                    msyncFired.set(false);
+                    try (IlpRequest req = new IlpRequest()) {
+                        req.append(AllowAllSecurityContext.INSTANCE, "t_ilp_eio_1,s=c v=3i 3000000");
+                        req.append(AllowAllSecurityContext.INSTANCE, "t_ilp_eio_2,s=d v=4i 4000000");
+                        Assert.assertEquals(2, engine.getBusyWalWriterCount());
+                        Assert.assertNotNull(engine.poisonOnDataSyncFailure(
+                                CairoException.dataSyncFailureCarry(5, "fsync").put("sibling poison before clear")
+                        ));
+                        failWalCloseMsync.set(true);
+                        try {
+                            req.discard();
+                            Assert.fail("expected CairoError from distressed LineHttpTudCache.clear()");
+                        } catch (CairoError expected) {
+                            Assert.assertTrue(CairoException.isDataSyncFailure(expected));
+                        } finally {
+                            failWalCloseMsync.set(false);
+                            engine.resetDurabilityFailure();
+                        }
+                        Assert.assertTrue("msync EIO must have fired during distressed clear()", msyncFired.get());
+                        Assert.assertEquals("all cached WAL writers must be closed on distressed clear()", 0, engine.getBusyWalWriterCount());
+                    }
+                } finally {
+                    Unsafe.free(payloadMem, twoTablePayload.length(), MemoryTag.NATIVE_DEFAULT);
+                    Unsafe.free(largeRollbackPayloadMem, largeRollbackPayload.length(), MemoryTag.NATIVE_DEFAULT);
+                }
+            });
+        } finally {
+            setProperty(PropertyKey.CAIRO_COMMIT_MODE, "nosync");
+            setProperty(PropertyKey.CAIRO_WAL_WRITER_DATA_APPEND_PAGE_SIZE, String.valueOf(1024 * 1024));
+        }
+    }
 
     @Test
     public void testAppendAuthorizesViewLineWithoutTimestampFirst() throws Exception {
@@ -500,6 +682,210 @@ public class LineHttpTudCacheTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testLineHttpProcessorStateEscapesMalformedUtf8AcrossAllErrorPaths() throws Exception {
+        assertMemoryLeak(() -> {
+            final LineHttpProcessorConfiguration lineConfig =
+                    new DefaultHttpServerConfiguration.DefaultLineHttpProcessorConfiguration(configuration);
+            final Utf8StringSink json = new Utf8StringSink();
+
+            try (LineHttpProcessorState state = new LineHttpProcessorState(1024, 4096, engine, lineConfig)) {
+                // 1. handleLineError(LineTcpParser) - MISSING_FIELD_VALUE
+                parseLine(state, AllowAllSecurityContext.INSTANCE, new byte[]{'t', ' ', 'f', (byte) 0xFF, '\n'}, json);
+                TestUtils.assertContains(json.toString(), "Field value is missing: f\\\\xFF");
+
+                // 2. handleLineError(LineTcpParser) - MISSING_TAG_VALUE
+                parseLine(state, AllowAllSecurityContext.INSTANCE, new byte[]{'t', ',', 'k', (byte) 0xFF, ' ', 'x', '=', '1', 'i', '\n'}, json);
+                TestUtils.assertContains(json.toString(), "Symbol value is missing: k\\\\xFF");
+
+                // 3. handleLineError(LineTcpParser) - INVALID_TIMESTAMP
+                parseLine(state, AllowAllSecurityContext.INSTANCE, new byte[]{'t', ' ', 'x', '=', '1', 'i', ' ', '1', '2', (byte) 0xFF, '\n'}, json);
+                TestUtils.assertContains(json.toString(), "Could not parse timestamp: 12\\\\xFF");
+
+                // 4. handleLineError(LineTcpParser) - INVALID_FIELD_VALUE
+                parseLine(state, AllowAllSecurityContext.INSTANCE, new byte[]{'t', ' ', 'f', (byte) 0xFF, '=', '1', (byte) 0xFE, 'i', '\n'}, json);
+                TestUtils.assertContains(json.toString(), "Field: f\\\\xFF; value: 1\\\\xFEi");
+
+                // 5. handleLineError(LineTcpParser) - INVALID_COLUMN_NAME
+                parseLine(state, AllowAllSecurityContext.INSTANCE, new byte[]{'t', (byte) 0xFF, ' ', 'c', (byte) 0xFE, '\\', '\\', '=', '1', 'i', '\n'}, json);
+                TestUtils.assertContains(json.toString(), "table: t\\\\xFF; invalid column name: c\\\\xFE");
+
+                // 6. handleLineError(LineTcpParser, TableCreateException)
+                parseLine(state, AllowAllSecurityContext.INSTANCE, "t?caf\u00e9 x=1i\n".getBytes(StandardCharsets.UTF_8), json);
+                TestUtils.assertContains(json.toString(), "table: t?caf\u00e9; invalid table name");
+
+                // 7. handleUnknownParseError(Throwable) - non-ASCII exception message & table name
+                final SecurityContext throwingCtx = new AllowAllSecurityContext() {
+                    @Override
+                    public void authorizeTableCreate(int tableKind) {
+                        throw new RuntimeException("unexpected caf\u00e9 failure");
+                    }
+                };
+                parseLine(state, throwingCtx, "u_caf\u00e9 x=1i\n".getBytes(StandardCharsets.UTF_8), json);
+                TestUtils.assertContains(json.toString(), "write error: u_caf\u00e9, error: java.lang.RuntimeException");
+
+                // 8. handleCommitError(Throwable) - non-ASCII table name logged safely under LOG_PARANOIA_MODE
+                execute("CREATE TABLE \"t_caf\u00e9\" (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                final AtomicBoolean denyCommit = new AtomicBoolean();
+                final SecurityContext denyCommitCtx = new AllowAllSecurityContext() {
+                    @Override
+                    public void authorizeInsert(TableToken tableToken) {
+                        if (denyCommit.get()) {
+                            throw CairoException.authorization().put("denied for t_caf\u00e9");
+                        }
+                    }
+                };
+                final byte[] commitLine = "t_caf\u00e9 x=1i\n".getBytes(StandardCharsets.UTF_8);
+                final long ptr = Unsafe.malloc(commitLine.length, MemoryTag.NATIVE_DEFAULT);
+                try {
+                    for (int i = 0; i < commitLine.length; i++) {
+                        Unsafe.putByte(ptr + i, commitLine[i]);
+                    }
+                    state.clear();
+                    state.of(1, CommonUtils.TIMESTAMP_UNIT_NANOS, denyCommitCtx);
+                    state.parse(ptr, ptr + commitLine.length);
+                    Assert.assertTrue(state.isOk());
+                    denyCommit.set(true);
+                    state.commit();
+                    Assert.assertFalse(state.isOk());
+                    json.clear();
+                    state.formatError(json);
+                    TestUtils.assertContains(json.toString(), "commit error for table: t_caf\u00e9");
+                    TestUtils.assertContains(json.toString(), "denied for t_caf\u00e9");
+                } finally {
+                    Unsafe.free(ptr, commitLine.length, MemoryTag.NATIVE_DEFAULT);
+                }
+
+                // 9. clear() resets and trims oversized error buffer so subsequent lines parse cleanly
+                final byte[] hugeLine = new byte[Trimmable.MAX_RETAINED_CAPACITY + 256];
+                hugeLine[0] = 't';
+                hugeLine[1] = ' ';
+                Arrays.fill(hugeLine, 2, hugeLine.length - 1, (byte) 'a');
+                hugeLine[hugeLine.length - 1] = '\n';
+                parseLine(state, AllowAllSecurityContext.INSTANCE, hugeLine, json);
+                state.clear();
+                Assert.assertTrue(state.isOk());
+                final byte[] validLine = "t_caf\u00e9 x=2i\n".getBytes(StandardCharsets.UTF_8);
+                final long validPtr = Unsafe.malloc(validLine.length, MemoryTag.NATIVE_DEFAULT);
+                try {
+                    for (int i = 0; i < validLine.length; i++) {
+                        Unsafe.putByte(validPtr + i, validLine[i]);
+                    }
+                    state.of(1, CommonUtils.TIMESTAMP_UNIT_NANOS, AllowAllSecurityContext.INSTANCE);
+                    state.parse(validPtr, validPtr + validLine.length);
+                    Assert.assertTrue(state.isOk());
+                } finally {
+                    Unsafe.free(validPtr, validLine.length, MemoryTag.NATIVE_DEFAULT);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testLineHttpProcessorStateLogsMalformedUtf8WithTrailingNonAsciiSafely() throws Exception {
+        assertMemoryLeak(() -> {
+            final LineHttpProcessorConfiguration lineConfig =
+                    new DefaultHttpServerConfiguration.DefaultLineHttpProcessorConfiguration(configuration);
+            final Utf8StringSink json = new Utf8StringSink();
+            try (LineHttpProcessorState state = new LineHttpProcessorState(1024, 4096, engine, lineConfig)) {
+                // 1. Malformed UTF-8 in measurement name must fail with HTTP 400 without truncating to "t_bad"
+                final byte[] badTableLine = new byte[]{
+                        't', '_', 'b', 'a', 'd', (byte) 0xFF, ' ', 'x', '=', '1', 'i', '\n'
+                };
+                parseLine(state, AllowAllSecurityContext.INSTANCE, badTableLine, json);
+                Assert.assertEquals(400, state.getHttpResponseCode());
+                TestUtils.assertContains(json.toString(), "\"code\":\"invalid\"");
+                TestUtils.assertContains(
+                        json.toString(),
+                        "write error: t_bad\\\\xFF, errno: -1, error: invalid UTF8 in table name [name=t_bad\\\\xFF]"
+                );
+                Assert.assertNull("malformed measurement name must not create truncated table", engine.getTableTokenIfExists("t_bad"));
+
+                // 2. Valid non-ASCII measurement name with malformed UTF-8 column name followed by
+                // an ASCII separator and valid non-ASCII UTF-8 (0xFF 'a' 0xC3 0xA9 = \xFFaé). Under
+                // LOG_PARANOIA_MODE, handleLineError logs both measurement name and exception via $safe
+                // and returns HTTP 400.
+                final byte[] prefix = "t_col_caf\u00e9 ".getBytes(StandardCharsets.UTF_8);
+                final byte[] suffix = new byte[]{(byte) 0xFF, 'a', (byte) 0xC3, (byte) 0xA9, '=', '1', 'i', '\n'};
+                final byte[] badColLine = new byte[prefix.length + suffix.length];
+                System.arraycopy(prefix, 0, badColLine, 0, prefix.length);
+                System.arraycopy(suffix, 0, badColLine, prefix.length, suffix.length);
+                parseLine(state, AllowAllSecurityContext.INSTANCE, badColLine, json);
+                Assert.assertEquals(400, state.getHttpResponseCode());
+                TestUtils.assertContains(json.toString(), "\"code\":\"invalid\"");
+                TestUtils.assertContains(
+                        json.toString(),
+                        "write error: t_col_caf\u00e9, errno: -1, error: invalid UTF8 in value for \\\\xFFa\u00e9"
+                );
+
+                // 3. Non-malformed CairoException (authorization refusal) still maps to HTTP 403
+                final SecurityContext denyCreateCtx = new AllowAllSecurityContext() {
+                    @Override
+                    public void authorizeTableCreate(int tableKind) {
+                        throw CairoException.authorization().put("denied for t_auth_caf\u00e9");
+                    }
+                };
+                parseLine(state, denyCreateCtx, "t_auth_caf\u00e9 x=1i\n".getBytes(StandardCharsets.UTF_8), json);
+                Assert.assertEquals(403, state.getHttpResponseCode());
+                TestUtils.assertContains(json.toString(), "\"code\":\"unauthorised\"");
+            }
+        });
+    }
+
+    @Test
+    public void testReplacedEntryKeepsEntryOfCollidingTable() throws Exception {
+        // Two table names share a slot of the connection's table map, and the entry of the first one is replaced: its
+        // table was dropped and created again, or renamed. The removal moves the entry of the second table into the freed
+        // slot, together with the rows that the request has already appended to it. Both entries must stay.
+        assertMemoryLeak(() -> {
+            final LowerCaseUtf8SequenceObjHashMap<Object> emptyMap = new LowerCaseUtf8SequenceObjHashMap<>();
+            final String first = "t0";
+            final int slot = emptyMap.keyIndex(new Utf8String(first));
+            int suffix = 1;
+            while (emptyMap.keyIndex(new Utf8String("t" + suffix)) != slot) {
+                suffix++;
+            }
+            final String second = "t" + suffix;
+            final String columns = " (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL";
+            final long ts = micros("2024-09-10T00:00");
+            for (boolean isRenamed : new boolean[]{false, true}) {
+                // With a later row of the second table, the request commits without the lost one.
+                for (boolean hasLaterRow : new boolean[]{false, true}) {
+                    execute("CREATE TABLE " + first + columns);
+                    execute("CREATE TABLE " + second + columns);
+                    try (IlpRequest request = new IlpRequest()) {
+                        // the first table takes the slot, the second one the next free slot
+                        request.append(AllowAllSecurityContext.INSTANCE, first + " x=1i " + ts);
+                        request.append(AllowAllSecurityContext.INSTANCE, second + " x=1i " + ts);
+                        request.commitAll();
+                        request.clear();
+
+                        execute(isRenamed ? "RENAME TABLE " + first + " TO renamed" : "DROP TABLE " + first);
+                        execute("CREATE TABLE " + first + columns);
+
+                        request.append(AllowAllSecurityContext.INSTANCE, second + " x=2i " + (ts + 1));
+                        request.append(AllowAllSecurityContext.INSTANCE, first + " x=2i " + (ts + 1));
+                        if (hasLaterRow) {
+                            request.append(AllowAllSecurityContext.INSTANCE, second + " x=3i " + (ts + 2));
+                        }
+                        request.commitAll();
+                    }
+                    Assert.assertEquals(0, engine.getBusyWalWriterCount());
+                    drainWalQueue();
+                    assertQuery("SELECT x FROM " + first).noLeakCheck().expectSize().returns("x\n2\n");
+                    assertQuery("SELECT x FROM " + second).noLeakCheck().expectSize().returns(hasLaterRow ? "x\n1\n2\n3\n" : "x\n1\n2\n");
+                    if (isRenamed) {
+                        assertQuery("SELECT x FROM renamed").noLeakCheck().expectSize().returns("x\n1\n");
+                        execute("DROP TABLE renamed");
+                    }
+                    execute("DROP TABLE " + first);
+                    execute("DROP TABLE " + second);
+                    drainWalQueue();
+                }
+            }
+        });
+    }
+
+    @Test
     public void testResetAndDistressedClearReleaseFreedEntries() throws Exception {
         // Only writer closes that succeed: when a free throws, reset() and clear() stop at
         // that entry and do not clear the table map.
@@ -617,6 +1003,28 @@ public class LineHttpTudCacheTest extends AbstractCairoTest {
             cache.reset();
         }
         return refs;
+    }
+
+    private static void parseLine(
+            LineHttpProcessorState state,
+            SecurityContext securityContext,
+            byte[] line,
+            Utf8StringSink json
+    ) {
+        final long ptr = Unsafe.malloc(line.length, MemoryTag.NATIVE_DEFAULT);
+        try {
+            for (int i = 0; i < line.length; i++) {
+                Unsafe.putByte(ptr + i, line[i]);
+            }
+            state.clear();
+            state.of(1, CommonUtils.TIMESTAMP_UNIT_NANOS, securityContext);
+            state.parse(ptr, ptr + line.length);
+            Assert.assertFalse("line must fail parse", state.isOk());
+            json.clear();
+            state.formatError(json);
+        } finally {
+            Unsafe.free(ptr, line.length, MemoryTag.NATIVE_DEFAULT);
+        }
     }
 
     private static long seqTxn(String tableName) {

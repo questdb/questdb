@@ -260,7 +260,7 @@ public class CopyExportContext {
                     )
                     .createTable(sqlExecutionContext);
         } catch (SqlException e) {
-            LOG.critical().$("cannot create system table [table=").$(statusTableName).$(", error=").$((Throwable) e).I$();
+            LOG.critical().$("cannot create system table [table=").$safe(statusTableName).$(", error=").$((Throwable) e).I$();
             throw CairoException.critical(e.getErrorCode()).put("cannot create system table ").put(statusTableName).put(": ").put(e.getMessage());
         }
     }
@@ -338,8 +338,8 @@ public class CopyExportContext {
                     .$(", tableName=").$safe(tableName)
                     .$(", exportDir=").$safe(exportDir)
                     .$(", numOfFiles=").$(numOfFiles)
-                    .$(", phase=").$(phase.getName())
-                    .$(", status=").$(status.getName())
+                    .$(", phase=").$safe(phase.getName())
+                    .$(", status=").$safe(status.getName())
                     .$(", msg=").$safe(msg)
                     .$(", errors=").$(errors)
                     .I$();

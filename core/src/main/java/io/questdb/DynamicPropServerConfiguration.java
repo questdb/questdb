@@ -282,23 +282,23 @@ public class DynamicPropServerConfiguration implements ServerConfiguration, Conf
                         String baseKey = key.substring(0, key.length() - PropServerConfiguration.SECRET_FILE_PROPERTY_SUFFIX.length());
                         ConfigPropertyKey basePropKey = keyResolver.apply(baseKey);
                         if (basePropKey != null && basePropKey.isSensitive() && reloadableProps.contains(basePropKey)) {
-                            log.info().$("reloaded config option [update, key=").$(key).I$();
+                            log.info().$("reloaded config option [update, key=").$safe(key).I$();
                             oldProperties.setProperty(key, (String) entry.getValue());
                             changed = true;
                             changedKeys.add(basePropKey.getPropertyPath());
                             continue;
                         }
                     }
-                    log.error().$("unknown property, ignoring [update, key=").$(key).I$();
+                    log.error().$("unknown property, ignoring [update, key=").$safe(key).I$();
                     continue;
                 }
 
                 if (reloadableProps.contains(propKey)) {
-                    final LogRecord rec = log.info().$("reloaded config option [update, key=").$(key);
+                    final LogRecord rec = log.info().$("reloaded config option [update, key=").$safe(key);
                     if (!propKey.isSensitive()) {
                         rec
-                                .$(", oldValue=").$(oldVal)
-                                .$(", newValue=").$((String) entry.getValue());
+                                .$(", oldValue=").$safe(oldVal)
+                                .$(", newValue=").$safe((String) entry.getValue());
                     }
                     rec.I$();
 
@@ -306,7 +306,7 @@ public class DynamicPropServerConfiguration implements ServerConfiguration, Conf
                     changed = true;
                     changedKeys.add(propKey.getPropertyPath());
                 } else {
-                    log.advisory().$("property ").$(key).$(" was modified in the config file but cannot be reloaded. Ignoring new value").$();
+                    log.advisory().$("property ").$safe(key).$(" was modified in the config file but cannot be reloaded. Ignoring new value").$();
                 }
             }
         }
@@ -338,7 +338,7 @@ public class DynamicPropServerConfiguration implements ServerConfiguration, Conf
                 if (reloadableProps.contains(propKey)) {
                     final LogRecord rec = log.info().$("reloaded config option [remove, key=").$(key);
                     if (!propKey.isSensitive()) {
-                        rec.$(", value=").$(oldProperties.getProperty((String) key));
+                        rec.$(", value=").$safe(oldProperties.getProperty((String) key));
                     }
                     rec.I$();
 
@@ -571,7 +571,7 @@ public class DynamicPropServerConfiguration implements ServerConfiguration, Conf
 
             // Compare content
             if (!currentFileContent.equals(previousContent)) {
-                LOG.info().$("secret file content changed [key=").$(key.getPropertyPath()).I$();
+                LOG.info().$("secret file content changed [key=").$safe(key.getPropertyPath()).I$();
                 changed = true;
                 changedKeys.add(key.getPropertyPath());
             }

@@ -288,9 +288,9 @@ public class QueryProgress extends AbstractRecordCursorFactory implements Resour
      */
     public static void putErrorPosition(LogRecord log, CharSequence key, int position, boolean hasVariables) {
         if (hasVariables && SqlParser.isInQueryVariables(position)) {
-            log.$(key).$(position - SqlParser.QUERY_VARIABLES_POSITION).$(", errorSource=variables");
+            log.$safe(key).$(position - SqlParser.QUERY_VARIABLES_POSITION).$(", errorSource=variables");
         } else {
-            log.$(key).$(position);
+            log.$safe(key).$(position);
         }
     }
 
