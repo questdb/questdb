@@ -75,6 +75,14 @@ public final class PhysicalSegment extends PhysicalSource<DriverSegment> {
     }
 
     /**
+     * Whether an execution tells the number of the segment's rows without reading them, see
+     * {@link PhysicalSegmentRows#countsRows()}.
+     */
+    public boolean countsRows() {
+        return rows.countsRows();
+    }
+
+    /**
      * What EXPLAIN shows of the segment: the rows of its drivers, then the segment's labels, the gather of the drivers'
      * output on the consumer, if any. The drivers that hand the rows out run what reads them, too.
      */

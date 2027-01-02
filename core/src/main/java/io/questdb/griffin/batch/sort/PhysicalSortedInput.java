@@ -100,6 +100,11 @@ public final class PhysicalSortedInput extends PhysicalSegmentInput {
     }
 
     @Override
+    public boolean countsRows() {
+        return limit == null && segment.countsRows();
+    }
+
+    @Override
     public ExplainNode explain() {
         final ExplainNode collected = segment.explain();
         if (partialNode == null) {

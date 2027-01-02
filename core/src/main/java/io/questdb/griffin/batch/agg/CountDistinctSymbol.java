@@ -40,7 +40,6 @@ import io.questdb.griffin.batch.ExecutionMemory;
 import io.questdb.griffin.batch.KeptBlock;
 import io.questdb.griffin.batch.PipelineSink;
 import io.questdb.griffin.batch.PlanAnalysis;
-import io.questdb.std.IntHashSet;
 import io.questdb.std.IntList;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.ObjList;
@@ -54,14 +53,30 @@ import java.util.concurrent.atomic.AtomicIntegerArray;
 /**
  * Single-group {@code count_distinct(sym)} over one or more static {@code SYMBOL} input columns, see
  * {@link GroupSpec#isSymbolDistinctCount()}. Tracks observed non-null symbol keys in a reusable L1-resident
- * bitset per driver (falling back to a reusable {@link IntHashSet} for huge dictionaries) and stops scanning
- * as soon as every known dictionary symbol has been observed, matching legacy's early exit while scaling
- * across parallel workers when early exit is not reached.
+ * flat bitset per driver for dictionaries up to 262,144 symbols and a lazy paged {@code long[][]} bitset
+ * (8 KiB pages = 65,536 bits/page) for larger or unbounded dictionaries, combining via bitwise OR and
+ * hardware {@code Long.bitCount} (in parallel across active drivers when multiple pages are active) and
+ * stopping as soon as every known dictionary symbol has been observed.
  */
 final class CountDistinctSymbol implements BatchOperator {
     static final BatchTraits TRAITS = BatchTraits.BLOCKING.earlyEnd();
-    // Up to 262,144 symbols -> 32 KB bitset per active driver; larger dictionaries fall back to IntHashSet.
-    private static final int MAX_BITSET_KEYS = 1 << 18;
+    // Up to 262,144 symbols -> 32 KiB flat bitset per active driver (exact multiple of PAGE_BITS).
+    private static final int MAX_FLAT_BITSET_KEYS = 1 << 18;
+    // Lazy paged bitset: 65,536 bits = 1,024 longs = 8 KiB per page; 32,768 pages cover [0, Integer.MAX_VALUE].
+    private static final int PAGE_BITS_SHIFT = 16;
+    private static final int PAGE_WORDS_SHIFT = PAGE_BITS_SHIFT - 6;
+    private static final int PAGE_WORDS = 1 << PAGE_WORDS_SHIFT;
+    private static final int PAGE_WORD_MASK = PAGE_WORDS - 1;
+    private static final int MAX_PAGES = 1 << (Integer.SIZE - 1 - PAGE_BITS_SHIFT);
+    // Active page mask: 32,768 bits = 512 longs = 4 KiB.
+    private static final int PAGE_MASK_WORDS = MAX_PAGES >>> 6;
+    // Retain up to 16 pages (128 KiB = 1M symbols) per driver across query reuse; drop larger allocations on release.
+    private static final int MAX_POOLED_PAGES = 16;
+    private static final int MAX_RETAINED_PAGE_DIR = 512;
+    // Dispatch parallel merge tasks when at least 4 pages (262K+ symbol span) are active across multiple drivers.
+    private static final int PARALLEL_MERGE_MIN_PAGES = 4;
+    // 128-byte stride between per-task merge totals to prevent false sharing.
+    private static final int MERGE_RESULT_STRIDE = 128 / Long.BYTES;
     private static final int UNINIT_SYMBOL_COUNT = -2;
     private static final int UNKNOWN_SYMBOL_COUNT = -1;
 
@@ -199,7 +214,9 @@ final class CountDistinctSymbol implements BatchOperator {
         result.release();
         tracker = null;
         inputSource = null;
-        return segment != null ? segment.release(failure) : failure;
+        failure = segment != null ? segment.release(failure) : failure;
+        sink.release();
+        return failure;
     }
 
     @Override
@@ -237,11 +254,14 @@ final class CountDistinctSymbol implements BatchOperator {
     }
 
     private static final class ColumnState {
+        private final ObjList<long[]> pagePool = new ObjList<>();
+        private final IntList touchedPages = new IntList();
         private long @Nullable [] bits;
         private int bitsetLimit;
-        private @Nullable IntHashSet fallback;
-        private boolean isUsingFallback;
-        private int seen;
+        private boolean hasOutOfBoundsKey;
+        private boolean isPaged;
+        private long @Nullable [] @Nullable [] pages;
+        private long seen;
         private int wordCount;
 
         boolean addBatch(ColumnView view, int rowCount, int knownCount) {
@@ -260,22 +280,23 @@ final class CountDistinctSymbol implements BatchOperator {
                 assert hasNoNonNullKeys(view, rowCount) : "static symbol table reported 0 symbols but batch has non-null key";
                 return true;
             }
-            if (!isUsingFallback && wordCount == 0) {
-                if (knownCount > 0 && knownCount <= MAX_BITSET_KEYS) {
-                    initBitset(knownCount);
+            final int effectiveKnown = hasOutOfBoundsKey ? UNKNOWN_SYMBOL_COUNT : knownCount;
+            if (!isPaged && wordCount == 0) {
+                if (effectiveKnown > 0 && effectiveKnown <= MAX_FLAT_BITSET_KEYS) {
+                    initFlatBitset(effectiveKnown);
                 } else {
-                    initFallback();
+                    initPagedBitset(effectiveKnown);
                 }
             }
-            if (isUsingFallback) {
-                return addBatchFallbackFrom(view, 0, rowCount, knownCount);
+            if (isPaged) {
+                return addBatchPagedFrom(view, 0, rowCount, effectiveKnown);
             }
             final long contig = view.contiguousAddress(2);
             if (contig != 0) {
                 final long[] b = this.bits;
                 assert b != null;
                 final int limit = this.bitsetLimit;
-                int s = this.seen;
+                long s = this.seen;
                 for (int i = 0; i < rowCount; i++) {
                     final int key = Unsafe.getInt(contig + ((long) i << 2));
                     if (key >= 0) {
@@ -286,15 +307,16 @@ final class CountDistinctSymbol implements BatchOperator {
                             final long w = b[wi];
                             if ((w & mask) == 0) {
                                 b[wi] = w | mask;
-                                if (++s == knownCount) {
+                                if (++s == effectiveKnown) {
                                     this.seen = s;
                                     return true;
                                 }
                             }
                         } else {
                             this.seen = s;
-                            promoteToFallback();
-                            return addBatchFallbackFrom(view, i, rowCount, UNKNOWN_SYMBOL_COUNT);
+                            this.hasOutOfBoundsKey = true;
+                            promoteToPaged();
+                            return addBatchPagedFrom(view, i, rowCount, UNKNOWN_SYMBOL_COUNT);
                         }
                     }
                 }
@@ -306,13 +328,13 @@ final class CountDistinctSymbol implements BatchOperator {
                 if (key < 0) {
                     return false;
                 }
-                return addSingleBitset(key, knownCount);
+                return addSingleFlatBitset(key, effectiveKnown);
             }
             final long dataAddr = view.getDataAddress();
             final long[] b = this.bits;
             assert b != null;
             final int limit = this.bitsetLimit;
-            int s = this.seen;
+            long s = this.seen;
             for (int i = 0; i < rowCount; i++) {
                 final long phys = view.physicalRow(i);
                 final int key = Unsafe.getInt(dataAddr + (phys << 2));
@@ -324,15 +346,16 @@ final class CountDistinctSymbol implements BatchOperator {
                         final long w = b[wi];
                         if ((w & mask) == 0) {
                             b[wi] = w | mask;
-                            if (++s == knownCount) {
+                            if (++s == effectiveKnown) {
                                 this.seen = s;
                                 return true;
                             }
                         }
                     } else {
                         this.seen = s;
-                        promoteToFallback();
-                        return addBatchFallbackFrom(view, i, rowCount, UNKNOWN_SYMBOL_COUNT);
+                        this.hasOutOfBoundsKey = true;
+                        promoteToPaged();
+                        return addBatchPagedFrom(view, i, rowCount, UNKNOWN_SYMBOL_COUNT);
                     }
                 }
             }
@@ -340,28 +363,41 @@ final class CountDistinctSymbol implements BatchOperator {
             return false;
         }
 
-        int count() {
+        long count() {
             return seen;
         }
 
-        void reset() {
+        void reset(boolean trimExcess) {
             if (bits != null && wordCount > 0) {
                 Arrays.fill(bits, 0, wordCount, 0L);
             }
             wordCount = 0;
             bitsetLimit = 0;
-            if (isUsingFallback) {
-                assert fallback != null;
-                fallback.clear();
-                isUsingFallback = false;
+            if (pages != null) {
+                for (int i = 0, n = touchedPages.size(); i < n; i++) {
+                    final int pageIdx = touchedPages.getQuick(i);
+                    final long[] page = pages[pageIdx];
+                    pages[pageIdx] = null;
+                    if (page != null && pagePool.size() < MAX_POOLED_PAGES) {
+                        Arrays.fill(page, 0L);
+                        pagePool.add(page);
+                    }
+                }
+                touchedPages.clear();
+                if (trimExcess && pages.length > MAX_RETAINED_PAGE_DIR) {
+                    pages = null;
+                }
             }
+            isPaged = false;
+            hasOutOfBoundsKey = false;
             seen = 0;
         }
 
-        private boolean addBatchFallbackFrom(ColumnView view, int from, int rowCount, int knownCount) {
-            final IntHashSet set = this.fallback;
-            assert set != null;
+        private boolean addBatchPagedFrom(ColumnView view, int from, int rowCount, int knownCount) {
+            long[][] p = this.pages;
+            assert p != null;
             int known = knownCount;
+            long s = this.seen;
             final long contig = view.contiguousAddress(2);
             if (contig != 0) {
                 for (int i = from; i < rowCount; i++) {
@@ -370,15 +406,27 @@ final class CountDistinctSymbol implements BatchOperator {
                         assert known < 0 || key < known : "static symbol key out of bounds: key=" + key + ", limit=" + known;
                         if (known >= 0 && key >= known) {
                             known = UNKNOWN_SYMBOL_COUNT;
+                            hasOutOfBoundsKey = true;
                         }
-                        if (set.add(key)) {
-                            seen++;
-                            if (known >= 0 && seen == known) {
+                        final int pageIdx = key >>> PAGE_BITS_SHIFT;
+                        long[] page = pageIdx < p.length ? p[pageIdx] : null;
+                        if (page == null) {
+                            page = ensurePage(pageIdx);
+                            p = this.pages;
+                        }
+                        final int wi = (key >>> 6) & PAGE_WORD_MASK;
+                        final long mask = 1L << key;
+                        final long w = page[wi];
+                        if ((w & mask) == 0) {
+                            page[wi] = w | mask;
+                            if (++s == known) {
+                                this.seen = s;
                                 return true;
                             }
                         }
                     }
                 }
+                this.seen = s;
                 return false;
             }
             if (view.isConstant() && !view.hasRowErrors()) {
@@ -387,10 +435,20 @@ final class CountDistinctSymbol implements BatchOperator {
                     assert known < 0 || key < known : "static symbol key out of bounds: key=" + key + ", limit=" + known;
                     if (known >= 0 && key >= known) {
                         known = UNKNOWN_SYMBOL_COUNT;
+                        hasOutOfBoundsKey = true;
                     }
-                    if (set.add(key)) {
-                        seen++;
-                        return known >= 0 && seen == known;
+                    final int pageIdx = key >>> PAGE_BITS_SHIFT;
+                    long[] page = pageIdx < p.length ? p[pageIdx] : null;
+                    if (page == null) {
+                        page = ensurePage(pageIdx);
+                    }
+                    final int wi = (key >>> 6) & PAGE_WORD_MASK;
+                    final long mask = 1L << key;
+                    final long w = page[wi];
+                    if ((w & mask) == 0) {
+                        page[wi] = w | mask;
+                        this.seen = ++s;
+                        return s == known;
                     }
                 }
                 return false;
@@ -403,19 +461,31 @@ final class CountDistinctSymbol implements BatchOperator {
                     assert known < 0 || key < known : "static symbol key out of bounds: key=" + key + ", limit=" + known;
                     if (known >= 0 && key >= known) {
                         known = UNKNOWN_SYMBOL_COUNT;
+                        hasOutOfBoundsKey = true;
                     }
-                    if (set.add(key)) {
-                        seen++;
-                        if (known >= 0 && seen == known) {
+                    final int pageIdx = key >>> PAGE_BITS_SHIFT;
+                    long[] page = pageIdx < p.length ? p[pageIdx] : null;
+                    if (page == null) {
+                        page = ensurePage(pageIdx);
+                        p = this.pages;
+                    }
+                    final int wi = (key >>> 6) & PAGE_WORD_MASK;
+                    final long mask = 1L << key;
+                    final long w = page[wi];
+                    if ((w & mask) == 0) {
+                        page[wi] = w | mask;
+                        if (++s == known) {
+                            this.seen = s;
                             return true;
                         }
                     }
                 }
             }
+            this.seen = s;
             return false;
         }
 
-        private boolean addSingleBitset(int key, int knownCount) {
+        private boolean addSingleFlatBitset(int key, int knownCount) {
             final long[] b = this.bits;
             assert b != null;
             assert key < bitsetLimit : "static symbol key out of bounds: key=" + key + ", limit=" + bitsetLimit;
@@ -429,14 +499,37 @@ final class CountDistinctSymbol implements BatchOperator {
                 }
                 return false;
             }
-            promoteToFallback();
-            if (fallback.add(key)) {
+            hasOutOfBoundsKey = true;
+            promoteToPaged();
+            final int pageIdx = key >>> PAGE_BITS_SHIFT;
+            final long[] page = ensurePage(pageIdx);
+            final int wi = (key >>> 6) & PAGE_WORD_MASK;
+            final long mask = 1L << key;
+            final long w = page[wi];
+            if ((w & mask) == 0) {
+                page[wi] = w | mask;
                 seen++;
             }
             return false;
         }
 
-        private void initBitset(int knownCount) {
+        private long[] ensurePage(int pageIdx) {
+            if (pages == null) {
+                pages = new long[Math.min(MAX_PAGES, Math.max(4, pageIdx + 1))][];
+            } else if (pageIdx >= pages.length) {
+                final int grown = Math.min(MAX_PAGES, Math.max(pageIdx + 1, pages.length << 1));
+                pages = Arrays.copyOf(pages, grown);
+            }
+            long[] page = pages[pageIdx];
+            if (page == null) {
+                page = pagePool.size() > 0 ? pagePool.popLast() : new long[PAGE_WORDS];
+                pages[pageIdx] = page;
+                touchedPages.add(pageIdx);
+            }
+            return page;
+        }
+
+        private void initFlatBitset(int knownCount) {
             final int words = (knownCount + 63) >>> 6;
             if (bits == null || bits.length < words) {
                 bits = new long[words];
@@ -447,41 +540,45 @@ final class CountDistinctSymbol implements BatchOperator {
             bitsetLimit = knownCount;
         }
 
-        private void initFallback() {
-            if (fallback == null) {
-                fallback = new IntHashSet();
-            } else {
-                fallback.clear();
+        private void initPagedBitset(int knownCount) {
+            final int neededPages = knownCount > 0 ? ((knownCount - 1) >>> PAGE_BITS_SHIFT) + 1 : 4;
+            if (pages == null || pages.length < neededPages) {
+                pages = new long[neededPages][];
             }
-            isUsingFallback = true;
+            isPaged = true;
         }
 
-        private void promoteToFallback() {
-            if (fallback == null) {
-                fallback = new IntHashSet(Math.max(16, seen * 2));
-            } else {
-                fallback.clear();
-            }
-            if (bits != null) {
-                for (int w = 0; w < wordCount; w++) {
-                    long word = bits[w];
-                    while (word != 0) {
-                        final int bit = Long.numberOfTrailingZeros(word);
-                        fallback.add((w << 6) + bit);
-                        word &= word - 1;
+        private void promoteToPaged() {
+            final int existingWords = wordCount;
+            final int existingPages = existingWords > 0 ? ((existingWords - 1) >>> PAGE_WORDS_SHIFT) + 1 : 0;
+            initPagedBitset(UNKNOWN_SYMBOL_COUNT);
+            if (bits != null && existingPages > 0) {
+                for (int pg = 0; pg < existingPages; pg++) {
+                    final int base = pg << PAGE_WORDS_SHIFT;
+                    final int len = Math.min(PAGE_WORDS, existingWords - base);
+                    boolean hasBits = false;
+                    for (int w = 0; w < len; w++) {
+                        if (bits[base + w] != 0L) {
+                            hasBits = true;
+                            break;
+                        }
+                    }
+                    if (hasBits) {
+                        final long[] page = ensurePage(pg);
+                        System.arraycopy(bits, base, page, 0, len);
                     }
                 }
-                Arrays.fill(bits, 0, wordCount, 0L);
+                Arrays.fill(bits, 0, existingWords, 0L);
             }
             wordCount = 0;
             bitsetLimit = 0;
-            isUsingFallback = true;
         }
     }
 
     private static final class DriverState {
         private final ObjList<ColumnState> cols;
         private boolean hasPushed;
+        private long @Nullable [] mergeScratch;
 
         private DriverState(int columnCount) {
             this.cols = new ObjList<>(columnCount);
@@ -490,10 +587,17 @@ final class CountDistinctSymbol implements BatchOperator {
             }
         }
 
-        private void reset() {
+        private long[] ensureMergeScratch() {
+            if (mergeScratch == null) {
+                mergeScratch = new long[PAGE_WORDS];
+            }
+            return mergeScratch;
+        }
+
+        private void reset(boolean trimExcess) {
             hasPushed = false;
             for (int i = 0, n = cols.size(); i < n; i++) {
-                cols.getQuick(i).reset();
+                cols.getQuick(i).reset(trimExcess);
             }
         }
     }
@@ -503,22 +607,28 @@ final class CountDistinctSymbol implements BatchOperator {
         private final ObjList<DriverState> drivers = new ObjList<>();
         private final long[] finalCounts;
         private final AtomicIntegerArray knownCounts;
+        private final IntList mergePages = new IntList();
+        private final IntList mergeTaskCols = new IntList();
+        private final IntList mergeTaskLengths = new IntList();
+        private final IntList mergeTaskOffsets = new IntList();
         private final ObjList<long @Nullable []> mergedBits;
-        private final ObjList<@Nullable IntHashSet> mergedFallbacks;
+        private final IntList pushedDriverIndices = new IntList();
         private final AtomicInteger remainingColumns = new AtomicInteger();
+        private long @Nullable [] activePageMask;
         private int activeDrivers;
         private @Nullable PlanAnalysis analysis;
+        private boolean isMergePhase;
+        private int mergeTaskCount;
+        private long @Nullable [] mergeTaskResults;
 
         private Sink() {
             this.knownCounts = new AtomicIntegerArray(columnCount);
             this.finalCounts = new long[columnCount];
             this.columnDone = new AtomicIntegerArray(columnCount);
             this.mergedBits = new ObjList<>(columnCount);
-            this.mergedFallbacks = new ObjList<>(columnCount);
             for (int i = 0; i < columnCount; i++) {
                 this.knownCounts.set(i, UNINIT_SYMBOL_COUNT);
                 this.mergedBits.add(null);
-                this.mergedFallbacks.add(null);
             }
         }
 
@@ -529,37 +639,57 @@ final class CountDistinctSymbol implements BatchOperator {
 
         @Override
         public int combine() {
+            if (isMergePhase) {
+                assert mergeTaskResults != null;
+                for (int p = 0; p < mergeTaskCount; p++) {
+                    finalCounts[mergeTaskCols.getQuick(p)] += mergeTaskResults[p * MERGE_RESULT_STRIDE];
+                }
+                isMergePhase = false;
+                mergeTaskCount = 0;
+                mergePages.clear();
+                mergeTaskCols.clear();
+                mergeTaskOffsets.clear();
+                mergeTaskLengths.clear();
+                return 0;
+            }
+
+            pushedDriverIndices.clear();
+            for (int d = 0; d < activeDrivers; d++) {
+                if (drivers.getQuick(d).hasPushed) {
+                    pushedDriverIndices.add(d);
+                }
+            }
+            final int pushedDrivers = pushedDriverIndices.size();
+            mergePages.clear();
+            mergeTaskCols.clear();
+            mergeTaskOffsets.clear();
+            mergeTaskLengths.clear();
+
             for (int c = 0; c < columnCount; c++) {
                 if (columnDone.get(c) != 0) {
                     finalCounts[c] = knownCounts.get(c);
                     continue;
                 }
-                int pushedDrivers = 0;
-                DriverState first = null;
-                boolean hasFallback = false;
+                if (pushedDrivers == 0) {
+                    finalCounts[c] = 0;
+                    continue;
+                }
+                if (pushedDrivers == 1) {
+                    finalCounts[c] = drivers.getQuick(pushedDriverIndices.getQuick(0)).cols.getQuick(c).count();
+                    continue;
+                }
+                boolean hasPaged = false;
                 int maxWords = 0;
-                for (int d = 0; d < activeDrivers; d++) {
-                    final DriverState ds = drivers.getQuick(d);
-                    if (!ds.hasPushed) {
-                        continue;
-                    }
-                    pushedDrivers++;
-                    if (first == null) {
-                        first = ds;
-                    }
-                    final ColumnState cs = ds.cols.getQuick(c);
-                    if (cs.isUsingFallback) {
-                        hasFallback = true;
+                for (int idx = 0; idx < pushedDrivers; idx++) {
+                    final ColumnState cs = drivers.getQuick(pushedDriverIndices.getQuick(idx)).cols.getQuick(c);
+                    if (cs.isPaged) {
+                        hasPaged = true;
                     }
                     if (cs.wordCount > maxWords) {
                         maxWords = cs.wordCount;
                     }
                 }
-                if (pushedDrivers == 0) {
-                    finalCounts[c] = 0;
-                } else if (pushedDrivers == 1) {
-                    finalCounts[c] = first.cols.getQuick(c).count();
-                } else if (!hasFallback) {
+                if (!hasPaged) {
                     if (maxWords == 0) {
                         finalCounts[c] = 0;
                     } else {
@@ -570,15 +700,12 @@ final class CountDistinctSymbol implements BatchOperator {
                         } else {
                             Arrays.fill(acc, 0, maxWords, 0L);
                         }
-                        for (int d = 0; d < activeDrivers; d++) {
-                            final DriverState ds = drivers.getQuick(d);
-                            if (!ds.hasPushed) {
-                                continue;
-                            }
-                            final ColumnState cs = ds.cols.getQuick(c);
+                        for (int idx = 0; idx < pushedDrivers; idx++) {
+                            final ColumnState cs = drivers.getQuick(pushedDriverIndices.getQuick(idx)).cols.getQuick(c);
                             if (cs.bits != null) {
-                                for (int w = 0; w < cs.wordCount; w++) {
-                                    acc[w] |= cs.bits[w];
+                                final long[] src = cs.bits;
+                                for (int w = 0, wc = cs.wordCount; w < wc; w++) {
+                                    acc[w] |= src[w];
                                 }
                             }
                         }
@@ -589,37 +716,79 @@ final class CountDistinctSymbol implements BatchOperator {
                         finalCounts[c] = total;
                     }
                 } else {
-                    IntHashSet merged = mergedFallbacks.getQuick(c);
-                    if (merged == null) {
-                        merged = new IntHashSet();
-                        mergedFallbacks.setQuick(c, merged);
-                    } else {
-                        merged.clear();
+                    if (activePageMask == null) {
+                        activePageMask = new long[PAGE_MASK_WORDS];
                     }
-                    for (int d = 0; d < activeDrivers; d++) {
-                        final DriverState ds = drivers.getQuick(d);
-                        if (!ds.hasPushed) {
-                            continue;
-                        }
-                        final ColumnState cs = ds.cols.getQuick(c);
-                        if (cs.isUsingFallback) {
-                            assert cs.fallback != null;
-                            for (int k = 0, m = cs.fallback.size(); k < m; k++) {
-                                merged.add(cs.fallback.get(k));
+                    final long[] mask = activePageMask;
+                    final int colPagesStart = mergePages.size();
+                    for (int idx = 0; idx < pushedDrivers; idx++) {
+                        final ColumnState cs = drivers.getQuick(pushedDriverIndices.getQuick(idx)).cols.getQuick(c);
+                        if (cs.isPaged) {
+                            final IntList touched = cs.touchedPages;
+                            for (int i = 0, n = touched.size(); i < n; i++) {
+                                final int pg = touched.getQuick(i);
+                                final int mw = pg >>> 6;
+                                final long mb = 1L << pg;
+                                if ((mask[mw] & mb) == 0) {
+                                    mask[mw] |= mb;
+                                    mergePages.add(pg);
+                                }
                             }
-                        } else if (cs.bits != null) {
-                            for (int w = 0; w < cs.wordCount; w++) {
-                                long word = cs.bits[w];
-                                while (word != 0) {
-                                    final int bit = Long.numberOfTrailingZeros(word);
-                                    merged.add((w << 6) + bit);
-                                    word &= word - 1;
+                        } else if (cs.bits != null && cs.wordCount > 0) {
+                            final int flatPages = ((cs.wordCount - 1) >>> PAGE_WORDS_SHIFT) + 1;
+                            for (int pg = 0; pg < flatPages; pg++) {
+                                final int mw = pg >>> 6;
+                                final long mb = 1L << pg;
+                                if ((mask[mw] & mb) == 0) {
+                                    mask[mw] |= mb;
+                                    mergePages.add(pg);
                                 }
                             }
                         }
                     }
-                    finalCounts[c] = merged.size();
+                    final int colPagesEnd = mergePages.size();
+                    for (int i = colPagesStart; i < colPagesEnd; i++) {
+                        mask[mergePages.getQuick(i) >>> 6] = 0L;
+                    }
+                    final int colPageCount = colPagesEnd - colPagesStart;
+                    if (colPageCount == 0) {
+                        finalCounts[c] = 0;
+                    } else if (segment != null && activeDrivers > 1 && colPageCount >= PARALLEL_MERGE_MIN_PAGES) {
+                        finalCounts[c] = 0;
+                        final int tasks = Math.min(colPageCount, activeDrivers * 2);
+                        int pos = colPagesStart;
+                        for (int t = 0; t < tasks; t++) {
+                            final int remainingPages = colPagesEnd - pos;
+                            final int remainingTasks = tasks - t;
+                            final int len = (remainingPages + remainingTasks - 1) / remainingTasks;
+                            mergeTaskCols.add(c);
+                            mergeTaskOffsets.add(pos);
+                            mergeTaskLengths.add(len);
+                            pos += len;
+                        }
+                    } else {
+                        final long[] scratch = drivers.getQuick(0).ensureMergeScratch();
+                        long total = 0;
+                        for (int i = colPagesStart; i < colPagesEnd; i++) {
+                            total += mergePage(c, mergePages.getQuick(i), scratch);
+                        }
+                        finalCounts[c] = total;
+                        mergePages.setPos(colPagesStart);
+                    }
                 }
+            }
+
+            mergeTaskCount = mergeTaskCols.size();
+            if (mergeTaskCount > 0) {
+                final int needed = mergeTaskCount * MERGE_RESULT_STRIDE;
+                if (mergeTaskResults == null || mergeTaskResults.length < needed) {
+                    mergeTaskResults = new long[needed];
+                }
+                for (int d = 0; d < activeDrivers; d++) {
+                    drivers.getQuick(d).ensureMergeScratch();
+                }
+                isMergePhase = true;
+                return mergeTaskCount;
             }
             return 0;
         }
@@ -629,6 +798,22 @@ final class CountDistinctSymbol implements BatchOperator {
             if (analysis != null) {
                 analysis.addRows(this, drivers.getQuick(driver).hasPushed ? 1 : 0);
             }
+            return true;
+        }
+
+        @Override
+        public boolean merge(int part, int driver) {
+            final int col = mergeTaskCols.getQuick(part);
+            final int from = mergeTaskOffsets.getQuick(part);
+            final int to = from + mergeTaskLengths.getQuick(part);
+            final long[] scratch = drivers.getQuick(driver).mergeScratch;
+            assert scratch != null;
+            assert mergeTaskResults != null;
+            long total = 0;
+            for (int i = from; i < to; i++) {
+                total += mergePage(col, mergePages.getQuick(i), scratch);
+            }
+            mergeTaskResults[part * MERGE_RESULT_STRIDE] = total;
             return true;
         }
 
@@ -692,14 +877,85 @@ final class CountDistinctSymbol implements BatchOperator {
             return remainingColumns.get() == 0;
         }
 
+        private long mergePage(int col, int pageIdx, long[] scratch) {
+            long[] firstPage = null;
+            int firstLen = 0;
+            boolean hasCopied = false;
+            final int flatBase = pageIdx << PAGE_WORDS_SHIFT;
+            for (int idx = 0, n = pushedDriverIndices.size(); idx < n; idx++) {
+                final ColumnState cs = drivers.getQuick(pushedDriverIndices.getQuick(idx)).cols.getQuick(col);
+                final long[] src;
+                final int srcOffset;
+                final int srcLen;
+                if (cs.isPaged) {
+                    if (cs.pages == null || pageIdx >= cs.pages.length) {
+                        continue;
+                    }
+                    src = cs.pages[pageIdx];
+                    if (src == null) {
+                        continue;
+                    }
+                    srcOffset = 0;
+                    srcLen = PAGE_WORDS;
+                } else {
+                    if (cs.bits == null || flatBase >= cs.wordCount) {
+                        continue;
+                    }
+                    src = cs.bits;
+                    srcOffset = flatBase;
+                    srcLen = Math.min(PAGE_WORDS, cs.wordCount - flatBase);
+                }
+                if (firstPage == null) {
+                    firstPage = src;
+                    firstLen = srcLen;
+                    if (srcOffset != 0) {
+                        System.arraycopy(src, srcOffset, scratch, 0, srcLen);
+                        if (srcLen < PAGE_WORDS) {
+                            Arrays.fill(scratch, srcLen, PAGE_WORDS, 0L);
+                        }
+                        hasCopied = true;
+                    }
+                } else {
+                    if (!hasCopied) {
+                        System.arraycopy(firstPage, 0, scratch, 0, firstLen);
+                        if (firstLen < PAGE_WORDS) {
+                            Arrays.fill(scratch, firstLen, PAGE_WORDS, 0L);
+                        }
+                        hasCopied = true;
+                    }
+                    if (srcOffset == 0 && srcLen == PAGE_WORDS) {
+                        for (int w = 0; w < PAGE_WORDS; w++) {
+                            scratch[w] |= src[w];
+                        }
+                    } else {
+                        for (int w = 0; w < srcLen; w++) {
+                            scratch[w] |= src[srcOffset + w];
+                        }
+                    }
+                }
+            }
+            if (firstPage == null) {
+                return 0;
+            }
+            final long[] target = hasCopied ? scratch : firstPage;
+            final int len = hasCopied ? PAGE_WORDS : firstLen;
+            long count = 0;
+            for (int w = 0; w < len; w++) {
+                count += Long.bitCount(target[w]);
+            }
+            return count;
+        }
+
         private void open(@Nullable PlanAnalysis analysis, int driverCount) {
             this.analysis = analysis;
             this.activeDrivers = driverCount;
+            this.isMergePhase = false;
+            this.mergeTaskCount = 0;
             while (drivers.size() < driverCount) {
                 drivers.add(new DriverState(columnCount));
             }
             for (int i = 0; i < driverCount; i++) {
-                drivers.getQuick(i).reset();
+                drivers.getQuick(i).reset(false);
             }
             remainingColumns.set(columnCount);
             for (int i = 0; i < columnCount; i++) {
@@ -707,6 +963,20 @@ final class CountDistinctSymbol implements BatchOperator {
                 finalCounts[i] = 0;
                 columnDone.set(i, 0);
             }
+        }
+
+        private void release() {
+            isMergePhase = false;
+            mergeTaskCount = 0;
+            mergePages.clear();
+            mergeTaskCols.clear();
+            mergeTaskOffsets.clear();
+            mergeTaskLengths.clear();
+            pushedDriverIndices.clear();
+            for (int i = 0, n = drivers.size(); i < n; i++) {
+                drivers.getQuick(i).reset(true);
+            }
+            analysis = null;
         }
     }
 }

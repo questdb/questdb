@@ -516,13 +516,20 @@ public final class BatchAggregatePlanner {
     }
 
     /**
-     * The sort of the groups of {@code plan}, rows of {@code metadata}, by its stream key.
+     * The sort keys for ordering the groups of {@code plan} by its stream key.
      */
-    PhysicalSort streamSort(AggregatePlan plan, RecordMetadata metadata) {
+    static IntList streamSortKeys(AggregatePlan plan) {
         final int key = plan.getStreamKeyIndex() + 1;
         final IntList sortKeys = new IntList(1);
         sortKeys.add(plan.isStreamBackward() ? -key : key);
-        return new PhysicalSort(metadata, sortKeys);
+        return sortKeys;
+    }
+
+    /**
+     * The sort of the groups of {@code plan}, rows of {@code metadata}, by its stream key.
+     */
+    PhysicalSort streamSort(AggregatePlan plan, RecordMetadata metadata) {
+        return new PhysicalSort(metadata, streamSortKeys(plan));
     }
 
     /**

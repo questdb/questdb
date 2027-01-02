@@ -102,6 +102,8 @@ import static io.questdb.griffin.batch.plan.PlanRules.uniqueName;
  * Lowers the single-input plans of a chain into operators for {@link BatchPlanGenerator}.
  */
 public final class BatchOperatorLowering {
+    // Bound early-exit BatchDistinct so negative or large LIMITs use parallel HashGroups instead of 1T distinct merge.
+    private static final long MAX_GROUP_LIMIT = 16_384;
     private final BatchPlanGenerator generator;
     private final GenerationState state;
     private boolean isLoweringDriverStage;
@@ -1017,6 +1019,9 @@ public final class BatchOperatorLowering {
      */
     int orderSensitiveTop(int bottom, int base, boolean hasDeferredInput) {
         final LogicalPlan start = state.chain.getQuick(bottom);
+        if (start instanceof ProjectPlan startProject && isSortPayload(startProject)) {
+            return bottom;
+        }
         if (!hasDeferredInput && !hasUnstableStage(start)) {
             return bottom;
         }
@@ -1030,7 +1035,10 @@ public final class BatchOperatorLowering {
             final LogicalPlan plan = state.chain.getQuick(i);
             if (plan instanceof FilterPlan) {
                 hasFilter = true;
-            } else if (plan instanceof ProjectPlan) {
+            } else if (plan instanceof ProjectPlan project) {
+                if (isSortPayload(project)) {
+                    break;
+                }
                 hasProjection = true;
             } else if (!(plan instanceof LimitPlan && !hasFilter)) {
                 break;
@@ -1132,7 +1140,8 @@ public final class BatchOperatorLowering {
 
     /**
      * The LIMIT that reads the groups of {@code aggregate}, a GROUP BY without aggregates in no particular order, through
-     * nothing but projections, or null. Any groups serve it, so the GROUP BY can stop at as many as it reads.
+     * nothing but projections, or null. Only small forward first-N limits (or runtime-bound page limits) route to early-exit
+     * {@code BatchDistinct}; negative and large constant limits fall through to parallel {@code HashGroups} + {@code BatchLimit}.
      */
     @Nullable LimitPlan groupLimit(AggregatePlan aggregate) {
         if (aggregate.getAggregates().size() > 0 || aggregate.hasGroupingSets() || aggregate.isSingleGroup() || aggregate.getStreamKeyIndex() >= 0) {
@@ -1140,12 +1149,18 @@ public final class BatchOperatorLowering {
         }
         for (int i = state.chainBase, n = state.chain.size(); i < n; i++) {
             if (state.chain.getQuick(i) instanceof LimitPlan limit && LogicalPlans.skipProjects(limit.getChild()) == aggregate
+                    && isBoundedGroupLimit(limit)
                     && !BatchOpen.canSuspend(limit.getLo(), limit.getHi()) && !PlanRules.readsSubquery(limit.getLo())
                     && (limit.getHi() == null || !PlanRules.readsSubquery(limit.getHi()))) {
                 return limit;
             }
         }
         return null;
+    }
+
+    private static boolean isBoundedGroupLimit(LimitPlan limit) {
+        final LimitBounds.Values bounds = constantBounds(limit);
+        return bounds == null || bounds.isFirstN() && bounds.getHi() <= MAX_GROUP_LIMIT;
     }
 
     @Nullable LimitPlan sortLimit(SortPlan sort) {

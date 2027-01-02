@@ -77,6 +77,11 @@ public final class PhysicalWindowInput extends PhysicalSegmentInput {
     }
 
     @Override
+    public boolean countsRows() {
+        return !step.isTextLimit() && segment.countsRows();
+    }
+
+    @Override
     public ExplainNode explain() {
         return explainOver(segment.explain(), null);
     }

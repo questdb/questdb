@@ -5900,11 +5900,12 @@ public class BatchEngineSortAndLimitTest extends AbstractBatchEngineTest {
                     groupsOfT + groupsOfD,
                     groupsOfT + " UNION ALL SELECT a.k, d.id s FROM (SELECT * FROM a WHERE see_d(v) > 0) a JOIN d ON a.k = d.k",
                     "SELECT s, count() n FROM (" + groupsOfT + groupsOfD + ") GROUP BY s",
+                    "SELECT DISTINCT s FROM (" + groupsOfT + groupsOfD + ") LIMIT 1_000_000",
             };
             final String[] inTurn = {
                     "SELECT * FROM (" + rowsOfT + groupsOfD + ") LIMIT 1_000_000",
                     "SELECT * FROM (" + groupsOfT + groupsOfD + ") LIMIT 1_000_000",
-                    "SELECT DISTINCT s FROM (" + groupsOfT + groupsOfD + ") LIMIT 1_000_000",
+                    "SELECT DISTINCT s FROM (" + groupsOfT + groupsOfD + ") LIMIT 1_000",
                     "SELECT /*+ parallel(1) */ * FROM (" + groupsOfT + groupsOfD + ")",
             };
             final long[] sumT = new long[10];
@@ -5957,7 +5958,7 @@ public class BatchEngineSortAndLimitTest extends AbstractBatchEngineTest {
             }
             final String expAhead3 = sortedRows(sCntSb);
             final String expDistinctS = sortedRows(sDistinctSb);
-            final String[] aheadExpected = {expRowsTAndD, expGroupsTAndD, expAhead2, expAhead3};
+            final String[] aheadExpected = {expRowsTAndD, expGroupsTAndD, expAhead2, expAhead3, expDistinctS};
             final String[] inTurnExpected = {expRowsTAndD, expGroupsTAndD, expDistinctS, expGroupsTAndD};
             context.changePageFrameSizes(1024, 1024);
             final QueryEngine previousEngine = context.getQueryEngine();

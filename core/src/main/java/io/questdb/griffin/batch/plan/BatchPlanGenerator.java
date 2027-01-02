@@ -58,6 +58,7 @@ import io.questdb.griffin.batch.join.JoinStepRules;
 import io.questdb.griffin.batch.scan.PhysicalEmptied;
 import io.questdb.griffin.batch.scan.ReadPathPolicy;
 import io.questdb.griffin.batch.agg.PhysicalDistinct;
+import io.questdb.griffin.batch.sort.PhysicalSortedInput;
 import io.questdb.griffin.batch.window.BatchWindowCompiler;
 import io.questdb.griffin.batch.window.WindowSteps;
 import io.questdb.cairo.AbstractPartitionFrameCursorFactory;
@@ -1536,6 +1537,32 @@ public final class BatchPlanGenerator {
      */
     PlanRows sorted(DriverRows rows, AggregatePlan aggregate, int base, int top) throws SqlException {
         final RecordMetadata metadata = rows.metadata();
+        if (rows.getDrivers() > 1) {
+            final int drivers = rows.getDrivers();
+            final IntList keys = BatchAggregatePlanner.streamSortKeys(aggregate);
+            PhysicalSegment collected = null;
+            PhysicalSortedInput input = null;
+            try {
+                collected = rows.collectLocally();
+                input = new PhysicalSortedInput(
+                        collected,
+                        metadata,
+                        keys,
+                        null,
+                        PhysicalSortedInput.InputOrder.NONE,
+                        PhysicalSortedInput.TieOrder.INPUT,
+                        null
+                );
+                collected = null;
+                final DriverRows output = new DriverRows(this, input, aggregate, metadata, drivers, "restores sort order");
+                input = null;
+                return driven(output, base, top);
+            } catch (Throwable th) {
+                Misc.free(input, th);
+                Misc.free(collected, th);
+                throw th;
+            }
+        }
         final ObjList<PhysicalOperator<?>> operators = new ObjList<>();
         final PhysicalSource<?> gathered;
         try {
@@ -1702,9 +1729,10 @@ public final class BatchPlanGenerator {
                         break;
                     }
                 }
-                final boolean hasUnionProjection = i == top && operators.size() == 0 && source.hasDeferredProjection();
-                final int groupTop = lowering.orderSensitiveTop(i, base, hasUnionProjection);
                 final LogicalPlan stage = state.chain.getQuick(i);
+                final boolean hasUnionProjection = i == top && operators.size() == 0 && source.hasDeferredProjection()
+                        && !(stage instanceof ProjectPlan project && lowering.isSortPayload(project));
+                final int groupTop = lowering.orderSensitiveTop(i, base, hasUnionProjection);
                 inRounds = runInRounds(stage, metadata, operators);
                 if (inRounds != null) {
                     final boolean isInlineAllowed = !(inRounds instanceof FillSpec fill) || fill.isKeyed();

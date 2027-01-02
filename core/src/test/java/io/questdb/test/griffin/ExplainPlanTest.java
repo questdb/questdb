@@ -2629,7 +2629,6 @@ public class ExplainPlanTest extends AbstractCairoTest {
                           0 - limit: -10
                           1 - keys: [x]
                               values: []
-                              limit: -10
                         """)
                 .assertsPlan("""
                         Limit value: -10 skip-rows: baseRows-10 take-rows-max: 10
@@ -2688,7 +2687,6 @@ public class ExplainPlanTest extends AbstractCairoTest {
                           0 - limit: -10
                           1 - keys: [x]
                               values: []
-                              limit: -10
                           2 - filter: y = 5
                         """)
                 .assertsPlan("""
@@ -2748,7 +2746,6 @@ public class ExplainPlanTest extends AbstractCairoTest {
                           0 - limit: -10
                           1 - keys: [x]
                               values: []
-                              limit: -10
                           2 - filter: abs(y) = 5
                         """)
                 .assertsPlan("""
@@ -21951,7 +21948,6 @@ public class ExplainPlanTest extends AbstractCairoTest {
                               0 - limit: -5
                               1 - keys: [i]
                                   values: []
-                                  limit: -5
                             """)
                     .assertsPlan("""
                             Limit value: -5 skip-rows: baseRows-5 take-rows-max: 5
