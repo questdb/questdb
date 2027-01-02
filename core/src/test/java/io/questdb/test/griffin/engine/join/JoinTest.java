@@ -8787,30 +8787,59 @@ public class JoinTest extends AbstractCairoTest {
                         """.replace("#NEXT", "DOUBLE".equals(type) ? "1.000000000001" : "1.0000001"));
                 execute("CREATE TABLE u (id INT, x #T)".replace("#T", type));
                 execute("INSERT INTO u VALUES (10, 1.5), (20, -0.0), (30, NULL), (40, 0.0), (50, 1.0)");
-                assertQuery("SELECT t.id tid, u.id uid FROM t JOIN u ON t.a = u.x AND t.b = u.x ORDER BY tid")
+                assertQuery("SELECT t.id tid, u.id uid FROM t JOIN u ON t.a = u.x AND t.b = u.x ORDER BY tid, uid")
                         .noLeakCheck()
-                        .withBatchPlanContaining("Table Scan", "filter: __double_key_eq(t.a, t.b)")
+                        .withBatchPlanContaining("Table Scan", "filter: __canonical_double_key_eq(t.a, t.b)")
                         .withPlanContaining("Async JIT Filter workers: 1", "filter: __double_key_eq(a,b)")
-                        .returns("""
+                        .returns(isBatchEngine()
+                                ? """
+                                tid\tuid
+                                1\t10
+                                2\t20
+                                2\t40
+                                3\t30
+                                4\t20
+                                4\t40
+                                """
+                                : """
                                 tid\tuid
                                 1\t10
                                 3\t30
                                 4\t20
                                 """);
-                assertQuery("SELECT t.id tid, u.id uid FROM t JOIN u ON t.a = u.x WHERE t.b = u.x AND t.id > 1 ORDER BY tid")
+                assertQuery("SELECT t.id tid, u.id uid FROM t JOIN u ON t.a = u.x WHERE t.b = u.x AND t.id > 1 ORDER BY tid, uid")
                         .noLeakCheck()
-                        .withBatchPlanContaining("Table Scan", "filter: t.id > 1 AND __double_key_eq(t.b, t.a)")
+                        .withBatchPlanContaining("Table Scan", "filter: t.id > 1 AND __canonical_double_key_eq(t.b, t.a)")
                         .withPlanContaining("Async JIT Filter workers: 1", "filter: (1<id and __double_key_eq(b,a))")
-                        .returns("""
+                        .returns(isBatchEngine()
+                                ? """
+                                tid\tuid
+                                2\t20
+                                2\t40
+                                3\t30
+                                4\t20
+                                4\t40
+                                """
+                                : """
                                 tid\tuid
                                 3\t30
                                 4\t20
                                 """);
-                assertQuery("SELECT t1.id id1, t2.id id2 FROM t t1 JOIN t t2 ON t1.a = t2.a AND t1.b = t2.a ORDER BY id1")
+                assertQuery("SELECT t1.id id1, t2.id id2 FROM t t1 JOIN t t2 ON t1.a = t2.a AND t1.b = t2.a ORDER BY id1, id2")
                         .noLeakCheck()
-                        .withBatchPlanContaining("Table Scan", "filter: __double_key_eq(t1.a, t1.b)")
+                        .withBatchPlanContaining("Table Scan", "filter: __canonical_double_key_eq(t1.a, t1.b)")
                         .withPlanContaining("Async JIT Filter workers: 1", "filter: __double_key_eq(a,b)")
-                        .returns("""
+                        .returns(isBatchEngine()
+                                ? """
+                                id1\tid2
+                                1\t1
+                                2\t2
+                                2\t4
+                                3\t3
+                                4\t2
+                                4\t4
+                                """
+                                : """
                                 id1\tid2
                                 1\t1
                                 3\t3
@@ -25133,7 +25162,27 @@ public class JoinTest extends AbstractCairoTest {
                     (13, 1.0, 1.00000000001), (14, 9.0, 1.00000000001),
                     (15, 2.0, 3.0), (16, null, null), (17, 1.0, null)""");
             final String dzSql = "SELECT a.id aid, b.id bid FROM dz_a a RIGHT JOIN dz_b b ON a.k = b.y AND b.x = b.y ORDER BY aid, bid";
-            final String expectedDz = """
+            // BATCH hash-join keys canonicalize -0.0 == +0.0 (so a rows 1, 2, 3 match both b rows 10 and 11);
+            // LEGACY hash-join keys compare raw bits (-0.0 != +0.0).
+            final String expectedDz = isBatchEngine()
+                    ? """
+                    aid\tbid
+                    null\t12
+                    null\t14
+                    null\t15
+                    null\t17
+                    1\t10
+                    1\t11
+                    2\t10
+                    2\t11
+                    3\t10
+                    3\t11
+                    4\t13
+                    5\t13
+                    6\t16
+                    7\t16
+                    """
+                    : """
                     aid\tbid
                     null\t12
                     null\t14
@@ -25159,7 +25208,25 @@ public class JoinTest extends AbstractCairoTest {
                     (13, 1.0::FLOAT, 1.0::FLOAT), (14, 2.0::FLOAT, 1.0::FLOAT),
                     (15, null, null), (16, 1.0::FLOAT, null), (17, 3.0::FLOAT, 3.0::FLOAT)""");
             final String flSql = "SELECT a.id aid, b.id bid FROM fl_a a FULL JOIN fl_b b ON a.k = b.y AND b.x = b.y ORDER BY aid, bid";
-            final String expectedFl = """
+            final String expectedFl = isBatchEngine()
+                    ? """
+                    aid\tbid
+                    null\t12
+                    null\t14
+                    null\t16
+                    1\t10
+                    1\t11
+                    2\t10
+                    2\t11
+                    3\t10
+                    3\t11
+                    4\t13
+                    5\t13
+                    6\t15
+                    7\t17
+                    8\t17
+                    """
+                    : """
                     aid\tbid
                     null\t12
                     null\t14
@@ -25178,7 +25245,7 @@ public class JoinTest extends AbstractCairoTest {
             // 8 build rows in hit buckets evaluated once each (8 vs 13 without compaction), including 1-row BUCKET_ALL_PASS (17) hit twice.
             assertJoinFilterEvaluationCount(
                     "SELECT a.id, b.id FROM fl_a a RIGHT JOIN fl_b b ON a.k = b.y AND test_latched_counter() AND b.x = b.y",
-                    11,
+                    isBatchEngine() ? 14 : 11,
                     8
             );
 

@@ -4968,6 +4968,31 @@ public class GroupByTest extends AbstractCairoTest {
                                 .inferRandomAccess()
                                 .sizeMayVary()
                                 .returns("ts\ts\tt\n2024-01-01T00:00:00.000000Z\tnull\tnull\n");
+                        for (String fn : new String[]{"sum", "avg"}) {
+                            final String nonNull = "avg".equals(fn) ? "2.5" : "5.0";
+                            assertQuery("SELECT s, count() c FROM (SELECT i, " + fn + "(d) s FROM t) ORDER BY c")
+                                    .noLeakCheck()
+                                    .inferRandomAccess()
+                                    .sizeMayVary()
+                                    .returns("s\tc\n" + nonNull + "\t1\nnull\t3\n");
+                            try (RecordCursorFactory factory = select("SELECT i, " + fn + "(d) s FROM t ORDER BY i");
+                                 RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                                final Record rec = cursor.getRecord();
+                                int nanCount = 0;
+                                while (cursor.hasNext()) {
+                                    final double val = rec.getDouble(1);
+                                    if (Double.isNaN(val)) {
+                                        Assert.assertEquals(
+                                                queryEngine + " " + fn + " non-canonical NaN",
+                                                Double.doubleToRawLongBits(Double.NaN),
+                                                Double.doubleToRawLongBits(val)
+                                        );
+                                        nanCount++;
+                                    }
+                                }
+                                Assert.assertEquals(3, nanCount);
+                            }
+                        }
                     }
                 } finally {
                     sqlExecutionContext.setParallelGroupByEnabled(configuration.isSqlParallelGroupByEnabled());

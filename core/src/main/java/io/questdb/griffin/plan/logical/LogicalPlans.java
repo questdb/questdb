@@ -35,6 +35,7 @@ import io.questdb.griffin.SymbolKeyExtractor;
 import io.questdb.griffin.engine.functions.ArithmeticFunctionFactory;
 import io.questdb.griffin.engine.functions.MonotonicTimestampFunctionFactory;
 import io.questdb.griffin.engine.functions.TimestampOffsetFunctionFactory;
+import io.questdb.griffin.engine.functions.eq.EqCanonicalDoubleKeyFunctionFactory;
 import io.questdb.griffin.engine.functions.eq.EqDoubleKeyFunctionFactory;
 import io.questdb.griffin.engine.functions.eq.EqTimestampKeyFunctionFactory;
 import io.questdb.std.Chars;
@@ -1012,13 +1013,17 @@ public final class LogicalPlans {
 
     /**
      * The function that compares two columns of these types as a join key does: {@code =}, except for two FLOAT or two
-     * DOUBLE columns, which a join key compares by their bits and {@code =} with a tolerance, and for a TIMESTAMP and a
-     * TIMESTAMP_NS column, where {@code =} fails on a TIMESTAMP that TIMESTAMP_NS cannot hold, while a join key matches
-     * it with no TIMESTAMP_NS.
+     * DOUBLE columns, which a join key compares without tolerance (canonically on the BATCH engine, where {@code -0.0}
+     * equals {@code +0.0} and all NaNs equal each other, and by raw bits on the LEGACY engine), and for a TIMESTAMP
+     * and a TIMESTAMP_NS column, where {@code =} fails on a TIMESTAMP that TIMESTAMP_NS cannot hold, while a join key
+     * matches it with no TIMESTAMP_NS.
      */
-    public static String keyEqualityName(int typeA, int typeB) {
+    public static String keyEqualityName(int typeA, int typeB, QueryEngine engine) {
         if (typeA == typeB) {
-            return isFloatingPoint(typeA) ? EqDoubleKeyFunctionFactory.NAME : "=";
+            if (isFloatingPoint(typeA)) {
+                return engine == QueryEngine.BATCH ? EqCanonicalDoubleKeyFunctionFactory.NAME : EqDoubleKeyFunctionFactory.NAME;
+            }
+            return "=";
         }
         return ColumnType.isTimestamp(typeA) && ColumnType.isTimestamp(typeB) ? EqTimestampKeyFunctionFactory.NAME : "=";
     }

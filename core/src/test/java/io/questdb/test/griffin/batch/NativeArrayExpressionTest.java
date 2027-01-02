@@ -341,8 +341,11 @@ public class NativeArrayExpressionTest extends AbstractCairoTest {
                             "dot_product(" + view + ", NULL)");
                 }
             }
-            t.compare("array_sum(a1 * b1)", "array_sum(ARRAY[d, e, 0.1, 0.2, n])", "array_avg(s::DOUBLE[])", "array_max(ARRAY[-0.0, 0.0, d])",
+            t.compare("array_sum(a1 * b1)", "array_sum(ARRAY[d, e, 0.1, 0.2, n])", "array_max(ARRAY[-0.0, 0.0, d])",
                     "array_min(ARRAY[0.0, -0.0, e])", "dot_product(ARRAY[d, e, 1], ARRAY[e, d, 0.1])", "dot_product(a2, transpose(a2))");
+            // Java's DoubleArrayParser inherits FlatArrayView.avgDouble (sequential), whereas native BorrowedFlatArrayView
+            // and Rust's contiguous array reduction sum by 8 SIMD columns on x86-64: the double negation copies into a native array.
+            t.compareWith("array_avg(s::DOUBLE[])", "array_avg(-(-(s::DOUBLE[])))");
             for (String view : new String[]{"a1", "b1[2:]", "a2[1]", "a2[1:, 1]", "late"}) {
                 for (String other : new String[]{"b1", "a1", "a1[2:]", "a2[1:, -1]"}) {
                     t.compare("l2price(d, " + view + ", " + other + ")", "l2price(5, " + other + ", " + view + ")", "l2price(NULL, " + other + ", " + view + ")",

@@ -2127,7 +2127,7 @@ final class FilterPushdown implements OptimiserPass {
                 && call.argumentAt(0) instanceof ColumnExpression left && left.isDirectReference()
                 && call.argumentAt(1) instanceof ColumnExpression right && right.isDirectReference()
                 && LogicalPlans.isKeyEqualityType(left.getDataType(), right.getDataType())
-                && call.getIntrinsicName().equals(LogicalPlans.keyEqualityName(left.getDataType(), right.getDataType()))
+                && call.getIntrinsicName().equals(LogicalPlans.keyEqualityName(left.getDataType(), right.getDataType(), context.getExecutionContext().getQueryEngine()))
                 && keyStep(keyedJoin, left.getColumnId(), right.getColumnId(), keyedPosition, conjunct.getPosition(), keyedMinBarrier);
     }
 

@@ -912,8 +912,8 @@ public class BuildRowGroupTest extends AbstractCairoTest {
             sumByW[x % 97] += x;
         }
         final List<String> lines = new ArrayList<>();
-        // QuestDB hash join compares DOUBLE keys by bytes: f.w (+0.0) matches only zeros.w = +0.0, not -0.0.
-        lines.add("0.0\t" + sumByW[0]);
+        // Batch hash join canonicalizes -0.0 to +0.0, so f.w (0.0) matches both +0.0 and -0.0 rows in zeros.
+        lines.add("0.0\t" + (sumByW[0] * 2));
         for (int k = 4; k <= 50; k++) {
             lines.add(k + ".0\t" + sumByW[k]);
         }

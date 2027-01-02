@@ -70,7 +70,11 @@ public class JoinDoubleKeyTest extends AbstractCairoTest {
                     check("(a.value - b.value) = 0.0", "Cross Join",
                             "0\t0\n0\t1\n0\t3\n1\t0\n1\t1\n1\t2\n1\t3\n2\t1\n2\t2\n3\t0\n3\t1\n3\t3\n");
                     check("a.value = b.value", "Hash Join",
-                            "0\t0\n1\t1\n2\t2\n3\t3\n4\t4\n4\t6\n5\t5\n6\t4\n6\t6\n");
+                            backend == QueryEngine.BATCH
+                                    // BATCH hash-join keys canonicalize -0.0 to +0.0 and all NaN payloads to canonical NaN,
+                                    // while preserving exact equality without epsilon tolerance for finite non-zero values.
+                                    ? "0\t0\n0\t3\n1\t1\n2\t2\n3\t0\n3\t3\n4\t4\n4\t5\n4\t6\n5\t4\n5\t5\n5\t6\n6\t4\n6\t5\n6\t6\n"
+                                    : "0\t0\n1\t1\n2\t2\n3\t3\n4\t4\n4\t6\n5\t5\n6\t4\n6\t6\n");
                 }
             } finally {
                 sqlExecutionContext.setQueryEngine(previous);

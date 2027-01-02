@@ -1258,19 +1258,33 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                             7\t4
                             """);
 
-            // INNER-derived DOUBLE and FLOAT keys (both source keys on JOIN c already compare raw
-            // IEEE-754 bits): promote to implied-key hash join and match hash-join semantics (-0.0 != 0.0).
+            // INNER-derived DOUBLE and FLOAT keys promote to implied-key hash join and match each engine's
+            // hash-join key semantics: BATCH canonicalizes -0.0 == +0.0 (all 4 (a, b) pairs match both rows of c),
+            // while LEGACY compares raw IEEE-754 bits (-0.0 != 0.0).
+            final String expectedImpliedFloatRows = isBatchEngine()
+                    ? """
+                    ax\tbu
+                    5\t3
+                    5\t3
+                    5\t4
+                    5\t4
+                    7\t3
+                    7\t3
+                    7\t4
+                    7\t4
+                    """
+                    : """
+                    ax\tbu
+                    5\t4
+                    7\t3
+                    """;
             assertQuery("SELECT a.x ax, b.u bu FROM a LEFT JOIN b ON a.x > b.u JOIN c ON a.wd = c.kd AND b.kd = c.kd ORDER BY 1, 2")
                     .noLeakCheck()
                     .withBatchPlanContaining("Hash Left Join")
                     .withPlanContaining("Hash Left Outer Join Light", "impliedKey: true")
                     .withBatchPlanNotContaining("Nested Loop")
                     .withPlanNotContaining("Nested Loop")
-                    .returns("""
-                            ax\tbu
-                            5\t4
-                            7\t3
-                            """);
+                    .returns(expectedImpliedFloatRows);
 
             assertQuery("SELECT a.x ax, b.u bu FROM a LEFT JOIN b ON a.x > b.u JOIN c ON a.wf = c.kf AND b.kf = c.kf ORDER BY 1, 2")
                     .noLeakCheck()
@@ -1278,11 +1292,7 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                     .withPlanContaining("Hash Left Outer Join Light", "impliedKey: true")
                     .withBatchPlanNotContaining("Nested Loop")
                     .withPlanNotContaining("Nested Loop")
-                    .returns("""
-                            ax\tbu
-                            5\t4
-                            7\t3
-                            """);
+                    .returns(expectedImpliedFloatRows);
 
             // Function in WHERE equality (not bare column = column)
             assertQuery("SELECT a.x ax, b.u bu FROM a LEFT JOIN b ON a.x > b.u WHERE a.w + 0 = b.k ORDER BY 1, 2")

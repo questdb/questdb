@@ -41,7 +41,7 @@ use crate::kernel::expr::program::{flags, Context, RawInstr};
 use crate::kernel::expr::registry::{Conversion, Kernel, Mode, Op, Role};
 use crate::kernel::expr::types::{nulls, tag, SqlType};
 use std::simd::cmp::{SimdOrd, SimdPartialEq, SimdPartialOrd};
-use std::simd::num::{SimdInt, SimdUint};
+use std::simd::num::{SimdFloat, SimdInt, SimdUint};
 use std::simd::{Mask, Select, Simd};
 
 const LONG_NULL: i64 = nulls::LONG;
@@ -157,6 +157,12 @@ kernel2!(narrow EQ_FLOAT_BITS: u32, u32 => u8, |a, b| a.simd_eq(b));
 kernel2!(narrow NE_FLOAT_BITS: u32, u32 => u8, |a, b| a.simd_ne(b));
 kernel2!(EQ_DOUBLE_BITS: u64, u64 => u8, |a, b| a.simd_eq(b));
 kernel2!(NE_DOUBLE_BITS: u64, u64 => u8, |a, b| a.simd_ne(b));
+// canonical float/double key equality (matching KeyReader): -0.0 equals +0.0, all NaNs equal,
+// and distinct non-zero finite values compare without epsilon tolerance
+kernel2!(narrow EQ_FLOAT_CANONICAL: f32, f32 => u8, |a, b| a.simd_eq(b) | (a.is_nan() & b.is_nan()));
+kernel2!(narrow NE_FLOAT_CANONICAL: f32, f32 => u8, |a, b| !(a.simd_eq(b) | (a.is_nan() & b.is_nan())));
+kernel2!(EQ_DOUBLE_CANONICAL: f64, f64 => u8, |a, b| a.simd_eq(b) | (a.is_nan() & b.is_nan()));
+kernel2!(NE_DOUBLE_CANONICAL: f64, f64 => u8, |a, b| !(a.simd_eq(b) | (a.is_nan() & b.is_nan())));
 kernel2!(EQ_MICROS_NANOS: i64, i64 => u8, |a, b| boolean(v_micros_equals_nanos(a, b)));
 kernel2!(NE_MICROS_NANOS: i64, i64 => u8, |a, b| boolean(!v_micros_equals_nanos(a, b)));
 kernel2!(EQ_NANOS_MICROS: i64, i64 => u8, |a, b| boolean(v_micros_equals_nanos(b, a)));
@@ -251,6 +257,14 @@ fn resolve(
             } else {
                 both(SqlType::DOUBLE, Mode::Implicit)?;
                 pick(EQ_DOUBLE_BITS, NE_DOUBLE_BITS)
+            }
+        }
+        "EQ_CANONICAL_DOUBLE_KEY" => {
+            if left.tag() == tag::FLOAT && right.tag() == tag::FLOAT {
+                pick(EQ_FLOAT_CANONICAL, NE_FLOAT_CANONICAL)
+            } else {
+                both(SqlType::DOUBLE, Mode::Implicit)?;
+                pick(EQ_DOUBLE_CANONICAL, NE_DOUBLE_CANONICAL)
             }
         }
         "EQ_TIMESTAMP_KEY" => {
@@ -379,5 +393,61 @@ mod tests {
         assert!(!less_than_ipv4(IPV4_NULL, 1, false));
         assert!(!less_than_ipv4(IPV4_NULL, 1, true));
         assert!(less_than_ipv4(IPV4_NULL, IPV4_NULL, true));
+    }
+
+    #[test]
+    fn canonical_float_and_double_key_equality() {
+        let f64s = [
+            f64::NAN,
+            f64::from_bits(0x7ff8_0000_0000_0001),
+            f64::from_bits(0x7ff0_0000_0000_0001),
+            f64::from_bits(0xfff8_0000_0000_0000),
+            0.0,
+            -0.0,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::MAX,
+            f64::MIN_POSITIVE,
+            f64::from_bits(1),
+            1.0,
+            1.0 + 1e-12,
+        ];
+        for &a in &f64s {
+            for &b in &f64s {
+                let va = Simd::<f64, LANES>::splat(a);
+                let vb = Simd::<f64, LANES>::splat(b);
+                let expected = a == b || (a.is_nan() && b.is_nan());
+                let eq = (va.simd_eq(vb) | (va.is_nan() & vb.is_nan())).to_array();
+                let ne = (!(va.simd_eq(vb) | (va.is_nan() & vb.is_nan()))).to_array();
+                assert_eq!(eq[0], expected, "f64 eq: {:016x} vs {:016x}", a.to_bits(), b.to_bits());
+                assert_eq!(ne[0], !expected, "f64 ne: {:016x} vs {:016x}", a.to_bits(), b.to_bits());
+            }
+        }
+        let f32s = [
+            f32::NAN,
+            f32::from_bits(0x7fc0_0001),
+            f32::from_bits(0x7f80_0001),
+            f32::from_bits(0xffc0_0000),
+            0.0f32,
+            -0.0f32,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::MAX,
+            f32::MIN_POSITIVE,
+            f32::from_bits(1),
+            1.0f32,
+            f32::from_bits(1.0f32.to_bits() + 1),
+        ];
+        for &a in &f32s {
+            for &b in &f32s {
+                let va = Simd::<f32, LANES>::splat(a);
+                let vb = Simd::<f32, LANES>::splat(b);
+                let expected = a == b || (a.is_nan() && b.is_nan());
+                let eq = (va.simd_eq(vb) | (va.is_nan() & vb.is_nan())).to_array();
+                let ne = (!(va.simd_eq(vb) | (va.is_nan() & vb.is_nan()))).to_array();
+                assert_eq!(eq[0], expected, "f32 eq: {:08x} vs {:08x}", a.to_bits(), b.to_bits());
+                assert_eq!(ne[0], !expected, "f32 ne: {:08x} vs {:08x}", a.to_bits(), b.to_bits());
+            }
+        }
     }
 }

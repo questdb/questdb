@@ -122,7 +122,11 @@ public class NSumDoubleVectorAggregateFunction extends DoubleFunction implements
     @Override
     public double getDouble(Record rec) {
         computeSum();
-        return transientCount > 0 ? transientSum + transientC : Double.NaN;
+        if (transientCount > 0) {
+            final double v = transientSum + transientC;
+            return Double.isNaN(v) ? Double.NaN : v;
+        }
+        return Double.NaN;
     }
 
     @Override
@@ -158,7 +162,9 @@ public class NSumDoubleVectorAggregateFunction extends DoubleFunction implements
     @Override
     public boolean wrapUp(long pRosti) {
         computeSum();
-        return Rosti.keyedIntNSumDoubleWrapUp(pRosti, valueOffset, transientSum, transientCount, transientC);
+        final double s = Double.isNaN(transientSum) ? Double.NaN : transientSum;
+        final double c = Double.isNaN(transientC) ? Double.NaN : transientC;
+        return Rosti.keyedIntNSumDoubleWrapUp(pRosti, valueOffset, s, transientCount, c);
     }
 
     private void computeSum() {

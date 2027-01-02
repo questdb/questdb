@@ -238,7 +238,7 @@ final class OptimiserContext implements Mutable {
     BoundExpression bindEquality(int leftId, int rightId, OutputSchema output, int position) throws SqlException {
         final ColumnExpression left = column(output, leftId, position);
         final ColumnExpression right = column(output, rightId, position);
-        return bindCall(LogicalPlans.keyEqualityName(left.getDataType(), right.getDataType()), position, left, right, output);
+        return bindCall(LogicalPlans.keyEqualityName(left.getDataType(), right.getDataType(), executionContext.getQueryEngine()), position, left, right, output);
     }
 
     /**

@@ -109,7 +109,8 @@ public class AvgDoubleVectorAggregateFunction extends DoubleFunction implements 
     public double getDouble(Record rec) {
         final long count = this.count.sum();
         if (count > 0) {
-            return sum.sum() / count;
+            final double v = sum.sum() / count;
+            return Double.isNaN(v) ? Double.NaN : v;
         }
         return Double.NaN;
     }
@@ -144,6 +145,7 @@ public class AvgDoubleVectorAggregateFunction extends DoubleFunction implements 
 
     @Override
     public boolean wrapUp(long pRosti) {
-        return Rosti.keyedIntAvgDoubleWrapUp(pRosti, valueOffset, this.sum.sum(), this.count.sum());
+        final double s = this.sum.sum();
+        return Rosti.keyedIntAvgDoubleWrapUp(pRosti, valueOffset, Double.isNaN(s) ? Double.NaN : s, this.count.sum());
     }
 }

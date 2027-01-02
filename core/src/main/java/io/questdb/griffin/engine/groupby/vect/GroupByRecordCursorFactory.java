@@ -995,7 +995,8 @@ public class GroupByRecordCursorFactory extends AbstractRecordCursorFactory {
 
             @Override
             public double getDouble(int col) {
-                return Unsafe.getDouble(getValueAddress(col));
+                final double v = Unsafe.getDouble(getValueAddress(col));
+                return Double.isNaN(v) ? Double.NaN : v;
             }
 
             @Override

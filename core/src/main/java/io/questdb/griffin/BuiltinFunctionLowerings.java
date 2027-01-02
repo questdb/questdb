@@ -497,6 +497,7 @@ public final class BuiltinFunctionLowerings {
         SCALAR.put(io.questdb.griffin.engine.functions.eq.EqBooleanCharFunctionFactory.class, ScalarLowering.Operation.EQ_BOOLEAN_CHAR);
         SCALAR.put(io.questdb.griffin.engine.functions.eq.EqBooleanFunctionFactory.class, ScalarLowering.Operation.EQ_BOOLEAN);
         SCALAR.put(io.questdb.griffin.engine.functions.eq.EqByteFunctionFactory.class, ScalarLowering.Operation.EQ_BYTE);
+        SCALAR.put(io.questdb.griffin.engine.functions.eq.EqCanonicalDoubleKeyFunctionFactory.class, ScalarLowering.Operation.EQ_CANONICAL_DOUBLE_KEY);
         SCALAR.put(io.questdb.griffin.engine.functions.eq.EqCharCharFunctionFactory.class, ScalarLowering.Operation.EQ_CHAR);
         SCALAR.put(io.questdb.griffin.engine.functions.eq.EqDateFunctionFactory.class, ScalarLowering.Operation.EQ_DATE);
         SCALAR.put(io.questdb.griffin.engine.functions.eq.EqDecimalFunctionFactory.class, ScalarLowering.Operation.EQ_DECIMAL);

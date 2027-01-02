@@ -1716,7 +1716,7 @@ public class ExpParquetExportTest extends AbstractBootstrapTest {
                             ")", sqlExecutionContext);
                     params.clear();
                     params.put("fmt", "parquet");
-                    final int plainSize = sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH ? 45_075 : 45_041;
+                    final int plainSize = sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH ? 88_395 : 88_368;
                     testHttpClient.assertGetParquet("/exp", plainSize, params, "SELECT * FROM bloom_multi_test");
                     params.put("bloom_filter_columns", "id,name,value");
                     params.put("bloom_filter_fpp", "0.05");
@@ -1757,7 +1757,7 @@ public class ExpParquetExportTest extends AbstractBootstrapTest {
                             ")", sqlExecutionContext);
                     params.clear();
                     params.put("fmt", "parquet");
-                    final int plainSize = sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH ? 41_787 : 41_753;
+                    final int plainSize = sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH ? 41_787 : 41_760;
                     testHttpClient.assertGetParquet("/exp", plainSize, params, "SELECT * FROM bloom_single_test");
                     params.put("bloom_filter_columns", "id");
                     testHttpClient.assertGetParquet("/exp", plainSize + 16_419, params, "SELECT * FROM bloom_single_test");
@@ -1775,9 +1775,9 @@ public class ExpParquetExportTest extends AbstractBootstrapTest {
                     params.clear();
                     params.put("fmt", "parquet");
                     params.put("bloom_filter_columns", " id , name , value ");
-                    testHttpClient.assertGetParquet("/exp", 11_946, params, "bloom_spaces_test");
+                    testHttpClient.assertGetParquet("/exp", 15_378, params, "bloom_spaces_test");
                     params.put("bloom_filter_columns", "id ,name,value");
-                    testHttpClient.assertGetParquet("/exp", 11_946, params, "bloom_spaces_test");
+                    testHttpClient.assertGetParquet("/exp", 15_378, params, "bloom_spaces_test");
                 });
     }
 

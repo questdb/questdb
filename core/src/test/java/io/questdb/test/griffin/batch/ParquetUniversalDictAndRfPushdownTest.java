@@ -1060,8 +1060,8 @@ public class ParquetUniversalDictAndRfPushdownTest extends AbstractCairoTest {
             final String expMod5 = countSumExpected(mod5Cnt, mod5Sum);
             final String expMod10 = countSumExpected(mod10Cnt, mod10Sum);
             final String expMod20 = countSumExpected(mod20Cnt, mod20Sum);
-            // QuestDB hash-join keys compare FLOAT/DOUBLE bitwise, so -0.0 does not match +0.0.
-            final String expNegZero = countSumExpected(0, 0L);
+            // Batch hash-join keys canonicalize -0.0 to +0.0, so f.fl = -0.0 and f.db = -0.0 (row id=2001) match dim +0.0.
+            final String expNegZero = countSumExpected(1L, 2_001L);
             final String expBo = countSumExpected(boCnt, boSum);
 
             final String[][] keyPairSpecs = {
@@ -1355,14 +1355,15 @@ public class ParquetUniversalDictAndRfPushdownTest extends AbstractCairoTest {
                         + " FROM " + src + " f JOIN l3_negzero_dim d ON f.db = d.db";
                 assertBatchMatchesExpectedBothParallelism(f64NegSql, "id\tdid\n4010\t1\n", compiler, context);
 
-                // QuestDB hash-join keys compare FLOAT/DOUBLE bitwise, so +0.0 build key does not match -0.0 in fact RG.
+                // Batch hash-join keys canonicalize -0.0 to +0.0, so +0.0 build key must match -0.0 in fact RG
+                // and must never be falsely pruned by the RG Bloom filter containing -0.0.
                 final String f32PosSql = "SELECT /*+ leading(f d) runtime_filter */ f.id, d.did"
                         + " FROM " + src + " f JOIN l3_poszero_dim d ON f.fl = d.fl";
-                assertBatchMatchesExpectedBothParallelism(f32PosSql, "id\tdid\n", compiler, context);
+                assertBatchMatchesExpectedBothParallelism(f32PosSql, "id\tdid\n4010\t1\n", compiler, context);
 
                 final String f64PosSql = "SELECT /*+ leading(f d) runtime_filter */ f.id, d.did"
                         + " FROM " + src + " f JOIN l3_poszero_dim d ON f.db = d.db";
-                assertBatchMatchesExpectedBothParallelism(f64PosSql, "id\tdid\n", compiler, context);
+                assertBatchMatchesExpectedBothParallelism(f64PosSql, "id\tdid\n4010\t1\n", compiler, context);
             }
         });
     }

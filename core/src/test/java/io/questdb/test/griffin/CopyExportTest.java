@@ -1613,8 +1613,9 @@ public class CopyExportTest extends AbstractCairoTest {
 
     @Test
     public void testCopyCursorExportSymbolWithLoneSurrogateFailsAsDirectExport() throws Exception {
-        // A symbol of a lone UTF-16 surrogate has no UTF-8 form, so the export of a row group that uses it fails, as the
-        // DIRECT export of the column does. A row group that does not use it exports.
+        // A symbol containing a lone UTF-16 surrogate has no UTF-8 form; both DIRECT and CURSOR_BASED
+        // Parquet exports replace unpaired surrogates with U+FFFD so conversion and export succeed with
+        // valid UTF-8 and identical output.
         assertMemoryLeak(() -> {
             execute("CREATE TABLE ls (sym SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("INSERT INTO ls VALUES ('ok', '2024-01-01T00:00:00.000000Z'), ('\uD800', '2024-01-01T01:00:00.000000Z')");
@@ -1622,11 +1623,24 @@ public class CopyExportTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .returns("len\n2\n1\n");
-            final String directMessage = failedExportMessage("COPY (SELECT * FROM ls) TO 'surrogate_direct' WITH FORMAT PARQUET");
-            final String cursorMessage = failedExportMessage("COPY (SELECT l.* FROM ls l CROSS JOIN long_sequence(1)) TO 'surrogate_cursor' WITH FORMAT PARQUET");
-            Assert.assertEquals(directMessage, cursorMessage);
-            TestUtils.assertContains(cursorMessage, "unpaired surrogate found: d800");
-            Assert.assertFalse(exportFileExists("surrogate_cursor"));
+            final String directQuery = "SELECT * FROM ls";
+            final String cursorQuery = "SELECT l.* FROM ls l CROSS JOIN long_sequence(1)";
+            assertExportMode(directQuery, ParquetExportMode.DIRECT_PAGE_FRAME);
+            assertExportMode(cursorQuery, ParquetExportMode.CURSOR_BASED);
+            copyToParquet("COPY (" + directQuery + ") TO 'surrogate_direct' WITH FORMAT PARQUET");
+            copyToParquet("COPY (" + cursorQuery + ") TO 'surrogate_cursor' WITH FORMAT PARQUET");
+            final String expected = """
+                    sym\tts
+                    ok\t2024-01-01T00:00:00.000000Z
+                    \uFFFD\t2024-01-01T01:00:00.000000Z
+                    """;
+            for (String fileName : new String[]{"surrogate_direct", "surrogate_cursor"}) {
+                assertQuery("SELECT sym, ts FROM read_parquet('" + parquetPath(fileName) + "') ORDER BY ts")
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .expectSize()
+                        .returns(expected);
+            }
             assertCursorExportOfSymbols("SELECT l.* FROM ls l CROSS JOIN long_sequence(1) WHERE l.sym = 'ok'", "surrogate_unused", new int[]{0}, new int[]{});
         });
     }

@@ -112,7 +112,11 @@ public class NSumDoubleGroupByFunction extends DoubleFunction implements GroupBy
 
     @Override
     public double getDouble(Record rec) {
-        return rec.getLong(valueIndex + 2) > 0 ? rec.getDouble(valueIndex) + rec.getDouble(valueIndex + 1) : Double.NaN;
+        if (rec.getLong(valueIndex + 2) > 0) {
+            final double v = rec.getDouble(valueIndex) + rec.getDouble(valueIndex + 1);
+            return Double.isNaN(v) ? Double.NaN : v;
+        }
+        return Double.NaN;
     }
 
     @Override

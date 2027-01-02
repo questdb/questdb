@@ -262,7 +262,7 @@ final class CorrelationKeyProjection implements OptimiserPass {
         final boolean isBodyColumn = body.getOutput().getColumnIndexById(innerId) > -1;
         final OutputSchema output = isBodyColumn ? body.getOutput() : bodyKeys.getOutput();
         final ColumnExpression innerColumn = context.columnAt(output, output.getColumnIndexById(innerId), position);
-        final BoundExpression equality = context.bindCall(LogicalPlans.keyEqualityName(innerColumn.getDataType(), outerColumnType), position,
+        final BoundExpression equality = context.bindCall(LogicalPlans.keyEqualityName(innerColumn.getDataType(), outerColumnType, context.getExecutionContext().getQueryEngine()), position,
                 innerColumn, planNodes.outerColumns.next().of(outerId, outerColumnType, position), output);
         if (isFilter || isBodyColumn) {
             hasRewritten = true;

@@ -1462,13 +1462,13 @@ public class BatchDistinctWave3Test extends AbstractCairoTest {
                 },
                 {
                         "SELECT d, count_distinct(k) FROM g_extra GROUP BY d ORDER BY d",
-                        "d\tcount_distinct\nnull\t2\n-0.0\t1\n0.0\t1\n5.0E-324\t1\n1.0\t1\n",
-                        "unordered_ties"
+                        "d\tcount_distinct\nnull\t2\n0.0\t1\n5.0E-324\t1\n1.0\t1\n",
+                        "exact"
                 },
                 {
                         "SELECT f, count_distinct(k) FROM g_extra GROUP BY f ORDER BY f",
-                        "f\tcount_distinct\nnull\t2\n-0.0\t1\n0.0\t1\n1.4E-45\t1\n1.0\t1\n",
-                        "unordered_ties"
+                        "f\tcount_distinct\nnull\t2\n0.0\t1\n1.4E-45\t1\n1.0\t1\n",
+                        "exact"
                 },
                 {
                         "SELECT dec, count_distinct(k) FROM g_extra GROUP BY dec ORDER BY dec",

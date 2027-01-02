@@ -133,6 +133,7 @@ public final class ScalarLowering {
         EQ_BOOLEAN,
         EQ_BOOLEAN_CHAR,
         EQ_BYTE,
+        EQ_CANONICAL_DOUBLE_KEY,
         EQ_CHAR,
         EQ_DATE,
         EQ_DECIMAL,

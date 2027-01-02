@@ -1894,15 +1894,24 @@ public class AsOfJoinTest extends AbstractCairoTest {
                     .withPlanContaining("Filtered AsOf Join Fast", "filter: a=cv", "symbolKeyJoin: true")
                     .withBatchPlanContaining("Asof Join Frame Lookup", "condition: m.mx = s.a", "filter: s.cv = s.a")
                     .returns(expected);
-            // = pairs 0.0 with -0.0, which differ as keys, so the filter compares two DOUBLE columns by their bits
+            // On LEGACY, join keys compare raw bits so 0.0 and -0.0 differ; on BATCH, join keys canonicalize -0.0 to
+            // +0.0 and all NaN bit patterns to canonical NaN, without the epsilon tolerance of =.
             assertQuery("SELECT m.ts, s.ts sts, s.v FROM m ASOF JOIN s ON s.d1 = m.d AND s.d2 = m.d")
                     .noLeakCheck()
                     .timestamp("ts")
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining("Filtered AsOf Join Fast", "filter: __double_key_eq(d2,d1)")
-                    .withBatchPlanContaining("Asof Join Frame Lookup", "condition: m.d = s.d1", "filter: __double_key_eq(s.d2, s.d1)")
-                    .returns("""
+                    .withBatchPlanContaining("Asof Join Frame Lookup", "condition: m.d = s.d1", "filter: __canonical_double_key_eq(s.d2, s.d1)")
+                    .returns(isBatchEngine()
+                            ? """
+                            ts\tsts\tv
+                            2024-01-01T00:00:02.000000Z\t2024-01-01T00:00:01.000000Z\t1.0
+                            2024-01-01T00:00:04.000000Z\t2024-01-01T00:00:03.000000Z\t3.0
+                            2024-01-01T00:00:06.000000Z\t2024-01-01T00:00:04.000000Z\t4.0
+                            2024-01-01T00:00:06.000000Z\t\tnull
+                            """
+                            : """
                             ts\tsts\tv
                             2024-01-01T00:00:02.000000Z\t2024-01-01T00:00:01.000000Z\t1.0
                             2024-01-01T00:00:04.000000Z\t2024-01-01T00:00:03.000000Z\t3.0
@@ -2981,17 +2990,23 @@ public class AsOfJoinTest extends AbstractCairoTest {
         // SYMBOL and a STRING column, as the keys do. Both filter the master table, and the join keeps one key.
         assertMemoryLeak(() -> {
             execute("CREATE TABLE md (id INT, d1 DOUBLE, d2 DOUBLE, ts TIMESTAMP) TIMESTAMP(ts)");
-            execute("INSERT INTO md VALUES (1, 0.0, -0.0, 10::TIMESTAMP), (2, 1.5, 1.5, 20::TIMESTAMP)");
+            execute("INSERT INTO md VALUES (1, 0.0, -0.0, 10::TIMESTAMP), (2, 1.5, 1.5, 20::TIMESTAMP), (3, 1.0, 1.000000000001, 30::TIMESTAMP)");
             execute("CREATE TABLE sd (id INT, d DOUBLE, px DOUBLE, ts TIMESTAMP) TIMESTAMP(ts)");
-            execute("INSERT INTO sd VALUES (10, -0.0, 1.0, 1::TIMESTAMP), (20, 1.5, 2.0, 2::TIMESTAMP)");
+            execute("INSERT INTO sd VALUES (10, -0.0, 1.0, 1::TIMESTAMP), (20, 1.5, 2.0, 2::TIMESTAMP), (30, 1.0, 3.0, 3::TIMESTAMP)");
             assertQuery("SELECT md.id, sd.id FROM md ASOF JOIN sd ON md.d1 = sd.d AND md.d2 = sd.d WHERE sd.px IS NOT NULL")
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining("filter: __double_key_eq(d1,d2)", "condition: sd.d=md.d1")
                     .withPlanNotContaining("d1=d2", "keyCheck")
-                    .withBatchPlanContaining("Asof Join Frame Lookup", "condition: md.d1 = sd.d", "filter: __double_key_eq(md.d1, md.d2)")
+                    .withBatchPlanContaining("Asof Join Frame Lookup", "condition: md.d1 = sd.d", "filter: __canonical_double_key_eq(md.d1, md.d2)")
                     .withBatchPlanNotContaining("md.d1 = md.d2")
-                    .returns("""
+                    .returns(isBatchEngine()
+                            ? """
+                            id\tid1
+                            1\t10
+                            2\t20
+                            """
+                            : """
                             id\tid1
                             2\t20
                             """);
@@ -3214,8 +3229,9 @@ public class AsOfJoinTest extends AbstractCairoTest {
                             TestUtils.assertEquals(message, sortedRows("SELECT * FROM ref WHERE " + refWhere), sortedRows(query));
                             final boolean isFiltered = Boolean.parseBoolean(where[1]);
                             final int joinCount = Integer.parseInt(join[2]);
-                            // 0.0 = -0.0 holds while the keys differ
-                            final String equality = keyType.equals("DOUBLE") ? "__double_key_eq\\((\\w+\\.)?s1,(\\w+\\.)?s2\\)" : "s1=(\\w+\\.)?s2";
+                            // = compares with epsilon tolerance while keys compare exactly (canonical on BATCH, bitwise on LEGACY)
+                            final String doubleKeyEq = isBatchEngine() ? "__canonical_double_key_eq" : "__double_key_eq";
+                            final String equality = keyType.equals("DOUBLE") ? doubleKeyEq + "\\((\\w+\\.)?s1,(\\w+\\.)?s2\\)" : "s1=(\\w+\\.)?s2";
                             assertRepeatedKeyPlan(query, equality, isFiltered, isFiltered ? joinCount - 1 : joinCount);
                         }
                     }

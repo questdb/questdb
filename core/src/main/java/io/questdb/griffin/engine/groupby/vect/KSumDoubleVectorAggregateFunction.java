@@ -123,7 +123,10 @@ public class KSumDoubleVectorAggregateFunction extends DoubleFunction implements
             sum = t;
             count += this.count[i * COUNT_PADDING];
         }
-        return count > 0 ? sum : Double.NaN;
+        if (count > 0) {
+            return Double.isNaN(sum) ? Double.NaN : sum;
+        }
+        return Double.NaN;
     }
 
     @Override
@@ -168,7 +171,7 @@ public class KSumDoubleVectorAggregateFunction extends DoubleFunction implements
             sum = t;
             count += this.count[i * COUNT_PADDING];
         }
-        return Rosti.keyedIntKSumDoubleWrapUp(pRosti, valueOffset, sum, count);
+        return Rosti.keyedIntKSumDoubleWrapUp(pRosti, valueOffset, Double.isNaN(sum) ? Double.NaN : sum, count);
     }
 
     // Kahan compensated summation
