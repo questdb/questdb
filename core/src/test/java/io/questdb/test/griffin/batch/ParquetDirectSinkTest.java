@@ -4006,6 +4006,7 @@ public class ParquetDirectSinkTest extends AbstractCairoTest {
                         .withEngine(e1)
                         .withContext(ctx1)
                         .noLeakCheck()
+                        .noRandomAccess()
                         .sizeMayVary()
                         .returns("cnt\tsv\n1\t10\n");
             }
@@ -4056,6 +4057,7 @@ public class ParquetDirectSinkTest extends AbstractCairoTest {
                         .withEngine(e3)
                         .withContext(ctx3)
                         .noLeakCheck()
+                        .noRandomAccess()
                         .sizeMayVary()
                         .returns("cnt\tsv\n21\t210\n");
             }
@@ -4079,6 +4081,7 @@ public class ParquetDirectSinkTest extends AbstractCairoTest {
                         .withEngine(e1)
                         .withContext(ctx1)
                         .noLeakCheck()
+                        .noRandomAccess()
                         .sizeMayVary()
                         .returns("c\ts\n1\t5\n");
             }
@@ -4119,6 +4122,7 @@ public class ParquetDirectSinkTest extends AbstractCairoTest {
                         .withEngine(e3)
                         .withContext(ctx3)
                         .noLeakCheck()
+                        .noRandomAccess()
                         .sizeMayVary()
                         .returns("c\ts\n21\t105\n");
             }
@@ -4190,6 +4194,7 @@ public class ParquetDirectSinkTest extends AbstractCairoTest {
             for (int i = 0; i < loaders; i++) {
                 assertQuery("SELECT count() c, sum(id) s, min(ts)::LONG lo, max(ts)::LONG hi FROM t_conc_pq_" + i)
                         .noLeakCheck()
+                        .noRandomAccess()
                         .sizeMayVary()
                         .returns("c\ts\tlo\thi\n" + rowsPerLoad + "\t" + expectedSumId + "\t" + expectedMinTs + "\t" + expectedMaxTs + "\n");
             }
