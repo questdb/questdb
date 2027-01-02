@@ -399,15 +399,30 @@ const FEWEST_SMALL: usize = TASK;
 /// The rows of a group that is small in some window: a query that is cancelled waits for no
 /// more.
 const MOST_SMALL: usize = 16 * TASK;
-/// The small groups that a thread takes one after another at least, so that all threads end
-/// at about the same time.
-const SMALL_PER_THREAD: usize = 8;
+/// Minimum groups per worker to keep uniform multi-group work well-balanced without forcing
+/// normal hash buckets into expensive multi-round `Numbering::link` paths as `W` grows.
+const SMALL_PER_THREAD: usize = 2;
 
-/// The rows up to which one thread takes a group of a window of `rows` rows, which `workers`
-/// threads share, through all of its rounds. It numbers the partitions once, and waits for no
-/// other thread between two rounds.
-pub(super) fn small_rows(rows: usize, workers: usize) -> usize {
-    (rows / (SMALL_PER_THREAD * workers)).clamp(FEWEST_SMALL, MOST_SMALL)
+/// The rows up to which one thread takes a group of a window of `rows` rows, split across
+/// `groups` groups and `workers` threads, through all of its rounds. It numbers the partitions
+/// once, and waits for no other thread between two rounds.
+///
+/// When `groups >= SMALL_PER_THREAD * workers`, hash partitioning already provides full
+/// cross-group parallelism, so the threshold stays at least `2 * (rows / groups)` (clamped to
+/// `[FEWEST_SMALL, MOST_SMALL]`). This prevents higher `workers` from inverting the threshold and
+/// forcing uniform hash buckets through multi-round `Numbering::link`, while genuine heavy-hitter
+/// skew (`> 2x` average) and unpartitioned (`groups == 1`) windows still split across workers.
+pub(super) fn small_rows(rows: usize, workers: usize, groups: usize) -> usize {
+    if workers <= 1 {
+        return MOST_SMALL;
+    }
+    let per_worker = rows / (SMALL_PER_THREAD * workers);
+    let balanced = if groups >= SMALL_PER_THREAD * workers {
+        (rows / groups).saturating_mul(2)
+    } else {
+        0
+    };
+    per_worker.max(balanced).clamp(FEWEST_SMALL, MOST_SMALL)
 }
 
 /// How an order of a window is obtained for a group.
@@ -481,6 +496,8 @@ enum Round {
     Begin,
     /// Number the partition of each row.
     Number,
+    /// `Numbering::link` ran in a parallel round; ready to launch `Place`.
+    Linked,
     /// Bring the rows of each partition together.
     Place,
     /// Before the first round of an order.
@@ -654,6 +671,35 @@ impl Group {
         self.sources.len()
     }
 
+    /// Whether this group completed `Round::Number` and is ready to run `Numbering::link`.
+    pub fn needs_link(&self) -> bool {
+        matches!(self.round, Round::Number)
+    }
+
+    /// Runs `Numbering::link` using `worker`'s reusable [`Numberer`] so multiple large groups can
+    /// link concurrently across worker threads.
+    ///
+    /// # Safety
+    /// All `Round::Number` tasks for this group finished and no other thread accesses this group.
+    pub unsafe fn link_with_worker(
+        &mut self,
+        context: Context,
+        worker: &mut WindowWorker,
+    ) -> KernelResult<()> {
+        let numbering = self.numbering.as_mut().ok_or_else(no_keys)?;
+        let partitions = if numbering.calls() > 1 {
+            let numberer = worker.numberer(context)?;
+            // SAFETY: forwarded to the caller.
+            unsafe { numbering.link_with(Some(numberer)) }
+        } else {
+            // SAFETY: forwarded to the caller.
+            unsafe { numbering.link_with(None) }
+        };
+        self.partitions = Some(partitions?);
+        self.round = Round::Linked;
+        Ok(())
+    }
+
     /// Total bulk bytes held by this partition group's row buffers.
     pub fn allocated_bytes(&self) -> usize {
         self._buffers.iter().map(RowBuffer::allocated_bytes).sum()
@@ -760,7 +806,12 @@ impl Group {
                     }
                     let own = worker.as_mut().and_then(|worker| worker.numbering.take());
                     let mut numbering = own.map_or_else(|| Numbering::new(self.allocator()), Ok)?;
-                    let calls = if worker.is_some() { 1 } else { tasks };
+                    let calls = if worker.is_some() {
+                        1
+                    } else {
+                        let min_calls = self.sources.len().div_ceil(MOST_SMALL).max(1);
+                        workers.max(min_calls).min(tasks).max(1)
+                    };
                     numbering.begin(self.sources.len(), calls, context.has_placed())?;
                     self.numbering = Some(numbering);
                     self.round = Round::Number;
@@ -772,6 +823,11 @@ impl Group {
                     // SAFETY: forwarded to the caller.
                     let partitions = unsafe { numbering.link(|| new_numberer(context, allocator)) };
                     self.partitions = Some(partitions?);
+                    self.round = Round::Place;
+                    return Ok(numbering.calls());
+                }
+                Round::Linked => {
+                    let numbering = self.numbering.as_ref().ok_or_else(no_keys)?;
                     self.round = Round::Place;
                     return Ok(numbering.calls());
                 }
@@ -1226,7 +1282,9 @@ impl Group {
     ) -> KernelResult<()> {
         let numbering = || self.numbering.as_ref().ok_or_else(no_keys);
         match self.round {
-            Round::Begin | Round::Start => Err(KernelError::invalid("a call outside of a round")),
+            Round::Begin | Round::Linked | Round::Start => {
+                Err(KernelError::invalid("a call outside of a round"))
+            }
             Round::Number => {
                 let numberer = worker.numberer(context)?;
                 // SAFETY: forwarded to the caller, in all calls.
@@ -1500,4 +1558,48 @@ fn new_numberer(context: Context, allocator: &QdbAllocator) -> KernelResult<Numb
 #[cold]
 fn no_keys() -> KernelError {
     KernelError::invalid("no PARTITION BY to number")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn small_rows_avoids_worker_inversion_while_splitting_skew_and_unpartitioned() {
+        // Scale input relative to `FEWEST_SMALL`/`MOST_SMALL` (which shrink in `cfg(test)`).
+        let avg_group = 4 * FEWEST_SMALL;
+        let groups = 64usize;
+        let rows = groups * avg_group;
+        let expected_floor = (2 * avg_group).min(MOST_SMALL);
+
+        // Single-worker always keeps MOST_SMALL to avoid multi-round Numbering::link overhead.
+        assert_eq!(small_rows(rows, 1, 1), MOST_SMALL);
+        assert_eq!(small_rows(rows, 1, groups), MOST_SMALL);
+
+        // Multi-group (64 hash buckets): never inverts below 2 * avg as W grows up to 32.
+        for workers in [4, 8, 12, 16, 32] {
+            let threshold = small_rows(rows, workers, groups);
+            assert!(
+                threshold >= expected_floor,
+                "workers={workers} inverted threshold={threshold} < {expected_floor}"
+            );
+            // A skewed heavy-hitter group (3x avg) still exceeds `small_rows` at high W.
+            if workers >= 16 {
+                assert!(
+                    3 * avg_group > threshold,
+                    "skewed group should exceed threshold={threshold} at W={workers}"
+                );
+            }
+        }
+
+        // Unpartitioned single group (groups == 1) splits across workers cleanly.
+        assert!(small_rows(rows, 8, 1) < rows);
+        let two_tasks = 2 * FEWEST_SMALL;
+        assert_eq!(small_rows(two_tasks, 4, 1), FEWEST_SMALL);
+        assert!(two_tasks > small_rows(two_tasks, 4, 1));
+
+        // Edge cases: zero rows and zero groups never divide by zero.
+        assert_eq!(small_rows(0, 8, 0), FEWEST_SMALL);
+        assert_eq!(small_rows(0, 8, groups), FEWEST_SMALL);
+    }
 }

@@ -79,20 +79,29 @@ use crate::kernel::lists::{Excess, Renew};
 use crate::kernel::partition::Partitioning;
 use crate::kernel::progress::Progress;
 use crate::kernel::row_store::RowBatch;
-use crate::kernel::simd::{dispatch, Tier};
-use crate::kernel::sort::run::Loop;
+use crate::kernel::simd::{dispatch, Simd as IsaSimd, SimdTask, Tier};
 use crate::kernel::window::operator::arrived::{Arrived, Division, PartitionReader, MOST_LANES};
 use crate::kernel::window::operator::collect::WindowInput;
 use crate::kernel::window::operator::lane::{Lane, Shares};
 use crate::kernel::window::operator::lanes::{Lanes, Turn, MAX_DRIVERS};
 use crate::kernel::window::operator::spec::WindowSpec;
 use std::cell::UnsafeCell;
+use std::simd::cmp::SimdPartialEq;
+use std::simd::Simd;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 
 /// The lanes for each driver, so that one that looks for a lane finds one, while others run
 /// lanes with more work.
-const LANES_PER_DRIVER: usize = 4;
+const LANES_PER_DRIVER: usize = 2;
+
+/// Partition count above which multi-driver streams split into hash-partitioned lanes even when
+/// state bytes are still below `most_bytes`. Below this threshold a single lane avoids per-row
+/// lane scatter overhead; above it, splitting eliminates single-lane serialization and shared
+/// `RwLock<KeyMap>` write contention.
+///
+/// Strictly above 998 so ~1K-partition queries with small states stay on one lane.
+const SPLIT_PARTITIONS: usize = 1_024;
 
 pub struct WindowStream {
     spec: Arc<WindowSpec, QdbAllocator>,
@@ -106,6 +115,8 @@ pub struct WindowStream {
     partitioning: Partitioning,
     /// The bytes of states above which several lanes share the partitions.
     most_bytes: usize,
+    /// The partition count at or above which several lanes share the partitions.
+    most_partitions: usize,
     before: RwLock<Option<Before>>,
     drivers: AcVec<Driver>,
 }
@@ -203,6 +214,13 @@ impl WindowStream {
                 .min(MOST_LANES)
         };
         let is_split = lanes > 1 && spec.has_sliding_frames();
+        let most_partitions = if most_bytes == usize::MAX {
+            usize::MAX
+        } else if most_bytes == 0 {
+            2
+        } else {
+            SPLIT_PARTITIONS
+        };
         let mut own = AcVec::with_capacity_in(drivers, allocator.clone())?;
         for driver in 0..drivers {
             own.push(Driver::new(driver * lanes / drivers, allocator))?;
@@ -214,6 +232,7 @@ impl WindowStream {
             lanes: Lanes::new(lanes, drivers, is_split, allocator)?,
             partitioning: Partitioning { prior_bits: 0, bits: lanes.trailing_zeros() },
             most_bytes,
+            most_partitions,
             before: RwLock::new(None),
             drivers: own,
             spec,
@@ -264,12 +283,20 @@ impl WindowStream {
 
     /// Whether the morsel that `driver` reads has the turn, and so keeps it to its end.
     ///
+    /// Once a multi-driver stream has split into hash-partitioned lanes, morsels after morsel 0
+    /// return `false` here so every driver finishes keeping its morsel and all workers execute
+    /// all lanes in parallel instead of one driver running every lane serially in `run_all`.
+    /// When memory pressure triggers [`WindowStream::await_turn`], `await_turn` still grants the
+    /// turn and [`WindowStream::push`] accepts the batch.
+    ///
     /// # Safety
     /// See [`WindowStream::begin`].
     pub unsafe fn has_turn(&self, driver: usize) -> KernelResult<bool> {
         // SAFETY: forwarded to the caller.
         let own = unsafe { self.own(driver) }?;
-        Ok(!own.is_ended && self.lanes.are_at(own.morsel))
+        Ok(!own.is_ended
+            && !(own.morsel > 0 && self.lanes.is_split(own.morsel))
+            && self.lanes.are_at(own.morsel))
     }
 
     /// Whether the morsel that `driver` reads has the turn. If not, a call of
@@ -298,7 +325,8 @@ impl WindowStream {
     ) -> KernelResult<Progress> {
         // SAFETY: forwarded to the caller.
         unsafe {
-            if !self.has_turn(driver)? {
+            let own = self.own(driver)?;
+            if own.is_ended || !self.lanes.are_at(own.morsel) {
                 return Err(KernelError::invalid("a batch before its turn"));
             }
             self.keep(driver, input, batch)?;
@@ -391,8 +419,13 @@ impl WindowStream {
         if !is_alone {
             let map = map.read().map_err(|_| panicked())?;
             let map = map.as_ref().map_err(Clone::clone)?;
-            // SAFETY: forwarded to the caller, here and below.
-            unsafe { map.find(keys, numbers) }?;
+            let found_fast = keys
+                .integers()
+                .is_some_and(|ints| map.find_integers_any(ints, numbers));
+            if !found_fast {
+                // SAFETY: forwarded to the caller, here and below.
+                unsafe { map.find(keys, numbers) }?;
+            }
             if !has_missing(self.tier, numbers) {
                 return Ok(map.len());
             }
@@ -571,7 +604,7 @@ impl WindowStream {
         if !self.lanes.is_split(morsel) {
             return Lane::new(spec, tier, allocator);
         }
-        let mut own = Lane::of_share(spec, tier, allocator)?;
+        let mut own = Lane::of_share(spec, tier, self.lanes.len(), allocator)?;
         let Some(numbers) = &self.map else {
             return Ok(own);
         };
@@ -619,7 +652,8 @@ impl WindowStream {
         // SAFETY: forwarded to the caller.
         let lane = unsafe { self.lanes.lane(turn.lane) };
         let size = lane.as_ref().map_or(0, Lane::size_of_states);
-        if size > self.most_bytes && !self.is_split() {
+        let partitions = lane.as_ref().map_or(0, Lane::partitions);
+        if !self.is_split() && (size > self.most_bytes || partitions >= self.most_partitions) {
             // no driver has begun a morsel that far ahead while this one is not done
             self.lanes.split_at(turn.morsel + drivers);
         }
@@ -759,22 +793,355 @@ impl Morsel {
     }
 }
 
+struct HasMissingTask<'a> {
+    numbers: &'a [u32],
+}
+
+impl SimdTask for HasMissingTask<'_> {
+    type Output = bool;
+
+    #[inline(always)]
+    fn run<S: IsaSimd>(self, _simd: S) -> bool {
+        let no = Simd::<u32, 8>::splat(NO_NUMBER);
+        let (chunks32, rest) = self.numbers.as_chunks::<32>();
+        for block in chunks32 {
+            let v0 = Simd::<u32, 8>::from_slice(&block[0..8]);
+            let v1 = Simd::<u32, 8>::from_slice(&block[8..16]);
+            let v2 = Simd::<u32, 8>::from_slice(&block[16..24]);
+            let v3 = Simd::<u32, 8>::from_slice(&block[24..32]);
+            let hit = v0.simd_eq(no) | v1.simd_eq(no) | v2.simd_eq(no) | v3.simd_eq(no);
+            if hit.any() {
+                return true;
+            }
+        }
+        let (chunks8, tail) = rest.as_chunks::<8>();
+        for block in chunks8 {
+            if Simd::<u32, 8>::from_array(*block).simd_eq(no).any() {
+                return true;
+            }
+        }
+        tail.contains(&NO_NUMBER)
+    }
+}
+
 /// Whether a row has no number.
 fn has_missing(tier: Tier, numbers: &[u32]) -> bool {
-    let task = Loop(
-        #[inline(always)]
-        || {
-            let mut has_any = false;
-            for &number in numbers {
-                has_any |= number == NO_NUMBER;
-            }
-            has_any
-        },
-    );
-    dispatch(tier, task)
+    dispatch(tier, HasMissingTask { numbers })
 }
 
 #[cold]
 fn panicked() -> KernelError {
     KernelError::invalid("a stream whose partitions a thread left in the middle of a change")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::allocator::TestAllocatorState;
+    use crate::kernel::expr::input::{layout, ColumnDesc};
+    use crate::kernel::expr::types::SqlType;
+    use crate::kernel::simd::Isa;
+    use crate::kernel::sort::keys::KeyDesc;
+    use crate::kernel::window::create::Family;
+    use crate::kernel::window::frame::{Bound, Exclusion, Frame};
+    use crate::kernel::window::operator::lane::FAR_BYTES;
+    use crate::kernel::window::operator::spec::{CallOver, Kept, Order, WindowSpec};
+    use std::collections::{HashMap, VecDeque};
+    use std::sync::Condvar;
+
+    #[test]
+    fn has_missing_simd_matches_scalar_across_tiers_and_lengths() {
+        for &isa in Isa::ALL {
+            let Ok(tier) = Tier::new(isa) else {
+                continue;
+            };
+            for len in 0..=70 {
+                let mut v = vec![7u32; len];
+                assert!(!has_missing(tier, &v), "tier {tier:?} len {len}");
+                for pos in 0..len {
+                    v[pos] = NO_NUMBER;
+                    assert!(has_missing(tier, &v), "tier {tier:?} len {len} pos {pos}");
+                    v[pos] = 7;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn stream_split_threshold_and_parallel_output_parity() {
+        #[derive(Default)]
+        struct Sig {
+            set: Mutex<bool>,
+            cv: Condvar,
+        }
+        impl Sig {
+            fn wake(&self) {
+                *self.set.lock().unwrap() = true;
+                self.cv.notify_one();
+            }
+            fn wait(&self) {
+                let mut g = self.set.lock().unwrap();
+                while !*g {
+                    g = self.cv.wait(g).unwrap();
+                }
+                *g = false;
+            }
+        }
+
+        fn run_stream(
+            keys: &[i32],
+            drivers: usize,
+            most_bytes: usize,
+        ) -> (Vec<i64>, Vec<f64>, bool) {
+            let tas = TestAllocatorState::new();
+            let alloc = tas.allocator();
+            let n = keys.len();
+            let ts: Vec<i64> = (0..n as i64).map(|i| i * 5).collect();
+            let vals: Vec<f64> = (0..n).map(|i| ((i % 31) as f64) * 0.5 + 1.0).collect();
+
+            let order_keys = [KeyDesc {
+                column: 1,
+                ty: SqlType::TIMESTAMP_MICRO.code(),
+                flags: 0,
+                symbol_count: 0,
+            }];
+            let spec = Arc::try_new_in(
+                WindowSpec::new(
+                    &[(0, SqlType::INT)],
+                    &[
+                        Kept { column: 0, ty: SqlType::INT, is_output: true },
+                        Kept {
+                            column: 1,
+                            ty: SqlType::TIMESTAMP_MICRO,
+                            is_output: false,
+                        },
+                        Kept { column: 2, ty: SqlType::DOUBLE, is_output: false },
+                    ],
+                    &[Order {
+                        keys: &order_keys,
+                        delivered_keys: 1,
+                        has_exact_peers: false,
+                    }],
+                    &[
+                        CallOver {
+                            family: Family::RowNumber,
+                            args: &[],
+                            result: SqlType::LONG,
+                            frame: Frame::rows(
+                                Bound::UNBOUNDED_PRECEDING,
+                                Bound::CURRENT_ROW,
+                                Exclusion::NoOthers,
+                            )
+                            .unwrap(),
+                            is_ignoring_nulls: false,
+                            params: &[],
+                            position: 0,
+                            order: 0,
+                        },
+                        CallOver {
+                            family: Family::Sum,
+                            args: &[2],
+                            result: SqlType::DOUBLE,
+                            frame: Frame::rows(
+                                Bound::UNBOUNDED_PRECEDING,
+                                Bound::CURRENT_ROW,
+                                Exclusion::NoOthers,
+                            )
+                            .unwrap(),
+                            is_ignoring_nulls: false,
+                            params: &[],
+                            position: 0,
+                            order: 0,
+                        },
+                    ],
+                    Some(1),
+                    &alloc,
+                )
+                .unwrap(),
+                alloc.clone(),
+            )
+            .unwrap();
+
+            let stream = WindowStream::new(Arc::clone(&spec), drivers, most_bytes, &alloc).unwrap();
+            let morsel_rows = 2_048;
+            let batch_rows = 512;
+            let num_morsels = n.div_ceil(morsel_rows);
+            let next_morsel = AtomicUsize::new(0);
+            let sigs: Vec<Sig> = (0..drivers).map(|_| Sig::default()).collect();
+            type MorselOut = (usize, Vec<i64>, Vec<f64>);
+            let out_morsels: Mutex<Vec<MorselOut>> = Mutex::new(Vec::new());
+
+            std::thread::scope(|s| {
+                for drv in 0..drivers {
+                    let stream = &stream;
+                    let next_morsel = &next_morsel;
+                    let sigs = &sigs;
+                    let out_morsels = &out_morsels;
+                    let alloc = &alloc;
+                    let ts = &ts;
+                    let vals = &vals;
+                    s.spawn(move || {
+                        let mut kept: VecDeque<RowBatch> = VecDeque::new();
+                        loop {
+                            let m = next_morsel.fetch_add(1, Ordering::Relaxed);
+                            if m >= num_morsels {
+                                break;
+                            }
+                            let lo = m * morsel_rows;
+                            let hi = (lo + morsel_rows).min(n);
+                            unsafe { stream.begin(drv, m as u64) }.unwrap();
+                            let mut rn_out = Vec::with_capacity(hi - lo);
+                            let mut sum_out = Vec::with_capacity(hi - lo);
+                            let mut pos = lo;
+                            while pos < hi {
+                                let len = batch_rows.min(hi - pos);
+                                let descs = [
+                                    ColumnDesc {
+                                        layout: layout::FIXED,
+                                        ty: SqlType::INT.code(),
+                                        data: keys[pos..pos + len].as_ptr() as u64,
+                                        data_size: (len * 4) as u64,
+                                        identity_step: 1,
+                                        ..ColumnDesc::default()
+                                    },
+                                    ColumnDesc {
+                                        layout: layout::FIXED,
+                                        ty: SqlType::TIMESTAMP_MICRO.code(),
+                                        data: ts[pos..pos + len].as_ptr() as u64,
+                                        data_size: (len * 8) as u64,
+                                        identity_step: 1,
+                                        ..ColumnDesc::default()
+                                    },
+                                    ColumnDesc {
+                                        layout: layout::FIXED,
+                                        ty: SqlType::DOUBLE.code(),
+                                        data: vals[pos..pos + len].as_ptr() as u64,
+                                        data_size: (len * 8) as u64,
+                                        identity_step: 1,
+                                        ..ColumnDesc::default()
+                                    },
+                                ];
+                                let input = WindowInput {
+                                    columns: &descs,
+                                    rows: len,
+                                    first_token: pos as u64,
+                                    lasting: &[],
+                                    owners: &[],
+                                };
+                                let mut b = RowBatch::new(alloc);
+                                if kept.is_empty() && unsafe { stream.has_turn(drv) }.unwrap() {
+                                    unsafe { stream.push(drv, &input, &mut b) }.unwrap();
+                                    let c1 = &b.columns()[3];
+                                    let c2 = &b.columns()[4];
+                                    rn_out.extend_from_slice(unsafe {
+                                        std::slice::from_raw_parts(c1.data as *const i64, b.rows())
+                                    });
+                                    sum_out.extend_from_slice(unsafe {
+                                        std::slice::from_raw_parts(c2.data as *const f64, b.rows())
+                                    });
+                                } else {
+                                    unsafe { stream.keep(drv, &input, &mut b) }.unwrap();
+                                    kept.push_back(b);
+                                }
+                                pos += len;
+                            }
+                            unsafe { stream.end(drv) }.unwrap();
+                            loop {
+                                while let Some(w) = unsafe { stream.run(drv) }.unwrap() {
+                                    sigs[w].wake();
+                                }
+                                if stream.is_done(drv).unwrap() {
+                                    break;
+                                }
+                                sigs[drv].wait();
+                            }
+                            while let Some(mut b) = kept.pop_front() {
+                                unsafe { stream.next(drv, &mut b) }.unwrap();
+                                let c1 = &b.columns()[3];
+                                let c2 = &b.columns()[4];
+                                rn_out.extend_from_slice(unsafe {
+                                    std::slice::from_raw_parts(c1.data as *const i64, b.rows())
+                                });
+                                sum_out.extend_from_slice(unsafe {
+                                    std::slice::from_raw_parts(c2.data as *const f64, b.rows())
+                                });
+                            }
+                            out_morsels.lock().unwrap().push((m, rn_out, sum_out));
+                        }
+                    });
+                }
+            });
+
+            let was_split = stream.is_split();
+            let mut results = out_morsels.into_inner().unwrap();
+            results.sort_by_key(|(m, _, _)| *m);
+            let mut all_rn = Vec::with_capacity(n);
+            let mut all_sum = Vec::with_capacity(n);
+            for (_, r, s) in results {
+                all_rn.extend_from_slice(&r);
+                all_sum.extend_from_slice(&s);
+            }
+            drop((stream, spec, alloc));
+            assert_eq!(tas.rss_mem_used(), 0);
+            (all_rn, all_sum, was_split)
+        }
+
+        fn check_oracle(keys: &[i32], rn: &[i64], sums: &[f64]) {
+            let mut state: HashMap<i32, (i64, f64)> = HashMap::new();
+            for (i, &k) in keys.iter().enumerate() {
+                let val = ((i % 31) as f64) * 0.5 + 1.0;
+                let entry = state.entry(k).or_insert((0, 0.0));
+                entry.0 += 1;
+                entry.1 += val;
+                assert_eq!(rn[i], entry.0, "row_number mismatch at row {i}");
+                assert!(
+                    (sums[i] - entry.1).abs() <= 1e-9 * entry.1.abs().max(1.0),
+                    "sum mismatch at row {i}: got {} exp {}",
+                    sums[i],
+                    entry.1
+                );
+            }
+        }
+
+        // 1. 10 partitions: stays unsplit (`false`) with FAR_BYTES.
+        let k10: Vec<i32> = (0..12_000).map(|i| i % 10).collect();
+        let (rn, sm, sp) = run_stream(&k10, 4, FAR_BYTES);
+        assert!(!sp, "10 partitions must stay unsplit");
+        check_oracle(&k10, &rn, &sm);
+
+        // 2. 998 partitions (matching WindowInParallelTest): stays unsplit (`false`) with FAR_BYTES.
+        let k998: Vec<i32> = (0..16_000)
+            .map(|i| {
+                if i % 101 == 0 {
+                    i32::MIN
+                } else {
+                    (i * 7_919) % 997
+                }
+            })
+            .collect();
+        let (rn, sm, sp) = run_stream(&k998, 4, FAR_BYTES);
+        assert!(!sp, "998 partitions must stay unsplit");
+        check_oracle(&k998, &rn, &sm);
+
+        // 3. 2,500 partitions with NULLs + late-arriving keys after split: splits (`true`) with FAR_BYTES!
+        let k2500: Vec<i32> = (0..24_000)
+            .map(|i| {
+                if i % 53 == 0 {
+                    i32::MIN
+                } else if i < 8_000 {
+                    i % 1_500
+                } else {
+                    i % 2_500
+                }
+            })
+            .collect();
+        let (rn, sm, sp) = run_stream(&k2500, 4, FAR_BYTES);
+        assert!(sp, "2,500 partitions must split into parallel lanes");
+        check_oracle(&k2500, &rn, &sm);
+
+        // 4. `most_bytes = usize::MAX` forces unsplit even with 2,500 partitions.
+        let (rn, sm, sp) = run_stream(&k2500, 4, usize::MAX);
+        assert!(!sp, "usize::MAX must prevent splitting");
+        check_oracle(&k2500, &rn, &sm);
+    }
 }

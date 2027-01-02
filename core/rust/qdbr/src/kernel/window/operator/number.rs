@@ -44,9 +44,10 @@ use crate::kernel::simd::Tier;
 use crate::kernel::window::marks::Marks;
 use crate::kernel::window::memory::Shared;
 use crate::kernel::window::operator::order::Sources;
-use crate::kernel::window::task_positions;
 use crate::kernel::BATCH_ROWS;
 use std::ops::Range;
+use std::simd::cmp::SimdPartialEq;
+use std::simd::Simd;
 use std::sync::{Mutex, PoisonError};
 
 /// The most partitions for which each has a pass of its own over the rows. One pass for all
@@ -162,7 +163,11 @@ impl Numbering {
     fn rows_of(&self, call: usize) -> Range<usize> {
         match self.calls {
             1 => 0..self.rows,
-            _ => task_positions(call, self.rows),
+            calls => {
+                let start = ((call as u128 * self.rows as u128) / calls as u128) as usize;
+                let end = (((call + 1) as u128 * self.rows as u128) / calls as u128) as usize;
+                start..end
+            }
         }
     }
 
@@ -212,17 +217,30 @@ impl Numbering {
         &mut self,
         numberer: impl FnOnce() -> KernelResult<Numberer>,
     ) -> KernelResult<Marks> {
-        let allocator = self.parts.allocator().clone();
-        let mut numberer = if self.calls > 1 {
+        let mut owned = if self.calls > 1 {
             Some(numberer()?)
         } else {
             None
         };
+        // SAFETY: forwarded to the caller.
+        unsafe { self.link_with(owned.as_mut()) }
+    }
+
+    /// Numbers the partitions of all calls using an optional reusable `numberer` (required when
+    /// `self.calls > 1`), clearing its map first.
+    ///
+    /// # Safety
+    /// The texts of the rows are readable.
+    pub unsafe fn link_with(&mut self, mut numberer: Option<&mut Numberer>) -> KernelResult<Marks> {
+        let allocator = self.parts.allocator().clone();
+        if let Some(numberer) = numberer.as_deref_mut() {
+            numberer.map.clear();
+        }
         let mut counts = AcVec::new_in(allocator.clone());
         for part in self.parts[..self.calls].iter_mut() {
             let part = part.get_mut().unwrap_or_else(PoisonError::into_inner);
             let keys = part.places.len();
-            match &mut numberer {
+            match numberer.as_deref_mut() {
                 None => {
                     part.numbers.extend(0..keys as u32)?;
                     counts.resize(keys, 0)?;
@@ -295,12 +313,7 @@ impl Numbering {
         let part = self.parts[call]
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if part
-            .numbers
-            .iter()
-            .enumerate()
-            .all(|(i, &number)| number == i as u32)
-        {
+        if is_identity_u32(&part.numbers) {
             return Ok(());
         }
         // SAFETY: the call wrote these numbers, and nothing else uses them.
@@ -327,6 +340,26 @@ impl Numbering {
         // SAFETY: forwarded to the caller.
         unsafe { self.placed.first(self.rows) }
     }
+}
+
+/// Returns `true` iff `numbers[i] == i as u32` for every element, using 8-lane SIMD.
+fn is_identity_u32(numbers: &[u32]) -> bool {
+    let mut expected = Simd::<u32, 8>::from_array([0, 1, 2, 3, 4, 5, 6, 7]);
+    let step = Simd::<u32, 8>::splat(8);
+    let (chunks, tail) = numbers.as_chunks::<8>();
+    for chunk in chunks {
+        if !Simd::from_array(*chunk).simd_eq(expected).all() {
+            return false;
+        }
+        expected += step;
+    }
+    let base = chunks.len() * 8;
+    for (i, &val) in tail.iter().enumerate() {
+        if val != (base + i) as u32 {
+            return false;
+        }
+    }
+    true
 }
 
 /// Up to this many partitions, histogram counting uses 4 independent stack arrays to avoid
@@ -426,5 +459,43 @@ unsafe fn place(
             }
             *place += rows;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::allocator::TestAllocatorState;
+
+    #[test]
+    fn is_identity_u32_and_rows_of_cover_boundaries() {
+        for len in 0..=33 {
+            let mut v: Vec<u32> = (0..len as u32).collect();
+            assert!(is_identity_u32(&v), "len {len}");
+            for bad in 0..len {
+                v[bad] = bad as u32 + 1;
+                assert!(!is_identity_u32(&v), "len {len} bad {bad}");
+                v[bad] = bad as u32;
+            }
+        }
+
+        let tas = TestAllocatorState::new();
+        let alloc = tas.allocator();
+        let mut numbering = Numbering::new(&alloc).unwrap();
+        for rows in [0usize, 1, 7, 100, 1_009] {
+            for calls in 1..=16 {
+                numbering.begin(rows, calls, false).unwrap();
+                let mut cursor = 0;
+                for c in 0..calls {
+                    let r = numbering.rows_of(c);
+                    assert_eq!(r.start, cursor);
+                    assert!(r.start <= r.end && r.end <= rows);
+                    cursor = r.end;
+                }
+                assert_eq!(cursor, rows);
+            }
+        }
+        drop((numbering, alloc));
+        assert_eq!(tas.rss_mem_used(), 0);
     }
 }

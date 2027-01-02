@@ -38,7 +38,7 @@ use crate::kernel::key_spec::KeySpec;
 use crate::kernel::partition::Partitioning;
 use crate::kernel::progress::Progress;
 use crate::kernel::row_store::{ColumnReader, FailedCells, RowArray, RowBatch, RowBuffer};
-use crate::kernel::simd::{Tier, CHUNK};
+use crate::kernel::simd::{dispatch, KeyRange, Simd as IsaSimd, SimdTask, Tier, CHUNK};
 use crate::kernel::window::memory::with_width;
 use crate::kernel::window::operator::batches::{copy_index, is_run, is_stored, Batch};
 use crate::kernel::window::operator::execution::WindowExecution;
@@ -47,6 +47,9 @@ use crate::kernel::window::operator::rows::OwnRows;
 use crate::kernel::window::operator::spec::{OwnKept, WindowSpec};
 use crate::kernel::window::operator::totals::Adder;
 use crate::kernel::BATCH_ROWS;
+use std::simd::cmp::{SimdOrd, SimdPartialEq};
+use std::simd::num::SimdInt;
+use std::simd::{Mask, Select, Simd};
 use std::sync::Arc;
 
 /// Maximum distinct partition keys handled by dense counting-sort grouping before spilling to
@@ -196,6 +199,8 @@ pub(super) struct Collected {
     pub is_counted: bool,
     /// Distinct driver-local partition keys when `is_counted` is true (handed over at `finish`).
     pub local_keys: Option<RowArray>,
+    /// Min/max/sentinel summary of `local_keys` for integer keys, computed in parallel at `finish`.
+    pub local_key_range: KeyRange,
     /// Copied variable-width texts referenced by `local_keys` (and by spilled rows in `store`).
     pub key_texts: Option<Arena>,
     pub rows: usize,
@@ -231,6 +236,7 @@ impl Collected {
             store: has_store.then(|| OwnRows::new(allocator)).transpose()?,
             is_counted,
             local_keys: None,
+            local_key_range: KeyRange::EMPTY,
             key_texts: None,
             rows: 0,
             batches: AcVec::new_in(allocator.clone()),
@@ -264,6 +270,7 @@ impl Collected {
         if self.rows == 0 {
             self.store = Some(store);
             self.local_keys = None;
+            self.local_key_range = KeyRange::EMPTY;
             self.key_texts = None;
             self.is_counted = false;
             return Ok(());
@@ -373,6 +380,7 @@ impl Collected {
         }
         self.store = Some(store);
         self.local_keys = None;
+        self.local_key_range = KeyRange::EMPTY;
         self.is_counted = false;
         Ok(())
     }
@@ -403,6 +411,7 @@ impl Collected {
         self.store = None;
         self.is_counted = false;
         self.local_keys = None;
+        self.local_key_range = KeyRange::EMPTY;
         self.key_texts = None;
         self.rows = 0;
         self.batches = AcVec::new_in(allocator.clone());
@@ -910,6 +919,17 @@ impl WindowDriver {
         if let Some(map) = self.local_map.take() {
             if self.collected.is_counted && self.collected.rows > 0 {
                 let (local_keys, key_texts) = map.into_keys();
+                if let Some(own) = self.spec.keys.as_ref() {
+                    // SAFETY: `local_keys` holds `local_keys.len()` initialized key rows.
+                    self.collected.local_key_range = unsafe {
+                        compute_local_key_range(
+                            own.shape.form(),
+                            own.shape.sentinel(),
+                            &local_keys,
+                            self.tier,
+                        )
+                    };
+                }
                 self.collected.local_keys = Some(local_keys);
                 self.collected.key_texts = Some(key_texts);
             }
@@ -966,4 +986,205 @@ unsafe fn fail(
     // SAFETY: the data of the error lies in the batch.
     unsafe { failure.push(error) }?;
     Ok(false)
+}
+
+/// Computes the signed integer [`KeyRange`] of a driver's distinct `local_keys` using SIMD
+/// vector reductions. Returns [`KeyRange::EMPTY`] for hashed or empty key arrays.
+///
+/// # Safety
+/// `local_keys` holds `local_keys.len()` initialized rows of `form`.
+unsafe fn compute_local_key_range(
+    form: KeyForm,
+    sentinel: i64,
+    local_keys: &RowArray,
+    tier: Tier,
+) -> KeyRange {
+    let len = local_keys.len();
+    if len == 0 || form == KeyForm::Hash {
+        return KeyRange::EMPTY;
+    }
+    let base = local_keys.row(0) as *const u8;
+    let stride = local_keys.stride();
+    match form {
+        KeyForm::Word32 if stride == size_of::<i32>() => {
+            // SAFETY: `local_keys` holds `len` contiguous 4-byte key rows.
+            let bytes = unsafe { std::slice::from_raw_parts(base, len * size_of::<i32>()) };
+            dispatch(tier, RangeI32Task { bytes, sentinel })
+        }
+        KeyForm::Word64 if stride == size_of::<i64>() => {
+            // SAFETY: `local_keys` holds `len` contiguous 8-byte key rows.
+            let bytes = unsafe { std::slice::from_raw_parts(base, len * size_of::<i64>()) };
+            dispatch(tier, RangeI64Task { bytes, sentinel })
+        }
+        KeyForm::Word32 => {
+            let mut range = KeyRange::EMPTY;
+            for i in 0..len {
+                // SAFETY: row `i` starts with a 4-byte signed word.
+                let w = unsafe { (local_keys.row(i) as *const i32).read_unaligned() } as i64;
+                if w == sentinel {
+                    range.has_sentinel = true;
+                } else {
+                    range.min = range.min.min(w);
+                    range.max = range.max.max(w);
+                }
+            }
+            range
+        }
+        KeyForm::Word64 => {
+            let mut range = KeyRange::EMPTY;
+            for i in 0..len {
+                // SAFETY: row `i` starts with an 8-byte signed word.
+                let w = unsafe { (local_keys.row(i) as *const i64).read_unaligned() };
+                if w == sentinel {
+                    range.has_sentinel = true;
+                } else {
+                    range.min = range.min.min(w);
+                    range.max = range.max.max(w);
+                }
+            }
+            range
+        }
+        KeyForm::Hash => KeyRange::EMPTY,
+    }
+}
+
+struct RangeI32Task<'a> {
+    bytes: &'a [u8],
+    sentinel: i64,
+}
+
+impl SimdTask for RangeI32Task<'_> {
+    type Output = KeyRange;
+
+    #[inline(always)]
+    fn run<S: IsaSimd>(self, _simd: S) -> KeyRange {
+        let Self { bytes, sentinel } = self;
+        let len = bytes.len() / size_of::<i32>();
+        let ptr = bytes.as_ptr();
+        let mut min_v = Simd::<i32, 8>::splat(i32::MAX);
+        let mut max_v = Simd::<i32, 8>::splat(i32::MIN);
+        let mut has_s = Mask::<i32, 8>::splat(false);
+        let sentinel_i32 = i32::try_from(sentinel).ok();
+        let mut i = 0usize;
+        if let Some(s) = sentinel_i32 {
+            let s_v = Simd::<i32, 8>::splat(s);
+            let max_fill = Simd::<i32, 8>::splat(i32::MAX);
+            let min_fill = Simd::<i32, 8>::splat(i32::MIN);
+            while i + 8 <= len {
+                let mut arr = [0i32; 8];
+                // SAFETY: `i + 8 <= len` implies 32 readable bytes at `ptr.add(i * 4)`.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        ptr.add(i * size_of::<i32>()),
+                        arr.as_mut_ptr().cast::<u8>(),
+                        size_of::<[i32; 8]>(),
+                    );
+                }
+                let v = Simd::from_array(arr);
+                let is_s = v.simd_eq(s_v);
+                has_s |= is_s;
+                min_v = min_v.simd_min(is_s.select(max_fill, v));
+                max_v = max_v.simd_max(is_s.select(min_fill, v));
+                i += 8;
+            }
+        } else {
+            while i + 8 <= len {
+                let mut arr = [0i32; 8];
+                // SAFETY: `i + 8 <= len` implies 32 readable bytes at `ptr.add(i * 4)`.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        ptr.add(i * size_of::<i32>()),
+                        arr.as_mut_ptr().cast::<u8>(),
+                        size_of::<[i32; 8]>(),
+                    );
+                }
+                let v = Simd::from_array(arr);
+                min_v = min_v.simd_min(v);
+                max_v = max_v.simd_max(v);
+                i += 8;
+            }
+        }
+        let mut min_val = min_v.reduce_min();
+        let mut max_val = max_v.reduce_max();
+        let mut has_sentinel = has_s.any();
+        while i < len {
+            // SAFETY: `i < len` implies 4 readable bytes at `ptr.add(i * 4)`.
+            let w = unsafe { (ptr.add(i * size_of::<i32>()) as *const i32).read_unaligned() };
+            if sentinel_i32 == Some(w) {
+                has_sentinel = true;
+            } else {
+                min_val = min_val.min(w);
+                max_val = max_val.max(w);
+            }
+            i += 1;
+        }
+        if min_val <= max_val {
+            KeyRange {
+                min: min_val as i64,
+                max: max_val as i64,
+                has_sentinel,
+            }
+        } else {
+            KeyRange { has_sentinel, ..KeyRange::EMPTY }
+        }
+    }
+}
+
+struct RangeI64Task<'a> {
+    bytes: &'a [u8],
+    sentinel: i64,
+}
+
+impl SimdTask for RangeI64Task<'_> {
+    type Output = KeyRange;
+
+    #[inline(always)]
+    fn run<S: IsaSimd>(self, _simd: S) -> KeyRange {
+        let Self { bytes, sentinel } = self;
+        let len = bytes.len() / size_of::<i64>();
+        let ptr = bytes.as_ptr();
+        let s_v = Simd::<i64, 8>::splat(sentinel);
+        let max_fill = Simd::<i64, 8>::splat(i64::MAX);
+        let min_fill = Simd::<i64, 8>::splat(i64::MIN);
+        let mut min_v = max_fill;
+        let mut max_v = min_fill;
+        let mut has_s = Mask::<i64, 8>::splat(false);
+        let mut i = 0usize;
+        while i + 8 <= len {
+            let mut arr = [0i64; 8];
+            // SAFETY: `i + 8 <= len` implies 64 readable bytes at `ptr.add(i * 8)`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    ptr.add(i * size_of::<i64>()),
+                    arr.as_mut_ptr().cast::<u8>(),
+                    size_of::<[i64; 8]>(),
+                );
+            }
+            let v = Simd::from_array(arr);
+            let is_s = v.simd_eq(s_v);
+            has_s |= is_s;
+            min_v = min_v.simd_min(is_s.select(max_fill, v));
+            max_v = max_v.simd_max(is_s.select(min_fill, v));
+            i += 8;
+        }
+        let mut min_val = min_v.reduce_min();
+        let mut max_val = max_v.reduce_max();
+        let mut has_sentinel = has_s.any();
+        while i < len {
+            // SAFETY: `i < len` implies 8 readable bytes at `ptr.add(i * 8)`.
+            let w = unsafe { (ptr.add(i * size_of::<i64>()) as *const i64).read_unaligned() };
+            if w == sentinel {
+                has_sentinel = true;
+            } else {
+                min_val = min_val.min(w);
+                max_val = max_val.max(w);
+            }
+            i += 1;
+        }
+        if min_val <= max_val {
+            KeyRange { min: min_val, max: max_val, has_sentinel }
+        } else {
+            KeyRange { has_sentinel, ..KeyRange::EMPTY }
+        }
+    }
 }

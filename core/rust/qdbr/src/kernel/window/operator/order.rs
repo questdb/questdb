@@ -39,10 +39,14 @@ use crate::kernel::window::operator::batches::Batches;
 use crate::kernel::window::operator::columns::Table;
 use crate::kernel::window::operator::spec::{partition_key, WindowSpec};
 use crate::kernel::window::{pieces, task_positions, tasks_of, PIECE};
+use crate::kernel::BATCH_ROWS;
 use alloc_checked::claim::Claim;
 use std::ops::Range;
 use std::ptr::null;
+use std::simd::Simd;
 use std::slice;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering::Relaxed;
 
 /// Where the values of rows are.
 #[derive(Copy, Clone)]
@@ -285,6 +289,17 @@ struct PeerSlot {
 }
 
 impl Claim for PeerSlot {}
+
+/// A pending symbol column that requires ranking before sorting can begin.
+#[derive(Copy, Clone)]
+pub(super) struct PendingRank {
+    pub key_index: usize,
+    pub field: usize,
+    pub symbols: Symbols,
+    pub need: RankNeed,
+}
+
+impl Claim for PendingRank {}
 
 /// What a sort of rows goes by: the number of their partition, the ORDER BY, and their
 /// token, so that rows equal in all others keep the order of the input. Rows that come in
@@ -559,6 +574,377 @@ impl Sorting {
             unsafe { self.keys.rank(index, &symbols, occurring) }?;
         }
         Ok(())
+    }
+
+    /// Appends every key in this sorting plan that requires symbol ranking for `rows` input rows.
+    pub fn pending_ranks(&self, rows: usize, out: &mut AcVec<PendingRank>) -> KernelResult<()> {
+        let keys = self.fields.iter().zip(self.symbols.iter());
+        for (key_index, (&field, symbols)) in (self.has_number as usize..).zip(keys) {
+            let need = self.keys.rank_need(key_index, rows as u64);
+            let Some(symbols) = symbols.filter(|_| need != RankNeed::Nothing) else {
+                continue;
+            };
+            out.push(PendingRank { key_index, field: field as usize, symbols, need })?;
+        }
+        Ok(())
+    }
+
+    /// Installs dense 1-based symbol `ranks` on key `index`.
+    pub fn set_ranks(&mut self, index: usize, ranks: AcVec<u32>) -> KernelResult<()> {
+        self.keys.set_ranks(index, ranks)
+    }
+}
+
+/// Scans `range` of input rows for SYMBOL column `field`, setting bits for occurring symbol keys
+/// `< sym_count` in the shared atomic bitset `bits`.
+///
+/// # Safety
+/// Input storage and batch addresses remain readable for the duration of the scan.
+pub(super) unsafe fn scan_occurring_chunk(
+    spec: &WindowSpec,
+    storage: Storage,
+    batches: &Batches,
+    field: usize,
+    range: Range<usize>,
+    target: (&[AtomicU64], usize),
+    allocator: &QdbAllocator,
+) -> KernelResult<()> {
+    let (bits, sym_count) = target;
+    if range.is_empty() || sym_count == 0 {
+        return Ok(());
+    }
+    let cells = storage.cells(spec, field)?;
+    let mut buffer = Buffer::new(allocator.clone());
+    match storage {
+        Storage::Columns(_) => {
+            for piece in pieces(range) {
+                // SAFETY: a SYMBOL is stored as a 4-byte integer.
+                let values = unsafe {
+                    cells.values::<u32>(Order::Same(batches.rows()), piece, &mut buffer)
+                }?;
+                mark_symbol_bits(values, sym_count, bits);
+            }
+        }
+        Storage::Rows => {
+            let mut addresses = AcVec::new_in(allocator.clone());
+            for (placed, own) in batches.of(range) {
+                // SAFETY: a driver wrote the addresses with its rows.
+                let all = unsafe { batches.addresses(placed, &mut addresses) }?;
+                let slice = &all[own];
+                for piece in pieces(0..slice.len()) {
+                    // SAFETY: a SYMBOL is stored as a 4-byte integer.
+                    let values =
+                        unsafe { cells.values::<u32>(Order::Wide(slice), piece, &mut buffer) }?;
+                    mark_symbol_bits(values, sym_count, bits);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[inline]
+fn mark_symbol_bits(values: &[u32], sym_count: usize, bits: &[AtomicU64]) {
+    for &raw in values {
+        let key = raw as usize;
+        if key < sym_count {
+            let word = &bits[key >> 6];
+            let mask = 1u64 << (key & 63);
+            if (word.load(Relaxed) & mask) == 0 {
+                word.fetch_or(mask, Relaxed);
+            }
+        }
+    }
+}
+
+/// Minimum distinct symbol keys before parallel multi-driver ranking activates. Below this
+/// threshold a single driver keeps ranking overhead near zero.
+pub(super) const PARALLEL_RANK_MIN: usize = if cfg!(test) { 256 } else { 16_384 };
+/// Target minimum distinct symbol keys per parallel ranking worker.
+const MIN_KEYS_PER_WORKER: usize = if cfg!(test) { 128 } else { 4_096 };
+
+/// Bounded worker count for ranking `count` distinct symbol keys.
+pub(super) fn rank_workers(count: usize, workers: usize) -> usize {
+    if workers <= 1 || count < PARALLEL_RANK_MIN {
+        1
+    } else {
+        workers.min((count / MIN_KEYS_PER_WORKER).max(1)).max(1)
+    }
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum RankStage {
+    Push,
+    Sort,
+    Done,
+}
+
+/// Round-driven parallel symbol ranker backed by multi-driver [`Sort`].
+///
+/// Both symbol-text encoding (`Push`) and sorting (`Sort`) run in parallel across `rank_workers`
+/// drivers, producing dense 1-based ranks bit-for-bit identical to [`SortKeys::rank`].
+pub(super) struct SymbolRanker {
+    symbols: Symbols,
+    by_text: SortKeys,
+    sort: Sort,
+    /// Distinct symbol keys to rank when sparse (`Occurring`), or `None` for the full dictionary
+    /// `0..symbols.count()` (avoiding a `4 * count` key buffer allocation).
+    distinct: Option<AcVec<i32>>,
+    count: usize,
+    /// Bounded worker count for parallel `Push` and `Sort::begin` partitioning (`1..=sort_drivers`).
+    workers: usize,
+    stage: RankStage,
+}
+
+// SAFETY: `SymbolRanker` owns `by_text`, `sort`, and `distinct`; `Symbols` carries read-only
+// dictionary descriptors guaranteed readable by the caller for the lifetime of ranking rounds.
+unsafe impl Send for SymbolRanker {}
+// SAFETY: `run` accesses only disjoint drivers (`Push`) or disjoint sort calls (`Sort`).
+unsafe impl Sync for SymbolRanker {}
+
+impl SymbolRanker {
+    /// Creates a ranker over all `0..symbols.count()` keys in `symbols` using up to `workers`
+    /// parallel sort drivers.
+    pub fn for_all(
+        symbols: Symbols,
+        workers: usize,
+        allocator: &QdbAllocator,
+    ) -> KernelResult<Self> {
+        let count = symbols.count() as usize;
+        Self::new(symbols, None, count, workers, allocator)
+    }
+
+    /// Creates a ranker over a deduplicated slice of valid keys `distinct` (each in
+    /// `0..symbols.count()`) using up to `workers` parallel sort drivers.
+    pub fn for_distinct(
+        symbols: Symbols,
+        distinct: AcVec<i32>,
+        workers: usize,
+        allocator: &QdbAllocator,
+    ) -> KernelResult<Self> {
+        let count = distinct.len();
+        Self::new(symbols, Some(distinct), count, workers, allocator)
+    }
+
+    fn new(
+        symbols: Symbols,
+        distinct: Option<AcVec<i32>>,
+        count: usize,
+        workers: usize,
+        allocator: &QdbAllocator,
+    ) -> KernelResult<Self> {
+        let by_text = KeyDesc {
+            column: 0,
+            ty: SqlType::SYMBOL.code(),
+            flags: flags::HAS_NULL_ORDER | flags::NULLS_FIRST,
+            symbol_count: 0,
+        };
+        let by_text = SortKeys::new(allocator.clone(), &[by_text], false)?;
+        let sort_drivers = workers.max(1);
+        let rank_w = rank_workers(count, sort_drivers);
+        let expected_per_driver = count.div_ceil(rank_w) as u64;
+        // Allocate `sort_drivers` driver slots so all concurrent `WindowExecution` worker threads
+        // may safely run `Sort::run` tasks even when `rank_w < sort_drivers` (e.g. multiple
+        // concurrent rank jobs in the same round).
+        let mut sort = Sort::new(
+            allocator.clone(),
+            &by_text,
+            sort_drivers,
+            Limit::NONE,
+            expected_per_driver,
+        )?;
+        if count > 0 {
+            sort.mark_peers(&by_text, &[1])?;
+        }
+        let stage = if count == 0 {
+            RankStage::Done
+        } else {
+            RankStage::Push
+        };
+        Ok(Self {
+            symbols,
+            by_text,
+            sort,
+            distinct,
+            count,
+            workers: rank_w,
+            stage,
+        })
+    }
+
+    /// Number of parallel calls for the initial `Push` round (`0` if empty).
+    pub fn initial_calls(&self) -> usize {
+        if self.stage == RankStage::Done {
+            0
+        } else {
+            self.workers
+        }
+    }
+
+    /// Executes call `call` of the active round (`Push` or `Sort`).
+    ///
+    /// # Safety
+    /// No other call runs `call` concurrently; the symbol dictionary remains readable as for
+    /// [`Symbols::text`].
+    pub unsafe fn run(&self, call: usize) -> KernelResult<()> {
+        match self.stage {
+            RankStage::Push => {
+                let lo = ((call as u128 * self.count as u128) / self.workers as u128) as usize;
+                let hi =
+                    (((call + 1) as u128 * self.count as u128) / self.workers as u128) as usize;
+                if lo >= hi {
+                    return Ok(());
+                }
+                let sym_addr = self.symbols.desc() as *const _ as u64;
+                if let Some(distinct) = &self.distinct {
+                    let column = ColumnDesc {
+                        layout: layout::FIXED,
+                        ty: SqlType::SYMBOL.code(),
+                        data: distinct.as_ptr() as u64,
+                        data_size: size_of_val(&distinct[..]) as u64,
+                        identity_step: 1,
+                        symbols: sym_addr,
+                        ..ColumnDesc::default()
+                    };
+                    let mut pos = lo;
+                    while pos < hi {
+                        let len = BATCH_ROWS.min(hi - pos);
+                        let input = Input {
+                            columns: slice::from_ref(&column),
+                            batch_rows: self.count,
+                            from: pos,
+                            rows: len,
+                            ordinals: None,
+                            ids: None,
+                            id_base: 0,
+                        };
+                        // SAFETY: `distinct` holds `self.count` keys; driver `call` is exclusive.
+                        unsafe { self.sort.push(&self.by_text, call, &input, Refs::Rows(0)) }?;
+                        pos += len;
+                    }
+                } else {
+                    let mut buf = [0i32; BATCH_ROWS];
+                    let mut pos = lo;
+                    while pos < hi {
+                        let len = BATCH_ROWS.min(hi - pos);
+                        fill_iota_i32(&mut buf[..len], pos as i32);
+                        let column = ColumnDesc {
+                            layout: layout::FIXED,
+                            ty: SqlType::SYMBOL.code(),
+                            data: buf.as_ptr() as u64,
+                            data_size: (len * size_of::<i32>()) as u64,
+                            identity_step: 1,
+                            symbols: sym_addr,
+                            ..ColumnDesc::default()
+                        };
+                        let input = Input {
+                            columns: slice::from_ref(&column),
+                            batch_rows: len,
+                            from: 0,
+                            rows: len,
+                            ordinals: None,
+                            ids: None,
+                            id_base: 0,
+                        };
+                        // SAFETY: `buf` holds `len` keys; driver `call` is exclusive.
+                        unsafe {
+                            self.sort
+                                .push(&self.by_text, call, &input, Refs::Rows(pos as u64))
+                        }?;
+                        pos += len;
+                    }
+                }
+                Ok(())
+            }
+            RankStage::Sort => {
+                // SAFETY: forwarded to the caller.
+                unsafe { self.sort.run(&self.by_text, call) }
+            }
+            RankStage::Done => Ok(()),
+        }
+    }
+
+    /// Completes the current round and returns the task count for the next round, or `0` once
+    /// sorting finished and [`Self::finish`] may be called.
+    pub fn advance(&mut self) -> KernelResult<usize> {
+        match self.stage {
+            RankStage::Push => {
+                let calls =
+                    self.sort
+                        .begin(&self.by_text, 0..self.count, self.workers, Output::Ints)?;
+                if calls > 0 {
+                    self.stage = RankStage::Sort;
+                    Ok(calls)
+                } else {
+                    self.stage = RankStage::Done;
+                    Ok(0)
+                }
+            }
+            RankStage::Sort => {
+                let calls = self.sort.next_round()?;
+                if calls > 0 {
+                    Ok(calls)
+                } else {
+                    self.stage = RankStage::Done;
+                    Ok(0)
+                }
+            }
+            RankStage::Done => Ok(0),
+        }
+    }
+
+    /// Assigns dense 1-based ranks from the completed sort order, bit-for-bit identical to
+    /// [`SortKeys::rank`].
+    ///
+    /// # Safety
+    /// All rounds completed (`advance()` returned `0`), and `self.symbols` remains readable as for
+    /// [`Symbols::text`].
+    pub unsafe fn finish(mut self) -> KernelResult<AcVec<u32>> {
+        let allocator = self.sort.allocator().clone();
+        let mut ranks: AcVec<u32> = AcVec::new_in(allocator);
+        ranks.resize(self.symbols.count() as usize, 0)?;
+        if self.count == 0 {
+            return Ok(ranks);
+        }
+        let order = self.sort.finish()?.cast::<u32>();
+        let peers = self.sort.peers(0);
+        let mut last = 0u32;
+        for at in 0..self.count {
+            // SAFETY: `order` holds `self.count` indices (`distinct` indices or raw keys).
+            let raw = unsafe { *order.add(at) } as usize;
+            let key = match &self.distinct {
+                // SAFETY: `raw < distinct.len()`.
+                Some(distinct) => unsafe { *distinct.get_unchecked(raw) },
+                None => raw as i32,
+            };
+            let is_peer = peers
+                .get(at / 64)
+                .is_some_and(|bits| bits >> (at % 64) & 1 != 0);
+            // SAFETY: forwarded to the caller.
+            if last > 0 || !unsafe { self.symbols.text(key) }?.is_null() {
+                last += !is_peer as u32;
+            }
+            if let Some(rank) = ranks.get_mut(key as usize) {
+                *rank = last;
+            }
+        }
+        Ok(ranks)
+    }
+}
+
+#[inline]
+fn fill_iota_i32(dst: &mut [i32], start: i32) {
+    let mut cur = Simd::<i32, 8>::splat(start) + Simd::from_array([0, 1, 2, 3, 4, 5, 6, 7]);
+    let step = Simd::<i32, 8>::splat(8);
+    let (chunks, tail) = dst.as_chunks_mut::<8>();
+    let chunk_count = chunks.len();
+    for chunk in chunks {
+        *chunk = cur.to_array();
+        cur += step;
+    }
+    let tail_start = start + (chunk_count * 8) as i32;
+    for (i, slot) in tail.iter_mut().enumerate() {
+        *slot = tail_start + i as i32;
     }
 }
 
@@ -869,5 +1255,125 @@ fn fixed<T>(values: &[T], ty: SqlType) -> ColumnDesc {
         data_size: size_of_val(values) as u64,
         identity_step: 1,
         ..ColumnDesc::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::allocator::TestAllocatorState;
+    use crate::kernel::expr::symbols::SymbolsDesc;
+
+    fn run_ranker(mut ranker: SymbolRanker, threads: usize) -> AcVec<u32> {
+        use std::sync::atomic::AtomicUsize;
+
+        let mut calls = ranker.initial_calls();
+        while calls > 0 {
+            if threads <= 1 || calls == 1 {
+                for c in 0..calls {
+                    unsafe { ranker.run(c) }.unwrap();
+                }
+            } else {
+                let next = AtomicUsize::new(0);
+                std::thread::scope(|s| {
+                    let ranker_ref = &ranker;
+                    let next_ref = &next;
+                    for _ in 0..threads {
+                        s.spawn(move || loop {
+                            let c = next_ref.fetch_add(1, Relaxed);
+                            if c >= calls {
+                                break;
+                            }
+                            unsafe { ranker_ref.run(c) }.unwrap();
+                        });
+                    }
+                });
+            }
+            calls = ranker.advance().unwrap();
+        }
+        unsafe { ranker.finish() }.unwrap()
+    }
+
+    #[test]
+    fn symbol_ranker_parallel_matches_sort_keys_rank_oracle() {
+        let tas = TestAllocatorState::new();
+        let alloc = tas.allocator();
+
+        // Build dictionary > PARALLEL_RANK_MIN (256 in test) with duplicates, NULLs, surrogates.
+        let mut texts: Vec<Option<Vec<u16>>> = vec![
+            Some("z".encode_utf16().collect()),
+            None,
+            Some("".encode_utf16().collect()),
+            Some(vec![0xDC00]),
+            Some(vec![0xD83D]),
+            Some("dup".encode_utf16().collect()),
+            Some("dup".encode_utf16().collect()),
+            None,
+        ];
+        for i in 0..1_200 {
+            texts.push(Some(
+                format!("sym_{:05}", (i * 131) % 700)
+                    .encode_utf16()
+                    .collect(),
+            ));
+        }
+        let (mut offsets, mut values) = (Vec::new(), Vec::new());
+        for text in &texts {
+            offsets.push(values.len() as u64);
+            values.extend(text.as_ref().map_or(-1, |t| t.len() as i32).to_le_bytes());
+            if let Some(t) = text {
+                for u in t {
+                    values.extend(u.to_le_bytes());
+                }
+            }
+        }
+        let symbols = Symbols::new(SymbolsDesc {
+            offsets: offsets.as_ptr() as u64,
+            values: values.as_ptr() as u64,
+            values_size: values.len() as u64,
+            count: offsets.len() as i32,
+            ..SymbolsDesc::default()
+        })
+        .unwrap();
+
+        let desc = KeyDesc {
+            column: 0,
+            ty: SqlType::SYMBOL.code(),
+            flags: flags::IS_RANKED,
+            symbol_count: symbols.count() as i32,
+        };
+        let mut oracle_all = SortKeys::new(alloc.clone(), &[desc], false).unwrap();
+        unsafe { oracle_all.rank(0, &symbols, None) }.unwrap();
+        let exp_all = oracle_all.keys()[0].ranks().to_vec();
+
+        for workers in [1, 2, 4, 8] {
+            let ranker = SymbolRanker::for_all(symbols, workers, &alloc).unwrap();
+            let got = run_ranker(ranker, workers);
+            assert_eq!(&got[..], &exp_all[..], "for_all workers={workers}");
+        }
+
+        // Sparse distinct subset (> PARALLEL_RANK_MIN entries + NULL key entries in dict).
+        let distinct_raw: Vec<u32> = (0..symbols.count()).step_by(3).collect();
+        let mut oracle_sparse = SortKeys::new(alloc.clone(), &[desc], false).unwrap();
+        unsafe { oracle_sparse.rank(0, &symbols, Some(&distinct_raw)) }.unwrap();
+        let exp_sparse = oracle_sparse.keys()[0].ranks().to_vec();
+
+        for workers in [1, 2, 4, 8] {
+            let mut d = AcVec::new_in(alloc.clone());
+            for &k in &distinct_raw {
+                d.push(k as i32).unwrap();
+            }
+            let ranker = SymbolRanker::for_distinct(symbols, d, workers, &alloc).unwrap();
+            let got = run_ranker(ranker, workers);
+            assert_eq!(&got[..], &exp_sparse[..], "for_distinct workers={workers}");
+        }
+
+        // Empty dictionary edge case
+        let empty = Symbols::new(SymbolsDesc::default()).unwrap();
+        let got_empty = run_ranker(SymbolRanker::for_all(empty, 4, &alloc).unwrap(), 4);
+        assert!(got_empty.is_empty());
+
+        drop((got_empty, oracle_all, oracle_sparse, alloc));
+        assert_eq!(tas.rss_mem_used(), 0);
     }
 }
