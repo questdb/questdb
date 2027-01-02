@@ -35,6 +35,7 @@ import io.questdb.griffin.optimiser.DecorrelationCarriers;
 import io.questdb.griffin.optimiser.PlanVerifier;
 import io.questdb.griffin.plan.logical.AggregatePlan;
 import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.BoundExpressionRewriter;
 import io.questdb.griffin.plan.logical.BuildSide;
 import io.questdb.griffin.plan.logical.ColumnExpression;
 import io.questdb.griffin.plan.logical.ConstantExpression;
@@ -65,6 +66,7 @@ import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.ParquetPushdown;
 import io.questdb.griffin.plan.logical.PlanExpressionVisitor;
 import io.questdb.griffin.plan.logical.PlanFactRecorder;
+import io.questdb.griffin.plan.logical.PlanNodePools;
 import io.questdb.griffin.plan.logical.PlanStage;
 import io.questdb.griffin.plan.logical.PlanToFactoryRules;
 import io.questdb.griffin.plan.logical.ProjectPlan;
@@ -2488,6 +2490,55 @@ public class PlanVerifierTest extends AbstractCairoTest {
         project.getUpdateTargetTypes().add(ColumnType.INT);
         project.getUpdateTargetTypes().add(ColumnType.INT);
         assertFails(project, PlanVerifier.UNRESOLVED_COLUMN + " [column id 3]", "ProjectPlan");
+    }
+
+    @Test
+    public void testProjectedOffsetInvalidShape() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE projected_offset_t (a INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            try (
+                    SqlCompilerImpl compiler = new SqlCompilerImpl(engine);
+                    RecordCursorFactory ignored = compiler.compile(
+                            "SELECT a FROM projected_offset_t WHERE and_offset(ts > '2024-01-01', 'h', 1)",
+                            sqlExecutionContext
+                    ).getRecordCursorFactory()
+            ) {
+                final FilterPlan compiledFilter = find(compiler.getPlanForTesting(), FilterPlan.class);
+                Assert.assertNotNull(compiledFilter);
+                final FunctionExpression comparison = (FunctionExpression) compiledFilter.getPredicate();
+                final FunctionExpression offset = (FunctionExpression) comparison.argumentAt(0);
+                Assert.assertTrue(offset.isProjectedOffset());
+
+                final ObjList<BoundExpression> badOffsetArgs = new ObjList<>();
+                badOffsetArgs.add(offset.argumentAt(0));
+                badOffsetArgs.add(offset.argumentAt(1));
+                badOffsetArgs.add(ConstantExpression.FACTORY.newInstance().ofTimestamp(0L, ColumnType.TIMESTAMP_MICRO, 0));
+                final FunctionExpression badOffset = FunctionExpression.FACTORY.newInstance().of(offset, badOffsetArgs, offset.getFunctionFlags());
+                Assert.assertTrue(badOffset.isProjectedOffset());
+
+                final ObjList<BoundExpression> badComparisonArgs = new ObjList<>();
+                badComparisonArgs.add(badOffset);
+                badComparisonArgs.add(comparison.argumentAt(1));
+                final FunctionExpression badComparison = FunctionExpression.FACTORY.newInstance().of(comparison, badComparisonArgs, comparison.getFunctionFlags());
+                assertFails(filter(source(), badComparison), PlanVerifier.PROJECTED_OFFSET, "FilterPlan");
+
+                // Substituting the timestamp column of a projected offset with NULL via overNullRow clears
+                // isProjectedOffset so the rewritten filter satisfies PlanVerifier.
+                final BoundExpressionRewriter rewriter = new BoundExpressionRewriter(
+                        configuration,
+                        engine.getFunctionFactoryCache(),
+                        new PlanNodePools(configuration),
+                        new ObjList<>(),
+                        new IntList()
+                );
+                final FunctionExpression overNull = (FunctionExpression) rewriter.overNullRow(comparison);
+                Assert.assertFalse(((FunctionExpression) overNull.argumentAt(0)).isProjectedOffset());
+                final ProjectPlan project = ProjectPlan.FACTORY.newInstance().of(source(), 1);
+                project.getExpressions().add(overNull);
+                project.getOutput().add(2, "p", ColumnType.BOOLEAN, true);
+                verifier.verify(project, PlanStage.REWRITTEN, PASS);
+            }
+        });
     }
 
     @Test

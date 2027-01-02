@@ -237,7 +237,10 @@ public final class IntervalExtractor implements Mutable {
         return null;
     }
 
-    private static boolean hasMixedProjectedOffsets(BoundExpression expression, FunctionExpression offset) {
+    private static boolean hasMixedProjectedOffsets(BoundExpression expression, FunctionExpression offset, int offsetColumnId) {
+        if (expression instanceof ColumnExpression column) {
+            return column.getColumnId() == offsetColumnId;
+        }
         if (!(expression instanceof FunctionExpression call)) {
             return false;
         }
@@ -245,7 +248,7 @@ public final class IntervalExtractor implements Mutable {
             return !isSameOffset(call, offset);
         }
         for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
-            if (hasMixedProjectedOffsets(call.argumentAt(i), offset)) {
+            if (hasMixedProjectedOffsets(call.argumentAt(i), offset, offsetColumnId)) {
                 return true;
             }
         }
@@ -1083,12 +1086,13 @@ public final class IntervalExtractor implements Mutable {
             BoundExpressionRewriter rewriter,
             SqlExecutionContext executionContext
     ) throws SqlException {
-        if (hasMixedProjectedOffsets(predicate, outerOffset)) {
-            return predicate;
-        }
         FunctionExpression offset = outerOffset;
         while (offsetTimestamp(offset) instanceof FunctionExpression inner) {
             offset = inner;
+        }
+        final int offsetColumnId = ((ColumnExpression) offsetTimestamp(offset)).getColumnId();
+        if (offsetColumnId != timestampColumnId || hasMixedProjectedOffsets(predicate, outerOffset, offsetColumnId)) {
+            return predicate;
         }
         final TimestampDriver driver = ColumnType.getTimestampDriver(timestampType);
         final char unit = offsetUnit(offset);

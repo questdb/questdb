@@ -27,6 +27,7 @@ package io.questdb.griffin.plan.logical;
 import io.questdb.cairo.ColumnType;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.FunctionFactoryDescriptor;
+import io.questdb.griffin.engine.functions.TimestampOffsetFunctionFactory;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
 import io.questdb.std.ObjectFactory;
@@ -90,6 +91,10 @@ public final class FunctionExpression extends BoundExpression {
         orderArgumentIndex = -1;
         isOrderIdentity = false;
         timestampArgumentIndex = -1;
+    }
+
+    public void clearProjectedOffset() {
+        isProjectedOffset = false;
     }
 
     /**
@@ -317,6 +322,8 @@ public final class FunctionExpression extends BoundExpression {
     }
 
     public FunctionExpression markProjectedOffset() {
+        assert TimestampOffsetFunctionFactory.isProjectedOffset(this)
+                : "projected offset is not a constant timestamp offset over a column or projected offset";
         isProjectedOffset = true;
         return this;
     }
@@ -419,6 +426,8 @@ public final class FunctionExpression extends BoundExpression {
 
     public FunctionExpression ofProjectedOffset(FunctionExpression expression) {
         of(expression, expression.getPosition());
+        assert TimestampOffsetFunctionFactory.isProjectedOffset(this)
+                : "projected offset is not a constant timestamp offset over a column or projected offset";
         isProjectedOffset = true;
         return this;
     }

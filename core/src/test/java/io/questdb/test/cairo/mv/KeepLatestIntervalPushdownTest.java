@@ -447,6 +447,127 @@ public class KeepLatestIntervalPushdownTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testDerivedTableCaseDiscardedBranchFilterPushdown() throws Exception {
+        assertMemoryLeak(() -> {
+            Assert.assertTrue("PLAN_PARANOIA_MODE must be active", ParanoiaState.PLAN_PARANOIA_MODE);
+            setCurrentMicros(MicrosTimestampDriver.floor("2026-01-10T00:00:00.000000Z"));
+            execute("CREATE TABLE t (ts " + timestampType.getTypeName()
+                    + ", k SYMBOL, v INT) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE t_nots (k SYMBOL, v INT)");
+            execute("""
+                    INSERT INTO t VALUES
+                    ('2026-01-01T00:00:00.000000Z', 'a', 1),
+                    ('2026-01-02T00:00:00.000000Z', 'b', 2)
+                    """);
+            execute("""
+                    INSERT INTO t_nots VALUES
+                    ('a', 1),
+                    ('b', 2)
+                    """);
+
+            final String expectedAll = "k\na\nb\n";
+            final String expectedOnlyA = "k\na\n";
+
+            // Discarded ELSE branch referencing a computed expression (v + 1) or constant (42):
+            // FilterPushdown must walk all call arguments even when the CASE call is RUNTIME_CONSTANT or CONSTANT.
+            for (String table : new String[]{"t", "t_nots"}) {
+                for (String innerExpr : new String[]{"v + 1 AS v1", "42 AS v1"}) {
+                    assertQuery("""
+                            SELECT k
+                            FROM (SELECT k, %s FROM %s)
+                            WHERE CASE now() > '2020-01-01T00:00:00.000000Z' WHEN true THEN true WHEN false THEN false ELSE v1 > 0 END
+                            """.formatted(innerExpr, table))
+                            .expectSize()
+                            .withPlanContaining("VirtualRecord")
+                            .returns(expectedAll);
+
+                    assertQuery("""
+                            SELECT k
+                            FROM (SELECT k, v, %s FROM %s)
+                            WHERE CASE true WHEN true THEN ARRAY[1.0] WHEN false THEN ARRAY[2.0] ELSE ARRAY[v1::DOUBLE] END = ARRAY[v::DOUBLE]
+                            """.formatted(innerExpr, table))
+                            .withPlanContaining("VirtualRecord")
+                            .returns(expectedOnlyA);
+                }
+            }
+
+            // Same CASE shapes with designated ts kept in the derived table projection.
+            for (String innerExpr : new String[]{"v + 1 AS v1", "42 AS v1"}) {
+                assertQuery("""
+                        SELECT k
+                        FROM (SELECT ts, k, %s FROM t)
+                        WHERE CASE now() > '2020-01-01T00:00:00.000000Z' WHEN true THEN true WHEN false THEN false ELSE v1 > 0 END
+                        """.formatted(innerExpr))
+                        .expectSize()
+                        .withPlanContaining("VirtualRecord")
+                        .returns(expectedAll);
+
+                assertQuery("""
+                        SELECT k
+                        FROM (SELECT ts, k, v, %s FROM t)
+                        WHERE CASE true WHEN true THEN ARRAY[1.0] WHEN false THEN ARRAY[2.0] ELSE ARRAY[v1::DOUBLE] END = ARRAY[v::DOUBLE]
+                        """.formatted(innerExpr))
+                        .withPlanContaining("VirtualRecord")
+                        .returns(expectedOnlyA);
+            }
+
+            // Discarded ELSE branch referencing a projected timestamp offset (with and without raw ts in projection):
+            // RUNTIME_CONSTANT CASE mixes RUNTIME_LEAVES with OFFSET_LEAVES, so FilterPushdown keeps it above VirtualRecord;
+            // CONSTANT CASE pushes only when raw ts is absent from the projection.
+            for (String selectCols : new String[]{"k, v, dateadd('h', 1, ts) AS ts1", "ts, k, v, dateadd('h', 1, ts) AS ts1"}) {
+                assertQuery("""
+                        SELECT k
+                        FROM (SELECT %s FROM t)
+                        WHERE CASE now() > '2020-01-01T00:00:00.000000Z' WHEN true THEN true WHEN false THEN false ELSE ts1 > '2026-01-01' END
+                        """.formatted(selectCols))
+                        .expectSize()
+                        .withPlanContaining("VirtualRecord")
+                        .returns(expectedAll);
+
+                final var arrayCaseQuery = assertQuery("""
+                        SELECT k
+                        FROM (SELECT %s FROM t)
+                        WHERE CASE true WHEN true THEN ARRAY[1.0] WHEN false THEN ARRAY[2.0] ELSE ARRAY[ts1::LONG::DOUBLE] END = ARRAY[v::DOUBLE]
+                        """.formatted(selectCols));
+                if (selectCols.startsWith("ts,")) {
+                    arrayCaseQuery.withPlanContaining("VirtualRecord");
+                } else {
+                    arrayCaseQuery.withPlanNotContaining("VirtualRecord");
+                }
+                arrayCaseQuery.returns(expectedOnlyA);
+            }
+
+            // Discarded ELSE branch referencing only a plain pass-through column pushes below the projection and prunes v + 1.
+            assertQuery("""
+                    SELECT k
+                    FROM (SELECT k, v + 1 AS v1 FROM t)
+                    WHERE CASE now() > '2020-01-01T00:00:00.000000Z' WHEN true THEN true WHEN false THEN false ELSE k = 'a' END
+                    """)
+                    .expectSize()
+                    .withPlanNotContaining("VirtualRecord")
+                    .returns(expectedAll);
+
+            // Order-independent zero-arg ROW function (pg_postmaster_start_time) pushes past a non-offset projection,
+            // yet stays above a projected timestamp offset because projectedLeaves treats zero-arg non-constant calls as RUNTIME_LEAVES.
+            assertQuery("""
+                    SELECT k
+                    FROM (SELECT k, v + 1 AS v1 FROM t)
+                    WHERE pg_postmaster_start_time() >= '1970-01-01'
+                    """)
+                    .withPlanNotContaining("VirtualRecord")
+                    .returns(expectedAll);
+
+            assertQuery("""
+                    SELECT k
+                    FROM (SELECT k, dateadd('h', 1, ts) AS ts1 FROM t)
+                    WHERE ts1 >= pg_postmaster_start_time() OR ts1 < pg_postmaster_start_time()
+                    """)
+                    .withPlanContaining("VirtualRecord")
+                    .returns(expectedAll);
+        });
+    }
+
+    @Test
     public void testDisjointOrWithGapUpdate() throws Exception {
         assertMemoryLeak(() -> {
             createOrdersAndKeepLatestView("BTCSOrderID", false);
@@ -1293,6 +1414,521 @@ public class KeepLatestIntervalPushdownTest extends AbstractCairoTest {
                                     + "\"),(\"2026-01-05T00:00:00" + tsSuffix + "\",\"2026-01-05T23:59:59" + tsHiSuffix + "\")]"
                     )
                     .returns("k\tv\nk1\t1\nk2\t2\n");
+        });
+    }
+
+    @Test
+    public void testLateralComputedDerivedTableFilterOverKeepLatest() throws Exception {
+        assertMemoryLeak(() -> {
+            Assert.assertTrue("PLAN_PARANOIA_MODE must be active", ParanoiaState.PLAN_PARANOIA_MODE);
+            execute("CREATE TABLE t (ts " + timestampType.getTypeName()
+                    + ", k SYMBOL, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("CREATE MATERIALIZED VIEW mv AS (SELECT * FROM t) EXPIRE ROWS KEEP LATEST PARTITION BY k");
+            execute("""
+                    INSERT INTO t VALUES
+                    ('2026-01-01T00:00:00.000000Z', 'a', 1),
+                    ('2026-01-01T01:00:00.000000Z', 'b', 0),
+                    ('2026-01-02T00:00:00.000000Z', 'a', 5),
+                    ('2026-01-02T01:00:00.000000Z', 'b', 9),
+                    ('2026-01-03T00:00:00.000000Z', 'c', NULL)
+                    """);
+            drainWalAndMatViewQueues();
+
+            final String tsSuffix = timestampType == TestTimestampType.NANO ? ".000000000Z" : ".000000Z";
+            final String tsA = "2026-01-02T00:00:00" + tsSuffix;
+            final String tsB = "2026-01-02T01:00:00" + tsSuffix;
+
+            // Latest rows per key: ('a', 5) at 2026-01-02T00:00, ('b', 9) at 2026-01-02T01:00, ('c', NULL) at 2026-01-03T00:00.
+            // Self-join on k duplicates ('a', 5) and ('b', 9) twice each (two rows of 'a' and two rows of 'b' in t2).
+            // For outer o:
+            // - o = ('a', 1): matches j.v > 1 -> a(5) x2, b(9) x2
+            // - o = ('b', 0): matches j.v > 0 -> a(5) x2, b(9) x2
+            // - o = ('a', 5): matches j.v > 5 -> b(9) x2
+            // - o = ('b', 9): matches nothing
+            // - o = ('c', NULL): matches nothing
+            // v1 = j.v + 1 -> 6 for 'a', 10 for 'b'.
+            final String expectedAllMatches = "k\tmk\tts\n"
+                    + "a\ta\t" + tsA + "\n"
+                    + "a\ta\t" + tsA + "\n"
+                    + "a\tb\t" + tsB + "\n"
+                    + "a\tb\t" + tsB + "\n"
+                    + "a\tb\t" + tsB + "\n"
+                    + "a\tb\t" + tsB + "\n"
+                    + "b\ta\t" + tsA + "\n"
+                    + "b\ta\t" + tsA + "\n"
+                    + "b\tb\t" + tsB + "\n"
+                    + "b\tb\t" + tsB + "\n";
+
+            final String expectedOnlyB = "k\tmk\tts\n"
+                    + "a\tb\t" + tsB + "\n"
+                    + "a\tb\t" + tsB + "\n"
+                    + "a\tb\t" + tsB + "\n"
+                    + "a\tb\t" + tsB + "\n"
+                    + "b\tb\t" + tsB + "\n"
+                    + "b\tb\t" + tsB + "\n";
+
+            for (String source : new String[]{"(SELECT * FROM t LATEST ON ts PARTITION BY k)", "mv"}) {
+                final String scanTable = "mv".equals(source) ? "mv" : "t";
+                // Comparison over computed non-timestamp projection
+                assertQuery(lateralDerivedFilterSql(source, "j.v + 1 AS v1, j.k, j.ts", "v1 > 1", true, true))
+                        .expectSize()
+                        .returns(expectedAllMatches);
+
+                // Negated comparison over computed non-timestamp projection
+                assertQuery(lateralDerivedFilterSql(source, "j.v + 1 AS v1, j.k, j.ts", "NOT (v1 < 8)", true, true))
+                        .expectSize()
+                        .returns(expectedOnlyB);
+
+                // OR equality union over computed non-timestamp projection
+                assertQuery(lateralDerivedFilterSql(source, "j.v + 1 AS v1, j.k, j.ts", "v1 = 6 OR v1 = 10", true, true))
+                        .expectSize()
+                        .returns(expectedAllMatches);
+
+                // IN + OR union over computed non-timestamp projection
+                assertQuery(lateralDerivedFilterSql(source, "j.v + 1 AS v1, j.k, j.ts", "v1 IN (6, 7) OR v1 = 10", true, true))
+                        .expectSize()
+                        .returns(expectedAllMatches);
+
+                // Combined computed filter and timestamp lower bound (without projecting ts in the LATERAL output)
+                assertQuery(lateralDerivedFilterSql(source, "j.v + 1 AS v1, j.k, j.ts", "v1 > 1 AND ts >= '2026-01-02T01:00:00.000000Z'", false, true))
+                        .expectSize()
+                        .withPlanContaining("Interval backward scan on: " + scanTable)
+                        .returns("""
+                                k\tmk
+                                a\tb
+                                a\tb
+                                a\tb
+                                a\tb
+                                b\tb
+                                b\tb
+                                """);
+            }
+        });
+    }
+
+    @Test
+    public void testLateralComputedDerivedTableFilterSubstitutionShapes() throws Exception {
+        assertMemoryLeak(() -> {
+            Assert.assertTrue("PLAN_PARANOIA_MODE must be active", ParanoiaState.PLAN_PARANOIA_MODE);
+            execute("CREATE TABLE t (ts " + timestampType.getTypeName()
+                    + ", k SYMBOL INDEX, v INT) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t VALUES
+                    ('2026-01-01T00:00:00.000000Z', 'a', 1),
+                    ('2026-01-02T00:00:00.000000Z', 'a', 5),
+                    ('2026-01-02T02:00:00.000000Z', 'b', 9)
+                    """);
+
+            final String tsSuffix = timestampType == TestTimestampType.NANO ? ".000000000Z" : ".000000Z";
+            final String tsA2 = "2026-01-02T00:00:00" + tsSuffix;
+            final String tsB = "2026-01-02T02:00:00" + tsSuffix;
+
+            // Plain table scan (no LATEST ON): filter pushes down to ScanPlan where IntervalExtractor runs.
+            // o=('a',1): j.v>1 -> a(5) x2 (t2 has 2 'a' rows), b(9) x1
+            // o=('a',5): j.v>5 -> b(9) x1
+            // o=('b',9): nothing
+            assertQuery(lateralDerivedFilterSql("t", "j.v + 1 AS v1, j.k, j.ts", "v1 > 6", true, true))
+                    .expectSize()
+                    .returns("k\tmk\tts\n"
+                            + "a\tb\t" + tsB + "\n"
+                            + "a\tb\t" + tsB + "\n");
+
+            // Projected constant: must neither ClassCastException nor leave an unfolded constant predicate.
+            assertQuery(lateralDerivedFilterSql("t", "42 AS c1, j.k, j.ts", "c1 > 1 AND k = 'b'", true, true))
+                    .expectSize()
+                    .returns("k\tmk\tts\n"
+                            + "a\tb\t" + tsB + "\n"
+                            + "a\tb\t" + tsB + "\n");
+
+            assertQuery(lateralDerivedFilterSql("t", "42 AS c1, j.k, j.ts", "c1 < 1", true, false))
+                    .noRandomAccess()
+                    .returns("k\tmk\tts\n");
+
+            // Projected NULL constant used in arithmetic expression.
+            assertQuery(lateralDerivedFilterSql("t", "NULL::INT AS n1, j.v, j.k, j.ts", "n1 + v > 1", false, false))
+                    .noRandomAccess()
+                    .returns("k\tmk\n");
+
+            // Projected bind variable.
+            bindVariableService.clear();
+            bindVariableService.setInt(0, 7);
+            assertQuery(lateralDerivedFilterSql("t", "$1 AS p1, j.v, j.k, j.ts", "p1 < v", false, true))
+                    .expectSize()
+                    .returns("k\tmk\na\tb\na\tb\n");
+
+            // Projected outer column.
+            assertQuery(lateralDerivedFilterSql("t", "o.v AS ov, j.k, j.ts", "ov > 2", false, true))
+                    .expectSize()
+                    .returns("k\tmk\na\tb\n");
+
+            // Projected subquery predicate (IN subquery): selecting is_max in the LATERAL output makes
+            // isComputingProjectMergeable pass so ProjectionMerge.moveFiltersBelow calls trySubstituteProjection,
+            // leaves isProjectedOffset unset, and declines moving the CursorExpression filter below the projection.
+            assertQuery("""
+                    SELECT o.k, l.mk, l.is_max
+                    FROM t o
+                    CROSS JOIN LATERAL (
+                        SELECT k AS mk, is_max
+                        FROM (
+                            SELECT j.k IN (SELECT k FROM t WHERE v = 9) AS is_max, j.k, j.ts
+                            FROM (
+                                SELECT m.ts, m.v, m.k
+                                FROM t m
+                                JOIN t t2 ON m.k = t2.k
+                            ) j
+                            WHERE j.v > o.v
+                        )
+                        WHERE is_max
+                    ) l
+                    ORDER BY o.k, l.mk
+                    """)
+                    .expectSize()
+                    .withPlanContaining("Filter filter: is_max", "VirtualRecord")
+                    .returns("""
+                            k\tmk\tis_max
+                            a\tb\ttrue
+                            a\tb\ttrue
+                            """);
+
+            // Projected dateadd with non-constant stride: must not be marked as projected offset.
+            assertQuery(lateralDerivedFilterSql("t", "dateadd('h', j.v, j.ts) AS ts1, j.k, j.ts", "ts1 >= '2026-01-02T10:00:00.000000Z'", true, true))
+                    .expectSize()
+                    .returns("k\tmk\tts\n"
+                            + "a\tb\t" + tsB + "\n"
+                            + "a\tb\t" + tsB + "\n");
+
+            // Projected dateadd over non-column expression (date_trunc) and nested dateadd.
+            assertQuery(lateralDerivedFilterSql("t", "dateadd('h', 1, date_trunc('day', j.ts)) AS ts1, j.k, j.ts", "ts1 >= '2026-01-02T01:00:00.000000Z'", true, true))
+                    .expectSize()
+                    .returns("k\tmk\tts\n"
+                            + "a\ta\t" + tsA2 + "\n"
+                            + "a\ta\t" + tsA2 + "\n"
+                            + "a\tb\t" + tsB + "\n"
+                            + "a\tb\t" + tsB + "\n");
+
+            assertQuery(lateralDerivedFilterSql("t", "dateadd('h', 1, dateadd('m', 5, j.ts)) AS ts1, j.k, j.ts", "ts1 >= '2026-01-02T02:00:00.000000Z'", true, true))
+                    .expectSize()
+                    .returns("k\tmk\tts\n"
+                            + "a\tb\t" + tsB + "\n"
+                            + "a\tb\t" + tsB + "\n");
+
+            // Projected dateadd alongside raw ts: ts1 = ts must be empty and ts1 != ts must keep all matches.
+            assertQuery(lateralDerivedFilterSql("t", "dateadd('h', 1, j.ts) AS ts1, j.k, j.ts", "ts1 = ts", true, false))
+                    .noRandomAccess()
+                    .returns("k\tmk\tts\n");
+
+            assertQuery(lateralDerivedFilterSql("t", "dateadd('h', 1, j.ts) AS ts1, j.k, j.ts", "ts1 != ts", true, true))
+                    .expectSize()
+                    .returns("k\tmk\tts\n"
+                            + "a\ta\t" + tsA2 + "\n"
+                            + "a\ta\t" + tsA2 + "\n"
+                            + "a\tb\t" + tsB + "\n"
+                            + "a\tb\t" + tsB + "\n");
+
+            // Mixed projected offsets on the same column: ts1 = ts2 must be empty and ts1 != ts2 must keep all matches.
+            assertQuery(lateralDerivedFilterSql("t", "dateadd('h', 1, j.ts) AS ts1, dateadd('h', 2, j.ts) AS ts2, j.k, j.ts", "ts1 = ts2", true, false))
+                    .noRandomAccess()
+                    .returns("k\tmk\tts\n");
+
+            assertQuery(lateralDerivedFilterSql("t", "dateadd('h', 1, j.ts) AS ts1, dateadd('h', 2, j.ts) AS ts2, j.k, j.ts", "ts1 != ts2", true, true))
+                    .expectSize()
+                    .returns("k\tmk\tts\n"
+                            + "a\ta\t" + tsA2 + "\n"
+                            + "a\ta\t" + tsA2 + "\n"
+                            + "a\tb\t" + tsB + "\n"
+                            + "a\tb\t" + tsB + "\n");
+
+            // and_offset over a projected timestamp offset keeps isProjectedOffset on both layers and uses an interval scan.
+            assertQuery(lateralDerivedFilterSql("t", "dateadd('m', 5, j.ts) AS ts1, j.k", "and_offset(ts1 >= '2026-01-02T01:05:00.000000Z', 'h', 1)", false, true))
+                    .expectSize()
+                    .withPlanContaining("Interval forward scan on: t")
+                    .returns("k\tmk\na\tb\na\tb\n");
+
+            // and_offset over a pass-through timestamp column keeps isProjectedOffset when substituted.
+            assertQuery(lateralDerivedFilterSql("t", "j.v + 1 AS v1, j.ts, j.k", "and_offset(ts >= '2026-01-02T01:00:00.000000Z', 'h', 1) AND v1 > 1", false, true))
+                    .expectSize()
+                    .returns("k\tmk\na\tb\na\tb\n");
+
+            // Equality keying the LATERAL body on a computed column stays above the computing projection.
+            assertQuery(lateralDerivedFilterSql("t", "j.v - 4 AS v1, j.k, j.ts", "v1 = o.v", false, true))
+                    .expectSize()
+                    .returns("k\tmk\na\ta\na\ta\na\tb\n");
+
+            // Projected offset pushdown declines cleanly when substituting the offset deepens past max depth.
+            final String nestedOffsetSql = """
+                    SELECT k
+                    FROM (
+                        SELECT k, dateadd('h', 1, ts1) AS ts2
+                        FROM (
+                            SELECT k, dateadd('m', 5, ts) AS ts1
+                            FROM t
+                        )
+                    )
+                    WHERE ts2 >= '2026-01-02T03:05:00.000000Z'
+                    """;
+            setProperty(PropertyKey.CAIRO_SQL_EXPRESSION_MAX_DEPTH, 2);
+            try {
+                assertQuery(nestedOffsetSql)
+                        .withPlanContaining("Frame forward scan on: t", "VirtualRecord")
+                        .withPlanNotContaining("Interval forward scan on: t")
+                        .returns("k\nb\n");
+            } finally {
+                setProperty(PropertyKey.CAIRO_SQL_EXPRESSION_MAX_DEPTH, 1000);
+            }
+            assertQuery(nestedOffsetSql)
+                    .withPlanContaining("Interval forward scan on: t")
+                    .withPlanNotContaining("Frame forward scan on: t")
+                    .returns("k\nb\n");
+        });
+    }
+
+    @Test
+    public void testLateralProjectedDateaddIntervalScans() throws Exception {
+        assertMemoryLeak(() -> {
+            Assert.assertTrue("PLAN_PARANOIA_MODE must be active", ParanoiaState.PLAN_PARANOIA_MODE);
+            execute("CREATE TABLE t (ts " + timestampType.getTypeName()
+                    + ", other_ts " + timestampType.getTypeName()
+                    + ", k SYMBOL INDEX, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("CREATE MATERIALIZED VIEW mv AS (SELECT * FROM t) EXPIRE ROWS KEEP LATEST PARTITION BY k");
+            execute("""
+                    INSERT INTO t VALUES
+                    ('2026-01-01T00:00:00.000000Z', '2026-01-10T00:00:00.000000Z', 'a', 1),
+                    ('2026-01-02T00:00:00.000000Z', '2026-01-11T00:00:00.000000Z', 'a', 5),
+                    ('2026-01-02T02:00:00.000000Z', '2026-01-12T00:00:00.000000Z', 'b', 9),
+                    ('2026-01-05T00:00:00.000000Z', '2026-01-15T00:00:00.000000Z', 'c', 12)
+                    """);
+            drainWalAndMatViewQueues();
+
+            final String tsSuffix = timestampType == TestTimestampType.NANO ? ".000000000Z" : ".000000Z";
+            final String tsHiSuffix = timestampType == TestTimestampType.NANO ? ".999999999Z" : ".999999Z";
+            final String tsA2 = "2026-01-02T00:00:00" + tsSuffix;
+            final String tsB = "2026-01-02T02:00:00" + tsSuffix;
+            final String tsC = "2026-01-05T00:00:00" + tsSuffix;
+
+            // Plain table, both join-LATERAL and single-table LATERAL: projected dateadd('h', 1, ts) keeps exact
+            // interval scans with zero residual Async Filter on !=, IN (t1, t2), NOT IN 'day', and OR unions.
+            // On TIMESTAMP_NS, a positive shift over an open-lower interval (!= and NOT IN) wraps near Long.MAX_VALUE,
+            // so invertConstantShift declines those two shapes by design; a negative shift does not wrap and keeps
+            // interval scans on both precisions.
+            final String[] fixedPredicates = {
+                    "ts1 != '2026-01-02T01:00:00.000000Z'",
+                    "ts1 IN ('2026-01-02T01:00:00.000000Z', '2026-01-02T03:00:00.000000Z')",
+                    "ts1 NOT IN '2026-01-02'",
+                    "ts1 = '2026-01-02T01:00:00.000000Z' OR ts1 = '2026-01-02T03:00:00.000000Z'"
+            };
+            final boolean[] hasOpenLowerBound = {true, false, true, false};
+            final String[] joinExpected = {
+                    "k\tmk\tts\n"
+                            + "a\tb\t" + tsB + "\n"
+                            + "a\tb\t" + tsB + "\n"
+                            + "a\tc\t" + tsC + "\n"
+                            + "a\tc\t" + tsC + "\n"
+                            + "b\tc\t" + tsC + "\n",
+                    "k\tmk\tts\n"
+                            + "a\ta\t" + tsA2 + "\n"
+                            + "a\ta\t" + tsA2 + "\n"
+                            + "a\tb\t" + tsB + "\n"
+                            + "a\tb\t" + tsB + "\n",
+                    "k\tmk\tts\n"
+                            + "a\tc\t" + tsC + "\n"
+                            + "a\tc\t" + tsC + "\n"
+                            + "b\tc\t" + tsC + "\n",
+                    "k\tmk\tts\n"
+                            + "a\ta\t" + tsA2 + "\n"
+                            + "a\ta\t" + tsA2 + "\n"
+                            + "a\tb\t" + tsB + "\n"
+                            + "a\tb\t" + tsB + "\n"
+            };
+            final String[] singleExpected = {
+                    "k\tmk\tts\n"
+                            + "a\tb\t" + tsB + "\n"
+                            + "a\tb\t" + tsB + "\n"
+                            + "a\tc\t" + tsC + "\n"
+                            + "a\tc\t" + tsC + "\n"
+                            + "b\tc\t" + tsC + "\n",
+                    "k\tmk\tts\n"
+                            + "a\ta\t" + tsA2 + "\n"
+                            + "a\tb\t" + tsB + "\n"
+                            + "a\tb\t" + tsB + "\n",
+                    "k\tmk\tts\n"
+                            + "a\tc\t" + tsC + "\n"
+                            + "a\tc\t" + tsC + "\n"
+                            + "b\tc\t" + tsC + "\n",
+                    "k\tmk\tts\n"
+                            + "a\ta\t" + tsA2 + "\n"
+                            + "a\tb\t" + tsB + "\n"
+                            + "a\tb\t" + tsB + "\n"
+            };
+            for (int i = 0; i < fixedPredicates.length; i++) {
+                final boolean expectIntervalScan = timestampType != TestTimestampType.NANO || !hasOpenLowerBound[i];
+                final var joinAssertion = assertQuery(lateralDerivedFilterSql("t", "dateadd('h', 1, j.ts) AS ts1, j.k, j.ts", fixedPredicates[i], true, true))
+                        .expectSize();
+                if (expectIntervalScan) {
+                    joinAssertion.withPlanContaining("Interval forward scan on: t").withPlanNotContaining("Async Filter");
+                }
+                joinAssertion.returns(joinExpected[i]);
+
+                final var singleAssertion = assertQuery(lateralSingleTableFilterSql("t", "dateadd('h', 1, m.ts) AS ts1, m.k, m.ts", fixedPredicates[i], true))
+                        .expectSize();
+                if (expectIntervalScan) {
+                    singleAssertion.withPlanContaining("Interval forward scan on: t").withPlanNotContaining("Async Filter");
+                }
+                singleAssertion.returns(singleExpected[i]);
+            }
+
+            // Negative shift on != and NOT IN keeps exact Interval forward scan with zero residual on both precisions.
+            assertQuery(lateralSingleTableFilterSql("t", "dateadd('h', -1, m.ts) AS ts1, m.k, m.ts", "ts1 != '2026-01-01T23:00:00.000000Z'", true))
+                    .expectSize()
+                    .withPlanContaining("Interval forward scan on: t")
+                    .withPlanNotContaining("Async Filter")
+                    .returns(singleExpected[0]);
+
+            assertQuery(lateralSingleTableFilterSql("t", "dateadd('h', -1, m.ts) AS ts1, m.k, m.ts", "ts1 NOT IN '2026-01-02'", true))
+                    .expectSize()
+                    .withPlanContaining("Interval forward scan on: t")
+                    .withPlanNotContaining("Async Filter")
+                    .returns("k\tmk\tts\n"
+                            + "a\ta\t" + tsA2 + "\n"
+                            + "a\tc\t" + tsC + "\n"
+                            + "a\tc\t" + tsC + "\n"
+                            + "b\tc\t" + tsC + "\n");
+
+            // KEEP LATEST MV and LATEST ON with ts1 IN (t1, t2) and ts1 = t1 OR ts1 = t2 keep Interval backward scan.
+            // Also verify ts1 != ts and ts1 != ts2 do not misclassify as self-contradiction on KEEP LATEST / LATEST ON.
+            final String expectedLatestIn = "k\tmk\tts\n"
+                    + "a\ta\t" + tsA2 + "\n"
+                    + "a\ta\t" + tsA2 + "\n"
+                    + "a\tb\t" + tsB + "\n"
+                    + "a\tb\t" + tsB + "\n";
+            final String expectedLatestAll = "k\tmk\tts\n"
+                    + "a\ta\t" + tsA2 + "\n"
+                    + "a\ta\t" + tsA2 + "\n"
+                    + "a\tb\t" + tsB + "\n"
+                    + "a\tb\t" + tsB + "\n"
+                    + "a\tc\t" + tsC + "\n"
+                    + "a\tc\t" + tsC + "\n"
+                    + "b\tc\t" + tsC + "\n";
+            final String expectedLowerInterval = "intervals: [(\"2026-01-02T00:00:00" + tsSuffix + "\",\"MAX\")]";
+            for (String source : new String[]{"(SELECT * FROM t LATEST ON ts PARTITION BY k)", "mv"}) {
+                final String scanTable = "mv".equals(source) ? "mv" : "t";
+                for (String predicate : new String[]{
+                        "ts1 IN ('2026-01-02T01:00:00.000000Z', '2026-01-02T03:00:00.000000Z')",
+                        "ts1 = '2026-01-02T01:00:00.000000Z' OR ts1 = '2026-01-02T03:00:00.000000Z'"
+                }) {
+                    assertQuery(lateralDerivedFilterSql(source, "dateadd('h', 1, j.ts) AS ts1, j.k, j.ts", predicate, true, true))
+                            .expectSize()
+                            .withPlanContaining("Interval backward scan on: " + scanTable, expectedLowerInterval)
+                            .returns(expectedLatestIn);
+                }
+
+                assertQuery(lateralDerivedFilterSql(source, "dateadd('h', 1, j.ts) AS ts1, j.k, j.ts", "ts1 != ts", true, true))
+                        .expectSize()
+                        .returns(expectedLatestAll);
+
+                assertQuery(lateralDerivedFilterSql(source, "dateadd('h', 1, j.ts) AS ts1, j.k, j.ts", "ts != ts1", true, true))
+                        .expectSize()
+                        .returns(expectedLatestAll);
+
+                assertQuery(lateralDerivedFilterSql(source, "dateadd('h', 1, j.ts) AS ts1, dateadd('h', 2, j.ts) AS ts2, j.k, j.ts", "ts1 != ts2", true, true))
+                        .expectSize()
+                        .returns(expectedLatestAll);
+
+                assertQuery(lateralDerivedFilterSql(source, "dateadd('h', 1, j.ts) AS ts1, dateadd('m', 1, j.ts) AS ts2, j.k, j.ts", "ts1 != ts2", true, true))
+                        .expectSize()
+                        .returns(expectedLatestAll);
+
+                assertQuery(lateralDerivedFilterSql(source, "dateadd('h', 1, dateadd('m', 5, j.ts)) AS ts1, dateadd('h', 1, j.ts) AS ts2, j.k, j.ts", "ts1 != ts2", true, true))
+                        .expectSize()
+                        .returns(expectedLatestAll);
+
+                // Distinct designated-timestamp aliases and identical projected offset chains still fold !=, <, > to Empty table.
+                final String expectedAliasedTs = timestampType == TestTimestampType.NANO ? "b" : "a";
+                for (String op : new String[]{"!=", "<", ">"}) {
+                    assertQuery("""
+                            SELECT a, b, k
+                            FROM (SELECT ts AS a, ts AS b, ts::TIMESTAMP AS ts_cast, k FROM %s)
+                            WHERE a %s b AND ts_cast >= '2026-01-01' AND rnd_double() >= 0.0
+                            """.formatted(source, op))
+                            .timestamp(expectedAliasedTs)
+                            .withPlanContaining("Empty table")
+                            .returns("a\tb\tk\n");
+                }
+
+                assertQuery("""
+                        SELECT k
+                        FROM (SELECT dateadd('h', 1, ts) AS ts1, dateadd('h', 1, ts) AS ts2, k FROM %s)
+                        WHERE ts1 != ts2
+                        """.formatted(source))
+                        .withPlanContaining("Empty table")
+                        .returns("k\n");
+
+                assertQuery("""
+                        SELECT k
+                        FROM (
+                            SELECT dateadd('h', 1, ts1) AS ts2, dateadd('h', 1, ts1) AS ts3, k
+                            FROM (SELECT dateadd('m', 5, ts) AS ts1, k FROM %s)
+                        )
+                        WHERE ts2 != ts3
+                        """.formatted(source))
+                        .withPlanContaining("Empty table")
+                        .returns("k\n");
+            }
+
+            // Calendar unit dateadd('M', 1, m.ts): keeps tight 4-day bounds and Interval forward scan rather than
+            // widening by a full month or falling back to a full scan.
+            assertQuery(lateralSingleTableFilterSql("t", "dateadd('M', 1, m.ts) AS ts1, m.k, m.ts", "ts1 IN '2026-02-02'", true))
+                    .expectSize()
+                    .withPlanContaining(
+                            "Interval forward scan on: t",
+                            "intervals: [(\"2026-01-02T00:00:00" + tsSuffix + "\",\"2026-01-05T23:59:59" + tsHiSuffix + "\")]"
+                    )
+                    .withPlanNotContaining("2025-12-02")
+                    .returns("k\tmk\tts\n"
+                            + "a\ta\t" + tsA2 + "\n"
+                            + "a\tb\t" + tsB + "\n"
+                            + "a\tb\t" + tsB + "\n");
+
+            assertQuery(lateralSingleTableFilterSql("t", "dateadd('M', 1, m.ts) AS ts1, m.k, m.ts", "ts1 >= '2026-02-02'", true))
+                    .expectSize()
+                    .withPlanContaining(
+                            "Interval forward scan on: t",
+                            "intervals: [(\"2026-01-02T00:00:00" + tsSuffix + "\",\"MAX\")]"
+                    )
+                    .withPlanNotContaining("2025-12-02")
+                    .returns("k\tmk\tts\n"
+                            + "a\ta\t" + tsA2 + "\n"
+                            + "a\tb\t" + tsB + "\n"
+                            + "a\tb\t" + tsB + "\n"
+                            + "a\tc\t" + tsC + "\n"
+                            + "a\tc\t" + tsC + "\n"
+                            + "b\tc\t" + tsC + "\n");
+
+            assertQuery(lateralSingleTableFilterSql(
+                    "t",
+                    "dateadd('M', 1, m.ts) AS ts1, m.k, m.ts",
+                    "ts1 IN ('2026-02-02T00:00:00.000000Z', '2026-02-05T00:00:00.000000Z')",
+                    true
+            ))
+                    .expectSize()
+                    .withPlanContaining(
+                            "Interval forward scan on: t",
+                            "intervals: [(\"2026-01-02T00:00:00" + tsSuffix + "\",\"2026-01-08T00:00:00" + tsSuffix + "\")]"
+                    )
+                    .returns("k\tmk\tts\n"
+                            + "a\ta\t" + tsA2 + "\n"
+                            + "a\tc\t" + tsC + "\n"
+                            + "a\tc\t" + tsC + "\n"
+                            + "b\tc\t" + tsC + "\n");
+
+            // Projected offset over a non-designated timestamp column stays a residual filter without shifting ts.
+            assertQuery(lateralSingleTableFilterSql("t", "dateadd('h', 1, m.other_ts) AS ots1, m.k, m.ts", "ots1 >= '2026-01-12T01:00:00.000000Z'", true))
+                    .expectSize()
+                    .returns("k\tmk\tts\n"
+                            + "a\tb\t" + tsB + "\n"
+                            + "a\tb\t" + tsB + "\n"
+                            + "a\tc\t" + tsC + "\n"
+                            + "a\tc\t" + tsC + "\n"
+                            + "b\tc\t" + tsC + "\n");
         });
     }
 
@@ -4273,6 +4909,59 @@ public class KeepLatestIntervalPushdownTest extends AbstractCairoTest {
         }
         tier.releaseWriteWithoutPublish(idx);
         return false;
+    }
+
+    private static String lateralDerivedFilterSql(
+            String source,
+            String innerSelect,
+            String outerWhere,
+            boolean includeTs,
+            boolean ordered
+    ) {
+        final String outerCols = includeTs ? "o.k, l.mk, l.ts" : "o.k, l.mk";
+        final String lateralCols = includeTs ? "k AS mk, ts" : "k AS mk";
+        final String orderBy = ordered ? "\nORDER BY " + outerCols : "";
+        return """
+                SELECT %s
+                FROM t o
+                CROSS JOIN LATERAL (
+                    SELECT %s
+                    FROM (
+                        SELECT %s
+                        FROM (
+                            SELECT m.ts, m.v, m.k
+                            FROM %s m
+                            JOIN t t2 ON m.k = t2.k
+                        ) j
+                        WHERE j.v > o.v
+                    )
+                    WHERE %s
+                ) l%s
+                """.formatted(outerCols, lateralCols, innerSelect, source, outerWhere, orderBy);
+    }
+
+    private static String lateralSingleTableFilterSql(
+            String source,
+            String innerSelect,
+            String outerWhere,
+            boolean includeTs
+    ) {
+        final String outerCols = includeTs ? "o.k, l.mk, l.ts" : "o.k, l.mk";
+        final String lateralCols = includeTs ? "k AS mk, ts" : "k AS mk";
+        return """
+                SELECT %s
+                FROM t o
+                CROSS JOIN LATERAL (
+                    SELECT %s
+                    FROM (
+                        SELECT %s
+                        FROM %s m
+                        WHERE m.v > o.v
+                    )
+                    WHERE %s
+                ) l
+                ORDER BY %s
+                """.formatted(outerCols, lateralCols, innerSelect, source, outerWhere, outerCols);
     }
 
     private void createOrdersAndKeepLatestView(String partitionBy, boolean isClientIdIndexed) throws Exception {

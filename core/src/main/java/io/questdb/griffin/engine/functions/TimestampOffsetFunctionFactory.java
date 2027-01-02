@@ -28,6 +28,8 @@ import io.questdb.griffin.FunctionFactoryCache;
 import io.questdb.griffin.FunctionFactoryDescriptor;
 import io.questdb.griffin.model.ExpressionNode;
 import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ColumnExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.std.ObjList;
 import org.jetbrains.annotations.Nullable;
@@ -41,6 +43,25 @@ import org.jetbrains.annotations.Nullable;
  * advances with it.
  */
 public interface TimestampOffsetFunctionFactory {
+
+    /**
+     * True when the call has the shape of a projected timestamp offset: a call of a
+     * {@link TimestampOffsetFunctionFactory} with constant unit and stride arguments over a column or another
+     * projected timestamp offset.
+     */
+    static boolean isProjectedOffset(FunctionExpression call) {
+        final TimestampOffsetFunctionFactory layout = of(call);
+        if (layout == null) {
+            return false;
+        }
+        if (!(call.argumentAt(layout.getOffsetUnitIndex()) instanceof ConstantExpression)
+                || !(call.argumentAt(layout.getOffsetStrideIndex()) instanceof ConstantExpression)) {
+            return false;
+        }
+        final BoundExpression timestamp = call.argumentAt(layout.getOffsetTimestampIndex());
+        return timestamp instanceof ColumnExpression
+                || timestamp instanceof FunctionExpression inner && inner.isProjectedOffset();
+    }
 
     /**
      * The factory of a bound call that declares this interface, null for any other expression.

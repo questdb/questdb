@@ -26,6 +26,7 @@ package io.questdb.griffin.optimiser;
 
 import io.questdb.cairo.ColumnType;
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.engine.functions.TimestampOffsetFunctionFactory;
 import io.questdb.griffin.engine.orderby.SortKeyEncoder;
 import io.questdb.griffin.plan.logical.AggregatePlan;
 import io.questdb.griffin.plan.logical.BindVariableExpression;
@@ -176,6 +177,7 @@ public final class PlanVerifier {
     public static final String GROUPING_SET_ROLLUP = "grouping set rolls up a key that is no column of its own";
     public static final String GROUPING_SET_SHARED = "grouping sets count consumers of a shared cursor their factory does not serve";
     public static final String PREDICATE_TYPE = "predicate is not BOOLEAN";
+    public static final String PROJECTED_OFFSET = "projected offset is not a constant timestamp offset over a column or projected offset";
     public static final String PROJECT_COUNTS = "projection column reference counts are stale";
     public static final String PROJECT_SHAPE = "projection expression count differs from its output";
     public static final String PROJECT_TIMESTAMP_KEPT = "selection keeps the designated timestamp of its input under a consumer other than a sort that designates its own";
@@ -564,6 +566,9 @@ public final class PlanVerifier {
                     if (call.argumentAt(i) == null) {
                         fail(EXPRESSION_NULL);
                     }
+                }
+                if (call.isProjectedOffset() && !TimestampOffsetFunctionFactory.isProjectedOffset(call)) {
+                    fail(PROJECTED_OFFSET);
                 }
             }
             case CursorExpression cursor -> {

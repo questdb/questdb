@@ -665,14 +665,10 @@ final class FilterPushdown implements OptimiserPass {
         }
         if (expression instanceof FunctionExpression call) {
             final int flags = call.getFunctionFlags();
-            if ((flags & BoundExpression.CONSTANT) != 0) {
-                return STATIC_LEAVES;
-            }
-            if ((flags & BoundExpression.RUNTIME_CONSTANT) != 0 || call.getArgumentCount() == 0) {
-                return RUNTIME_LEAVES;
-            }
-            int leaves = STATIC_LEAVES;
-            boolean hasRuntimeArgument = false;
+            int leaves = (flags & BoundExpression.CONSTANT) == 0
+                    && ((flags & BoundExpression.RUNTIME_CONSTANT) != 0 || call.getArgumentCount() == 0)
+                    ? RUNTIME_LEAVES : STATIC_LEAVES;
+            boolean hasRuntimeArgument = leaves == RUNTIME_LEAVES;
             for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
                 final int argument = projectedLeaves(call.argumentAt(i), project);
                 if (argument == OTHER_LEAVES) {
@@ -1644,7 +1640,7 @@ final class FilterPushdown implements OptimiserPass {
             return result;
         }
         final BoundExpression residual = conjunctSplit.getRemainder();
-        final BoundExpression substituted = context.getRewriter().trySubstituteProjection(movable, project);
+        final BoundExpression substituted = context.getRewriter().trySubstituteProjectedOffsets(movable, project);
         if (substituted == null) {
             return result;
         }
