@@ -47,7 +47,7 @@ public class LogRecordUtf8Sink implements Utf8Sink, DirectUtf8Sequence, Sinkable
     protected final long lim;
     private final AsciiCharSequence asciiCharSequence = new AsciiCharSequence();
     protected long _wptr;
-    protected boolean done = false;
+    private boolean done = false;
     private int level;
     private int[] ryuE10;
 
@@ -251,6 +251,14 @@ public class LogRecordUtf8Sink implements Utf8Sink, DirectUtf8Sequence, Sinkable
     @Override
     public @NotNull String toString() {
         return Utf8s.stringFromUtf8Bytes(address, _wptr);
+    }
+
+    protected boolean isDone() {
+        return done;
+    }
+
+    protected void setDone(boolean isDone) {
+        done = isDone;
     }
 
     private int utf8CharNeeded(byte b) {

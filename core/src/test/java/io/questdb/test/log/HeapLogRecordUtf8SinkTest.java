@@ -35,6 +35,7 @@ import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8String;
 import io.questdb.std.str.Utf8s;
 import io.questdb.test.tools.TestUtils;
+import org.jetbrains.annotations.NotNull;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -97,6 +98,30 @@ public class HeapLogRecordUtf8SinkTest {
         sink.put(prefix + "\u20ac!"); // EUR sign is 3 UTF-8 bytes, does not fit in 2 bytes
         Assert.assertEquals(prefix, sink.toString());
         Assert.assertTrue(Utf8s.validateUtf8(sink) > -1);
+
+        // Oversized input must stop reading once isDone latches (O(min(N, rem)), not O(N)).
+        final int[] charAtCalls = new int[1];
+        final CharSequence oversized = new CharSequence() {
+            @Override
+            public char charAt(int index) {
+                charAtCalls[0]++;
+                return 'z';
+            }
+
+            @Override
+            public int length() {
+                return 10_000;
+            }
+
+            @Override
+            public @NotNull CharSequence subSequence(int start, int end) {
+                throw new UnsupportedOperationException();
+            }
+        };
+        sink.of(capacity);
+        sink.put(oversized);
+        Assert.assertEquals(payloadMax, sink.size());
+        Assert.assertEquals(payloadMax + 1, charAtCalls[0]);
     }
 
     @Test

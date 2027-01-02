@@ -159,6 +159,41 @@ public class HttpLogRecordUtf8SinkTest {
     }
 
     @Test
+    public void testRewindToMarkClearsDoneFlagAfterMultiByteOverflow() throws Exception {
+        withHttpLogRecordSink(alertBuilder -> {
+            final int payloadRemaining = bufferSize - alertBuilder.size() - LogRecordUtf8Sink.EOL_LENGTH;
+            final String filler = "a".repeat(payloadRemaining - 2);
+            // 3-byte EUR sign overflows remaining 2 bytes and latches LogRecordUtf8Sink.done = true.
+            alertBuilder.put(filler).put("\u20ac");
+            Assert.assertEquals(150 + payloadRemaining - 2, alertBuilder.size());
+
+            // Rewinding to mark must clear done so subsequent Utf8Sequence and putNonAscii writes succeed.
+            alertBuilder.rewindToMark();
+            Assert.assertEquals(150, alertBuilder.size());
+
+            final long nativeTail = Unsafe.malloc(4, MemoryTag.NATIVE_DEFAULT);
+            try {
+                Unsafe.putByte(nativeTail, (byte) '!');
+                alertBuilder.put(new Utf8String("ok")).putNonAscii(nativeTail, nativeTail + 1);
+                alertBuilder.$();
+                Assert.assertEquals(
+                        "POST /api/v1/alerts HTTP/1.1\r\n" +
+                                "Host: localhost\r\n" +
+                                "User-Agent: QuestDB/LogAlert\r\n" +
+                                "Accept: */*\r\n" +
+                                "Content-Type: application/json\r\n" +
+                                "Content-Length:        3\r\n" +
+                                "\r\n" +
+                                "ok!",
+                        alertBuilder.toString()
+                );
+            } finally {
+                Unsafe.free(nativeTail, 4, MemoryTag.NATIVE_DEFAULT);
+            }
+        });
+    }
+
+    @Test
     public void testSimpleMessage() throws Exception {
         withHttpLogRecordSink(alertBuilder -> {
             final String msg = "Hello, my name is Íñigo Montoya, you killed my father, prepare to ∑π¬µ∫√ç©!!";
@@ -198,41 +233,6 @@ public class HttpLogRecordUtf8SinkTest {
                 if (msgPtr != 0) {
                     Unsafe.free(msgPtr, len, MemoryTag.NATIVE_DEFAULT);
                 }
-            }
-        });
-    }
-
-    @Test
-    public void testRewindToMarkClearsDoneFlagAfterMultiByteOverflow() throws Exception {
-        withHttpLogRecordSink(alertBuilder -> {
-            final int payloadRemaining = bufferSize - alertBuilder.size() - LogRecordUtf8Sink.EOL_LENGTH;
-            final String filler = "a".repeat(payloadRemaining - 2);
-            // 3-byte EUR sign overflows remaining 2 bytes and latches LogRecordUtf8Sink.done = true.
-            alertBuilder.put(filler).put("\u20ac");
-            Assert.assertEquals(150 + payloadRemaining - 2, alertBuilder.size());
-
-            // Rewinding to mark must clear done so subsequent Utf8Sequence and putNonAscii writes succeed.
-            alertBuilder.rewindToMark();
-            Assert.assertEquals(150, alertBuilder.size());
-
-            final long nativeTail = Unsafe.malloc(4, MemoryTag.NATIVE_DEFAULT);
-            try {
-                Unsafe.putByte(nativeTail, (byte) '!');
-                alertBuilder.put(new Utf8String("ok")).putNonAscii(nativeTail, nativeTail + 1);
-                alertBuilder.$();
-                Assert.assertEquals(
-                        "POST /api/v1/alerts HTTP/1.1\r\n" +
-                                "Host: localhost\r\n" +
-                                "User-Agent: QuestDB/LogAlert\r\n" +
-                                "Accept: */*\r\n" +
-                                "Content-Type: application/json\r\n" +
-                                "Content-Length:        3\r\n" +
-                                "\r\n" +
-                                "ok!",
-                        alertBuilder.toString()
-                );
-            } finally {
-                Unsafe.free(nativeTail, 4, MemoryTag.NATIVE_DEFAULT);
             }
         });
     }

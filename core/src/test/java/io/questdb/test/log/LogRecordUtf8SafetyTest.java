@@ -93,6 +93,7 @@ import java.lang.constant.ClassDesc;
 import java.lang.constant.ConstantDesc;
 import java.lang.constant.ConstantDescs;
 import java.lang.constant.DirectMethodHandleDesc;
+import java.lang.constant.DynamicCallSiteDesc;
 import java.lang.constant.MethodHandleDesc;
 import java.lang.constant.MethodTypeDesc;
 import java.net.URISyntaxException;
@@ -647,21 +648,62 @@ public class LogRecordUtf8SafetyTest {
 
     private static ClassModel buildSyntheticFieldMethodHandleLdcFixture() {
         final ClassDesc fixtureClass = ClassDesc.of("io.questdb.test.log.SyntheticFieldMhFixture");
+        final ClassDesc logDesc = ClassDesc.of("io.questdb.log.Log");
+        final ClassDesc logRecordDesc = ClassDesc.of("io.questdb.log.LogRecord");
+        final ClassDesc charSeqDesc = ClassDesc.of("java.lang.CharSequence");
         final ClassDesc mhDesc = ClassDesc.of("java.lang.invoke.MethodHandle");
-        final MethodTypeDesc noArgReturnsMh = MethodTypeDesc.of(mhDesc);
+        final ClassDesc objMethodsDesc = ClassDesc.of("java.lang.runtime.ObjectMethods");
         final DirectMethodHandleDesc fieldHandle = MethodHandleDesc.ofField(
                 DirectMethodHandleDesc.Kind.GETTER,
                 fixtureClass,
                 "put",
                 ConstantDescs.CD_int
         );
+        final DirectMethodHandleDesc bootstrapMethod = MethodHandleDesc.ofMethod(
+                DirectMethodHandleDesc.Kind.STATIC,
+                objMethodsDesc,
+                "bootstrap",
+                MethodTypeDesc.of(
+                        ConstantDescs.CD_Object,
+                        ClassDesc.of("java.lang.invoke.MethodHandles$Lookup"),
+                        ConstantDescs.CD_String,
+                        ClassDesc.of("java.lang.invoke.TypeDescriptor"),
+                        ConstantDescs.CD_Class,
+                        ConstantDescs.CD_String,
+                        mhDesc.arrayType()
+                )
+        );
+        final DynamicCallSiteDesc indyWithFieldHandle = DynamicCallSiteDesc.of(
+                bootstrapMethod,
+                "toString",
+                MethodTypeDesc.of(ConstantDescs.CD_String, fixtureClass),
+                fixtureClass,
+                "put",
+                fieldHandle
+        );
         final byte[] bytes = ClassFile.of().build(fixtureClass, cb -> {
             cb.withField("put", ConstantDescs.CD_int, ClassFile.ACC_PRIVATE);
-            cb.withMethodBody("ldcFieldHandle", noArgReturnsMh, ClassFile.ACC_STATIC, code -> {
-                code.lineNumber(10);
-                code.loadConstant(fieldHandle);
-                code.areturn();
-            });
+            // Emit a valid LogRecord.$("ok") alongside both a field MethodHandle LDC and a field
+            // DirectMethodHandleDesc invokedynamic in the same method so analyzeMethod executes
+            // both non-method descriptor guards (and does not skip the class or method early).
+            cb.withMethodBody(
+                    "logAndFieldHandles",
+                    MethodTypeDesc.of(mhDesc, fixtureClass, logDesc),
+                    ClassFile.ACC_STATIC,
+                    code -> {
+                        code.lineNumber(10);
+                        code.aload(1);
+                        code.invokeinterface(logDesc, "info", MethodTypeDesc.of(logRecordDesc));
+                        code.ldc("ok");
+                        code.invokeinterface(logRecordDesc, "$", MethodTypeDesc.of(logRecordDesc, charSeqDesc));
+                        code.invokeinterface(logRecordDesc, "$", MethodTypeDesc.of(ConstantDescs.CD_void));
+                        code.aload(0);
+                        code.invokedynamic(indyWithFieldHandle);
+                        code.pop();
+                        code.loadConstant(fieldHandle);
+                        code.areturn();
+                    }
+            );
         });
         return CLASS_FILE.parse(bytes);
     }
@@ -1607,6 +1649,10 @@ public class LogRecordUtf8SafetyTest {
     private static final class InvalidFixtures {
         private String fieldValue;
 
+        private String supply() {
+            return "x";
+        }
+
         void arrayCheckcastPutAscii(Object obj, CharSequence value) {
             final Utf8Sink sink = ((LogRecord[]) obj)[0];
             sink.putAscii(value);
@@ -1699,7 +1745,9 @@ public class LogRecordUtf8SafetyTest {
         }
 
         void putAsciiAfterFluentPut(Log log, CharSequence value) {
-            log.info().put("prefix=").putAscii(value);
+            final LogRecord rec = log.info();
+            rec.put("prefix=").putAscii(value);
+            rec.$();
         }
 
         void putAsciiChained(LogRecord rec, CharSequence value) {
@@ -1782,10 +1830,6 @@ public class LogRecordUtf8SafetyTest {
 
         void ternaryNullBranch(Log log, boolean isFlag) {
             log.info().$(isFlag ? "ascii" : null).$();
-        }
-
-        private String supply() {
-            return "x";
         }
     }
 

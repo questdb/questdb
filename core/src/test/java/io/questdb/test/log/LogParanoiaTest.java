@@ -48,6 +48,7 @@ import java.lang.constant.MethodTypeDesc;
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
+import java.util.List;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static io.questdb.ParanoiaState.LOG_PARANOIA_MODE;
@@ -140,7 +141,12 @@ public class LogParanoiaTest {
         TestUtils.assertMemoryLeak(() -> {
             final AtomicReference<RingQueue<LogRecordUtf8Sink>> ringRef = new AtomicReference<>();
             final AtomicReference<SCSequence> seqRef = new AtomicReference<>();
-            final boolean wasVerbose = " INFO ".equals(LogLevel.INFO_HEADER);
+            final boolean isVerboseBefore = " INFO ".equals(LogLevel.INFO_HEADER);
+            final String origAdvisory = LogLevel.ADVISORY_HEADER;
+            final String origCritical = LogLevel.CRITICAL_HEADER;
+            final String origDebug = LogLevel.DEBUG_HEADER;
+            final String origError = LogLevel.ERROR_HEADER;
+            final String origInfo = LogLevel.INFO_HEADER;
             try (LogFactory factory = new LogFactory()) {
                 factory.add(new LogWriterConfig(LogLevel.ALL, (ring, seq, level) -> {
                     ringRef.set(ring);
@@ -171,19 +177,19 @@ public class LogParanoiaTest {
                 log.errorW().$("e").$();
                 log.infoW().$("i").$();
 
-                final String[] expectedVerbose = {
+                final List<String> expectedVerbose = List.of(
                         " ADVISORY i.q.hdr a",
                         " CRITICAL i.q.hdr c",
                         " DEBUG i.q.hdr d",
                         " ERROR i.q.hdr e",
                         " INFO i.q.hdr i"
-                };
-                for (String exp : expectedVerbose) {
+                );
+                for (int i = 0, n = expectedVerbose.size(); i < n; i++) {
                     final long c = seqRef.get().next();
                     Assert.assertTrue(c >= 0);
                     final String line = ringRef.get().get(c).toString();
                     seqRef.get().done(c);
-                    TestUtils.assertContains(line, exp);
+                    TestUtils.assertContains(line, expectedVerbose.get(i));
                 }
 
                 // Direct mutation of public LogLevel.INFO_HEADER must take effect immediately via $safe fallback.
@@ -194,13 +200,37 @@ public class LogParanoiaTest {
                 final String mutLine = ringRef.get().get(cm).toString();
                 seqRef.get().done(cm);
                 TestUtils.assertContains(mutLine, " \u00cfNFO i.q.hdr mut");
+
+                // Compact reset must restore all 5 headers and cached Utf8Strings.
+                LogLevel.init(new DefaultCairoConfiguration(".") {
+                    @Override
+                    public boolean getLogLevelVerbose() {
+                        return false;
+                    }
+                });
+                Assert.assertEquals(" A ", LogLevel.ADVISORY_HEADER);
+                Assert.assertEquals(" C ", LogLevel.CRITICAL_HEADER);
+                Assert.assertEquals(" D ", LogLevel.DEBUG_HEADER);
+                Assert.assertEquals(" E ", LogLevel.ERROR_HEADER);
+                Assert.assertEquals(" I ", LogLevel.INFO_HEADER);
+                log.info().$("compact").$();
+                final long cc = seqRef.get().next();
+                Assert.assertTrue(cc >= 0);
+                final String compactLine = ringRef.get().get(cc).toString();
+                seqRef.get().done(cc);
+                TestUtils.assertContains(compactLine, " I i.q.hdr compact");
             } finally {
                 LogLevel.init(new DefaultCairoConfiguration(".") {
                     @Override
                     public boolean getLogLevelVerbose() {
-                        return wasVerbose;
+                        return isVerboseBefore;
                     }
                 });
+                LogLevel.ADVISORY_HEADER = origAdvisory;
+                LogLevel.CRITICAL_HEADER = origCritical;
+                LogLevel.DEBUG_HEADER = origDebug;
+                LogLevel.ERROR_HEADER = origError;
+                LogLevel.INFO_HEADER = origInfo;
             }
         });
     }

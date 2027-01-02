@@ -49,16 +49,11 @@ public final class LogLevel {
     public static String TIMESTAMP_TIMEZONE;
     public static DateLocale TIMESTAMP_TIMEZONE_LOCALE;
     public static TimeZoneRules TIMESTAMP_TIMEZONE_RULES;
-    static String ADVISORY_HEADER_SOURCE = ADVISORY_HEADER;
-    static Utf8String ADVISORY_HEADER_UTF8 = new Utf8String(ADVISORY_HEADER);
-    static String CRITICAL_HEADER_SOURCE = CRITICAL_HEADER;
-    static Utf8String CRITICAL_HEADER_UTF8 = new Utf8String(CRITICAL_HEADER);
-    static String DEBUG_HEADER_SOURCE = DEBUG_HEADER;
-    static Utf8String DEBUG_HEADER_UTF8 = new Utf8String(DEBUG_HEADER);
-    static String ERROR_HEADER_SOURCE = ERROR_HEADER;
-    static Utf8String ERROR_HEADER_UTF8 = new Utf8String(ERROR_HEADER);
-    static String INFO_HEADER_SOURCE = INFO_HEADER;
-    static Utf8String INFO_HEADER_UTF8 = new Utf8String(INFO_HEADER);
+    static HeaderCache ADVISORY_HEADER_CACHE = new HeaderCache(ADVISORY_HEADER);
+    static HeaderCache CRITICAL_HEADER_CACHE = new HeaderCache(CRITICAL_HEADER);
+    static HeaderCache DEBUG_HEADER_CACHE = new HeaderCache(DEBUG_HEADER);
+    static HeaderCache ERROR_HEADER_CACHE = new HeaderCache(ERROR_HEADER);
+    static HeaderCache INFO_HEADER_CACHE = new HeaderCache(INFO_HEADER);
 
     private LogLevel() {
     }
@@ -77,22 +72,23 @@ public final class LogLevel {
             ERROR_HEADER = " E ";
             INFO_HEADER = " I ";
         }
-        ADVISORY_HEADER_SOURCE = ADVISORY_HEADER;
-        ADVISORY_HEADER_UTF8 = new Utf8String(ADVISORY_HEADER);
-        CRITICAL_HEADER_SOURCE = CRITICAL_HEADER;
-        CRITICAL_HEADER_UTF8 = new Utf8String(CRITICAL_HEADER);
-        DEBUG_HEADER_SOURCE = DEBUG_HEADER;
-        DEBUG_HEADER_UTF8 = new Utf8String(DEBUG_HEADER);
-        ERROR_HEADER_SOURCE = ERROR_HEADER;
-        ERROR_HEADER_UTF8 = new Utf8String(ERROR_HEADER);
-        INFO_HEADER_SOURCE = INFO_HEADER;
-        INFO_HEADER_UTF8 = new Utf8String(INFO_HEADER);
+        ADVISORY_HEADER_CACHE = new HeaderCache(ADVISORY_HEADER);
+        CRITICAL_HEADER_CACHE = new HeaderCache(CRITICAL_HEADER);
+        DEBUG_HEADER_CACHE = new HeaderCache(DEBUG_HEADER);
+        ERROR_HEADER_CACHE = new HeaderCache(ERROR_HEADER);
+        INFO_HEADER_CACHE = new HeaderCache(INFO_HEADER);
 
         if (config.getLogTimestampTimezone() != null) {
             TIMESTAMP_TIMEZONE = config.getLogTimestampTimezone();
             TIMESTAMP_TIMEZONE_RULES = config.getLogTimestampTimezoneRules();
             TIMESTAMP_TIMEZONE_LOCALE = config.getLogTimestampTimezoneLocale();
             TIMESTAMP_FORMAT = config.getLogTimestampFormat();
+        }
+    }
+
+    record HeaderCache(String source, Utf8String utf8) {
+        HeaderCache(String source) {
+            this(source, new Utf8String(source));
         }
     }
 }

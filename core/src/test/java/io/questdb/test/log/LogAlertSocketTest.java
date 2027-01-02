@@ -804,7 +804,7 @@ public class LogAlertSocketTest {
 
         @Override
         public LogRecord $safe(@Nullable CharSequence sequence) {
-            throw new UnsupportedOperationException();
+            return $(sequence);
         }
 
         @Override
